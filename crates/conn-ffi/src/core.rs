@@ -1806,7 +1806,7 @@ impl PumpState {
             PumpControl::NameEnvironment(environment_id) => {
                 self.shell.name_environment(&environment_id);
                 if self.shell.synchronized {
-                    self.emit_or_buffer_shell(build_shell_snapshot(&self.shell));
+                    self.mark_shell();
                 }
                 true
             }

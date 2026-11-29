@@ -303,6 +303,63 @@ fn bootstrap(tx: &mut Tx<'_>, title: &str, root: &str) -> ProjectResult<(String,
     Ok((id, true))
 }
 
+/// The No project's folder when none is configured: `<home>/scratch`, as T3.
+pub(crate) fn default_scratch_root(home: &Path) -> String {
+    home.join("scratch").to_string_lossy().into_owned()
+}
+
+/// The live No project: the recorded one, else (a store from before the record) the live
+/// project in the default folder.
+fn scratch_project(tx: &Tx<'_>, default_root: &str) -> ProjectResult<Option<Value>> {
+    Ok(match tx.scratch_project_id()? {
+        Some(id) => tx.project(&id)?,
+        None => tx
+            .project_by_root(default_root)?
+            .filter(|p| p["deletedAt"].is_null()),
+    })
+}
+
+/// Moves the live No project to `root` and records it. Refuses a folder another live project
+/// has: two projects on one folder would make clients treat that project as the No project.
+/// Returns the No project's id, or `None` when there is none yet.
+pub(crate) fn place_scratch(
+    tx: &mut Tx<'_>,
+    root: &str,
+    default_root: &str,
+) -> ProjectResult<Option<String>> {
+    let current = scratch_project(tx, default_root)?;
+    let current_id = current
+        .as_ref()
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_owned);
+    if let Some(other) = tx
+        .project_by_root(root)?
+        .filter(|p| p["deletedAt"].is_null())
+        && other["id"].as_str() != current_id.as_deref()
+    {
+        return Err(ProjectFailure::tagged(
+            "ProjectConflictError",
+            format!(
+                "The No project folder {root} is already the folder of project \"{}\". \
+                 Remove that project or choose another scratch folder.",
+                other["title"].as_str().unwrap_or_default()
+            ),
+        ));
+    }
+    let Some(mut project) = current else {
+        return Ok(None);
+    };
+    let id = current_id.unwrap_or_default();
+    let stored = project["workspaceRoot"].as_str().unwrap_or_default();
+    if normalize_workspace_root(stored) != normalize_workspace_root(root) {
+        project["workspaceRoot"] = json!(root);
+        project["updatedAt"] = json!(tx.now());
+        tx.put_project(&project)?;
+    }
+    tx.set_scratch_project_id(&id)?;
+    Ok(Some(id))
+}
+
 /// `newProjectFolderName` in `packages/shared/src/path.ts`: an ASCII slug of at most 64.
 fn folder_name(name: &str) -> String {
     let mut slug = String::new();
@@ -543,23 +600,27 @@ impl Inner {
     }
 
     pub(crate) async fn project_ensure_scratch(self: &Arc<Self>) -> ProjectResult<Value> {
-        let root = self.home.join("scratch");
-        let mkdir = root.clone();
+        let mkdir = self.scratch.clone();
         tokio::task::spawn_blocking(move || std::fs::create_dir_all(mkdir))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| {
                 ProjectFailure::rejected(format!("Could not create the scratch folder: {e}"))
             })?;
-        let root = root.to_string_lossy().into_owned();
+        let root = self.scratch.to_string_lossy().into_owned();
+        let default_root = default_scratch_root(&self.home);
         let id = self
             .project_write(move |tx| {
+                if let Some(id) = place_scratch(tx, &root, &default_root)? {
+                    return Ok((id, vec![]));
+                }
                 let (id, created) = bootstrap(tx, SCRATCH_TITLE, &root)?;
                 if created && let Some(mut project) = tx.project(&id)? {
                     project["projectIcon"] =
                         json!({"kind": "lucide", "name": "message-square-dashed", "color": "gray"});
                     tx.put_project(&project)?;
                 }
+                tx.set_scratch_project_id(&id)?;
                 Ok((id, vec![]))
             })
             .await?;
@@ -621,7 +682,8 @@ impl Inner {
         input: Value,
     ) -> ProjectResult<Value> {
         let thread_id = input["threadId"].as_str().unwrap_or_default().to_owned();
-        let scratch = self.home.join("scratch");
+        let scratch = self.scratch.clone();
+        let default_root = default_scratch_root(&self.home);
         let id = self
             .project_write(move |tx| {
                 let refuse = || {
@@ -644,7 +706,9 @@ impl Inner {
                 if !parent_is_scratch {
                     return Err(refuse());
                 }
-                let scratch_id = project_id(&scratch.to_string_lossy());
+                let scratch_id = scratch_project(tx, &default_root)?
+                    .and_then(|p| p["id"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| project_id(&scratch.to_string_lossy()));
                 let mut moving = tx.threads_where("worktreePath", &folder)?;
                 if moving.iter().all(|t| t["id"] != thread_id.as_str()) {
                     moving.push(thread);

@@ -137,6 +137,29 @@ impl Tx<'_> {
         Ok(seq)
     }
 
+    /// The id recorded as the No project's, if any.
+    pub(crate) fn scratch_project_id(&self) -> StoreResult<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT project_id FROM scratch_project WHERE only = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)
+    }
+
+    pub(crate) fn set_scratch_project_id(&mut self, project_id: &str) -> StoreResult<()> {
+        self.tx
+            .execute(
+                "INSERT INTO scratch_project (only, project_id) VALUES (1, ?1)
+                 ON CONFLICT(only) DO UPDATE SET project_id = ?1",
+                [project_id],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
     /// Thread ids of one project, archived included, newest first.
     pub(crate) fn project_thread_ids(&self, project_id: &str) -> StoreResult<Vec<String>> {
         let mut stmt = self

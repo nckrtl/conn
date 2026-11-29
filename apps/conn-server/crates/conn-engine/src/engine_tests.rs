@@ -7320,6 +7320,115 @@ async fn clients_add_rename_and_remove_projects() {
     );
 }
 
+fn open_with_scratch(db: &TempDb, scratch: Option<PathBuf>) -> Result<SqliteEngine, String> {
+    let mut config = EngineConfig::new(db.path());
+    config.home = Some(db.0.join("home"));
+    config.scratch = scratch;
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![Arc::new(FakeProvider::new("claudeAgent"))];
+    SqliteEngine::open(config)
+}
+
+fn scratch_rows(snapshot: &Value) -> Vec<Value> {
+    snapshot["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["title"] == "No project")
+        .cloned()
+        .collect()
+}
+
+/// `--scratch-dir`: the No project moves to the configured folder with its id and threads, and
+/// a folder another project has is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn scratch_folder_moves_the_no_project() {
+    let db = TempDb::new("scratch-move");
+    let engine = open_with_scratch(&db, None).unwrap();
+    let scratch = call(&engine, "projects.ensureScratch", json!({}))
+        .await
+        .unwrap();
+    let mut thread = create("t1", "c1");
+    thread["projectId"] = scratch["projectId"].clone();
+    dispatch(&engine, thread).await;
+    let other = call(&engine, "projects.createNew", json!({"name": "Other"}))
+        .await
+        .unwrap();
+    drop(engine);
+
+    let moved = db.0.join("elsewhere");
+    let engine = open_with_scratch(&db, Some(moved.clone())).unwrap();
+    let snapshot = engine.shell_snapshot().await.unwrap();
+    let rows = scratch_rows(&snapshot);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], scratch["projectId"]);
+    assert_eq!(rows[0]["workspaceRoot"], json!(moved.to_string_lossy()));
+    assert_eq!(snapshot["threads"][0]["projectId"], scratch["projectId"]);
+    let again = call(&engine, "projects.ensureScratch", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(again, scratch);
+    assert!(moved.is_dir());
+    let is_scratch = |root: &str| {
+        call(
+            &engine,
+            "projects.isScratchRoot",
+            json!({"workspaceRoot": root}),
+        )
+    };
+    assert_eq!(
+        is_scratch(&moved.to_string_lossy()).await.unwrap(),
+        json!(true)
+    );
+    let old = db.0.join("home/scratch");
+    assert_eq!(
+        is_scratch(&old.to_string_lossy()).await.unwrap(),
+        json!(false)
+    );
+    drop(engine);
+
+    // A folder another project has: refused, and nothing moves.
+    let taken = other["workspaceRoot"].as_str().unwrap();
+    let refused = open_with_scratch(&db, Some(PathBuf::from(taken)))
+        .err()
+        .unwrap();
+    assert!(refused.contains("\"Other\""), "{refused}");
+    let refused = open_with_scratch(&db, Some(PathBuf::from(ROOT)))
+        .err()
+        .unwrap();
+    assert!(refused.contains("No project folder"), "{refused}");
+
+    // Back to the default: the same project returns to `<home>/scratch`.
+    let engine = open_with_scratch(&db, None).unwrap();
+    let rows = scratch_rows(&engine.shell_snapshot().await.unwrap());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], scratch["projectId"]);
+    assert_eq!(rows[0]["workspaceRoot"], json!(old.to_string_lossy()));
+}
+
+/// A store from before the recorded id: the No project in the default folder moves too.
+#[tokio::test(flavor = "current_thread")]
+async fn scratch_folder_moves_an_unrecorded_no_project() {
+    let db = TempDb::new("scratch-legacy");
+    let engine = open_with_scratch(&db, None).unwrap();
+    let scratch = call(&engine, "projects.ensureScratch", json!({}))
+        .await
+        .unwrap();
+    drop(engine);
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute("DELETE FROM scratch_project", []).unwrap();
+    drop(conn);
+    let moved = db.0.join("elsewhere");
+    let engine = open_with_scratch(&db, Some(moved.clone())).unwrap();
+    let rows = scratch_rows(&engine.shell_snapshot().await.unwrap());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], scratch["projectId"]);
+    assert_eq!(rows[0]["workspaceRoot"], json!(moved.to_string_lossy()));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn scratch_and_new_projects_get_folders_under_home() {
     let db = TempDb::new("scratch");

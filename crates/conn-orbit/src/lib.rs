@@ -68,8 +68,8 @@ pub use profile::{
     profile_panels_to_wire, same_workspaces, to_gateway_form, workspace_matches_project,
 };
 pub use projects::{
-    OrbitProject, OrbitProjectsClient, decode_projects, find_project, find_project_by_name,
-    find_project_by_slug,
+    OrbitInstanceRoute, OrbitProject, OrbitProjectsClient, decode_instance_routes, decode_projects,
+    find_project, find_project_by_name, find_project_by_slug,
 };
 pub use realtime::{
     OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,

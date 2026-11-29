@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{
-    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitNode,
-    OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelsClient, OrbitProfile,
-    OrbitProfileClient, OrbitProfileSettings, OrbitSessionStore, OrbitSyncPrefs, OrbitSyncSnapshot,
-    OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
-    ProfileAppearanceMode, ProfileError, ProfileThemeAppearance, ProfileThemeSlot, SectionMeta,
-    SectionPatch, ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
-    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_gateway_form,
+    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
+    OrbitNode, OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelsClient,
+    OrbitProfile, OrbitProfileClient, OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore,
+    OrbitSyncPrefs, OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION,
+    ProfileAppearance, ProfileAppearanceMode, ProfileError, ProfileThemeAppearance,
+    ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
+    merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
+    parse_profile_panels, to_gateway_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -895,6 +896,29 @@ pub(crate) async fn fetch_orbit_panels() -> Result<Vec<OrbitPanelDescriptor>, Pr
     let client =
         OrbitPanelsClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     client.list_panels().await
+}
+
+/// Persists a panel's active `previewUrl` route override (or clears it with `None`) in the bound
+/// Orbit profile's `panels` section via `PATCH /api/v1/conn/profiles/{id}/settings`.
+pub(crate) async fn push_panel_preview_url(
+    profile_id: i64,
+    panel_id: String,
+    preview_url: Option<String>,
+) -> Result<Option<OrbitProfileSettings>, ProfileError> {
+    let client =
+        OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+    client
+        .set_panel_preview_url(profile_id, &panel_id, preview_url)
+        .await
+}
+
+/// Fetches active routed Orbit Instances belonging to `project_slug` (`GET /api/v1/instances`).
+pub(crate) async fn fetch_orbit_project_instances(
+    project_slug: String,
+) -> Result<Vec<OrbitInstanceRoute>, ProfileError> {
+    let client =
+        OrbitProjectsClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+    client.list_project_instances(&project_slug).await
 }
 
 #[cfg(test)]

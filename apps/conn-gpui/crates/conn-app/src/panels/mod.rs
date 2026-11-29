@@ -1218,6 +1218,13 @@ impl RightPanel {
         self.addon_hosts.contains_key(id)
     }
 
+    /// Reloads a mounted web-panel add-on in place if open.
+    pub(crate) fn reload_addon(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+        if let Some(host) = self.addon_hosts.get(id) {
+            host.update(cx, |panel, cx| panel.reload(cx));
+        }
+    }
+
     #[cfg(all(test, feature = "panel-api"))]
     pub(crate) fn web_api_mounted_for_test(&self) -> bool {
         self.web_api.is_some()
@@ -2379,6 +2386,7 @@ impl RightPanel {
                 addons: &self.addons,
                 has_project: true,
                 terminal_machine: terminal_machine.as_deref(),
+                route_switcher: None,
                 tokens: &self.tokens,
             },
             callbacks,

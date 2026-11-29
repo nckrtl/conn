@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   PANELS_SECTION,
   PROFILE_LIMITS,
+  effectivePanelUrl,
   panelsForPlatform,
   parseProfilePanels,
 } from "./profileDocument.ts";
@@ -18,6 +19,8 @@ describe("profileDocument panels section", () => {
           id: "orbit",
           name: "Orbit",
           url: "https://orbit-panel.orbit",
+          previewUrl: "https://feat-ui.orbit-panel.test",
+          orbitProject: "orbit-panel",
           icon: "orbit",
           needsProject: false,
           platforms: ["desktop", "mobile"],
@@ -81,6 +84,10 @@ describe("profileDocument panels section", () => {
       "mac-only",
       "all-default",
     ]);
+    expect(parsed?.items[0]?.orbitProject).toBe("orbit-panel");
+    expect(parsed?.items[0]?.previewUrl).toBe("https://feat-ui.orbit-panel.test");
+    expect(effectivePanelUrl(parsed!.items[0]!)).toBe("https://feat-ui.orbit-panel.test");
+    expect(effectivePanelUrl(parsed!.items[3]!)).toBe("https://universal.orbit");
   });
 
   it("returns null for invalid envelopes", () => {

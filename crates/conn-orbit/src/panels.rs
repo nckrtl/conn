@@ -40,7 +40,22 @@ pub struct OrbitPanelDescriptor {
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Canonical default route URL for this panel (typically the `default` Orbit Instance).
     pub url: String,
+    /// Optional active route override (e.g. an Orbit feature Instance route) without losing `url`.
+    #[serde(
+        default,
+        alias = "preview_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preview_url: Option<String>,
+    /// Optional Orbit Project slug backing this panel (e.g. `"orbit-panel"`).
+    #[serde(
+        default,
+        alias = "orbit_project",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orbit_project: Option<String>,
     #[serde(default, alias = "needs_project")]
     pub needs_project: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,6 +71,27 @@ impl OrbitPanelDescriptor {
     #[must_use]
     pub fn supports_platform(&self, platform: OrbitPanelPlatform) -> bool {
         self.platforms.is_empty() || self.platforms.contains(&platform)
+    }
+
+    /// Returns the active URL to load for this panel (`preview_url` when set and non-empty, else
+    /// canonical `url`).
+    #[must_use]
+    pub fn effective_url(&self) -> &str {
+        self.preview_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.url.trim())
+    }
+
+    /// True when `preview_url` points to a different route than the canonical default `url`.
+    #[must_use]
+    pub fn is_preview_active(&self) -> bool {
+        self.preview_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|preview| preview != self.url.trim())
     }
 }
 
@@ -201,6 +237,8 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
     let id = optional_text(obj.get("id"))?;
     let name = optional_text(obj.get("name"))?;
     let url = optional_text(obj.get("url"))?;
+    let preview_url = optional_text(obj.get("previewUrl").or_else(|| obj.get("preview_url")));
+    let orbit_project = optional_text(obj.get("orbitProject").or_else(|| obj.get("orbit_project")));
     let icon = optional_text(obj.get("icon"));
     let needs_project = obj
         .get("needsProject")
@@ -219,6 +257,8 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         name,
         icon,
         url,
+        preview_url,
+        orbit_project,
         needs_project,
         platforms,
         tools,
@@ -236,6 +276,28 @@ pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {
         Value::String(panel.name.trim().to_owned()),
     );
     obj.insert("url".to_owned(), Value::String(panel.url.trim().to_owned()));
+    if let Some(preview_url) = panel
+        .preview_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert(
+            "previewUrl".to_owned(),
+            Value::String(preview_url.to_owned()),
+        );
+    }
+    if let Some(orbit_project) = panel
+        .orbit_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert(
+            "orbitProject".to_owned(),
+            Value::String(orbit_project.to_owned()),
+        );
+    }
     if let Some(icon) = panel
         .icon
         .as_deref()

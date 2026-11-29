@@ -43,6 +43,8 @@ export interface ProfilePanelEntry {
   readonly id: string;
   readonly name: string;
   readonly url: string;
+  readonly previewUrl?: string | null;
+  readonly orbitProject?: string | null;
   readonly icon?: string | null;
   readonly needsProject?: boolean;
   readonly platforms?: readonly ProfilePanelPlatform[];
@@ -178,6 +180,7 @@ export function parseProfileDeviceSection(value: unknown): ProfileDeviceSection 
 }
 
 const PANEL_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const ORBIT_PROJECT_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 function isAllowedPanelUrl(raw: string): boolean {
@@ -225,6 +228,14 @@ function parseProfilePanelEntry(value: unknown): ProfilePanelEntry | null {
   if (!PANEL_ID_PATTERN.test(id) || !name || !isAllowedPanelUrl(value.url)) {
     return null;
   }
+  const previewUrl =
+    typeof value.previewUrl === "string" && isAllowedPanelUrl(value.previewUrl)
+      ? value.previewUrl
+      : null;
+  const orbitProject =
+    typeof value.orbitProject === "string" && ORBIT_PROJECT_SLUG_PATTERN.test(value.orbitProject)
+      ? value.orbitProject
+      : null;
   const icon =
     typeof value.icon === "string" && value.icon.trim().length > 0 ? value.icon.trim() : null;
   const needsProject = typeof value.needsProject === "boolean" ? value.needsProject : false;
@@ -255,11 +266,18 @@ function parseProfilePanelEntry(value: unknown): ProfilePanelEntry | null {
     id,
     name,
     url: value.url,
+    ...(previewUrl !== null ? { previewUrl } : {}),
+    ...(orbitProject !== null ? { orbitProject } : {}),
     ...(icon !== null ? { icon } : {}),
     needsProject,
     ...(platforms.length > 0 ? { platforms } : {}),
     ...(tools.length > 0 ? { tools } : {}),
   };
+}
+
+/** Returns the active route URL for a panel (`previewUrl` when set, else canonical `url`). */
+export function effectivePanelUrl(entry: ProfilePanelEntry): string {
+  return entry.previewUrl && entry.previewUrl.trim().length > 0 ? entry.previewUrl : entry.url;
 }
 
 /**

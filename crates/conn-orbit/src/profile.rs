@@ -1226,6 +1226,63 @@ impl OrbitProfileClient {
         }
         Err(ProfileError::VersionConflict)
     }
+
+    /// Updates only `previewUrl` on one panel in the profile's synced `panels` section via
+    /// `PATCH /profiles/{id}/settings`, preserving its canonical default `url`, `orbitProject`,
+    /// `tools`, and all other panels.
+    ///
+    /// Returns `Ok(None)` when `panel_id` is not present in the profile's `panels` section.
+    pub async fn set_panel_preview_url(
+        &self,
+        profile_id: i64,
+        panel_id: &str,
+        preview_url: Option<String>,
+    ) -> ProfileResult<Option<OrbitProfileSettings>> {
+        let target_id = panel_id.trim();
+        let normalized_preview = preview_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
+            let latest = self.settings(profile_id).await?;
+            let version = latest
+                .sections
+                .as_ref()
+                .and_then(|s| s.get(PANELS_SECTION))
+                .map_or(0, |meta| meta.version);
+            let mut section = extract_section(&latest, PANELS_SECTION)
+                .and_then(|raw| parse_profile_panels(&Value::Object(raw)))
+                .unwrap_or(ProfilePanelsSection {
+                    schema: PROFILE_SCHEMA_VERSION,
+                    items: Vec::new(),
+                });
+            let Some(existing) = section.items.iter_mut().find(|p| p.id == target_id) else {
+                return Ok(None);
+            };
+            let next_preview = normalized_preview
+                .clone()
+                .filter(|candidate| candidate != existing.url.trim());
+            if existing.preview_url == next_preview {
+                return Ok(Some(latest));
+            }
+            existing.preview_url = next_preview;
+            let mut patches = BTreeMap::new();
+            patches.insert(
+                PANELS_SECTION.to_owned(),
+                SectionPatch {
+                    version,
+                    value: Some(profile_panels_to_wire(&section)),
+                },
+            );
+            match self.patch_sections(profile_id, &patches).await {
+                Ok(saved) => return Ok(Some(saved)),
+                Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(ProfileError::VersionConflict)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,6 +1798,8 @@ mod tests {
                     "id": "orbit",
                     "name": "Orbit",
                     "url": "https://orbit-panel.orbit",
+                    "previewUrl": "https://feat-metrics.orbit-panel.test",
+                    "orbitProject": "orbit-panel",
                     "icon": "orbit",
                     "needsProject": false,
                     "platforms": ["desktop", "mobile"],
@@ -1769,10 +1828,24 @@ mod tests {
         let parsed = parse_profile_panels(&raw).expect("parsed panels");
         assert_eq!(parsed.schema, 1);
         assert_eq!(parsed.items.len(), 2);
+        assert_eq!(
+            parsed.items[0].preview_url.as_deref(),
+            Some("https://feat-metrics.orbit-panel.test")
+        );
+        assert_eq!(
+            parsed.items[0].orbit_project.as_deref(),
+            Some("orbit-panel")
+        );
+        assert_eq!(
+            parsed.items[0].effective_url(),
+            "https://feat-metrics.orbit-panel.test"
+        );
+        assert!(parsed.items[0].is_preview_active());
         assert!(parsed.items[0].supports_platform(OrbitPanelPlatform::Desktop));
         assert!(parsed.items[0].supports_platform(OrbitPanelPlatform::Mobile));
         assert!(!parsed.items[1].supports_platform(OrbitPanelPlatform::Desktop));
         assert!(parsed.items[1].supports_platform(OrbitPanelPlatform::Mobile));
+        assert!(!parsed.items[1].is_preview_active());
         assert_eq!(
             parsed.items[0].tools,
             vec![OrbitPanelTool {
@@ -1883,6 +1956,8 @@ mod tests {
                     name: "Orbit".to_owned(),
                     icon: Some("orbit".to_owned()),
                     url: "https://orbit-panel.orbit".to_owned(),
+                    preview_url: None,
+                    orbit_project: Some("orbit-panel".to_owned()),
                     needs_project: false,
                     platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
                     tools: Vec::new(),
@@ -1897,5 +1972,168 @@ mod tests {
         assert_eq!(panels.items.len(), 2);
         assert_eq!(panels.items[0].id, "existing");
         assert_eq!(panels.items[1].id, "orbit");
+    }
+
+    #[tokio::test]
+    async fn set_panel_preview_url_updates_and_resets_without_clobbering_default_url() {
+        use super::super::gateway::GatewayMethod;
+
+        let initial_doc = json!({
+            "data": {
+                "profile_id": 7,
+                "version": 3,
+                "settings": {
+                    "workspaces": [],
+                    "panels": {
+                        "schema": 1,
+                        "items": [
+                            {
+                                "id": "orbit",
+                                "name": "Orbit",
+                                "url": "https://orbit-panel.orbit",
+                                "orbitProject": "orbit-panel",
+                                "icon": "orbit"
+                            }
+                        ]
+                    }
+                },
+                "sections": { "panels": { "version": 2, "updated_at": "2026-11-29T18:02:00Z", "updated_by": "nick" } },
+                "updated_at": "2026-11-29T18:02:00Z"
+            }
+        });
+        let preview_saved_doc = json!({
+            "data": {
+                "profile_id": 7,
+                "version": 4,
+                "settings": {
+                    "workspaces": [],
+                    "panels": {
+                        "schema": 1,
+                        "items": [
+                            {
+                                "id": "orbit",
+                                "name": "Orbit",
+                                "url": "https://orbit-panel.orbit",
+                                "previewUrl": "https://feat-ui.orbit-panel.test",
+                                "orbitProject": "orbit-panel",
+                                "icon": "orbit"
+                            }
+                        ]
+                    }
+                },
+                "sections": { "panels": { "version": 3, "updated_at": "2026-11-29T18:03:00Z", "updated_by": "nick" } },
+                "updated_at": "2026-11-29T18:03:00Z"
+            }
+        });
+        let reset_saved_doc = json!({
+            "data": {
+                "profile_id": 7,
+                "version": 5,
+                "settings": {
+                    "workspaces": [],
+                    "panels": {
+                        "schema": 1,
+                        "items": [
+                            {
+                                "id": "orbit",
+                                "name": "Orbit",
+                                "url": "https://orbit-panel.orbit",
+                                "orbitProject": "orbit-panel",
+                                "icon": "orbit"
+                            }
+                        ]
+                    }
+                },
+                "sections": { "panels": { "version": 4, "updated_at": "2026-11-29T18:04:00Z", "updated_by": "nick" } },
+                "updated_at": "2026-11-29T18:04:00Z"
+            }
+        });
+
+        let transport = Arc::new(MockTransport {
+            responses: Mutex::new(vec![
+                (
+                    GatewayMethod::Get,
+                    "/profiles/7/settings".to_owned(),
+                    GatewayResponse {
+                        status: 200,
+                        body: initial_doc.to_string(),
+                    },
+                ),
+                (
+                    GatewayMethod::Patch,
+                    "/profiles/7/settings".to_owned(),
+                    GatewayResponse {
+                        status: 200,
+                        body: preview_saved_doc.to_string(),
+                    },
+                ),
+                (
+                    GatewayMethod::Get,
+                    "/profiles/7/settings".to_owned(),
+                    GatewayResponse {
+                        status: 200,
+                        body: preview_saved_doc.to_string(),
+                    },
+                ),
+                (
+                    GatewayMethod::Patch,
+                    "/profiles/7/settings".to_owned(),
+                    GatewayResponse {
+                        status: 200,
+                        body: reset_saved_doc.to_string(),
+                    },
+                ),
+                (
+                    GatewayMethod::Get,
+                    "/profiles/7/settings".to_owned(),
+                    GatewayResponse {
+                        status: 200,
+                        body: reset_saved_doc.to_string(),
+                    },
+                ),
+            ]),
+        });
+
+        let client = OrbitProfileClient::new(transport);
+        let updated = client
+            .set_panel_preview_url(
+                7,
+                "orbit",
+                Some("https://feat-ui.orbit-panel.test".to_owned()),
+            )
+            .await
+            .expect("preview update")
+            .expect("panel found");
+        let parsed = parse_profile_panels(&Value::Object(
+            extract_section(&updated, PANELS_SECTION).expect("panels section"),
+        ))
+        .expect("parsed");
+        assert_eq!(parsed.items[0].url, "https://orbit-panel.orbit");
+        assert_eq!(
+            parsed.items[0].preview_url.as_deref(),
+            Some("https://feat-ui.orbit-panel.test")
+        );
+        assert_eq!(
+            parsed.items[0].orbit_project.as_deref(),
+            Some("orbit-panel")
+        );
+
+        let reset = client
+            .set_panel_preview_url(7, "orbit", None)
+            .await
+            .expect("preview reset")
+            .expect("panel found");
+        let parsed_reset = parse_profile_panels(&Value::Object(
+            extract_section(&reset, PANELS_SECTION).expect("panels section"),
+        ))
+        .expect("parsed reset");
+        assert_eq!(parsed_reset.items[0].url, "https://orbit-panel.orbit");
+        assert_eq!(parsed_reset.items[0].preview_url, None);
+
+        let missing = client
+            .set_panel_preview_url(7, "nonexistent", Some("https://a.test".to_owned()))
+            .await
+            .expect("missing panel returns Ok(None)");
+        assert!(missing.is_none());
     }
 }

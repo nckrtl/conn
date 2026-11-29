@@ -604,6 +604,12 @@ impl WebPanelHost {
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
     }
 
+    /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
+    pub(crate) fn reload(&mut self, cx: &mut Context<'_, Self>) {
+        self.page_loaded = false;
+        self.surface.read(cx).reload_page();
+    }
+
     /// Invokes `window.__connPanel.handleToolCall(tool, args)` via CDP `Runtime.evaluate`
     /// (`awaitPromise: true, returnByValue: true`) with a bounded timeout.
     ///
@@ -863,6 +869,8 @@ mod tests {
                 needs_project: false,
                 entry: None,
                 url: Some("https://orbit.test".to_owned()),
+                preview_url: None,
+                orbit_project: None,
                 dev_url: None,
                 capabilities: Vec::new(),
                 tools: Vec::new(),
@@ -1037,6 +1045,8 @@ mod tests {
                 needs_project: false,
                 entry: Some("dist/index.html".to_owned()),
                 url: None,
+                preview_url: None,
+                orbit_project: None,
                 dev_url: None,
                 capabilities: vec!["api.send".to_owned()],
                 tools: Vec::new(),

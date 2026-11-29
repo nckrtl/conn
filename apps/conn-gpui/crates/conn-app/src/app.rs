@@ -949,11 +949,15 @@ impl ConnApp {
         .detach();
         app.sync_chat(cx);
         app.start_sidebar_clock(cx);
+        if !app.orbit.profile_panels.is_empty() {
+            app.reload_panel_addons(cx);
+        }
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
             app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
             if let Some(rx) = app.right_panel.read(cx).subscribe_orbit_events(cx) {
                 Self::pump_orbit_realtime(rx, cx);
             }
+            Self::start_orbit_profile_channel_renewal(cx);
         }
         app
     }

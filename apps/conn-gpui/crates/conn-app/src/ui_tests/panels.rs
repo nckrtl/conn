@@ -1644,6 +1644,7 @@ fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut 
         icon: Some("orbit".to_owned()),
         url: "https://orbit.test".to_owned(),
         needs_project: false,
+        platforms: Vec::new(),
         tools: vec![conn_desktop::orbit::OrbitPanelTool {
             name: "orbit_navigate".to_owned(),
             description: "Navigate Orbit to a route".to_owned(),
@@ -1944,4 +1945,156 @@ fn declarative_browser_routes_panel_open_and_preview_host_without_hidden_browser
         saw_bol_state,
         "agent navigation must emit PanelInbound::BrowserState to keep declarative child in sync"
     );
+}
+
+#[gpui_kit::test]
+fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::TestAppContext) {
+    let _env_guard = crate::panels::addons::set_test_orbit_panel_url(None);
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let _panels_dir_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
+
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    render_frames(cx, window);
+
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "panels".to_owned(),
+        json!({
+            "schema": 1,
+            "items": [
+                {
+                    "id": "billing",
+                    "name": "Billing",
+                    "icon": "chart",
+                    "url": "https://billing.orbit",
+                    "needsProject": false,
+                    "platforms": ["desktop", "mobile"],
+                    "tools": [
+                        {
+                            "name": "billing_summary",
+                            "description": "Show billing summary",
+                            "inputSchema": { "type": "object", "properties": {} }
+                        }
+                    ]
+                },
+                {
+                    "id": "phone-only",
+                    "name": "Phone Only",
+                    "icon": "phone",
+                    "url": "https://phone.orbit",
+                    "platforms": ["mobile"]
+                }
+            ]
+        }),
+    );
+    let mut sections = std::collections::BTreeMap::new();
+    sections.insert(
+        "panels".to_owned(),
+        conn_desktop::orbit::SectionMeta {
+            version: 1,
+            updated_at: Some("2026-11-29T19:00:00Z".to_owned()),
+            updated_by: Some("beast".to_owned()),
+        },
+    );
+
+    let fetch = crate::orbit_sync::OrbitFetchResult {
+        node: conn_desktop::orbit::OrbitNode {
+            id: 8,
+            name: "nick".to_owned(),
+            wireguard_ip: "10.44.0.6".to_owned(),
+            profile: Some(conn_desktop::orbit::OrbitProfile {
+                id: 1,
+                name: "Nick".to_owned(),
+                settings_version: 2,
+                updated_at: "2026-11-29T19:00:00Z".to_owned(),
+            }),
+            profile_channel: Some("private-conn-profile.abc123".to_owned()),
+        },
+        profiles: Vec::new(),
+        settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+            profile_id: 1,
+            version: 2,
+            workspaces: Vec::new(),
+            updated_at: "2026-11-29T19:00:00Z".to_owned(),
+            document,
+            sections: Some(sections),
+        }),
+        fleet: conn_desktop::orbit::OrbitFleet::default(),
+    };
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(fetch, cx);
+        });
+    });
+    render_frames(cx, window);
+
+    cx.read(|cx| {
+        let app_ref = app.read(cx);
+        let (offered, _) = app_ref.offered_and_visible_tabs_for_test();
+        assert!(
+            offered.contains(&conn_state::RightPanelTab::Addon("billing".to_owned())),
+            "synced profile panel must appear in offered tabs: {offered:?}"
+        );
+        assert!(
+            !offered.contains(&conn_state::RightPanelTab::Addon("phone-only".to_owned())),
+            "mobile-only profile panel must not appear on desktop: {offered:?}"
+        );
+        let addons = app_ref.right_panel_for_test().read(cx).addons_arc();
+        let billing = addons
+            .iter()
+            .find(|a| a.manifest.id == "billing")
+            .expect("billing panel loaded");
+        assert_eq!(
+            billing.external_url().as_deref(),
+            Some("https://billing.orbit")
+        );
+        assert_eq!(billing.manifest.tools.len(), 1);
+        assert_eq!(billing.manifest.tools[0].name, "billing_summary");
+    });
+
+    // Clearing the `panels` section in a subsequent profile sync removes the panel live.
+    let cleared = crate::orbit_sync::OrbitFetchResult {
+        node: conn_desktop::orbit::OrbitNode {
+            id: 8,
+            name: "nick".to_owned(),
+            wireguard_ip: "10.44.0.6".to_owned(),
+            profile: Some(conn_desktop::orbit::OrbitProfile {
+                id: 1,
+                name: "Nick".to_owned(),
+                settings_version: 3,
+                updated_at: "2026-11-29T19:01:00Z".to_owned(),
+            }),
+            profile_channel: Some("private-conn-profile.abc123".to_owned()),
+        },
+        profiles: Vec::new(),
+        settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+            profile_id: 1,
+            version: 3,
+            workspaces: Vec::new(),
+            updated_at: "2026-11-29T19:01:00Z".to_owned(),
+            document: serde_json::Map::new(),
+            sections: Some(std::collections::BTreeMap::new()),
+        }),
+        fleet: conn_desktop::orbit::OrbitFleet::default(),
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(cleared, cx);
+        });
+    });
+    render_frames(cx, window);
+
+    cx.read(|cx| {
+        let (offered, _) = app.read(cx).offered_and_visible_tabs_for_test();
+        assert!(
+            !offered.contains(&conn_state::RightPanelTab::Addon("billing".to_owned())),
+            "removed profile panel must disappear after profile sync"
+        );
+    });
 }

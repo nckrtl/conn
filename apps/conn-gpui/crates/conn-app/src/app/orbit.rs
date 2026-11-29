@@ -46,6 +46,26 @@ impl ConnApp {
         .detach();
     }
 
+    /// Renews the 15-minute `profile_channel` key every 5 minutes via `sync_orbit_profile`
+    /// (matching `ConnProfileEvents::RenewalMinutes` and `profileLive.ts`) so `conn.profile.updated`
+    /// pushes keep arriving over long sessions without manual reloads.
+    pub(super) fn start_orbit_profile_channel_renewal(cx: &mut Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5 * 60))
+                    .await;
+                let alive = this.update(cx, |app, cx| {
+                    app.sync_orbit_profile(false, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Background refresh of the Orbit Nodes & Instances fleet triggered by Reverb notices.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh_orbit_panels(cx);
@@ -145,10 +165,17 @@ impl ConnApp {
     ) {
         match outcome {
             Ok(result) => {
+                let profile_channel = result.node.profile_channel.clone();
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
+                self.right_panel
+                    .read(cx)
+                    .set_orbit_profile_channel(profile_channel, cx);
                 self.sync_linked_environments(cx);
+                if effects.panels_changed {
+                    self.reload_panel_addons(cx);
+                }
                 if let Some(reduce) = effects.reduce_transparency {
                     self.apply_reduce_transparency_choice(reduce, false, cx);
                 }

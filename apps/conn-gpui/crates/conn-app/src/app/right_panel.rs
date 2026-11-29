@@ -364,9 +364,9 @@ impl ConnApp {
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> std::sync::Arc<[crate::panels::addons::PanelAddon]> {
-        let shared: std::sync::Arc<[crate::panels::addons::PanelAddon]> = std::sync::Arc::from(
-            crate::panels::addons::load_addons_with_orbit(&self.orbit.panels),
-        );
+        let effective = self.orbit.effective_orbit_panels();
+        let shared: std::sync::Arc<[crate::panels::addons::PanelAddon]> =
+            std::sync::Arc::from(crate::panels::addons::load_addons_with_orbit(&effective));
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)

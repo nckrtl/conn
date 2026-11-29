@@ -1712,6 +1712,12 @@ impl RightPanel {
         self.tasks.read(cx).subscribe_orbit_events()
     }
 
+    /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
+    /// shared Tasks Reverb WebSocket so `conn.profile.updated` pushes arrive live.
+    pub fn set_orbit_profile_channel(&self, channel: Option<String>, cx: &App) {
+        self.tasks.read(cx).set_orbit_profile_channel(channel);
+    }
+
     /// Syncs the active project's live annotations queue and Watch state into Browser and Device.
     pub fn set_annotations(
         &mut self,

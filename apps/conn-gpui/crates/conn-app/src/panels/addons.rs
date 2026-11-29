@@ -11,7 +11,7 @@ use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
-use conn_desktop::orbit::OrbitPanelDescriptor;
+use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};
 use url::Host;
 
@@ -641,7 +641,11 @@ pub(crate) fn merge_addons(
         }
     }
 
-    let mut effective_orbit: Vec<OrbitPanelDescriptor> = orbit_panels.to_vec();
+    let mut effective_orbit: Vec<OrbitPanelDescriptor> = orbit_panels
+        .iter()
+        .filter(|panel| panel.supports_platform(OrbitPanelPlatform::Desktop))
+        .cloned()
+        .collect();
     if let Some(override_url) = configured_orbit_panel_url() {
         if let Some(existing) = effective_orbit.iter_mut().find(|p| p.id.trim() == "orbit") {
             existing.url = override_url;
@@ -652,6 +656,7 @@ pub(crate) fn merge_addons(
                 icon: Some("orbit".to_owned()),
                 url: override_url,
                 needs_project: false,
+                platforms: Vec::new(),
                 tools: Vec::new(),
             });
         }
@@ -1267,6 +1272,7 @@ mod tests {
                 icon: Some("server".to_owned()),
                 url: "https://orbit.test".to_owned(),
                 needs_project: false,
+                platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
                 tools: vec![conn_desktop::orbit::OrbitPanelTool {
                     name: "orbit_navigate".to_owned(),
                     description: "Navigate Orbit".to_owned(),
@@ -1274,11 +1280,21 @@ mod tests {
                 }],
             },
             OrbitPanelDescriptor {
+                id: "phone-only".to_owned(),
+                name: "Phone Only".to_owned(),
+                icon: Some("phone".to_owned()),
+                url: "https://mobile.orbit".to_owned(),
+                needs_project: false,
+                platforms: vec![OrbitPanelPlatform::Mobile],
+                tools: Vec::new(),
+            },
+            OrbitPanelDescriptor {
                 id: "bad-remote".to_owned(),
                 name: "Unsafe".to_owned(),
                 icon: None,
                 url: "javascript:alert(1)".to_owned(),
                 needs_project: false,
+                platforms: Vec::new(),
                 tools: Vec::new(),
             },
         ];

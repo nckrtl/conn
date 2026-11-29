@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitNode,
-    OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelsClient, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitSessionStore, OrbitSyncPrefs, OrbitSyncSnapshot, OrbitWorkspace,
-    PROFILE_SCHEMA_VERSION, ProfileAppearance, ProfileAppearanceMode, ProfileError,
-    ProfileThemeAppearance, ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource,
-    extract_section, merge_appearance, merge_device_section, parse_profile_appearance,
-    parse_profile_device_section, to_gateway_form,
+    OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelsClient, OrbitProfile,
+    OrbitProfileClient, OrbitProfileSettings, OrbitSessionStore, OrbitSyncPrefs, OrbitSyncSnapshot,
+    OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
+    ProfileAppearanceMode, ProfileError, ProfileThemeAppearance, ProfileThemeSlot, SectionMeta,
+    SectionPatch, ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
+    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_gateway_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -113,7 +113,10 @@ pub(crate) struct OrbitSyncState {
     pub(crate) notice: Option<String>,
     pub(crate) workspaces: Vec<OrbitWorkspace>,
     pub(crate) custom_themes: Vec<ThemeDefinition>,
-    /// Dynamic Orbit-hosted web panel descriptors fetched from `GET /api/v1/conn/panels`.
+    /// Synced web panel descriptors from the bound Conn profile's `panels` section (shared across
+    /// desktop and mobile devices, cached locally in [`OrbitSyncSnapshot`] for instant cold boot).
+    pub(crate) profile_panels: Vec<OrbitPanelDescriptor>,
+    /// Dynamic Orbit-hosted web panel descriptors fetched from `GET /api/v1/conn/panels` (fallback).
     pub(crate) panels: Vec<OrbitPanelDescriptor>,
     pub(crate) snapshot: OrbitSyncSnapshot,
     /// Active light and dark theme ids last synced with the profile.
@@ -128,6 +131,7 @@ impl Default for OrbitSyncState {
             .unwrap_or_default();
         let sessions = OrbitSessionStore::load_default();
         let workspaces = snapshot.workspaces.clone();
+        let profile_panels = snapshot.panels.clone();
         let mut custom_themes = Vec::new();
         let mut light_theme_id = "t3-code-light".to_owned();
         let mut dark_theme_id = "dark-mono".to_owned();
@@ -150,6 +154,7 @@ impl Default for OrbitSyncState {
             notice: None,
             workspaces,
             custom_themes,
+            profile_panels,
             panels: Vec::new(),
             snapshot,
             light_theme_id,
@@ -159,6 +164,24 @@ impl Default for OrbitSyncState {
 }
 
 impl OrbitSyncState {
+    /// Returns the merged Orbit panel descriptors for this desktop client.
+    ///
+    /// Synced Conn profile panels (`profile_panels`) take precedence over gateway-level
+    /// `/api/v1/conn/panels` entries of the same `id`, and mobile-only panels are filtered out.
+    #[must_use]
+    pub(crate) fn effective_orbit_panels(&self) -> Vec<OrbitPanelDescriptor> {
+        let mut seen = std::collections::HashSet::new();
+        let mut merged = Vec::new();
+        for panel in self.profile_panels.iter().chain(self.panels.iter()) {
+            if !panel.supports_platform(OrbitPanelPlatform::Desktop) {
+                continue;
+            }
+            if seen.insert(panel.id.clone()) {
+                merged.push(panel.clone());
+            }
+        }
+        merged
+    }
     /// Builds the summary passed into Settings → Connections.
     #[must_use]
     pub(crate) fn settings_info(&self, connected_server_url: Option<&str>) -> OrbitSettingsInfo {
@@ -176,6 +199,9 @@ impl OrbitSyncState {
         if let Some(line) =
             format_section_change("Desktop settings", self.snapshot.desktop_meta.as_ref())
         {
+            section_changes.push(line);
+        }
+        if let Some(line) = format_section_change("Panels", self.snapshot.panels_meta.as_ref()) {
             section_changes.push(line);
         }
         let has_backup =
@@ -365,6 +391,36 @@ impl OrbitSyncState {
                     effects.reduce_transparency = Some(glass >= 0.99);
                 }
             }
+
+            let prev_profile_panels = self.profile_panels.clone();
+            if let Some(raw_panels) = extract_section(&settings, PANELS_SECTION) {
+                let meta = settings
+                    .sections
+                    .as_ref()
+                    .and_then(|s| s.get(PANELS_SECTION))
+                    .cloned();
+                self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
+                self.snapshot.panels_meta = meta;
+                self.snapshot.panels_base = Some(raw_panels.clone());
+                if let Some(parsed) = parse_profile_panels(&Value::Object(raw_panels)) {
+                    self.profile_panels = parsed.items.clone();
+                    self.snapshot.panels = parsed.items;
+                }
+            } else if settings.sections.is_some() {
+                let meta = settings
+                    .sections
+                    .as_ref()
+                    .and_then(|s| s.get(PANELS_SECTION))
+                    .cloned();
+                self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
+                self.snapshot.panels_meta = meta;
+                self.snapshot.panels_base = None;
+                self.profile_panels.clear();
+                self.snapshot.panels.clear();
+            }
+            if self.profile_panels != prev_profile_panels {
+                effects.panels_changed = true;
+            }
         }
 
         self.status = OrbitSyncStatus::Synced {
@@ -463,6 +519,8 @@ pub(crate) struct OrbitAdoptEffects {
     /// The profile's appearance mode is System: `theme_id` is the slot for the macOS appearance.
     pub(crate) follow_system: bool,
     pub(crate) reduce_transparency: Option<bool>,
+    /// True when the profile's synced `panels` section changed and add-ons should reload.
+    pub(crate) panels_changed: bool,
 }
 
 /// Returns true unless `CONN_GPUI_ORBIT_SYNC=0` explicitly opts out, or the app is running

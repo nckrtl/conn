@@ -11,20 +11,22 @@ exclude the replay child. Release builds use musl unless otherwise stated.
 | --- | ---: |
 | Clean four-job release build | 277.47 s |
 | Stripped release executable | 36,669,720 bytes |
-| Cold process start, ten fresh states, median (range) | 102.13 ms (44.63–138.32) |
-| Idle RSS / Pss_Anon at one second, ten starts, medians | 25,512 / 4,576 KiB |
+| Cold process start, ten fresh states, median (range) | 89.03 ms (44.63–118.95) |
+| Idle RSS / Pss_Anon at one second, ten starts, medians | 25,432 / 4,468 KiB |
 | After pairing, ten recorded turns and 600 measured RPCs, RSS / Pss_Anon | 34.0 / 10.8 MiB |
 | After 120 s idle with subscriptions open, RSS / Pss_Anon | 34.1 / 10.9 MiB |
-| Peak live heap, GNU release under DHAT, same turns and RPCs | 8,897,751 bytes |
-| Allocation count, same DHAT run | 1,593,386 |
+| Peak live heap, GNU release under DHAT, same turns and RPCs | 8,906,248 bytes |
+| Allocation count, same DHAT run | 1,610,525 |
 | Physical Rust lines, all 20 crates | 380,242 |
+
+The [repository harness observations](optimization-baseline.ndjson) include all ten startup samples, per-run percentiles, memory samples and the GNU DHAT result.
 
 The first RPC measurements used 120 requests per method. Two runs show
 the observed variation. The second ran during profiling and compilation.
 The host was shared during the build and startup samples. These observations
 cannot establish a small relative change in latency or build time.
 
-| Operation | First p50 / p99 (ms) | Second p50 / p99 (ms) |
+| Operation | Prototype p50 / p99 (ms) | Repository harness p50 / p99 (ms) |
 | --- | ---: | ---: |
 | terminal.write | 0.162 / 0.257 | 0.167 / 4.100 |
 | server.reportClientActivity | 0.112 / 0.167 | 0.137 / 2.186 |
@@ -66,7 +68,7 @@ cannot establish a small relative change in latency or build time.
    the main listener. Roughly 40 ms of delivery latency is available to
    investigate. The difference is an upper bound, not a measured saving.
    Check throughput, CPU, and unchanged client event sequences.
-2. **Inherited Git environment, conn-vcs.** Of 1,593,386 allocations, 94,751
+2. **Inherited Git environment, conn-vcs.** In the exploratory full-workload profile, of 1,593,386 allocations, 94,751
    (5.95%) had unset_inherited_repository_env as the first server-owned
    frame. It copies the whole process environment to find six selectors.
    Test looking up the six names directly. Preserve non-Unicode values and

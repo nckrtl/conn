@@ -368,8 +368,9 @@ private struct ThreadListV2RowView: View {
     }
 
     private var statusTone: StatusDotTone {
-        if thread.usageLimited { return .limited }
+        // An approval or question needs the user even while the thread's provider is limited.
         if needsAttention { return .attention }
+        if thread.usageLimited { return .limited }
         switch thread.activity {
         case .working: return .working
         case .needsAttention: return .attention

@@ -1127,6 +1127,14 @@ impl ShellState {
         }
     }
 
+    /// The server id [`Self::name_environment`] named this shell by, if any.
+    #[must_use]
+    pub fn server_environment_id(&self) -> Option<&str> {
+        self.environment_id
+            .as_deref()
+            .filter(|_| self.named_by_server)
+    }
+
     /// Names the environment this shell's own threads came from.
     pub(crate) fn set_environment_id(&mut self, environment_id: &str) {
         if self.environment_id.as_deref() != Some(environment_id) {

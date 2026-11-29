@@ -884,3 +884,31 @@ fn a_named_core_does_not_flag_its_thread_for_a_task_another_environment_delegate
     state.flush_due_at(Instant::now() + Duration::from_secs(2));
     assert_eq!(activity_of(&state, "T"), Some(NeedsAttention));
 }
+
+/// The thread list saved on the device keeps the core's environment name: on the next launch, A's
+/// own `T` is not flagged for a task B's `T` delegated, before or after A's server shell returns.
+#[test]
+fn a_saved_thread_list_keeps_the_cores_environment_name() {
+    use crate::types::FfiThreadActivity::NeedsAttention;
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut first, mut ctrl) = shared_id_pump(&rt, dir.path(), "b");
+    // A device read is answered after the save before it.
+    open(&rt, &mut first, &mut ctrl, OTHER);
+    drop(first);
+
+    let (mut second, _, _ctrl) = bare_pump(&rt, dir.path());
+    let engine = second.engine.take().expect("engine");
+    let reader = second.reader.take().expect("reader");
+    // The session names the core before the device database opens (`PrepareOffline`).
+    let _ = second.handle_control(PumpControl::NameEnvironment("a".into()));
+    let _ = second.handle_control(PumpControl::EnableEngine(Box::new(engine), reader));
+    let saved = second
+        .shell_watch
+        .borrow()
+        .clone()
+        .expect("saved list published");
+    assert!(!saved.synchronized);
+    assert_ne!(activity_of(&second, "T"), Some(NeedsAttention));
+}

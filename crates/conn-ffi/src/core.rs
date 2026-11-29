@@ -1792,7 +1792,10 @@ impl PumpState {
                 let saved = engine.take_saved_shell();
                 self.engine = Some(*engine);
                 self.reader = Some(reader);
-                if let Some(saved) = saved.filter(|_| !self.shell.synchronized) {
+                if let Some(mut saved) = saved.filter(|_| !self.shell.synchronized) {
+                    if let Some(id) = self.shell.server_environment_id() {
+                        saved.name_environment(id);
+                    }
                     self.publish_saved_shell(build_shell_snapshot(&saved));
                 }
                 self.kept_once = false;

@@ -28,6 +28,7 @@ mod stash;
 mod submit;
 #[cfg(test)]
 mod test_hooks;
+mod tokens;
 mod uploads;
 
 pub(crate) use self::actions::{FollowUpBehavior, SendDispatch};
@@ -36,6 +37,7 @@ pub(crate) use self::context_meter::ContextWindowSnapshot;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use conn_client::Connection;
@@ -204,6 +206,10 @@ pub(crate) enum ComposerEvent {
     SlashCommand(String),
     /// `Open provider setup` for an instance (the picker's notice, Conn's `onOpenProviderSetup`).
     OpenProviderSetup(String),
+    /// User clicked an inline thread-link chip inside the composer.
+    OpenThreadLink(super::thread_links::ThreadLink),
+    /// User clicked an inline file-link chip inside the composer.
+    OpenFile(conn_contract::source::SourceLocation),
 }
 
 /// What the pending question's panel reads from the composer.
@@ -319,6 +325,10 @@ pub(crate) struct Composer {
     next_dictation_seq: u64,
     /// Send was pressed while dictating: submit once the transcript lands.
     submit_after_dictation: bool,
+    /// Shared thread directory so inline thread-link tokens inside the composer resolve titles.
+    thread_directory: Option<Rc<super::thread_links::ThreadDirectory>>,
+    /// Re-entrancy guard while converting raw pasted/restored links into atomic inline tokens.
+    syncing_tokens: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -379,6 +389,7 @@ impl Composer {
                         cx.emit(ComposerEvent::TypingGuard(TypingGuardInput::Typed));
                     }
                     this.on_draft_changed(cx);
+                    this.sync_inline_tokens(window, cx);
                 }
                 InputEvent::Focus => cx.emit(ComposerEvent::TypingGuard(TypingGuardInput::Focus)),
                 InputEvent::Blur => cx.emit(ComposerEvent::TypingGuard(TypingGuardInput::Blur)),
@@ -472,8 +483,90 @@ impl Composer {
             dictation_error: None,
             next_dictation_seq: 1,
             submit_after_dictation: false,
+            thread_directory: None,
+            syncing_tokens: false,
             _subscriptions: vec![textarea_sub, search_sub],
         }
+    }
+
+    /// Updates the thread directory used to resolve titles for inline `conn://thread/...` tokens.
+    pub(crate) fn set_thread_directory(
+        &mut self,
+        directory: Option<Rc<super::thread_links::ThreadDirectory>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.thread_directory = directory;
+        cx.notify();
+    }
+
+    /// Whether the textarea currently holds any thread or file link that has not yet been
+    /// converted into an atomic inline token.
+    pub(super) fn has_untokenized_links(&self, cx: &gpui_kit::App) -> bool {
+        let input = self.textarea.read(cx);
+        let text = input.value();
+        let active_trigger = self
+            .active_trigger
+            .as_ref()
+            .map(|t| t.start_byte..t.end_byte);
+        let detected = tokens::detect_inline_tokens(
+            text.as_ref(),
+            self.workspace_root.as_deref(),
+            self.thread_directory.as_deref(),
+            active_trigger,
+        );
+        let existing = input.tokens();
+        detected.iter().any(|cand| {
+            !existing
+                .iter()
+                .any(|span| span.range() == cand.range && span.token().id() == cand.token.id())
+        })
+    }
+
+    /// Converts any untokenized thread links, `file://` URLs, Markdown file/thread links, and
+    /// completed `@path` mentions in the composer textarea into atomic inline tokens while keeping
+    /// the raw text and caret position intact.
+    pub(super) fn sync_inline_tokens(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.syncing_tokens {
+            return;
+        }
+        let (text, cursor, existing) = {
+            let input = self.textarea.read(cx);
+            (
+                input.value().to_string(),
+                input.cursor(),
+                input.tokens().to_vec(),
+            )
+        };
+        let active_trigger = self
+            .active_trigger
+            .as_ref()
+            .map(|t| t.start_byte..t.end_byte);
+        let detected = tokens::detect_inline_tokens(
+            &text,
+            self.workspace_root.as_deref(),
+            self.thread_directory.as_deref(),
+            active_trigger,
+        );
+        let pending: Vec<_> = detected
+            .into_iter()
+            .filter(|cand| {
+                !existing
+                    .iter()
+                    .any(|span| span.range() == cand.range && span.token().id() == cand.token.id())
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        self.syncing_tokens = true;
+        self.textarea.update(cx, |input, cx| {
+            for cand in pending {
+                let _ = input.replace_range_with_token(cand.range, cand.token, window, cx);
+            }
+            let clamped = cursor.min(input.value().len());
+            input.set_selected_range(clamped..clamped, cx);
+        });
+        self.syncing_tokens = false;
     }
 
     /// Replaces active theme tokens.
@@ -727,6 +820,7 @@ impl Composer {
             input.focus(window, cx);
         });
         self.on_draft_changed(cx);
+        self.sync_inline_tokens(window, cx);
     }
 
     /// Adds a file mention (`[name](path)`) at the end of the draft, with a space around it, and
@@ -791,6 +885,7 @@ impl Composer {
             input.set_value(next.text, window, cx);
         });
         self.on_draft_changed(cx);
+        self.sync_inline_tokens(window, cx);
     }
 
     /// Replaces the thread's recallable sent prompts.

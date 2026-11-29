@@ -951,8 +951,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_plain_click_on_a_link_still_opens_it_and_selects_nothing(cx: &mut TestAppContext) {
-        let (window, _, opened) =
-            open(cx, "See [main](file:///ws/src/main.rs) now", Body::Markdown);
+        let (window, _, opened) = open(
+            cx,
+            "See [main.rs](file:///ws/src/main.rs) now",
+            Body::Markdown,
+        );
         let on_link = x_after(cx, window, "See ") + 4.0;
         act(cx, window, |window, cx| {
             window.click_with_options(
@@ -974,7 +977,8 @@ mod tests {
             "See [plan](/Users/me/notes/plan.md:42) now",
             Body::Markdown,
         );
-        let on_link = x_after(cx, window, "See ") + 4.0;
+        // Descriptive link text renders prose first, followed by the clickable file chip.
+        let on_link = x_after(cx, window, "See plan ") + 4.0;
         act(cx, window, |window, cx| {
             window.click_with_options(
                 "probe",

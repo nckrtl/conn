@@ -43,6 +43,18 @@ done
 if [[ -n "$HELPER_BIN" ]]; then
   cp "$HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 fi
+BROWSER_PANEL_BIN=""
+for candidate in \
+  "$ROOT/target/$PROFILE/conn-browser-panel" \
+  "$ROOT/../../target/$PROFILE/conn-browser-panel"; do
+  if [[ -x "$candidate" ]]; then
+    BROWSER_PANEL_BIN="$candidate"
+    break
+  fi
+done
+if [[ -n "$BROWSER_PANEL_BIN" ]]; then
+  cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -91,6 +103,9 @@ IDENTITY="$(pick_signing_identity)"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP/Contents/MacOS/conn-app"
 if [[ -x "$APP/Contents/MacOS/conn-database-helper" ]]; then
   codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.database-helper" --timestamp=none "$APP/Contents/MacOS/conn-database-helper"
+fi
+if [[ -x "$APP/Contents/MacOS/conn-browser-panel" ]]; then
+  codesign --force --sign "$IDENTITY" --identifier "${BUNDLE_ID}.browser-panel" --timestamp=none "$APP/Contents/MacOS/conn-browser-panel"
 fi
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 

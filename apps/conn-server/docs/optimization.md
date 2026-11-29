@@ -57,3 +57,44 @@ cannot establish a small relative change in latency or build time.
 | conn-terminal | 4429 |
 | conn-vcs | 15181 |
 | conn-wire | 478 |
+
+## Ranked experiments
+
+1. **Main listener, conn-server.** A visit took 1.35 ms to acknowledge but
+   42.62 ms to reach both subscribers (medians). The main listener sets
+   keepalive, while managed ingress also disables Nagle. Test TCP_NODELAY on
+   the main listener. Roughly 40 ms of delivery latency is available to
+   investigate. The difference is an upper bound, not a measured saving.
+   Check throughput, CPU, and unchanged client event sequences.
+2. **Inherited Git environment, conn-vcs.** Of 1,593,386 allocations, 94,751
+   (5.95%) had unset_inherited_repository_env as the first server-owned
+   frame. It copies the whole process environment to find six selectors.
+   Test looking up the six names directly. Preserve non-Unicode values and
+   variables supplied explicitly by the caller.
+3. **JSON reads, conn-engine.** store::parse appeared as the first owned
+   frame for 107,051 allocations (6.72%). Profile individual SQLite reads
+   before changing one. The function constructs the returned JSON, so only
+   a subset of that total is removable. A change to projections carries
+   more parity risk than the first two experiments.
+4. **Stream envelope, conn-engine.** streams::event_item accounted for
+   23,419 allocations (1.47%). It owns the event before wrapping it in
+   json!. Test moving the owned event directly if related envelope sites
+   bring the expected gain above the stopping threshold.
+5. **Duplicated conversions.** A cross-crate scan for identical windows of
+   12 nonempty code lines found three overlapping windows in pull request
+   key conversion in conn-engine and conn-mcp. Also inspect the status
+   and session pairs in the Claude and Codex crates. The largest textual
+   overlap was between test capabilities in conn-provider and the real
+   Claude provider. Sharing that fixture could weaken independent tests.
+   No runtime savings have been demonstrated for these matches.
+
+A GNU perf sample of the ten-turn RPC workload recorded 130 samples.
+malloc had eight self samples and cfree had three. The allocation counts
+above come from DHAT on the full workload. Counts by first owned frame are
+disjoint and exclude stacks where DHAT did not resolve an application frame.
+
+Cargo bloat attributed 5,762,140 bytes to conn-engine and 5,156,760 to
+conn-server out of 22,659,287 bytes of musl executable text. Cargo llvm-lines
+on the conn-server library counted 3,177,966 lines of release IR. The largest
+specialization accounted for 5,627 lines (0.18%); it deserializes the thread
+shell. Neither number by itself establishes removable binary size.

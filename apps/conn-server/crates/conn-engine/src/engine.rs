@@ -60,7 +60,8 @@ pub struct EngineConfig {
     /// Defaults to the database's folder.
     pub home: Option<PathBuf>,
     /// The No project's folder. Default `<home>/scratch`. At open the No project moves here,
-    /// unless another project has this folder: then open fails.
+    /// unless another project has this folder: then open fails. Its existing threads keep the
+    /// folder they ran in (`place_scratch`).
     pub scratch: Option<PathBuf>,
     pub projects: Vec<ProjectConfig>,
     pub providers: Vec<Arc<dyn Provider>>,

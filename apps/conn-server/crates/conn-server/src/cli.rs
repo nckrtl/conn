@@ -58,7 +58,8 @@ an .mjs script run with node. Default: conn-sdk-host beside this binary, else
 sdk-host/index.mjs beside it (the release tarball), else the checkout's
 helpers/sdk-host/index.mjs.
 --scratch-dir (or $CONN_SCRATCH_DIR): the folder of threads without a project (No project).
-Default <state-dir>/scratch. The No project moves there at start; the server refuses to start
+Default <state-dir>/scratch. The No project moves there at start; its existing threads keep
+the folder they ran in, and only new threads use the new one. The server refuses to start
 when another project already uses that folder.
 CONN_SERVER_INERT=1 serves a rehearsal copy of a state folder: it imports and answers, but runs
 no agent (no providers, no run recovery, no scheduled tasks, no task followers or PR sweeps).

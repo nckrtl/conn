@@ -350,14 +350,43 @@ pub(crate) fn place_scratch(
         return Ok(None);
     };
     let id = current_id.unwrap_or_default();
-    let stored = project["workspaceRoot"].as_str().unwrap_or_default();
-    if normalize_workspace_root(stored) != normalize_workspace_root(root) {
+    let stored = project["workspaceRoot"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if normalize_workspace_root(&stored) != normalize_workspace_root(root) {
+        if !stored.is_empty() {
+            keep_scratch_threads_in(tx, &id, &stored)?;
+        }
         project["workspaceRoot"] = json!(root);
         project["updatedAt"] = json!(tx.now());
         tx.put_project(&project)?;
     }
     tx.set_scratch_project_id(&id)?;
     Ok(Some(id))
+}
+
+/// Before the No project's folder moves: each of its threads without a folder of its own ran
+/// in `old_root`, so it gets `old_root` as its folder, as a No project thread with its own
+/// folder has. Its turns, recovered runs, titles and terminals stay where its files and
+/// provider sessions are; only threads created after the move run in the new folder.
+fn keep_scratch_threads_in(tx: &mut Tx<'_>, project_id: &str, old_root: &str) -> ProjectResult<()> {
+    let now = tx.now().to_owned();
+    for thread_id in tx.project_thread_ids(project_id)? {
+        let Some(mut thread) = tx.thread(&thread_id)? else {
+            continue;
+        };
+        if !thread["worktreePath"].is_null() {
+            continue;
+        }
+        thread["worktreePath"] = json!(old_root);
+        thread["updatedAt"] = json!(now);
+        tx.append(
+            crate::store::Draft::new(&thread_id, "thread.metadata-updated", thread)
+                .payload_instance(),
+        )?;
+    }
+    Ok(())
 }
 
 /// `newProjectFolderName` in `packages/shared/src/path.ts`: an ASCII slug of at most 64.

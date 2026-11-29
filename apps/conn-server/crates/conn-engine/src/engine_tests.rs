@@ -7450,6 +7450,72 @@ async fn scratch_folder_moves_the_no_project() {
     }
 }
 
+/// `--scratch-dir` on a store with No project threads: a thread without a folder of its own,
+/// and its run the restart recovers, stay in the folder it started in; a thread created after
+/// the move runs in the new folder; removing the flag again moves neither.
+#[tokio::test(flavor = "current_thread")]
+async fn scratch_folder_keeps_existing_threads_in_their_folder() {
+    let db = TempDb::new("scratch-keep");
+    let old = db.0.join("home/scratch");
+    let moved = db.0.join("elsewhere");
+    let scratch = {
+        let engine = open_with_scratch(&db, None).unwrap();
+        let scratch = call(&engine, "projects.ensureScratch", json!({}))
+            .await
+            .unwrap();
+        let mut thread = create("t1", "c1");
+        thread["projectId"] = scratch["projectId"].clone();
+        dispatch(&engine, thread).await;
+        let mut stream = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut stream).await;
+        dispatch(&engine, message("t1", "c2", "hang")).await;
+        until_provider_turn(&mut stream).await;
+        settled_statuses(&db, "provider-turn.start").await;
+        scratch
+    };
+
+    // Restart with the flag while t1's turn runs: the recovered run stays in the old folder.
+    let engine = open_with_scratch(&db, Some(moved.clone())).unwrap();
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(p["runs"][1]["restartContinuationOfRunId"], "run:t1:1");
+    assert_eq!(p["thread"]["projectId"], scratch["projectId"]);
+    assert_eq!(p["thread"]["worktreePath"], json!(old.to_string_lossy()));
+    assert_eq!(p["thread"]["branch"], Value::Null);
+    let sessions = p["providerSessions"].as_array().unwrap();
+    assert!(!sessions.is_empty());
+    for session in sessions {
+        assert_eq!(session["cwd"], json!(old.to_string_lossy()), "{session}");
+    }
+
+    // A thread created after the move runs in the new folder.
+    call(&engine, "projects.ensureScratch", json!({}))
+        .await
+        .unwrap();
+    let mut thread = create("t2", "c3");
+    thread["projectId"] = scratch["projectId"].clone();
+    dispatch(&engine, thread).await;
+    dispatch(&engine, message("t2", "c4", "hi")).await;
+    let p = run_to_end(&engine, "t2", "run:t2:1").await;
+    assert_eq!(p["thread"]["worktreePath"], Value::Null);
+    assert_eq!(
+        p["providerSessions"][0]["cwd"],
+        json!(moved.to_string_lossy())
+    );
+    drop(engine);
+
+    // Without the flag again: t2 keeps the folder it was created in, t1 keeps its own.
+    let engine = open_with_scratch(&db, None).unwrap();
+    let rows = scratch_rows(&engine.shell_snapshot().await.unwrap());
+    assert_eq!(rows[0]["workspaceRoot"], json!(old.to_string_lossy()));
+    let t1 = projection(&engine, "t1").await;
+    assert_eq!(t1["thread"]["worktreePath"], json!(old.to_string_lossy()));
+    let t2 = projection(&engine, "t2").await;
+    assert_eq!(t2["thread"]["worktreePath"], json!(moved.to_string_lossy()));
+}
+
 /// A store from before the recorded id: the No project in the default folder moves too.
 #[tokio::test(flavor = "current_thread")]
 async fn scratch_folder_moves_an_unrecorded_no_project() {

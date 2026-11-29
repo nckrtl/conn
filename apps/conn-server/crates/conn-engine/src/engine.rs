@@ -496,13 +496,19 @@ impl SqliteEngine {
         let scratch_root = scratch.to_string_lossy().into_owned();
         let mut tx = store.tx()?;
         for project in &config.projects {
+            // A configured folder that is the scratch folder: a row there (deleted, or the No
+            // project) settles it, and `place_scratch` refuses another live one. Without a row
+            // it would become a second project on the No project's folder.
             if crate::projects::normalize_workspace_root(&project.workspace_root)
                 == crate::projects::normalize_workspace_root(&scratch_root)
             {
-                return Err(format!(
-                    "{} is both a project and the No project folder; choose another scratch folder",
-                    project.workspace_root
-                ));
+                if tx.project_by_root(&project.workspace_root)?.is_none() {
+                    return Err(format!(
+                        "{} is both a project and the No project folder; choose another scratch folder",
+                        project.workspace_root
+                    ));
+                }
+                continue;
             }
             tx.ensure_project(
                 &project_id(&project.workspace_root),

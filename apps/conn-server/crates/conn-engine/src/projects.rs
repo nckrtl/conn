@@ -297,7 +297,7 @@ fn bootstrap(tx: &mut Tx<'_>, title: &str, root: &str) -> ProjectResult<(String,
             false,
         ));
     }
-    let id = project_id(root);
+    let id = tx.free_project_id(&project_id(root), root)?;
     let project = new_project(&id, title, root, tx.now());
     tx.put_project(&project)?;
     Ok((id, true))

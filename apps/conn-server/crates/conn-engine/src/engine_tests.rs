@@ -1,7 +1,7 @@
 //! Engine tests: commands into a temp-file store, stream items out, and a restart.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -7321,6 +7321,14 @@ async fn clients_add_rename_and_remove_projects() {
 }
 
 fn open_with_scratch(db: &TempDb, scratch: Option<PathBuf>) -> Result<SqliteEngine, String> {
+    open_with_scratch_and(db, scratch, &[])
+}
+
+fn open_with_scratch_and(
+    db: &TempDb,
+    scratch: Option<PathBuf>,
+    extra: &[&Path],
+) -> Result<SqliteEngine, String> {
     let mut config = EngineConfig::new(db.path());
     config.home = Some(db.0.join("home"));
     config.scratch = scratch;
@@ -7328,6 +7336,12 @@ fn open_with_scratch(db: &TempDb, scratch: Option<PathBuf>) -> Result<SqliteEngi
         title: "Project".into(),
         workspace_root: ROOT.into(),
     }];
+    for root in extra {
+        config.projects.push(ProjectConfig {
+            title: "Extra".into(),
+            workspace_root: root.to_string_lossy().into_owned(),
+        });
+    }
     config.providers = vec![Arc::new(FakeProvider::new("claudeAgent"))];
     SqliteEngine::open(config)
 }
@@ -7401,12 +7415,39 @@ async fn scratch_folder_moves_the_no_project() {
         .unwrap();
     assert!(refused.contains("No project folder"), "{refused}");
 
-    // Back to the default: the same project returns to `<home>/scratch`.
-    let engine = open_with_scratch(&db, None).unwrap();
-    let rows = scratch_rows(&engine.shell_snapshot().await.unwrap());
+    // The old folder as a project of its own: a new id, so the No project's row stays.
+    let engine = open_with_scratch_and(&db, Some(moved.clone()), &[old.as_path()]).unwrap();
+    let snapshot = engine.shell_snapshot().await.unwrap();
+    let rows = scratch_rows(&snapshot);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["id"], scratch["projectId"]);
-    assert_eq!(rows[0]["workspaceRoot"], json!(old.to_string_lossy()));
+    assert_eq!(rows[0]["workspaceRoot"], json!(moved.to_string_lossy()));
+    let extra = snapshot["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["workspaceRoot"] == json!(old.to_string_lossy()))
+        .unwrap()
+        .clone();
+    assert_ne!(extra["id"], scratch["projectId"]);
+    let call_delete = call(
+        &engine,
+        "projects.mutate",
+        json!({"type": "project.delete", "commandId": "del-extra", "projectId": extra["id"]}),
+    )
+    .await;
+    assert!(call_delete.is_ok(), "{call_delete:?}");
+    drop(engine);
+
+    // Back to the default, which a deleted configured project names: the same No project
+    // returns to `<home>/scratch`, then and after another restart.
+    for _ in 0..2 {
+        let engine = open_with_scratch_and(&db, None, &[old.as_path()]).unwrap();
+        let rows = scratch_rows(&engine.shell_snapshot().await.unwrap());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["id"], scratch["projectId"]);
+        assert_eq!(rows[0]["workspaceRoot"], json!(old.to_string_lossy()));
+    }
 }
 
 /// A store from before the recorded id: the No project in the default folder moves too.

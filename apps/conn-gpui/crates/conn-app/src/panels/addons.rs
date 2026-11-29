@@ -725,6 +725,14 @@ pub(crate) fn addon_from_orbit_panel(
         })
         .collect();
 
+    let capabilities: Vec<String> = descriptor
+        .capabilities
+        .iter()
+        .filter(|cap| cap.trim() == super::web_bridge::CAPABILITY_ORBIT_GATEWAY)
+        .map(|_| super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned())
+        .take(1)
+        .collect();
+
     Ok(PanelAddon {
         manifest: PanelAddonManifest {
             id: id.to_owned(),
@@ -736,7 +744,7 @@ pub(crate) fn addon_from_orbit_panel(
             preview_url,
             orbit_project,
             dev_url: None,
-            capabilities: Vec::new(),
+            capabilities,
             tools,
         },
         root_dir: None,
@@ -780,6 +788,7 @@ pub(crate) fn merge_addons(
                 orbit_project: None,
                 needs_project: false,
                 platforms: Vec::new(),
+                capabilities: vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()],
                 tools: Vec::new(),
             });
         }
@@ -1464,6 +1473,7 @@ mod tests {
                 orbit_project: Some("orbit-panel".to_owned()),
                 needs_project: false,
                 platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
+                capabilities: Vec::new(),
                 tools: vec![conn_desktop::orbit::OrbitPanelTool {
                     name: "orbit_navigate".to_owned(),
                     description: "Navigate Orbit".to_owned(),
@@ -1479,6 +1489,7 @@ mod tests {
                 orbit_project: None,
                 needs_project: false,
                 platforms: vec![OrbitPanelPlatform::Mobile],
+                capabilities: Vec::new(),
                 tools: Vec::new(),
             },
             OrbitPanelDescriptor {
@@ -1490,6 +1501,7 @@ mod tests {
                 orbit_project: None,
                 needs_project: false,
                 platforms: Vec::new(),
+                capabilities: Vec::new(),
                 tools: Vec::new(),
             },
         ];

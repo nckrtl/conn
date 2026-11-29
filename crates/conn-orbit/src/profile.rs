@@ -1960,6 +1960,7 @@ mod tests {
                     orbit_project: Some("orbit-panel".to_owned()),
                     needs_project: false,
                     platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
+                    capabilities: Vec::new(),
                     tools: Vec::new(),
                 },
             )

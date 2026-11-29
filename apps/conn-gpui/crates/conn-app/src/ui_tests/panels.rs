@@ -1649,6 +1649,7 @@ fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut 
         orbit_project: Some("orbit-panel".to_owned()),
         needs_project: false,
         platforms: Vec::new(),
+        capabilities: Vec::new(),
         tools: vec![conn_desktop::orbit::OrbitPanelTool {
             name: "orbit_navigate".to_owned(),
             description: "Navigate Orbit to a route".to_owned(),

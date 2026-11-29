@@ -915,6 +915,8 @@ mod tests {
                 needs_project: false,
                 entry: None,
                 url: Some("https://orbit-panel.test".to_owned()),
+                preview_url: None,
+                orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned(), "api.send".to_owned()],
                 tools: Vec::new(),

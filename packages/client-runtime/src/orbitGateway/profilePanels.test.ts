@@ -24,6 +24,7 @@ describe("profileDocument panels section", () => {
           icon: "orbit",
           needsProject: false,
           platforms: ["desktop", "mobile"],
+          capabilities: ["orbit.gateway", "api.send", "orbit.gateway"],
           tools: [
             {
               name: "orbit_navigate",
@@ -86,6 +87,7 @@ describe("profileDocument panels section", () => {
     ]);
     expect(parsed?.items[0]?.orbitProject).toBe("orbit-panel");
     expect(parsed?.items[0]?.previewUrl).toBe("https://feat-ui.orbit-panel.test");
+    expect(parsed?.items[0]?.capabilities).toEqual(["orbit.gateway"]);
     expect(effectivePanelUrl(parsed!.items[0]!)).toBe("https://feat-ui.orbit-panel.test");
     expect(effectivePanelUrl(parsed!.items[3]!)).toBe("https://universal.orbit");
   });

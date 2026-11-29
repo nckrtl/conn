@@ -127,10 +127,18 @@ pub(crate) struct OrbitSyncState {
 
 impl Default for OrbitSyncState {
     fn default() -> Self {
-        let snapshot = OrbitSyncSnapshot::default_path()
-            .map(|p| OrbitSyncSnapshot::load_from(&p))
-            .unwrap_or_default();
-        let sessions = OrbitSessionStore::load_default();
+        let snapshot = if cfg!(test) {
+            OrbitSyncSnapshot::default()
+        } else {
+            OrbitSyncSnapshot::default_path()
+                .map(|p| OrbitSyncSnapshot::load_from(&p))
+                .unwrap_or_default()
+        };
+        let sessions = if cfg!(test) {
+            OrbitSessionStore::default()
+        } else {
+            OrbitSessionStore::load_default()
+        };
         let workspaces = snapshot.workspaces.clone();
         let profile_panels = snapshot.panels.clone();
         let mut custom_themes = Vec::new();
@@ -238,6 +246,9 @@ impl OrbitSyncState {
 
     /// Persists the local profile sync snapshot to disk if a config path is available.
     pub(crate) fn persist_snapshot(&self) {
+        if cfg!(test) {
+            return;
+        }
         if let Some(path) = OrbitSyncSnapshot::default_path()
             && let Err(err) = self.snapshot.save_to(&path)
         {
@@ -247,6 +258,9 @@ impl OrbitSyncState {
 
     /// Persists the local Orbit Node/Instance bearer session cache to disk (`0600`).
     pub(crate) fn persist_sessions(&self) {
+        if cfg!(test) {
+            return;
+        }
         if let Err(err) = self.sessions.save_default() {
             eprintln!("orbit sync: failed to save sessions: {err}");
         }

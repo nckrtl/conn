@@ -60,6 +60,8 @@ pub struct OrbitPanelDescriptor {
     pub needs_project: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platforms: Vec<OrbitPanelPlatform>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     #[serde(default)]
     pub tools: Vec<OrbitPanelTool>,
 }
@@ -232,6 +234,23 @@ fn decode_platforms(value: Option<&Value>) -> Vec<OrbitPanelPlatform> {
     out
 }
 
+fn decode_capabilities(value: Option<&Value>) -> Vec<String> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let cap = raw.trim();
+        if !cap.is_empty() && !out.iter().any(|existing| existing == cap) {
+            out.push(cap.to_owned());
+        }
+    }
+    out
+}
+
 pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
     let obj = value.as_object()?;
     let id = optional_text(obj.get("id"))?;
@@ -246,6 +265,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let platforms = decode_platforms(obj.get("platforms"));
+    let capabilities = decode_capabilities(obj.get("capabilities"));
     let tools = obj
         .get("tools")
         .and_then(Value::as_array)
@@ -261,6 +281,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         orbit_project,
         needs_project,
         platforms,
+        capabilities,
         tools,
     })
 }
@@ -328,6 +349,21 @@ pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {
                     .collect(),
             ),
         );
+    }
+    if !panel.capabilities.is_empty() {
+        let mut deduped = Vec::new();
+        for cap in &panel.capabilities {
+            let trimmed = cap.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+                deduped.push(trimmed.to_owned());
+            }
+        }
+        if !deduped.is_empty() {
+            obj.insert(
+                "capabilities".to_owned(),
+                Value::Array(deduped.into_iter().map(Value::String).collect()),
+            );
+        }
     }
     if !panel.tools.is_empty() {
         let tools: Vec<Value> = panel

@@ -48,6 +48,7 @@ export interface ProfilePanelEntry {
   readonly icon?: string | null;
   readonly needsProject?: boolean;
   readonly platforms?: readonly ProfilePanelPlatform[];
+  readonly capabilities?: readonly string[];
   readonly tools?: readonly ProfilePanelTool[];
 }
 
@@ -250,6 +251,14 @@ function parseProfilePanelEntry(value: unknown): ProfilePanelEntry | null {
       }
     }
   }
+  const capabilities: string[] = [];
+  if (Array.isArray(value.capabilities)) {
+    for (const rawCap of value.capabilities) {
+      if (rawCap === "orbit.gateway" && !capabilities.includes(rawCap)) {
+        capabilities.push(rawCap);
+      }
+    }
+  }
   const tools: ProfilePanelTool[] = [];
   if (Array.isArray(value.tools)) {
     const seenToolNames = new Set<string>();
@@ -271,6 +280,7 @@ function parseProfilePanelEntry(value: unknown): ProfilePanelEntry | null {
     ...(icon !== null ? { icon } : {}),
     needsProject,
     ...(platforms.length > 0 ? { platforms } : {}),
+    ...(capabilities.length > 0 ? { capabilities } : {}),
     ...(tools.length > 0 ? { tools } : {}),
   };
 }
@@ -308,6 +318,7 @@ export function panelsForPlatform(
 ): readonly ProfilePanelEntry[] {
   if (!section) return [];
   return section.items.filter(
-    (panel) => !panel.platforms || panel.platforms.length === 0 || panel.platforms.includes(platform),
+    (panel) =>
+      !panel.platforms || panel.platforms.length === 0 || panel.platforms.includes(platform),
   );
 }

@@ -76,7 +76,7 @@ fi
 
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
-DEV_APP_BUNDLE="$ROOT/target/dx/conn-app/debug/macos/Conn.app"
+DEV_APP_BUNDLE="$ROOT/target/dx/conn-app/debug/macos/ConnApp.app"
 DEV_ENTITLEMENTS="${CONN_DEV_ENTITLEMENTS:-$ROOT/scripts/dev-entitlements.plist}"
 
 pick_signing_identity() {
@@ -99,7 +99,9 @@ SIGN_IDENTITY="$(pick_signing_identity)"
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   # Vault Mac is App-Sandboxed and verifies the parent's code signature on disk, so in live mode
   # place the signed dev bundle in `/Applications` (matching `scripts/bundle-app.sh --install`)
-  # and point `dx`'s `Conn.app` staging path at it.
+  # and point `dx`'s `ConnApp.app` staging path at it. dx names the bundle after the binary
+  # (`conn-app` -> `ConnApp`); the installed copy is `Conn.app` and the codesign wrapper
+  # names it Conn.
   if [[ "$SANDBOX" == "0" ]]; then
     INSTALL_APP="${CONN_DEV_APP_INSTALL_PATH:-/Applications/Conn.app}"
     # Never build into another app that holds the name (the Electron Conn was `Conn.app`).
@@ -130,6 +132,7 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   rm -f "$DEV_APP_BUNDLE/index.html"
   export CONN_DX_SIGN_BUNDLE="$DEV_APP_BUNDLE"
   export CONN_DX_ICON="$ROOT/icons/Conn.icns"
+  export CONN_DX_APP_NAME="Conn"
   export CONN_DX_SIGN_IDENTITY="$SIGN_IDENTITY"
   export CONN_DX_BUNDLE_ID="$BUNDLE_ID"
   export PATH="$ROOT/scripts/dx-codesign:$PATH"

@@ -60,6 +60,12 @@ describe("conn-panel.json", () => {
     [{ ...base, needsProject: "yes" }, "needsProject must be a boolean"],
     [{ ...base, capabilities: "api.send" }, "capabilities must be an array of strings"],
     [{ ...base, tools: {} }, "tools must be an array"],
+    [{ ...base, icon: 1 }, "icon must be a string or null"],
+    [{ ...base, needsProject: null }, "needsProject must be a boolean"],
+    [
+      { id: "x", name: "x", icon: null, entry: null, url: null, previewUrl: null, devUrl: null },
+      "declare at least one of entry",
+    ],
     [{ ...base, tools: [{ description: "d" }] }, "tools[0].name must be a string"],
     [{ ...base, tools: [{ name: "t", description: 1 }] }, "tools[0].description must be a string"],
   ])("rejects what Conn rejects: %j", (manifest, message) => {
@@ -76,6 +82,9 @@ describe("conn-panel.json", () => {
     [{ id: "x", name: "x", previewUrl: "http://127.0.0.1:4000" }],
     [{ ...base, entry: "./dist//index.html", orbitProject: "orbit-panel", unknownField: 1 }],
     [{ ...base, tools: [{ name: "any name Conn accepts" }] }],
+    // serde reads `null` as `None` for the six `Option<String>` fields.
+    [{ ...base, icon: null, url: null, previewUrl: null, orbitProject: null, devUrl: null }],
+    [{ id: "x", name: "x", entry: null, devUrl: "http://127.0.0.1:5190" }],
   ])("accepts what Conn accepts: %j", (manifest) => {
     expect(validateManifest(manifest)).toEqual([]);
   });

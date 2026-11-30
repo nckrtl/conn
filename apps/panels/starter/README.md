@@ -124,9 +124,10 @@ when the user changes theme.
    cd ../my-panel && bun add ./vendor/hardimpactdev-conn-panel-ui-<version>.tgz
    ```
 
-   Commit `vendor/` and the updated `bun.lock`. For quick local iteration, `bun add
-   ../conn-panel-ui` links the folder instead, but that lockfile only works where the folder
-   exists.
+   `bun add` records the tarball in both `package.json` and `bun.lock`. Commit all three together
+   (`package.json`, `bun.lock` and `vendor/`): a frozen install fails if either file is missing the
+   dependency or the tarball is absent. For quick local iteration, `bun add ../conn-panel-ui`
+   links the folder instead, but then the lockfile only works where that folder exists.
 
 3. Import its stylesheet after `src/index.css`, and its components, as its README describes.
 4. Keep `connectConnPanel` in `src/main.tsx`. It writes Conn's theme into the token variables
@@ -149,8 +150,13 @@ CONN_WEB_PANEL_STARTER_PANEL_URL=http://127.0.0.1:5190 <start Conn>
 ```
 
 The variable is `CONN_WEB_PANEL_<ID>_URL`, with the id upper-cased and `-` turned into `_`; the
-generator prints the exact name. Conn reads it at startup. You can instead set `devUrl` in
-`src/panel.ts` (a loopback `http://` URL or a `*.test` host), but then remove it before you ship.
+generator prints the exact name. Conn reads it at startup.
+
+You can instead set `devUrl` in `src/panel.ts` (a loopback `http://` URL or a `*.test` host).
+`devUrl` is part of the manifest, so run `bun run manifest` after adding it and again after
+removing it before you ship. Conn reads `conn-panel.json`, not `src/panel.ts`, and `bun run build`
+and the tests fail while the two differ.
+
 Vite's hot-reload socket uses the same loopback origin, so component edits update in place inside
 Conn. Edits to `src/panel.ts` reload the page, and Conn pushes theme and context again after each
 load, so the panel keeps its appearance and thread.

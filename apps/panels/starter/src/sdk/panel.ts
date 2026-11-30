@@ -52,10 +52,12 @@ export interface PanelDefinition<Tools extends Record<string, AnyTool>> {
 export type ToolInput<T> =
   T extends ToolDefinition<infer S, JsonValue | void> ? InferShapeInput<S> : never;
 /** `void` handlers resolve to `null`, the same value an agent receives. */
+/**
+ * What the UI and agents receive. A top-level `undefined` (or `void`) arrives as `null`, also
+ * inside a union such as `Note | undefined`, because that is what `toJsonResult` returns.
+ */
 export type ToolResult<T> = T extends { handler: (...args: never[]) => infer R }
-  ? Awaited<R> extends void
-    ? null
-    : Awaited<R>
+  ? Exclude<Awaited<R>, undefined | void> | (undefined extends Awaited<R> ? null : never)
   : never;
 
 export interface ConnPanelManifestTool {
@@ -129,10 +131,15 @@ export function toJsonResult(value: unknown, tool: string): JsonValue {
     seen.add(current);
     try {
       if (Array.isArray(current)) {
-        return current.map((item, index) => {
-          if (item === undefined) throw new ToolResultError(`${path}[${index}] is undefined`);
-          return walk(item, `${path}[${index}]`);
-        });
+        // `map` skips holes, which JSON would turn into `null`; check every index instead.
+        const items: JsonValue[] = [];
+        for (let index = 0; index < current.length; index++) {
+          if (!Object.hasOwn(current, index) || current[index] === undefined) {
+            throw new ToolResultError(`${path}[${index}] is undefined or an empty slot`);
+          }
+          items.push(walk(current[index], `${path}[${index}]`));
+        }
+        return items;
       }
       const proto = Object.getPrototypeOf(current);
       if (proto !== Object.prototype && proto !== null) {
@@ -141,7 +148,14 @@ export function toJsonResult(value: unknown, tool: string): JsonValue {
       }
       const out: Record<string, JsonValue> = {};
       for (const [key, item] of Object.entries(current)) {
-        if (item !== undefined) out[key] = walk(item, `${path}.${key}`);
+        if (item === undefined) continue;
+        // Plain assignment of an own `__proto__` key would set the prototype instead.
+        Object.defineProperty(out, key, {
+          value: walk(item, `${path}.${key}`),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out;
     } finally {
@@ -220,6 +234,8 @@ function entryProblem(entry: string): string | null {
 }
 
 const optionalString = (value: unknown) => value === undefined || typeof value === "string";
+// The six `Option<String>` fields of `PanelAddonManifest`: serde reads JSON `null` as `None`.
+const OPTION_STRING_FIELDS = ["icon", "entry", "url", "previewUrl", "orbitProject", "devUrl"];
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
 /**
@@ -239,8 +255,10 @@ export function validateManifest(value: unknown): string[] {
   if (typeof manifest.name !== "string" || manifest.name.trim() === "") {
     problems.push("name must be a non-empty string");
   }
-  for (const key of ["icon", "entry", "url", "previewUrl", "orbitProject", "devUrl"]) {
-    if (!optionalString(manifest[key])) problems.push(`${key} must be a string`);
+  for (const key of OPTION_STRING_FIELDS) {
+    if (manifest[key] !== null && !optionalString(manifest[key])) {
+      problems.push(`${key} must be a string or null`);
+    }
   }
   if (manifest.needsProject !== undefined && typeof manifest.needsProject !== "boolean") {
     problems.push("needsProject must be a boolean");

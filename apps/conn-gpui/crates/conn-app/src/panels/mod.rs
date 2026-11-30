@@ -115,6 +115,8 @@ mod pull_request;
 mod tasks;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::demo as terminal_demo;
+#[cfg(feature = "panel-api")]
+mod nodes_relay;
 pub(crate) mod terminal_drawer;
 mod web_bridge;
 pub(crate) mod web_panel;

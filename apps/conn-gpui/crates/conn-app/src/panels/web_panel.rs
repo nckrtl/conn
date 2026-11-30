@@ -196,6 +196,7 @@ impl WebPanelConfig {
             Some(external) => self.effective_capabilities(external),
         };
         WebBridgeConfig {
+            orbit_panel: self.id == "orbit",
             static_roots,
             capabilities,
             allowed_origins: self.remote_bridge_origin().into_iter().collect(),
@@ -558,6 +559,14 @@ impl WebPanelHost {
             surface
         });
         let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
+            #[cfg(feature = "panel-api")]
+            if let Some(nodes) = this.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
+                match event {
+                    SurfaceEvent::UserInput => nodes.user_input(),
+                    SurfaceEvent::PageLoaded { .. } => nodes.revoke("Panel navigated"),
+                    _ => {}
+                }
+            }
             if let SurfaceEvent::PageLoaded { url } = event {
                 this.page_loaded = true;
                 this.push_bridge(url, cx);
@@ -593,6 +602,10 @@ impl WebPanelHost {
     pub(crate) fn set_context(&mut self, context: WebPanelContext, cx: &mut Context<'_, Self>) {
         if self.context == context {
             return;
+        }
+        #[cfg(feature = "panel-api")]
+        if let Some(nodes) = self.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
+            nodes.revoke("Panel context changed");
         }
         self.context = context;
         if self.page_loaded {

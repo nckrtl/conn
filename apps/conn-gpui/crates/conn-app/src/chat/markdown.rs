@@ -1403,8 +1403,8 @@ pub(crate) struct FileLink {
 /// Whether a link's destination or inline-code text was written as a relative path: not `/…`,
 /// `~/…` or a `file:` URL.
 fn written_relative(raw: &str) -> bool {
-    let raw = raw.trim();
-    let raw = raw.strip_prefix('<').unwrap_or(raw);
+    let raw = percent_decode(raw.trim());
+    let raw = raw.strip_prefix('<').unwrap_or(&raw);
     !(raw.starts_with('/')
         || raw.starts_with('~')
         || raw
@@ -3549,7 +3549,8 @@ mod tests {
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
         let spans = paragraph_spans(
             "[a](/Users/me/scratch/review-astra.md) [b](/srv/notes/plan.md:42) \
-             [c](docs/a.md) [d](file:///Users/me/scratch/x.rs) [web](https://a.test/x.md)",
+             [c](docs/a.md) [d](file:///Users/me/scratch/x.rs) [web](https://a.test/x.md) \
+             [e](%2FUsers%2Fme%2Fscratch%2Fe.md)",
         );
         let StyledFlow { targets, .. } = build_styled_text_with_targets(
             &spans,
@@ -3582,6 +3583,7 @@ mod tests {
                 file("docs/a.md", None, true),
                 file("x.rs", None, false),
                 ClickTarget::Url("https://a.test/x.md".to_owned()),
+                file("e.md", None, false),
             ]
         );
     }

@@ -462,3 +462,161 @@ fn the_context_meter_popover_closes_when_the_pointer_leaves(cx: &mut TestAppCont
     settle(cx);
     assert!(open(cx), "a clicked popover stays open");
 }
+
+/// An Orbit Instance nobody linked yet, awake, as the Gateway lists it.
+fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
+    use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    OrbitServerTarget {
+        server_id: server_id.to_owned(),
+        label: server_id.to_owned(),
+        url: format!("https://{server_id}.example.test"),
+        server_version: None,
+        registered_by: None,
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Instance {
+            instance_id: 42,
+            instance_name: "issue-verification".to_owned(),
+            project_id: Some(7),
+            project_name: Some("dlf-leden".to_owned()),
+            project_slug: Some("dlf-leden".to_owned()),
+            node_name: Some("beast".to_owned()),
+            instance_url: None,
+            power_state: None,
+        },
+    }
+}
+
+/// A linked connection that never answers: the test reports its status itself.
+fn silent_config() -> conn_client::ServerConfig {
+    conn_client::ServerConfig {
+        http_base_url: url::Url::parse("http://127.0.0.1:9").unwrap(),
+        credential: conn_client::Credential::Bearer("test-token".to_owned()),
+    }
+}
+
+/// Mounts the kitchen sink with `thread-selected` open and one unlinked Instance in the fleet,
+/// then opens its subagent `thread-child` from the parent.
+fn click_unlinked_subagent(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnApp> {
+    let (_window, app) = mount_app(cx);
+    // The linked connection runs on the client's own thread.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unlinked_instance("env-dlf")],
+                None,
+            ));
+            app.open_remote_child("env-dlf", "thread-child", cx);
+        });
+    });
+    app
+}
+
+fn chat_notice(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+) -> Option<String> {
+    cx.read(|cx| {
+        app.read(cx)
+            .chat_for_test()
+            .read(cx)
+            .notice_for_test()
+            .map(str::to_owned)
+    })
+}
+
+fn chat_error(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+) -> Option<String> {
+    cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
+}
+
+#[gpui_kit::test]
+fn a_subagent_on_an_unlinked_instance_links_it_through_orbit_and_opens_once_it_connects(
+    cx: &mut TestAppContext,
+) {
+    let app = click_unlinked_subagent(cx);
+    // The click switches the Instance on, as Settings › Connections does, and waits for it.
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.linked_instance_settings_for_test(),
+            vec!["env-dlf".to_owned()]
+        );
+        assert_eq!(
+            app.pending_child_for_test(),
+            Some(("env-dlf".to_owned(), "thread-child".to_owned()))
+        );
+        assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+    });
+    let notice = chat_notice(cx, &app).unwrap_or_default();
+    assert!(notice.starts_with("Connecting to "), "notice: {notice}");
+    assert_eq!(chat_error(cx, &app), None);
+
+    // Orbit paired it: once it connects, the subagent opens on it.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_linked_for_test("env-dlf", silent_config(), cx);
+            app.set_linked_status_for_test("env-dlf", conn_client::ConnectionStatus::Connected, cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected_thread_for_test(), Some("thread-child"));
+        assert_eq!(
+            app.thread_environment_for_test("thread-child").as_deref(),
+            Some("env-dlf")
+        );
+        assert_eq!(app.pending_child_for_test(), None);
+    });
+    assert_eq!(chat_notice(cx, &app), None);
+    assert_eq!(chat_error(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn a_waiting_subagent_does_not_open_after_the_user_moved_to_another_thread(
+    cx: &mut TestAppContext,
+) {
+    let app = click_unlinked_subagent(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-pinned", cx);
+            app.connect_linked_for_test("env-dlf", silent_config(), cx);
+            app.set_linked_status_for_test("env-dlf", conn_client::ConnectionStatus::Connected, cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected_thread_for_test(), Some("thread-pinned"));
+        assert_eq!(app.pending_child_for_test(), None);
+    });
+    assert_eq!(chat_notice(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn a_subagent_on_a_machine_orbit_does_not_list_says_so(cx: &mut TestAppContext) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.open_remote_child("env-gone", "thread-child", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.pending_child_for_test(), None);
+        assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+        assert!(app.linked_instance_settings_for_test().is_empty());
+    });
+    let error = chat_error(cx, &app).unwrap_or_default();
+    assert!(
+        error.contains("Orbit doesn’t list env-gone"),
+        "error: {error}"
+    );
+    assert_eq!(chat_notice(cx, &app), None);
+}

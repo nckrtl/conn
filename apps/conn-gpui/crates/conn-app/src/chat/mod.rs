@@ -321,6 +321,8 @@ pub(crate) struct ChatView {
     connected: bool,
     draft: Option<DraftViewInfo>,
     error_banner: Option<String>,
+    /// A neutral progress line above the composer (`set_notice`); an error banner hides it.
+    notice_banner: Option<String>,
     /// The live provider catalog the status banner reads.
     server_config: std::sync::Arc<conn_state::providers::ServerConfigState>,
     /// Scopes banner dismissals to one environment.
@@ -626,6 +628,7 @@ impl ChatView {
             connected: false,
             draft: None,
             error_banner: None,
+            notice_banner: None,
             server_config: std::sync::Arc::default(),
             environment_key: None,
             dismissed_provider_banners: HashSet::new(),
@@ -939,6 +942,15 @@ impl ChatView {
     pub(crate) fn set_error(&mut self, error: Option<String>, cx: &mut Context<'_, Self>) {
         if self.error_banner != error {
             self.error_banner = error;
+            cx.notify();
+        }
+    }
+
+    /// Displays (or clears) a neutral progress line directly above the composer, such as
+    /// "Connecting to …". An error banner takes its place while one shows.
+    pub(crate) fn set_notice(&mut self, notice: Option<String>, cx: &mut Context<'_, Self>) {
+        if self.notice_banner != notice {
+            self.notice_banner = notice;
             cx.notify();
         }
     }

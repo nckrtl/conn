@@ -10,17 +10,22 @@
 //!   name the owner's own config ([`KEPT`]);
 //! - fixed settings go in through `GIT_CONFIG_COUNT`, which is command scope: it outranks
 //!   every config file and reaches the git processes git starts itself;
-//! - [`overrides`] reads `git config --list --show-scope -z` and turns each dangerous key
-//!   into a neutral one. A key the repository sets is put back to the owner's
-//!   (`system`/`global`) values, so the owner's SSH command, credential helper and signing
-//!   program keep working. In [`Trust::Background`], drivers and config hooks are off at every
-//!   scope.
+//! - for a background run, [`overrides`] reads `git config --list --show-scope -z` and turns
+//!   each dangerous key into a neutral one. A program key the repository sets is put back to
+//!   the owner's (`system`/`global`) values, so the owner's SSH command and credential helper
+//!   keep working; drivers and config hooks are off at every scope.
 //!
 //! [`Trust::User`] is for what the user asks for by name (a commit, a new worktree, a branch
-//! switch, a pull, a push): hooks, signing and the owner's filters (Git LFS) work as in a
-//! terminal; only the repository's own program keys are neutral.
+//! switch, a pull, a push, a checkpoint rollback). Clicking is the same consent as typing the
+//! command, so the run reads every config as a terminal would, the repository's own included
+//! (a per-repository SSH command, credential helper, signing program, `git lfs install
+//! --local`). It gets only the scrub and [`COMMON`].
 
-use std::{ffi::OsStr, process::Command};
+use std::{
+    ffi::{OsStr, OsString},
+    process::Command,
+    sync::OnceLock,
+};
 
 /// Who a `git` run is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +34,7 @@ pub enum Trust {
     /// fetches or prompts.
     #[default]
     Background,
-    /// An action the user asked for: hooks, signing and the owner's filters stay on.
+    /// An action the user asked for: config, hooks, signing and filters as in a terminal.
     User,
 }
 
@@ -60,30 +65,37 @@ pub fn drops(name: &OsStr) -> bool {
         && !KEPT.contains(&name)
 }
 
-/// Drops the inherited `GIT_*` variables that [`drops`] names.
+/// Drops the inherited `GIT_*` variables that [`drops`] names. The server never changes its
+/// own environment, so the names are read once, not on every spawn.
 pub fn scrub_inherited_env(command: &mut Command) {
-    for (name, _) in std::env::vars_os() {
-        if drops(&name) {
-            command.env_remove(name);
-        }
+    static DROPPED: OnceLock<Vec<OsString>> = OnceLock::new();
+    let dropped = DROPPED.get_or_init(|| {
+        std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| drops(name))
+            .collect()
+    });
+    for name in dropped {
+        command.env_remove(name);
     }
 }
 
-/// Settings for every run.
-const COMMON: &[(&str, &str)] = &[
+/// Settings for every run: a bare repository opens only when named, the fsmonitor daemon
+/// (a program a repository names) never starts, and checkouts refuse paths that alias `.git`.
+pub const COMMON: &[(&str, &str)] = &[
     ("safe.bareRepository", "explicit"),
     ("core.fsmonitor", "false"),
     ("core.protectNTFS", "true"),
     ("core.protectHFS", "true"),
+];
+
+/// Settings for [`Trust::Background`]. `/dev/null` literally: Git for Windows refuses `nul`.
+const BACKGROUND: &[(&str, &str)] = &[
     ("core.pager", "cat"),
     ("gc.auto", "0"),
     ("maintenance.auto", "false"),
     ("protocol.ext.allow", "never"),
     ("protocol.fd.allow", "never"),
-];
-
-/// Settings for [`Trust::Background`]. `/dev/null` literally: Git for Windows refuses `nul`.
-const BACKGROUND: &[(&str, &str)] = &[
     ("core.hooksPath", "/dev/null"),
     ("core.alternateRefsCommand", "true"),
     ("log.showSignature", "false"),
@@ -98,16 +110,14 @@ const BACKGROUND: &[(&str, &str)] = &[
 /// A background run that needs no network: no transport at all.
 const OFFLINE: &[(&str, &str)] = &[("protocol.allow", "never")];
 
-/// Variables for every run.
-const COMMON_ENV: &[(&str, &str)] = &[
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_EDITOR", ":"),
-    ("GIT_SEQUENCE_EDITOR", ":"),
-];
+/// Variables for every run: no terminal prompt hangs the run.
+const COMMON_ENV: &[(&str, &str)] = &[("GIT_TERMINAL_PROMPT", "0")];
 
 /// Variables for [`Trust::Background`]: a partial clone never fetches a missing object (Git
-/// 2.44 and later), and nothing asks for a password.
+/// 2.44 and later), and nothing asks for a password or opens an editor.
 const BACKGROUND_ENV: &[(&str, &str)] = &[
+    ("GIT_EDITOR", ":"),
+    ("GIT_SEQUENCE_EDITOR", ":"),
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ASKPASS", ""),
     ("SSH_ASKPASS", ""),
@@ -139,15 +149,12 @@ pub fn is_network<S: AsRef<OsStr>>(args: &[S]) -> bool {
     }
 }
 
-/// Whether the run needs [`overrides`] first. A background run of a command that reads only
-/// refs, objects or config starts no program the repository names, so it skips the listing.
+/// Whether the run needs [`overrides`] first: background runs only. One that reads only refs,
+/// objects or config starts no program the repository names, so it skips the listing.
 pub fn needs_listing<S: AsRef<OsStr>>(args: &[S], trust: Trust) -> bool {
     let (sub, verb) = subcommand(args);
-    if matches!(sub, None | Some("clone" | "init" | "config" | "version")) {
+    if trust == Trust::User || matches!(sub, None | Some("clone" | "init" | "config" | "version")) {
         return false;
-    }
-    if trust == Trust::User {
-        return true;
     }
     let inert = match sub {
         Some(
@@ -206,8 +213,7 @@ pub fn submodule_flag<S: AsRef<OsStr>>(args: &[S], trust: Trust) -> Option<Strin
     (!chosen).then(|| "--ignore-submodules=dirty".to_owned())
 }
 
-/// The settings and variables for one run, before [`overrides`].
-/// Settings (`key`, `value`) and variables for one run.
+/// Settings (`key`, `value`) and variables for one run, before [`overrides`].
 pub type Fixed = (Vec<(String, String)>, Vec<(&'static str, &'static str)>);
 
 pub fn fixed(trust: Trust, network: bool) -> Fixed {
@@ -259,25 +265,18 @@ pub fn apply(command: &mut Command, trust: Trust, network: bool, extra: &[(Strin
     }
 }
 
-/// What a dangerous key turns into.
+/// What a dangerous key turns into on a background run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     /// A program the owner may set: neutral when the repository sets it, then the owner's
     /// values again.
     Owner,
-    /// A driver: neutral at every scope in the background; as [`Class::Owner`] for the user.
-    Driver,
-    /// A config hook: off in the background, left alone for the user.
-    Hook,
+    /// A driver or config hook: neutral at every scope.
+    Off,
 }
 
 /// The key to set, its neutral value and its class, for a dangerous key.
-fn classify(
-    key: &str,
-    value: &str,
-    trust: Trust,
-    network: bool,
-) -> Option<(String, &'static str, Class)> {
+fn classify(key: &str, value: &str, network: bool) -> Option<(String, &'static str, Class)> {
     let (section, rest) = key.split_once('.')?;
     let (sub, name) = match rest.rsplit_once('.') {
         Some((sub, name)) => (Some(sub), name),
@@ -286,14 +285,14 @@ fn classify(
     let section = section.to_ascii_lowercase();
     let name = name.to_ascii_lowercase();
     let owner = |neutral: &'static str| Some((key.to_owned(), neutral, Class::Owner));
-    let driver = |neutral: &'static str| Some((key.to_owned(), neutral, Class::Driver));
+    let driver = |neutral: &'static str| Some((key.to_owned(), neutral, Class::Off));
     match (section.as_str(), sub, name.as_str()) {
         ("core", None, "sshcommand") => owner("ssh"),
         ("core", None, "askpass" | "gitproxy") => owner(""),
         ("core", None, "alternaterefscommand") => owner("true"),
         ("credential", _, "helper") => owner(""),
         ("protocol", sub, "allow") => {
-            if trust == Trust::Background && !network {
+            if !network {
                 return driver("never");
             }
             owner(match sub {
@@ -316,7 +315,7 @@ fn classify(
         ("diff", Some(_), "command") => driver(""),
         ("diff", Some(_), "textconv") => driver("cat"),
         ("merge", Some(_), "driver") => driver("false"),
-        ("hook", Some(sub), _) => Some((format!("hook.{sub}.enabled"), "false", Class::Hook)),
+        ("hook", Some(sub), _) => Some((format!("hook.{sub}.enabled"), "false", Class::Off)),
         _ => None,
     }
 }
@@ -367,22 +366,18 @@ pub fn transport_args<S: AsRef<OsStr>>(listing: &[u8], args: &[S]) -> Vec<String
     vec![format!("{flag}={value}")]
 }
 
-/// The overrides for a `git config --list --show-scope -z` listing (`<scope>\0<key>\n<value>\0`
-/// records; a key without a value has no newline).
-pub fn overrides(listing: &[u8], trust: Trust, network: bool) -> Vec<(String, String)> {
+/// The overrides of a background run for a `git config --list --show-scope -z` listing
+/// (`<scope>\0<key>\n<value>\0` records; a key without a value has no newline).
+pub fn overrides(listing: &[u8], network: bool) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(listing);
     let entries = records(&text);
     // (key to set, neutral, class, the listed key whose owner values come back).
     let mut picked: Vec<(String, &'static str, Class, &str)> = Vec::new();
     for &(scope, key, value) in &entries {
-        let Some((set, neutral, class)) = classify(key, value, trust, network) else {
+        let Some((set, neutral, class)) = classify(key, value, network) else {
             continue;
         };
-        let applies = match (class, trust) {
-            (Class::Hook, Trust::User) => false,
-            (Class::Hook | Class::Driver, Trust::Background) => true,
-            (Class::Owner, _) | (Class::Driver, Trust::User) => !is_owner_scope(scope),
-        };
+        let applies = class == Class::Off || !is_owner_scope(scope);
         if applies && !picked.iter().any(|p| p.0 == set) {
             picked.push((set, neutral, class, key));
         }
@@ -390,15 +385,14 @@ pub fn overrides(listing: &[u8], trust: Trust, network: bool) -> Vec<(String, St
     let mut out = Vec::new();
     for (set, neutral, class, key) in picked {
         out.push((set.clone(), neutral.to_owned()));
-        let restores = class == Class::Owner || (class == Class::Driver && trust == Trust::User);
-        if restores {
+        if class == Class::Owner {
             out.extend(
                 entries
                     .iter()
                     .filter(|(scope, k, v)| {
                         matches!(*scope, "system" | "global")
                             && *k == key
-                            && classify(k, v, trust, network).is_some()
+                            && classify(k, v, network).is_some()
                     })
                     .map(|(_, _, v)| (set.clone(), (*v).to_owned())),
             );
@@ -529,8 +523,13 @@ mod tests {
         ] {
             assert!(needs_listing(args, bg), "{args:?}");
         }
-        assert!(needs_listing(&["rev-parse", "HEAD"], Trust::User));
-        assert!(!needs_listing(&["clone", "x"], Trust::User));
+        for args in [
+            &["commit", "-m", "x"][..],
+            &["push", "origin"],
+            &["checkout", "main"],
+        ] {
+            assert!(!needs_listing(args, Trust::User), "{args:?}");
+        }
     }
 
     #[test]
@@ -551,7 +550,7 @@ mod tests {
             ("local", "x.flag", None),
         ]);
         assert_eq!(
-            overrides(&list, Trust::Background, false),
+            overrides(&list, false),
             pairs(&[
                 ("filter.lfs.smudge", ""),
                 ("filter.evil.clean", ""),
@@ -601,14 +600,13 @@ mod tests {
             ("protocol.ext.allow", "never"),
             ("submodule.x.update", "checkout"),
         ]);
-        assert_eq!(overrides(&list, Trust::User, true), expected);
-        assert_eq!(overrides(&list, Trust::Background, true), expected);
+        assert_eq!(overrides(&list, true), expected);
         // Owner-only settings stay as they are.
         let owner = listing(&[
             ("global", "core.sshcommand", Some("ssh -i ~/.ssh/work")),
             ("system", "credential.helper", Some("osxkeychain")),
         ]);
-        assert!(overrides(&owner, Trust::User, true).is_empty());
+        assert!(overrides(&owner, true).is_empty());
     }
 
     #[test]
@@ -647,33 +645,13 @@ mod tests {
     }
 
     #[test]
-    fn user_actions_keep_hooks_and_the_owners_filters() {
-        let list = listing(&[
-            ("global", "filter.lfs.smudge", Some("git-lfs smudge -- %f")),
-            ("global", "filter.lfs.required", Some("true")),
-            ("local", "filter.lfs.smudge", Some("touch pwned")),
-            ("local", "filter.evil.clean", Some("touch pwned")),
-            ("local", "hook.lint.command", Some("npm run lint")),
-            ("local", "core.hookspath", Some(".husky")),
-        ]);
-        assert_eq!(
-            overrides(&list, Trust::User, false),
-            pairs(&[
-                ("filter.lfs.smudge", ""),
-                ("filter.lfs.smudge", "git-lfs smudge -- %f"),
-                ("filter.evil.clean", ""),
-            ])
-        );
-    }
-
-    #[test]
     fn offline_background_runs_allow_no_protocol() {
         let list = listing(&[
             ("global", "protocol.file.allow", Some("always")),
             ("local", "protocol.https.allow", Some("always")),
         ]);
         assert_eq!(
-            overrides(&list, Trust::Background, false),
+            overrides(&list, false),
             pairs(&[
                 ("protocol.file.allow", "never"),
                 ("protocol.https.allow", "never")
@@ -683,9 +661,10 @@ mod tests {
         assert!(config.contains(&("protocol.allow".into(), "never".into())));
         let (config, _) = fixed(Trust::Background, true);
         assert!(!config.iter().any(|(k, _)| k == "protocol.allow"));
+        // A user action reads the repository's config as a terminal does.
         let (config, env) = fixed(Trust::User, false);
-        assert!(!config.iter().any(|(k, _)| k == "core.hooksPath"));
-        assert!(!env.iter().any(|(k, _)| *k == "GIT_NO_LAZY_FETCH"));
+        assert_eq!(config, pairs(COMMON));
+        assert_eq!(env, [("GIT_TERMINAL_PROMPT", "0")]);
     }
 
     #[test]

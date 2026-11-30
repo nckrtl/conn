@@ -444,11 +444,7 @@ async fn list_overrides(
         error
     })?;
     Ok((
-        git_guard::overrides(
-            &listed.stdout,
-            command.trust,
-            git_guard::is_network(&command.args),
-        ),
+        git_guard::overrides(&listed.stdout, git_guard::is_network(&command.args)),
         git_guard::transport_args(&listed.stdout, &command.args),
     ))
 }

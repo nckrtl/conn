@@ -552,35 +552,9 @@ async fn pull_reports_a_locked_upstream_and_keeps_the_lock() {
 }
 
 /// The retry pulls only the upstream captured before the first attempt. Another client
-/// retargets the branch while the first fetch runs; the branch and HEAD stay put. The
-/// repository's own `uploadpack` never runs, so the retarget hook is the owner's
-/// (`GIT_CONFIG_GLOBAL`, process-wide): the case runs in a copy of this test binary.
+/// retargets the branch while the first fetch runs; the branch and HEAD stay put.
 #[tokio::test]
 async fn pull_does_not_retry_after_the_upstream_is_retargeted() {
-    let dir = TempDir::new("pull-retarget-global");
-    let config = dir.path().join("gitconfig");
-    std::fs::write(&config, "").unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "pull_with_an_owner_upload_pack_hook",
-            "--ignored",
-        ])
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[tokio::test]
-#[ignore = "run by pull_does_not_retry_after_the_upstream_is_retargeted"]
-async fn pull_with_an_owner_upload_pack_hook() {
-    let global = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
     let (fx, _) = behind_remote("pull-retarget");
     git(
         &fx.origin,
@@ -594,17 +568,7 @@ async fn pull_with_an_owner_upload_pack_hook() {
         "git --git-dir={} config branch.main.merge refs/heads/retarget; git upload-pack",
         fx.work.join(".git").display()
     );
-    let global = global.to_string_lossy();
-    git(
-        &fx.work,
-        &[
-            "config",
-            "--file",
-            &global,
-            "remote.origin.uploadpack",
-            &retarget,
-        ],
-    );
+    git(&fx.work, &["config", "remote.origin.uploadpack", &retarget]);
 
     let error = refs::pull(&fx.work).await.unwrap_err();
 
@@ -1966,52 +1930,24 @@ async fn a_failed_post_checkout_hook_keeps_the_checkout_and_its_files() {
 }
 
 /// T3's lock reason: a cancel while Git still populates the checkout (here a slow smudge
-/// filter) removes the partial checkout and its branch, so a retry can reuse the name. A
-/// repository's own filter never runs, so the filter is the owner's (`GIT_CONFIG_GLOBAL`),
-/// which is process-wide: the case runs in a copy of this test binary.
+/// filter) removes the partial checkout and its branch, so a retry can reuse the name.
 #[tokio::test]
 async fn a_cancel_while_git_populates_the_checkout_removes_it() {
-    let dir = TempDir::new("populating-global");
-    let pid = dir.path().join("filter.pid");
-    let config = dir.path().join("gitconfig");
-    git(
-        dir.path(),
-        &[
-            "config",
-            "--file",
-            &config.to_string_lossy(),
-            "filter.slow.smudge",
-            &format!("sh -c 'echo $$ > {}; sleep 31; cat'", pid.display()),
-        ],
-    );
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "cancel_while_an_owner_filter_populates",
-            "--ignored",
-        ])
-        .env("GIT_CONFIG_GLOBAL", &config)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[tokio::test]
-#[ignore = "run by a_cancel_while_git_populates_the_checkout_removes_it"]
-async fn cancel_while_an_owner_filter_populates() {
     use conn_vcs::setup::{self, ProvisionError, ProvisionRequest, WorktreeSetups};
 
-    let pid = std::path::Path::new(&std::env::var_os("GIT_CONFIG_GLOBAL").unwrap())
-        .with_file_name("filter.pid");
     let fx = Fixture::new("populating");
     write(&fx.work, ".gitattributes", "*.slow filter=slow\n");
     write(&fx.work, "big.slow", "data\n");
     commit_all(&fx.work, "slow file");
+    let pid = fx.root.path().join("filter.pid");
+    git(
+        &fx.work,
+        &[
+            "config",
+            "filter.slow.smudge",
+            &format!("sh -c 'echo $$ > {}; sleep 31; cat'", pid.display()),
+        ],
+    );
     let setups = WorktreeSetups::new();
     let request = |thread: &str| ProvisionRequest {
         thread_id: thread.into(),

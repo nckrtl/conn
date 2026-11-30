@@ -20,7 +20,7 @@ use std::{
 };
 
 use conn_contract::ReviewDiffPreviewInput;
-use conn_vcs::{checkpoint, cleanup, commit, process::GitCommand, review, status};
+use conn_vcs::{checkpoint, cleanup, commit, process::GitCommand, refs, review, status, worktree};
 use support::{Fixture, TempDir, commit_all, git, write};
 
 /// A command that records that it ran: `touch <marks>/<name>`, then `cat` (a filter's output).
@@ -152,7 +152,6 @@ async fn background_reads_run_no_program_the_repository_names() {
         .await
         .unwrap();
     assert!(kept.is_some(), "the changes keep the worktree");
-    checkpoint::restore(&fx.work, &reference).await.unwrap();
 
     assert_eq!(marks_left(&marks), Vec::<String>::new());
 
@@ -170,10 +169,10 @@ async fn background_reads_run_no_program_the_repository_names() {
     }
 }
 
-/// The user's own commit keeps the repository's hooks, as in a terminal; the repository's
-/// filter drivers stay off.
+/// The user's own commit reads the repository's config as a terminal does: its hooks and
+/// its filters run.
 #[tokio::test]
-async fn a_user_commit_runs_the_repositorys_hooks() {
+async fn a_user_commit_runs_the_repositorys_hooks_and_filters() {
     let (fx, marks) = hostile("hostile-commit");
     git(&fx.work, &["config", "--unset", "core.fsmonitor"]);
     touch_same_size(&fx.work);
@@ -182,8 +181,141 @@ async fn a_user_commit_runs_the_repositorys_hooks() {
 
     let ran = marks_left(&marks);
     assert!(ran.contains(&"hook-pre-commit".to_owned()), "{ran:?}");
-    assert!(!ran.contains(&"clean".to_owned()), "{ran:?}");
-    assert!(!ran.contains(&"gpg".to_owned()), "{ran:?}");
+    assert!(ran.contains(&"clean".to_owned()), "{ran:?}");
+}
+
+/// A signing program set in the repository (a work repository's `gpg.program`) signs the
+/// user's commit.
+#[tokio::test]
+async fn a_user_commit_is_signed_by_the_repositorys_gpg_program() {
+    let fx = Fixture::new("repo-gpg");
+    let marks = fx.root.path().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let gpg = fx.root.path().join("gpg");
+    std::fs::write(
+        &gpg,
+        format!(
+            "#!/bin/sh\ntouch {}/gpg\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED ' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nstub\\n-----END PGP SIGNATURE-----\\n'\n",
+            marks.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (key, value) in [
+        ("commit.gpgSign", "true"),
+        ("user.signingkey", "stub"),
+        ("gpg.program", gpg.to_str().unwrap()),
+    ] {
+        git(&fx.work, &["config", key, value]);
+    }
+    write(&fx.work, "README.md", "# signed\n");
+
+    commit::create(&fx.work, "signed", "", None).await.unwrap();
+
+    assert_eq!(marks_left(&marks), ["gpg"]);
+    let object = git(&fx.work, &["cat-file", "commit", "HEAD"]);
+    assert!(
+        object.contains("gpgsig -----BEGIN PGP SIGNATURE-----"),
+        "{object}"
+    );
+}
+
+/// The repository's own `core.sshCommand` (one account per repository) carries the user's
+/// pull.
+#[tokio::test]
+async fn a_user_pull_uses_the_repositorys_ssh_command() {
+    let fx = Fixture::new("repo-ssh-pull");
+    let other = fx.other_clone();
+    git(&other, &["config", "user.name", "t"]);
+    git(&other, &["config", "user.email", "t@example.com"]);
+    write(&other, "remote.txt", "x\n");
+    let head = commit_all(&other, "upstream");
+    git(&other, &["push", "-q", "origin", "main"]);
+    let marks = fx.root.path().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let ssh = fx.root.path().join("ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\ntouch {}/repo-ssh\nexec git-upload-pack '{}'\n",
+            marks.display(),
+            fx.origin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &fx.work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@example.invalid/repo.git",
+        ],
+    );
+    git(
+        &fx.work,
+        &["config", "core.sshCommand", ssh.to_str().unwrap()],
+    );
+
+    refs::pull(&fx.work).await.unwrap();
+
+    assert_eq!(marks_left(&marks), ["repo-ssh"]);
+    assert_eq!(git(&fx.work, &["rev-parse", "HEAD"]).trim(), head);
+}
+
+/// `git lfs install --local` puts the LFS filter in the repository's config. A stand-in
+/// filter keeps a pointer (`POINTER`) in git and the real content (`REAL`) in the checkout.
+/// A new worktree gets the real content, and a checkpoint rollback restores it rather than
+/// the pointer text the checkpoint holds.
+#[tokio::test]
+async fn a_repository_lfs_filter_runs_on_worktree_creation_and_rollback() {
+    let fx = Fixture::new("repo-lfs");
+    for (key, value) in [
+        ("filter.lfs.clean", "sed s/REAL/POINTER/"),
+        ("filter.lfs.smudge", "sed s/POINTER/REAL/"),
+        ("filter.lfs.required", "true"),
+    ] {
+        git(&fx.work, &["config", key, value]);
+    }
+    write(&fx.work, ".gitattributes", "*.bin filter=lfs\n");
+    write(&fx.work, "a.bin", "REAL\n");
+    // An old mtime keeps the index entry from being racily clean: the capture then reuses
+    // the committed pointer instead of hashing the file again.
+    let touched = Command::new("touch")
+        .args(["-t", "200001010000"])
+        .arg(fx.work.join("a.bin"))
+        .status()
+        .unwrap();
+    assert!(touched.success());
+    commit_all(&fx.work, "lfs");
+    assert_eq!(
+        git(&fx.work, &["cat-file", "-p", "HEAD:a.bin"]),
+        "POINTER\n"
+    );
+
+    let created = worktree::create_worktree(&worktree::CreateWorktree {
+        cwd: fx.work.clone(),
+        ref_name: "main".into(),
+        new_ref_name: Some("lfs-branch".into()),
+        base_ref_name: Some("main".into()),
+        worktrees_dir: fx.root.path().join("worktrees"),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(created.path.join("a.bin")).unwrap(),
+        "REAL\n"
+    );
+
+    let reference = checkpoint::checkpoint_ref("lfs", 0);
+    checkpoint::capture(&fx.work, &reference).await.unwrap();
+    write(&fx.work, "a.bin", "EDITED\n");
+    assert!(checkpoint::restore(&fx.work, &reference).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(fx.work.join("a.bin")).unwrap(),
+        "REAL\n"
+    );
 }
 
 /// A partial clone fetches a missing object on demand, through the promisor remote's

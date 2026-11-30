@@ -838,6 +838,16 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
         "urlIncludes reads the raw address inside the page"
     );
     assert!(!refused(&panel, Op::WaitFor, json!({"text": "Nodes"})));
+    let proto = json!({"__proto__": {"urlIncludes": "token=a"}});
+    assert!(
+        refused(&panel, Op::WaitFor, proto.clone()),
+        "a __proto__ key would set the prototype in an object literal"
+    );
+    assert!(refused(
+        &panel,
+        Op::Click,
+        json!({"locator": "a", "options": [{"__proto__": {}}]})
+    ));
     let token_only = PagePolicy {
         private_params: vec!["token".to_owned()],
         ..PagePolicy::default()
@@ -854,6 +864,11 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
             json!({"urlIncludes": "x"})
         ),
         "a Browser tab keeps urlIncludes"
+    );
+    assert!(refused(&token_only, Op::WaitFor, proto.clone()));
+    assert!(
+        !refused(&PagePolicy::default(), Op::WaitFor, proto),
+        "a Browser tab runs scripts anyway; JSON.parse keeps __proto__ inert"
     );
     let same = json!({"url": "https://orbit-panel.test/nodes?x=1"});
     assert!(!refused(&panel, Op::Navigate, same.clone()));
@@ -1307,4 +1322,27 @@ async fn a_dialog_answer_that_times_out_stops_intercepting() {
         "PreviewAutomationTimeoutError"
     );
     assert!(!page.intercepting.load(Ordering::SeqCst));
+}
+
+#[test]
+fn page_input_is_embedded_through_json_parse() {
+    let input = json!({"__proto__": {"urlIncludes": "token=a"}, "text": "a\"b</script>\u{2028}"});
+    let embedded = crate::page::js_input(&input);
+    let literal = embedded
+        .strip_prefix("JSON.parse(")
+        .and_then(|s| s.strip_suffix(')'))
+        .expect("input goes through JSON.parse, never a bare object literal");
+    assert!(!embedded.starts_with('{'));
+    // The literal is one JSON (and JS) string whose text is the input's JSON.
+    let text: String = serde_json::from_str(literal).unwrap();
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed, input);
+    assert!(
+        parsed.as_object().unwrap().contains_key("__proto__"),
+        "__proto__ stays an own key"
+    );
+    assert_eq!(
+        crate::page::js_input(&json!({"selector": "#a"})),
+        r##"JSON.parse("{\"selector\":\"#a\"}")"##
+    );
 }

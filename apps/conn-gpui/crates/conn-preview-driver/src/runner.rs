@@ -96,7 +96,14 @@ impl PagePolicy {
     #[must_use]
     pub fn refusal(&self, request: &PreviewAutomationRequest) -> Option<OperationError> {
         let input = &request.input;
+        let guarded = !self.scripts || !self.private_params.is_empty();
         match request.operation {
+            // Page scripts get the input via `JSON.parse`, where `__proto__` stays an own key,
+            // but a guarded panel refuses it outright: no input needs it.
+            _ if guarded && has_proto_key(input) => Some(OperationError::execution(format!(
+                "__proto__ is not allowed in requests on {}. Remove that key.",
+                self.name
+            ))),
             PreviewAutomationOperation::Evaluate
             | PreviewAutomationOperation::CdpEndpoint
             | PreviewAutomationOperation::CredentialFill
@@ -110,8 +117,7 @@ impl PagePolicy {
             // `urlIncludes` is matched inside the page against the raw address, private
             // params included, so it would leak a bridge credential one guess at a time.
             PreviewAutomationOperation::WaitFor
-                if (!self.scripts || !self.private_params.is_empty())
-                    && input.get("urlIncludes").is_some_and(|v| !v.is_null()) =>
+                if guarded && input.get("urlIncludes").is_some_and(|v| !v.is_null()) =>
             {
                 Some(OperationError::execution(format!(
                     "urlIncludes is not allowed on {}: its address holds credentials. Wait for a selector or text instead.",
@@ -1083,6 +1089,17 @@ async fn document_ready(cdp: &dyn Cdp) -> bool {
 }
 
 /// The address a `navigate` loads: its `url`, else a `target` of kind `url`.
+/// Whether `value` holds a `__proto__` key at any depth.
+fn has_proto_key(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key == "__proto__" || has_proto_key(value)),
+        Value::Array(items) => items.iter().any(has_proto_key),
+        _ => false,
+    }
+}
+
 fn navigation_url(input: &Value) -> Option<&str> {
     input.get("url").and_then(Value::as_str).or_else(|| {
         let target = input.get("target")?;

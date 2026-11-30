@@ -153,6 +153,18 @@ describe("lossless JSON formatting", () => {
     expect(formatRequestBody(unterminated)).toBe(unterminated);
   });
 
+  test("many short strings and dense escapes format exactly", () => {
+    const records = Array.from(
+      { length: 40000 },
+      (_, i) => `{"id":${i + 1},"name":"user-${i + 1}","active":true}`,
+    );
+    const list = `[${records.join(",")}]`;
+    expect(prettyJson(list)).toBe(JSON.stringify(JSON.parse(list), null, 2));
+    const s = "\\n".repeat(200000);
+    const t = "\\t\\u0041\\\"".repeat(50000);
+    expect(prettyJson(`{"s":"${s}","t":"${t}"}`)).toBe(`{\n  "s": "${s}",\n  "t": "${t}"\n}`);
+  });
+
   test("text that is not strict JSON stays exactly as typed", () => {
     for (const text of ['{"a":1,}', "{'a':1}", '{"a":01}', '{"a":1} x', "", "NaN"]) {
       expect(prettyJson(text)).toBeNull();

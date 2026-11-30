@@ -1,8 +1,5 @@
-// Re-indents JSON text without parsing values: number and string literals are copied
-// verbatim and object keys keep their source order, so 9007199254740993, 1e400 and
-// duplicate or numeric keys survive exactly. Returns null for anything that is not JSON.
-// One linear pass with an explicit stack and no regular expressions, so a multi-megabyte
-// string or deep nesting cannot exhaust the regex or call stack.
+// Re-indents JSON in one forward pass, copying number and string lexemes and key order
+// verbatim (9007199254740993 and 1e400 survive); null when the text is not JSON.
 
 const QUOTE = 0x22;
 
@@ -20,26 +17,22 @@ function isHex(code: number): boolean {
 
 /** End index after the string literal starting at `start` (a quote), or -1. */
 function scanString(text: string, start: number): number {
-  let i = start + 1;
-  for (;;) {
-    // Jump to the next quote or backslash; check the span between for control characters.
-    const quote = text.indexOf('"', i);
-    if (quote === -1) return -1;
-    let backslash = text.indexOf("\\", i);
-    if (backslash === -1 || backslash > quote) backslash = -1;
-    const stop = backslash === -1 ? quote : backslash;
-    for (let k = i; k < stop; k++) if (text.charCodeAt(k) < 0x20) return -1;
-    if (backslash === -1) return quote + 1;
-    const next = text.charCodeAt(backslash + 1);
-    if (next === 0x75) {
-      for (let k = backslash + 2; k < backslash + 6; k++) if (!isHex(text.charCodeAt(k))) return -1;
-      i = backslash + 6;
-    } else if ('"\\/bfnrt'.includes(text[backslash + 1] ?? "")) {
-      i = backslash + 2;
+  for (let i = start + 1; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === QUOTE) return i + 1;
+    if (code < 0x20) return -1;
+    if (code !== 0x5c) continue;
+    const escape = text.charCodeAt(i + 1);
+    if (escape === 0x75) {
+      for (let k = i + 2; k < i + 6; k++) if (!isHex(text.charCodeAt(k))) return -1;
+      i += 5;
+    } else if ('"\\/bfnrt'.includes(text[i + 1] ?? "")) {
+      i += 1;
     } else {
       return -1;
     }
   }
+  return -1;
 }
 
 /** End index after the number literal starting at `start`, or -1. */

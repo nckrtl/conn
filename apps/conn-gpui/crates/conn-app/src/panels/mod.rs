@@ -211,6 +211,14 @@ pub(crate) enum RightPanelEvent {
         /// The browser tab whose page asked, so the new tab joins that tab's thread.
         from: Option<BrowserTabId>,
     },
+    /// The Tasks panel opened a task agent's conversation as its own page: the shell holds that
+    /// thread open (connecting its machine when needed) and hands back the chat it draws in.
+    OpenTaskAgent {
+        environment_id: String,
+        thread_id: String,
+    },
+    /// The Tasks panel's agent page closed.
+    CloseTaskAgent,
     /// A browser tab's title changed, so the tab strip shows it.
     BrowserTitleChanged,
     /// A browser tab committed a new address, so its thread's saved layout follows.
@@ -357,6 +365,16 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
+    /// Hands the Tasks panel the read-only chat its agent page draws (`None` closes it).
+    pub(crate) fn set_task_agent_chat(
+        &mut self,
+        chat: Option<Entity<crate::chat::ChatView>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.tasks
+            .update(cx, |tasks, cx| tasks.set_agent_chat(chat, cx));
+    }
+
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
     /// [`Connection`] to `conn-server`.
     pub fn new(
@@ -410,6 +428,20 @@ impl RightPanel {
         .detach();
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
         let tasks = cx.new(|cx| TasksPanel::new(tokens.clone(), window, cx));
+        cx.subscribe(
+            &tasks,
+            |_, _, event: &tasks::TasksPanelEvent, cx| match event {
+                tasks::TasksPanelEvent::OpenAgent {
+                    environment_id,
+                    thread_id,
+                } => cx.emit(RightPanelEvent::OpenTaskAgent {
+                    environment_id: environment_id.clone(),
+                    thread_id: thread_id.clone(),
+                }),
+                tasks::TasksPanelEvent::CloseAgent => cx.emit(RightPanelEvent::CloseTaskAgent),
+            },
+        )
+        .detach();
         let pull_request =
             cx.new(|cx| PullRequestPanel::new(tokens.clone(), connection.clone(), window, cx));
         cx.subscribe(

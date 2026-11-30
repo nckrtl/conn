@@ -53,6 +53,7 @@ mod send_pending_tests;
 mod shell_event_tests;
 mod sidebar_keys;
 mod sidebar_more;
+mod task_agent;
 #[cfg(test)]
 mod test_hooks;
 mod thread_actions;
@@ -219,11 +220,6 @@ fn draft_workspace_strategy(draft: &DraftThreadState) -> serde_json::Value {
 /// Why an agent's panel request reached Conn before the primary server said who it is.
 pub(crate) const PRIMARY_NOT_READY: &str =
     "Conn is still connecting to this server, so it did not open the panel. Try again in a moment.";
-
-/// Why an agent's MCP request did not run on a thread without a project: that thread has no MCP
-/// panel, so Tasks opened instead.
-const NO_PROJECT_MCP: &str =
-    "This thread has no project, so it has no MCP panel. The Tasks panel opened instead.";
 
 /// Why an agent's Files request (`files_reveal`, `files_selection`) did not run on a thread
 /// without a project: that thread has no Files panel to reveal in or read a selection from.
@@ -446,6 +442,8 @@ pub(crate) struct ConnApp {
     orbit: crate::orbit_sync::OrbitSyncState,
     /// Thread id requested via `conn://thread/...` or control socket while switching servers.
     pending_open_thread: Option<String>,
+    /// The task agent conversation the Tasks panel shows as a page.
+    task_agent: Option<task_agent::TaskAgentView>,
     /// Bumped by each `Open thread` click on an agent card; only the latest click's server check
     /// may open a thread (`app/agent_sender.rs`).
     sender_open_generation: u64,
@@ -772,6 +770,14 @@ impl ConnApp {
                 } => {
                     app.open_browser_tab_from(url.clone(), *background, *from, cx);
                 }
+                crate::panels::RightPanelEvent::OpenTaskAgent {
+                    environment_id,
+                    thread_id,
+                } => {
+                    let (environment, thread) = (environment_id.clone(), thread_id.clone());
+                    app.open_task_agent(&environment, &thread, window, cx);
+                }
+                crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
                 crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
@@ -924,6 +930,7 @@ impl ConnApp {
             connection_gen: 1,
             orbit,
             pending_open_thread: None,
+            task_agent: None,
             sender_open_generation: 0,
             linked: linked::LinkedEnvironments::load(),
             child_approvals: child_approvals::ChildApprovals::default(),

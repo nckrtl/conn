@@ -196,7 +196,8 @@ pub(crate) fn panel_menu_items(
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter(super::is_tab_enabled)
-        .filter_map(|tab| {
+        .filter(|tab| has_project || !tab.needs_project())
+        .map(|tab| {
             let shortcut = tab.menu_shortcut();
             // The API Client add-on takes the native API row's place and shortcut.
             if tab == RightPanelTab::Api
@@ -204,28 +205,24 @@ pub(crate) fn panel_menu_items(
             {
                 let tab = RightPanelTab::Addon(addon.manifest.id.clone());
                 let available = available_tabs.contains(&tab);
-                return Some(PanelMenuItem {
+                return PanelMenuItem {
                     tab,
                     label: addon.manifest.name.clone(),
                     icon: addon.icon_path(),
                     shortcut,
                     available,
-                });
-            }
-            // A thread without a project leaves Files, MCP and API out of the list.
-            if !has_project && tab.needs_project() {
-                return None;
+                };
             }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
             let available = available_tabs.contains(&tab);
-            Some(PanelMenuItem {
+            PanelMenuItem {
                 tab,
                 label,
                 icon,
                 shortcut,
                 available,
-            })
+            }
         })
         .collect();
 
@@ -282,7 +279,7 @@ pub(crate) struct PanelHeaderProps<'a> {
     /// Discovered web-panel add-ons offered in the add menu and used for add-on tab labels/icons.
     pub(crate) addons: &'a [PanelAddon],
     /// The thread has a project. Without one the add menu and launcher leave out the surfaces
-    /// that need one (Files, MCP, API) instead of dimming them.
+    /// that need one (Files and project-only add-ons) instead of dimming them.
     pub(crate) has_project: bool,
     /// The machine the shown thread's terminal runs on; the Terminal tab reads `Terminal · name`.
     pub(crate) terminal_machine: Option<&'a str>,
@@ -1267,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_leaves_out_files_mcp_and_api_without_a_project() {
+    fn menu_leaves_out_only_files_without_a_project() {
         let all = RightPanelTab::MENU_ORDER;
         let labels = |has_project| -> Vec<String> {
             panel_menu_items(&all, &[], has_project)
@@ -1277,16 +1274,19 @@ mod tests {
         };
         let with = labels(true);
         let without = labels(false);
-        let project_gated = [
-            "Files",
+        let project_gated = ["Files"];
+        for label in project_gated {
+            assert!(with.iter().any(|l| l == label), "{label}");
+            assert!(!without.iter().any(|l| l == label), "{label}");
+        }
+        // MCP and API work in every thread (Nick, 2026-11-30).
+        for label in [
             #[cfg(feature = "panel-mcp")]
             "MCP",
             #[cfg(feature = "panel-api")]
             "API",
-        ];
-        for label in project_gated {
-            assert!(with.iter().any(|l| l == label), "{label}");
-            assert!(!without.iter().any(|l| l == label), "{label}");
+        ] {
+            assert!(without.iter().any(|l| l == label), "{label}");
         }
         #[cfg(feature = "panel-database")]
         assert!(without.iter().any(|l| l == "Database"));

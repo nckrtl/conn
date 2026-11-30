@@ -294,3 +294,51 @@ fn render_notice_screenshots() {
         }
     }
 }
+
+/// An agent row opens the agent's conversation as a page of the panel (the shell holds the
+/// thread and hands back a chat), and leaving the page tells the shell to let it go.
+#[gpui_kit::test]
+fn an_agent_row_opens_its_conversation_as_a_page_and_leaving_closes_it(cx: &mut TestAppContext) {
+    let (_window, panel) = open_panel(cx, &State::None, (WIDTH_PX, HEIGHT_PX));
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let open = super::AgentOpen {
+        environment_id: "env-task".to_owned(),
+        thread_id: "orbit:agent-1".to_owned(),
+        title: "Stage bundled panels".to_owned(),
+        detail: "Implementer · claude-opus-5-5".to_owned(),
+    };
+    cx.update(|cx| {
+        let events = events.clone();
+        cx.subscribe(&panel, move |_, event: &super::TasksPanelEvent, _| {
+            events.borrow_mut().push(event.clone());
+        })
+        .detach();
+        panel.update(cx, |panel, cx| {
+            panel.open_task(6684, cx);
+            panel.open_agent_conversation(open.clone(), cx);
+        });
+    });
+    assert_eq!(
+        events.borrow().as_slice(),
+        [super::TasksPanelEvent::OpenAgent {
+            environment_id: "env-task".to_owned(),
+            thread_id: "orbit:agent-1".to_owned(),
+        }]
+    );
+    cx.read(|cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.detail_notice, None);
+        assert_eq!(
+            panel.agent_page.as_ref().map(|page| page.task_id),
+            Some(6684)
+        );
+    });
+
+    // Back to the board: the page closes and the shell lets the thread go.
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.show_board(cx)));
+    assert_eq!(
+        events.borrow().last(),
+        Some(&super::TasksPanelEvent::CloseAgent)
+    );
+    cx.read(|cx| assert!(panel.read(cx).agent_page.is_none()));
+}

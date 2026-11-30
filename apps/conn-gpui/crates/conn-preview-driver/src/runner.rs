@@ -171,20 +171,44 @@ fn with_reason(error: &OperationError) -> Option<Value> {
 
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 
-/// Time kept back from the server's `timeoutMs` for the answer to reach it.
-const TRANSIT_RESERVE: Duration = Duration::from_millis(250);
-
-/// Time an action keeps back from what is left to word its timeout (a 250 ms target check).
-const ANSWER_RESERVE: Duration = Duration::from_millis(300);
-
-/// How long a request may run here: the server's `timeoutMs`, less the time its answer needs
-/// to reach the server.
+/// How long a request may run here. The server waits `timeoutMs` after it sends a request, a
+/// second longer for an agent's call, then drops the tab and discards a late answer. An agent's
+/// call answers within half that second; a status read, which the server also makes for itself
+/// with no grace, keeps a tenth of its time (at most 250 ms) for the answer's way back.
 fn request_budget(request: &PreviewAutomationRequest) -> Duration {
     let ms = u64::try_from(request.timeout_ms)
         .ok()
         .filter(|ms| *ms > 0)
         .unwrap_or(DEFAULT_TIMEOUT_MS);
-    Duration::from_millis(ms).saturating_sub(TRANSIT_RESERVE)
+    match request.operation {
+        PreviewAutomationOperation::Status | PreviewAutomationOperation::CredentialLock => {
+            Duration::from_millis(ms - (ms / 10).min(250))
+        }
+        _ => Duration::from_millis(ms.saturating_add(500)),
+    }
+}
+
+/// Time an action keeps back from what is left to word a timeout: a fifth, at most 300 ms (a
+/// 250 ms target check).
+fn answer_reserve(left: Duration) -> Duration {
+    (left / 5).min(Duration::from_millis(300))
+}
+
+/// Keeps the tab answering its dialogs while one resolves, until dropped.
+struct Resolving<'a>(&'a DesktopTabRunner);
+
+impl<'a> Resolving<'a> {
+    fn start(runner: &'a DesktopTabRunner) -> Self {
+        runner.resolving_dialogs.fetch_add(1, Ordering::AcqRel);
+        Self(runner)
+    }
+}
+
+impl Drop for Resolving<'_> {
+    fn drop(&mut self) {
+        self.0.resolving_dialogs.fetch_sub(1, Ordering::AcqRel);
+        self.0.sync_intercepting();
+    }
 }
 
 /// Marks the tab as driven by an agent until dropped, also when a timeout cancels the action.
@@ -609,16 +633,12 @@ impl DesktopTabRunner {
         if self.target.pending_dialog().is_none() {
             return Err(OperationError::execution("No dialog is pending."));
         }
-        self.resolving_dialogs.fetch_add(1, Ordering::AcqRel);
-        let handled = self.target.handle_dialog(accept, prompt);
-        let result = if handled {
+        let _resolving = Resolving::start(self);
+        if self.target.handle_dialog(accept, prompt) {
             self.status().await
         } else {
             Err(OperationError::execution("No dialog is pending."))
-        };
-        self.resolving_dialogs.fetch_sub(1, Ordering::AcqRel);
-        self.sync_intercepting();
-        result
+        }
     }
 
     /// The operations that act on the page, inside the queue.
@@ -626,9 +646,8 @@ impl DesktopTabRunner {
         let cdp = self.cdp()?;
         let input = &request.input;
         // What is left of the request's time, less room to word and send the answer.
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .saturating_sub(ANSWER_RESERVE);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let left = left.saturating_sub(answer_reserve(left));
         let timeout = input
             .get("timeoutMs")
             .and_then(Value::as_u64)
@@ -853,8 +872,8 @@ impl DesktopTabRunner {
         if result.get("loaderId").is_none() {
             return Ok(());
         }
-        // The DOMContentLoaded event is the signal; the document's own ready state backs it up,
-        // since a redirect to another site can swap the page's renderer and lose the event.
+        // The DOMContentLoaded event is the signal; the document's own navigation timing backs it
+        // up, since a redirect to another site can swap the page's renderer and lose the event.
         let wait = async {
             let mut poll = tokio::time::interval(Duration::from_millis(250));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -883,19 +902,19 @@ impl DesktopTabRunner {
     }
 }
 
-/// Whether the page's current document has finished parsing.
+/// Whether the current document's DOMContentLoaded handlers have run. `Page.navigate` answers
+/// once the new document commits, so this reads the new page, never the one it replaced.
 async fn document_ready(cdp: &dyn Cdp) -> bool {
     cdp.send(
         "Runtime.evaluate",
-        json!({"expression": "document.readyState", "returnByValue": true}),
+        json!({
+            "expression": "(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0) > 0",
+            "returnByValue": true,
+        }),
     )
     .await
     .ok()
-    .and_then(|v| {
-        v.pointer("/result/value")
-            .and_then(Value::as_str)
-            .map(|state| state != "loading")
-    })
+    .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
     .unwrap_or(false)
 }
 

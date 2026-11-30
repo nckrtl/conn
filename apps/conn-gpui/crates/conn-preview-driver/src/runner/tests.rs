@@ -447,7 +447,8 @@ async fn every_request_answers_within_the_server_s_time() {
             "PreviewAutomationTimeoutError"
         );
     }
-    assert!(started.elapsed() < Duration::from_millis(1000));
+    // The server waits 1000 ms plus a second for an agent's call.
+    assert!(started.elapsed() < Duration::from_millis(2000));
     // The tab is not left marked as driven by the agent.
     assert!(!runner.acting.load(Ordering::SeqCst));
 }
@@ -1025,4 +1026,45 @@ async fn type_with_submit_presses_enter_after_typing() {
     assert_eq!(key_events[0]["code"], "Enter");
     assert_eq!(key_events[1]["type"], "keyUp");
     assert_eq!(key_events[1]["key"], "Enter");
+}
+
+/// A short time limit still leaves an action its full time when nothing waits ahead of it.
+#[tokio::test(start_paused = true)]
+async fn a_short_click_on_a_responsive_page_runs() {
+    let page = FakePage::new(click_script(|| Ok(json!({})), true));
+    let mut click = request(
+        PreviewAutomationOperation::Click,
+        json!({"locator": "aria-ref=t3-g-e1"}),
+    );
+    click.timeout_ms = 500;
+    let response = runner(&page).respond(click).await;
+    assert!(response.ok, "{:?}", response.error);
+}
+
+/// A dialog answer whose status read times out still hands dialogs back to the user.
+#[tokio::test(start_paused = true)]
+async fn a_dialog_answer_that_times_out_stops_intercepting() {
+    let page = FakePage::new(|method: &str, params: &Value| {
+        if method == "Page.getLayoutMetrics" {
+            return Err("__hang".to_owned());
+        }
+        page_script(|_, _| Ok(json!({})))(method, params)
+    });
+    let runner = runner(&page);
+    page.set_dialog(Some(DialogInfo {
+        dialog_type: "confirm".to_owned(),
+        message: "Sure?".to_owned(),
+        default_value: String::new(),
+    }));
+    let response = runner
+        .respond(request(
+            PreviewAutomationOperation::Dialog,
+            json!({"accept": true}),
+        ))
+        .await;
+    assert_eq!(
+        response.error.expect("failed").tag,
+        "PreviewAutomationTimeoutError"
+    );
+    assert!(!page.intercepting.load(Ordering::SeqCst));
 }

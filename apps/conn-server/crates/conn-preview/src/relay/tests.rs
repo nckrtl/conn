@@ -363,6 +363,31 @@ async fn a_silent_desktop_times_out_and_stays_registered() {
     assert_eq!(next.tab.as_deref(), Some("tab"));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_request_that_timed_out_before_the_desktop_read_it_is_never_delivered() {
+    let relay = Relay::default();
+    let id = relay
+        .register("s", "env", "thread", "tab", "Mac", SecretAccess::Allowed)
+        .unwrap();
+    let mut feed = relay.requests("s", &id).unwrap();
+    assert_eq!(feed.recv().await.unwrap()["type"], "connected");
+    // The desktop reads nothing while the click times out.
+    let failure = relay
+        .invoke(call("click", Some("tab"), true))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.tag, "PreviewAutomationTimeoutError");
+    let next = relay.invoke(call("snapshot", Some("tab"), true));
+    let delivered = async {
+        let event = feed.recv().await.expect("an event");
+        assert_eq!(event["request"]["operation"], "snapshot", "{event}");
+        answer(&relay, "s", &event, json!({"ok": true, "result": {}}));
+    };
+    let (next, ()) = tokio::join!(next, delivered);
+    assert!(next.unwrap().is_ok());
+}
+
 #[tokio::test]
 async fn a_host_that_leaves_fails_its_pending_requests() {
     let relay = Relay::default();

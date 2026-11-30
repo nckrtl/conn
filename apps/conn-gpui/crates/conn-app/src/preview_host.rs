@@ -39,7 +39,7 @@ use tokio::task::JoinHandle;
 const PAGE_WAIT: Duration = Duration::from_secs(15);
 /// Time a request keeps back from its page wait, so the desktop answers before the server's
 /// relay gives up on it (the server waits the request's `timeoutMs`, plus a second for an
-/// agent's call).
+/// agent's call). A short request keeps back a quarter of its time instead.
 const PAGE_WAIT_RESERVE: Duration = Duration::from_secs(1);
 /// How long closing a registration waits for the page to drop focus emulation.
 const DISCONNECT_CDP_WAIT: Duration = Duration::from_secs(1);
@@ -914,20 +914,27 @@ impl DesktopTabExecutor for HostExecutor {
                     .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
             );
             let started = tokio::time::Instant::now();
-            let wait = PAGE_WAIT.min(timeout.saturating_sub(PAGE_WAIT_RESERVE));
+            let reserve = PAGE_WAIT_RESERVE.min(timeout / 4);
+            let wait = PAGE_WAIT.min(timeout.saturating_sub(reserve));
             let (handle, control) = Self::page(handles, ui.clone(), tab, wait).await?;
+            // Keeps the page focused for the agent while the app's window is not. A busy page
+            // gets only what is left of the request's time for it.
+            if !handle.focus_emulated.swap(true, Ordering::AcqRel) {
+                let left = timeout
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(reserve);
+                let _ = tokio::time::timeout(
+                    left,
+                    CefCdp(control.cdp()).send(
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({"enabled": true}),
+                    ),
+                )
+                .await;
+            }
             let left = timeout.saturating_sub(started.elapsed());
             // At least 1 ms: the runner reads 0 as "use the default".
             request.timeout_ms = i64::try_from(left.as_millis()).unwrap_or(i64::MAX).max(1);
-            // Keeps the page focused for the agent while the app's window is not.
-            if !handle.focus_emulated.swap(true, Ordering::AcqRel) {
-                let _ = CefCdp(control.cdp())
-                    .send(
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({"enabled": true}),
-                    )
-                    .await;
-            }
             let op = request.operation;
             let requested_url = match op {
                 PreviewAutomationOperation::Navigate | PreviewAutomationOperation::Open => {

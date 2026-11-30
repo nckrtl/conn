@@ -172,6 +172,28 @@ pub struct DesktopFeed {
     connection_id: String,
 }
 
+impl DesktopFeed {
+    /// The next event for the desktop. A request whose caller already stopped waiting (it timed
+    /// out or went away) is skipped: it must not run after the agent was told it did not.
+    pub async fn recv(&mut self) -> Option<Value> {
+        loop {
+            let event = self.receiver.recv().await?;
+            let request_id = (event["type"] == "request")
+                .then(|| event.pointer("/request/requestId").and_then(Value::as_str))
+                .flatten();
+            let live = match (request_id, self.state.upgrade()) {
+                // The request and its pending entry are added under one lock, so a request
+                // read here always finds its entry while its caller waits.
+                (Some(id), Some(state)) => lock(&state).pending.iter().any(|(p, _)| p == id),
+                _ => true,
+            };
+            if live {
+                return Some(event);
+            }
+        }
+    }
+}
+
 impl Drop for DesktopFeed {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {

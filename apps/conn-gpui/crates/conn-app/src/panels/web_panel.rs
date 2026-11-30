@@ -165,6 +165,42 @@ impl WebPanelConfig {
         }
     }
 
+    /// The exact origin of a remote (non-loopback) panel that may hold bridge credentials.
+    /// Credentials reach only documents of this origin; `None` for bundled and loopback panels.
+    #[must_use]
+    pub(crate) fn remote_bridge_origin(&self) -> Option<String> {
+        let external = self.external_url.as_deref()?;
+        if super::addons::is_loopback_url(external)
+            || self.effective_capabilities(external).is_empty()
+        {
+            return None;
+        }
+        super::addons::origin_of_url(external)
+    }
+
+    /// The bridge setup for this panel. A remote panel gets no static root, so its origin
+    /// cannot read the add-on directory through the bridge.
+    #[must_use]
+    pub(crate) fn bridge_config(&self) -> WebBridgeConfig {
+        let mut static_roots = HashMap::new();
+        let remote = self
+            .external_url
+            .as_deref()
+            .is_some_and(|url| !super::addons::is_loopback_url(url));
+        if !remote && let Some(root) = self.static_root.clone() {
+            static_roots.insert(self.id.clone(), root);
+        }
+        let capabilities = match &self.external_url {
+            None => self.capabilities.iter().cloned().collect(),
+            Some(external) => self.effective_capabilities(external),
+        };
+        WebBridgeConfig {
+            static_roots,
+            capabilities,
+            allowed_origins: self.remote_bridge_origin().into_iter().collect(),
+        }
+    }
+
     /// True when the local [`WebBridge`] URL + bearer token may be exposed to `base_url`.
     #[must_use]
     pub(crate) fn should_attach_bridge_credentials(&self, base_url: &str) -> bool {
@@ -336,6 +372,27 @@ fn build_panel_call_js(kind: &str, method: &str, payload: &Value) -> Option<Stri
     ))
 }
 
+/// Builds the `setBridge` call for a loaded document, or `None` when it must get nothing.
+///
+/// With an `authorized_origin` (remote panels), the loaded URL must have exactly that origin,
+/// and the script re-checks `location.origin` so a navigation after the load event cannot
+/// receive the token either.
+fn build_bridge_delivery_js(
+    authorized_origin: Option<&str>,
+    loaded_url: &str,
+    payload: &Value,
+) -> Option<String> {
+    let call = build_panel_call_js("bridge", "setBridge", payload)?;
+    let Some(origin) = authorized_origin else {
+        return Some(call);
+    };
+    if super::addons::origin_of_url(loaded_url).as_deref() != Some(origin) {
+        return None;
+    }
+    let origin_json = serde_json::to_string(origin).ok()?;
+    Some(format!("if(location.origin==={origin_json}){{{call}}}"))
+}
+
 /// Builds an async JS expression invoking `window.__connPanel.handleToolCall(tool, args)`,
 /// briefly waiting for the page's module script to register `window.__connPanel` on cold boot.
 fn build_tool_call_js(tool: &str, args: &Value) -> Result<String, String> {
@@ -438,6 +495,8 @@ pub(crate) struct WebPanelHost {
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
+    /// Set for remote panels: credentials go only to documents of this exact origin.
+    bridge_origin: Option<String>,
     tokens: Tokens,
     context: WebPanelContext,
     page_loaded: bool,
@@ -465,33 +524,7 @@ impl WebPanelHost {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let bridge = if config.needs_bridge() {
-            let mut static_roots = HashMap::new();
-            if let Some(root) = config.static_root.clone() {
-                static_roots.insert(config.id.clone(), root);
-            }
-            let (capabilities, allowed_origins) = match &config.external_url {
-                None => (
-                    config.capabilities.iter().cloned().collect(),
-                    HashSet::new(),
-                ),
-                Some(external) => {
-                    let caps = config.effective_capabilities(external);
-                    let mut origins = HashSet::new();
-                    if !super::addons::is_loopback_url(external)
-                        && super::addons::is_orbit_hosted_panel_url(external)
-                        && !caps.is_empty()
-                        && let Some(origin) = super::addons::origin_of_url(external)
-                    {
-                        origins.insert(origin);
-                    }
-                    (caps, origins)
-                }
-            };
-            match WebBridge::start_with_config(WebBridgeConfig {
-                static_roots,
-                capabilities,
-                allowed_origins,
-            }) {
+            match WebBridge::start_with_config(config.bridge_config()) {
                 Ok(bridge) => Some(bridge),
                 Err(err) => {
                     log::warn!("could not start web panel loopback bridge: {err}");
@@ -507,6 +540,7 @@ impl WebPanelHost {
             .zip(bridge_url_owned.as_deref())
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
+        let config_bridge_origin = config.remote_bridge_origin();
         let ax_id = format!("web-panel-{}", config.id);
         let annotator_id = format!("web-panel.{}", config.id);
         let label = config.label;
@@ -523,9 +557,9 @@ impl WebPanelHost {
             surface
         });
         let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
-            if matches!(event, SurfaceEvent::PageLoaded) {
+            if let SurfaceEvent::PageLoaded { url } = event {
                 this.page_loaded = true;
-                this.push_bridge(cx);
+                this.push_bridge(url, cx);
                 this.push_theme(cx);
                 this.push_context(cx);
                 this.flush_pending_tool_calls(cx);
@@ -537,6 +571,7 @@ impl WebPanelHost {
             _surface_sub: surface_sub,
             bridge,
             attach_bridge_credentials,
+            bridge_origin: config_bridge_origin,
             tokens,
             context,
             page_loaded: false,
@@ -651,7 +686,7 @@ impl WebPanelHost {
         }
     }
 
-    fn push_bridge(&self, cx: &Context<'_, Self>) {
+    fn push_bridge(&self, loaded_url: &str, cx: &Context<'_, Self>) {
         if !self.attach_bridge_credentials {
             return;
         }
@@ -662,7 +697,9 @@ impl WebPanelHost {
             "url": bridge.url(),
             "token": bridge.token(),
         });
-        if let Some(code) = build_panel_call_js("bridge", "setBridge", &payload) {
+        if let Some(code) =
+            build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
+        {
             self.surface.read(cx).run_js(&code);
         }
     }
@@ -911,6 +948,82 @@ mod tests {
             public_cfg.resolve_target_url(Some(("http://127.0.0.1:54321", "tok-orbit")));
         assert_eq!(public_url, "https://example.com");
         assert!(!public_attach);
+    }
+
+    #[test]
+    fn remote_panel_bridge_gets_no_static_root_but_loopback_keeps_it() {
+        let root = StaticAddonRoot {
+            root_dir: std::path::PathBuf::from("/tmp/orbit-addon"),
+            entry_rel_path: "dist/index.html".to_owned(),
+        };
+        let config = |external: Option<&str>| WebPanelConfig {
+            id: "orbit".to_owned(),
+            label: "Orbit".to_owned(),
+            external_url: external.map(str::to_owned),
+            static_root: Some(root.clone()),
+            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+        };
+
+        let remote = config(Some("https://orbit-panel.test")).bridge_config();
+        assert!(
+            remote.static_roots.is_empty(),
+            "remote origin reads no files"
+        );
+        assert!(remote.allowed_origins.contains("https://orbit-panel.test"));
+
+        let loopback = config(Some("http://127.0.0.1:5173")).bridge_config();
+        assert!(loopback.static_roots.contains_key("orbit"));
+        assert!(loopback.allowed_origins.is_empty());
+
+        let bundled = config(None).bridge_config();
+        assert!(bundled.static_roots.contains_key("orbit"));
+        assert!(bundled.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn remote_bridge_credentials_reach_only_the_authorized_origin() {
+        let payload = json!({ "url": "http://127.0.0.1:1", "token": "tok" });
+        let origin = Some("https://orbit-panel.test");
+
+        let Some(js) =
+            build_bridge_delivery_js(origin, "https://orbit-panel.test/app?x=1", &payload)
+        else {
+            panic!("same-origin document gets the bridge");
+        };
+        assert!(js.starts_with("if(location.origin===\"https://orbit-panel.test\")"));
+        assert!(js.contains("setBridge"));
+
+        for redirected in [
+            "https://evil.example/",
+            "https://orbit-panel.test.evil.example/",
+            "http://orbit-panel.test/",
+            "https://orbit-panel.test:8443/",
+            "about:blank",
+            "",
+        ] {
+            assert!(
+                build_bridge_delivery_js(origin, redirected, &payload).is_none(),
+                "{redirected} must get nothing"
+            );
+        }
+
+        // Bundled and loopback panels keep main's unconditional delivery.
+        let Some(local) = build_bridge_delivery_js(None, "https://anything.example/", &payload)
+        else {
+            panic!("local panels always get the bridge");
+        };
+        assert!(local.starts_with("(function(p)"));
+        assert_eq!(
+            WebPanelConfig {
+                id: "l".to_owned(),
+                label: "L".to_owned(),
+                external_url: Some("http://127.0.0.1:5173".to_owned()),
+                static_root: None,
+                capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            }
+            .remote_bridge_origin(),
+            None
+        );
     }
 
     #[test]

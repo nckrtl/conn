@@ -202,6 +202,19 @@ pub(crate) fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
     parsed.path().starts_with("/api/v1/")
 }
 
+/// Drops caller headers that could change where a scoped `orbit.gateway` request is routed or
+/// what it claims to come from, so `Host` always comes from the validated URL.
+#[cfg(feature = "panel-api")]
+fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHeader>) {
+    headers.retain(|header| {
+        let name = header.name.trim().to_ascii_lowercase();
+        !matches!(
+            name.as_str(),
+            "host" | ":authority" | "origin" | "referer" | "forwarded"
+        ) && !name.starts_with("x-forwarded-")
+    });
+}
+
 /// Returns `true` for `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`,
 /// or an explicit origin granted to this panel's bridge (`extra_allowed`).
 fn is_allowed_origin(origin: &str, extra_allowed: &HashSet<String>) -> bool {
@@ -705,13 +718,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                                                 ),
                                             )
                                         } else {
-                                            api_request.headers.retain(|header| {
-                                                let name = header.name.trim();
-                                                !name.eq_ignore_ascii_case("origin")
-                                                    && !name.eq_ignore_ascii_case("referer")
-                                            });
+                                            strip_orbit_gateway_routing_headers(
+                                                &mut api_request.headers,
+                                            );
                                             let api_response =
-                                                conn_api_client::send(&api_request).await;
+                                                conn_api_client::send_without_redirects(
+                                                    &api_request,
+                                                )
+                                                .await;
                                             let body = serde_json::to_vec(&api_response)
                                                 .unwrap_or_else(|_| {
                                                     json_error_body("Failed to serialize response")
@@ -817,6 +831,26 @@ mod tests {
             !is_allowed_origin("https://other.test", &orbit_origin),
             "other origins remain rejected"
         );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn orbit_gateway_requests_drop_routing_headers() {
+        use conn_api_client::ApiHeader;
+        let mut headers = vec![
+            ApiHeader::new("Accept", "application/json"),
+            ApiHeader::new(" Host ", "evil.example"),
+            ApiHeader::new(":authority", "evil.example"),
+            ApiHeader::new("Origin", "https://orbit-panel.test"),
+            ApiHeader::new("Referer", "https://orbit-panel.test/"),
+            ApiHeader::new("Forwarded", "host=evil.example"),
+            ApiHeader::new("X-Forwarded-Host", "evil.example"),
+            ApiHeader::new("x-forwarded-for", "10.0.0.1"),
+            ApiHeader::new("X-Request-Id", "abc"),
+        ];
+        strip_orbit_gateway_routing_headers(&mut headers);
+        let names: Vec<&str> = headers.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["Accept", "X-Request-Id"]);
     }
 
     #[test]

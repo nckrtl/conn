@@ -28,7 +28,7 @@ beyond the npm install.
 | `bun run build`        | Fails if `conn-panel.json` is stale, then builds `dist/`.                                       |
 | `bun run typecheck`    | `tsc --noEmit`.                                                                                 |
 | `bun run test`         | Unit tests: schema validation, the host contract, manifest/schema/handler agreement.            |
-| `bun run test:browser` | Drives `dist/` in headless Chrome with no backend. Set `CONN_PANEL_BROWSER` to a Chrome binary. |
+| `bun run test:browser` | Runs `dist/` in headless Chrome with no backend. `CONN_PANEL_BROWSER` overrides the executable. |
 | `bun run verify`       | All of the above in order.                                                                      |
 
 ## Editing the sample

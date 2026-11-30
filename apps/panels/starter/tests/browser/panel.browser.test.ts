@@ -16,9 +16,6 @@ const executablePath =
 if (!NodeFS.existsSync(NodePath.join(dist, "index.html"))) {
   throw new Error("Run `bun run build` before the browser tests.");
 }
-if (!executablePath) {
-  throw new Error("Set CONN_PANEL_BROWSER to a Chrome or Chromium executable.");
-}
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -35,7 +32,7 @@ let browser: Browser;
 const offOrigin: string[] = [];
 
 beforeAll(async () => {
-  browser = await chromium.launch({ executablePath });
+  browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chrome" });
 });
 
 afterAll(async () => {

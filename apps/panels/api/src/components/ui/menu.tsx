@@ -51,14 +51,18 @@ export function MenuItem({
   );
 }
 
+/** A choice row: choosing closes the menu (and focus returns to its trigger), as a native
+ * menu does. */
 export function MenuRadioItem({
   className,
   children,
+  closeOnClick = true,
   ...props
 }: React.ComponentProps<typeof BaseMenu.RadioItem>) {
   return (
     <BaseMenu.RadioItem
       className={cn(rowClass, "data-[checked]:bg-foreground/8", className)}
+      closeOnClick={closeOnClick}
       {...props}
     >
       <span className="min-w-0 flex-1 truncate">{children}</span>

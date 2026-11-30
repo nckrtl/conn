@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
-import { sendApiRequest } from "@/bridge";
+import { installSendShortcut, sendActiveDraft } from "@/bridge";
 import { IconButton } from "@/components/chrome";
 import { Icon } from "@/components/Icon";
 import { ApiRequestEditor, type EditorTab } from "@/components/ApiRequestEditor";
@@ -23,6 +23,8 @@ import { API_METHODS, type ApiRequestDraft } from "@/types";
 
 export function ApiPanel() {
   const [editorTab, setEditorTab] = useState<EditorTab>("headers");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window key events
+  useEffect(() => installSendShortcut(window, sendActiveDraft), []);
   const bridge = useApiPanelStore((state) => state.bridge);
   const activeOwnerKey = useApiPanelStore((state) => state.activeOwnerKey);
   const bucket = useApiPanelStore((state) => state.byOwner[state.activeOwnerKey]);
@@ -38,7 +40,6 @@ export function ApiPanel() {
   const updateTab = useApiPanelStore((state) => state.updateTab);
   const updateUrl = useApiPanelStore((state) => state.updateUrl);
   const updateParams = useApiPanelStore((state) => state.updateParams);
-  const setResult = useApiPanelStore((state) => state.setResult);
 
   if (!selected) return null;
 
@@ -49,34 +50,13 @@ export function ApiPanel() {
     updateTab(activeOwnerKey, selected.id, patch);
   };
 
-  const handleSend = async () => {
-    if (sending || !canSend) return;
-    const targetId = selected.id;
-    setResult(targetId, {
-      response: result?.response ?? null,
-      sending: true,
-      via: result?.via ?? null,
-    });
-    const outcome = await sendApiRequest(selected);
-    setResult(targetId, { response: outcome.response, sending: false, via: outcome.via });
+  const handleSend = () => {
+    if (!sending && canSend) void sendActiveDraft();
   };
 
   return (
     <TooltipProvider delay={TOOLTIP_DELAY_MS}>
-      <div
-        className="flex h-full min-h-0 flex-col bg-background text-ui text-foreground"
-        onKeyDown={(event) => {
-          if (
-            !event.defaultPrevented &&
-            !event.nativeEvent.isComposing &&
-            event.key === "Enter" &&
-            (event.metaKey || event.ctrlKey)
-          ) {
-            event.preventDefault();
-            void handleSend();
-          }
-        }}
-      >
+      <div className="flex h-full min-h-0 flex-col bg-background text-ui text-foreground">
         {/* `render_toolbar`: toolbar_row with p-2 gap-1.5. */}
         <div className="flex w-full shrink-0 items-center gap-1.5 border-b border-shell-divider p-2">
           <Menu>
@@ -137,9 +117,14 @@ export function ApiPanel() {
               value={selected.url}
               onChange={(event) => updateUrl(activeOwnerKey, selected.id, event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                if (
+                  event.key === "Enter" &&
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.nativeEvent.isComposing
+                ) {
                   event.preventDefault();
-                  void handleSend();
+                  handleSend();
                 }
               }}
               placeholder="https://app.test/api/users"
@@ -158,7 +143,7 @@ export function ApiPanel() {
                 label="Send request"
                 toolbar
                 disabled={sending || !canSend}
-                onClick={() => void handleSend()}
+                onClick={handleSend}
               />
             }
           />

@@ -1,3 +1,4 @@
+import { prettyJson } from "@/lib/jsonFormat";
 import { formatBytes, formatMs } from "@/lib/utils";
 import type { ApiResponsePayload } from "@/types";
 
@@ -41,7 +42,8 @@ export function responseNotices(response: ApiResponsePayload): string[] {
   return notices;
 }
 
-/** Pretty-printed JSON when the body parses as JSON, the text as sent otherwise. */
+/** Re-indented JSON (values and key order exactly as received) when the body is JSON, the
+ * text as sent otherwise. */
 export function formatResponseBody(response: ApiResponsePayload): string {
   if (response.bodyEncoding === "base64") {
     return `Binary response (${formatBytes(response.size)}). The panel shows text bodies only.`;
@@ -52,11 +54,7 @@ export function formatResponseBody(response: ApiResponsePayload): string {
   );
   const looksJson = contentType?.value.includes("json") || /^\s*[[{]/.test(text);
   if (!looksJson) return text;
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return text;
-  }
+  return prettyJson(text) ?? text;
 }
 
 /** The body pane's text: the formatted body, or a muted note when the response has none. */

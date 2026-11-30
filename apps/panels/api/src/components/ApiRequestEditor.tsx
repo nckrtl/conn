@@ -12,6 +12,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tooltip } from "@/components/ui/tooltip";
+import { formatRequestBody } from "@/lib/jsonFormat";
 import { cn, newRowId } from "@/lib/utils";
 import type { ApiRequestDraft, AuthConfig, AuthType, BodyMode, KeyValueRow } from "@/types";
 
@@ -232,11 +233,8 @@ export function ApiRequestEditor({
   const bodyless = request.method === "GET" || request.method === "HEAD";
 
   const formatJson = () => {
-    try {
-      onChange({ body: JSON.stringify(JSON.parse(request.body), null, 2) });
-    } catch {
-      // Leave invalid JSON as typed.
-    }
+    const formatted = formatRequestBody(request.body);
+    if (formatted !== request.body) onChange({ body: formatted });
   };
 
   const trailing =

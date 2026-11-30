@@ -428,10 +428,14 @@ fn compact_nodes<'a>(
             continue;
         }
         let role = aria_role(node.body);
-        let kept_children = compact_nodes(node.children, Some(role), width);
+        // A node out of sight takes its own properties (placeholder, text) with it; only
+        // descendants that stand on their own stay.
         if off_screen(node.body, width) {
-            out.extend(kept_children);
-        } else if is_interactive_role(role)
+            out.extend(compact_nodes(node.children, None, width));
+            continue;
+        }
+        let kept_children = compact_nodes(node.children, Some(role), width);
+        if is_interactive_role(role)
             || is_kept_leaf_role(role)
             || (is_landmark_container_role(role) && !kept_children.is_empty())
         {
@@ -991,6 +995,8 @@ mod tests {
         let tree = "\
 - navigation \"Drawer\" [ref=t3-g-e1] [box=-300,0,280,900]:
   - link \"Hidden\" [ref=t3-g-e2] [box=-290,10,200,20]
+  - textbox \"Filter\" [ref=t3-g-e11] [box=-290,40,200,20]:
+    - /placeholder: Filter by name
 - main [ref=t3-g-e3] [box=0,0,1280,4000]:
   - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
   - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]

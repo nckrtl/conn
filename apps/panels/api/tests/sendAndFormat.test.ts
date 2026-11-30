@@ -161,7 +161,7 @@ describe("lossless JSON formatting", () => {
     const list = `[${records.join(",")}]`;
     expect(prettyJson(list)).toBe(JSON.stringify(JSON.parse(list), null, 2));
     const s = "\\n".repeat(200000);
-    const t = "\\t\\u0041\\\"".repeat(50000);
+    const t = '\\t\\u0041\\"'.repeat(50000);
     expect(prettyJson(`{"s":"${s}","t":"${t}"}`)).toBe(`{\n  "s": "${s}",\n  "t": "${t}"\n}`);
   });
 

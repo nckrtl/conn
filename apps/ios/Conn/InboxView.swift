@@ -51,7 +51,10 @@ struct InboxView: View {
     private func inboxList() -> some View {
         let owners = Self.owners(store, environmentFilter: environmentFilter)
         let projectChoices = Self.projectChoices(owners)
-        let rows = Self.rows(owners: owners, projectFilter: selectedProjectFilter, query: searchQuery)
+        let rows = Self.rows(
+            owners: owners, projectFilter: selectedProjectFilter, query: searchQuery,
+            attention: store.rolledUpAttention
+        )
         let active = rows.filter { !$0.thread.settled }
         let settled = rows.filter { $0.thread.settled }
         let paged = owners.filter { ($0.shell?.olderSettledCount ?? 0) > 0 }
@@ -253,15 +256,26 @@ struct InboxView: View {
         }
     }
 
-    static func rows(owners: [CoreStore], projectFilter: String?, query searchQuery: String) -> [ScopedRow] {
+    static func rows(
+        owners: [CoreStore], projectFilter: String?, query searchQuery: String,
+        attention: Set<FfiThreadKey> = []
+    ) -> [ScopedRow] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Machines that share a thread id list it once; the copy a child's request flags wins.
+        var flaggedOwner: [String: ObjectIdentifier] = [:]
+        for owner in owners {
+            for key in attention where key.environmentId == (owner.environmentId ?? "") && flaggedOwner[key.threadId] == nil {
+                flaggedOwner[key.threadId] = ObjectIdentifier(owner)
+            }
+        }
         var seen = Set<String>()
         var rows: [ScopedRow] = []
         for owner in owners {
             guard let snapshot = owner.shell else { continue }
             let hidden = Set(snapshot.hiddenThreadIds)
             let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
-            for thread in snapshot.threads where seen.insert(thread.id).inserted {
+            for thread in snapshot.threads
+            where flaggedOwner[thread.id].map({ $0 == ObjectIdentifier(owner) }) ?? seen.insert(thread.id).inserted {
                 if query.isEmpty && hidden.contains(thread.id) { continue }
                 guard projectFilter == nil || thread.sidebarProjectKey == projectFilter else { continue }
                 let project = projects[thread.projectId]

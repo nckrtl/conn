@@ -110,10 +110,37 @@ pub(crate) struct PageFacts {
 /// A tab's page as the host sees it: thread-safe facts and, while Chromium has a view for the
 /// tab, the channel to drive it. The same handle serves the tab across browsers the panel closes
 /// and makes again.
+/// The page a tab's handle drives: its Chromium view's, or a scripted one in tests.
+#[derive(Clone)]
+enum Page {
+    Cef(PageControl),
+    #[cfg(test)]
+    Scripted(Arc<dyn Cdp>),
+}
+
+impl Page {
+    fn cdp(&self) -> Arc<dyn Cdp> {
+        match self {
+            Self::Cef(control) => Arc::new(CefCdp(control.cdp())),
+            #[cfg(test)]
+            Self::Scripted(cdp) => cdp.clone(),
+        }
+    }
+
+    /// The Chromium view's controls: its dialogs and file pickers. A scripted page has none.
+    fn control(&self) -> Option<&PageControl> {
+        match self {
+            Self::Cef(control) => Some(control),
+            #[cfg(test)]
+            Self::Scripted(_) => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct BrowserHandle {
     facts: Mutex<PageFacts>,
-    control: Mutex<Option<PageControl>>,
+    control: Mutex<Option<Page>>,
     dialog_listener: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     intercepting: AtomicBool,
     focus_emulated: AtomicBool,
@@ -164,8 +191,18 @@ impl BrowserHandle {
 
     /// The Chromium page came or went.
     pub(crate) fn set_control(&self, control: Option<PageControl>) {
+        self.set_page(control.map(Page::Cef));
+    }
+
+    /// A scripted page came or went, as a Chromium page does in the app.
+    #[cfg(test)]
+    pub(crate) fn set_scripted_page(&self, cdp: Option<Arc<dyn Cdp>>) {
+        self.set_page(cdp.map(Page::Scripted));
+    }
+
+    fn set_page(&self, page: Option<Page>) {
         self.focus_emulated.store(false, Ordering::Release);
-        if let Some(control) = &control {
+        if let Some(control) = page.as_ref().and_then(Page::control) {
             let listener = self.dialog_listener.clone();
             control.on_dialog_change(move || {
                 let callback = locked(&listener).clone();
@@ -177,11 +214,16 @@ impl BrowserHandle {
             control.set_intercept_dialogs(intercept);
             control.set_intercept_file_dialogs(intercept);
         }
-        *locked(&self.control) = control;
+        *locked(&self.control) = page;
     }
 
-    pub(crate) fn control(&self) -> Option<PageControl> {
+    fn page(&self) -> Option<Page> {
         locked(&self.control).clone()
+    }
+
+    /// The Chromium view's controls, while the tab has one.
+    fn control(&self) -> Option<PageControl> {
+        self.page()?.control().cloned()
     }
 
     /// What agents may do on the page.
@@ -259,8 +301,7 @@ impl Cdp for CefCdp {
 
 impl PageTarget for BrowserHandle {
     fn cdp(&self) -> Option<Arc<dyn Cdp>> {
-        self.control()
-            .map(|control| -> Arc<dyn Cdp> { Arc::new(CefCdp(control.cdp())) })
+        self.page().map(|page| page.cdp())
     }
 
     fn url(&self) -> String {
@@ -874,16 +915,16 @@ impl HostExecutor {
         ui: mpsc::UnboundedSender<UiRequest>,
         tab: BrowserTabId,
         wait: Duration,
-    ) -> Result<(Arc<BrowserHandle>, PageControl), String> {
+    ) -> Result<(Arc<BrowserHandle>, Page), String> {
         let handle = handles.get_or_create(tab);
-        if let Some(control) = handle.control() {
-            return Ok((handle, control));
+        if let Some(page) = handle.page() {
+            return Ok((handle, page));
         }
         let _ = ui.send(UiRequest::Materialize(tab));
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            if let Some(control) = handle.control() {
-                return Ok((handle, control));
+            if let Some(page) = handle.page() {
+                return Ok((handle, page));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err("The tab has no page.".to_owned());
@@ -936,13 +977,13 @@ impl DesktopTabExecutor for HostExecutor {
                 runner.close();
             }
             if let Some(handle) = handle
-                && let Some(control) = handle.control()
+                && let Some(page) = handle.page()
                 && handle.focus_emulated.swap(false, Ordering::AcqRel)
             {
                 // A hung page must not hold up the registration's release.
                 let _ = tokio::time::timeout(
                     DISCONNECT_CDP_WAIT,
-                    CefCdp(control.cdp()).send(
+                    page.cdp().send(
                         "Emulation.setFocusEmulationEnabled",
                         json!({"enabled": false}),
                     ),
@@ -976,7 +1017,7 @@ impl DesktopTabExecutor for HostExecutor {
         let tab = self.tab;
         let handle = self.handles.get_or_create(tab);
         let resting = (request.operation == PreviewAutomationOperation::Status
-            && handle.control().is_none())
+            && handle.page().is_none())
         .then(|| self.resting_status(&handle));
         let policy = handle.policy();
         let refusal = policy.refusal(&request).or_else(|| {
@@ -1046,7 +1087,7 @@ impl HostExecutor {
         let started = tokio::time::Instant::now();
         let reserve = PAGE_WAIT_RESERVE.min(timeout / 4);
         let wait = PAGE_WAIT.min(timeout.saturating_sub(reserve));
-        let (handle, control) = Self::page(handles, ui.clone(), tab, wait).await?;
+        let (handle, page) = Self::page(handles, ui.clone(), tab, wait).await?;
         // Keeps the page focused for the agent while the app's window is not. A busy page
         // gets only what is left of the request's time for it.
         if !handle.focus_emulated.swap(true, Ordering::AcqRel) {
@@ -1055,7 +1096,7 @@ impl HostExecutor {
                 .saturating_sub(reserve);
             let _ = tokio::time::timeout(
                 left,
-                CefCdp(control.cdp()).send(
+                page.cdp().send(
                     "Emulation.setFocusEmulationEnabled",
                     json!({"enabled": true}),
                 ),

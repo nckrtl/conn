@@ -117,3 +117,30 @@ CPU (user + system, 100 ticks/s) was 6–7 ticks for every baseline run and
 baselines used 39 and 40 ticks, and the candidates used 58 and 65 ticks.
 The candidate completed the bursts faster, but the per-reply CPU regression
 exceeded the variation between repeats. Reverted before committing production code.
+
+### Follow-up allocation measurements
+
+The profile of the repository harness attributed 99,373 allocations to the
+inherited Git selector scan, including 87,818 allocating parsed environment
+entries. In an isolated GNU DHAT check with 32 environment variables, one
+selector set and 1,000 fresh Git commands, scanning allocated 86,012 blocks.
+Looking up the six names allocated 6,012. The full process workload must
+establish the saving before accepting the change.
+
+Three JSON constructions also warrant a combined experiment in conn-engine.
+A GNU DHAT probe replayed 390 stored domain events and 208 shell updates from
+the ten-thread load. Each pair used the same input and wrote byte-identical
+serialized output, verified with cmp. The only difference was moving the
+already-owned JSON value into the object after creating its metadata.
+
+| Object construction | Original allocations | Move allocations | Difference |
+| --- | ---: | ---: | ---: |
+| Stream event envelope, 390 events | 34,132 | 18,832 | −15,300 |
+| Persisted domain event payload, 390 events | 32,564 | 22,804 | −9,760 |
+| Persisted shell update, 208 updates | 44,697 | 23,919 | −20,778 |
+
+Together that is 45,838 fewer allocations in the probes, about 2.85% of the
+baseline count if each construction runs once per input. The stream can
+coalesce updates, so the production saving needs a new workload profile.
+Test this before changing SQLite reads. Moving owned JSON preserves the store
+schema and avoids introducing a cache or parsing partial projections.

@@ -209,3 +209,50 @@ Initial allocation counts stayed at 4,818 and 2,567. Reallocations rose from
 551 to 837 for RPC and from 334 to 487 for MCP. The probe used the system
 allocator and counted retained bytes as allocated minus deallocated bytes.
 Measure startup and which tables the workload initializes before adopting this.
+
+### Parity audit observations
+
+The Codex comparison with the checked-in T3 server found 47 frame and result
+differences in six rollback scenarios. The other 41 scenarios had zero open
+differences. The untouched baseline reproduced all 47 in the same order by
+scenario, frame or result, and field. The three named rollback cases had 6,
+9 and 6 differences. Their recorded counterparts had 7, 11 and 8.
+The Rust provider source is identical in the baseline and Git selector builds.
+Before the optimization baseline, commit `deb8a3d85c` ported upstream
+`fd9b7e83ec` to make a retry stop at the kept native turn. Its first page
+asks for one more turn to include that boundary. The checked-in TypeScript
+server still requests the number of turns to drop. With a single recorded
+turn per page, Rust follows a cursor for which the stub has no reply.
+The comparison records the discrepancy and retains the original expectation.
+
+The Claude model catalog check also reports that the generated catalog is out
+of date on both the untouched baseline and the selector build.
+The baseline and candidate status probes produced identical differences.
+In the Claude disabled, missing-cli, version-fails and version-hangs cases,
+the only changed JSON field was the third model's additional `fastMode`
+option in Rust. In the Codex models-hang case, Rust's stub recorded SIGTERM
+and T3's recorded no signal. The selector change preserves both behaviors.
+
+The selector workspace passed 2,314 tests with 19 ignored across 54 targets,
+both in CI and locally. The successful local serial run used a fresh PID
+namespace with a child reaper. Earlier shared-host runs hit timeouts and
+a GitHub fixture failure. The Orbit flow passed after its release replay
+binary was built, and the Claude T3 recorded-session check passed.
+The full BeautifulRust lint configuration completed with warnings elsewhere
+in the workspace and none on the changed Git selector lines. The standard
+workspace Clippy run with warnings denied passed. The direct Claude adapter
+comparison also passed, including its additional login-shell environments.
+
+The selector and baseline engine replays each passed 73 of 164 fixture
+variants. Both reported the same three unexpected Codex rollback failures.
+The standalone Grok ACP comparison matched all 17 scenarios. The two
+Antigravity cases reported the same initialization identity differences on
+baseline and candidate. The Grok status comparator varied across runs on
+shared Beast. Running both Rust probe executables on one retained plan gave
+identical status entries in all 14 cases. Provider authentication,
+text generation and the environment canary passed.
+
+A repeat GNU selector profile measured 1,524,398 allocations and 8,270,127
+peak bytes. The first alternating clean builds took 735.31 seconds for the
+baseline and 509.85 for the selector on the shared host. The optimization
+claims no change in build speed.

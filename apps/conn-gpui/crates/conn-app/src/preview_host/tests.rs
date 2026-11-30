@@ -803,7 +803,7 @@ async fn a_panel_remounted_with_a_privileged_bridge_during_a_run_runs_no_script_
     let _ = release.send(());
 
     let answer = fx.answer(sent).await;
-    assert!(!answer.ok, "{answer:?}");
+    assert_eq!(refusal_reason(&answer), PAGE_POLICY_CHANGED);
     assert_eq!(
         second.scripts(),
         Vec::<String>::new(),
@@ -847,6 +847,53 @@ async fn a_page_from_a_privileged_mount_is_not_driven_under_a_looser_policy() {
     assert!(answer.ok, "{answer:?}");
     assert_eq!(privileged.scripts(), Vec::<String>::new());
     assert_eq!(remounted.scripts(), ["document.cookie"]);
+}
+
+/// Only a change to what a policy allows starts a generation, and a page is driven only under
+/// the generation it came under.
+#[test]
+fn a_policy_change_retires_the_page_it_found() {
+    let handle = BrowserHandle::default();
+    let open = PagePolicy {
+        origin: Some("https://orbit-panel.test".to_owned()),
+        ..PagePolicy::default()
+    };
+    handle.set_policy(open.clone());
+    let (_, first) = handle.policy();
+    handle.set_scripted_page(Some(ScriptedPage::new("no-token")));
+    assert_eq!(handle.mounted().map(|m| m.generation), Some(first));
+
+    // A new name words the refusals only.
+    handle.set_policy(PagePolicy {
+        name: "the Orbit (panel) tab".to_owned(),
+        ..open.clone()
+    });
+    assert_eq!(handle.policy().1, first);
+    assert!(handle.mounted().is_some());
+
+    // Scripts refused: the page held now came under the old policy.
+    handle.set_policy(PagePolicy {
+        scripts: false,
+        ..open
+    });
+    let (_, second) = handle.policy();
+    assert_ne!(second, first);
+    assert!(handle.mounted().is_none());
+    assert!(handle.page().is_some(), "the host still sees it");
+    // A run cleared under either generation finds no page.
+    for generation in [first, second] {
+        assert!(
+            RUN_GENERATION
+                .sync_scope(generation, || handle.cdp())
+                .is_none()
+        );
+    }
+
+    // The page that comes under the new policy is driven under it.
+    handle.set_scripted_page(Some(ScriptedPage::new("bridge-token")));
+    assert_eq!(handle.mounted().map(|m| m.generation), Some(second));
+    assert!(RUN_GENERATION.sync_scope(second, || handle.cdp()).is_some());
+    assert!(RUN_GENERATION.sync_scope(first, || handle.cdp()).is_none());
 }
 
 /// Navigation is checked against the origin of the panel that is mounted when the page is

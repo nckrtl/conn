@@ -144,3 +144,26 @@ baseline count if each construction runs once per input. The stream can
 coalesce updates, so the production saving needs a new workload profile.
 Test this before changing SQLite reads. Moving owned JSON preserves the store
 schema and avoids introducing a cache or parsing partial projections.
+
+### Duplicate methods and types
+
+An additional Rust syntax-tree scan compared function bodies without whitespace,
+comments or function names. Across production files it found 16 groups of exact
+matches with at least five lines and 30 tokens, excluding generated functions.
+Comparing field names and types found 13 groups of structs in different files
+with at least three fields and at least one non-generated definition. These are
+candidate counts. Identical tokens in separate modules can call different code.
+
+The largest verified method pair is the 49-line CLI argument tokenizer in
+conn-provider-claude/src/launch_args.rs and conn-provider-codex/src/launch.rs.
+Both T3 adapters use the same tokenizeCliArgs from @t3tools/shared. Both Rust
+crates already use conn-provider-support. Moving the tokenizer there would
+remove one complete copy while preserving quoting, escaping and empty arguments.
+Check both providers' recorded argv before accepting it.
+
+Other matches include the bearer extractor in three conn-server modules, and
+JSON-to-pull-request key conversion in conn-engine and conn-mcp. Some struct
+matches need separate representations. For example, the OAuth request structs
+implement Default for omitted fields, whereas the generated contract types
+provide different derives. Check actual decoding, defaults and error handling
+before treating a matching field list as a replaceable type.

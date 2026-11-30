@@ -298,6 +298,14 @@ impl ConnApp {
             .and_then(|config| config.environment_id())
     }
 
+    /// The linked environment whose server reported `id` as its own, in its live or saved shell.
+    pub(super) fn saved_environment_by_server_id(&self, id: &str) -> Option<String> {
+        self.linked
+            .shells
+            .environment_by_configured_id(id)
+            .map(str::to_owned)
+    }
+
     /// The Orbit target id of every linked environment the app holds anything of: a shell, a
     /// server config or a connection. Sorted, without repeats.
     pub(super) fn linked_target_ids(&self) -> Vec<String> {
@@ -540,6 +548,15 @@ impl ConnApp {
             .pending_child
             .as_ref()
             .map(|pending| (pending.environment.clone(), pending.thread_id.clone()))
+    }
+
+    /// Test helper: records the id a linked environment's server reports for itself, as its
+    /// saved copy keeps it after a restart.
+    #[cfg(test)]
+    pub(crate) fn set_saved_server_id_for_test(&mut self, environment_id: &str, server_id: &str) {
+        self.linked
+            .shells
+            .set_configured_environment_id(environment_id, server_id);
     }
 
     /// Test helper: the Instances switched on in Settings › Connections.

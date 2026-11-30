@@ -221,7 +221,7 @@ impl ChatView {
                 el.child(self.render_error_banner(error, cx))
             })
             .when(self.error_banner.is_none(), |el| {
-                el.when_some(self.notice_banner.as_deref(), |el, notice| {
+                el.when_some(self.visible_notice(), |el, notice| {
                     el.child(self.render_notice_banner(notice))
                 })
             })
@@ -989,7 +989,7 @@ impl Render for ChatView {
             );
         if let Some(error) = self.error_banner.as_deref() {
             composer_lane = composer_lane.child(self.render_error_banner(error, cx));
-        } else if let Some(notice) = self.notice_banner.as_deref() {
+        } else if let Some(notice) = self.visible_notice() {
             composer_lane = composer_lane.child(self.render_notice_banner(notice));
         }
         let measured_width = Rc::clone(&self.sent_lane_px);

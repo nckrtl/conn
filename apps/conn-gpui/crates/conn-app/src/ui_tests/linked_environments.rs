@@ -664,3 +664,54 @@ fn a_saved_subagent_of_an_unconnected_instance_opens_and_links_that_instance(
         assert_eq!(app.pending_child_for_test(), None);
     });
 }
+
+/// After a restart nothing connected the asleep Instance yet: a receipt that names it by the id
+/// its own server reports still finds it through its saved copy.
+#[gpui_kit::test]
+fn a_saved_subagent_named_by_its_servers_own_id_opens_before_that_server_connects(
+    cx: &mut TestAppContext,
+) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unlinked_instance("env-dlf")],
+                None,
+            ));
+            app.add_linked_shell_for_test(
+                "env-dlf",
+                "dlf-leden",
+                linked_mini_shell("/srv/workspace", "Profile width"),
+                cx,
+            );
+            app.set_saved_server_id_for_test("env-dlf", "desc-dlf");
+            app.open_remote_child("desc-dlf", "thread-mini", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
+        assert_eq!(
+            app.linked_instance_settings_for_test(),
+            vec!["env-dlf".to_owned()]
+        );
+    });
+    assert_eq!(chat_error(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn a_new_thread_started_while_a_subagent_connects_shows_no_connecting_notice(
+    cx: &mut TestAppContext,
+) {
+    let app = click_unlinked_subagent(cx);
+    assert!(chat_notice(cx, &app).is_some());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_project_draft("proj-parity".to_owned(), None, cx);
+        });
+    });
+    assert!(cx.read(|cx| app.read(cx).open_draft_for_test().is_some()));
+    assert_eq!(chat_notice(cx, &app), None);
+}

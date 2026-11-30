@@ -31,9 +31,9 @@ impl ChatView {
         self.ready_tiles.get()
     }
 
-    /// The neutral notice above the composer (`set_notice`).
+    /// The neutral notice above the composer (`set_notice`), as shown on the open thread.
     pub(crate) fn notice_for_test(&self) -> Option<&str> {
-        self.notice_banner.as_deref()
+        self.visible_notice()
     }
 
     /// Returns the active error banner text for headless GPUI tests.

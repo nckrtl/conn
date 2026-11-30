@@ -2121,6 +2121,14 @@ fn resolve_clickable_file_path(
     if !candidate.starts_with('/') {
         return None;
     }
+    let candidate = percent_decode(candidate);
+    // `/repo/apps/.../lib.rs` is an abbreviation, not a path.
+    if candidate
+        .split('/')
+        .any(|part| part == "…" || (part.len() >= 3 && part.bytes().all(|b| b == b'.')))
+    {
+        return None;
+    }
     let root = workspace_root?.trim_end_matches('/');
     if root.is_empty() {
         return None;
@@ -2618,8 +2626,20 @@ mod tests {
             })
         );
         // A relative name may not exist in the thread's folder (an Orbit document, a file in
-        // another repo), so it stays plain code.
-        for bare in ["routing.md", "./src/main.rs", "src/a.rs:42", "Cargo.toml"] {
+        // another repo), and an abbreviated path names no file, so both stay plain code.
+        assert_eq!(
+            resolve_clickable_file_path("file:///repo/docs/Release%20Notes.md", Some("/repo"))
+                .map(|location| location.path),
+            Some("docs/Release Notes.md".to_owned())
+        );
+        for bare in [
+            "routing.md",
+            "./src/main.rs",
+            "src/a.rs:42",
+            "Cargo.toml",
+            "/repo/apps/.../src/lib.rs",
+            "/repo/apps/…/src/lib.rs",
+        ] {
             assert_eq!(
                 resolve_clickable_file_path(bare, Some("/repo")),
                 None,

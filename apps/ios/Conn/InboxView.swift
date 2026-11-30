@@ -258,32 +258,36 @@ struct InboxView: View {
 
     static func rows(
         owners: [CoreStore], projectFilter: String?, query searchQuery: String,
-        attention: Set<FfiThreadKey> = []
+        attention: Set<FfiThreadKey>
     ) -> [ScopedRow] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // Machines that share a thread id list it once; the copy a child's request flags wins.
-        var flaggedOwner: [String: ObjectIdentifier] = [:]
-        for owner in owners {
-            for key in attention where key.environmentId == (owner.environmentId ?? "") && flaggedOwner[key.threadId] == nil {
-                flaggedOwner[key.threadId] = ObjectIdentifier(owner)
-            }
+        func flagged(_ row: ScopedRow) -> Bool {
+            attention.contains(FfiThreadKey(environmentId: row.owner.environmentId ?? "", threadId: row.thread.id))
         }
-        var seen = Set<String>()
+        // Machines that share a thread id list it once: the first shown copy, unless a later
+        // shown copy is the one a child's request flags.
+        var masked = Set<String>()
+        var listed: [String: Int] = [:]
         var rows: [ScopedRow] = []
         for owner in owners {
             guard let snapshot = owner.shell else { continue }
             let hidden = Set(snapshot.hiddenThreadIds)
             let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
-            for thread in snapshot.threads
-            where flaggedOwner[thread.id].map({ $0 == ObjectIdentifier(owner) }) ?? seen.insert(thread.id).inserted {
+            for thread in snapshot.threads where !masked.contains(thread.id) {
                 if query.isEmpty && hidden.contains(thread.id) { continue }
                 guard projectFilter == nil || thread.sidebarProjectKey == projectFilter else { continue }
                 let project = projects[thread.projectId]
                 if !query.isEmpty && ![thread.title, thread.branch, thread.orbitProjectSlug ?? project?.title]
                     .compactMap({ $0 }).contains(where: { $0.lowercased().contains(query) }) { continue }
-                rows.append(ScopedRow(thread: thread, owner: owner, project: project))
+                let row = ScopedRow(thread: thread, owner: owner, project: project)
+                if let index = listed[thread.id] {
+                    if flagged(row) && !flagged(rows[index]) { rows[index] = row }
+                } else {
+                    listed[thread.id] = rows.count
+                    rows.append(row)
+                }
             }
-            seen.formUnion(hidden)
+            masked.formUnion(hidden)
         }
         return rows.sorted {
             let lhs = $0.thread, rhs = $1.thread

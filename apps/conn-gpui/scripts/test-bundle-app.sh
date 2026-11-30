@@ -119,14 +119,15 @@ $repo/apps/panels/two|run build"
 
   # Rebuilding over that working bundle with a failing browser-helper build changes nothing.
   app="$repo/apps/conn-gpui/target/$profile/Conn GPUI.app"
-  before="$(cd "$app" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+%s.%N 2>/dev/null | md5sum)"
+  rm -rf "$WORK/before-$profile"
+  cp -R "$app" "$WORK/before-$profile"
   printf '#!/bin/sh\necho new\n' > "$repo/apps/conn-gpui/target/$profile/conn-app"
   rm -f "$repo/target/$profile/conn-browser-panel"
   if run_bundle "$repo" "$profile" 0; then
     fail "$profile: rebuild succeeded without conn-browser-panel"
-  elif [[ "$(cd "$app" && find . -print0 | sort -z | xargs -0 ls -ld --time-style=+%s.%N 2>/dev/null | md5sum)" != "$before" ]] \
+  elif ! diff -r "$WORK/before-$profile" "$app" > "$repo/diff.log" 2>&1 \
     || grep -q new "$app/Contents/MacOS/conn-app"; then
-    fail "$profile: a failed rebuild changed the working bundle"
+    fail "$profile: a failed rebuild changed the working bundle: $(cat "$repo/diff.log")"
   fi
 
   # A different bun than the pinned one must stop the bundle rather than build unpinned assets.

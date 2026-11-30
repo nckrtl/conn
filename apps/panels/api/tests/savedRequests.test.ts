@@ -81,6 +81,7 @@ function fakeHost() {
     getDenied: false,
     postGate: null as Promise<void> | null,
     postFails: false,
+    onPost: null as (() => void) | null,
     show(project: string | null) {
       host.scope = project;
       if (project) host.held.add(project);
@@ -111,6 +112,7 @@ function fakeHost() {
       project: Project;
     };
     if (!host.held.has(save.scope)) return new Response("{}", { status: 409 });
+    host.onPost?.();
     const postGate = host.postGate;
     if (postGate) await postGate;
     if (host.postFails) return new Response("{}", { status: 500 });
@@ -592,5 +594,53 @@ describe("saved requests", () => {
       stopSavedRequestsSync();
       resetStore();
     }
+  });
+
+  test("two acknowledged saves amid remote changes leave nothing dirty to replay", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    boot("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    const row = (id: string, url: string) => ({ ...NATIVE["proj-a"].requests[1], id, url });
+    // Remote: edit request 1, add 9 and 10, select 9.
+    fileA(host).requests[0] = { ...fileA(host).requests[0], url: "https://a.test/remote" };
+    fileA(host).requests.push(row("req00009", "https://a.test/nine"));
+    fileA(host).requests.push(row("req00010", "https://a.test/ten"));
+    fileA(host).selectedId = "req00009";
+
+    let releaseFirst = () => {};
+    let releaseSecond = () => {};
+    host.postGate = new Promise((resolve) => (releaseFirst = resolve));
+    const store = useApiPanelStore.getState();
+    store.updateTab("env:thread-1", "req00002", { body: "one" });
+    flushSavedRequests();
+    store.updateTab("env:thread-1", "req00002", { body: "two" });
+    flushSavedRequests();
+    host.postGate = new Promise((resolve) => (releaseSecond = resolve));
+    const secondArrived = new Promise<void>((resolve) => (host.onPost = resolve));
+    releaseFirst();
+    await secondArrived;
+    // Remote again, between the two acknowledgements: delete 10.
+    fileA(host).requests = fileA(host).requests.filter((r) => r.id !== "req00010");
+    releaseSecond();
+    await savedRequestsIdle();
+
+    expect(host.posts).toHaveLength(2);
+    const byId = new Map(fileA(host).requests.map((r) => [r.id, r]));
+    expect([...byId.keys()].sort()).toEqual(["req00001", "req00002", "req00009"]);
+    expect(byId.get("req00001")?.url).toBe("https://a.test/remote");
+    expect(byId.get("req00002")?.body).toBe("two");
+    expect(fileA(host).selectedId).toBe("req00009");
+    expect([...ids("env:thread-1")].sort()).toEqual(["req00001", "req00002", "req00009"]);
+    expect(shown("env:thread-1").active?.id).toBe("req00009");
+    expect(sessionStorage.getItem("conn-api-unsaved:env:thread-1\u0000proj-a")).toBeNull();
+
+    // Remote deletes another row; the same owner reloads untouched.
+    fileA(host).requests = fileA(host).requests.filter((r) => r.id !== "req00009");
+    reload("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    expect(host.posts).toHaveLength(2);
+    expect(ids("env:thread-1")).not.toContain("req00009");
+    expect(fileA(host).requests.map((r) => r.id)).not.toContain("req00009");
   });
 });

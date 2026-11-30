@@ -180,12 +180,15 @@ function fromFileProject(file: SavedProject): OwnerBucket | null {
   return { tabs, activeTabId: active };
 }
 
-// Folds an acknowledged write into the bucket. Rows unchanged since `sent` was captured take the
-// file's version (another writer's edit) or go (its delete); rows edited since stay dirty.
+// Folds an acknowledged write into the bucket. Rows the user has not changed since `sent` was
+// captured take the file's version (another writer's edit) or go (its delete); rows edited since
+// stay dirty. A row an earlier acknowledgement installed after this capture (as `previous` shows
+// it) is not a user change either, so queued acknowledgements never leave a false dirty state.
 function applyAck(
   bucket: OwnerBucket,
   sentShown: Readonly<Record<string, string>>,
   sentSelected: string | null,
+  previous: Baseline,
   merged: SavedProject,
 ): { bucket: OwnerBucket; baseline: Baseline } {
   const mergedById = new Map(merged.requests.map((r) => [r.id, r]));
@@ -193,7 +196,8 @@ function applyAck(
   const shown: Record<string, string> = {};
   for (const tab of bucket.tabs) {
     const theirs = mergedById.get(tab.id);
-    const sameAsSent = sentShown[tab.id] === pageJson(tab);
+    const json = pageJson(tab);
+    const sameAsSent = sentShown[tab.id] === json || previous.shown[tab.id] === json;
     if (!sameAsSent) {
       tabs.push(tab);
       // Edited again after capture: its baseline is what was sent, so it stays dirty.
@@ -214,7 +218,9 @@ function applyAck(
     tabs.push(tab);
     shown[tab.id] = pageJson(tab);
   }
-  const keepSelection = bucket.activeTabId !== sentSelected;
+  const keepSelection =
+    bucket.activeTabId !== sentSelected &&
+    bucket.activeTabId !== (previous.file?.selectedId ?? null);
   const selected =
     keepSelection && tabs.some((tab) => tab.id === bucket.activeTabId)
       ? bucket.activeTabId
@@ -367,7 +373,8 @@ function saveBinding(key: string, keepalive = false): void {
       const { project: merged } = (await res.json()) as { project?: SavedProject };
       const current = bucketOf(ownerKey, scope);
       if (!merged || !current || bindings.get(key) !== binding) return;
-      const acked = applyAck(current, sentShown, sentSelected, merged);
+      const previousBaseline = baselines.get(key) ?? EMPTY_BASELINE;
+      const acked = applyAck(current, sentShown, sentSelected, previousBaseline, merged);
       baselines.set(key, acked.baseline);
       if (acked.bucket !== current) storeBucket(ownerKey, scope, acked.bucket);
       backup(ownerKey, scope);

@@ -430,11 +430,13 @@ impl ConnApp {
         self.panel_route_menu_open = false;
 
         let mut synced_to_profile = false;
-        if let Some(profile_panel) = self
-            .orbit
-            .profile_panels
-            .iter_mut()
-            .find(|panel| panel.id == id)
+        // A local panel that shadows a profile panel's id keeps its route on this device.
+        if addon.synced
+            && let Some(profile_panel) = self
+                .orbit
+                .profile_panels
+                .iter_mut()
+                .find(|panel| panel.id == id)
         {
             profile_panel.preview_url = effective_preview.clone();
             if let Some(snap_panel) = self

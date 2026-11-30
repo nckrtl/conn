@@ -2335,4 +2335,39 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
             Some("https://orbit-panel.orbit")
         );
     });
+
+    // 7. A local panel that shadows the profile panel's id keeps its route on this device.
+    let local_dir = temp.path().join("orbit");
+    std::fs::create_dir_all(&local_dir).expect("local orbit dir");
+    std::fs::write(
+        local_dir.join(crate::panels::addons::MANIFEST_FILENAME),
+        json!({ "id": "orbit", "name": "Orbit (local)", "url": "http://127.0.0.1:5173" })
+            .to_string(),
+    )
+    .expect("local manifest");
+    let mut local_rx = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.reload_panel_addons(cx);
+            app.dispatch_agent_panel_request_for_test(
+                panel_request(json!({
+                    "requestId": "route-local-1",
+                    "threadId": "thread-selected",
+                    "panel": "addon",
+                    "addonId": "orbit",
+                    "addonAction": "set_route",
+                    "addonArgs": { "url": "http://localhost:5174" },
+                    "focusWindow": false,
+                })),
+                None,
+                cx,
+            )
+        })
+    });
+    render_frames(cx, window);
+    let local_resp = local_rx.try_recv().expect("local set_route answered").panel;
+    assert!(local_resp.ok, "{:?}", local_resp.error);
+    assert_eq!(
+        local_resp.addon_result.as_ref().unwrap()["syncedToProfile"],
+        false
+    );
 }

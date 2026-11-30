@@ -1199,11 +1199,7 @@ impl RightPanel {
                 return false;
             };
             let prev = previous.iter().find(|addon| addon.manifest.id == *id);
-            prev.is_some_and(|p| {
-                p.external_url() == next.external_url()
-                    && p.root_dir == next.root_dir
-                    && p.entry_rel_path == next.entry_rel_path
-            })
+            prev.is_some_and(|p| p.same_host(next))
         });
         cx.notify();
     }

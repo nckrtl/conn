@@ -129,6 +129,16 @@ impl PanelAddon {
             .filter(|s| !s.is_empty())
     }
 
+    /// Whether a mounted host for `self` can keep serving `next`: same page, same files and the
+    /// same bridge grant, so a revoked or added capability remounts the panel.
+    #[must_use]
+    pub(crate) fn same_host(&self, next: &Self) -> bool {
+        self.external_url() == next.external_url()
+            && self.manifest.capabilities == next.manifest.capabilities
+            && self.root_dir == next.root_dir
+            && self.entry_rel_path == next.entry_rel_path
+    }
+
     /// Returns the active external URL (`CONN_WEB_PANEL_<UPPER_ID>_URL`, else `manifest.previewUrl`,
     /// else `manifest.devUrl`, else `manifest.url`), or `None` when the add-on should be served
     /// from `WebBridge`'s loopback static file server.
@@ -725,10 +735,14 @@ pub(crate) fn addon_from_orbit_panel(
         })
         .collect();
 
+    // A synced grant reaches only Orbit-hosted https origins, whose bridge checks the loaded
+    // origin; a loopback panel gets its bridge with no such check, so the profile cannot grant one.
+    let hosted = is_orbit_hosted_panel_url(url)
+        && preview_url.as_deref().is_none_or(is_orbit_hosted_panel_url);
     let capabilities: Vec<String> = descriptor
         .capabilities
         .iter()
-        .filter(|cap| cap.trim() == super::web_bridge::CAPABILITY_ORBIT_GATEWAY)
+        .filter(|cap| hosted && cap.trim() == super::web_bridge::CAPABILITY_ORBIT_GATEWAY)
         .map(|_| super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned())
         .take(1)
         .collect();
@@ -1447,6 +1461,54 @@ mod tests {
             Some("https://orbit.test")
         );
         assert_eq!(addons[1].entry_rel_path, None);
+    }
+
+    #[test]
+    fn synced_orbit_gateway_grant_reaches_only_orbit_hosted_https_panels() {
+        let descriptor = |url: &str, preview: Option<&str>| OrbitPanelDescriptor {
+            id: "orbit".to_owned(),
+            name: "Orbit".to_owned(),
+            icon: None,
+            url: url.to_owned(),
+            preview_url: preview.map(str::to_owned),
+            orbit_project: None,
+            needs_project: false,
+            platforms: Vec::new(),
+            capabilities: vec![super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            tools: Vec::new(),
+        };
+        let granted = |url: &str, preview: Option<&str>| {
+            !addon_from_orbit_panel(&descriptor(url, preview))
+                .expect("valid panel")
+                .manifest
+                .capabilities
+                .is_empty()
+        };
+        assert!(granted("https://orbit.test", None));
+        assert!(granted(
+            "https://orbit.test",
+            Some("https://feature.orbit-panel.test")
+        ));
+        assert!(
+            !granted("http://127.0.0.1:5173", None),
+            "loopback skips the origin check"
+        );
+        assert!(!granted(
+            "https://orbit.test",
+            Some("http://localhost:5173")
+        ));
+        assert!(!granted("https://example.com", None));
+
+        let with = addon_from_orbit_panel(&descriptor("https://orbit.test", None)).expect("valid");
+        let mut without = descriptor("https://orbit.test", None);
+        without.capabilities.clear();
+        let without = addon_from_orbit_panel(&without).expect("valid");
+        assert!(with.same_host(&with.clone()));
+        assert!(
+            !with.same_host(&without),
+            "a revoked grant remounts the panel"
+        );
+        assert!(!without.same_host(&with), "and so does a new one");
     }
 
     #[test]

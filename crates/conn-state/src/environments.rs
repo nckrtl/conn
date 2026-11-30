@@ -1810,7 +1810,6 @@ mod tests {
             merged.shell.subagent_request("parent"),
             Some(crate::shell::PendingSubagentRequest::Approval)
         );
-        assert_eq!(merged.shell.listed_ancestor("task"), Some("parent"));
         assert_eq!(merged.shell.child_approval_threads("parent").len(), 1);
     }
 
@@ -1836,7 +1835,6 @@ mod tests {
             merged.shell.subagent_request("parent"),
             Some(crate::shell::PendingSubagentRequest::Approval)
         );
-        assert_eq!(merged.shell.listed_ancestor("task"), Some("parent"));
         assert_eq!(merged.shell.child_approval_threads("parent").len(), 1);
     }
 
@@ -1870,7 +1868,6 @@ mod tests {
             merged.shell.subagent_request("parent"),
             Some(crate::shell::PendingSubagentRequest::Approval)
         );
-        assert_eq!(merged.shell.listed_ancestor("task"), Some("parent"));
         assert_eq!(merged.shell.child_approval_threads("parent").len(), 1);
     }
 
@@ -1916,7 +1913,6 @@ mod tests {
             merged.shell.subagent_request("parent"),
             Some(crate::shell::PendingSubagentRequest::Approval)
         );
-        assert_eq!(merged.shell.listed_ancestor("task"), Some("parent"));
         assert_eq!(merged.shell.child_approval_threads("parent").len(), 1);
     }
 

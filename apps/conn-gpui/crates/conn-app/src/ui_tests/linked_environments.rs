@@ -85,7 +85,7 @@ fn threads_of_a_linked_environment_are_listed_and_name_their_environment_in_the_
 }
 
 #[gpui_kit::test]
-fn remote_child_opens_from_its_parent_card_without_a_sidebar_row(cx: &mut TestAppContext) {
+fn remote_child_opens_from_its_parent_card_and_reveals_its_own_row(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -140,13 +140,13 @@ fn remote_child_opens_from_its_parent_card_without_a_sidebar_row(cx: &mut TestAp
         w.pointer_down(card, MouseButton::Left, cx);
         w.pointer_up(card, MouseButton::Left, cx);
         w.render_frame(cx);
-        assert!(w.try_find_by_label("Thread favicon: thread-mini").is_none());
     })
     .unwrap();
     assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-mini"));
+    // A delegated task is a row of its own, so opening it widens the filter that hid it.
     assert_eq!(
         cx.read(|cx| app.read(cx).active_workspace_for_test().map(str::to_owned)),
-        Some(conn_state::orbit_filing_key(85))
+        None
     );
     assert_eq!(
         cx.read(|cx| app.read(cx).thread_environment_for_test("thread-mini")),

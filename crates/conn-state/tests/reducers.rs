@@ -3949,7 +3949,7 @@ fn merged_desktop_sidebar_orders_the_iphone_fixture() {
         .chain(settled)
         .map(|t| t.id.as_str())
         .collect();
-    assert_eq!(ids, ["p", "q", "a", "b", "c", "d", "s", "t"]);
+    assert_eq!(ids, ["p", "q", "a", "b", "delegated", "c", "d", "s", "t"]);
     assert_eq!(shell.find_thread("b").unwrap().title, "Primary b");
 }
 

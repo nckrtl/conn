@@ -896,9 +896,9 @@ impl ShellState {
     }
 
     /// The thread whose sidebar row stands for `thread_id` (`resolveListedAncestorThreadRef`):
-    /// itself when the sidebar lists it, else its nearest ancestor it lists, so a subagent, a side
-    /// chat or a delegated task that is open keeps its parent's row current. A chain that breaks
-    /// (a parent the shell does not know, or a loop) stands for the thread itself.
+    /// itself when the sidebar lists it, else its nearest listed ancestor, so a subagent or side
+    /// chat that is open keeps its parent's row current. A chain that breaks (a parent the shell
+    /// does not know, or a loop) stands for the thread itself.
     #[must_use]
     pub fn listed_ancestor<'a>(&'a self, thread_id: &str) -> Option<&'a str> {
         let (start, start_env) = self.find_thread_with_environment(thread_id)?;
@@ -906,16 +906,11 @@ impl ShellState {
         let mut visited: HashSet<&str> = HashSet::new();
         // The bound only ends a chain that loops without revisiting.
         for _ in 0..64 {
-            let parent_id = if is_listed_lineage(&thread.lineage) {
-                match thread.delegated_from.as_ref() {
-                    Some(from) => from.thread_id.as_str(),
-                    None => return Some(thread.id.as_str()),
-                }
-            } else {
-                match thread.lineage.parent_thread_id.as_deref() {
-                    Some(parent) => parent,
-                    None => return Some(start.id.as_str()),
-                }
+            if is_listed_lineage(&thread.lineage) {
+                return Some(thread.id.as_str());
+            }
+            let Some(parent_id) = thread.lineage.parent_thread_id.as_deref() else {
+                return Some(start.id.as_str());
             };
             if !visited.insert(thread.id.as_str()) {
                 return Some(start.id.as_str());
@@ -924,13 +919,7 @@ impl ShellState {
                 return Some(start.id.as_str());
             };
             // Another environment's copy of the parent id is not the parent.
-            let parent_here = match thread.delegated_from.as_ref() {
-                Some(from) if is_listed_lineage(&thread.lineage) => {
-                    self.delegated_by(from, parent_env)
-                }
-                _ => same_environment(thread_env, parent_env),
-            };
-            if !parent_here {
+            if !same_environment(thread_env, parent_env) {
                 return Some(start.id.as_str());
             }
             (thread, thread_env) = (parent, parent_env);
@@ -938,18 +927,19 @@ impl ShellState {
         Some(start.id.as_str())
     }
 
-    /// Whether the sidebar lists a row for `thread`: not a subagent or side chat, and not a task
-    /// shown under the thread that delegated it (`isShownUnderParent`).
+    /// Whether the sidebar lists a row for `thread`: not a subagent or side chat. A task another
+    /// environment delegated here is a top-level thread on this server, so it is listed too;
+    /// its requests still roll up to the thread that delegated it.
     #[must_use]
     pub fn is_listed(&self, thread: &ThreadShell) -> bool {
-        is_listed_lineage(&thread.lineage) && thread.delegated_from.is_none()
+        is_listed_lineage(&thread.lineage)
     }
 
-    /// Whether `thread` lives under another thread rather than in the list: a subagent, a side
-    /// chat, or a task shown under the thread that delegated it.
+    /// Whether `thread` lives under another thread rather than in the list: a subagent or a side
+    /// chat.
     #[must_use]
     pub fn is_child(thread: &ThreadShell) -> bool {
-        !is_listed_lineage(&thread.lineage) || thread.delegated_from.is_some()
+        !is_listed_lineage(&thread.lineage)
     }
 
     /// What `thread_id`'s subagents, side chats and delegated tasks ask of the user
@@ -1799,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegated_task_shows_under_its_listed_parent_and_a_fork_is_listed() {
+    fn a_delegated_task_and_a_fork_are_listed_on_their_own() {
         let delegated = |t: &mut Value| {
             t["delegatedFrom"] =
                 json!({"environmentId": "env-b", "threadId": "parent", "title": "Parent"});
@@ -1820,13 +1810,13 @@ mod tests {
             .map(|t| t.id.clone())
             .collect();
         listed.sort();
-        assert_eq!(listed, ["fork", "parent"]);
-        assert_eq!(state.listed_ancestor("task"), Some("parent"));
+        assert_eq!(listed, ["fork", "parent", "task"]);
+        assert_eq!(state.listed_ancestor("task"), Some("task"));
         assert_eq!(state.listed_ancestor("fork"), Some("fork"));
     }
 
     #[test]
-    fn delegated_children_remain_openable_and_unlisted_with_an_archived_or_absent_parent() {
+    fn delegated_tasks_are_listed_whatever_their_parent() {
         let delegated = |parent: &'static str| {
             move |t: &mut Value| {
                 t["delegatedFrom"] =
@@ -1847,11 +1837,17 @@ mod tests {
             ],
             None,
         );
-        assert!(state.top_level_active_threads().next().is_none());
-        assert!(state.find_thread("orphan").is_some());
-        assert!(state.find_thread("settled-child").is_some());
-        assert_eq!(ids(&state.all_settled_threads()), ["archived-parent"]);
-        assert_eq!(state.listed_ancestor("task"), Some("archived-parent"));
+        let mut active: Vec<&str> = state
+            .top_level_active_threads()
+            .map(|t| t.id.as_str())
+            .collect();
+        active.sort_unstable();
+        assert_eq!(active, ["orphan", "task"]);
+        assert_eq!(
+            ids(&state.all_settled_threads()),
+            ["settled-child", "archived-parent"]
+        );
+        assert_eq!(state.listed_ancestor("task"), Some("task"));
     }
 
     fn settled(id: &str, at: &str) -> Value {

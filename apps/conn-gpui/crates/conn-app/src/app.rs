@@ -662,9 +662,7 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }
-                crate::chat::ChatEvent::OpenFile(location) => {
-                    app.open_chat_file(location.clone(), cx)
-                }
+                crate::chat::ChatEvent::OpenFile(link) => app.open_chat_file(link.clone(), cx),
                 crate::chat::ChatEvent::OpenInBrowser(url) => {
                     app.open_browser_tab(url.clone(), false, cx);
                 }
@@ -761,8 +759,12 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::Annotation(action) => {
                     app.handle_annotation_action(action.clone(), cx);
                 }
-                crate::panels::RightPanelEvent::OpenBrowserTab { url, background } => {
-                    app.open_browser_tab(url.clone(), *background, cx);
+                crate::panels::RightPanelEvent::OpenBrowserTab {
+                    url,
+                    background,
+                    from,
+                } => {
+                    app.open_browser_tab_from(url.clone(), *background, *from, cx);
                 }
                 crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
                 // A page navigates rarely; the save writes only when the layout changed.

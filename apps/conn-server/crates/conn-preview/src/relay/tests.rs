@@ -311,7 +311,7 @@ async fn recordings_stay_off_desktop_tabs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_silent_desktop_times_out_and_is_released_but_a_slow_read_is_not() {
+async fn a_silent_desktop_times_out_and_stays_registered() {
     let relay = Relay::default();
     let id = relay
         .register("s", "env", "thread", "tab", "Mac", SecretAccess::Allowed)
@@ -333,9 +333,59 @@ async fn a_silent_desktop_times_out_and_is_released_but_a_slow_read_is_not() {
         .unwrap()
         .unwrap_err();
     assert_eq!(action.tag, "PreviewAutomationTimeoutError");
-    // The host is gone: its stream ends so the desktop registers again.
-    assert!(relay.tabs("env", "thread").is_empty());
-    while feed.receiver.recv().await.is_some() {}
+    assert!(
+        action
+            .message
+            .ends_with("the action may have run. Check the page before retrying.")
+    );
+    // A timeout keeps the host: the next call still goes to the desktop, not the server.
+    assert_eq!(relay.tabs("env", "thread").len(), 1);
+    let late = request(&mut feed).await;
+    answer(&relay, "s", &late, json!({"ok": true, "result": {}}));
+    let next = relay.invoke(call("snapshot", None, true));
+    let answered = async {
+        let event = loop {
+            let event = request(&mut feed).await;
+            if event["request"]["operation"] == "snapshot" {
+                break event;
+            }
+        };
+        answer(
+            &relay,
+            "s",
+            &event,
+            json!({"ok": true, "result": {"url": "about:blank"}}),
+        );
+    };
+    let (next, ()) = tokio::join!(next, answered);
+    let next = next.expect("the desktop serves the next call").unwrap();
+    assert_eq!(next.value["url"], "about:blank");
+    assert_eq!(next.tab.as_deref(), Some("tab"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_timed_out_before_the_desktop_read_it_is_never_delivered() {
+    let relay = Relay::default();
+    let id = relay
+        .register("s", "env", "thread", "tab", "Mac", SecretAccess::Allowed)
+        .unwrap();
+    let mut feed = relay.requests("s", &id).unwrap();
+    assert_eq!(feed.recv().await.unwrap()["type"], "connected");
+    // The desktop reads nothing while the click times out.
+    let failure = relay
+        .invoke(call("click", Some("tab"), true))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.tag, "PreviewAutomationTimeoutError");
+    let next = relay.invoke(call("snapshot", Some("tab"), true));
+    let delivered = async {
+        let event = feed.recv().await.expect("an event");
+        assert_eq!(event["request"]["operation"], "snapshot", "{event}");
+        answer(&relay, "s", &event, json!({"ok": true, "result": {}}));
+    };
+    let (next, ()) = tokio::join!(next, delivered);
+    assert!(next.unwrap().is_ok());
 }
 
 #[tokio::test]
@@ -388,6 +438,23 @@ fn remote_errors_read_as_t3_reports_them() {
             json!({"_tag":"PreviewAutomationTimeoutError","message":"","detail":{"timeoutMs":99_999,"pendingStages":["frames","screenshot"]}})
         ),
         "Preview automation type timed out after 15000ms. Waiting for: frames, screenshot."
+    );
+    assert_eq!(
+        message(
+            json!({"_tag":"PreviewAutomationTimeoutError","message":"","detail":{"reason":"The click was not sent: \"aria-ref=t3-a-e1\" never became clickable."}})
+        ),
+        "Preview automation type timed out after 15000ms. The click was not sent: \"aria-ref=t3-a-e1\" never became clickable."
+    );
+    // A desktop names what failed; one that predates `reason` still reads as before.
+    assert_eq!(
+        message(
+            json!({"_tag":"PreviewAutomationExecutionError","message":"","detail":{"reason":"The page threw: SyntaxError: Unexpected token '<'"}})
+        ),
+        "Preview automation type failed: The page threw: SyntaxError: Unexpected token '<'"
+    );
+    assert_eq!(
+        message(json!({"_tag":"PreviewAutomationExecutionError","message":""})),
+        "Preview automation type failed on client desktop-1."
     );
     assert_eq!(
         context.classify(None).message,

@@ -172,6 +172,28 @@ pub struct DesktopFeed {
     connection_id: String,
 }
 
+impl DesktopFeed {
+    /// The next event for the desktop. A request whose caller already stopped waiting (it timed
+    /// out or went away) is skipped: it must not run after the agent was told it did not.
+    pub async fn recv(&mut self) -> Option<Value> {
+        loop {
+            let event = self.receiver.recv().await?;
+            let request_id = (event["type"] == "request")
+                .then(|| event.pointer("/request/requestId").and_then(Value::as_str))
+                .flatten();
+            let live = match (request_id, self.state.upgrade()) {
+                // The request and its pending entry are added under one lock, so a request
+                // read here always finds its entry while its caller waits.
+                (Some(id), Some(state)) => lock(&state).pending.iter().any(|(p, _)| p == id),
+                _ => true,
+            };
+            if live {
+                return Some(event);
+            }
+        }
+    }
+}
+
 impl Drop for DesktopFeed {
     fn drop(&mut self) {
         if let Some(state) = self.state.upgrade() {
@@ -561,9 +583,16 @@ impl Relay {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Outcome::Disconnected,
             Err(_) => {
-                // Never replay an action that may have run; a slow read keeps the host.
+                // Never replay an action that may have run. The host stays registered either
+                // way: a slow page is not a gone desktop (its stream ending is), and dropping it
+                // would send the agent's next call to the server's own browser. A late answer
+                // finds no pending request and is dropped (`respond`).
                 if call.update_current_tab {
-                    disconnect(&mut state, &context.connection_id);
+                    let mut failure = context.timeout(None);
+                    failure.message.push_str(
+                        " The desktop did not answer, so the action may have run. Check the page before retrying.",
+                    );
+                    return Some(Err(failure));
                 }
                 return Some(Err(context.timeout(None)));
             }
@@ -638,6 +667,12 @@ fn selector(input: &Value) -> Option<(&'static str, usize)> {
     None
 }
 
+/// What a desktop said went wrong (`detail.reason`), cut to a bounded length.
+fn reason(detail: Option<&Value>) -> Option<String> {
+    let reason = detail?.get("reason")?.as_str()?.trim();
+    (!reason.is_empty()).then(|| reason.chars().take(1_000).collect())
+}
+
 #[derive(Debug)]
 struct Context {
     operation: String,
@@ -707,6 +742,10 @@ impl Context {
         );
         if let Some(stages) = stages.filter(|s| !s.is_empty()) {
             message.push_str(&format!(" Waiting for: {}.", stages.join(", ")));
+        }
+        if let Some(reason) = reason(detail) {
+            message.push(' ');
+            message.push_str(&reason);
         }
         Self::failure("PreviewAutomationTimeoutError", message)
     }
@@ -819,7 +858,10 @@ impl Context {
             ),
             _ => Self::failure(
                 "PreviewAutomationExecutionError",
-                format!("Preview automation {op} failed on client {client}."),
+                match reason(detail) {
+                    Some(reason) => format!("Preview automation {op} failed: {reason}"),
+                    None => format!("Preview automation {op} failed on client {client}."),
+                },
             ),
         }
     }

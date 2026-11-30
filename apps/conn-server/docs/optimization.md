@@ -166,6 +166,73 @@ order it took 363/195/206/602 ms. SQLite reported 7,744 retained statement
 bytes with the cache and zero without it. This probe covered two queries.
 It does not measure the server's full cache occupancy.
 
+A second probe used the production entities table and its indexes. It
+prepared and executed each of the seven queries used to build a shell row
+on an empty table. SQLite reported 72,448 bytes of retained statement
+memory. The latest, active and activity run queries used 19,400, 12,752
+and 12,776 bytes. The latest user and authored message queries used 9,768
+and 10,008 bytes. The pending request and secret queries used 2,864 and
+4,880 bytes. This measures the prepared statements in isolation.
+
+The recorded ten-thread workload compared the owned-JSON build with the
+same build using cached statements in `shell::one`. Both completed ten turns.
+
+| Metric | Control | Cached |
+| --- | ---: | ---: |
+| Allocation calls (GNU DHAT) | 1,462,121 | 1,286,265 |
+| Total allocated bytes | 365,960,903 | 332,948,151 |
+| Bytes live at peak | 8,476,663 | 8,568,950 |
+| Musl executable bytes | 33,720,672 | 33,720,672 |
+| Clean build seconds | 523.54 | 597.29 |
+| Median startup over ten launches, ms | 97.39 | 87.01 |
+| Median startup RSS / anonymous PSS, KiB | 22,810 / 4,658 | 22,650 / 4,498 |
+| Post-load RSS / anonymous PSS, MiB | 31.4 / 10.9 | 31.4 / 11.0 |
+| After 120 idle seconds, RSS / anonymous PSS, MiB | 31.4 / 11.0 | 31.4 / 11.0 |
+
+The first DHAT run saved 175,856 allocations and raised peak live memory
+by 92,287 bytes. A second pair measured 1,429,040 allocations in the
+control and 1,231,761 with caching. Peak live bytes were 8,884,623 and
+9,034,828 respectively. Both pairs reduced allocations and raised peak
+live memory. These runs used the subsequently rejected owned-JSON build
+as their common base. Acceptance requires a fresh comparison on the restored
+serialization code. Build and startup times above are single batches on
+shared hardware.
+
+On the restored base, the cached executable stayed at 33,720,672 bytes.
+The clean build took 618.18 seconds. After ten turns, RSS and anonymous
+PSS were 31.3 and 10.9 MiB. After 120 idle seconds they were 22.5 and
+2.1 MiB. The first ten launches in separate batches took 52.76 ms for
+the control and 101.04 ms for the candidate (medians). Across 40 launches
+per binary, interleaved ABBA on the same CPU cores, the medians were
+86.73 and 75.15 ms. Both had median anonymous PSS of 4,308 KiB.
+
+Median startup RSS rose by 2,468 KiB in that interleaved trial. A follow-up
+read each process's Linux memory mappings across ten launches per executable
+and ten more per byte-identical copy. The original control and candidate
+had median RSS of 25,204 and 22,462 KiB. The fresh copies measured 28,166
+and 28,148 KiB, both with 25,444 KiB resident in the executable mapping.
+The direction of the original RSS difference did not reproduce.
+
+The restored-base DHAT run reduced allocation calls from 1,504,249 to
+1,291,322 (14.16%) and total allocated bytes from 374,988,069 to
+333,993,843 (10.93%). At peak the candidate retained 8,967,622 bytes,
+up 383,820 bytes (4.47%) from 8,583,802. Allocations with SQLite prepare
+frames fell from 230,969 to 131,515, while live bytes from those frames
+rose from 660,200 to 692,872. The peak rose in all three comparisons,
+including both runs on the earlier base. Reject caching all seven queries.
+The production helper again uses the original uncached call.
+
+#### Borrowing SQLite text during JSON decoding
+
+In the packed control, all SQLite string conversions together accounted
+for 5,084 of 1,569,168 allocation calls (0.32%), 5,287,874 of 384,374,347
+allocated bytes (1.38%), and 24 bytes live at global peak. The deeper
+selector control measured 4,881 of 1,506,617 calls (0.32%) and 5,047,544
+of 370,415,967 bytes (1.36%). These include reads outside the JSON decoder.
+Borrowing text while decoding can avoid only the temporary input strings.
+The returned JSON still owns its keys and values. Defer this change given
+the small measured share and the need to preserve decoding errors.
+
 ### Rejected experiment: TCP_NODELAY on the main listener
 
 A one-line listener change reduced command-to-both-streams p50 from 43.03–47.11 ms

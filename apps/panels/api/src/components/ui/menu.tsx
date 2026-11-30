@@ -1,6 +1,7 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu";
 import type * as React from "react";
 
+import { Icon } from "@/components/Icon";
 import { cn } from "@/lib/utils";
 
 export const Menu = BaseMenu.Root;
@@ -45,6 +46,7 @@ export function MenuItem({
   return (
     <BaseMenu.Item className={cn(rowClass, checked && "bg-foreground/8", className)} {...props}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
+      {checked ? <Icon name="check" size={14} /> : null}
     </BaseMenu.Item>
   );
 }
@@ -60,6 +62,9 @@ export function MenuRadioItem({
       {...props}
     >
       <span className="min-w-0 flex-1 truncate">{children}</span>
+      <BaseMenu.RadioItemIndicator>
+        <Icon name="check" size={14} />
+      </BaseMenu.RadioItemIndicator>
     </BaseMenu.RadioItem>
   );
 }

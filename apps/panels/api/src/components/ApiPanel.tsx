@@ -23,6 +23,7 @@ import { API_METHODS, type ApiRequestDraft } from "@/types";
 
 export function ApiPanel() {
   const [editorTab, setEditorTab] = useState<EditorTab>("headers");
+  const bridge = useApiPanelStore((state) => state.bridge);
   const activeOwnerKey = useApiPanelStore((state) => state.activeOwnerKey);
   const bucket = useApiPanelStore((state) => state.byOwner[state.activeOwnerKey]);
   const requests = bucket?.tabs ?? [];
@@ -150,7 +151,7 @@ export function ApiPanel() {
           </div>
 
           <Tooltip
-            label="Send (⌘↵)"
+            label={bridge ? "Send (⌘↵) via Conn" : "Send (⌘↵) via browser fetch"}
             render={
               <IconButton
                 icon={sending ? "spinner" : "send"}

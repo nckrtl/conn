@@ -1,6 +1,12 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
-import { EmptyState, IconButton, SectionTabs, WarningNotice } from "@/components/chrome";
+import {
+  EmptyState,
+  IconButton,
+  SectionTabs,
+  TextButton,
+  WarningNotice,
+} from "@/components/chrome";
 import { Icon } from "@/components/Icon";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
@@ -72,12 +78,16 @@ export function ApiResponseView({
 }) {
   const [tab, setTab] = useState<ResponseTab>("body");
 
-  if (!response) {
+  const [raw, setRaw] = useState(false);
+  const body = useMemo(() => (response ? responseBodyContent(response) : null), [response]);
+
+  if (!response || !body) {
     return <EmptyState>{sending ? SENDING_TEXT : IDLE_TEXT}</EmptyState>;
   }
 
   const summary = responseSummary(response);
-  const body = responseBodyContent(response);
+  const hasRawView = response.bodyEncoding === "text" && !body.empty && body.text !== response.body;
+  const displayedBody = raw && hasRawView ? response.body : body.text;
   const trailing = sending ? (
     <Icon name="spinner" size={16} className="text-muted-foreground" />
   ) : summary ? (
@@ -105,8 +115,13 @@ export function ApiResponseView({
       ))}
       <div className="group relative min-h-0 flex-1 overflow-y-auto">
         {tab === "body" && !body.empty && body.text ? (
-          <div className="absolute end-2 top-1 opacity-0 focus-within:opacity-100 group-hover:opacity-100">
-            <CopyBodyButton text={body.text} />
+          <div className="absolute end-2 top-1 flex items-center rounded-md bg-background opacity-0 focus-within:opacity-100 group-hover:opacity-100">
+            {hasRawView ? (
+              <TextButton onClick={() => setRaw(!raw)}>
+                {raw ? "Show formatted" : "Show raw"}
+              </TextButton>
+            ) : null}
+            <CopyBodyButton text={displayedBody} />
           </div>
         ) : null}
         {tab === "body" ? (
@@ -118,7 +133,7 @@ export function ApiResponseView({
                 : "font-mono text-xs leading-[18px] text-foreground",
             )}
           >
-            {body.text}
+            {displayedBody}
           </div>
         ) : (
           <div className="flex flex-col pb-2">

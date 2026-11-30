@@ -199,7 +199,47 @@ pub(crate) fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
     {
         return false;
     }
+    // The parser already resolves some dot segments, so check the path as written too.
+    let after_scheme = raw.trim().split_once("://").map_or("", |(_, rest)| rest);
+    let raw_path = after_scheme
+        .find(['/', '\\'])
+        .map_or("", |start| &after_scheme[start..]);
+    let raw_path = raw_path.split(['?', '#']).next().unwrap_or("");
     parsed.path().starts_with("/api/v1/")
+        && !has_unsafe_path_segment(parsed.path())
+        && !has_unsafe_path_segment(raw_path)
+}
+
+/// True when a path segment percent-decodes to `.` or `..`, holds `/` or `\`, or fails to
+/// decode. Orbit's Caddy decodes and resolves these before routing. Mirrors
+/// `conn_orbit::gateway::has_unsafe_segment`, which conn-app does not depend on.
+#[cfg(any(test, feature = "panel-api"))]
+fn has_unsafe_path_segment(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| match percent_decode_segment(segment) {
+            None => true,
+            Some(decoded) => {
+                decoded == "." || decoded == ".." || decoded.contains('/') || decoded.contains('\\')
+            }
+        })
+}
+
+#[cfg(any(test, feature = "panel-api"))]
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Drops caller headers that could change where a scoped `orbit.gateway` request is routed or
@@ -864,6 +904,23 @@ mod tests {
         assert!(is_allowed_orbit_gateway_url(
             "https://GATEWAY.ORBIT/api/v1/broadcasting/auth"
         ));
+        assert!(is_allowed_orbit_gateway_url(
+            "https://gateway.orbit/api/v1/nodes?x=1"
+        ));
+        for bypass in [
+            "https://gateway.orbit/api/v1/..%2f..%2fadmin",
+            "https://gateway.orbit/api/v1/..%2F..%2Fadmin",
+            "https://gateway.orbit/api/v1/%2e%2e/x",
+            "https://gateway.orbit/api/v1/%2E%2e/x",
+            "https://gateway.orbit/api/v1/.%2e/x",
+            "https://gateway.orbit/api/v1/%2e/x",
+            "https://gateway.orbit/api/v1/..%5c",
+            "https://gateway.orbit/api/v1/..%5Cadmin",
+            "https://gateway.orbit/api/v1/nodes%2f..%2f..%2fadmin",
+            "https://gateway.orbit/api/v1/bad%zz",
+        ] {
+            assert!(!is_allowed_orbit_gateway_url(bypass), "{bypass}");
+        }
 
         assert!(!is_allowed_orbit_gateway_url(
             "http://gateway.orbit/api/v1/nodes"

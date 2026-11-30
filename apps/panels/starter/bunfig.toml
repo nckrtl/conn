@@ -1,3 +1,0 @@
-[test]
-# The browser suite launches Chrome once; give it room on slow machines.
-timeout = 20000

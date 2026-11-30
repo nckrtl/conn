@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "bun test tests/unit",
-    "test:browser": "bun test tests/browser",
+    "test:browser": "bun test --timeout 20000 tests/browser",
     "manifest": "bun scripts/manifest.ts",
     "verify": "bun run typecheck && bun run test && bun run build && bun run test:browser"
   },

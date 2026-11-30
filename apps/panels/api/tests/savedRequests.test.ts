@@ -643,4 +643,36 @@ describe("saved requests", () => {
     expect(ids("env:thread-1")).not.toContain("req00009");
     expect(fileA(host).requests.map((r) => r.id)).not.toContain("req00009");
   });
+
+  test("a refused delete of the last request replays once and stays deleted", async () => {
+    for (const independent of [false, true]) {
+      const host = fakeHost();
+      const fileB = () => host.file["proj-b"] as Project;
+      host.show("proj-b");
+      boot("env:thread-1", "proj-b");
+      await savedRequestsIdle();
+      host.postFails = true;
+      useApiPanelStore.getState().closeTab("env:thread-1", "req00003");
+      await savedRequestsIdle();
+      host.postFails = false;
+      // Another client adds a request before this page recovers.
+      const added = { ...NATIVE["proj-b"].requests[0], id: "req00011", url: "https://b.test/new" };
+      if (independent) fileB().requests.push(added);
+      reload("env:thread-1", "proj-b");
+      await savedRequestsIdle();
+
+      expect(host.posts).toHaveLength(1);
+      const expected = independent ? ["req00011"] : [];
+      expect(fileB().requests.map((r) => r.id)).toEqual(expected);
+      expect(ids("env:thread-1")).not.toContain("req00003");
+      if (independent) expect(ids("env:thread-1")).toEqual(["req00011"]);
+
+      reload("env:thread-1", "proj-b");
+      await savedRequestsIdle();
+      expect(host.posts).toHaveLength(1);
+      expect(ids("env:thread-1")).not.toContain("req00003");
+      stopSavedRequestsSync();
+      resetStore();
+    }
+  });
 });

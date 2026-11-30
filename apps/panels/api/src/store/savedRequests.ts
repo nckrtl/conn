@@ -270,9 +270,11 @@ function writeUnsaved(key: string, value: Unsaved | null): void {
   }
 }
 
-function restoreUnsaved(unsaved: Unsaved): OwnerBucket | null {
+// An empty list is a deliberate delete of every request: it restores to a fresh bucket that is
+// still dirty against the backup's baseline, so the deletion is replayed.
+function restoreUnsaved(unsaved: Unsaved): OwnerBucket {
   const tabs = unsaved.requests.map(fromSavedRequest);
-  if (tabs.length === 0) return null;
+  if (tabs.length === 0) return seedBucket();
   const active = tabs.find((tab) => tab.id === unsaved.selectedId)?.id ?? tabs[0].id;
   return { tabs, activeTabId: active };
 }
@@ -432,10 +434,9 @@ async function loadActive(): Promise<void> {
   // Drafts a reload, refused save or failed read left behind come back with their own baseline.
   if (!baselines.has(key)) {
     const unsaved = readUnsaved(key);
-    const restored = unsaved && restoreUnsaved(unsaved);
-    if (unsaved && restored) {
+    if (unsaved) {
       baselines.set(key, unsaved.baseline);
-      setBucket(ownerKey, restored);
+      setBucket(ownerKey, restoreUnsaved(unsaved));
     }
   }
   const isCurrent = () => {

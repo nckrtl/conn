@@ -15,6 +15,9 @@ import {
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
+import { OrchestratorToolkit } from "../../apps/server/src/mcp/toolkits/orchestrator/tools.ts";
+import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "../../packages/provider-core/src/server/orchestrationInstructions.ts";
+
 import {
   answerToolCall,
   buildBase,
@@ -5023,4 +5026,34 @@ it.each([
     }),
     [],
   );
+});
+
+it("keeps Orbit session and external peer routes in the Rust and TypeScript agent contracts", () => {
+  const rust = new URL("../../apps/conn-server/crates/conn-mcp/src/", import.meta.url);
+  const instructions = NodeFS.readFileSync(new URL("instructions.txt", rust), "utf8");
+  const routes = instructions
+    .split("\n")
+    .filter(
+      (line) => line.includes("conn-environment-list") || line.includes("`conn_environment_link`"),
+    );
+  expect(routes).toHaveLength(2);
+  expect(routes[0]).toMatch(
+    /instance_id.*conn-environment-session\(\{environment: environment_id\}\).*202.*url.*bearer/i,
+  );
+  expect(routes[0]).toContain("re-read the session");
+  expect(routes[0]).toContain("Never print the bearer");
+  expect(routes[0]).toMatch(/Report Orbit errors.*No link card or host fallback/);
+  expect(routes[1]).toMatch(/external machine.*conn_environment_links.*conn_environment_link`/i);
+  for (const route of routes) expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(route);
+
+  const catalog = NodeFS.readFileSync(new URL("catalog.jsonl", rust), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { name: string; description: string });
+  for (const name of ["conn_environment_links", "conn_environment_link"] as const) {
+    const description = OrchestratorToolkit.tools[name].description;
+    expect(description).toMatch(/external machine/i);
+    expect(description).toContain("conn-environment-session");
+    expect(catalog.find((tool) => tool.name === name)?.description).toBe(description);
+  }
 });

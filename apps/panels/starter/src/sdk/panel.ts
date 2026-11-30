@@ -24,7 +24,6 @@ export function defineTool<S extends AnyShape, R>(
   return tool;
 }
 
-// oxlint-disable-next-line typescript/no-explicit-any -- a registry of heterogeneous tool types.
 export type AnyTool = ToolDefinition<any, unknown>;
 
 export interface PanelDefinition<Tools extends Record<string, AnyTool>> {

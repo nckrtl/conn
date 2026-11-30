@@ -1,19 +1,19 @@
 // Drives the production build in headless Chrome with no backend: a local static server for
 // dist/, every other request blocked, and Conn's host simulated with its own JavaScript.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { type Browser, chromium, type Page } from "playwright-core";
 
 import { hostPanelCallJs, hostToolCallJs, LIGHT_THEME, THREAD_CONTEXT } from "../host-sim";
 
-const dist = join(import.meta.dir, "../../dist");
+const dist = NodePath.join(import.meta.dir, "../../dist");
 const executablePath =
   process.env.CONN_PANEL_BROWSER ??
   process.env.AGENT_BROWSER_EXECUTABLE_PATH ??
   process.env.CHROME_PATH;
 
-if (!existsSync(join(dist, "index.html"))) {
+if (!NodeFS.existsSync(NodePath.join(dist, "index.html"))) {
   throw new Error("Run `bun run build` before the browser tests.");
 }
 if (!executablePath) {
@@ -25,7 +25,7 @@ const server = Bun.serve({
   port: 0,
   async fetch(request) {
     const path = new URL(request.url).pathname;
-    const file = Bun.file(join(dist, path === "/" ? "index.html" : path));
+    const file = Bun.file(NodePath.join(dist, path === "/" ? "index.html" : path));
     return (await file.exists()) ? new Response(file) : new Response("Not found", { status: 404 });
   },
 });

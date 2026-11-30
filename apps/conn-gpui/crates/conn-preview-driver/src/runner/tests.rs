@@ -878,3 +878,36 @@ async fn type_with_submit_presses_enter_after_typing() {
     assert_eq!(key_events[1]["type"], "keyUp");
     assert_eq!(key_events[1]["key"], "Enter");
 }
+
+/// A page that embeds frames (as most consoles do) is snapshot from its top document, with a note.
+#[tokio::test]
+async fn a_page_with_frames_is_snapshot_with_a_note() {
+    let page = FakePage::new(move |method, params| {
+        if method == "Page.getFrameTree" {
+            return Ok(json!({"frameTree": {
+                "frame": {"id": "frame"},
+                "childFrames": [{"frame": {"id": "ads"}}, {"frame": {"id": "help"}}],
+            }}));
+        }
+        if method == "Runtime.evaluate"
+            && params["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains("__connRefGeneration"))
+        {
+            return Ok(json!({"result": {"value": {
+                "url": "http://console.test/",
+                "title": "Console",
+                "visibleText": "Create client",
+                "accessibilityTree": "- button \"Create\" [ref=t3-g-e1]",
+            }}}));
+        }
+        page_script(|_, _| Ok(json!({})))(method, params)
+    });
+    let response = runner(&page)
+        .respond(request(PreviewAutomationOperation::Snapshot, json!({})))
+        .await;
+    assert_eq!(
+        result(&response)["accessibilityTree"],
+        "# The page embeds 2 frames (iframe); a frame's content is not in this snapshot.\n- button \"Create\" [ref=t3-g-e1]"
+    );
+}

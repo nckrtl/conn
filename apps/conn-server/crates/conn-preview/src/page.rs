@@ -140,14 +140,7 @@ pub(crate) async fn snapshot(
     let tree = browser
         .send("Page.getFrameTree", json!({}), Some(session))
         .await?;
-    // Child-frame snapshots fail closed until their DOM readers can be verified.
-    if tree
-        .pointer("/frameTree/childFrames")
-        .and_then(Value::as_array)
-        .is_some_and(|v| !v.is_empty())
-    {
-        return Err(Error("A frame on the page didn't answer within 1000ms, so its content couldn't be checked for hidden values. Try the snapshot again.".into()));
-    }
+    let frames = child_frames(&tree);
     let dotted_script = &spec()?.scripts.dotted;
     let read_dotted = format!("return {dotted_script};");
     let before = utility(browser, session, &read_dotted).await?;
@@ -197,10 +190,15 @@ pub(crate) async fn snapshot(
     if input.get("compact").and_then(Value::as_bool) == Some(true) {
         page["visibleText"] = json!("");
         if let Some(tree) = page.get("accessibilityTree").and_then(Value::as_str) {
-            page["accessibilityTree"] = json!(compact_accessibility_tree(tree));
+            page["accessibilityTree"] = json!(compact_accessibility_tree(tree, width));
         }
     }
 
+    if frames > 0
+        && let Some(text) = page.get("accessibilityTree").and_then(Value::as_str)
+    {
+        page["accessibilityTree"] = json!(format!("{}\n{text}", frames_note(frames)));
+    }
     for key in ["visibleText", "accessibilityTree"] {
         if let Some(text) = page.get(key).and_then(Value::as_str).map(str::to_owned) {
             page[key] = json!(text.chars().take(20_000).collect::<String>());
@@ -211,6 +209,21 @@ pub(crate) async fn snapshot(
     page["actionTimeline"] = json!([]);
     page["screenshot"] = json!({"mimeType":"image/png","width":(width*2.*scale).round() as u64,"height":(height*2.*scale).round() as u64,"data":data});
     Ok(page)
+}
+
+/// How many frames the page embeds. A snapshot reads only the top document (its text and tree
+/// scripts never enter a frame), so a frame's hidden values cannot reach it.
+fn child_frames(tree: &Value) -> usize {
+    tree.pointer("/frameTree/childFrames")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+fn frames_note(frames: usize) -> String {
+    let noun = if frames == 1 { "frame" } else { "frames" };
+    format!(
+        "# The page embeds {frames} {noun} (iframe); a frame's content is not in this snapshot."
+    )
 }
 
 #[derive(Debug)]
@@ -312,7 +325,30 @@ fn parse_aria_tree(tree: &str) -> Vec<AriaNode<'_>> {
     roots
 }
 
-fn compact_nodes<'a>(nodes: Vec<AriaNode<'a>>, parent_role: Option<&str>) -> Vec<AriaNode<'a>> {
+/// Whether a node's `[box=x,y,w,h]` puts it out of sight: no area, or wholly left or right of
+/// a viewport `width` wide. Content above or below the viewport counts as on the page.
+fn off_screen(body: &str, width: f64) -> bool {
+    let Some((_, rest)) = body.split_once("[box=") else {
+        return false;
+    };
+    let Some((numbers, _)) = rest.split_once(']') else {
+        return false;
+    };
+    let numbers: Vec<f64> = numbers
+        .split(',')
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    let [x, _, w, h] = numbers.as_slice() else {
+        return false;
+    };
+    *w <= 0. || *h <= 0. || x + w <= 0. || *x >= width
+}
+
+fn compact_nodes<'a>(
+    nodes: Vec<AriaNode<'a>>,
+    parent_role: Option<&str>,
+    width: f64,
+) -> Vec<AriaNode<'a>> {
     let mut out = Vec::new();
     for node in nodes {
         if node.body.starts_with('/') {
@@ -338,8 +374,10 @@ fn compact_nodes<'a>(nodes: Vec<AriaNode<'a>>, parent_role: Option<&str>) -> Vec
             continue;
         }
         let role = aria_role(node.body);
-        let kept_children = compact_nodes(node.children, Some(role));
-        if is_interactive_role(role)
+        let kept_children = compact_nodes(node.children, Some(role), width);
+        if off_screen(node.body, width) {
+            out.extend(kept_children);
+        } else if is_interactive_role(role)
             || is_kept_leaf_role(role)
             || (is_landmark_container_role(role) && !kept_children.is_empty())
         {
@@ -374,13 +412,35 @@ fn render_aria_nodes(nodes: &[AriaNode<'_>], depth: usize, out: &mut String) {
     }
 }
 
+/// Takes dialogs out of `nodes`, wherever they sit, into `dialogs`.
+fn hoist_dialogs<'a>(
+    nodes: Vec<AriaNode<'a>>,
+    dialogs: &mut Vec<AriaNode<'a>>,
+) -> Vec<AriaNode<'a>> {
+    let mut kept = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        if matches!(aria_role(node.body), "dialog" | "alertdialog") {
+            dialogs.push(node);
+        } else {
+            node.children = hoist_dialogs(node.children, dialogs);
+            kept.push(node);
+        }
+    }
+    kept
+}
+
 /// Filters Playwright's YAML accessibility tree down to headings, landmarks, and interactive
-/// controls while keeping `[ref=...]` locators and useful structure intact.
-pub(crate) fn compact_accessibility_tree(tree: &str) -> String {
+/// controls while keeping `[ref=...]` locators and useful structure intact. Nodes out of sight
+/// in a viewport `width` wide are dropped, and open dialogs come first, so a long page does not
+/// push them past the length limit.
+pub(crate) fn compact_accessibility_tree(tree: &str, width: f64) -> String {
     let roots = parse_aria_tree(tree);
-    let compacted = compact_nodes(roots, None);
+    let compacted = compact_nodes(roots, None, width);
+    let mut dialogs = Vec::new();
+    let rest = hoist_dialogs(compacted, &mut dialogs);
     let mut out = String::with_capacity(tree.len() / 4);
-    render_aria_nodes(&compacted, 0, &mut out);
+    render_aria_nodes(&dialogs, 0, &mut out);
+    render_aria_nodes(&rest, 0, &mut out);
     out
 }
 
@@ -851,7 +911,7 @@ mod tests {
     - alert [ref=t3-g-e19]:
       - text: Free shipping over $50";
 
-        let compacted = compact_accessibility_tree(tree);
+        let compacted = compact_accessibility_tree(tree, 1280.);
         assert_eq!(
             compacted,
             "\
@@ -869,6 +929,30 @@ mod tests {
     - option \"Featured\" [selected] [ref=t3-g-e18]
   - alert [ref=t3-g-e19]:
     - text: Free shipping over $50"
+        );
+    }
+
+    #[test]
+    fn compact_tree_drops_nodes_out_of_sight_and_lists_dialogs_first() {
+        let tree = "\
+- navigation \"Drawer\" [ref=t3-g-e1] [box=-300,0,280,900]:
+  - link \"Hidden\" [ref=t3-g-e2] [box=-290,10,200,20]
+- main [ref=t3-g-e3] [box=0,0,1280,4000]:
+  - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
+  - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]
+  - button \"Offstage\" [ref=t3-g-e6] [box=1400,10,100,20]
+  - generic [ref=t3-g-e7] [box=200,100,800,600]:
+    - dialog \"Edit DNS record\" [ref=t3-g-e8] [box=300,150,600,400]:
+      - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
+      - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]";
+        assert_eq!(
+            compact_accessibility_tree(tree, 1280.),
+            "\
+- dialog \"Edit DNS record\" [ref=t3-g-e8] [box=300,150,600,400]:
+  - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
+  - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]
+- main [ref=t3-g-e3] [box=0,0,1280,4000]:
+  - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]"
         );
     }
 }

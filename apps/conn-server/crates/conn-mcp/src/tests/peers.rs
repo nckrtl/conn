@@ -405,6 +405,47 @@ async fn only_a_remote_task_names_its_parent_there() {
         "an agent's launch is top-level"
     );
     assert_eq!(launches[1]["delegatedFrom"]["threadId"], parent.as_str());
+
+    // Here: the peer call a remote task makes keeps its parent; an agent in a thread that link
+    // started (its `linkOrigin` inherited) launches a top-level thread here.
+    let from = json!({"environmentId": "env-peer", "threadId": "parent-there", "title": "P"});
+    let model = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+    let mut link = Client::open(&f.service, linked("full-access")).await;
+    let task = link
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "task", "message": "hang",
+                "delegatedFrom": from, "modelSelection": model}),
+        )
+        .await;
+    let task = task["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(delegated_from(&f, &task).await["threadId"], "parent-there");
+    until_provider_turn(&f, &task).await;
+    let mut there = Client::open(&f.service, agent_of(&f, &task)).await;
+    let own = there
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "own", "delegatedFrom": from,
+                "modelSelection": model}),
+        )
+        .await;
+    assert!(
+        delegated_from(&f, own["threadId"].as_str().unwrap())
+            .await
+            .is_null(),
+        "an agent's own launch is top-level"
+    );
+}
+
+/// The `delegatedFrom` the engine holds for `thread`.
+async fn delegated_from(f: &Fixture, thread: &str) -> Value {
+    f.service
+        .config
+        .engine
+        .get_thread_projection(conn_contract::ThreadId::from(thread))
+        .await
+        .unwrap()["thread"]["delegatedFrom"]
+        .clone()
 }
 
 /// A native bearer session keeps its scopes on `/mcp`: `orchestration:operate` alone is not

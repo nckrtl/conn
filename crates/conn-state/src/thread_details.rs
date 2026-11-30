@@ -621,13 +621,13 @@ pub fn thread_lineage<'a, 'b>(
     }
     rows.extend(timeline_agents(shell, timeline, now_secs, &mut seen));
     rows.extend(record_agents(shell, timeline, now_secs, &mut seen));
-    // Tasks delegated to any merged environment: the parent's timeline is a recent slice, so
-    // older ones are found here.
+    // Tasks delegated to any merged environment, older settled pages included: the parent's
+    // timeline is a recent slice, so older ones are found here.
     let parent_env = shell
         .find_thread_with_environment(thread.id())
         .and_then(|(_, env)| env);
-    for child in shell.threads.iter().chain(shell.archived_threads.iter()) {
-        let Some(from) = crate::shell::remote_parent(child) else {
+    for child in shell.every_thread() {
+        let Some(from) = child.delegated_from.as_ref() else {
             continue;
         };
         if child.deleted_at.is_some()

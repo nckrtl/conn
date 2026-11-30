@@ -1736,13 +1736,13 @@ final class ConnSpikeUITests: XCTestCase {
         expectRows(["old-linked", "old-primary"], phase: "Both refreshes held")
         try await step("primary")
         XCTAssertTrue(app.buttons["inbox.thread.p"].waitForExistence(timeout: 10))
-        expectRows(["p", "b", "delegated", "old-linked", "d"], count: 6, phase: "Only primary committed")
+        expectRows(["p", "b", "old-linked", "d"], count: 5, phase: "Only primary committed")
         try await step("interrupt")
-        expectRows(["p", "b", "delegated", "old-linked", "d"], count: 6, phase: "Linked refresh interrupted and replay held")
+        expectRows(["p", "b", "old-linked", "d"], count: 5, phase: "Linked refresh interrupted and replay held")
         try await step("linked")
         XCTAssertTrue(app.buttons["inbox.thread.q"].waitForExistence(timeout: 10))
         tap(app.buttons["inbox.settledHeader"])
-        let active = ["p", "q", "a", "b", "delegated", "c", "d"]
+        let active = ["p", "q", "a", "b", "c", "d"]
         expectRows(active, ["s", "t"], phase: "Both inventories committed")
         tap(app.buttons["Filter threads"])
         tap(app.buttons["inbox.environment.linked"])
@@ -1760,10 +1760,10 @@ final class ConnSpikeUITests: XCTestCase {
         }
         try await step("settle")
         XCTAssertTrue(app.buttons["inbox.settledThread.a"].waitForExistence(timeout: 10))
-        expectRows(["p", "q", "b", "delegated", "c", "d"], ["a", "s", "t"], phase: "Explicit settle")
+        expectRows(["p", "q", "b", "c", "d"], ["a", "s", "t"], phase: "Explicit settle")
         try await step("unsettle")
         XCTAssertTrue(app.buttons["inbox.thread.s"].waitForExistence(timeout: 10))
-        expectRows(["p", "q", "s", "b", "delegated", "c", "d"], ["a", "t"], phase: "Explicit un-settle")
+        expectRows(["p", "q", "s", "b", "c", "d"], ["a", "t"], phase: "Explicit un-settle")
         try await step("start-pages")
         let loadOlder = app.buttons["Load older threads"]
         XCTAssertTrue(app.buttons["inbox.settledThread.a"].waitForNonExistence(timeout: 10))

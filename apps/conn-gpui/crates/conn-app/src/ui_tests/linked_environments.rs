@@ -154,6 +154,31 @@ fn remote_child_opens_from_its_parent_card_without_a_sidebar_row(cx: &mut TestAp
     );
 }
 
+/// A task's receipt names the child's server by the id it reports for itself, which can differ
+/// from the Orbit target id the app connects it by: the click still opens the child there.
+#[gpui_kit::test]
+fn a_remote_child_named_by_its_servers_own_id_opens(cx: &mut TestAppContext) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_linked_config_for_test("mini", server_config_of("mini-config"));
+            app.add_linked_shell_for_test(
+                "mini",
+                "mini",
+                linked_mini_shell("/work/mini", "Mini diagnostics"),
+                cx,
+            );
+            app.open_remote_child("mini-config", "thread-mini", cx);
+        });
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-mini"));
+    assert_eq!(
+        cx.read(|cx| app.read(cx).thread_environment_for_test("thread-mini")),
+        Some("mini".to_owned())
+    );
+}
+
 #[gpui_kit::test]
 fn a_saved_environment_lists_its_threads_while_it_is_offline_and_its_switch_takes_them_out_and_back(
     cx: &mut TestAppContext,

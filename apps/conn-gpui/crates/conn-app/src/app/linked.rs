@@ -66,6 +66,10 @@ pub(super) fn write_linked_shells(store: &LinkedStore, writes: Vec<ShellWrite>) 
 }
 
 /// What the app knows about the environments it lists beside its primary one.
+/// How long after a change the work demand is worked out again, so a burst of updates reads the
+/// stored subagents once.
+const WORK_DEMAND_DELAY: Duration = Duration::from_millis(300);
+
 /// How long a subagent click waits for its environment to connect: pairing through Orbit takes
 /// seconds, waking a stopped Instance up to about a minute.
 const PENDING_CHILD_TIMEOUT: Duration = Duration::from_secs(90);
@@ -114,6 +118,19 @@ pub(super) struct LinkedEnvironments {
     pending_child: Option<PendingChild>,
     /// Counts `pending_child` clicks, so a timeout acts only on the click that set it.
     pending_child_gen: u64,
+    /// The Orbit targets background work needs now: a remote subagent of an unsettled thread
+    /// still at work there, or an unsettled thread of the user's there. With the pending click
+    /// and the thread in view it is the planner's `demand` ([`ConnApp::linked_demand`]).
+    work_demand: HashSet<String>,
+    /// The subagent the user last opened from its parent, and when (`CONN_GPUI_PERF_LOG`): the
+    /// log times its connection, first message and live stream from that click.
+    child_click: Option<(String, Instant)>,
+    child_first_logged: bool,
+    /// A work demand refresh is running; `demand_dirty` asks for one more after it.
+    demand_refreshing: bool,
+    demand_dirty: bool,
+    /// A stream item changed a thread's subagents since the last refresh was asked for.
+    work_changed: bool,
     /// The General scratch project a linked environment made before its shell lists it.
     opened_scratch: Option<(String, String)>,
     /// The environment the chat and right panel were last pointed at; `None` is the primary one.
@@ -349,6 +366,21 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let primary = self.primary_environment_id();
+        if conn_client::perf::enabled()
+            && self
+                .linked
+                .child_click
+                .as_ref()
+                .is_none_or(|(clicked, _)| clicked != child)
+        {
+            let connected = self.linked_connection(environment).is_some();
+            let cached = self.thread(child).map(|t| t.entries.len());
+            conn_client::perf_log!(
+                "app.child_click thread={child} environment={environment} connected={connected} cached_entries={cached:?}"
+            );
+            self.linked.child_click = Some((child.to_owned(), Instant::now()));
+            self.linked.child_first_logged = false;
+        }
         // Name the environment by its Orbit target id, whichever id the receipt carries: the
         // Gateway's environment id, or the id the child's own server reports for itself.
         let environment = match self.link_environment(environment) {
@@ -369,8 +401,12 @@ impl ConnApp {
                 });
                 return;
             }
-            // Its saved copy opens now; its environment is linked (and woken) to bring it live.
-            if environment != primary && self.linked_connection(environment).is_none() {
+            // Its saved copy opens now; its environment connects (and wakes) to bring it live,
+            // unless the user switched it off.
+            if environment != primary
+                && self.linked_connection(environment).is_none()
+                && self.linked.settings.is_enabled(environment)
+            {
                 self.link_child_environment(environment, cx);
             }
         } else if environment != primary && self.linked_connection(environment).is_none() {
@@ -397,6 +433,16 @@ impl ConnApp {
             return;
         };
         let label = target.display_title();
+        if !self.linked.settings.is_enabled(environment) {
+            self.clear_pending_child(cx);
+            self.show_child_error(
+                format!(
+                    "{label} is switched off in Settings › Connections. Switch it on to open this subagent."
+                ),
+                cx,
+            );
+            return;
+        }
         self.linked.pending_child_gen += 1;
         let generation = self.linked.pending_child_gen;
         self.linked.pending_child = Some(PendingChild {
@@ -431,30 +477,21 @@ impl ConnApp {
         cx.notify();
     }
 
-    /// Links a child's environment through Orbit, as Settings › Connections does: a switched-off
-    /// environment is switched on again, an Instance is switched on and woken when it sleeps,
-    /// and the plan pairs it now, even when a recent attempt failed.
+    /// Connects a child's environment for the user's click: the click (and then the open thread)
+    /// is a reason to hold it ([`Self::linked_demand`]), so the plan pairs it through Orbit now,
+    /// even when a recent attempt failed, and wakes a sleeping Instance. It never changes the
+    /// user's own links in Settings › Connections.
     fn link_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
             return;
         };
         self.linked.pair_attempted_at_ms.remove(environment);
-        if !self.linked.settings.is_enabled(environment) {
-            self.set_linked_environment_enabled(environment, true, cx);
+        if let Some(instance_id) = target.instance_id()
+            && !target.is_awake()
+        {
+            self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
         }
-        if let Some(instance_id) = target.instance_id() {
-            if !target.is_awake() {
-                self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
-            }
-            // Already chosen: the switch is on, so ask the plan again (it may pair now).
-            if self.linked.settings.instances.contains(environment) {
-                self.sync_linked_environments(cx);
-            } else {
-                self.set_linked_instance(environment, true, cx);
-            }
-        } else {
-            self.sync_linked_environments(cx);
-        }
+        self.sync_linked_environments(cx);
     }
 
     /// Drops a waiting subagent open once the user leaves the thread it was clicked from, so
@@ -530,6 +567,31 @@ impl ConnApp {
             .update(cx, |chat, cx| chat.set_error(Some(message), cx));
     }
 
+    /// Logs the first message and the live stream of the subagent the user opened from its
+    /// parent, timed from the click (`CONN_GPUI_PERF_LOG`). `source` says where the rows came
+    /// from: `device` (the cache) or `server`.
+    pub(super) fn note_child_open(&mut self, thread_id: &str, live: bool, source: &str) {
+        let Some((clicked, at)) = self.linked.child_click.as_ref() else {
+            return;
+        };
+        if clicked != thread_id {
+            return;
+        }
+        let entries = self.thread(thread_id).map_or(0, |t| t.entries.len());
+        let ms = at.elapsed().as_secs_f64() * 1000.0;
+        if live {
+            conn_client::perf_log!(
+                "app.child_live thread={thread_id} entries={entries} +{ms:.1}ms"
+            );
+            self.linked.child_click = None;
+        } else if entries > 0 && !self.linked.child_first_logged {
+            conn_client::perf_log!(
+                "app.child_first_message thread={thread_id} source={source} entries={entries} +{ms:.1}ms"
+            );
+            self.linked.child_first_logged = true;
+        }
+    }
+
     /// Test helper: reports `status` for a linked environment, as its connection would.
     #[cfg(test)]
     pub(crate) fn set_linked_status_for_test(
@@ -557,6 +619,29 @@ impl ConnApp {
         self.linked
             .shells
             .set_configured_environment_id(environment_id, server_id);
+    }
+
+    /// Test helper: every reason to hold an Instance connected now ([`Self::linked_demand`]).
+    #[cfg(test)]
+    pub(crate) fn linked_demand_for_test(&self) -> HashSet<String> {
+        self.linked_demand()
+    }
+
+    /// Test helper: the machines background work needs now.
+    #[cfg(test)]
+    pub(crate) fn work_demand_for_test(&self) -> HashSet<String> {
+        self.linked.work_demand.clone()
+    }
+
+    /// Test helper: sets the work demand from `found`, as a refresh does after reading the
+    /// stored subagents.
+    #[cfg(test)]
+    pub(crate) fn apply_work_demand_for_test(
+        &mut self,
+        found: &[conn_cache::RemoteChildWork],
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.apply_work_demand(found, cx);
     }
 
     /// Test helper: the Instances switched on in Settings › Connections.
@@ -982,6 +1067,7 @@ impl ConnApp {
         }
         self.merge_linked_changes(changes);
         self.schedule_kept(cx);
+        self.schedule_work_demand(cx);
         self.drive_older_pages(cx);
         // A thread started on a linked environment opens once it is listed.
         if let Some(pending_id) = self.pending_open_thread.clone()
@@ -1296,14 +1382,131 @@ impl ConnApp {
         rows
     }
 
-    /// The Instance servers the user chose to link (switched on in Settings) and the ones this
-    /// device already holds a session for.
+    /// The Instance servers the user chose to link (switched on in Settings). A session this
+    /// device holds is a credential, not a link: work connects such a server only while it needs
+    /// it ([`Self::linked_demand`]).
     pub(crate) fn linked_instance_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.linked.settings.instances.iter().cloned().collect();
-        ids.extend(self.orbit.sessions.sessions.keys().cloned());
         ids.sort();
-        ids.dedup();
         ids
+    }
+
+    /// Every reason this app has now to hold an Instance connected beside the user's own links,
+    /// by Orbit target: background work ([`LinkedEnvironments::work_demand`]), a subagent the
+    /// user clicked while its machine was not connected, and the thread in view (a settled one
+    /// too, while it is open). Shared machines count once; a connection goes when its last
+    /// reason does.
+    pub(super) fn linked_demand(&self) -> HashSet<String> {
+        let mut demand = self.linked.work_demand.clone();
+        if let Some(pending) = &self.linked.pending_child {
+            demand.insert(pending.environment.clone());
+        }
+        if let Some(viewed) = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .and_then(|id| self.linked_environment_of_thread(id))
+        {
+            demand.insert(viewed.to_owned());
+        }
+        demand
+    }
+
+    /// Notes that something changed which machines work needs; the caller that holds the
+    /// context then runs [`Self::refresh_work_demand_if_dirty`].
+    pub(super) fn mark_work_demand_dirty(&mut self) {
+        self.linked.work_changed = true;
+    }
+
+    /// Schedules a work demand refresh when [`Self::mark_work_demand_dirty`] asked for one.
+    pub(super) fn refresh_work_demand_if_dirty(&mut self, cx: &mut Context<'_, Self>) {
+        if std::mem::take(&mut self.linked.work_changed) {
+            self.schedule_work_demand(cx);
+        }
+    }
+
+    /// Works out again which machines background work needs, a moment after something that can
+    /// change it: a thread's subagents, the thread list, a relaunch. One refresh runs at a time.
+    pub(super) fn schedule_work_demand(&mut self, cx: &mut Context<'_, Self>) {
+        if self.linked.demand_refreshing {
+            self.linked.demand_dirty = true;
+            return;
+        }
+        self.linked.demand_refreshing = true;
+        self.linked.demand_dirty = false;
+        let queries = self.remote_children_queries();
+        let held = self.held_remote_children();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WORK_DEMAND_DELAY).await;
+            let task = crate::live::RT.spawn(async move {
+                let mut found = held;
+                for query in queries {
+                    match query.await {
+                        Ok(rows) => found.extend(rows),
+                        Err(err) => eprintln!("work demand: reading stored subagents: {err}"),
+                    }
+                }
+                found
+            });
+            let found = task.await.unwrap_or_default();
+            let _ = this.update(cx, |app, cx| {
+                app.linked.demand_refreshing = false;
+                app.apply_work_demand(&found, cx);
+                if app.linked.demand_dirty {
+                    app.schedule_work_demand(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets the work demand from the remote subagents still at work (`found`) and the thread
+    /// list, and re-plans when it changed.
+    fn apply_work_demand(
+        &mut self,
+        found: &[conn_cache::RemoteChildWork],
+        cx: &mut Context<'_, Self>,
+    ) {
+        let primary = self.primary_environment_id();
+        let mut demand = HashSet::new();
+        for work in found {
+            // Only for a thread still open in the user's list.
+            let open = self
+                .shell
+                .find_thread(&work.parent_thread_id)
+                .is_some_and(|parent| {
+                    parent.settled_at.is_none()
+                        && parent.archived_at.is_none()
+                        && parent.deleted_at.is_none()
+                });
+            if !open {
+                continue;
+            }
+            let environment = match self.link_environment(&work.environment_id) {
+                super::thread_links::LinkEnvironment::Target(target) => target,
+                super::thread_links::LinkEnvironment::Primary => continue,
+                super::thread_links::LinkEnvironment::Unknown => work.environment_id.clone(),
+            };
+            if environment != primary {
+                demand.insert(environment);
+            }
+        }
+        // A machine that holds an unsettled thread of the user's (saved or live).
+        for thread in self.shell.top_level_active_threads() {
+            if let Some(environment) = self.linked_environment_of_thread(&thread.id) {
+                demand.insert(environment.to_owned());
+            }
+        }
+        if demand != self.linked.work_demand {
+            if conn_client::perf::enabled() {
+                let mut ids: Vec<&String> = demand.iter().collect();
+                ids.sort();
+                conn_client::perf_log!("app.work_demand environments={ids:?}");
+            }
+            self.linked.work_demand = demand;
+            self.sync_linked_environments(cx);
+            cx.notify();
+        }
     }
 
     /// Conn's per-environment switch (`setEnabled`): off holds the environment off and takes its
@@ -1655,6 +1858,7 @@ impl ConnApp {
         let now = now_ms();
         let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
         let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
+        let demand = self.linked_demand();
         let plan = plan_linked_environments(&LinkedPlanInput {
             targets: &targets,
             primary_id: Some(primary_id.as_str()),
@@ -1663,6 +1867,7 @@ impl ConnApp {
             pair_attempted_at_ms: &self.linked.pair_attempted_at_ms,
             instance_opt_in: &opt_in,
             disabled: &disabled,
+            demand: Some(&demand),
             now_ms: now,
         });
 
@@ -1773,6 +1978,17 @@ impl ConnApp {
     ) {
         let connected = matches!(status, ConnectionStatus::Connected);
         self.linked.statuses.insert(environment_id.clone(), status);
+        if connected
+            && let (Some(pending), Some((clicked, at))) =
+                (&self.linked.pending_child, &self.linked.child_click)
+            && pending.environment == environment_id
+            && pending.thread_id == *clicked
+        {
+            conn_client::perf_log!(
+                "app.child_connected thread={clicked} environment={environment_id} +{:.1}ms",
+                at.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         if connected {
             self.open_pending_child(&environment_id, cx);
         }
@@ -2020,6 +2236,7 @@ impl ConnApp {
                 generation,
             } => {
                 self.apply_thread_item(Some(&environment_id), &thread_id, generation, item);
+                self.refresh_work_demand_if_dirty(cx);
                 None
             }
             ClientEvent::ThreadStale {

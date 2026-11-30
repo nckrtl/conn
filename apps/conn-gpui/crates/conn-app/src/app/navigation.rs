@@ -54,6 +54,8 @@ impl ConnApp {
         if self.thread_details.open {
             self.refresh_thread_details(cx);
         }
+        // The thread in view holds its machine; the one left behind may let it go.
+        self.sync_linked_environments(cx);
         cx.notify();
     }
 

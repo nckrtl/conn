@@ -463,7 +463,7 @@ fn the_context_meter_popover_closes_when_the_pointer_leaves(cx: &mut TestAppCont
     assert!(open(cx), "a clicked popover stays open");
 }
 
-/// An Orbit Instance nobody linked yet, awake, as the Gateway lists it.
+/// An Orbit Instance nobody linked, awake, as the Gateway lists it.
 fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
     use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
     OrbitServerTarget {
@@ -543,10 +543,9 @@ fn a_subagent_on_an_unlinked_instance_links_it_through_orbit_and_opens_once_it_c
     // The click switches the Instance on, as Settings › Connections does, and waits for it.
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(
-            app.linked_instance_settings_for_test(),
-            vec!["env-dlf".to_owned()]
-        );
+        // The click connects it for this work only: the user's own links stay as they were.
+        assert!(app.linked_instance_settings_for_test().is_empty());
+        assert!(app.linked_demand_for_test().contains("env-dlf"));
         assert_eq!(
             app.pending_child_for_test(),
             Some(("env-dlf".to_owned(), "thread-child".to_owned()))
@@ -657,10 +656,9 @@ fn a_saved_subagent_of_an_unconnected_instance_opens_and_links_that_instance(
     cx.read(|cx| {
         let app = app.read(cx);
         assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
-        assert_eq!(
-            app.linked_instance_settings_for_test(),
-            vec!["env-dlf".to_owned()]
-        );
+        // The click connects it for this work only: the user's own links stay as they were.
+        assert!(app.linked_instance_settings_for_test().is_empty());
+        assert!(app.linked_demand_for_test().contains("env-dlf"));
         assert_eq!(app.pending_child_for_test(), None);
     });
 }
@@ -693,10 +691,9 @@ fn a_saved_subagent_named_by_its_servers_own_id_opens_before_that_server_connect
     cx.read(|cx| {
         let app = app.read(cx);
         assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
-        assert_eq!(
-            app.linked_instance_settings_for_test(),
-            vec!["env-dlf".to_owned()]
-        );
+        // The click connects it for this work only: the user's own links stay as they were.
+        assert!(app.linked_instance_settings_for_test().is_empty());
+        assert!(app.linked_demand_for_test().contains("env-dlf"));
     });
     assert_eq!(chat_error(cx, &app), None);
 }
@@ -714,4 +711,148 @@ fn a_new_thread_started_while_a_subagent_connects_shows_no_connecting_notice(
     });
     assert!(cx.read(|cx| app.read(cx).open_draft_for_test().is_some()));
     assert_eq!(chat_notice(cx, &app), None);
+}
+
+fn remote_work(parent: &str, environment: &str, thread: &str) -> conn_cache::RemoteChildWork {
+    conn_cache::RemoteChildWork {
+        parent_thread_id: parent.to_owned(),
+        environment_id: environment.to_owned(),
+        thread_id: thread.to_owned(),
+    }
+}
+
+/// Mounts the kitchen sink with two unlinked Instances in the fleet and nothing open.
+fn mount_with_instances(cx: &mut TestAppContext) -> gpui_kit::Entity<crate::app::ConnApp> {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unlinked_instance("env-dlf"), unlinked_instance("env-other")],
+                None,
+            ));
+        });
+    });
+    app
+}
+
+#[gpui_kit::test]
+fn two_children_on_one_machine_need_one_connection_released_when_the_last_finishes(
+    cx: &mut TestAppContext,
+) {
+    let app = mount_with_instances(cx);
+    let demand = |cx: &mut TestAppContext| {
+        let mut ids: Vec<String> =
+            cx.read(|cx| app.read(cx).work_demand_for_test().into_iter().collect());
+        ids.sort();
+        ids
+    };
+    // Two unsettled parents, each with a child running on env-dlf.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_work_demand_for_test(
+                &[
+                    remote_work("thread-selected", "env-dlf", "child-1"),
+                    remote_work("thread-pinned", "env-dlf", "child-2"),
+                ],
+                cx,
+            );
+        });
+    });
+    assert_eq!(demand(cx), vec!["env-dlf".to_owned()]);
+    cx.read(|cx| assert!(app.read(cx).linked_instance_settings_for_test().is_empty()));
+
+    // One finishes: the other still needs the machine.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_work_demand_for_test(
+                &[remote_work("thread-pinned", "env-dlf", "child-2")],
+                cx,
+            );
+        });
+    });
+    assert_eq!(demand(cx), vec!["env-dlf".to_owned()]);
+
+    // The last one finishes: no reason is left.
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_work_demand_for_test(&[], cx)));
+    assert!(demand(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_child_of_a_settled_parent_is_no_reason_to_connect(cx: &mut TestAppContext) {
+    let app = mount_with_instances(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // `thread-settled-1` is settled in the kitchen sink; an unknown parent is not the user's.
+            app.apply_work_demand_for_test(
+                &[
+                    remote_work("thread-settled-1", "env-dlf", "child-1"),
+                    remote_work("thread-unknown", "env-other", "child-2"),
+                ],
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| assert!(app.read(cx).work_demand_for_test().is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_subagent_on_a_switched_off_machine_says_so_and_changes_no_setting(cx: &mut TestAppContext) {
+    let app = mount_with_instances(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.set_linked_environment_enabled("env-dlf", false, cx);
+            app.open_remote_child("env-dlf", "thread-child", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.pending_child_for_test(), None);
+        assert!(!app.linked_demand_for_test().contains("env-dlf"));
+        assert!(app.linked_instance_settings_for_test().is_empty());
+    });
+    let error = chat_error(cx, &app).unwrap_or_default();
+    assert!(error.contains("switched off"), "error: {error}");
+}
+
+#[gpui_kit::test]
+fn the_thread_in_view_holds_its_machine_until_the_user_leaves_it(cx: &mut TestAppContext) {
+    let app = mount_with_instances(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test(
+                "env-dlf",
+                "dlf-leden",
+                linked_mini_shell("/srv/workspace", "Profile width"),
+                cx,
+            );
+            app.select_thread("thread-mini", cx);
+        });
+    });
+    cx.read(|cx| assert!(app.read(cx).linked_demand_for_test().contains("env-dlf")));
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    cx.read(|cx| assert!(!app.read(cx).linked_demand_for_test().contains("env-dlf")));
+}
+
+#[gpui_kit::test]
+fn a_machine_holding_an_unsettled_thread_of_the_users_stays_needed(cx: &mut TestAppContext) {
+    let app = mount_with_instances(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // Its saved copy lists an unsettled thread; nothing runs there.
+            app.add_linked_shell_for_test(
+                "env-dlf",
+                "dlf-leden",
+                linked_mini_shell("/srv/workspace", "Profile width"),
+                cx,
+            );
+            app.apply_work_demand_for_test(&[], cx);
+        });
+    });
+    cx.read(|cx| {
+        let demand = app.read(cx).work_demand_for_test();
+        assert!(demand.contains("env-dlf"), "{demand:?}");
+        assert!(!demand.contains("env-other"), "{demand:?}");
+    });
 }

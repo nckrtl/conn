@@ -905,6 +905,17 @@ impl ConnApp {
         tabs
     }
 
+    /// The surface a menu letter opens; `R` opens the API Client add-on where it replaces API.
+    fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
+        let tab = RightPanelTab::from_menu_shortcut(key)?;
+        if tab == RightPanelTab::Api
+            && let Some(addon) = crate::panels::api_client_addon(&self.panel_addons)
+        {
+            return Some(RightPanelTab::Addon(addon.manifest.id.clone()));
+        }
+        Some(tab)
+    }
+
     /// Handles a surface's letter while the launcher shows and nothing has the keyboard, as
     /// Conn's launcher does. Returns whether the key was used.
     pub(super) fn handle_launcher_key(
@@ -926,7 +937,7 @@ impl ConnApp {
         {
             return false;
         }
-        match RightPanelTab::from_menu_shortcut(&event.keystroke.key) {
+        match self.menu_shortcut_tab(&event.keystroke.key) {
             Some(tab) if self.available_right_panel_tabs().contains(&tab) => {
                 self.add_right_panel_tab(tab, cx);
                 true
@@ -955,7 +966,7 @@ impl ConnApp {
             cx.notify();
             return true;
         }
-        if let Some(tab) = RightPanelTab::from_menu_shortcut(&keystroke.key)
+        if let Some(tab) = self.menu_shortcut_tab(&keystroke.key)
             && self.available_right_panel_tabs().contains(&tab)
         {
             self.right_panel_add_menu_open = false;

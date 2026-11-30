@@ -190,28 +190,50 @@ pub(crate) fn panel_menu_items(
     addons: &[PanelAddon],
     has_project: bool,
 ) -> Vec<PanelMenuItem> {
+    let api_client = super::api_client_addon(addons).filter(|addon| {
+        super::is_tab_enabled(&RightPanelTab::Api) && (has_project || !addon.manifest.needs_project)
+    });
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter(super::is_tab_enabled)
-        // A thread without a project leaves Files, MCP and API out of the list.
-        .filter(|tab| has_project || !tab.needs_project())
-        .map(|tab| {
+        .filter_map(|tab| {
+            let shortcut = tab.menu_shortcut();
+            // The API Client add-on takes the native API row's place and shortcut.
+            if tab == RightPanelTab::Api
+                && let Some(addon) = api_client
+            {
+                let tab = RightPanelTab::Addon(addon.manifest.id.clone());
+                let available = available_tabs.contains(&tab);
+                return Some(PanelMenuItem {
+                    tab,
+                    label: addon.manifest.name.clone(),
+                    icon: addon.icon_path(),
+                    shortcut,
+                    available,
+                });
+            }
+            // A thread without a project leaves Files, MCP and API out of the list.
+            if !has_project && tab.needs_project() {
+                return None;
+            }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
-            let shortcut = tab.menu_shortcut();
             let available = available_tabs.contains(&tab);
-            PanelMenuItem {
+            Some(PanelMenuItem {
                 tab,
                 label,
                 icon,
                 shortcut,
                 available,
-            }
+            })
         })
         .collect();
 
     for addon in addons {
         if !has_project && addon.manifest.needs_project {
+            continue;
+        }
+        if api_client.is_some_and(|client| client.manifest.id == addon.manifest.id) {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -1289,6 +1311,21 @@ mod tests {
         assert_eq!(api_row.icon, "superhero/plug.svg");
         assert_eq!(api_row.slug(), "addon.api-addon");
         assert!(api_row.available);
+        #[cfg(feature = "panel-api")]
+        {
+            // The API Client takes the native API row's slot and shortcut: one API row.
+            assert_eq!(api_row.shortcut, "R");
+            assert!(!with_project.iter().any(|i| i.tab == RightPanelTab::Api));
+            let api_rows = with_project.iter().filter(|i| i.label.starts_with("API"));
+            assert_eq!(api_rows.count(), 1);
+
+            // A deliberate `CONN_WEB_PANEL_API_URL` keeps the native API row it routes.
+            let _url = crate::panels::web_panel::set_test_api_panel_url(Some(
+                "http://127.0.0.1:5181".to_owned(),
+            ));
+            let overridden = panel_menu_items(&available, &addons, true);
+            assert!(overridden.iter().any(|i| i.tab == RightPanelTab::Api));
+        }
 
         let repo_row = with_project
             .iter()

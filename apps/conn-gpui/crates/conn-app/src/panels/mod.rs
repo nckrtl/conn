@@ -179,6 +179,19 @@ pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
     true
 }
 
+/// The API Client add-on that stands in for the native API surface (menu row, `R` shortcut and
+/// agents' `api` id), unless `CONN_WEB_PANEL_API_URL` deliberately routes API to a web panel.
+#[must_use]
+pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    #[cfg(feature = "panel-api")]
+    if web_panel::configured_api_panel_url().is_some() {
+        return None;
+    }
+    addons
+        .iter()
+        .find(|addon| addon.manifest.id == addons::API_CLIENT_ADDON_ID)
+}
+
 /// What the right panel asks of the shell.
 #[derive(Clone, Debug)]
 pub(crate) enum RightPanelEvent {
@@ -1315,6 +1328,7 @@ impl RightPanel {
             let host = self.ensure_web_api(&url, window, cx);
             return host.update(cx, |panel, cx| panel.invoke_tool(tool, args, cx));
         }
+        let addon_id = addons::resolve_addon_id(addon_id, &self.addons);
         let Some(host) = self.ensure_addon_host(addon_id, window, cx) else {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(Err(format!("Add-on panel '{addon_id}' is not installed.")));

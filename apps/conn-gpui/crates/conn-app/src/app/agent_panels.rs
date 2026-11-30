@@ -547,22 +547,22 @@ impl ConnApp {
             return Ok(());
         }
 
-        let mut addon = self
-            .panel_addons
-            .iter()
-            .find(|a| a.manifest.id == addon_id)
-            .cloned();
+        let resolve = |addons: &[crate::panels::addons::PanelAddon]| {
+            let id = crate::panels::addons::resolve_addon_id(addon_id, addons);
+            addons.iter().find(|a| a.manifest.id == id).cloned()
+        };
+        let mut addon = resolve(&self.panel_addons);
         if addon.is_none() {
             // Re-scan once on cache miss so freshly installed add-ons work immediately without
             // requiring a prior `panel_list_tools` call.
             let reloaded = self.reload_panel_addons(cx);
-            addon = reloaded.iter().find(|a| a.manifest.id == addon_id).cloned();
+            addon = resolve(&reloaded);
         }
         let Some(addon) = addon else {
             #[cfg(feature = "panel-api")]
-            if addon_id == "api" {
+            if addon_id == crate::panels::addons::LEGACY_API_PANEL_ID {
                 return Err(
-                    "Add-on panel 'api' is not installed (set CONN_WEB_PANEL_API_URL to enable the web API panel)."
+                    "The API Client panel is not installed in this build (set CONN_WEB_PANEL_API_URL to use a web API panel)."
                         .to_owned(),
                 );
             }
@@ -578,13 +578,13 @@ impl ConnApp {
 
         if !addon.manifest.tools.iter().any(|t| t.name == tool_name) {
             return Err(format_unknown_addon_tool(
-                addon_id,
+                &addon.manifest.id,
                 tool_name,
                 &addon.manifest.tools,
             ));
         }
 
-        self.select_right_panel_tab(conn_state::RightPanelTab::Addon(addon_id.to_owned()), cx);
+        self.select_right_panel_tab(conn_state::RightPanelTab::Addon(addon.manifest.id), cx);
         Ok(())
     }
 }

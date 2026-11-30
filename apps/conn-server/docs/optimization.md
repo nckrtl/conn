@@ -183,3 +183,29 @@ selectors set in the server environment. Three had empty values and three had
 invalid UTF-8 in their paths. Both returned only the fixture branch, marked
 current, and its correct worktree root. Caller-supplied Git variables are
 still applied after the inherited selectors are removed.
+
+Three alternating pairs ran the same musl workload on Beast. The table shows
+the median of the three per-run percentiles, in milliseconds. Beast also ran
+other jobs during the measurements. These timings describe the workload and
+host. The allocation count above is the acceptance metric.
+
+| Operation | Baseline p50 | Candidate p50 | Baseline p99 | Candidate p99 |
+| --- | ---: | ---: | ---: | ---: |
+| orchestration.dispatchCommand | 3.06 | 2.74 | 47.70 | 15.52 |
+| Visit to both event streams | 45.46 | 44.34 | 104.56 | 61.64 |
+| terminal.write | 0.26 | 0.22 | 9.92 | 4.82 |
+| server.reportClientActivity | 0.19 | 0.17 | 7.54 | 5.79 |
+| vcs.listRefs | 27.37 | 20.42 | 186.48 | 80.50 |
+| review.getDiffPreview | 31.85 | 26.30 | 274.33 | 108.30 |
+
+### Fixed input rule tables
+
+A separate allocator probe parsed the shipped RPC and MCP schemas using
+`conn_support::input::Rules::parse`. Changing the three immutable vectors
+(fields, members and checks) to boxed slices reduced retained RPC storage
+from 326,416 to 234,096 bytes. For MCP the figures were 220,087 and 142,519
+bytes. The combined saving is 169,888 bytes if both tables are initialized.
+Initial allocation counts stayed at 4,818 and 2,567. Reallocations rose from
+551 to 837 for RPC and from 334 to 487 for MCP. The probe used the system
+allocator and counted retained bytes as allocated minus deallocated bytes.
+Measure startup and which tables the workload initializes before adopting this.

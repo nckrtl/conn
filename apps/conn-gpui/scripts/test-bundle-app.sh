@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that bundle-app.sh builds `conn-browser-panel` for the chosen profile and fails when the
-# binary is still missing, and that it builds the API Client panel with the pinned Bun from its
-# frozen lockfile into `Contents/Resources/panels`. Runs bundle-app.sh in a scratch tree with stub
+# binary is still missing, and that it stages the bundled web panels through stage-panels.sh into
+# `Contents/Resources/panels` (test-stage-panels.sh covers the helper itself). Runs bundle-app.sh in a scratch tree with stub
 # `cargo`, `bun`, `codesign` and `security`, so it needs no Rust build and no signing identity
 # (runs on Linux CI too).
 set -euo pipefail
@@ -19,11 +19,12 @@ fail() {
 setup() {
   local repo="$WORK/$1"
   mkdir -p "$repo/apps/conn-gpui/scripts" "$repo/stubs"
-  cp "$SCRIPTS/bundle-app.sh" "$repo/apps/conn-gpui/scripts/bundle-app.sh"
+  cp "$SCRIPTS/bundle-app.sh" "$SCRIPTS/stage-panels.sh" "$repo/apps/conn-gpui/scripts/"
   mkdir -p "$repo/apps/conn-gpui/icons" "$repo/apps/panels/api"
   : > "$repo/apps/conn-gpui/icons/Conn.icns"
   cp "$SCRIPTS/../../panels/api/package.json" "$SCRIPTS/../../panels/api/conn-panel.json" \
     "$repo/apps/panels/api/"
+  cp "$SCRIPTS/../../panels/bundled-panels.txt" "$repo/apps/panels/bundled-panels.txt"
   for profile in debug release; do
     mkdir -p "$repo/apps/conn-gpui/target/$profile"
     printf '#!/bin/sh\n' > "$repo/apps/conn-gpui/target/$profile/conn-app"
@@ -46,6 +47,7 @@ STUB
   cat > "$repo/stubs/bun" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
+if [[ "$1" == "-e" ]]; then exec node "$@"; fi
 echo "$PWD|$*" >> "$STUB_BUN_LOG"
 if [[ "$*" == "run build" ]]; then
   mkdir -p dist/assets
@@ -111,6 +113,8 @@ $repo/apps/panels/api|run build"
     fail "$profile: bundle-app.sh succeeded with an unpinned bun"
   elif ! grep -q "needs bun $PINNED_BUN (found 0.0.1)" "$repo/out.log"; then
     fail "$profile: no clear bun pin message: $(cat "$repo/out.log")"
+  elif [[ -e "$repo/apps/conn-gpui/target/$profile/Conn GPUI.app/Contents/MacOS" || -s "$repo/cargo.log" ]]; then
+    fail "$profile: bundle-app.sh changed the bundle before the panel build failed"
   fi
 done
 

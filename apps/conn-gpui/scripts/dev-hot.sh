@@ -136,6 +136,11 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   export CONN_DX_SIGN_IDENTITY="$SIGN_IDENTITY"
   export CONN_DX_BUNDLE_ID="$BUNDLE_ID"
   export PATH="$ROOT/scripts/dx-codesign:$PATH"
+  # Build the bundled web panels once per dev-hot run (the same routine as bundle-app.sh); the
+  # codesign wrapper copies them into each rebuilt bundle before signing, without running Bun.
+  CONN_DX_PANELS="$ROOT/target/dx/bundled-panels"
+  "$ROOT/scripts/stage-panels.sh" "$CONN_DX_PANELS"
+  export CONN_DX_PANELS
   CODESIGN_ARGS+=(
     --codesign true
     --apple-team-id "$SIGN_IDENTITY"

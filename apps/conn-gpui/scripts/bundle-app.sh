@@ -29,6 +29,8 @@ else
 fi
 
 [[ -x "$BIN" ]] || { echo "missing $BIN; build conn-app first" >&2; exit 1; }
+# Bundled web panels build first: a failed panel build exits before the bundle changes.
+"$ROOT/scripts/stage-panels.sh" "$APP/Contents/Resources/panels"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
 HELPER_BIN=""
@@ -77,29 +79,6 @@ fi
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 mkdir -p "$APP/Contents/Resources"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/Conn.icns"
-# The API Client web panel ships as a bundled add-on, built with the Bun version pinned in its
-# package.json from its frozen lockfile. conn-app scans `Contents/Resources/panels` at runtime.
-PANEL_SRC="$REPO_ROOT/apps/panels/api"
-BUN_BIN="${CONN_BUN:-bun}"
-BUN_PINNED="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' "$PANEL_SRC/package.json")"
-BUN_FOUND="$("$BUN_BIN" --version 2>/dev/null || true)"
-if [[ -z "$BUN_PINNED" || "$BUN_FOUND" != "$BUN_PINNED" ]]; then
-  echo "the API Client panel needs bun ${BUN_PINNED:-<unpinned>} (found ${BUN_FOUND:-none}); set CONN_BUN" >&2
-  exit 1
-fi
-(cd "$PANEL_SRC" && "$BUN_BIN" install --frozen-lockfile && "$BUN_BIN" run build) || {
-  echo "failed to build the API Client panel in $PANEL_SRC" >&2
-  exit 1
-}
-PANEL_DEST="$APP/Contents/Resources/panels/api-addon"
-rm -rf "$PANEL_DEST"
-mkdir -p "$PANEL_DEST"
-cp "$PANEL_SRC/conn-panel.json" "$PANEL_DEST/conn-panel.json"
-cp -R "$PANEL_SRC/dist" "$PANEL_DEST/dist"
-[[ -f "$PANEL_DEST/dist/index.html" ]] || {
-  echo "missing API Client entry $PANEL_DEST/dist/index.html after building it" >&2
-  exit 1
-}
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

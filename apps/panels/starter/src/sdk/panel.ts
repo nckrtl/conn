@@ -33,7 +33,6 @@ export function defineTool<S extends AnyShape, R extends JsonValue | void>(
   return tool;
 }
 
-// oxlint-disable-next-line typescript/no-explicit-any -- a registry of heterogeneous tool types.
 export type AnyTool = ToolDefinition<any, JsonValue | void>;
 
 export interface PanelDefinition<Tools extends Record<string, AnyTool>> {

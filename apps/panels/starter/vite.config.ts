@@ -1,9 +1,9 @@
 import react from "@vitejs/plugin-react";
-import * as NodeUrl from "node:url";
+import * as NodeURL from "node:url";
 import { defineConfig } from "vite";
 
 // `fileURLToPath`, not `URL.pathname`: the latter keeps spaces and quotes percent-encoded.
-const local = (path: string) => NodeUrl.fileURLToPath(new URL(path, import.meta.url));
+const local = (path: string) => NodeURL.fileURLToPath(new URL(path, import.meta.url));
 
 const port = Number(process.env.PORT ?? 5190);
 

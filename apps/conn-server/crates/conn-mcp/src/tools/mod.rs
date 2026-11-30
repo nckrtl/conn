@@ -239,6 +239,11 @@ pub(crate) async fn call(
                 let sent = cx.forward(name, args, target.clone()).await?;
                 return crate::remote_tasks::follow_up(&cx, &target, &request, sent).await;
             }
+            // Only a remote `delegate_task` names a parent there (`remote_tasks`): a thread an
+            // agent launches is a top-level thread of its own, listed as one.
+            if name == "conn_thread_launch" {
+                args.remove("delegatedFrom");
+            }
             return cx.forward(name, args, target).await;
         }
     }

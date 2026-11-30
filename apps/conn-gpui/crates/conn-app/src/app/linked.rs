@@ -92,6 +92,11 @@ pub(super) struct LinkedEnvironments {
     urls: HashMap<String, String>,
     /// A child opened from its parent before the linked shell lists it.
     opened_child: Option<(String, String)>,
+    /// Servers connected only to open a subagent there (an Orbit Instance not chosen for
+    /// linking, say): they list nothing, keep no bearer, and last for this session.
+    on_demand: HashSet<String>,
+    /// A subagent to open once its server's on-demand pairing connects: (thread, environment).
+    pending_child: Option<(String, String)>,
     /// The General scratch project a linked environment made before its shell lists it.
     opened_scratch: Option<(String, String)>,
     /// The environment the chat and right panel were last pointed at; `None` is the primary one.
@@ -107,6 +112,16 @@ pub(super) struct LinkedEnvironments {
     primary_machine: Option<String>,
     /// How often the merged shell was rebuilt, for tests and the shell bench.
     merges: MergeCounts,
+}
+
+/// What [`ConnApp::connect_on_demand`] did.
+enum OnDemand {
+    /// The server is connected; the child opens now.
+    Connected,
+    /// A pairing is being minted; the child opens when it connects.
+    Pairing,
+    /// The fleet does not list a running server with that id.
+    Unknown,
 }
 
 /// How the merged shell caught up with changes.
@@ -331,17 +346,78 @@ impl ConnApp {
                 return;
             }
         } else if environment != primary && self.linked_connection(environment).is_none() {
-            self.chat.update(cx, |chat, cx| {
-                chat.set_error(
-                    Some("Connect to the child’s environment to open its thread.".to_owned()),
-                    cx,
-                )
-            });
-            return;
+            match self.connect_on_demand(environment, child, cx) {
+                OnDemand::Connected => {}
+                OnDemand::Pairing => return,
+                OnDemand::Unknown => {
+                    self.chat.update(cx, |chat, cx| {
+                        chat.set_error(
+                            Some(
+                                "Connect to the child’s environment to open its thread.".to_owned(),
+                            ),
+                            cx,
+                        )
+                    });
+                    return;
+                }
+            }
         }
         self.linked.opened_child =
             (environment != primary).then(|| (child.to_owned(), environment.to_owned()));
         self.select_thread(child, cx);
+    }
+
+    /// Connects the server of a subagent the app holds no connection to, through the Orbit fleet,
+    /// without listing its threads (`on_demand`). With no saved bearer it pairs first and opens
+    /// `child` once connected.
+    fn connect_on_demand(
+        &mut self,
+        environment: &str,
+        child: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> OnDemand {
+        if !self.linking_enabled() {
+            return OnDemand::Unknown;
+        }
+        let Some(target) = self
+            .orbit
+            .fleet
+            .nodes
+            .iter()
+            .chain(self.orbit.fleet.instances.iter())
+            .find(|t| {
+                t.server_id == environment
+                    && !t.cleanup_pending
+                    && t.power_state() != Some(conn_desktop::orbit::tasks::PowerState::Stopped)
+            })
+            .cloned()
+        else {
+            return OnDemand::Unknown;
+        };
+        self.linked.on_demand.insert(environment.to_owned());
+        if let Some(bearer) = self
+            .orbit
+            .sessions
+            .bearer_for(environment)
+            .map(str::to_owned)
+            && let Ok(http_base_url) = url::Url::parse(&target.url)
+        {
+            self.connect_linked(
+                environment.to_owned(),
+                target.label,
+                ServerConfig {
+                    http_base_url,
+                    credential: Credential::Bearer(bearer),
+                },
+                cx,
+            );
+            return OnDemand::Connected;
+        }
+        if !self.linked.pairing.contains(environment) {
+            self.pair_linked(environment.to_owned(), target.label, target.url, cx);
+        }
+        self.linked.pending_child = Some((child.to_owned(), environment.to_owned()));
+        OnDemand::Pairing
     }
 
     /// The environment a project of the merged list lives on; `None` is the primary one.
@@ -1128,6 +1204,14 @@ impl ConnApp {
         if !changed {
             return;
         }
+        // A server connected for one subagent pairs again as a listed one.
+        if linked && self.linked.on_demand.remove(server_id) {
+            if let Some(set) = self.linked.set.as_mut() {
+                set.disconnect(server_id);
+                self.stop_engine(server_id);
+            }
+            self.linked.statuses.remove(server_id);
+        }
         self.linked.save_settings();
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);
@@ -1385,6 +1469,8 @@ impl ConnApp {
         self.linked.origins = Origins::default();
         self.linked.opened_child = None;
         self.linked.opened_scratch = None;
+        self.linked.on_demand.clear();
+        self.linked.pending_child = None;
         self.linked.statuses.clear();
         self.linked.dirty.clear();
         self.linked.saved_at.clear();
@@ -1432,7 +1518,7 @@ impl ConnApp {
         let now = now_ms();
         let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
         let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
-        let plan = plan_linked_environments(&LinkedPlanInput {
+        let mut plan = plan_linked_environments(&LinkedPlanInput {
             targets: &targets,
             primary_id: Some(primary_id.as_str()),
             saved: &saved,
@@ -1443,6 +1529,9 @@ impl ConnApp {
             now_ms: now,
         });
 
+        // A server connected for one subagent stays connected for this session.
+        plan.disconnect
+            .retain(|id| !self.linked.on_demand.contains(id));
         let mut changed = false;
         // The primary environment is listed by its own connection, so a saved copy of it goes.
         changed |= self.linked.shells.remove(&primary_id);
@@ -1585,7 +1674,7 @@ impl ConnApp {
                     return;
                 };
                 app.connect_linked(
-                    environment_id,
+                    environment_id.clone(),
                     label,
                     ServerConfig {
                         http_base_url,
@@ -1594,6 +1683,13 @@ impl ConnApp {
                     cx,
                 );
                 app.remerge_linked_shells();
+                if let Some((child, _)) = app
+                    .linked
+                    .pending_child
+                    .take_if(|(_, env)| *env == environment_id)
+                {
+                    app.open_remote_child(&environment_id, &child, cx);
+                }
                 app.sync_chat(cx);
                 cx.notify();
             });
@@ -1634,7 +1730,9 @@ impl ConnApp {
         self.linked
             .urls
             .insert(environment_id.clone(), config.http_base_url.to_string());
-        self.linked.shells.ensure(&environment_id, &label);
+        if !self.linked.on_demand.contains(&environment_id) {
+            self.linked.shells.ensure(&environment_id, &label);
+        }
         let device_name = self.device_name();
         let Some(set) = self.linked.set.as_mut() else {
             return;
@@ -1722,6 +1820,8 @@ impl ConnApp {
                 self.linked.statuses.insert(environment_id, status);
                 None
             }
+            // An on-demand server keeps no bearer: a saved one would list it at the next start.
+            ClientEvent::BearerIssued(_) if self.linked.on_demand.contains(&environment_id) => None,
             ClientEvent::BearerIssued(token) => {
                 let url = self
                     .linked

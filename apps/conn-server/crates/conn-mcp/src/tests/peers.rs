@@ -359,6 +359,54 @@ async fn a_peer_links_work_stays_within_its_link() {
     .await;
 }
 
+/// Only a remote `delegate_task` names a parent there: a launch an agent forwards loses the
+/// `delegatedFrom` it passed, so its thread is a top-level one; the task's launch keeps it.
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_remote_task_names_its_parent_there() {
+    let peers = Arc::new(StandIn {
+        enabled: true,
+        ..StandIn::default()
+    });
+    let f = fixture_full(
+        "peers-remote-parent",
+        None,
+        FakeProvider::new("claudeAgent"),
+        Some(peers.clone()),
+    );
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
+    until_provider_turn(&f, &parent).await;
+    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+    // The stand-in answers a launch with no thread, so only what was sent matters here.
+    agent
+        .request(
+            "tools/call",
+            json!({"name": "conn_thread_launch", "arguments": {
+                "environmentId": "env-peer", "projectId": "p", "title": "own",
+                "delegatedFrom": {"environmentId": "env-test", "threadId": parent, "title": "P"},
+            }}),
+        )
+        .await;
+    agent
+        .request(
+            "tools/call",
+            json!({"name": "delegate_task", "arguments":
+                {"task": "there", "target": {"environmentId": "env-peer", "projectId": "p"}}}),
+        )
+        .await;
+    let launches: Vec<Value> = crate::lock(&peers.calls)
+        .iter()
+        .filter(|call| call.tool == "conn_thread_launch")
+        .map(|call| Value::Object(call.arguments.clone()))
+        .collect();
+    assert_eq!(launches.len(), 2, "{launches:?}");
+    assert!(
+        launches[0].get("delegatedFrom").is_none(),
+        "an agent's launch is top-level"
+    );
+    assert_eq!(launches[1]["delegatedFrom"]["threadId"], parent.as_str());
+}
+
 /// A native bearer session keeps its scopes on `/mcp`: `orchestration:operate` alone is not
 /// enough to change settings or links.
 #[tokio::test(flavor = "current_thread")]

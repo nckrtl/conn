@@ -12,6 +12,7 @@
 //!   theme background (GPUI's capture has no desktop blur behind the translucent frame).
 //! - `{"cmd":"theme","id":"t3-code-light"}`
 //! - `{"cmd":"select","title":"..."}` or `{"cmd":"select","id":"..."}`
+//! - `{"cmd":"open-remote-child","environment":"...","id":"..."}`: a Subagents row's click
 //! - `{"cmd":"send","text":"..."}` (to the selected thread), `{"cmd":"stop"}`
 //! - `{"cmd":"palette"}`, `{"cmd":"settings"}`: toggle the overlays
 //! - `{"cmd":"browse","url":"..."}`, `{"cmd":"browser-title"}` (CEF builds)
@@ -176,6 +177,13 @@ pub(crate) async fn run(
         "dump" => app
             .read_with(cx, |app, cx| app.automation_dump(cx))
             .map_err(|e| err(e.into())),
+        "open-remote-child" => {
+            app.update(cx, |app, cx| {
+                app.open_remote_child(text(cmd, "environment"), text(cmd, "id"), cx);
+            })
+            .map_err(|e| err(e.into()))?;
+            Ok(json!(true))
+        }
         "connect-saved-environment" => {
             app.update(cx, |app, cx| {
                 app.automation_connect_saved(text(cmd, "id"), cx)

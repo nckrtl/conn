@@ -5033,19 +5033,20 @@ it("keeps Orbit session and external peer routes in the Rust and TypeScript agen
   const instructions = NodeFS.readFileSync(new URL("instructions.txt", rust), "utf8");
   const routes = instructions
     .split("\n")
-    .filter(
-      (line) => line.includes("conn-environment-list") || line.includes("`conn_environment_link`"),
-    );
+    .filter((line) => /\b(conn-environment-list|conn_environment_link)\b/.test(line));
   expect(routes).toHaveLength(2);
   expect(routes[0]).toMatch(
-    /instance_id.*conn-environment-session\(\{environment: environment_id\}\).*202.*url.*bearer/i,
+    /instance_id.*conn-environment-list.*conn-environment-session\(\{environment: environment_id\}\)/,
   );
-  expect(routes[0]).toContain("re-read the session");
-  expect(routes[0]).toContain("Never print the bearer");
-  expect(routes[0]).toMatch(/Report Orbit errors.*No link card or host fallback/);
-  expect(routes[1]).toMatch(/external machine.*conn_environment_links.*conn_environment_link`/i);
+  expect(routes[0]).toMatch(/Never print bearers.*Report errors.*No card or host fallback/);
+  expect(routes[1]).toMatch(
+    /Requested external machine.*conn_environment_links.*Unlinked.*conn_environment_link\(hint\)/,
+  );
   for (const route of routes) expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(route);
 
+  expect(OrchestratorToolkit.tools.conn_environment_links.description).toMatch(
+    /202.*follow the operation.*re-read.*held bearer.*returned `url` without printing/,
+  );
   const catalog = NodeFS.readFileSync(new URL("catalog.jsonl", rust), "utf8")
     .trim()
     .split("\n")

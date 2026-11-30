@@ -2,7 +2,8 @@
 //!
 //! Enabled by default; set `CONN_DECLARATIVE_BROWSER=0` (or `false`) to fall back to the legacy
 //! in-process [`BrowserPanel`] toolbar. Set `CONN_DECLARATIVE_BROWSER_BIN` to point at a custom
-//! `conn-browser-panel` binary.
+//! `conn-browser-panel` binary. When no `conn-browser-panel` binary is found, the app logs once
+//! and uses the in-process [`BrowserPanel`] instead.
 //! Spawns the standalone GPUI-free `conn-browser-panel` binary via [`conn_process::OwnedChild`],
 //! reconciles its declarative [`UiNode`] tree directly into native GPUI elements (`conn-ui`
 //! tokens, `a11y_button`, superheroicons, native `InputState`), and mounts a real host-owned
@@ -142,16 +143,64 @@ pub(crate) fn set_test_enabled(enabled: Option<bool>) -> TestDeclarativeBrowserG
 /// Set `CONN_DECLARATIVE_BROWSER=0` or `CONN_DECLARATIVE_BROWSER=false` to opt out back to the
 /// legacy in-process [`BrowserPanel`] toolbar. Setting `CONN_DECLARATIVE_BROWSER_BIN` always
 /// enables the declarative browser.
+///
+/// When the `conn-browser-panel` binary cannot be found ([`resolve_binary_path`] returns `None`),
+/// this returns `false` so every browser tab uses the legacy in-process [`BrowserPanel`] instead of
+/// an error page. The lookup runs once per process and logs one line when it falls back.
 #[must_use]
 pub(crate) fn is_enabled() -> bool {
     #[cfg(test)]
     if let Some(overridden) = TEST_ENABLED_OVERRIDE.with(|slot| *slot.borrow()) {
         return overridden;
     }
-    is_enabled_from_values(
+    let requested = is_enabled_from_values(
         std::env::var_os(ENV_ENABLE).as_deref(),
         std::env::var_os(ENV_BIN).as_deref(),
-    )
+    );
+    requested && declarative_binary_available()
+}
+
+/// Whether the declarative browser runs, given the env request and the resolved child binary.
+/// A missing binary selects the in-process [`BrowserPanel`].
+fn uses_declarative_browser(requested: bool, binary: Option<&Path>) -> bool {
+    requested && binary.is_some()
+}
+
+fn declarative_binary_available() -> bool {
+    #[cfg(test)]
+    {
+        // Tests that pin the binary (`Some(None)` = missing) exercise the fallback; others keep
+        // the built-in declarative tree that `spawn_child` renders without a child process.
+        TEST_BINARY_OVERRIDE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_none_or(|binary| uses_declarative_browser(true, binary.as_deref()))
+        })
+    }
+    #[cfg(not(test))]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            let binary = resolve_binary_path();
+            let available = uses_declarative_browser(true, binary.as_deref());
+            if !available {
+                log::warn!(
+                    "declarative browser binary `{BINARY_NAME}` not found; falling back to the in-process browser panel"
+                );
+            }
+            available
+        })
+    }
+}
+
+#[cfg(test)]
+fn set_test_binary(binary: Option<Option<PathBuf>>) -> TestDeclarativeBrowserGuard {
+    let previous_enabled = TEST_ENABLED_OVERRIDE.with(|slot| slot.borrow_mut().take());
+    let previous_binary = TEST_BINARY_OVERRIDE.with(|slot| slot.replace(binary));
+    TestDeclarativeBrowserGuard {
+        previous_enabled,
+        previous_binary,
+    }
 }
 
 fn is_enabled_from_values(flag: Option<&std::ffi::OsStr>, bin: Option<&std::ffi::OsStr>) -> bool {
@@ -2591,6 +2640,28 @@ mod tests {
             found_after.as_deref() == Some(release_bin.as_path())
                 || found_after.as_deref() == Some(debug_bin.as_path()),
             "resolver picks a valid target binary when both debug and release exist"
+        );
+    }
+
+    #[test]
+    fn missing_binary_selects_in_process_browser() {
+        assert!(
+            !uses_declarative_browser(true, None),
+            "a missing conn-browser-panel binary falls back to the in-process BrowserPanel"
+        );
+        assert!(
+            uses_declarative_browser(true, Some(Path::new("/tmp/conn-browser-panel"))),
+            "a resolved binary keeps the declarative browser"
+        );
+        assert!(
+            !uses_declarative_browser(false, Some(Path::new("/tmp/conn-browser-panel"))),
+            "CONN_DECLARATIVE_BROWSER=0 still opts out with a binary present"
+        );
+
+        let _guard = set_test_binary(Some(None));
+        assert!(
+            !is_enabled(),
+            "is_enabled routes to the in-process BrowserPanel when the binary is missing"
         );
     }
 

@@ -142,8 +142,36 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().into()
 }
 
+/// The fetch counter is an `uploadpack` wrapper. A repository's own `uploadpack` never runs,
+/// so it is the owner's (`GIT_CONFIG_GLOBAL`, process-wide): the case runs in a copy of this
+/// test binary.
+#[test]
+fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_heads() {
+    let dir = std::env::temp_dir().join(format!("conn-owner-config-{}", conn_support::uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("gitconfig");
+    std::fs::write(&config, "").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "checkout::tests::worktrees_reuse_and_refresh_with_an_owner_upload_pack",
+            "--ignored",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_heads() {
+#[ignore = "run by worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_heads"]
+async fn worktrees_reuse_and_refresh_with_an_owner_upload_pack() {
     let stub = StubDir::new("pr-worktree");
     let root = std::fs::canonicalize(&stub.dir).unwrap();
     let bare = root.join("origin.git");
@@ -226,10 +254,13 @@ async fn worktrees_reuse_refresh_and_preserve_edits_local_commits_and_rewritten_
         ),
     )
     .unwrap();
+    let owner = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
     git(
         &work,
         &[
             "config",
+            "--file",
+            &owner.to_string_lossy(),
             "remote.origin.uploadpack",
             upload.to_str().unwrap(),
         ],

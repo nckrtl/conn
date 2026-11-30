@@ -552,9 +552,35 @@ async fn pull_reports_a_locked_upstream_and_keeps_the_lock() {
 }
 
 /// The retry pulls only the upstream captured before the first attempt. Another client
-/// retargets the branch while the first fetch runs; the branch and HEAD stay put.
+/// retargets the branch while the first fetch runs; the branch and HEAD stay put. The
+/// repository's own `uploadpack` never runs, so the retarget hook is the owner's
+/// (`GIT_CONFIG_GLOBAL`, process-wide): the case runs in a copy of this test binary.
 #[tokio::test]
 async fn pull_does_not_retry_after_the_upstream_is_retargeted() {
+    let dir = TempDir::new("pull-retarget-global");
+    let config = dir.path().join("gitconfig");
+    std::fs::write(&config, "").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pull_with_an_owner_upload_pack_hook",
+            "--ignored",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "run by pull_does_not_retry_after_the_upstream_is_retargeted"]
+async fn pull_with_an_owner_upload_pack_hook() {
+    let global = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
     let (fx, _) = behind_remote("pull-retarget");
     git(
         &fx.origin,
@@ -568,7 +594,17 @@ async fn pull_does_not_retry_after_the_upstream_is_retargeted() {
         "git --git-dir={} config branch.main.merge refs/heads/retarget; git upload-pack",
         fx.work.join(".git").display()
     );
-    git(&fx.work, &["config", "remote.origin.uploadpack", &retarget]);
+    let global = global.to_string_lossy();
+    git(
+        &fx.work,
+        &[
+            "config",
+            "--file",
+            &global,
+            "remote.origin.uploadpack",
+            &retarget,
+        ],
+    );
 
     let error = refs::pull(&fx.work).await.unwrap_err();
 
@@ -1232,12 +1268,11 @@ async fn working_contents_collapse_a_git_ident_keyword_like_the_diff() {
 }
 
 /// T3 collapses `$Id: … $` in a file marked `ident` only after the `filter.unspecified.*`
-/// lookup exits 1 with nothing found; a lookup that exits otherwise keeps the text read. The
-/// same file shows both: a healthy lookup collapses the keyword, and a malformed `GIT_CONFIG`
-/// (read only by `git config`, so `check-attr` and `hash-object` still work) keeps it. The
-/// variable is process-wide, so that case runs in a copy of this test binary.
+/// lookup exits 1 with nothing found. An inherited `GIT_CONFIG` (malformed here, so a plain
+/// `git config` fails) never reaches our git: the keyword still collapses. The variable is
+/// process-wide, so that case runs in a copy of this test binary.
 #[tokio::test]
-async fn working_ident_text_collapses_only_after_a_clean_filter_lookup() {
+async fn working_ident_text_collapses_after_a_clean_filter_lookup() {
     let (_dir, input) = literal_ident_file("ident-healthy");
     let healthy = review::diff_file_contents(input, |_| false).await.unwrap();
     assert_eq!(healthy.new_contents, "$Id$\nedited\n");
@@ -1263,7 +1298,7 @@ async fn working_ident_text_collapses_only_after_a_clean_filter_lookup() {
 }
 
 #[tokio::test]
-#[ignore = "run by working_ident_text_collapses_only_after_a_clean_filter_lookup"]
+#[ignore = "run by working_ident_text_collapses_after_a_clean_filter_lookup"]
 async fn literal_ident_text_under_a_failing_filter_lookup() {
     let (dir, input) = literal_ident_file("ident-literal");
     let lookup = std::process::Command::new("git")
@@ -1276,7 +1311,7 @@ async fn literal_ident_text_under_a_failing_filter_lookup() {
         "Git read a healthy configuration: {lookup:?}"
     );
     let contents = review::diff_file_contents(input, |_| false).await.unwrap();
-    assert_eq!(contents.new_contents, LITERAL_IDENT_TEXT);
+    assert_eq!(contents.new_contents, "$Id$\nedited\n");
 }
 
 const LITERAL_IDENT_TEXT: &str = "$Id: literal $\nedited\n";
@@ -1931,24 +1966,52 @@ async fn a_failed_post_checkout_hook_keeps_the_checkout_and_its_files() {
 }
 
 /// T3's lock reason: a cancel while Git still populates the checkout (here a slow smudge
-/// filter) removes the partial checkout and its branch, so a retry can reuse the name.
+/// filter) removes the partial checkout and its branch, so a retry can reuse the name. A
+/// repository's own filter never runs, so the filter is the owner's (`GIT_CONFIG_GLOBAL`),
+/// which is process-wide: the case runs in a copy of this test binary.
 #[tokio::test]
 async fn a_cancel_while_git_populates_the_checkout_removes_it() {
-    use conn_vcs::setup::{self, ProvisionError, ProvisionRequest, WorktreeSetups};
-
-    let fx = Fixture::new("populating");
-    write(&fx.work, ".gitattributes", "*.slow filter=slow\n");
-    write(&fx.work, "big.slow", "data\n");
-    commit_all(&fx.work, "slow file");
-    let pid = fx.root.path().join("filter.pid");
+    let dir = TempDir::new("populating-global");
+    let pid = dir.path().join("filter.pid");
+    let config = dir.path().join("gitconfig");
     git(
-        &fx.work,
+        dir.path(),
         &[
             "config",
+            "--file",
+            &config.to_string_lossy(),
             "filter.slow.smudge",
             &format!("sh -c 'echo $$ > {}; sleep 31; cat'", pid.display()),
         ],
     );
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cancel_while_an_owner_filter_populates",
+            "--ignored",
+        ])
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "run by a_cancel_while_git_populates_the_checkout_removes_it"]
+async fn cancel_while_an_owner_filter_populates() {
+    use conn_vcs::setup::{self, ProvisionError, ProvisionRequest, WorktreeSetups};
+
+    let pid = std::path::Path::new(&std::env::var_os("GIT_CONFIG_GLOBAL").unwrap())
+        .with_file_name("filter.pid");
+    let fx = Fixture::new("populating");
+    write(&fx.work, ".gitattributes", "*.slow filter=slow\n");
+    write(&fx.work, "big.slow", "data\n");
+    commit_all(&fx.work, "slow file");
     let setups = WorktreeSetups::new();
     let request = |thread: &str| ProvisionRequest {
         thread_id: thread.into(),

@@ -301,6 +301,7 @@ async fn run_commit(
                 cwd,
                 ["checkout", "-b", &branch, "--"],
             )
+            .user_action()
             .run()
             .await
             .map_err(|e| vcs(e.into()))?;

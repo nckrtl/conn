@@ -122,7 +122,7 @@ pub(crate) mod web_panel;
 pub(crate) use conn_panel_files::zed_preview;
 pub(crate) use conn_panel_terminal::target as terminal_target;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -321,6 +321,8 @@ pub struct RightPanel {
     addons: Arc<[addons::PanelAddon]>,
     /// Lazily mounted [`WebPanelHost`] entities keyed by add-on id.
     addon_hosts: HashMap<String, Entity<web_panel::WebPanelHost>>,
+    /// The desktop tabs of each add-on's panel, one per thread that holds it, by add-on id.
+    addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
     #[cfg(feature = "panel-mcp")]
@@ -491,6 +493,7 @@ impl RightPanel {
             web_api: None,
             addons: Arc::from(addons::load_addons()),
             addon_hosts: HashMap::new(),
+            addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
             #[cfg(feature = "panel-mcp")]
@@ -1069,6 +1072,10 @@ impl RightPanel {
             }
         }
         self.preview_handles = Some(handles);
+        let mounted: Vec<String> = self.addon_hosts.keys().cloned().collect();
+        for id in mounted {
+            self.attach_addon_preview(&id, cx);
+        }
     }
 
     /// The address and title browser tab `id` shows, or will show once its browser exists.
@@ -1287,6 +1294,84 @@ impl RightPanel {
         }
     }
 
+    /// Sets the desktop tabs of each add-on's panel (one per thread that holds it) and hands
+    /// their handles to the mounted panels.
+    pub(crate) fn set_addon_preview_tabs(
+        &mut self,
+        tabs: HashMap<String, Vec<BrowserTabId>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.addon_preview_tabs == tabs {
+            return;
+        }
+        let ids: HashSet<String> = self
+            .addon_preview_tabs
+            .keys()
+            .chain(tabs.keys())
+            .cloned()
+            .collect();
+        self.addon_preview_tabs = tabs;
+        for id in ids {
+            self.attach_addon_preview(&id, cx);
+        }
+    }
+
+    /// Gives add-on `id`'s mounted panel the handles of its desktop tabs.
+    fn attach_addon_preview(&self, id: &str, cx: &mut Context<'_, Self>) {
+        let (Some(host), Some(handles)) = (self.addon_hosts.get(id), &self.preview_handles) else {
+            return;
+        };
+        let Some(addon) = self.addons.iter().find(|addon| addon.manifest.id == id) else {
+            return;
+        };
+        let tabs: Vec<_> = self
+            .addon_preview_tabs
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|tab| handles.get_or_create(*tab))
+            .collect();
+        let policy = addon.preview_policy(None);
+        host.update(cx, |host, cx| host.set_preview_handles(tabs, policy, cx));
+    }
+
+    /// Mounts add-on `id`'s panel and makes its page, even while hidden, for an agent's request.
+    /// `false` when no such add-on is installed.
+    pub(crate) fn host_addon_preview(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(host) = self.ensure_addon_host(id, window, cx) else {
+            return false;
+        };
+        host.update(cx, |host, cx| host.make_page_for_agent(cx));
+        true
+    }
+
+    /// The address add-on `id`'s panel shows (without bridge credentials), the origin agents may
+    /// navigate it within, and its desktop tabs' title. A panel served by the local bridge has
+    /// neither address nor origin until it mounts.
+    pub(crate) fn addon_preview_facts(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<(String, Option<String>, String)> {
+        if let Some(host) = self.addon_hosts.get(id) {
+            let host = host.read(cx);
+            return Some((
+                host.current_url(),
+                host.origin(),
+                host.preview_title().to_owned(),
+            ));
+        }
+        let addon = self.addons.iter().find(|addon| addon.manifest.id == id)?;
+        let url = addon.external_url().unwrap_or_default();
+        let origin = addons::origin_of_url(&url);
+        Some((url, origin, format!("{} (panel)", addon.manifest.name)))
+    }
+
     /// Mounts the web-hosted API panel on first use when `CONN_WEB_PANEL_API_URL` is configured.
     #[cfg(feature = "panel-api")]
     fn ensure_web_api(
@@ -1326,7 +1411,17 @@ impl RightPanel {
         let visible = self.surface_visible
             && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
         host.update(cx, |panel, cx| panel.set_visible(visible, cx));
+        cx.subscribe(
+            &host,
+            |_, _, event: &web_panel::WebPanelEvent, cx| match event {
+                web_panel::WebPanelEvent::PageChanged => {
+                    cx.emit(RightPanelEvent::BrowserNavChanged)
+                }
+            },
+        )
+        .detach();
         self.addon_hosts.insert(id.to_owned(), host.clone());
+        self.attach_addon_preview(id, cx);
         Some(host)
     }
 

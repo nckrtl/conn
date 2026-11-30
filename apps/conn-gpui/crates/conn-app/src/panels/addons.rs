@@ -173,6 +173,21 @@ impl PanelAddon {
         }
     }
 
+    /// What agents may do on this panel's desktop tabs: a panel whose manifest grants Orbit
+    /// Gateway access runs no agent scripts, and every panel stays on `origin`.
+    #[must_use]
+    pub(crate) fn preview_policy(&self, origin: Option<String>) -> conn_preview_driver::PagePolicy {
+        conn_preview_driver::PagePolicy {
+            scripts: !self
+                .manifest
+                .capabilities
+                .iter()
+                .any(|cap| cap == super::web_bridge::CAPABILITY_ORBIT_GATEWAY),
+            origin,
+            name: format!("the {} (panel) tab", self.manifest.name),
+        }
+    }
+
     /// Returns the active external URL (`CONN_WEB_PANEL_<UPPER_ID>_URL`, else `manifest.previewUrl`,
     /// else `manifest.devUrl`, else `manifest.url`), or `None` when the add-on should be served
     /// from `WebBridge`'s loopback static file server.

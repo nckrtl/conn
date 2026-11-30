@@ -6,6 +6,10 @@
 //! reports navigation (`preview.reportStatus`). A tab that closes releases its registration and
 //! record. The relay logic lives in [`conn_client::preview`]; the page work in
 //! [`conn_preview_driver`]; this file ties both to the app's tabs.
+//!
+//! A thread's open web-panel add-on (Orbit, Radar, ...) is a desktop tab too, under an id from
+//! [`panel_tab_id`]. Its handle carries a [`PagePolicy`]: navigation stays on the panel's origin,
+//! and a panel with Orbit Gateway access runs no agent scripts.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -26,8 +30,8 @@ use conn_contract::{
     PreviewViewportSettingFill, lit,
 };
 use conn_preview_driver::{
-    Cdp, CdpFuture, DesktopTabRunner, DialogInfo, EventListener, FileChooserInfo, PageTarget,
-    Subscription,
+    Cdp, CdpFuture, DesktopTabRunner, DialogInfo, EventListener, FileChooserInfo, PagePolicy,
+    PageTarget, Subscription,
 };
 use conn_state::{BrowserTabId, PanelOwner};
 use conn_web::{CdpHandle, PageControl};
@@ -48,6 +52,27 @@ const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const PAGE_POLL: Duration = Duration::from_millis(50);
 /// How long the host waits before it retries opening a tab's record.
 const OPEN_RETRY: Duration = Duration::from_secs(1);
+
+/// Marks the ids of web-panel tabs. Browser tab ids count up from zero, so they never reach it.
+const PANEL_TAB_BIT: BrowserTabId = 1 << 63;
+
+/// The stable desktop-tab id of add-on `addon`'s panel in `owner`'s thread.
+pub(crate) fn panel_tab_id(owner: &PanelOwner, addon: &str) -> BrowserTabId {
+    // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [&owner.environment, &owner.thread, addon] {
+        for byte in part.as_bytes().iter().chain([&0_u8]) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash | PANEL_TAB_BIT
+}
+
+/// Whether `id` names a web-panel tab rather than a Browser tab.
+pub(crate) fn is_panel_tab(id: BrowserTabId) -> bool {
+    id & PANEL_TAB_BIT != 0
+}
 
 /// What the host asks the UI thread to do: the page lives in a GPUI entity.
 #[derive(Debug)]
@@ -88,6 +113,7 @@ pub(crate) struct BrowserHandle {
     dialog_listener: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     intercepting: AtomicBool,
     focus_emulated: AtomicBool,
+    policy: Mutex<PagePolicy>,
 }
 
 impl std::fmt::Debug for BrowserHandle {
@@ -146,6 +172,15 @@ impl BrowserHandle {
 
     pub(crate) fn control(&self) -> Option<PageControl> {
         locked(&self.control).clone()
+    }
+
+    /// What agents may do on the page.
+    pub(crate) fn set_policy(&self, policy: PagePolicy) {
+        *locked(&self.policy) = policy;
+    }
+
+    fn policy(&self) -> PagePolicy {
+        locked(&self.policy).clone()
     }
 }
 
@@ -249,7 +284,7 @@ impl Handles {
     }
 }
 
-/// A browser tab the app holds.
+/// A browser tab, or web panel, the app holds.
 #[derive(Clone, Debug)]
 pub(crate) struct DesiredTab {
     pub owner: PanelOwner,
@@ -257,6 +292,8 @@ pub(crate) struct DesiredTab {
     /// The address the tab shows or will load, and its title, while it has no page.
     pub url: String,
     pub title: String,
+    /// What agents may do on the page; a Browser tab's is the default.
+    pub policy: PagePolicy,
 }
 
 /// An environment's connection, as the host needs it.
@@ -435,6 +472,7 @@ impl PreviewHost {
         for (id, tab) in &wanted {
             let handle = self.handles.get_or_create(*id);
             handle.set_resting_facts(&tab.url, &tab.title);
+            handle.set_policy(tab.policy.clone());
             if !self.tabs.contains_key(id) {
                 self.start(tab);
             }
@@ -600,7 +638,8 @@ impl PreviewHost {
     /// `panel_open` that names a desktop tab.
     pub(crate) fn browser_tab_of(&self, environment: &str, record: &str) -> Option<BrowserTabId> {
         self.tabs.iter().find_map(|(id, hosted)| {
-            (hosted.environment == environment
+            (!is_panel_tab(*id)
+                && hosted.environment == environment
                 && locked(&hosted.state.snapshot)
                     .as_ref()
                     .is_some_and(|s| s.tab_id == record))
@@ -893,8 +932,13 @@ impl DesktopTabExecutor for HostExecutor {
         let resting = (request.operation == PreviewAutomationOperation::Status
             && handle.control().is_none())
         .then(|| self.resting_status(&handle));
+        let refusal = handle.policy().refusal(&request);
         Box::pin(async move {
             let runner = runner.ok_or_else(|| "The tab is not registered.".to_owned())?;
+            // Every agent request passes here first, before the page is made for it.
+            if let Some(error) = refusal {
+                return Ok(runner.refuse(&request, error));
+            }
             if let Some(status) = resting {
                 return Ok(PreviewAutomationResponse {
                     client_id: "desktop".to_owned(),

@@ -202,7 +202,64 @@ impl Fixture {
             id,
             url: url.to_owned(),
             title: String::new(),
+            policy: PagePolicy::default(),
         }
+    }
+
+    /// Add-on `addon`'s panel in `thread`, at `url`, as the app lists it.
+    fn panel(thread: &str, addon: &str, url: &str, scripts: bool) -> DesiredTab {
+        let owner = PanelOwner::new("env", thread);
+        DesiredTab {
+            id: panel_tab_id(&owner, addon),
+            owner,
+            url: url.to_owned(),
+            title: "Orbit (panel)".to_owned(),
+            policy: PagePolicy {
+                scripts,
+                origin: Some("https://orbit-panel.test".to_owned()),
+                name: "the Orbit (panel) tab".to_owned(),
+            },
+        }
+    }
+
+    /// Sends an agent request for the first registration's tab and waits for its answer.
+    async fn ask(
+        &self,
+        operation: PreviewAutomationOperation,
+        input: Value,
+    ) -> PreviewAutomationResponse {
+        let (tx, connection, record) = {
+            let streams = self.server.streams.lock().unwrap();
+            let registered = self.server.registrations();
+            (
+                streams[0].1.clone(),
+                streams[0].0.clone(),
+                registered[0].clone(),
+            )
+        };
+        let before = self.server.responses.lock().unwrap().len();
+        tx.send(PreviewAutomationStreamEvent::Request(
+            PreviewAutomationStreamEventRequest {
+                r#type: lit::Request,
+                connection_id: connection,
+                request: PreviewAutomationRequest {
+                    request_id: format!("preview-{before}"),
+                    thread_id: record.0,
+                    tab_id: Some(record.1),
+                    tab_id_explicit: None,
+                    agent_session_id: None,
+                    operation,
+                    input,
+                    timeout_ms: 1000,
+                },
+            },
+        ))
+        .unwrap();
+        eventually("the answer", || {
+            self.server.responses.lock().unwrap().len() > before
+        })
+        .await;
+        self.server.responses.lock().unwrap()[before].clone()
     }
 }
 
@@ -270,6 +327,7 @@ async fn each_environment_registers_its_threads_tabs_on_its_own_connection() {
         id: 2,
         url: String::new(),
         title: String::new(),
+        policy: PagePolicy::default(),
     };
     host.sync(
         envs.clone(),
@@ -329,6 +387,119 @@ async fn closing_a_tab_releases_its_registration_and_record() {
     assert_eq!(fx.server.closed(), [record_of(1)]);
     eventually("the stream to end", || fx.server.live_streams() == 1).await;
     assert_eq!(fx.host.hosted_for_test(), [(2, Some(record_of(2)))]);
+}
+
+/// A thread's open web panel is a desktop tab of its own, under an id no Browser tab can take,
+/// titled as a panel; closing the panel releases it like a Browser tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_panel_registers_under_its_own_id_and_releases_on_close() {
+    let owner = PanelOwner::new("env", "thread-a");
+    let id = panel_tab_id(&owner, "orbit");
+    assert!(is_panel_tab(id) && !is_panel_tab(1) && !is_panel_tab(u64::from(u32::MAX)));
+    assert_eq!(id, panel_tab_id(&owner, "orbit"), "the id is stable");
+    assert_ne!(id, panel_tab_id(&owner, "radar"));
+    assert_ne!(
+        id,
+        panel_tab_id(&PanelOwner::new("env", "thread-b"), "orbit")
+    );
+
+    let mut fx = Fixture::new();
+    let panel = Fixture::panel("thread-a", "orbit", "https://orbit-panel.test/", false);
+    fx.host.sync(
+        vec![fx.env(true)],
+        vec![Fixture::tab("thread-a", 1, ""), panel.clone()],
+    );
+    eventually("both registrations", || {
+        fx.server.registrations().len() == 2
+    })
+    .await;
+    let record = fx
+        .host
+        .hosted_for_test()
+        .into_iter()
+        .find_map(|(tab, record)| (tab == id).then_some(record).flatten())
+        .expect("the panel's record");
+    // An agent's `panel_open` of a desktop tab never opens a panel as a Browser tab.
+    assert_eq!(fx.host.browser_tab_of("env", &record), None);
+
+    fx.host.report_status();
+    eventually("the panel's report", || {
+        fx.server
+            .reports
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|report| report.tab_id == record)
+    })
+    .await;
+    let reports = fx.server.reports.lock().unwrap().clone();
+    let report = reports
+        .iter()
+        .find(|report| report.tab_id == record)
+        .expect("a report");
+    let PreviewNavStatus::Success(status) = &report.nav_status else {
+        panic!("{:?}", report.nav_status);
+    };
+    assert_eq!(status.title, "Orbit (panel)");
+    assert_eq!(status.url, "https://orbit-panel.test/");
+
+    fx.host
+        .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
+    eventually("the panel's close", || fx.server.closed().len() == 1).await;
+    assert_eq!(fx.server.closed(), [record]);
+    eventually("its stream to end", || fx.server.live_streams() == 1).await;
+}
+
+/// A panel with Orbit Gateway access refuses agent scripts, and no panel navigates off its
+/// origin. Both answer at once, without making the panel's page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_panel_refuses_scripts_and_off_origin_navigation() {
+    let mut fx = Fixture::new();
+    fx.host.sync(
+        vec![fx.env(true)],
+        vec![Fixture::panel(
+            "thread-a",
+            "orbit",
+            "https://orbit-panel.test/",
+            false,
+        )],
+    );
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+    let reason = |response: &PreviewAutomationResponse| {
+        assert!(!response.ok, "{response:?}");
+        response
+            .error
+            .as_ref()
+            .and_then(|error| error.detail.clone().flatten())
+            .and_then(|detail| detail["reason"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+
+    let evaluate = fx
+        .ask(
+            PreviewAutomationOperation::Evaluate,
+            json!({"expression": "document.cookie"}),
+        )
+        .await;
+    assert!(
+        reason(&evaluate).contains("Scripts are not allowed"),
+        "{evaluate:?}"
+    );
+    let away = fx
+        .ask(
+            PreviewAutomationOperation::Navigate,
+            json!({"url": "https://example.com/"}),
+        )
+        .await;
+    assert!(reason(&away).contains("Navigation is limited to https://orbit-panel.test"));
+    assert!(fx.ui.try_recv().is_err(), "a refusal makes no page");
+
+    // A snapshot passes the gate and asks the window for the panel's page.
+    let _ = fx
+        .ask(PreviewAutomationOperation::Snapshot, json!({}))
+        .await;
+    let id = panel_tab_id(&PanelOwner::new("env", "thread-a"), "orbit");
+    assert!(matches!(fx.ui.try_recv(), Ok(UiRequest::Materialize(tab)) if tab == id));
 }
 
 #[tokio::test(flavor = "multi_thread")]

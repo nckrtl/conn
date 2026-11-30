@@ -65,6 +65,66 @@ pub trait PageTarget: Send + Sync + 'static {
     fn set_agent_active(&self, _active: bool) {}
 }
 
+/// Limits on what agents may do on a page, such as a Conn web panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagePolicy {
+    /// Whether operations that run the agent's own script (`evaluate`, `cdpEndpoint`,
+    /// `credentialFill`) may run.
+    pub scripts: bool,
+    /// The only origin navigation may reach. `None` leaves navigation open.
+    pub origin: Option<String>,
+    /// What the refusals call the page, such as "the Orbit panel".
+    pub name: String,
+}
+
+impl Default for PagePolicy {
+    fn default() -> Self {
+        Self {
+            scripts: true,
+            origin: None,
+            name: "this tab".to_owned(),
+        }
+    }
+}
+
+impl PagePolicy {
+    /// The refusal for `request`, or `None` when the policy allows it.
+    #[must_use]
+    pub fn refusal(&self, request: &PreviewAutomationRequest) -> Option<OperationError> {
+        let input = &request.input;
+        match request.operation {
+            PreviewAutomationOperation::Evaluate
+            | PreviewAutomationOperation::CdpEndpoint
+            | PreviewAutomationOperation::CredentialFill
+                if !self.scripts =>
+            {
+                Some(OperationError::execution(format!(
+                    "Scripts are not allowed on {}: it holds Orbit Gateway access. Use preview_snapshot and preview_act, or the panel's tools.",
+                    self.name
+                )))
+            }
+            PreviewAutomationOperation::Navigate => self.navigation_refusal(navigation_url(input)),
+            PreviewAutomationOperation::Open if open_names_a_target(input) => {
+                self.navigation_refusal(navigation_url(input))
+            }
+            _ => None,
+        }
+    }
+
+    fn navigation_refusal(&self, url: Option<&str>) -> Option<OperationError> {
+        let origin = self.origin.as_deref()?;
+        let target = url
+            .and_then(|url| normalize_preview_url(url).ok())
+            .and_then(|url| origin_of(&url));
+        (target.as_deref() != Some(origin)).then(|| {
+            OperationError::execution(format!(
+                "Navigation is limited to {origin} on {}. Pass a URL on that origin.",
+                self.name
+            ))
+        })
+    }
+}
+
 /// A failed operation: T3's `ServerBrowserOperationError`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OperationError {
@@ -385,20 +445,31 @@ impl DesktopTabRunner {
                     ..identity(true)
                 }
             }
-            Err(error) => {
-                let mut detail = with_reason(&error);
-                if let Some(detail) = detail.as_mut() {
-                    page::redact(detail, &self.lock().secrets.clone());
-                }
-                PreviewAutomationResponse {
-                    error: Some(PreviewAutomationResponseError {
-                        tag: error.tag,
-                        message: "Desktop tab operation failed.".to_owned(),
-                        detail: detail.map(Some),
-                    }),
-                    ..identity(false)
-                }
-            }
+            Err(error) => self.refuse(&request, error),
+        }
+    }
+
+    /// Answers `request` with `error`, as a failed operation answers.
+    pub fn refuse(
+        &self,
+        request: &PreviewAutomationRequest,
+        error: OperationError,
+    ) -> PreviewAutomationResponse {
+        let mut detail = with_reason(&error);
+        if let Some(detail) = detail.as_mut() {
+            page::redact(detail, &self.lock().secrets.clone());
+        }
+        PreviewAutomationResponse {
+            client_id: "desktop".to_owned(),
+            connection_id: self.connection_id.clone(),
+            request_id: request.request_id.clone(),
+            ok: false,
+            result: None,
+            error: Some(PreviewAutomationResponseError {
+                tag: error.tag,
+                message: "Desktop tab operation failed.".to_owned(),
+                detail: detail.map(Some),
+            }),
         }
     }
 

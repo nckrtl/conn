@@ -108,6 +108,7 @@ impl Composer {
             input.focus(window, cx);
         });
         self.on_draft_changed(cx);
+        self.sync_inline_tokens(window, cx);
         cx.emit(ComposerEvent::CancelEditQueuedMessage);
         cx.notify();
     }

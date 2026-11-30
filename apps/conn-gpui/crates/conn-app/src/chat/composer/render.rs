@@ -3,7 +3,9 @@
 use conn_contract::ChatAttachment;
 use conn_theme::Tokens;
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::input::{Enter, Escape, InputToken, MoveDown, MoveUp, Paste, Textarea};
+use gpui_kit::component::input::{
+    Enter, Escape, InputToken, MoveDown, MoveUp, Paste, Redo, Textarea, Undo,
+};
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -689,11 +691,12 @@ impl Render for Composer {
             card = card.child(strip);
         }
 
-        // If a pre-existing draft already holds a raw thread/file link (e.g. after hot reload or
-        // thread switch before tokens ran), convert it to an atomic chip on the next tick.
-        if !self.syncing_tokens && self.has_untokenized_links(cx) {
+        // The thread directory or workspace root changed after a draft was restored: chip the
+        // links it now resolves, once, on the next tick. A draft the user already edited keeps
+        // its undo history, so its links become chips when the user edits next to them.
+        if self.take_token_context_change(cx) {
             cx.defer_in(window, |composer, window, cx| {
-                composer.sync_inline_tokens(window, cx);
+                composer.chip_links_without_history(window, cx);
             });
         }
 
@@ -842,6 +845,12 @@ impl Render for Composer {
                     composer.insert_mention(&mention, window, cx);
                 },
             ))
+            .capture_action(cx.listener(|composer, _: &Undo, window, cx| {
+                composer.begin_history_replay(window, cx);
+            }))
+            .capture_action(cx.listener(|composer, _: &Redo, window, cx| {
+                composer.begin_history_replay(window, cx);
+            }))
             .capture_action(cx.listener(|composer, _: &Paste, window, cx| {
                 if composer.try_paste_attachments(window, cx) {
                     cx.stop_propagation();

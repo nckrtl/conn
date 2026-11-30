@@ -115,6 +115,32 @@ pub(super) fn detect_inline_tokens(
     found
 }
 
+/// The byte range, in the final text, that a batch of sequential edits touched. Each edit is
+/// `(start, old_end, new_end)` in the text as it stood before that edit, as `InputEditsEvent`
+/// reports them. An empty batch (an edit the input did not itemize) counts as the whole text.
+pub(super) fn edited_range(
+    edits: impl IntoIterator<Item = (usize, usize, usize)>,
+) -> Option<Range<usize>> {
+    let mut touched: Option<Range<usize>> = None;
+    for (start, old_end, new_end) in edits {
+        // Move the range touched so far through this edit.
+        let shift = |offset: usize| {
+            if offset >= old_end {
+                (offset - old_end) + new_end
+            } else if offset > start {
+                new_end.min(offset).max(start)
+            } else {
+                offset
+            }
+        };
+        touched = Some(match touched {
+            None => start..new_end,
+            Some(prev) => shift(prev.start).min(start)..shift(prev.end).max(new_end),
+        });
+    }
+    touched.or(Some(0..usize::MAX))
+}
+
 fn push_if_clear(
     out: &mut Vec<DetectedToken>,
     range: Range<usize>,
@@ -359,5 +385,22 @@ mod tests {
         let typing = "Open @src/lib.rs";
         let none = detect_inline_tokens(typing, Some("/repo"), Some(&dir), Some(5..typing.len()));
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn edited_range_follows_sequential_edits() {
+        // Typing one character after "see ".
+        assert_eq!(edited_range([(4, 4, 5)]), Some(4..5));
+        // A paste that replaced a selection.
+        assert_eq!(edited_range([(4, 9, 30)]), Some(4..30));
+        // A later edit before the first one shifts it right.
+        assert_eq!(edited_range([(10, 10, 12), (0, 0, 3)]), Some(0..15));
+        // A later edit after it widens the end only.
+        assert_eq!(edited_range([(2, 2, 3), (8, 8, 9)]), Some(2..9));
+        // No itemized edits: treat the whole text as touched.
+        assert_eq!(
+            edited_range(std::iter::empty::<(usize, usize, usize)>()),
+            Some(0..usize::MAX)
+        );
     }
 }

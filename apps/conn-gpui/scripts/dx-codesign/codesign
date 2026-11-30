@@ -64,14 +64,11 @@ if [[ "$HAS_EXPECTED_SIGN" == "1" && -n "$EXPECTED_NORM" && "$TARGET_NORM" == "$
     fi
   fi
 
-  # Bundled web panels that dev-hot.sh staged; sealed into the signature with the rest.
-  if [[ -n "${CONN_DX_PANELS:-}" && -d "$CONN_DX_PANELS" ]]; then
-    PANELS="$TARGET_REAL/Contents/Resources/panels"
-    mkdir -p "$TARGET_REAL/Contents/Resources"
-    rm -rf "$PANELS.next"
-    cp -R "$CONN_DX_PANELS" "$PANELS.next"
-    rm -rf "$PANELS"
-    mv "$PANELS.next" "$PANELS"
+  # Bundled web panels that dev-hot.sh staged; sealed into the signature with the rest. A set but
+  # missing cache fails the signing rather than ship a bundle without its panels.
+  if [[ -n "${CONN_DX_PANELS:-}" ]]; then
+    "$(dirname "${BASH_SOURCE[0]}")/../stage-panels.sh" --publish "$CONN_DX_PANELS" \
+      "$TARGET_REAL/Contents/Resources/panels"
   fi
 
   ENTITLEMENT_ARGS=()

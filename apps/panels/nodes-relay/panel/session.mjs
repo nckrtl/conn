@@ -87,6 +87,7 @@ export class NodesSession {
       receipt: null,
       abort: new AbortController(),
       pending: false,
+      checkingHealth: false,
       deadline: this.now() + 30000,
     };
     this.session = s;
@@ -136,8 +137,27 @@ export class NodesSession {
       s.state = "ready";
       s.deadline = this.now() + 8000;
     } else if (s.state === "ready" && keys === "type" && msg.type === "ping") {
-      s.deadline = this.now() + 8000;
-      send({ type: "pong" });
+      if (s.checkingHealth) return;
+      s.checkingHealth = true;
+      // The CEF renderer can still answer messages while the native desktop is suspended.
+      try {
+        const response = await fetch(new URL("/health", s.bridge.url), {
+          headers: { Authorization: "Bearer " + s.bridge.token },
+          credentials: "omit",
+          cache: "no-store",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          signal: s.abort.signal,
+        });
+        if (!this.check(s)) return;
+        if (!response.ok) throw new Error("bridge unavailable");
+        s.deadline = this.now() + 8000;
+        send({ type: "pong" });
+      } catch {
+        if (this.session === s) this.detach("Desktop bridge unavailable. Start a new pairing.");
+      } finally {
+        s.checkingHealth = false;
+      }
       return;
     } else if (
       s.state === "ready" &&

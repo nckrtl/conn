@@ -104,3 +104,31 @@ for (const reason of ["detach", "socket loss", "expired lease"]) {
     );
   });
 }
+
+NodeTest.test("a live renderer cannot renew an unresponsive native desktop's lease", async (t) => {
+  const health = Promise.withResolvers();
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", (url, opts) => {
+    NodeAssert.equal(url.href, bridge.url + "/health");
+    NodeAssert.equal(opts.headers.Authorization, "Bearer fixture");
+    requests++;
+    return health.promise;
+  });
+  const { relay, ready, sent, receive, expire } = setup(t, () => []);
+  await ready();
+  const firstPing = receive({ type: "ping" });
+  await receive({ type: "ping" });
+  NodeAssert.equal(requests, 1);
+  NodeAssert.equal(
+    sent.some((m) => m.type === "pong"),
+    false,
+  );
+  expire();
+  health.resolve(new Response(null, { status: 200 }));
+  await firstPing;
+  NodeAssert.equal(relay.status().state, "detached");
+  NodeAssert.equal(
+    sent.some((m) => m.type === "pong"),
+    false,
+  );
+});

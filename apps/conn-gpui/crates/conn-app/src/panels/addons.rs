@@ -77,6 +77,8 @@ pub(crate) struct PanelAddon {
     /// Validated relative entry path normalized with forward slashes (e.g. `"dist/index.html"`),
     /// or `None` when the panel loads solely from `devUrl` or `url`.
     pub(crate) entry_rel_path: Option<String>,
+    /// Advertised by Orbit rather than installed locally; its bridge grant came from the profile.
+    pub(crate) synced: bool,
 }
 
 impl PanelAddon {
@@ -584,6 +586,7 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
         manifest,
         root_dir: Some(canonical_root),
         entry_rel_path,
+        synced: false,
     })
 }
 
@@ -763,6 +766,7 @@ pub(crate) fn addon_from_orbit_panel(
         },
         root_dir: None,
         entry_rel_path: None,
+        synced: true,
     })
 }
 
@@ -914,8 +918,9 @@ pub(crate) fn apply_route_overrides(
         match entry {
             Some(url) if is_valid_panel_url(url) => {
                 let trimmed = url.trim().to_owned();
-                // The bridge checks the loaded origin only for Orbit-hosted https routes.
-                if !is_orbit_hosted_panel_url(&trimmed) {
+                // The bridge checks the loaded origin only for Orbit-hosted https routes, so a
+                // synced grant cannot follow a route elsewhere. Local manifests keep theirs.
+                if addon.synced && !is_orbit_hosted_panel_url(&trimmed) {
                     addon
                         .manifest
                         .capabilities
@@ -1517,16 +1522,24 @@ mod tests {
         );
         assert!(!without.same_host(&with), "and so does a new one");
 
-        let switched = |route: &str| {
-            let mut addons = vec![with.clone()];
+        let switched = |addon: &PanelAddon, route: &str| {
+            let mut addons = vec![addon.clone()];
             let overrides = HashMap::from([("orbit".to_owned(), Some(route.to_owned()))]);
             apply_route_overrides(&mut addons, &overrides);
             !addons[0].manifest.capabilities.is_empty()
         };
-        assert!(switched("https://feature.orbit-panel.test"));
+        assert!(switched(&with, "https://feature.orbit-panel.test"));
         assert!(
-            !switched("http://localhost:5173"),
-            "a loopback route drops the grant"
+            !switched(&with, "http://localhost:5173"),
+            "a loopback route drops the synced grant"
+        );
+        let local = PanelAddon {
+            synced: false,
+            ..with
+        };
+        assert!(
+            switched(&local, "http://localhost:5173"),
+            "a locally installed panel keeps its own grant"
         );
     }
 

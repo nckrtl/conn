@@ -877,6 +877,7 @@ mod tests {
             },
             root_dir: None,
             entry_rel_path: None,
+            synced: false,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -923,6 +924,7 @@ mod tests {
             },
             root_dir: None,
             entry_rel_path: None,
+            synced: false,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(config.needs_bridge());
@@ -1055,6 +1057,7 @@ mod tests {
             },
             root_dir: Some(std::path::PathBuf::from("/tmp/api-addon")),
             entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(static_cfg.needs_bridge());

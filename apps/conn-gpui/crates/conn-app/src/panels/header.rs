@@ -1185,6 +1185,7 @@ mod tests {
             },
             root_dir: Some(PathBuf::from("/tmp/panel-addon")),
             entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
         }
     }
 

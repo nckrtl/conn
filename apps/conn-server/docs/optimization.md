@@ -146,6 +146,36 @@ p99 was 175.62/320.48 ms. Both servers exited successfully. The allocation
 gain was repeatable, but the latency gate failed. The three production
 constructor changes were reverted. The cause of the higher tail is unknown.
 
+### Shell snapshot arrays
+
+The packed control made 37,980 allocations on stacks containing both the
+shell snapshot constructor and the JSON value serializer (2.42% of all
+1,569,168 calls). They allocated 3,346,440 bytes in total. A deeper selector
+profile attributed 33,325 of 1,506,617 calls (2.21%) to the same pair of
+frames. These counts identify the opportunity before changing the constructor.
+
+A probe built one snapshot from ten distinct recorded thread rows and one
+fixture project. Moving the two owned arrays into their existing object
+positions reduced construction from 983 allocation calls to eight. Both
+versions produced the same 18,997 bytes, SHA-256
+`dfe653d4bb1ec505785f07900e127da50ca9586bb716491c89df51509a468e68`.
+The probe excluded fixture parsing from its count. Whole-server measurements
+use the restored control after the event-envelope change was reverted.
+
+Two whole-server DHAT comparisons used ten recorded turns and the same
+RPC workload. On the restored base the candidate removed all 33,798 calls
+on snapshot serializer stacks. Total allocations fell from 1,504,249 to
+1,443,659 (4.03%) and total allocated bytes from 374,988,069 to 366,875,379
+(2.16%). Peak heap rose from 8,583,802 to 8,932,597 bytes (4.06%).
+At global peak, live bytes on snapshot stacks fell from 92,570 to 5,725.
+Higher live allocations elsewhere outweighed that local saving in this run.
+The measurement does not establish why the global peak rose.
+
+On the earlier owned-JSON base, total allocations fell from 1,462,121 to
+1,391,467 and peak heap rose from 8,476,663 to 8,743,216 bytes (3.14%).
+Reject the candidate because neither comparison passed the whole-process
+peak heap gate. The original constructor was restored.
+
 ### SQLite statement preparation
 
 The deeper selector DHAT run had 407,919 allocation calls with SQLite

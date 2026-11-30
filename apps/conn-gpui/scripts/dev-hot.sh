@@ -103,7 +103,12 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   if [[ "$SANDBOX" == "0" ]]; then
     INSTALL_APP="${CONN_DEV_APP_INSTALL_PATH:-/Applications/Conn.app}"
     # Never build into another app that holds the name (the Electron Conn was `Conn.app`).
-    INSTALLED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALL_APP/Contents/Info.plist" 2>/dev/null || true)"
+    # Only read the id of an app that exists: PlistBuddy prints "File Doesn't Exist, Will
+    # Create…" on stdout for a missing plist, which must not count as a foreign id.
+    INSTALLED_ID=""
+    if [[ -f "$INSTALL_APP/Contents/Info.plist" ]]; then
+      INSTALLED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALL_APP/Contents/Info.plist" 2>/dev/null || true)"
+    fi
     if [[ -n "$INSTALLED_ID" && "$INSTALLED_ID" != "$BUNDLE_ID" ]]; then
       echo "$INSTALL_APP is $INSTALLED_ID, not $BUNDLE_ID; rename it or set CONN_DEV_APP_INSTALL_PATH" >&2
       exit 1

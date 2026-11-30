@@ -449,14 +449,20 @@ fn kept_secret(next: Option<&Value>, saved: Option<&Value>) -> bool {
 }
 
 /// Where a URL sends a request, as the WHATWG parser sees it, without trailing slashes in the
-/// path. A value that does not parse compares as it is.
+/// path. A value that does not parse compares as it is. Upstream decodes these fields as
+/// trimmed strings with `""` as the default, so a missing, empty or blank URL is one address.
 fn destination(value: Option<&Value>) -> Option<Value> {
-    if let Some(Value::String(raw)) = value
-        && let Ok(mut parsed) = url::Url::parse(raw)
-    {
-        let path = parsed.path().trim_end_matches('/').to_owned();
-        parsed.set_path(&path);
-        return Some(Value::String(parsed.into()));
+    if let Some(Value::String(raw)) = value {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(mut parsed) = url::Url::parse(raw) {
+            let path = parsed.path().trim_end_matches('/').to_owned();
+            parsed.set_path(&path);
+            return Some(Value::String(parsed.into()));
+        }
+        return Some(Value::String(raw.to_owned()));
     }
     value.cloned()
 }

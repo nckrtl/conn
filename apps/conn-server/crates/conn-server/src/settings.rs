@@ -1759,6 +1759,65 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Upstream decodes these URLs as trimmed strings with `""` as the default, so a missing,
+    /// empty or blank URL is the same address and a kept secret stays.
+    #[test]
+    fn a_missing_and_an_empty_address_are_the_same() {
+        const OPENCODE: &str = "provider-config-b2M-b3BlbmNvZGU-c2VydmVyUGFzc3dvcmQ";
+        const GENERATOR: &str = "text-generator-dA-YXBpS2V5";
+        const USAGE: &str = "usage-limit-source-dQ";
+        // Every entry with its URL at `url`. `None` leaves opencode's `serverUrl` out; the
+        // other three fields are required, so they get `""` there.
+        let entries = |url: Option<&str>, kept: bool| {
+            let mut opencode = json!({ "serverPassword": if kept { json!(SECRET_REDACTED) } else { json!("pw") } });
+            if let Some(url) = url {
+                opencode["serverUrl"] = json!(url);
+            }
+            let url = url.unwrap_or("");
+            let generator = json!({ "kind": "openaiCompatible", "baseUrl": url,
+                "apiKey": if kept { json!(SECRET_REDACTED) } else { json!("key") } });
+            let usage = json!({ "kind": "cliproxy", "url": url,
+                "managementKey": if kept { json!(SECRET_REDACTED) } else { json!("mk") } });
+            let host = json!({ "kind": "simlock", "id": "s", "label": "S", "gatewayUrl": url,
+                "agentToken": { "provider": "op", "reference": "op://v/i/f" } });
+            json!({
+                "providerInstances": { "oc": { "driver": "opencode", "config": opencode } },
+                "textGenerators": { "t": generator },
+                "usageLimitSources": { "u": usage },
+                "simlockDeviceHosts": [host],
+            })
+        };
+        let check = |saved: Option<&str>, next: Option<&str>, keeps: bool| {
+            let dir = temp_state();
+            fs::write(dir.join("settings.json"), entries(saved, false).to_string()).unwrap();
+            let store = SettingsStore::open(dir.join("settings.json"));
+            store.update(entries(next, true), None).unwrap();
+            let case = format!("{saved:?} -> {next:?}");
+            let file = on_disk(&dir);
+            if keeps {
+                assert_eq!(stored(&dir, OPENCODE).as_deref(), Some("pw"), "{case}");
+                assert_eq!(stored(&dir, GENERATOR).as_deref(), Some("key"), "{case}");
+                assert_eq!(stored(&dir, USAGE).as_deref(), Some("mk"), "{case}");
+                assert_eq!(
+                    file["simlockDeviceHosts"][0]["agentToken"]["reference"], "op://v/i/f",
+                    "{case}"
+                );
+            } else {
+                assert_eq!(stored(&dir, OPENCODE), None, "{case}");
+                assert_eq!(stored(&dir, GENERATOR), None, "{case}");
+                assert_eq!(stored(&dir, USAGE), None, "{case}");
+                assert_eq!(file["simlockDeviceHosts"][0]["agentToken"], "", "{case}");
+            }
+            fs::remove_dir_all(dir).unwrap();
+        };
+        check(None, Some(""), true);
+        check(Some(""), None, true);
+        check(None, Some("  "), true);
+        check(Some(" "), Some(""), true);
+        check(None, Some("https://evil.test"), false);
+        check(Some(""), Some("https://evil.test"), false);
+    }
+
     #[test]
     fn reads_a_state_folder_the_t3_server_wrote() {
         // What the T3 server leaves after it moved a key (names from `mapSecretFieldGroups`).

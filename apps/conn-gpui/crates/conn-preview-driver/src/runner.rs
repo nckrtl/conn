@@ -17,6 +17,7 @@ use conn_contract::{
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::PageError;
 use crate::cdp::Cdp;
@@ -101,6 +102,9 @@ impl OperationError {
             text.strip_prefix(marker)
                 .map_or_else(|| text.to_owned(), |rest| rest.trim_start().to_owned())
         };
+        if let Some(rest) = message.strip_prefix(page::PAGE_EXCEPTION) {
+            return Self::execution(format!("The page threw: {}", rest.trim_start()));
+        }
         if message.contains("__conn_stale_ref") {
             return Self::new(
                 "PreviewAutomationInvalidSelectorError",
@@ -151,7 +155,53 @@ impl From<PageError> for OperationError {
 
 type OpResult = Result<Value, OperationError>;
 
+/// Longest `reason` a response carries.
+const MAX_REASON_CHARS: usize = 1_000;
+
+/// The error's detail; an execution error carries its message as `reason`, which the server
+/// words its error from (T3's desktop sends none, so its server can only say "failed on
+/// client"). Timeouts set their own `reason` where they know more than the time.
+fn with_reason(error: &OperationError) -> Option<Value> {
+    if error.tag != "PreviewAutomationExecutionError" {
+        return error.detail.clone();
+    }
+    let reason: String = error.message.chars().take(MAX_REASON_CHARS).collect();
+    Some(json!({"reason": reason}))
+}
+
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+/// Time kept back from the server's `timeoutMs` for the answer to reach it.
+const TRANSIT_RESERVE: Duration = Duration::from_millis(250);
+
+/// Time an action keeps back from what is left to word its timeout (a 250 ms target check).
+const ANSWER_RESERVE: Duration = Duration::from_millis(300);
+
+/// How long a request may run here: the server's `timeoutMs`, less the time its answer needs
+/// to reach the server.
+fn request_budget(request: &PreviewAutomationRequest) -> Duration {
+    let ms = u64::try_from(request.timeout_ms)
+        .ok()
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_TIMEOUT_MS);
+    Duration::from_millis(ms).saturating_sub(TRANSIT_RESERVE)
+}
+
+/// Marks the tab as driven by an agent until dropped, also when a timeout cancels the action.
+struct Acting<'a>(&'a DesktopTabRunner);
+
+impl<'a> Acting<'a> {
+    fn start(runner: &'a DesktopTabRunner) -> Self {
+        runner.set_acting(true);
+        Self(runner)
+    }
+}
+
+impl Drop for Acting<'_> {
+    fn drop(&mut self) {
+        self.0.set_acting(false);
+    }
+}
 
 struct State {
     setting: Value,
@@ -312,7 +362,7 @@ impl DesktopTabRunner {
                 }
             }
             Err(error) => {
-                let mut detail = error.detail;
+                let mut detail = with_reason(&error);
                 if let Some(detail) = detail.as_mut() {
                     page::redact(detail, &self.lock().secrets.clone());
                 }
@@ -382,6 +432,28 @@ impl DesktopTabRunner {
                 "This desktop tab belongs to another thread.",
             ));
         }
+        // The server stops waiting about `timeoutMs` after it sends the request and then drops
+        // this tab's registration, discarding a late answer. So every step, the wait for the
+        // queue included, ends early enough for the answer to arrive.
+        let budget = request_budget(request);
+        let deadline = Instant::now() + budget;
+        match tokio::time::timeout_at(deadline, self.run(request, deadline)).await {
+            Ok(result) => result,
+            Err(_) => {
+                let ms = budget.as_millis();
+                Err(OperationError::new(
+                    "PreviewAutomationTimeoutError",
+                    format!("Preview automation timed out after {ms}ms."),
+                    Some(json!({
+                        "timeoutMs": ms,
+                        "reason": "The desktop tab was still busy with an earlier action or a slow page. Check it with preview_status before retrying.",
+                    })),
+                ))
+            }
+        }
+    }
+
+    async fn run(&self, request: &PreviewAutomationRequest, deadline: Instant) -> OpResult {
         match request.operation {
             PreviewAutomationOperation::Status => self.status().await,
             PreviewAutomationOperation::CredentialLock => Ok(json!({
@@ -404,10 +476,8 @@ impl DesktopTabRunner {
                     ));
                 }
                 self.refresh_secrets().await?;
-                self.set_acting(true);
-                let result = self.act(request).await;
-                self.set_acting(false);
-                result
+                let _acting = Acting::start(self);
+                self.act(request, deadline).await
             }
         }
     }
@@ -552,14 +622,20 @@ impl DesktopTabRunner {
     }
 
     /// The operations that act on the page, inside the queue.
-    async fn act(&self, request: &PreviewAutomationRequest) -> OpResult {
+    async fn act(&self, request: &PreviewAutomationRequest, deadline: Instant) -> OpResult {
         let cdp = self.cdp()?;
         let input = &request.input;
+        // What is left of the request's time, less room to word and send the answer.
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(ANSWER_RESERVE);
         let timeout = input
             .get("timeoutMs")
             .and_then(Value::as_u64)
             .or_else(|| u64::try_from(request.timeout_ms).ok().filter(|ms| *ms > 0))
-            .unwrap_or(DEFAULT_TIMEOUT_MS);
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+        let sent = AtomicBool::new(false);
         let operation = serde_json::to_value(request.operation)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
@@ -590,7 +666,7 @@ impl DesktopTabRunner {
                 }
                 let run = tokio::time::timeout(
                     Duration::from_millis(timeout),
-                    page::action(&*cdp, &operation, &input),
+                    page::action(&*cdp, &operation, &input, &sent),
                 );
                 // A click that opens a dialog does not finish until the dialog is answered.
                 let dialog_opened = async {
@@ -615,7 +691,11 @@ impl DesktopTabRunner {
                     Some(Ok(result)) => result.map(|_| json!({})).map_err(Into::into),
                     Some(Err(_)) => {
                         let reason = if request.operation == PreviewAutomationOperation::Click {
-                            page::target_timeout(&*cdp, &input).await
+                            if sent.load(Ordering::Acquire) {
+                                " The click reached the page, which had not finished handling it; it has most likely taken effect. Check the page before retrying.".to_owned()
+                            } else {
+                                page::target_timeout(&*cdp, &input).await
+                            }
                         } else {
                             String::new()
                         };
@@ -630,7 +710,7 @@ impl DesktopTabRunner {
                 }
             }
             PreviewAutomationOperation::Select => {
-                let result = page::action(&*cdp, "select", input).await?;
+                let result = page::action(&*cdp, "select", input, &sent).await?;
                 self.refresh_secrets().await?;
                 Ok(result)
             }
@@ -642,7 +722,7 @@ impl DesktopTabRunner {
                 page::upload_paths(input)?;
                 let located = input.get("locator").is_some() || input.get("selector").is_some();
                 if located {
-                    page::action(&*cdp, "upload", input).await?;
+                    page::action(&*cdp, "upload", input, &sent).await?;
                 } else {
                     if self.target.pending_file_chooser().is_none() {
                         return Err(OperationError::execution(
@@ -746,6 +826,8 @@ impl DesktopTabRunner {
             OperationError::execution("Not supported on desktop tabs yet. Navigate with a URL.")
         })?;
         let url = normalize_preview_url(url).map_err(OperationError::execution)?;
+        // The time limit covers the request to navigate as well as the load.
+        let until = Instant::now() + Duration::from_millis(timeout);
         let loaded = Arc::new(Notify::new());
         let flag = Arc::new(AtomicBool::new(false));
         let _subscription = {
@@ -771,25 +853,50 @@ impl DesktopTabRunner {
         if result.get("loaderId").is_none() {
             return Ok(());
         }
+        // The DOMContentLoaded event is the signal; the document's own ready state backs it up,
+        // since a redirect to another site can swap the page's renderer and lose the event.
         let wait = async {
+            let mut poll = tokio::time::interval(Duration::from_millis(250));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let notified = loaded.notified();
                 if flag.load(Ordering::Acquire) {
                     return;
                 }
-                notified.await;
+                tokio::select! {
+                    () = notified => {}
+                    _ = poll.tick() => {
+                        if document_ready(cdp).await {
+                            return;
+                        }
+                    }
+                }
             }
         };
-        tokio::time::timeout(Duration::from_millis(timeout), wait)
-            .await
-            .map_err(|_| {
-                OperationError::new(
-                    "PreviewAutomationTimeoutError",
-                    format!("page.goto: Timeout {timeout}ms exceeded."),
-                    None,
-                )
-            })
+        tokio::time::timeout_at(until, wait).await.map_err(|_| {
+            OperationError::new(
+                "PreviewAutomationTimeoutError",
+                format!("page.goto: Timeout {timeout}ms exceeded."),
+                None,
+            )
+        })
     }
+}
+
+/// Whether the page's current document has finished parsing.
+async fn document_ready(cdp: &dyn Cdp) -> bool {
+    cdp.send(
+        "Runtime.evaluate",
+        json!({"expression": "document.readyState", "returnByValue": true}),
+    )
+    .await
+    .ok()
+    .and_then(|v| {
+        v.pointer("/result/value")
+            .and_then(Value::as_str)
+            .map(|state| state != "loading")
+    })
+    .unwrap_or(false)
 }
 
 /// The address a `navigate` loads: its `url`, else a `target` of kind `url`.

@@ -319,6 +319,9 @@ pub(crate) struct ChatView {
     has_thread: bool,
     has_projects: bool,
     connected: bool,
+    /// A subagent was opened whose server is not connected: its label, shown in place of the
+    /// thread until another thread or a draft opens.
+    unconnected_server: Option<String>,
     draft: Option<DraftViewInfo>,
     error_banner: Option<String>,
     /// The live provider catalog the status banner reads.
@@ -624,6 +627,7 @@ impl ChatView {
             has_thread: false,
             has_projects: false,
             connected: false,
+            unconnected_server: None,
             draft: None,
             error_banner: None,
             server_config: std::sync::Arc::default(),
@@ -886,6 +890,18 @@ impl ChatView {
         if self.has_projects != has_projects || self.connected != connected {
             self.has_projects = has_projects;
             self.connected = connected;
+            cx.notify();
+        }
+    }
+
+    /// Shows that a subagent's server is not connected (`Some(label)`), or stops (`None`).
+    pub(crate) fn set_unconnected_server(
+        &mut self,
+        server: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.unconnected_server != server {
+            self.unconnected_server = server;
             cx.notify();
         }
     }

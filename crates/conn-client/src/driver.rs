@@ -550,7 +550,7 @@ pub(crate) const IDENTITY_CHANGED_MESSAGE: &str =
 
 /// Reads the server's environment id (`/.well-known/t3/environment`), without credentials.
 /// `None` when the server can't be reached or doesn't say.
-pub(crate) async fn fetch_environment(base: &url::Url) -> Option<String> {
+async fn fetch_environment(base: &url::Url) -> Option<String> {
     let url = base.join(".well-known/t3/environment").ok()?;
     // No redirects: the answer must come from this host, not one it points to.
     let http = reqwest::Client::builder()

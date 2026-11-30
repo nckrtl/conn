@@ -126,12 +126,11 @@ impl ChatView {
                     .line_height(px(22.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)
-                    .child(if self.has_projects {
-                        "Pick a thread or start a new one"
-                    } else if self.connected {
-                        "Start a new thread"
-                    } else {
-                        "Connect to a conn-server"
+                    .child(match &self.unconnected_server {
+                        Some(server) => format!("{server} isn’t connected"),
+                        None if self.has_projects => "Pick a thread or start a new one".to_owned(),
+                        None if self.connected => "Start a new thread".to_owned(),
+                        None => "Connect to a conn-server".to_owned(),
                     }),
             )
             .child(
@@ -139,7 +138,9 @@ impl ChatView {
                     .text_size(px(UI_FONT_PX))
                     .line_height(px(UI_LINE_HEIGHT_PX))
                     .text_color(muted)
-                    .child(if self.has_projects {
+                    .child(if self.unconnected_server.is_some() {
+                        "Switch it on in Settings → Connections to open this subagent."
+                    } else if self.has_projects {
                         "Select an existing thread in the sidebar or press ⌘N to compose a new one."
                     } else if self.connected {
                         "Press ⌘N to compose your first message."
@@ -148,7 +149,7 @@ impl ChatView {
                     }),
             );
 
-        if self.has_projects || self.connected {
+        if self.unconnected_server.is_none() && (self.has_projects || self.connected) {
             card = card.child(
                 div()
                     .id("chat-empty-new-thread")
@@ -178,7 +179,7 @@ impl ChatView {
                     ))
                     .child("New thread"),
             );
-        } else if !self.connected {
+        } else if self.unconnected_server.is_some() || !self.connected {
             card = card.child(
                 div()
                     .id("chat-empty-open-connections")
@@ -757,7 +758,7 @@ impl Render for ChatView {
         {
             self.ensure_card_inputs(window, cx);
         }
-        if !self.has_thread && self.draft.is_none() {
+        if (!self.has_thread || self.unconnected_server.is_some()) && self.draft.is_none() {
             return div()
                 .flex()
                 .flex_col()

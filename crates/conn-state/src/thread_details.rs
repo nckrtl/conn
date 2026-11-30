@@ -639,7 +639,10 @@ pub fn thread_lineage<'a, 'b>(
         {
             continue;
         }
-        rows.push(shell_agent(child, timeline, now_secs));
+        // The environment that supplied it, so a click opens it there.
+        let mut agent = shell_agent(child, timeline, now_secs);
+        agent.environment_id = shell.merged_environment_of(&child.id).map(str::to_owned);
+        rows.push(agent);
     }
     for row in rows {
         if row.state.is_live() {

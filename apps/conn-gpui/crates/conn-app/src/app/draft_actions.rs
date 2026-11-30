@@ -198,6 +198,8 @@ impl ConnApp {
     ) {
         self.layout.selected_project_id = Some(session.project_id.clone());
         self.layout.selected_thread_id = None;
+        self.chat
+            .update(cx, |chat, cx| chat.set_unconnected_server(None, cx));
         let frozen = self.sidebar_row_of_opening_draft(&session, cx);
         self.drafts.set_frozen_active(frozen);
         self.draft = Some(session);

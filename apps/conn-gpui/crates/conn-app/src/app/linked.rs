@@ -92,8 +92,6 @@ pub(super) struct LinkedEnvironments {
     urls: HashMap<String, String>,
     /// A child opened from its parent before the linked shell lists it.
     opened_child: Option<(String, String)>,
-    /// A subagent to open once its server, just switched on for it, lists its threads.
-    pending_child: Option<PendingChild>,
     /// The General scratch project a linked environment made before its shell lists it.
     opened_scratch: Option<(String, String)>,
     /// The environment the chat and right panel were last pointed at; `None` is the primary one.
@@ -109,13 +107,6 @@ pub(super) struct LinkedEnvironments {
     primary_machine: Option<String>,
     /// How often the merged shell was rebuilt, for tests and the shell bench.
     merges: MergeCounts,
-}
-
-/// A subagent waiting on its server. Any other selection cancels it.
-struct PendingChild {
-    thread_id: String,
-    /// The Orbit target switched on for it, or (while that is looked up) the id its receipt names.
-    environment: String,
 }
 
 /// How the merged shell caught up with changes.
@@ -314,6 +305,10 @@ impl ConnApp {
         if origins.is_linked_thread(thread_id) {
             return Some(origins.environment_of_thread(thread_id));
         }
+        // A linked environment's older settled pages are merged in without an origin entry.
+        if let Some(environment) = self.shell.merged_environment_of(thread_id) {
+            return Some(environment);
+        }
         self.linked
             .opened_child
             .as_ref()
@@ -328,14 +323,6 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let primary = self.primary_environment_id();
-        // A task's receipt names the server by the id it reports; Orbit targets go by theirs.
-        let reported = environment;
-        let environment = match self.link_environment(reported) {
-            super::thread_links::LinkEnvironment::Target(target) => target,
-            super::thread_links::LinkEnvironment::Primary => primary.clone(),
-            super::thread_links::LinkEnvironment::Unknown => reported.to_owned(),
-        };
-        let environment = environment.as_str();
         if self.shell.find_thread(child).is_some() {
             let owner = self.linked_environment_of_thread(child).unwrap_or(&primary);
             if owner != environment {
@@ -348,138 +335,19 @@ impl ConnApp {
                 return;
             }
         } else if environment != primary && self.linked_connection(environment).is_none() {
-            if !self.switch_on_for_child(environment, reported, child, cx) {
-                self.chat.update(cx, |chat, cx| {
-                    chat.set_error(
-                        Some("Connect to the child’s environment to open its thread.".to_owned()),
-                        cx,
-                    )
-                });
-            }
+            // Switching a server on from here is a follow-up; this says where to do it.
+            let name = self
+                .orbit
+                .fleet
+                .find_by_server_id(environment)
+                .map_or_else(|| environment.to_owned(), |target| target.label.clone());
+            self.chat
+                .update(cx, |chat, cx| chat.set_unconnected_server(Some(name), cx));
             return;
         }
         self.linked.opened_child =
             (environment != primary).then(|| (child.to_owned(), environment.to_owned()));
         self.select_thread(child, cx);
-    }
-
-    /// Switches on the server of a subagent the app holds no connection to, as its switch in
-    /// Settings → Connections does, and opens `child` once that server's shell is live. An id the
-    /// fleet does not know is first matched against each running server's identity descriptor.
-    /// `false` when nothing runs under that id.
-    fn switch_on_for_child(
-        &mut self,
-        environment: &str,
-        reported: &str,
-        child: &str,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        if !self.linking_enabled() {
-            return false;
-        }
-        let running = |t: &&conn_desktop::orbit::OrbitServerTarget| {
-            !t.cleanup_pending
-                && t.power_state() != Some(conn_desktop::orbit::tasks::PowerState::Stopped)
-        };
-        let targets: Vec<conn_desktop::orbit::OrbitServerTarget> = self
-            .orbit
-            .fleet
-            .nodes
-            .iter()
-            .chain(self.orbit.fleet.instances.iter())
-            .filter(running)
-            .cloned()
-            .collect();
-        self.linked.pending_child = Some(PendingChild {
-            thread_id: child.to_owned(),
-            environment: environment.to_owned(),
-        });
-        let Some(target) = targets.iter().find(|t| t.server_id == environment) else {
-            if targets.is_empty() {
-                self.linked.pending_child = None;
-                return false;
-            }
-            self.find_child_server(reported.to_owned(), child.to_owned(), targets, cx);
-            return true;
-        };
-        if target.is_instance() {
-            self.set_linked_instance(environment, true, cx);
-        } else {
-            self.set_linked_environment_enabled(environment, true, cx);
-        }
-        self.sync_linked_environments(cx);
-        true
-    }
-
-    /// Asks each running server for the id it reports (`/.well-known/t3/environment`, without
-    /// credentials) and switches on the one that names `reported`.
-    fn find_child_server(
-        &mut self,
-        reported: String,
-        child: String,
-        targets: Vec<conn_desktop::orbit::OrbitServerTarget>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let task = crate::live::RT.spawn({
-            let reported = reported.clone();
-            async move {
-                for target in targets {
-                    let Ok(url) = url::Url::parse(&target.url) else {
-                        continue;
-                    };
-                    if conn_client::fetch_environment_id(&url).await.as_deref()
-                        == Some(reported.as_str())
-                    {
-                        return Some(target.server_id);
-                    }
-                }
-                None
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let found = task.await.ok().flatten();
-            let _ = this.update(cx, |app, cx| {
-                // A selection made meanwhile cancelled it.
-                if app
-                    .linked
-                    .pending_child
-                    .take_if(|p| p.thread_id == child && p.environment == reported)
-                    .is_none()
-                {
-                    return;
-                }
-                match found {
-                    Some(target) => app.open_remote_child(&target, &child, cx),
-                    None => app.chat.update(cx, |chat, cx| {
-                        chat.set_error(
-                            Some(
-                                "Connect to the child’s environment to open its thread.".to_owned(),
-                            ),
-                            cx,
-                        )
-                    }),
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Opens the subagent waiting on `environment` now that its shell is live.
-    fn open_pending_child(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
-        if let Some(pending) = self
-            .linked
-            .pending_child
-            .take_if(|p| p.environment == environment)
-        {
-            self.open_remote_child(environment, &pending.thread_id, cx);
-        }
-    }
-
-    /// Drops the subagent waiting on a server: another thread was selected, or pairing failed.
-    pub(super) fn cancel_pending_child(&mut self, environment: Option<&str>) {
-        self.linked
-            .pending_child
-            .take_if(|p| environment.is_none_or(|env| p.environment == env));
     }
 
     /// Opens a child on its parent's environment: one the shell holds where it lives, one it does
@@ -1283,10 +1151,6 @@ impl ConnApp {
         if !changed {
             return;
         }
-        // Choosing it pairs now, without waiting out an earlier attempt's cooldown.
-        if linked {
-            self.linked.pair_attempted_at_ms.remove(server_id);
-        }
         self.linked.save_settings();
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);
@@ -1544,7 +1408,6 @@ impl ConnApp {
         self.linked.origins = Origins::default();
         self.linked.opened_child = None;
         self.linked.opened_scratch = None;
-        self.linked.pending_child = None;
         self.linked.statuses.clear();
         self.linked.dirty.clear();
         self.linked.saved_at.clear();
@@ -1727,12 +1590,10 @@ impl ConnApp {
                     Ok(Ok(ticket)) => ticket,
                     Ok(Err(err)) => {
                         eprintln!("linked environment {label}: pairing failed: {err}");
-                        app.cancel_pending_child(Some(&environment_id));
                         return;
                     }
                     Err(err) => {
                         eprintln!("linked environment {label}: pairing task failed: {err}");
-                        app.cancel_pending_child(Some(&environment_id));
                         return;
                     }
                 };
@@ -1747,7 +1608,7 @@ impl ConnApp {
                     return;
                 };
                 app.connect_linked(
-                    environment_id.clone(),
+                    environment_id,
                     label,
                     ServerConfig {
                         http_base_url,
@@ -1911,7 +1772,6 @@ impl ConnApp {
                 let change = self.linked.shells.apply(&environment_id, item)?;
                 if synchronized {
                     self.linked_shell_synced(&environment_id, true);
-                    self.open_pending_child(&environment_id, cx);
                     self.schedule_kept(cx);
                 }
                 if change.snapshot_required

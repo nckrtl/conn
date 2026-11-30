@@ -1045,6 +1045,16 @@ impl ShellState {
         self.requests = requests;
     }
 
+    /// The merged-in environment `thread_id` came from, older settled pages included; `None`
+    /// for this shell's own threads and ids no merge added.
+    #[must_use]
+    pub fn merged_environment_of(&self, thread_id: &str) -> Option<&str> {
+        self.foreign_of
+            .get(thread_id)
+            .and_then(|&index| self.foreign.get(index))
+            .map(|foreign| foreign.environment_id.as_str())
+    }
+
     /// The environment `thread_id` came from, when a merge named it.
     fn environment_of(&self, thread_id: &str) -> Option<&str> {
         match self.foreign_of.get(thread_id) {

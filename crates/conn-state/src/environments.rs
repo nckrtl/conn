@@ -1119,6 +1119,12 @@ mod tests {
         let lineage = crate::thread_details::thread_lineage(&primary, &parent, None, 0);
         let keys: Vec<&str> = lineage.previous.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, ["task"]);
+        assert_eq!(
+            lineage.previous[0].environment_id.as_deref(),
+            Some("mini"),
+            "it opens on the environment that paged it in"
+        );
+        assert_eq!(primary.merged_environment_of("task"), Some("mini"));
     }
 
     #[test]

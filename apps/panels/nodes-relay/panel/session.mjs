@@ -91,8 +91,19 @@ export class NodesSession {
     };
     this.session = s;
     s.timer = setInterval(() => this.check(s), 1000);
-    ws.onclose = ws.onerror = () => {
-      if (this.session === s) this.detach("Connection lost. Start a new pairing.");
+    ws.onclose = (event) => {
+      if (this.session !== s) return;
+      const reasons = {
+        4000: "Browser detached.",
+        4001: "Browser disconnected.",
+        4003: "The browser rejected this desktop ID.",
+        4004: "Browser ID expired or unknown.",
+        4008: "Heartbeat expired.",
+        4009: "Browser already has an offer.",
+        4010: "Pairing timed out.",
+        1013: "Relay is at capacity.",
+      };
+      this.detach((reasons[event?.code] ?? "Connection lost.") + " Start a new pairing.");
     };
     ws.onmessage = (event) => {
       if (!this.check(s)) return;

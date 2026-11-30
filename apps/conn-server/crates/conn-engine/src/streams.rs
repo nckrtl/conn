@@ -548,7 +548,9 @@ fn snapshot_item(mut projection: Value, high: u64, dedupe: bool, omitted: bool) 
 }
 
 fn event_item((sequence, event): (u64, Value)) -> Value {
-    json!({"kind": "event", "sequence": sequence, "event": event})
+    let mut item = json!({"kind": "event", "sequence": sequence});
+    item["event"] = event;
+    item
 }
 
 #[cfg(test)]

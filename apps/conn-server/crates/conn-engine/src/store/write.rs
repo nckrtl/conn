@@ -284,8 +284,8 @@ impl Tx<'_> {
             "threadId": thread_id,
             "occurredAt": self.now,
             "type": event_type,
-            "payload": payload,
         });
+        event["payload"] = payload;
         if let Some(run_id) = run_id {
             event["runId"] = json!(run_id);
         }
@@ -537,7 +537,10 @@ impl Tx<'_> {
                 } else {
                     "archive"
                 };
-                json!({"kind": "thread.updated", "sequence": seq, "location": location, "thread": row})
+                let mut item =
+                    json!({"kind": "thread.updated", "sequence": seq, "location": location});
+                item["thread"] = row;
+                item
             };
             self.tx
                 .execute(

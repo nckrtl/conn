@@ -64,7 +64,7 @@ for (const file of RENAMED_FILES) {
   NodeFS.writeFileSync(path, text);
 }
 
-const manifest = Bun.spawnSync(["bun", "scripts/manifest.ts"], {
+const manifest = Bun.spawnSync(["bun", "scripts/manifest.ts", "--check"], {
   cwd: target,
   stdio: ["ignore", "inherit", "inherit"],
 });

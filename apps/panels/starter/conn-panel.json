@@ -18,18 +18,12 @@
           },
           "tone": {
             "type": "string",
-            "enum": [
-              "info",
-              "success",
-              "warning"
-            ],
+            "enum": ["info", "success", "warning"],
             "description": "Color of the note.",
             "default": "info"
           }
         },
-        "required": [
-          "text"
-        ],
+        "required": ["text"],
         "additionalProperties": false
       }
     }

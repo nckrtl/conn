@@ -2,6 +2,7 @@
 //! `conn-preview/src/page.rs` ports them for the server's own browser. Browser-side work uses
 //! Playwright's pinned injected DOM engine; Rust owns the transport.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -193,11 +194,12 @@ pub(crate) async fn snapshot(
     let mut page = utility(
         cdp,
         &format!(
-            "globalThis.__connRefGeneration={};const result={};const tree=injected.ariaSnapshot(document.body,{{mode:'ai',boxes:true}});const MASKED_VALUE='••••••••';const ServerBrowserOperationError=Error;{}const dotted=dottedPattern({});result.url=withoutDataPayload(result.url);const safeTree=withoutTreeDataPayloads(tree);result.visibleText=dotted?result.visibleText.replace(dotted,MASKED_VALUE):result.visibleText;result.accessibilityTree=(dotted?maskTree(safeTree,dotted):safeTree).replace(/\\[ref=((?:f\\d+)?e\\d+)\\]/g,(_,ref)=>'[ref=t3-'+globalThis.__connRefGeneration+'-'+ref+']');return result;",
+            "globalThis.__connRefGeneration={};const result={};const tree=injected.ariaSnapshot(document.body,{{mode:'ai',boxes:true}});const MASKED_VALUE='••••••••';const ServerBrowserOperationError=Error;{}const dotted=dottedPattern({});result.url=withoutDataPayload(result.url);const safeTree=withoutTreeDataPayloads(tree);result.visibleText=dotted?result.visibleText.replace(dotted,MASKED_VALUE):result.visibleText;result.accessibilityTree=(dotted?maskTree(safeTree,dotted):safeTree).replace(/\\[ref=((?:f\\d+)?e\\d+)\\]/g,(_,ref)=>'[ref=t3-'+globalThis.__connRefGeneration+'-'+ref+']');{}return result;",
             json!(generation),
             scripts.snapshot,
             scripts.mask,
-            before
+            before,
+            SCROLL_REACH_JS
         ),
     )
     .await?;
@@ -236,10 +238,15 @@ pub(crate) async fn snapshot(
             "The page changed while capturing its snapshot. Take another snapshot.".into(),
         ));
     }
+    let scroll_reach = take_scroll_reach(&mut page);
     if compact {
         page["visibleText"] = json!("");
         if let Some(tree) = page.get("accessibilityTree").and_then(Value::as_str) {
-            page["accessibilityTree"] = json!(compact_accessibility_tree(tree, width));
+            let view = Viewport {
+                width,
+                scroll_reach: &scroll_reach,
+            };
+            page["accessibilityTree"] = json!(compact_accessibility_tree(tree, &view));
         }
     }
     if frames > 0
@@ -326,6 +333,13 @@ fn frames_note(frames: usize) -> String {
         "# The page embeds {frames} {noun} (iframe); a frame's content is not in this snapshot."
     )
 }
+
+/// Lists, as `result.scrollReach`, the refs of nodes wholly left or right of the viewport that a
+/// sideways scroll brings into view: an `overflow-x` scroll container (or the page) around them
+/// has room to scroll that way. A compact tree keeps those nodes (a wide table's Edit column, a
+/// kanban board's further columns). Nodes in a fixed layer, such as a closed drawer, are not
+/// listed. Runs right after `ariaSnapshot`, whose ref map it reads.
+const SCROLL_REACH_JS: &str = r#"const scrollReach=(()=>{const out=[];const map=injected._lastAriaSnapshotForQuery?.elements;if(!map)return out;const html=document.documentElement;const body=document.body;const W=visualViewport?.width??html.clientWidth;const style=e=>getComputedStyle(e);const up=e=>e.parentElement??(e.parentNode instanceof ShadowRoot?e.parentNode.host:null);const side=e=>{const r=e.getBoundingClientRect();const x=Math.round(r.x);return x+Math.round(r.width)<1?1:x>=W-1?2:0;};const room=(e,left)=>{const max=e.scrollWidth-e.clientWidth;if(max<1)return false;const at=Math.abs(e.scrollLeft);return left!==(style(e).direction==='rtl')?at>=1:at<=max-1;};const pageRoom=left=>{const o=style(html).overflowX!=='visible'?style(html).overflowX:body?style(body).overflowX:'visible';return !/hidden|clip/.test(o)&&room(document.scrollingElement??html,left);};const memo=new Map();const reach=el=>{const d=side(el);if(!d)return true;if(memo.has(el))return memo.get(el);memo.set(el,false);const r=el.getBoundingClientRect();let v=false;for(let e=el;;){if(style(e).position==='fixed')break;const a=up(e);if(!a||a===body||a===html){v=pageRoom(d===1);break;}const s=style(a);if(s.overflowX!=='visible'){const b=a.getBoundingClientRect();const dir=r.right<=b.left+0.5?1:r.left>=b.right-0.5?2:0;if(dir){v=/^(auto|scroll|overlay)$/.test(s.overflowX)&&room(a,dir===1)&&reach(a);break;}}e=a;}memo.set(el,v);return v;};for(const [ref,el] of map){if(el.isConnected&&side(el)&&reach(el))out.push('t3-'+globalThis.__connRefGeneration+'-'+ref);}return out;})();result.scrollReach=scrollReach;"#;
 
 #[derive(Debug)]
 struct AriaNode<'a> {
@@ -426,6 +440,42 @@ fn parse_aria_tree(tree: &str) -> Vec<AriaNode<'_>> {
     roots
 }
 
+/// The viewport a compact tree is cut to: its width, and the refs of nodes beside it that a
+/// sideways scroll reaches (see `SCROLL_REACH_JS`).
+pub(crate) struct Viewport<'a> {
+    pub(crate) width: f64,
+    pub(crate) scroll_reach: &'a HashSet<String>,
+}
+
+impl Viewport<'_> {
+    /// Whether the compact tree leaves this node out: it sits wholly beside the viewport and no
+    /// sideways scroll brings it into view.
+    fn leaves_out(&self, body: &str) -> bool {
+        off_screen(body, self.width)
+            && !node_ref(body).is_some_and(|reference| self.scroll_reach.contains(reference))
+    }
+}
+
+fn node_ref(body: &str) -> Option<&str> {
+    let (_, rest) = body.split_once("[ref=")?;
+    rest.split_once(']').map(|(reference, _)| reference)
+}
+
+/// Takes the `scrollReach` list the snapshot script added out of `page`.
+fn take_scroll_reach(page: &mut Value) -> HashSet<String> {
+    page.as_object_mut()
+        .and_then(|page| page.remove("scrollReach"))
+        .and_then(|refs| serde_json::from_value(refs).ok())
+        .unwrap_or_default()
+}
+
+fn left_out_note(controls: usize) -> String {
+    let noun = if controls == 1 { "control" } else { "controls" };
+    format!(
+        "# Left out: {controls} {noun} beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them."
+    )
+}
+
 /// Whether a node's `[box=x,y,w,h]` puts it wholly left or right of a viewport `width` wide.
 /// Content above or below the viewport counts as on the page.
 fn off_screen(body: &str, width: f64) -> bool {
@@ -449,7 +499,8 @@ fn off_screen(body: &str, width: f64) -> bool {
 fn compact_nodes<'a>(
     nodes: Vec<AriaNode<'a>>,
     parent_role: Option<&str>,
-    width: f64,
+    view: &Viewport<'_>,
+    left_out: &mut usize,
 ) -> Vec<AriaNode<'a>> {
     let mut out = Vec::new();
     for node in nodes {
@@ -477,12 +528,15 @@ fn compact_nodes<'a>(
         }
         let role = aria_role(node.body);
         // A node out of sight takes its own properties (placeholder, text) with it; only
-        // descendants that stand on their own stay.
-        if off_screen(node.body, width) {
-            out.extend(compact_nodes(node.children, None, width));
+        // descendants that stand on their own stay. A control left out is counted for the note.
+        if view.leaves_out(node.body) {
+            if is_interactive_role(role) {
+                *left_out += 1;
+            }
+            out.extend(compact_nodes(node.children, None, view, left_out));
             continue;
         }
-        let kept_children = compact_nodes(node.children, Some(role), width);
+        let kept_children = compact_nodes(node.children, Some(role), view, left_out);
         if is_interactive_role(role)
             || is_kept_leaf_role(role)
             || (is_landmark_container_role(role) && !kept_children.is_empty())
@@ -536,15 +590,20 @@ fn hoist_dialogs<'a>(
 }
 
 /// Filters Playwright's YAML accessibility tree down to headings, landmarks, and interactive
-/// controls while keeping `[ref=...]` locators and useful structure intact. Nodes out of sight
-/// in a viewport `width` wide are dropped, and open dialogs come first, so a long page does not
-/// push them past the length limit.
-pub(crate) fn compact_accessibility_tree(tree: &str, width: f64) -> String {
+/// controls while keeping `[ref=...]` locators and useful structure intact. Nodes wholly beside
+/// the viewport that no sideways scroll reaches are dropped, and a first line counts the controls
+/// among them. Content above or below the viewport stays. Open dialogs come first, so a long page
+/// does not push them past the length limit.
+pub(crate) fn compact_accessibility_tree(tree: &str, view: &Viewport<'_>) -> String {
     let roots = parse_aria_tree(tree);
-    let compacted = compact_nodes(roots, None, width);
+    let mut left_out = 0;
+    let compacted = compact_nodes(roots, None, view, &mut left_out);
     let mut dialogs = Vec::new();
     let rest = hoist_dialogs(compacted, &mut dialogs);
     let mut out = String::with_capacity(tree.len() / 4);
+    if left_out > 0 {
+        out.push_str(&left_out_note(left_out));
+    }
     render_aria_nodes(&dialogs, 0, &mut out);
     render_aria_nodes(&rest, 0, &mut out);
     out
@@ -1099,7 +1158,7 @@ mod tests {
     - alert [ref=t3-g-e19]:
       - text: Free shipping over $50";
 
-        let compacted = compact_accessibility_tree(tree, 1280.);
+        let compacted = compact_accessibility_tree(tree, &view(&[]));
         assert_eq!(
             compacted,
             "\
@@ -1136,14 +1195,79 @@ mod tests {
       - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
       - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]";
         assert_eq!(
-            compact_accessibility_tree(tree, 1280.),
+            compact_accessibility_tree(tree, &view(&[])),
             "\
+# Left out: 3 controls beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.
 - dialog \"Edit DNS record\" [ref=t3-g-e8] [box=300,150,600,400]:
   - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
   - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]
 - main [ref=t3-g-e3] [box=0,0,1280,4000]:
   - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
   - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]"
+        );
+    }
+
+    /// A viewport 1280 wide; `refs` are the nodes beside it that a sideways scroll reaches.
+    fn view(refs: &[&str]) -> Viewport<'static> {
+        Viewport {
+            width: 1280.,
+            scroll_reach: Box::leak(Box::new(refs.iter().map(|r| (*r).to_owned()).collect())),
+        }
+    }
+
+    #[test]
+    fn compact_tree_keeps_a_wide_tables_edit_column_that_a_scroll_reaches() {
+        let tree = "\
+- main [ref=t3-g-e1] [box=0,0,1280,900]:
+  - table \"Users\" [ref=t3-g-e2] [box=0,100,2000,300]:
+    - row \"Ada\" [ref=t3-g-e3] [box=0,140,2000,40]:
+      - cell \"Ada\" [ref=t3-g-e4] [box=0,140,300,40]
+      - cell \"Edit Delete\" [ref=t3-g-e5] [box=1700,140,300,40]:
+        - button \"Edit\" [ref=t3-g-e6] [box=1710,145,80,30]
+        - button \"Delete\" [ref=t3-g-e7] [box=1800,145,80,30]";
+        assert_eq!(
+            compact_accessibility_tree(tree, &view(&["t3-g-e5", "t3-g-e6", "t3-g-e7"])),
+            "\
+- main [ref=t3-g-e1] [box=0,0,1280,900]:
+  - button \"Edit\" [ref=t3-g-e6] [box=1710,145,80,30]
+  - button \"Delete\" [ref=t3-g-e7] [box=1800,145,80,30]"
+        );
+        // Had no scroll reached them, the tree would say what it left out.
+        assert_eq!(
+            compact_accessibility_tree(tree, &view(&[])),
+            "\
+# Left out: 2 controls beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them."
+        );
+    }
+
+    #[test]
+    fn compact_tree_keeps_kanban_columns_a_scroll_reaches_and_drops_a_closed_drawer() {
+        let tree = "\
+- navigation \"Menu\" [ref=t3-g-e1] [box=-320,0,300,900]:
+  - link \"Settings\" [ref=t3-g-e2] [box=-310,10,200,20]
+- main [ref=t3-g-e3] [box=0,0,1280,900]:
+  - heading \"Board\" [level=1] [ref=t3-g-e4] [box=10,10,200,30]
+  - generic [ref=t3-g-e5] [box=0,60,1280,800]:
+    - region \"To do\" [ref=t3-g-e6] [box=10,60,300,800]:
+      - button \"Add card\" [ref=t3-g-e7] [box=20,70,100,30]
+    - region \"Done\" [ref=t3-g-e8] [box=1450,60,300,800]:
+      - heading \"Done\" [level=2] [ref=t3-g-e9] [box=1460,70,100,30]
+      - button \"Ship it\" [ref=t3-g-e10] [box=1460,110,100,30]
+    - region \"Archive\" [ref=t3-g-e11] [box=1800,60,300,800]:
+      - button \"Restore\" [ref=t3-g-e12] [box=1810,110,100,30]";
+        assert_eq!(
+            compact_accessibility_tree(
+                tree,
+                &view(&["t3-g-e8", "t3-g-e9", "t3-g-e10", "t3-g-e11", "t3-g-e12"])
+            ),
+            "\
+# Left out: 1 control beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.
+- main [ref=t3-g-e3] [box=0,0,1280,900]:
+  - heading \"Board\" [level=1] [ref=t3-g-e4] [box=10,10,200,30]
+  - button \"Add card\" [ref=t3-g-e7] [box=20,70,100,30]
+  - heading \"Done\" [level=2] [ref=t3-g-e9] [box=1460,70,100,30]
+  - button \"Ship it\" [ref=t3-g-e10] [box=1460,110,100,30]
+  - button \"Restore\" [ref=t3-g-e12] [box=1810,110,100,30]"
         );
     }
 }

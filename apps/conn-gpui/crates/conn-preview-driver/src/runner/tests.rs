@@ -1064,6 +1064,44 @@ async fn a_page_with_frames_is_snapshot_with_a_note() {
     );
 }
 
+/// A compact snapshot keeps the controls a sideways scroll reaches (the page script lists them in
+/// `scrollReach`), counts the ones it leaves out, and never hands the list itself on.
+#[tokio::test]
+async fn a_compact_snapshot_keeps_what_a_sideways_scroll_reaches() {
+    let page = FakePage::new(move |method, params| {
+        if method == "Runtime.evaluate"
+            && params["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains("__connRefGeneration") && e.contains("scrollReach"))
+        {
+            return Ok(json!({"result": {"value": {
+                "url": "http://admin.test/users",
+                "title": "Users",
+                "visibleText": "Ada Edit",
+                "accessibilityTree": "\
+- navigation \"Menu\" [ref=t3-g-e1] [box=-320,0,300,900]:
+  - link \"Settings\" [ref=t3-g-e2] [box=-310,10,200,20]
+- main [ref=t3-g-e3] [box=0,0,1280,900]:
+  - button \"Edit\" [ref=t3-g-e4] [box=1710,145,80,30]",
+                "scrollReach": ["t3-g-e4"],
+            }}}));
+        }
+        page_script(|_, _| Ok(json!({})))(method, params)
+    });
+    let response = runner(&page)
+        .respond(request(
+            PreviewAutomationOperation::Snapshot,
+            json!({"compact": true}),
+        ))
+        .await;
+    let result = result(&response);
+    assert_eq!(
+        result["accessibilityTree"],
+        "# Left out: 1 control beside the viewport that no scroll reaches (such as a closed drawer); snapshot with compact: false to list them.\n- main [ref=t3-g-e3] [box=0,0,1280,900]:\n  - button \"Edit\" [ref=t3-g-e4] [box=1710,145,80,30]"
+    );
+    assert!(result.get("scrollReach").is_none());
+}
+
 /// A short time limit still leaves an action its full time when nothing waits ahead of it.
 #[tokio::test(start_paused = true)]
 async fn a_short_click_on_a_responsive_page_runs() {

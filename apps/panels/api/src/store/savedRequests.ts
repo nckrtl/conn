@@ -1,8 +1,7 @@
-// Saved requests live in the desktop app's file, keyed by project id like the native API panel.
-// The host's bridge reads and writes only the project it shows. Drafts are bound to an owner AND
-// a project: switching projects in one owner parks the old project's drafts and never shows,
-// saves or sends them under another scope. Without a bridge or a project, drafts stay in memory.
-// Auth settings are never saved.
+// Saved requests live in the desktop app's file, keyed by project id like the native panel, and
+// reach this page only through the host's bridge for the project it shows. Drafts are bound to an
+// owner AND a project, so one project's drafts are never shown, saved or sent under another.
+// Without a bridge or a project they stay in memory; auth settings are never saved.
 import { parseQueryParamsFromUrl } from "@/lib/utils";
 import { createDraft, defaultAuth, type OwnerBucket, useApiPanelStore } from "@/store/apiStore";
 import type { ApiRequestDraft, BodyMode, ConnPanelBridgeConfig, KeyValueRow } from "@/types";
@@ -154,11 +153,7 @@ export function mergeSavedTabs(
 
 // After a save, requests this page left as it sent them take the file's merged version (another
 // surface's edit); requests the file dropped and this page did not touch go too.
-function applyMerged(
-  bucket: OwnerBucket,
-  sent: SavedProject,
-  merged: SavedProject,
-): OwnerBucket {
+function applyMerged(bucket: OwnerBucket, sent: SavedProject, merged: SavedProject): OwnerBucket {
   const sentById = new Map(sent.requests.map((r) => [r.id, r]));
   const mergedById = new Map(merged.requests.map((r) => [r.id, r]));
   const tabs: ApiRequestDraft[] = [];
@@ -166,7 +161,8 @@ function applyMerged(
     const untouched = sameRequest(tab, sentById.get(tab.id));
     const theirs = mergedById.get(tab.id);
     if (!untouched) tabs.push(tab);
-    else if (theirs) tabs.push(sameRequest(tab, theirs) ? tab : { ...fromSavedRequest(theirs), auth: tab.auth });
+    else if (theirs)
+      tabs.push(sameRequest(tab, theirs) ? tab : { ...fromSavedRequest(theirs), auth: tab.auth });
   }
   const known = new Set(bucket.tabs.map((tab) => tab.id));
   for (const theirs of merged.requests) {
@@ -330,7 +326,8 @@ async function fetchProject(
     if (!isCurrent()) return null;
     try {
       const res = await fetch(`${bridge.url}/api/requests`, { headers: authHeaders(bridge) });
-      if (res.ok) return (await res.json()) as { scope: string | null; project: SavedProject | null };
+      if (res.ok)
+        return (await res.json()) as { scope: string | null; project: SavedProject | null };
       if (res.status === 401 || res.status === 404) return null;
     } catch {
       // Retried below.
@@ -363,8 +360,7 @@ async function loadActive(): Promise<void> {
   let pageBase = pageBases.get(projectId) ?? null;
   if (unsaved) {
     const restored = unsaved.project.requests.map(fromSavedRequest);
-    local =
-      mergeSavedTabs(restored, unsaved.project.selectedId, local, null).bucket ?? local;
+    local = mergeSavedTabs(restored, unsaved.project.selectedId, local, null).bucket ?? local;
     pageBase = unsaved.pageBase;
   }
   const savedTabs = (payload.project?.requests ?? []).map(fromSavedRequest);
@@ -376,7 +372,12 @@ async function loadActive(): Promise<void> {
   );
   const shown = bucket ?? local ?? seedBucket();
   bases.set(projectId, unsaved ? unsaved.base : payload.project);
-  pageBases.set(projectId, unsaved ? unsaved.pageBase : toSavedProject({ tabs: savedTabs, activeTabId: payload.project?.selectedId ?? null }));
+  pageBases.set(
+    projectId,
+    unsaved
+      ? unsaved.pageBase
+      : toSavedProject({ tabs: savedTabs, activeTabId: payload.project?.selectedId ?? null }),
+  );
   const key = bindingKey(ownerKey, projectId);
   bindings.set(key, { ownerKey, scope: projectId, bridge });
   // Opening writes nothing; only edits (including ones that landed while loading) save.

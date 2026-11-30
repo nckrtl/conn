@@ -32,8 +32,12 @@ const MAX_STATIC_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Timeout for reading headers or body bytes from a local panel client.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Capability required to call `POST /api/send`.
+/// Capability required to call `POST /api/send` for arbitrary URLs (loopback panels only).
 pub(crate) const CAPABILITY_API_SEND: &str = "api.send";
+
+/// Scoped capability allowing trusted Orbit-hosted panels (`https://*.orbit` / `https://*.test`)
+/// to call `POST /api/send` strictly for `https://gateway.orbit/api/v1/*` requests.
+pub(crate) const CAPABILITY_ORBIT_GATEWAY: &str = "orbit.gateway";
 
 /// Static directory registration for one web-panel add-on.
 #[derive(Clone, Debug)]
@@ -51,12 +55,16 @@ pub(crate) struct WebBridgeConfig {
     pub(crate) static_roots: HashMap<String, StaticAddonRoot>,
     /// Capabilities granted to callers holding this bridge's bearer token.
     pub(crate) capabilities: HashSet<String>,
+    /// Additional exact `Origin` values (e.g. `https://orbit-panel.test`) allowed by CORS
+    /// alongside loopback origins for this panel's isolated bridge.
+    pub(crate) allowed_origins: HashSet<String>,
 }
 
 struct BridgeState {
     expected_token: Arc<str>,
     static_roots: HashMap<String, StaticAddonRoot>,
     capabilities: HashSet<String>,
+    allowed_origins: HashSet<String>,
 }
 
 /// Loopback HTTP bridge bound to `127.0.0.1:0`. Dropping it signals clean shutdown.
@@ -83,6 +91,7 @@ impl WebBridge {
         Self::start_with_config(WebBridgeConfig {
             static_roots: HashMap::new(),
             capabilities,
+            allowed_origins: HashSet::new(),
         })
     }
 
@@ -103,6 +112,7 @@ impl WebBridge {
             expected_token: Arc::from(token.as_str()),
             static_roots: config.static_roots,
             capabilities: config.capabilities,
+            allowed_origins: config.allowed_origins,
         });
 
         crate::live::RT.spawn(async move {
@@ -170,8 +180,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns `true` only for `http://localhost[:port]`, `http://127.0.0.1[:port]`, or `http://[::1][:port]`.
-fn is_allowed_origin(origin: &str) -> bool {
+/// Returns `true` only when `raw` targets the Orbit Gateway API (`https://gateway.orbit/api/v1/...`)
+/// with no embedded credentials or non-default port.
+#[cfg(any(test, feature = "panel-api"))]
+pub(crate) fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return false;
+    }
+    if !parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("gateway.orbit"))
+    {
+        return false;
+    }
+    parsed.path().starts_with("/api/v1/")
+}
+
+/// Returns `true` for `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`,
+/// or an explicit origin granted to this panel's bridge (`extra_allowed`).
+fn is_allowed_origin(origin: &str, extra_allowed: &HashSet<String>) -> bool {
+    if extra_allowed.contains(origin) {
+        return true;
+    }
     let Some(rest) = origin.strip_prefix("http://") else {
         return false;
     };
@@ -195,9 +231,9 @@ fn is_allowed_origin(origin: &str) -> bool {
         && port_str.parse::<u16>().is_ok()
 }
 
-fn cors_headers(origin: Option<&str>) -> String {
+fn cors_headers(origin: Option<&str>, extra_allowed: &HashSet<String>) -> String {
     match origin {
-        Some(orig) if is_allowed_origin(orig) => format!(
+        Some(orig) if is_allowed_origin(orig, extra_allowed) => format!(
             "Access-Control-Allow-Origin: {orig}\r\n\
              Vary: Origin\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
@@ -548,12 +584,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
     };
 
     let origin_ref = head.origin.as_deref();
-    let cors = cors_headers(origin_ref);
+    let cors = cors_headers(origin_ref, &state.allowed_origins);
 
     // CORS preflight does not include Authorization.
     if head.method == "OPTIONS" {
         let response = if let Some(orig) = origin_ref
-            && !is_allowed_origin(orig)
+            && !is_allowed_origin(orig, &state.allowed_origins)
         {
             build_http_response(
                 403,
@@ -617,7 +653,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
             )
         }
         ("POST", "/api/send") => {
-            if !state.capabilities.contains(CAPABILITY_API_SEND) {
+            let has_api_send = state.capabilities.contains(CAPABILITY_API_SEND);
+            let has_orbit_gateway = state.capabilities.contains(CAPABILITY_ORBIT_GATEWAY);
+            if !has_api_send && !has_orbit_gateway {
                 build_http_response(
                     403,
                     "Forbidden",
@@ -654,19 +692,53 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                                     &cors,
                                     &json_error_body(&format!("Invalid request payload: {err}")),
                                 ),
-                                Ok(api_request) => {
-                                    let api_response = conn_api_client::send(&api_request).await;
-                                    let body =
-                                        serde_json::to_vec(&api_response).unwrap_or_else(|_| {
-                                            json_error_body("Failed to serialize response")
-                                        });
-                                    build_http_response(
-                                        200,
-                                        "OK",
-                                        Some("application/json; charset=utf-8"),
-                                        &cors,
-                                        &body,
-                                    )
+                                Ok(mut api_request) => {
+                                    if !has_api_send && has_orbit_gateway {
+                                        if !is_allowed_orbit_gateway_url(&api_request.url) {
+                                            build_http_response(
+                                                403,
+                                                "Forbidden",
+                                                Some("application/json; charset=utf-8"),
+                                                &cors,
+                                                &json_error_body(
+                                                    "Target URL is outside the orbit.gateway capability (only https://gateway.orbit/api/v1/* is permitted)",
+                                                ),
+                                            )
+                                        } else {
+                                            api_request.headers.retain(|header| {
+                                                let name = header.name.trim();
+                                                !name.eq_ignore_ascii_case("origin")
+                                                    && !name.eq_ignore_ascii_case("referer")
+                                            });
+                                            let api_response =
+                                                conn_api_client::send(&api_request).await;
+                                            let body = serde_json::to_vec(&api_response)
+                                                .unwrap_or_else(|_| {
+                                                    json_error_body("Failed to serialize response")
+                                                });
+                                            build_http_response(
+                                                200,
+                                                "OK",
+                                                Some("application/json; charset=utf-8"),
+                                                &cors,
+                                                &body,
+                                            )
+                                        }
+                                    } else {
+                                        let api_response =
+                                            conn_api_client::send(&api_request).await;
+                                        let body = serde_json::to_vec(&api_response)
+                                            .unwrap_or_else(|_| {
+                                                json_error_body("Failed to serialize response")
+                                            });
+                                        build_http_response(
+                                            200,
+                                            "OK",
+                                            Some("application/json; charset=utf-8"),
+                                            &cors,
+                                            &body,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -705,34 +777,82 @@ mod tests {
 
     #[test]
     fn allowed_origin_matches_only_local_loopback_hosts() {
+        let empty = HashSet::new();
         assert!(
-            is_allowed_origin("http://localhost:5181"),
+            is_allowed_origin("http://localhost:5181", &empty),
             "localhost with port is allowed"
         );
         assert!(
-            is_allowed_origin("http://127.0.0.1:5181"),
+            is_allowed_origin("http://127.0.0.1:5181", &empty),
             "127.0.0.1 with port is allowed"
         );
         assert!(
-            is_allowed_origin("http://localhost"),
+            is_allowed_origin("http://localhost", &empty),
             "bare localhost is allowed"
         );
         assert!(
-            is_allowed_origin("http://[::1]:5181"),
+            is_allowed_origin("http://[::1]:5181", &empty),
             "IPv6 loopback is allowed"
         );
         assert!(
-            !is_allowed_origin("http://localhost.evil.com:5181"),
+            !is_allowed_origin("http://localhost.evil.com:5181", &empty),
             "lookalike host is rejected"
         );
         assert!(
-            !is_allowed_origin("https://example.com"),
+            !is_allowed_origin("https://example.com", &empty),
             "remote https origin is rejected"
         );
         assert!(
-            !is_allowed_origin("http://127.0.0.1:99999"),
+            !is_allowed_origin("http://127.0.0.1:99999", &empty),
             "out-of-range port is rejected"
         );
+
+        let mut orbit_origin = HashSet::new();
+        orbit_origin.insert("https://orbit-panel.test".to_owned());
+        assert!(
+            is_allowed_origin("https://orbit-panel.test", &orbit_origin),
+            "explicitly registered Orbit panel origin is allowed"
+        );
+        assert!(
+            !is_allowed_origin("https://other.test", &orbit_origin),
+            "other origins remain rejected"
+        );
+    }
+
+    #[test]
+    fn orbit_gateway_url_policy_allows_only_gateway_api_v1() {
+        assert!(is_allowed_orbit_gateway_url(
+            "https://gateway.orbit/api/v1/nodes"
+        ));
+        assert!(is_allowed_orbit_gateway_url(
+            "https://gateway.orbit/api/v1/processes/12/logs?lines=100"
+        ));
+        assert!(is_allowed_orbit_gateway_url(
+            "https://GATEWAY.ORBIT/api/v1/broadcasting/auth"
+        ));
+
+        assert!(!is_allowed_orbit_gateway_url(
+            "http://gateway.orbit/api/v1/nodes"
+        ));
+        assert!(!is_allowed_orbit_gateway_url(
+            "https://gateway.orbit:8443/api/v1/nodes"
+        ));
+        assert!(!is_allowed_orbit_gateway_url(
+            "https://user:pass@gateway.orbit/api/v1/nodes"
+        ));
+        assert!(!is_allowed_orbit_gateway_url(
+            "https://gateway.orbit/api/v1/../admin"
+        ));
+        assert!(!is_allowed_orbit_gateway_url("https://gateway.orbit/"));
+        assert!(!is_allowed_orbit_gateway_url(
+            "https://evil.orbit/api/v1/nodes"
+        ));
+        assert!(!is_allowed_orbit_gateway_url(
+            "http://127.0.0.1:3773/health"
+        ));
+        assert!(!is_allowed_orbit_gateway_url(
+            "https://example.com/api/v1/nodes"
+        ));
     }
 
     #[test]
@@ -797,6 +917,7 @@ mod tests {
         let bridge = WebBridge::start_with_config(WebBridgeConfig {
             static_roots,
             capabilities: HashSet::new(), // no api.send capability
+            allowed_origins: HashSet::new(),
         })
         .expect("start bridge");
 
@@ -1065,5 +1186,82 @@ mod tests {
         });
 
         assert!(result.is_ok(), "bridge test failed: {result:?}");
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn orbit_gateway_capability_restricts_targets_and_allows_panel_cors_origin() {
+        let mut capabilities = HashSet::new();
+        capabilities.insert(CAPABILITY_ORBIT_GATEWAY.to_owned());
+        let mut allowed_origins = HashSet::new();
+        allowed_origins.insert("https://orbit-panel.test".to_owned());
+
+        let bridge = WebBridge::start_with_config(WebBridgeConfig {
+            static_roots: HashMap::new(),
+            capabilities,
+            allowed_origins,
+        })
+        .expect("start scoped orbit.gateway bridge");
+
+        let result: Result<(), String> = crate::live::RT.block_on(async {
+            let client = reqwest::Client::new();
+            let send_url = format!("{}/api/send", bridge.url());
+
+            // 1. CORS preflight accepts the panel's exact Orbit origin and rejects others.
+            let ok_preflight = client
+                .request(reqwest::Method::OPTIONS, &send_url)
+                .header("Origin", "https://orbit-panel.test")
+                .send()
+                .await
+                .map_err(|e| format!("ok preflight failed: {e}"))?;
+            assert_eq!(ok_preflight.status().as_u16(), 204);
+            assert_eq!(
+                ok_preflight
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("https://orbit-panel.test")
+            );
+
+            let bad_preflight = client
+                .request(reqwest::Method::OPTIONS, &send_url)
+                .header("Origin", "https://evil.test")
+                .send()
+                .await
+                .map_err(|e| format!("bad preflight failed: {e}"))?;
+            assert_eq!(bad_preflight.status().as_u16(), 403);
+
+            // 2. Non-gateway target URLs are refused with 403 even with a valid bearer token.
+            for forbidden_url in [
+                "http://127.0.0.1:3773/health",
+                "https://example.com/api/v1/nodes",
+                "https://gateway.orbit/api/v1/../admin",
+            ] {
+                let res = client
+                    .post(&send_url)
+                    .header("Authorization", format!("Bearer {}", bridge.token()))
+                    .header("Origin", "https://orbit-panel.test")
+                    .json(&serde_json::json!({
+                        "method": "GET",
+                        "url": forbidden_url,
+                        "headers": [],
+                        "body": null
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("forbidden send failed: {e}"))?;
+                assert_eq!(
+                    res.status().as_u16(),
+                    403,
+                    "orbit.gateway must reject {forbidden_url}"
+                );
+            }
+            Ok(())
+        });
+
+        assert!(
+            result.is_ok(),
+            "orbit.gateway bridge test failed: {result:?}"
+        );
     }
 }

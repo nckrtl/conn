@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use super::addons::PanelAddon;
 #[cfg(feature = "panel-api")]
 use super::web_bridge::CAPABILITY_API_SEND;
-use super::web_bridge::{StaticAddonRoot, WebBridge, WebBridgeConfig};
+use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, WebBridgeConfig};
 use crate::chat::embedded_document::{IsolatedSurface, SurfaceEvent};
 
 /// Environment variable that opts the API right-panel tab into the web panel host.
@@ -129,28 +129,46 @@ impl WebPanelConfig {
         }
     }
 
-    /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
-    /// static `entry` files or to expose declared local capabilities to a loopback URL).
+    /// Returns the subset of declared bridge capabilities permitted for `base_url`.
     ///
-    /// Remote panels (`https://orbit.test`, etc.) without local static roots never start a
-    /// bridge or receive loopback credentials.
+    /// - Loopback URLs may use any declared capability (e.g. `api.send`, `orbit.gateway`).
+    /// - Orbit-hosted HTTPS URLs (`https://*.orbit`, `https://*.test`) may ONLY use the strictly
+    ///   scoped `orbit.gateway` capability (never arbitrary `api.send`).
+    /// - Arbitrary public HTTPS URLs receive zero bridge capabilities.
+    #[must_use]
+    pub(crate) fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
+        if super::addons::is_loopback_url(base_url) {
+            return self.capabilities.iter().cloned().collect();
+        }
+        if super::addons::is_orbit_hosted_panel_url(base_url)
+            && self
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_ORBIT_GATEWAY)
+        {
+            let mut caps = HashSet::new();
+            caps.insert(CAPABILITY_ORBIT_GATEWAY.to_owned());
+            return caps;
+        }
+        HashSet::new()
+    }
+
+    /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
+    /// static `entry` files, expose declared capabilities to a loopback URL, or expose the
+    /// scoped `orbit.gateway` capability to an Orbit-hosted `https://*.orbit` / `https://*.test`
+    /// panel).
     #[must_use]
     pub(crate) fn needs_bridge(&self) -> bool {
         match &self.external_url {
             None => self.static_root.is_some() || !self.capabilities.is_empty(),
-            Some(external) => {
-                !self.capabilities.is_empty() && super::addons::is_loopback_url(external)
-            }
+            Some(external) => !self.effective_capabilities(external).is_empty(),
         }
     }
 
     /// True when the local [`WebBridge`] URL + bearer token may be exposed to `base_url`.
-    ///
-    /// Only local/loopback panels that declare at least one bridge capability (such as `api.send`)
-    /// receive `?bridge=...&token=...` and `window.__connPanel.setBridge(...)`.
     #[must_use]
     pub(crate) fn should_attach_bridge_credentials(&self, base_url: &str) -> bool {
-        !self.capabilities.is_empty() && super::addons::is_loopback_url(base_url)
+        !self.effective_capabilities(base_url).is_empty()
     }
 
     fn resolved_base_url(&self, bridge_url: Option<&str>) -> String {
@@ -167,12 +185,17 @@ impl WebPanelConfig {
     }
 
     /// Resolves the final navigation URL and whether bridge credentials are authorized for it.
+    ///
+    /// Loopback URLs receive `?bridge=...&token=...` in the initial URL as well as
+    /// `window.__connPanel.setBridge(...)`. Remote Orbit HTTPS URLs keep a clean navigation URL
+    /// (so bearer tokens never hit HTTP logs or Service Worker cache keys) and receive credentials
+    /// strictly in-memory via `window.__connPanel.setBridge(...)` on `PageLoaded`.
     #[must_use]
     pub(crate) fn resolve_target_url(&self, bridge: Option<(&str, &str)>) -> (String, bool) {
         let base_url = self.resolved_base_url(bridge.map(|(url, _)| url));
         let attach_credentials =
             bridge.is_some() && self.should_attach_bridge_credentials(&base_url);
-        let target_url = if attach_credentials {
+        let target_url = if attach_credentials && super::addons::is_loopback_url(&base_url) {
             build_panel_url_with_bridge(&base_url, bridge)
         } else {
             base_url
@@ -446,10 +469,28 @@ impl WebPanelHost {
             if let Some(root) = config.static_root.clone() {
                 static_roots.insert(config.id.clone(), root);
             }
-            let capabilities: HashSet<String> = config.capabilities.iter().cloned().collect();
+            let (capabilities, allowed_origins) = match &config.external_url {
+                None => (
+                    config.capabilities.iter().cloned().collect(),
+                    HashSet::new(),
+                ),
+                Some(external) => {
+                    let caps = config.effective_capabilities(external);
+                    let mut origins = HashSet::new();
+                    if !super::addons::is_loopback_url(external)
+                        && super::addons::is_orbit_hosted_panel_url(external)
+                        && !caps.is_empty()
+                        && let Some(origin) = super::addons::origin_of_url(external)
+                    {
+                        origins.insert(origin);
+                    }
+                    (caps, origins)
+                }
+            };
             match WebBridge::start_with_config(WebBridgeConfig {
                 static_roots,
                 capabilities,
+                allowed_origins,
             }) {
                 Ok(bridge) => Some(bridge),
                 Err(err) => {
@@ -817,6 +858,59 @@ mod tests {
             .resolve_target_url(Some(("http://127.0.0.1:54321", "super-secret-token")));
         assert_eq!(remote_url, "https://orbit.test");
         assert!(!remote_attach);
+    }
+
+    #[test]
+    fn orbit_hosted_panel_with_orbit_gateway_capability_uses_clean_url_and_scoped_bridge() {
+        let orbit_addon = PanelAddon {
+            manifest: super::super::addons::PanelAddonManifest {
+                id: "orbit".to_owned(),
+                name: "Orbit".to_owned(),
+                icon: Some("orbit".to_owned()),
+                needs_project: false,
+                entry: None,
+                url: Some("https://orbit-panel.test".to_owned()),
+                dev_url: None,
+                capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned(), "api.send".to_owned()],
+                tools: Vec::new(),
+            },
+            root_dir: None,
+            entry_rel_path: None,
+        };
+        let config = WebPanelConfig::for_addon(&orbit_addon);
+        assert!(config.needs_bridge());
+        let caps = config.effective_capabilities("https://orbit-panel.test");
+        assert!(caps.contains(CAPABILITY_ORBIT_GATEWAY));
+        assert!(
+            !caps.contains("api.send"),
+            "remote Orbit panel must never escalate to unrestricted api.send"
+        );
+        let (target_url, attach) =
+            config.resolve_target_url(Some(("http://127.0.0.1:54321", "tok-orbit")));
+        assert!(attach, "in-memory setBridge push is authorized");
+        assert_eq!(
+            target_url, "https://orbit-panel.test",
+            "navigation URL must stay clean without ?bridge= or ?token="
+        );
+
+        // Public non-Orbit HTTPS origins never receive orbit.gateway even if declared.
+        let public_cfg = WebPanelConfig {
+            id: "public".to_owned(),
+            label: "Public".to_owned(),
+            external_url: Some("https://example.com".to_owned()),
+            static_root: None,
+            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+        };
+        assert!(!public_cfg.needs_bridge());
+        assert!(
+            public_cfg
+                .effective_capabilities("https://example.com")
+                .is_empty()
+        );
+        let (public_url, public_attach) =
+            public_cfg.resolve_target_url(Some(("http://127.0.0.1:54321", "tok-orbit")));
+        assert_eq!(public_url, "https://example.com");
+        assert!(!public_attach);
     }
 
     #[test]

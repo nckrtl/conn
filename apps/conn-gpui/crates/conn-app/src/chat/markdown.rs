@@ -2067,8 +2067,10 @@ struct StyledFlow {
     chips: Vec<ChipPlan>,
 }
 
-/// Resolves a `file://` URL or inline-code token (e.g. `src/main.rs:42`, `Cargo.toml`, or
+/// Resolves an inline-code absolute path or `file://` URL inside the workspace (e.g.
 /// `/abs/workspace/src/lib.rs#L10-L20`) to a workspace-relative path when it looks like a file.
+/// A bare name like `routing.md` stays plain code: nothing proves it is a file in the thread's
+/// folder, and a link that cannot open is worse than none.
 fn resolve_clickable_file_path(
     raw: &str,
     workspace_root: Option<&str>,
@@ -2116,19 +2118,17 @@ fn resolve_clickable_file_path(
             }
         })
     };
-    if candidate.starts_with('/') {
-        let root = workspace_root?.trim_end_matches('/');
-        if root.is_empty() {
-            return None;
-        }
-        let private_root = format!("/private{root}");
-        let rel = candidate
-            .strip_prefix(&format!("{root}/"))
-            .or_else(|| candidate.strip_prefix(&format!("{private_root}/")))?;
-        return location(rel);
+    if !candidate.starts_with('/') {
+        return None;
     }
-
-    let rel = candidate.strip_prefix("./").unwrap_or(candidate);
+    let root = workspace_root?.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let private_root = format!("/private{root}");
+    let rel = candidate
+        .strip_prefix(&format!("{root}/"))
+        .or_else(|| candidate.strip_prefix(&format!("{private_root}/")))?;
     location(rel)
 }
 
@@ -2542,7 +2542,9 @@ mod tests {
         let ranges = vec![0..3, 5..9];
         let targets = vec![
             ClickTarget::Url("https://a.test".to_owned()),
-            ClickTarget::WorkspaceFile(resolve_clickable_file_path("src/foo.rs:42", None).unwrap()),
+            ClickTarget::WorkspaceFile(
+                resolve_clickable_file_path("/repo/src/foo.rs:42", Some("/repo")).unwrap(),
+            ),
         ];
         assert_eq!(
             menu_targets(&ranges, &targets),
@@ -2582,21 +2584,21 @@ mod tests {
     #[test]
     fn clickable_file_links_keep_their_line() {
         let link = |raw| resolve_clickable_file_link(raw, Some("/repo"));
-        assert_eq!(link("src/a.rs:42:10").as_deref(), Some("src/a.rs:42"));
-        assert_eq!(link("src/a.rs:7").as_deref(), Some("src/a.rs:7"));
+        assert_eq!(link("/repo/src/a.rs:42:10").as_deref(), Some("src/a.rs:42"));
+        assert_eq!(link("/repo/src/a.rs:7").as_deref(), Some("src/a.rs:7"));
         assert_eq!(
             link("file:///repo/Cargo.toml#L10-L20").as_deref(),
             Some("Cargo.toml:10")
         );
-        assert_eq!(link("src/a.rs").as_deref(), Some("src/a.rs"));
-        assert_eq!(link("src/a.rs:0").as_deref(), Some("src/a.rs"));
+        assert_eq!(link("/repo/src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(link("/repo/src/a.rs:0").as_deref(), Some("src/a.rs"));
         assert_eq!(link("https://example.com/a.rs"), None);
     }
 
     #[test]
     fn resolves_clickable_workspace_file_paths_and_rejects_non_files() {
         assert_eq!(
-            resolve_clickable_file_path("crates/conn-app/src/app.rs:42:10", Some("/repo")),
+            resolve_clickable_file_path("/repo/crates/conn-app/src/app.rs:42:10", Some("/repo")),
             Some(conn_contract::source::SourceLocation {
                 path: "crates/conn-app/src/app.rs".into(),
                 lines: Some(conn_contract::source::SourceLines {
@@ -2615,13 +2617,15 @@ mod tests {
                 })
             })
         );
-        assert_eq!(
-            resolve_clickable_file_path("./src/main.rs", None),
-            Some(conn_contract::source::SourceLocation {
-                path: "src/main.rs".into(),
-                lines: None
-            })
-        );
+        // A relative name may not exist in the thread's folder (an Orbit document, a file in
+        // another repo), so it stays plain code.
+        for bare in ["routing.md", "./src/main.rs", "src/a.rs:42", "Cargo.toml"] {
+            assert_eq!(
+                resolve_clickable_file_path(bare, Some("/repo")),
+                None,
+                "{bare}"
+            );
+        }
         assert_eq!(
             resolve_clickable_file_path("https://example.com/a.rs", Some("/repo")),
             None

@@ -871,13 +871,16 @@ async fn a_chat_file_link_opens_where_its_server_finds_the_file(cx: &mut TestApp
         start_line: 7,
         end_line: 7,
     });
-    let mut click = |path: &str, until: &dyn Fn(&mut TestAppContext) -> bool| {
+    let mut click = |path: &str, relative: bool, until: &dyn Fn(&mut TestAppContext) -> bool| {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
                 app.open_chat_file(
-                    SourceLocation {
-                        path: path.to_owned(),
-                        lines: line,
+                    crate::chat::markdown::FileLink {
+                        location: SourceLocation {
+                            path: path.to_owned(),
+                            lines: line,
+                        },
+                        relative,
                     },
                     cx,
                 );
@@ -903,28 +906,40 @@ async fn a_chat_file_link_opens_where_its_server_finds_the_file(cx: &mut TestApp
         }
     };
     assert!(
-        click("present.md", &shows("present.md")),
+        click("present.md", true, &shows("present.md")),
         "a file at the written path opens as written"
     );
     assert!(
-        click("routing.md", &shows("docs/routing.md")),
+        click("routing.md", true, &shows("docs/routing.md")),
         "a name found only by a search opens the shortest match"
     );
-    let noted = {
+    let noted = |name: &'static str| {
         let chat = chat.clone();
         move |cx: &mut TestAppContext| {
-            cx.read(|cx| chat.read(cx).error_for_test())
-                == Some("File not found: missing.md".to_owned())
+            cx.read(|cx| chat.read(cx).error_for_test()) == Some(format!("File not found: {name}"))
         }
     };
-    assert!(click("missing.md", &noted), "a missing name gets a note");
+    assert!(
+        click("missing.md", true, &noted("missing.md")),
+        "a missing name gets a note"
+    );
+    // An absolute link names one file: the search would find `docs/routing.md`, but the link
+    // `/work/mini/routing.md` is shown as `routing.md` and is only checked.
+    while agent_tags.try_recv().is_ok() {}
+    assert!(
+        click("routing.md", false, &noted("routing.md")),
+        "a missing absolute link gets a note"
+    );
+    assert!(
+        agent_tags
+            .try_iter()
+            .all(|tag| tag != "projects.searchEntries"),
+        "an absolute link is never searched for"
+    );
     assert!(
         shows("docs/routing.md")(cx),
         "the Files panel stays on the last file"
     );
-    let agent: Vec<String> = agent_tags.try_iter().collect();
-    assert!(agent.iter().any(|tag| tag == "filesystem.getMetadata"));
-    assert!(agent.iter().any(|tag| tag == "projects.searchEntries"));
     assert!(
         primary_tags
             .try_iter()

@@ -1,20 +1,21 @@
 //! A click on a file link in the chat. Inline code such as `src/app.rs` links whenever it looks
 //! like a file, because laying out text must never ask a server whether a file exists. The click
-//! asks the thread's server where the file is before the Files panel opens: the thread's folder,
-//! then its project's root (`filesystem.getMetadata`), then a search of the thread's folder by
-//! file name (`projects.searchEntries`). A file found nowhere gets a short note in the composer's
+//! asks the thread's server where the file is before the Files panel opens. A link written
+//! relative tries the thread's folder, then its project's root (`filesystem.getMetadata`), then a
+//! search of the thread's folder by file name (`projects.searchEntries`); one written absolute
+//! names one file and is only checked. A file found nowhere gets a short note in the composer's
 //! banner, so the panel never opens on a file it cannot show.
 
 use conn_contract::rpc::filesystem::get_metadata;
 use conn_contract::rpc::projects::search_entries;
-use conn_contract::source::SourceLocation;
 use conn_contract::{
-    FilesystemGetMetadataInput, FilesystemGetMetadataResult, ProjectEntry, ProjectEntryKind,
-    ProjectSearchEntriesInput,
+    FilesystemEntryMetadataKind, FilesystemGetMetadataInput, FilesystemGetMetadataResult,
+    ProjectEntry, ProjectEntryKind, ProjectSearchEntriesInput,
 };
 use gpui_kit::Context;
 
 use super::ConnApp;
+use crate::chat::markdown::FileLink;
 
 /// What the server's answer means for a click.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,22 +25,25 @@ enum FileCheck {
     Open,
     /// The file is at this other host path (the project's root).
     OpenAt(String),
-    /// The server says nothing is at any of the paths.
+    /// The server says no file is at any of the paths.
     Missing,
 }
 
 impl ConnApp {
     /// Opens a chat file link in the Files panel once the thread's server finds the file.
-    pub(crate) fn open_chat_file(&mut self, location: SourceLocation, cx: &mut Context<'_, Self>) {
+    pub(crate) fn open_chat_file(&mut self, link: FileLink, cx: &mut Context<'_, Self>) {
+        let FileLink {
+            mut location,
+            relative,
+        } = link;
         let root = self.chat.read(cx).workspace_root().map(str::to_owned);
-        let project_root = self.selected_project_root();
+        let project_root = relative.then(|| self.selected_project_root()).flatten();
         let paths = host_paths(&location.path, root.as_deref(), project_root.as_deref());
         let Some(connection) = self.context_connection().filter(|_| !paths.is_empty()) else {
             self.show_source_location(&location, cx);
             return;
         };
-        // Only a workspace-relative link is searched for; an absolute path names one file.
-        let search = root.filter(|_| conn_contract::source::workspace_relative(&location.path));
+        let search = root.filter(|_| relative);
         let thread_id = self.layout.selected_thread_id.clone();
         cx.spawn(async move |this, cx| {
             let reply = connection
@@ -51,27 +55,42 @@ impl ConnApp {
                 )
                 .await;
             let mut check = file_check(reply.as_ref().ok(), &paths);
-            let mut found = location.clone();
+            let written = location.path.clone();
             if check == FileCheck::Missing
                 && let Some(cwd) = search
             {
-                let reply = connection
-                    .call::<search_entries::Payload, search_entries::Success>(
-                        "projects.searchEntries",
-                        &ProjectSearchEntriesInput {
-                            cwd,
-                            query: file_name(&location.path).to_owned(),
-                            limit: 200,
-                            kind: Some(ProjectEntryKind::File),
-                            image_only: None,
-                        },
-                    )
-                    .await;
-                if let Some(path) = reply
-                    .ok()
-                    .and_then(|result| best_match(&location.path, &result.entries))
-                {
-                    found.path = path;
+                let search = |query: &str| {
+                    let input = ProjectSearchEntriesInput {
+                        cwd: cwd.clone(),
+                        query: query.to_owned(),
+                        limit: 200,
+                        kind: Some(ProjectEntryKind::File),
+                        image_only: None,
+                    };
+                    let connection = &connection;
+                    async move {
+                        connection
+                            .call::<search_entries::Payload, search_entries::Success>(
+                                "projects.searchEntries",
+                                &input,
+                            )
+                            .await
+                    }
+                };
+                let mut entries = Vec::new();
+                if let Ok(result) = search(file_name(&written)).await {
+                    // The server keeps its best 200 by name; a path it cut may be the one the
+                    // link spells out, so a cut answer is followed by a search for that path.
+                    let cut = result.truncated
+                        && written.contains('/')
+                        && !result.entries.iter().any(|e| ends_with(&e.path, &written));
+                    entries = result.entries;
+                    if cut && let Ok(more) = search(&written).await {
+                        entries.extend(more.entries);
+                    }
+                }
+                if let Some(path) = best_match(&written, &entries) {
+                    location.path = path;
                     check = FileCheck::Open;
                 }
             }
@@ -81,13 +100,13 @@ impl ConnApp {
                     return;
                 }
                 match check {
-                    FileCheck::Open => app.show_source_location(&found, cx),
+                    FileCheck::Open => app.show_source_location(&location, cx),
                     FileCheck::OpenAt(path) => {
-                        found.path = path;
-                        app.show_source_location(&found, cx);
+                        location.path = path;
+                        app.show_source_location(&location, cx);
                     }
                     FileCheck::Missing => {
-                        let note = not_found_note(&location.path);
+                        let note = not_found_note(&written);
                         app.chat
                             .update(cx, |chat, cx| chat.set_error(Some(note), cx));
                     }
@@ -134,8 +153,8 @@ fn host_paths(path: &str, workspace_root: Option<&str>, project_root: Option<&st
     paths
 }
 
-/// `Open` when the first path is there, `OpenAt` when only a later one is, `Missing` only when
-/// the server answered for every path and each entry is empty.
+/// `Open` when a file is at the first path, `OpenAt` when only at a later one, `Missing` only when
+/// the server answered for every path and none is a file (a folder of that name is not one).
 fn file_check(reply: Option<&FilesystemGetMetadataResult>, paths: &[String]) -> FileCheck {
     let Some(entries) = reply.map(|result| &result.entries) else {
         return FileCheck::Open;
@@ -143,7 +162,11 @@ fn file_check(reply: Option<&FilesystemGetMetadataResult>, paths: &[String]) -> 
     if entries.len() != paths.len() {
         return FileCheck::Open;
     }
-    match entries.iter().position(Option::is_some) {
+    let is_file = |entry: &Option<_>| {
+        matches!(entry, Some(conn_contract::FilesystemEntryMetadata { kind, .. })
+            if *kind == FilesystemEntryMetadataKind::File)
+    };
+    match entries.iter().position(is_file) {
         Some(0) => FileCheck::Open,
         Some(index) => paths
             .get(index)
@@ -156,20 +179,23 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Whether `path` is the link as written or ends with it (`docs/routing.md` for `routing.md`).
+fn ends_with(path: &str, written: &str) -> bool {
+    path == written
+        || path
+            .strip_suffix(written)
+            .is_some_and(|rest| rest.ends_with('/'))
+}
+
 /// The search result a link names: a file with the link's file name, preferring one whose path
-/// ends with the link as written (`docs/routing.md` for `routing.md` or `docs/routing.md`), then
-/// the shortest path.
+/// ends with the link as written, then the shortest path.
 fn best_match(written: &str, entries: &[ProjectEntry]) -> Option<String> {
     let name = file_name(written);
-    let suffix = format!("/{written}");
     entries
         .iter()
         .filter(|entry| entry.kind == ProjectEntryKind::File && file_name(&entry.path) == name)
         .map(|entry| entry.path.as_str())
-        .min_by_key(|path| {
-            let ends_with_written = *path == written || path.ends_with(&suffix);
-            (!ends_with_written, path.len(), *path)
-        })
+        .min_by_key(|path| (!ends_with(path, written), path.len(), *path))
         .map(str::to_owned)
 }
 
@@ -233,6 +259,20 @@ mod tests {
         );
         assert_eq!(
             file_check(reply(vec![None, None]).as_ref(), &paths),
+            FileCheck::Missing
+        );
+        // A folder named like the file is not it; the project root's file is.
+        let folder = Some(FilesystemEntryMetadata {
+            kind: FilesystemEntryMetadataKind::Directory,
+            byte_length: None,
+            mime_type: None,
+        });
+        assert_eq!(
+            file_check(reply(vec![folder.clone(), present()]).as_ref(), &paths),
+            FileCheck::OpenAt("/repo/a.md".to_owned())
+        );
+        assert_eq!(
+            file_check(reply(vec![folder, None]).as_ref(), &paths),
             FileCheck::Missing
         );
         // No connection, no read scope, an error or a short answer: open as before the check.

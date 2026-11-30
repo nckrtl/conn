@@ -275,16 +275,17 @@ impl Engine {
         Self::open(Path::new(db::IN_MEMORY), env, connection, settings).await
     }
 
-    /// The remote subagents still at work among this environment's stored threads (see
-    /// [`crate::RemoteChildWork`]). Runs on any Tokio runtime.
+    /// The remote subagents still at work among the device's stored threads, of every
+    /// environment (all engines share one database), so a parent whose machine sleeps still
+    /// counts (see [`crate::RemoteChildWork`]). Runs on any Tokio runtime.
     pub fn active_remote_children(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<crate::RemoteChildWork>, sqlx::Error>>
     + Send
     + 'static
     + use<> {
-        let (pool, env) = (self.pool.clone(), self.env.clone());
-        async move { db::active_remote_children(&pool, &env).await }
+        let pool = self.pool.clone();
+        async move { db::active_remote_children(&pool).await }
     }
 
     #[must_use]

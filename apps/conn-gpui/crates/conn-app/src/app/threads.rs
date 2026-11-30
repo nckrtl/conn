@@ -291,12 +291,14 @@ impl ConnApp {
         }
     }
 
-    /// Requests a read of each environment's stored remote subagents still at work, for the
-    /// work demand. The reads run on the client runtime.
+    /// Requests one read of the stored remote subagents still at work, for the work demand.
+    /// Every engine shares the device database, so any running engine reads all environments'
+    /// rows, a sleeping parent machine's included. The read runs on the client runtime.
     pub(super) fn remote_children_queries(&self) -> Vec<RemoteChildrenQuery> {
         self.threads
             .engines
             .values()
+            .take(1)
             .map(|slot| {
                 let query = slot.engine.active_remote_children();
                 Box::pin(async move { query.await.map_err(|e| e.to_string()) })

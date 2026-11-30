@@ -886,7 +886,10 @@ async fn a_page_with_frames_is_snapshot_with_a_note() {
         if method == "Page.getFrameTree" {
             return Ok(json!({"frameTree": {
                 "frame": {"id": "frame"},
-                "childFrames": [{"frame": {"id": "ads"}}, {"frame": {"id": "help"}}],
+                "childFrames": [
+                    {"frame": {"id": "ads"}, "childFrames": [{"frame": {"id": "tracker"}}]},
+                    {"frame": {"id": "help"}},
+                ],
             }}));
         }
         if method == "Runtime.evaluate"
@@ -908,6 +911,6 @@ async fn a_page_with_frames_is_snapshot_with_a_note() {
         .await;
     assert_eq!(
         result(&response)["accessibilityTree"],
-        "# The page embeds 2 frames (iframe); a frame's content is not in this snapshot.\n- button \"Create\" [ref=t3-g-e1]"
+        "# The page embeds 3 frames (iframe); a frame's content is not in this snapshot.\n- button \"Create\" [ref=t3-g-e1]"
     );
 }

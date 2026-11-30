@@ -188,8 +188,7 @@ pub(crate) async fn snapshot(
         .map_err(err)?;
     let frames = child_frames(&tree);
     let scripts = &spec()?.scripts;
-    let read_dotted = format!("return {};", scripts.dotted);
-    let before = utility(cdp, &read_dotted).await?;
+    let before = dotted_values(cdp, &tree, &scripts.dotted).await?;
     let mut page = utility(
         cdp,
         &format!(
@@ -230,7 +229,7 @@ pub(crate) async fn snapshot(
     } else {
         String::new()
     };
-    let after = utility(cdp, &read_dotted).await?;
+    let after = dotted_values(cdp, &tree, &scripts.dotted).await?;
     if before != after {
         return Err(PageError(
             "The page changed while capturing its snapshot. Take another snapshot.".into(),
@@ -264,12 +263,60 @@ pub(crate) async fn snapshot(
     Ok(page)
 }
 
-/// How many frames the page embeds. A snapshot reads only the top document (its text and tree
-/// scripts never enter a frame), so a frame's hidden values cannot reach it.
-fn child_frames(tree: &Value) -> usize {
-    tree.pointer("/frameTree/childFrames")
+/// Masked field values in the top document and in every frame this session can read. A frame's
+/// own content never reaches a snapshot, but the page around it may mirror a value (T3 reads
+/// each frame's values too). A frame that cannot be read (another process) is skipped.
+async fn dotted_values(cdp: &dyn Cdp, tree: &Value, script: &str) -> Result<Value, PageError> {
+    let mut values = utility(cdp, &format!("return {script};")).await?;
+    for frame in frame_ids(tree) {
+        let Ok(world) = cdp
+            .send(
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame, "worldName": "t3-preview"}),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(context) = world.get("executionContextId").and_then(Value::as_u64) else {
+            continue;
+        };
+        if let (Ok(Value::Array(more)), Some(all)) = (
+            evaluate_world(cdp, context, script).await,
+            values.as_array_mut(),
+        ) {
+            all.extend(more);
+        }
+    }
+    Ok(values)
+}
+
+/// The ids of every frame below the top document, nested ones included (at most 64).
+fn frame_ids(tree: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut pending: Vec<&Value> = tree
+        .pointer("/frameTree/childFrames")
         .and_then(Value::as_array)
-        .map_or(0, Vec::len)
+        .map(|frames| frames.iter().collect())
+        .unwrap_or_default();
+    while let Some(node) = pending.pop() {
+        if ids.len() >= 64 {
+            break;
+        }
+        if let Some(id) = node.pointer("/frame/id").and_then(Value::as_str) {
+            ids.push(id.to_owned());
+        }
+        if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+            pending.extend(children);
+        }
+    }
+    ids
+}
+
+/// How many frames the page embeds. A snapshot reads only the top document (its text and tree
+/// scripts never enter a frame), so a frame's content cannot reach it.
+fn child_frames(tree: &Value) -> usize {
+    frame_ids(tree).len()
 }
 
 fn frames_note(frames: usize) -> String {
@@ -378,8 +425,8 @@ fn parse_aria_tree(tree: &str) -> Vec<AriaNode<'_>> {
     roots
 }
 
-/// Whether a node's `[box=x,y,w,h]` puts it out of sight: no area, or wholly left or right of
-/// a viewport `width` wide. Content above or below the viewport counts as on the page.
+/// Whether a node's `[box=x,y,w,h]` puts it wholly left or right of a viewport `width` wide.
+/// Content above or below the viewport counts as on the page.
 fn off_screen(body: &str, width: f64) -> bool {
     let Some((_, rest)) = body.split_once("[box=") else {
         return false;
@@ -391,10 +438,11 @@ fn off_screen(body: &str, width: f64) -> bool {
         .split(',')
         .filter_map(|n| n.trim().parse().ok())
         .collect();
-    let [x, _, w, h] = numbers.as_slice() else {
+    let [x, _, w, _] = numbers.as_slice() else {
         return false;
     };
-    *w <= 0. || *h <= 0. || x + w <= 0. || *x >= width
+    // A zero-sized box is no sign: a `display: contents` link has one and still shows.
+    x + w < 0. || *x >= width
 }
 
 fn compact_nodes<'a>(
@@ -1058,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_tree_drops_nodes_out_of_sight_and_lists_dialogs_first() {
+    fn compact_tree_drops_nodes_beside_the_viewport_and_lists_dialogs_first() {
         let tree = "\
 - navigation \"Drawer\" [ref=t3-g-e1] [box=-300,0,280,900]:
   - link \"Hidden\" [ref=t3-g-e2] [box=-290,10,200,20]
@@ -1077,6 +1125,7 @@ mod tests {
   - textbox \"Name\" [ref=t3-g-e9] [box=320,200,200,30]
   - button \"Save\" [ref=t3-g-e10] [box=320,500,80,30]
 - main [ref=t3-g-e3] [box=0,0,1280,4000]:
+  - button \"Collapsed\" [ref=t3-g-e4] [box=10,10,0,0]
   - link \"Below the fold\" [ref=t3-g-e5] [box=10,2400,100,20]"
         );
     }

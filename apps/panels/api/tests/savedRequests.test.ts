@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { buildRequestPayload, handleToolCall } from "../src/bridge";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import {
+  flushSavedRequests,
   fromSavedRequest,
   savedRequestsIdle,
   startSavedRequestsSync,
@@ -37,6 +38,32 @@ const NATIVE = {
 };
 
 type Project = (typeof NATIVE)["proj-a"];
+type Req = Project["requests"][number];
+
+// `merge_project` of crates/conn-api-client/src/store.rs, which the host runs on every save.
+function mergeProject(base: Project | null, current: Project | null, mine: Project): Project {
+  const find = (p: Project | null, id: string) => p?.requests.find((r) => r.id === id);
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const requests: Req[] = [];
+  for (const r of mine.requests) {
+    const b = find(base, r.id);
+    if (b && same(b, r)) {
+      const theirs = find(current, r.id);
+      if (theirs) requests.push(theirs);
+    } else requests.push(r);
+  }
+  for (const theirs of current?.requests ?? []) {
+    if (!mine.requests.some((r) => r.id === theirs.id) && !find(base, theirs.id)) {
+      requests.push(theirs);
+    }
+  }
+  const has = (id: string | null | undefined) =>
+    id && requests.some((r) => r.id === id) ? id : null;
+  const mineSelected = !base || base.selectedId !== mine.selectedId ? has(mine.selectedId) : null;
+  const selectedId =
+    mineSelected ?? has(current?.selectedId) ?? has(mine.selectedId) ?? requests[0]?.id ?? null;
+  return { requests, selectedId } as Project;
+}
 
 // Stands in for the host's `/api/requests`: it answers for the project the host shows and
 // accepts writes only for projects it has shown.
@@ -51,6 +78,7 @@ function fakeHost() {
     gate: null as Promise<void> | null,
     gates: new Map<string, Promise<void>>(),
     getFailures: 0,
+    getDenied: false,
     postGate: null as Promise<void> | null,
     postFails: false,
     show(project: string | null) {
@@ -70,20 +98,26 @@ function fakeHost() {
       if (host.gate) await host.gate;
       const gate = scope ? host.gates.get(scope) : undefined;
       if (gate) await gate;
+      if (host.getDenied) return new Response("{}", { status: 401 });
       if (host.getFailures > 0) {
         host.getFailures -= 1;
         return new Response("{}", { status: 503 });
       }
       return Response.json({ scope, project: scope ? (file[scope] ?? null) : null });
     }
-    const save = JSON.parse(String(init?.body)) as { scope: string; project: Project };
+    const save = JSON.parse(String(init?.body)) as {
+      scope: string;
+      base: Project | null;
+      project: Project;
+    };
     if (!host.held.has(save.scope)) return new Response("{}", { status: 409 });
     const postGate = host.postGate;
     if (postGate) await postGate;
     if (host.postFails) return new Response("{}", { status: 500 });
     host.posts.push(save);
-    file[save.scope] = save.project;
-    return Response.json({ ok: true, project: save.project });
+    const merged = mergeProject(save.base, (file[save.scope] as Project) ?? null, save.project);
+    file[save.scope] = merged;
+    return Response.json({ ok: true, project: merged });
   }) as typeof fetch;
   return host;
 }
@@ -421,6 +455,142 @@ describe("saved requests", () => {
         bodyMode: mode,
       });
       expect(draft.bodyMode).toBe(mode);
+    }
+  });
+
+  function reload(owner: string, project: string) {
+    stopSavedRequestsSync();
+    resetStore();
+    boot(owner, project);
+  }
+
+  const fileA = (host: ReturnType<typeof fakeHost>) => host.file["proj-a"] as Project;
+
+  test("returning to an untouched thread keeps another thread's saved edit and delete", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    boot("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    open("env:thread-2", "proj-a");
+    await savedRequestsIdle();
+    const store = useApiPanelStore.getState();
+    store.updateUrl("env:thread-2", "req00002", "https://a.test/by-b");
+    store.closeTab("env:thread-2", "req00001");
+    await savedRequestsIdle();
+    open("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+
+    expect(host.posts).toHaveLength(1);
+    expect(fileA(host).requests.map((r) => r.id)).toEqual(["req00002"]);
+    expect(fileA(host).requests[0].url).toBe("https://a.test/by-b");
+    expect(ids("env:thread-1")).toEqual(["req00002"]);
+  });
+
+  test("untouched legacy rows go out as stored, so a native edit or delete survives", async () => {
+    for (const native of ["edit", "delete"] as const) {
+      const host = fakeHost();
+      host.show("proj-a");
+      boot("env:thread-1", "proj-a");
+      await savedRequestsIdle();
+      const a = fileA(host);
+      if (native === "edit") a.requests[0] = { ...a.requests[0], url: "https://a.test/native" };
+      else a.requests.splice(0, 1);
+      useApiPanelStore.getState().updateTab("env:thread-1", "req00002", { body: "web" });
+      await savedRequestsIdle();
+
+      const sent = host.posts[0].project.requests.find((r) => r.id === "req00001");
+      expect(sent).toEqual(NATIVE["proj-a"].requests[0]);
+      const ids1 = fileA(host).requests.map((r) => r.id);
+      if (native === "edit") {
+        expect(fileA(host).requests[0].url).toBe("https://a.test/native");
+      } else {
+        expect(ids1).toEqual(["req00002"]);
+      }
+      expect(fileA(host).requests.find((r) => r.id === "req00002")?.body).toBe("web");
+      stopSavedRequestsSync();
+      resetStore();
+    }
+  });
+
+  test("a save queued before the previous reply applies only its own changes", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    boot("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    // Another writer edits request 1 and adds request 9.
+    const other = structuredClone(NATIVE["proj-a"].requests[1]);
+    fileA(host).requests[0] = { ...fileA(host).requests[0], url: "https://a.test/other" };
+    fileA(host).requests.push({ ...other, id: "req00009", url: "https://a.test/nine" });
+    let release = () => {};
+    host.postGate = new Promise((resolve) => (release = resolve));
+    const store = useApiPanelStore.getState();
+    store.updateTab("env:thread-1", "req00002", { body: "one" });
+    flushSavedRequests();
+    store.updateTab("env:thread-1", "req00002", { body: "two" });
+    flushSavedRequests();
+    release();
+    await savedRequestsIdle();
+
+    expect(host.posts).toHaveLength(2);
+    const byId = new Map(fileA(host).requests.map((r) => [r.id, r]));
+    expect(byId.get("req00001")?.url).toBe("https://a.test/other");
+    expect(byId.get("req00009")?.url).toBe("https://a.test/nine");
+    expect(byId.get("req00002")?.body).toBe("two");
+    expect(ids("env:thread-1")).toEqual(expect.arrayContaining(["req00001", "req00009"]));
+  });
+
+  test("a draft accepted while the read is pending or refused survives a reload", async () => {
+    const host = fakeHost();
+    host.show("proj-a");
+    host.gates.set("proj-a", new Promise(() => {}));
+    boot("env:thread-1", "proj-a");
+    await handleToolCall("api_request", {
+      method: "PATCH",
+      url: "https://a.test/agent",
+      send: false,
+    });
+    host.gates.clear();
+    reload("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    expect(shown("env:thread-1").active?.url).toBe("https://a.test/agent");
+    expect(fileA(host).requests.some((r) => r.url === "https://a.test/agent")).toBe(true);
+
+    // Reads refused outright, then an edit once the host answers again.
+    host.getDenied = true;
+    reload("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    useApiPanelStore.getState().addTab("env:thread-1");
+    const added = shown("env:thread-1").active!.id;
+    useApiPanelStore.getState().updateUrl("env:thread-1", added, "https://a.test/offline");
+    await savedRequestsIdle();
+    host.getDenied = false;
+    reload("env:thread-1", "proj-a");
+    await savedRequestsIdle();
+    expect(fileA(host).requests.some((r) => r.url === "https://a.test/offline")).toBe(true);
+  });
+
+  test("a refused save replays its delete and its selection after a reload", async () => {
+    for (const change of ["delete", "select"] as const) {
+      const host = fakeHost();
+      host.show("proj-a");
+      boot("env:thread-1", "proj-a");
+      await savedRequestsIdle();
+      host.postFails = true;
+      if (change === "delete") useApiPanelStore.getState().closeTab("env:thread-1", "req00001");
+      else useApiPanelStore.getState().selectTab("env:thread-1", "req00001");
+      await savedRequestsIdle();
+      host.postFails = false;
+      reload("env:thread-1", "proj-a");
+      await savedRequestsIdle();
+      if (change === "delete") {
+        expect(ids("env:thread-1")).toEqual(["req00002"]);
+        expect(fileA(host).requests.map((r) => r.id)).toEqual(["req00002"]);
+      } else {
+        expect(shown("env:thread-1").active?.id).toBe("req00001");
+        expect(fileA(host).selectedId).toBe("req00001");
+      }
+      stopSavedRequestsSync();
+      resetStore();
     }
   });
 });

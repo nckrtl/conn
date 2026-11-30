@@ -494,8 +494,14 @@ pub fn merge_project(
             .filter(|id| requests.iter().any(|r| r.id == *id))
             .map(str::to_owned)
     };
-    let selected_id = has(&mine.selected_id)
+    // A selection the writer left as it was in `base` yields to another writer's.
+    let mine_selected = base
+        .is_none_or(|b| b.selected_id != mine.selected_id)
+        .then(|| has(&mine.selected_id))
+        .flatten();
+    let selected_id = mine_selected
         .or_else(|| current.and_then(|c| has(&c.selected_id)))
+        .or_else(|| has(&mine.selected_id))
         .or_else(|| requests.first().map(|r| r.id.clone()));
     ApiProjectRequests {
         requests,
@@ -936,5 +942,34 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(stray.is_empty(), "no temp files left");
+    }
+
+    #[test]
+    fn a_web_save_keeps_native_edits_to_legacy_rows_it_did_not_touch() {
+        let parse = |json: &str| serde_json::from_str::<ApiProjectRequests>(json).expect("json");
+        // The file as a native panel saved it: no web-only fields.
+        let base = parse(
+            r#"{"requests":[{"id":"r1","method":"GET","url":"u1","headers":[],"body":""},{"id":"r2","method":"POST","url":"u2","headers":[],"body":"{}"}],"selectedId":"r1"}"#,
+        );
+        // Meanwhile a native panel edited r1 and selected r2.
+        let current = parse(
+            r#"{"requests":[{"id":"r1","method":"GET","url":"u1-native","headers":[],"body":""},{"id":"r2","method":"POST","url":"u2","headers":[],"body":"{}"}],"selectedId":"r2"}"#,
+        );
+        // The web API Client's payload: r1 exactly as stored, r2 edited with its web fields.
+        let mine = parse(
+            r#"{"requests":[{"id":"r1","method":"GET","url":"u1","headers":[],"body":""},{"id":"r2","method":"POST","url":"u2","headers":[],"body":"{\"x\":1}","bodyMode":"json","params":[]}],"selectedId":"r1"}"#,
+        );
+        let merged = merge_project(Some(&base), Some(&current), mine);
+        assert_eq!(merged.requests[0].url, "u1-native", "native edit kept");
+        assert_eq!(
+            merged.requests[0].body_mode, None,
+            "legacy row keeps no mode"
+        );
+        assert_eq!(merged.requests[1].body, "{\"x\":1}", "web edit saved");
+        assert_eq!(
+            merged.selected_id.as_deref(),
+            Some("r2"),
+            "untouched selection yields"
+        );
     }
 }

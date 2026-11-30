@@ -60,10 +60,6 @@ function toSavedRequest(tab: ApiRequestDraft): SavedRequest {
   };
 }
 
-function toSavedProject(bucket: OwnerBucket): SavedProject {
-  return { requests: bucket.tabs.map(toSavedRequest), selectedId: bucket.activeTabId };
-}
-
 function sameRows(a: readonly KeyValueRow[], b: readonly KeyValueRow[]): boolean {
   return (
     a.length === b.length && a.every((row, i) => row.name === b[i].name && row.value === b[i].value)
@@ -119,69 +115,120 @@ function isSeedDraft(tab: ApiRequestDraft): boolean {
   );
 }
 
-function sameRequest(tab: ApiRequestDraft, saved: SavedRequest | undefined): boolean {
-  return saved !== undefined && JSON.stringify(toSavedRequest(tab)) === JSON.stringify(saved);
+const pageJson = (tab: ApiRequestDraft) => JSON.stringify(toSavedRequest(tab));
+
+// What one owner's drafts of one project were built from: the file's records exactly as stored
+// (legacy rows keep their missing metadata) and, per request id, how this page showed them.
+interface Baseline {
+  readonly file: SavedProject | null;
+  readonly shown: Readonly<Record<string, string>>;
 }
 
-// The saved tabs as this scope's bucket. Local tabs edited since `pageBase` (an agent draft or
-// an edit made while loading, or unsaved edits from before a reload) win by id and keep focus;
-// an untouched seed draft is dropped. `edited` says whether any local tab won.
-export function mergeSavedTabs(
-  savedTabs: readonly ApiRequestDraft[],
-  savedSelectedId: string | null,
-  local: OwnerBucket | undefined,
-  pageBase: SavedProject | null,
-): { bucket: OwnerBucket | null; edited: boolean } {
-  const baseById = new Map((pageBase?.requests ?? []).map((r) => [r.id, r]));
-  const edited = (local?.tabs ?? []).filter(
-    (tab) => !isSeedDraft(tab) && !sameRequest(tab, baseById.get(tab.id)),
-  );
-  const editedById = new Map(edited.map((tab) => [tab.id, tab]));
-  const savedIds = new Set(savedTabs.map((tab) => tab.id));
-  const tabs = [
-    ...savedTabs.map((tab) => editedById.get(tab.id) ?? tab),
-    ...edited.filter((tab) => !savedIds.has(tab.id)),
-  ];
-  if (tabs.length === 0) return { bucket: null, edited: false };
-  const localActive = local?.activeTabId;
-  const active =
-    edited.length > 0 && tabs.some((tab) => tab.id === localActive)
-      ? localActive
-      : (tabs.find((tab) => tab.id === savedSelectedId)?.id ?? tabs[0].id);
-  return { bucket: { tabs, activeTabId: active ?? tabs[0].id }, edited: edited.length > 0 };
+const EMPTY_BASELINE: Baseline = { file: null, shown: {} };
+
+function baselineFrom(file: SavedProject | null, tabs: readonly ApiRequestDraft[]): Baseline {
+  const ids = new Set((file?.requests ?? []).map((r) => r.id));
+  const shown: Record<string, string> = {};
+  for (const tab of tabs) if (ids.has(tab.id)) shown[tab.id] = pageJson(tab);
+  return { file, shown };
 }
 
-// After a save, requests this page left as it sent them take the file's merged version (another
-// surface's edit); requests the file dropped and this page did not touch go too.
-function applyMerged(bucket: OwnerBucket, sent: SavedProject, merged: SavedProject): OwnerBucket {
-  const sentById = new Map(sent.requests.map((r) => [r.id, r]));
+const untouched = (tab: ApiRequestDraft, baseline: Baseline) =>
+  baseline.shown[tab.id] === pageJson(tab);
+
+function fileRecord(baseline: Baseline, id: string): SavedRequest | undefined {
+  return baseline.file?.requests.find((r) => r.id === id);
+}
+
+// Tabs that only exist locally and were never touched (a fresh bucket's seed) are not saved.
+function savedTabs(bucket: OwnerBucket, baseline: Baseline): ApiRequestDraft[] {
+  return bucket.tabs.filter((tab) => !(isSeedDraft(tab) && !fileRecord(baseline, tab.id)));
+}
+
+// Whether the user changed anything against the baseline: a row, an added or deleted request,
+// or the selection.
+function isDirty(bucket: OwnerBucket, baseline: Baseline): boolean {
+  const tabs = savedTabs(bucket, baseline);
+  const fileIds = (baseline.file?.requests ?? []).map((r) => r.id);
+  if (tabs.some((tab) => !untouched(tab, baseline))) return true;
+  if (tabs.length !== fileIds.length) return true;
+  if (baseline.file === null) return false;
+  const selected = bucket.activeTabId;
+  return tabs.some((tab) => tab.id === selected) && selected !== (baseline.file.selectedId ?? null);
+}
+
+// The payload: untouched rows go out as the exact file record, so the store sees them unchanged
+// and keeps whatever another writer saved there since.
+function toFileProject(bucket: OwnerBucket, baseline: Baseline): SavedProject {
+  const tabs = savedTabs(bucket, baseline);
+  return {
+    requests: tabs.map((tab) =>
+      untouched(tab, baseline)
+        ? (fileRecord(baseline, tab.id) ?? toSavedRequest(tab))
+        : toSavedRequest(tab),
+    ),
+    selectedId: tabs.some((tab) => tab.id === bucket.activeTabId)
+      ? bucket.activeTabId
+      : (tabs[0]?.id ?? null),
+  };
+}
+
+function fromFileProject(file: SavedProject): OwnerBucket | null {
+  const tabs = file.requests.map(fromSavedRequest);
+  if (tabs.length === 0) return null;
+  const active = tabs.find((tab) => tab.id === file.selectedId)?.id ?? tabs[0].id;
+  return { tabs, activeTabId: active };
+}
+
+// Folds an acknowledged write into the bucket. Rows unchanged since `sent` was captured take the
+// file's version (another writer's edit) or go (its delete); rows edited since stay dirty.
+function applyAck(
+  bucket: OwnerBucket,
+  sentShown: Readonly<Record<string, string>>,
+  sentSelected: string | null,
+  merged: SavedProject,
+): { bucket: OwnerBucket; baseline: Baseline } {
   const mergedById = new Map(merged.requests.map((r) => [r.id, r]));
   const tabs: ApiRequestDraft[] = [];
+  const shown: Record<string, string> = {};
   for (const tab of bucket.tabs) {
-    const untouched = sameRequest(tab, sentById.get(tab.id));
     const theirs = mergedById.get(tab.id);
-    if (!untouched) tabs.push(tab);
-    else if (theirs)
-      tabs.push(sameRequest(tab, theirs) ? tab : { ...fromSavedRequest(theirs), auth: tab.auth });
+    const sameAsSent = sentShown[tab.id] === pageJson(tab);
+    if (!sameAsSent) {
+      tabs.push(tab);
+      // Edited again after capture: its baseline is what was sent, so it stays dirty.
+      if (theirs && sentShown[tab.id] !== undefined) shown[tab.id] = sentShown[tab.id];
+      continue;
+    }
+    if (!theirs) continue;
+    const next =
+      pageJson(fromSavedRequest(theirs)) === pageJson(tab) ? tab : fromSavedRequest(theirs);
+    const kept = next === tab ? tab : { ...next, auth: tab.auth };
+    tabs.push(kept);
+    shown[kept.id] = pageJson(kept);
   }
-  const known = new Set(bucket.tabs.map((tab) => tab.id));
+  const known = new Set([...bucket.tabs.map((tab) => tab.id), ...Object.keys(sentShown)]);
   for (const theirs of merged.requests) {
-    if (!known.has(theirs.id) && !sentById.has(theirs.id)) tabs.push(fromSavedRequest(theirs));
+    if (known.has(theirs.id)) continue;
+    const tab = fromSavedRequest(theirs);
+    tabs.push(tab);
+    shown[tab.id] = pageJson(tab);
   }
-  if (tabs.length === 0) return bucket;
-  const active = tabs.some((tab) => tab.id === bucket.activeTabId)
-    ? bucket.activeTabId
-    : tabs[0].id;
-  return { tabs, activeTabId: active };
+  const keepSelection = bucket.activeTabId !== sentSelected;
+  const selected =
+    keepSelection && tabs.some((tab) => tab.id === bucket.activeTabId)
+      ? bucket.activeTabId
+      : (tabs.find((tab) => tab.id === merged.selectedId)?.id ?? tabs[0]?.id ?? null);
+  const next = tabs.length > 0 ? { tabs, activeTabId: selected } : bucket;
+  return { bucket: next, baseline: { file: merged, shown } };
 }
 
 function authHeaders(bridge: ConnPanelBridgeConfig): Record<string, string> {
   return { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" };
 }
 
-const projectKey = (projectId: string | null) => projectId ?? "";
 const bindingKey = (ownerKey: string, projectId: string | null) =>
-  `${ownerKey}\u0000${projectKey(projectId)}`;
+  `${ownerKey}\u0000${projectId ?? ""}`;
 
 function session(): Storage | null {
   try {
@@ -191,28 +238,37 @@ function session(): Storage | null {
   }
 }
 
+// One owner+project's unsaved drafts with their baseline, so a reload, a refused save or an
+// unreachable read replays the same edits, deletions and selection against the same base.
 interface Unsaved {
-  readonly base: SavedProject | null;
-  readonly pageBase: SavedProject | null;
-  readonly project: SavedProject;
+  readonly baseline: Baseline;
+  readonly requests: readonly SavedRequest[];
+  readonly selectedId: string | null;
 }
 
-function readUnsaved(scope: string): Unsaved | null {
+function readUnsaved(key: string): Unsaved | null {
   try {
-    const raw = session()?.getItem(UNSAVED_PREFIX + scope);
+    const raw = session()?.getItem(UNSAVED_PREFIX + key);
     return raw ? (JSON.parse(raw) as Unsaved) : null;
   } catch {
     return null;
   }
 }
 
-function writeUnsaved(scope: string, value: string | null): void {
+function writeUnsaved(key: string, value: Unsaved | null): void {
   try {
-    if (value === null) session()?.removeItem(UNSAVED_PREFIX + scope);
-    else session()?.setItem(UNSAVED_PREFIX + scope, value);
+    if (value === null) session()?.removeItem(UNSAVED_PREFIX + key);
+    else session()?.setItem(UNSAVED_PREFIX + key, JSON.stringify(value));
   } catch {
     // Storage full or blocked: the edit stays in memory and is retried.
   }
+}
+
+function restoreUnsaved(unsaved: Unsaved): OwnerBucket | null {
+  const tabs = unsaved.requests.map(fromSavedRequest);
+  if (tabs.length === 0) return null;
+  const active = tabs.find((tab) => tab.id === unsaved.selectedId)?.id ?? tabs[0].id;
+  return { tabs, activeTabId: active };
 }
 
 // The owner bucket's project, as of its last context.
@@ -220,10 +276,8 @@ const ownerProject = new Map<string, string | null>();
 // Buckets parked when their owner switched to another project.
 let parked = new Map<string, OwnerBucket>();
 let bindings = new Map<string, Binding>();
-// Per scope: the file's version as of this page's last read or acknowledged write (sent as the
-// merge base), and the same knowledge in this page's form (to tell local edits apart).
-let bases = new Map<string, SavedProject | null>();
-let pageBases = new Map<string, SavedProject | null>();
+let baselines = new Map<string, Baseline>();
+let loading = new Set<string>();
 let lastSent = new Map<string, string>();
 let chains = new Map<string, Promise<void>>();
 let pending = new Map<string, ReturnType<typeof setTimeout>>();
@@ -251,29 +305,57 @@ function setBucket(ownerKey: string, bucket: OwnerBucket): void {
   }
 }
 
-// Captures the binding and the bucket now, then writes them in order after earlier writes of the
-// same scope, merging against the scope's latest acknowledged version.
+// The bucket of an owner+project, shown or parked.
+function bucketOf(ownerKey: string, projectId: string | null): OwnerBucket | undefined {
+  return ownerProject.get(ownerKey) === projectId
+    ? useApiPanelStore.getState().byOwner[ownerKey]
+    : parked.get(bindingKey(ownerKey, projectId));
+}
+
+function storeBucket(ownerKey: string, projectId: string | null, bucket: OwnerBucket): void {
+  if (ownerProject.get(ownerKey) === projectId) setBucket(ownerKey, bucket);
+  else parked.set(bindingKey(ownerKey, projectId), bucket);
+}
+
+// Keeps (or clears) the session copy of an owner+project's drafts while they differ from the file.
+function backup(ownerKey: string, projectId: string | null): void {
+  if (projectId === null) return;
+  const key = bindingKey(ownerKey, projectId);
+  const bucket = bucketOf(ownerKey, projectId);
+  const baseline = baselines.get(key) ?? EMPTY_BASELINE;
+  if (!bucket || !isDirty(bucket, baseline)) {
+    writeUnsaved(key, null);
+    return;
+  }
+  const tabs = savedTabs(bucket, baseline);
+  writeUnsaved(key, {
+    baseline,
+    requests: tabs.map(toSavedRequest),
+    selectedId: bucket.activeTabId,
+  });
+}
+
+// Captures this binding's edits with the baseline they were made against, then writes them after
+// earlier writes of the same scope. The store applies only what changed against that baseline.
 function saveBinding(key: string, keepalive = false): void {
   const timer = pending.get(key);
   if (timer !== undefined) clearTimeout(timer);
   pending.delete(key);
   const binding = bindings.get(key);
-  const bucket = binding && useApiPanelStore.getState().byOwner[binding.ownerKey];
-  if (!binding || !bucket) return;
-  const project = toSavedProject(bucket);
-  const snapshot = JSON.stringify(project);
-  if (lastSent.get(binding.scope) === snapshot) return;
-  lastSent.set(binding.scope, snapshot);
+  if (!binding) return;
   const { scope, bridge, ownerKey } = binding;
+  const bucket = bucketOf(ownerKey, scope);
+  const baseline = baselines.get(key) ?? EMPTY_BASELINE;
+  if (!bucket || !isDirty(bucket, baseline)) return;
+  const project = toFileProject(bucket, baseline);
+  const body = JSON.stringify({ scope, base: baseline.file, project });
+  if (lastSent.get(key) === body) return;
+  lastSent.set(key, body);
+  const sentShown: Record<string, string> = {};
+  for (const tab of bucket.tabs) sentShown[tab.id] = pageJson(tab);
+  const sentSelected = bucket.activeTabId;
   const previous = chains.get(scope) ?? Promise.resolve();
   const next = previous.then(async () => {
-    const body = JSON.stringify({ scope, base: bases.get(scope) ?? null, project });
-    const unsaved: Unsaved = {
-      base: bases.get(scope) ?? null,
-      pageBase: pageBases.get(scope) ?? null,
-      project,
-    };
-    writeUnsaved(scope, JSON.stringify(unsaved));
     try {
       const res = await fetch(`${bridge.url}/api/requests`, {
         method: "POST",
@@ -283,19 +365,15 @@ function saveBinding(key: string, keepalive = false): void {
       });
       if (!res.ok) throw new Error(`save refused (${res.status})`);
       const { project: merged } = (await res.json()) as { project?: SavedProject };
-      const acknowledged = merged ?? project;
-      bases.set(scope, acknowledged);
-      pageBases.set(scope, project);
-      if (lastSent.get(scope) === snapshot) writeUnsaved(scope, null);
-      const live = bindings.get(key);
-      const current = useApiPanelStore.getState().byOwner[ownerKey];
-      if (merged && live && current) {
-        const updated = applyMerged(current, project, merged);
-        if (updated !== current) setBucket(ownerKey, updated);
-      }
+      const current = bucketOf(ownerKey, scope);
+      if (!merged || !current || bindings.get(key) !== binding) return;
+      const acked = applyAck(current, sentShown, sentSelected, merged);
+      baselines.set(key, acked.baseline);
+      if (acked.bucket !== current) storeBucket(ownerKey, scope, acked.bucket);
+      backup(ownerKey, scope);
     } catch (error) {
       // Kept in memory and in this session's storage; retried on the next edit or load.
-      if (lastSent.get(scope) === snapshot) lastSent.delete(scope);
+      if (lastSent.get(key) === body) lastSent.delete(key);
       console.warn("API Client: could not save requests", error);
     }
   });
@@ -343,6 +421,16 @@ async function loadActive(): Promise<void> {
   const projectId = state.context.projectId?.trim() || null;
   const bridge = state.bridge;
   if (!bridge || !projectId) return;
+  const key = bindingKey(ownerKey, projectId);
+  // Drafts a reload, refused save or failed read left behind come back with their own baseline.
+  if (!baselines.has(key)) {
+    const unsaved = readUnsaved(key);
+    const restored = unsaved && restoreUnsaved(unsaved);
+    if (unsaved && restored) {
+      baselines.set(key, unsaved.baseline);
+      setBucket(ownerKey, restored);
+    }
+  }
   const isCurrent = () => {
     const now = useApiPanelStore.getState();
     return (
@@ -352,40 +440,45 @@ async function loadActive(): Promise<void> {
       now.bridge === bridge
     );
   };
-  const payload = await fetchProject(bridge, isCurrent);
-  // A late answer for a context that moved on, or for another project than this page shows.
-  if (!payload || !isCurrent() || payload.scope !== projectId) return;
-  const unsaved = readUnsaved(projectId);
-  let local = useApiPanelStore.getState().byOwner[ownerKey];
-  let pageBase = pageBases.get(projectId) ?? null;
-  if (unsaved) {
-    const restored = unsaved.project.requests.map(fromSavedRequest);
-    local = mergeSavedTabs(restored, unsaved.project.selectedId, local, null).bucket ?? local;
-    pageBase = unsaved.pageBase;
+  loading.add(key);
+  let payload: Awaited<ReturnType<typeof fetchProject>>;
+  try {
+    payload = await fetchProject(bridge, isCurrent);
+  } finally {
+    loading.delete(key);
   }
-  const savedTabs = (payload.project?.requests ?? []).map(fromSavedRequest);
-  const { bucket, edited } = mergeSavedTabs(
-    savedTabs,
-    payload.project?.selectedId ?? null,
-    local,
-    pageBase,
-  );
-  const shown = bucket ?? local ?? seedBucket();
-  bases.set(projectId, unsaved ? unsaved.base : payload.project);
-  pageBases.set(
-    projectId,
-    unsaved
-      ? unsaved.pageBase
-      : toSavedProject({ tabs: savedTabs, activeTabId: payload.project?.selectedId ?? null }),
-  );
-  const key = bindingKey(ownerKey, projectId);
+  // A late answer for a context that moved on, or for another project than this page shows.
+  if (!payload || !isCurrent() || payload.scope !== projectId) {
+    backup(ownerKey, projectId);
+    return;
+  }
   bindings.set(key, { ownerKey, scope: projectId, bridge });
-  // Opening writes nothing; only edits (including ones that landed while loading) save.
-  const hasEdits = edited || (!bucket && shown.tabs.some((tab) => !isSeedDraft(tab)));
-  if (hasEdits) lastSent.delete(projectId);
-  else lastSent.set(projectId, JSON.stringify(toSavedProject(shown)));
-  if (shown !== useApiPanelStore.getState().byOwner[ownerKey]) setBucket(ownerKey, shown);
-  if (hasEdits) scheduleSave(key);
+  const local = useApiPanelStore.getState().byOwner[ownerKey];
+  const baseline = baselines.get(key) ?? EMPTY_BASELINE;
+  if (local && isDirty(local, baseline)) {
+    if (!baseline.file && payload.project) {
+      // A first read: the saved requests, in their order, then drafts made while loading.
+      const saved = payload.project.requests.map(fromSavedRequest);
+      const savedIds = new Set(saved.map((tab) => tab.id));
+      const drafts = savedTabs(local, baseline).filter((tab) => !savedIds.has(tab.id));
+      const tabs = [...saved, ...drafts];
+      const active = drafts.some((tab) => tab.id === local.activeTabId)
+        ? local.activeTabId
+        : (tabs.find((tab) => tab.id === payload.project?.selectedId)?.id ?? tabs[0]?.id ?? null);
+      baselines.set(key, baselineFrom(payload.project, saved));
+      setBucket(ownerKey, { tabs, activeTabId: active });
+    } else {
+      // Edits against this owner's own baseline: the store merges them; the reply brings the rest.
+      baselines.set(key, baseline);
+    }
+    saveBinding(key);
+    return;
+  }
+  const fresh = payload.project ? fromFileProject(payload.project) : null;
+  const shown = fresh ?? (local && !baseline.file ? local : seedBucket());
+  baselines.set(key, baselineFrom(payload.project, shown.tabs));
+  writeUnsaved(key, null);
+  if (shown !== local) setBucket(ownerKey, shown);
 }
 
 // On a context change: flush the old binding's edits with its own scope, park the owner's bucket
@@ -401,7 +494,6 @@ function switchContext(ownerKey: string, projectId: string | null): void {
   if (previousProject === undefined || previousProject === projectId) return;
   const bucket = state.byOwner[ownerKey];
   if (bucket) parked.set(bindingKey(ownerKey, previousProject), bucket);
-  bindings.delete(bindingKey(ownerKey, previousProject));
   const restore = parked.get(bindingKey(ownerKey, projectId));
   parked.delete(bindingKey(ownerKey, projectId));
   setBucket(ownerKey, restore ?? seedBucket());
@@ -425,9 +517,12 @@ export function startSavedRequestsSync(): void {
       return;
     }
     if (state.byOwner === prev.byOwner) return;
-    for (const [key, binding] of bindings) {
-      if (state.byOwner[binding.ownerKey] !== prev.byOwner[binding.ownerKey]) scheduleSave(key);
-    }
+    const owner = state.activeOwnerKey;
+    if (state.byOwner[owner] === prev.byOwner[owner]) return;
+    const key = bindingKey(owner, projectId);
+    backup(owner, projectId);
+    if (bindings.has(key)) scheduleSave(key);
+    else if (state.bridge && projectId && !loading.has(key)) track(loadActive());
   });
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("pagehide", () => flushSavedRequests(true));
@@ -456,8 +551,8 @@ export function stopSavedRequestsSync(): void {
   ownerProject.clear();
   parked = new Map();
   bindings = new Map();
-  bases = new Map();
-  pageBases = new Map();
+  baselines = new Map();
+  loading = new Set();
   lastSent = new Map();
   chains = new Map();
   pending = new Map();

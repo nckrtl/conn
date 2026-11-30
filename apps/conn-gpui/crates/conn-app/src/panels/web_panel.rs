@@ -125,7 +125,8 @@ impl WebPanelConfig {
             label: addon.manifest.name.clone(),
             external_url: addon.external_url(),
             static_root,
-            capabilities: addon.manifest.capabilities.clone(),
+            // Only at the panel's configured origin; a route elsewhere gets no bridge.
+            capabilities: addon.bridge_capabilities(),
         }
     }
 

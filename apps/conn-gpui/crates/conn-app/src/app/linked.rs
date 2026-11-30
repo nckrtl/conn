@@ -92,11 +92,7 @@ pub(super) struct LinkedEnvironments {
     urls: HashMap<String, String>,
     /// A child opened from its parent before the linked shell lists it.
     opened_child: Option<(String, String)>,
-    /// Servers connected only to open a subagent there (an Orbit Instance not chosen for
-    /// linking, say), by Orbit target id, with the id the server reports for itself: they list
-    /// nothing, keep no bearer, and last while the fleet lists them.
-    on_demand: HashMap<String, String>,
-    /// A subagent to open once its server's on-demand pairing connects.
+    /// A subagent to open once its server, just switched on for it, lists its threads.
     pending_child: Option<PendingChild>,
     /// The General scratch project a linked environment made before its shell lists it.
     opened_scratch: Option<(String, String)>,
@@ -115,23 +111,11 @@ pub(super) struct LinkedEnvironments {
     merges: MergeCounts,
 }
 
-/// A subagent waiting on its server's on-demand pairing.
+/// A subagent waiting on its server. Any other selection cancels it.
 struct PendingChild {
     thread_id: String,
-    /// The Orbit target pairing.
+    /// The Orbit target switched on for it, or (while that is looked up) the id its receipt names.
     environment: String,
-    /// The thread open when it was asked for: a later selection wins.
-    selected: Option<String>,
-}
-
-/// What [`ConnApp::connect_on_demand`] did.
-enum OnDemand {
-    /// The server is connected; the child opens now.
-    Connected,
-    /// A pairing is being minted; the child opens when it connects.
-    Pairing,
-    /// The fleet does not list a running server with that id.
-    Unknown,
 }
 
 /// How the merged shell caught up with changes.
@@ -364,93 +348,154 @@ impl ConnApp {
                 return;
             }
         } else if environment != primary && self.linked_connection(environment).is_none() {
-            match self.connect_on_demand(environment, reported, child, cx) {
-                OnDemand::Connected => {}
-                OnDemand::Pairing => return,
-                OnDemand::Unknown => {
-                    self.chat.update(cx, |chat, cx| {
-                        chat.set_error(
-                            Some(
-                                "Connect to the child’s environment to open its thread.".to_owned(),
-                            ),
-                            cx,
-                        )
-                    });
-                    return;
-                }
+            if !self.switch_on_for_child(environment, reported, child, cx) {
+                self.chat.update(cx, |chat, cx| {
+                    chat.set_error(
+                        Some("Connect to the child’s environment to open its thread.".to_owned()),
+                        cx,
+                    )
+                });
             }
+            return;
         }
         self.linked.opened_child =
             (environment != primary).then(|| (child.to_owned(), environment.to_owned()));
         self.select_thread(child, cx);
     }
 
-    /// Connects the server of a subagent the app holds no connection to, through the Orbit fleet,
-    /// without listing its threads (`on_demand`). With no saved bearer it pairs first and opens
-    /// `child` once connected.
-    fn connect_on_demand(
+    /// Switches on the server of a subagent the app holds no connection to, as its switch in
+    /// Settings → Connections does, and opens `child` once that server's shell is live. An id the
+    /// fleet does not know is first matched against each running server's identity descriptor.
+    /// `false` when nothing runs under that id.
+    fn switch_on_for_child(
         &mut self,
         environment: &str,
         reported: &str,
         child: &str,
         cx: &mut Context<'_, Self>,
-    ) -> OnDemand {
+    ) -> bool {
         if !self.linking_enabled() {
-            return OnDemand::Unknown;
+            return false;
         }
-        let Some(target) = self
+        let running = |t: &&conn_desktop::orbit::OrbitServerTarget| {
+            !t.cleanup_pending
+                && t.power_state() != Some(conn_desktop::orbit::tasks::PowerState::Stopped)
+        };
+        let targets: Vec<conn_desktop::orbit::OrbitServerTarget> = self
             .orbit
             .fleet
             .nodes
             .iter()
             .chain(self.orbit.fleet.instances.iter())
-            .find(|t| {
-                t.server_id == environment
-                    && !t.cleanup_pending
-                    && t.power_state() != Some(conn_desktop::orbit::tasks::PowerState::Stopped)
-            })
+            .filter(running)
             .cloned()
-        else {
-            return OnDemand::Unknown;
-        };
-        self.linked
-            .on_demand
-            .insert(environment.to_owned(), reported.to_owned());
-        if let Some(bearer) = self
-            .orbit
-            .sessions
-            .bearer_for(environment)
-            .map(str::to_owned)
-            && let Ok(http_base_url) = url::Url::parse(&target.url)
-        {
-            self.connect_linked(
-                environment.to_owned(),
-                target.label,
-                ServerConfig {
-                    http_base_url,
-                    credential: Credential::Bearer(bearer),
-                },
-                cx,
-            );
-            return OnDemand::Connected;
-        }
-        if !self.linked.pairing.contains(environment) {
-            self.pair_linked(environment.to_owned(), target.label, target.url, cx);
-        }
+            .collect();
         self.linked.pending_child = Some(PendingChild {
             thread_id: child.to_owned(),
             environment: environment.to_owned(),
-            selected: self.layout.selected_thread_id.clone(),
         });
-        OnDemand::Pairing
+        let Some(target) = targets.iter().find(|t| t.server_id == environment) else {
+            if targets.is_empty() {
+                self.linked.pending_child = None;
+                return false;
+            }
+            self.find_child_server(reported.to_owned(), child.to_owned(), targets, cx);
+            return true;
+        };
+        if target.is_instance() {
+            self.set_linked_instance(environment, true, cx);
+        } else {
+            self.set_linked_environment_enabled(environment, true, cx);
+        }
+        self.sync_linked_environments(cx);
+        true
     }
 
-    /// Forgets an on-demand pairing that failed, and the subagent waiting on it.
-    fn drop_on_demand_pairing(&mut self, environment: &str) {
-        if self.linked.on_demand.remove(environment).is_some() {
-            self.linked
-                .pending_child
-                .take_if(|pending| pending.environment == environment);
+    /// Asks each running server for the id it reports (`/.well-known/t3/environment`, without
+    /// credentials) and switches on the one that names `reported`.
+    fn find_child_server(
+        &mut self,
+        reported: String,
+        child: String,
+        targets: Vec<conn_desktop::orbit::OrbitServerTarget>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let task = crate::live::RT.spawn({
+            let reported = reported.clone();
+            async move {
+                for target in targets {
+                    let Ok(url) = url::Url::parse(&target.url) else {
+                        continue;
+                    };
+                    if conn_client::fetch_environment_id(&url).await.as_deref()
+                        == Some(reported.as_str())
+                    {
+                        return Some(target.server_id);
+                    }
+                }
+                None
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await.ok().flatten();
+            let _ = this.update(cx, |app, cx| {
+                // A selection made meanwhile cancelled it.
+                if app
+                    .linked
+                    .pending_child
+                    .take_if(|p| p.thread_id == child && p.environment == reported)
+                    .is_none()
+                {
+                    return;
+                }
+                match found {
+                    Some(target) => app.open_remote_child(&target, &child, cx),
+                    None => app.chat.update(cx, |chat, cx| {
+                        chat.set_error(
+                            Some(
+                                "Connect to the child’s environment to open its thread.".to_owned(),
+                            ),
+                            cx,
+                        )
+                    }),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the subagent waiting on `environment` now that its shell is live.
+    fn open_pending_child(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
+        if let Some(pending) = self
+            .linked
+            .pending_child
+            .take_if(|p| p.environment == environment)
+        {
+            self.open_remote_child(environment, &pending.thread_id, cx);
+        }
+    }
+
+    /// Drops the subagent waiting on a server: another thread was selected, or pairing failed.
+    pub(super) fn cancel_pending_child(&mut self, environment: Option<&str>) {
+        self.linked
+            .pending_child
+            .take_if(|p| environment.is_none_or(|env| p.environment == env));
+    }
+
+    /// Opens a child on its parent's environment: one the shell holds where it lives, one it does
+    /// not (an idle subagent a trimmed shell leaves out) on the open parent's environment.
+    pub(crate) fn open_local_child(&mut self, child: &str, cx: &mut Context<'_, Self>) {
+        let parent_environment = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .and_then(|parent| self.linked_environment_of_thread(parent))
+            .map(str::to_owned);
+        match parent_environment {
+            Some(environment) if self.shell.find_thread(child).is_none() => {
+                self.open_remote_child(&environment, child, cx);
+            }
+            _ => self.select_thread(child.to_owned(), cx),
         }
     }
 
@@ -1238,20 +1283,9 @@ impl ConnApp {
         if !changed {
             return;
         }
-        // A server connected for one subagent becomes a listed one on the same connection.
-        if linked && self.linked.on_demand.remove(server_id).is_some() {
+        // Choosing it pairs now, without waiting out an earlier attempt's cooldown.
+        if linked {
             self.linked.pair_attempted_at_ms.remove(server_id);
-            let label = self
-                .linked
-                .set
-                .as_ref()
-                .and_then(|set| set.label(server_id).map(str::to_owned));
-            if let Some(connection) = self.linked_connection(server_id) {
-                self.linked
-                    .shells
-                    .ensure(server_id, label.as_deref().unwrap_or(server_id));
-                connection.subscribe_shell_with_idle_subagents();
-            }
         }
         self.linked.save_settings();
         self.sync_linked_environments(cx);
@@ -1510,7 +1544,6 @@ impl ConnApp {
         self.linked.origins = Origins::default();
         self.linked.opened_child = None;
         self.linked.opened_scratch = None;
-        self.linked.on_demand.clear();
         self.linked.pending_child = None;
         self.linked.statuses.clear();
         self.linked.dirty.clear();
@@ -1559,7 +1592,7 @@ impl ConnApp {
         let now = now_ms();
         let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
         let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
-        let mut plan = plan_linked_environments(&LinkedPlanInput {
+        let plan = plan_linked_environments(&LinkedPlanInput {
             targets: &targets,
             primary_id: Some(primary_id.as_str()),
             saved: &saved,
@@ -1570,31 +1603,6 @@ impl ConnApp {
             now_ms: now,
         });
 
-        // A server connected for one subagent stays while the fleet lists it running; one gone,
-        // asleep or being cleaned up is let go.
-        let gone: Vec<String> = self
-            .linked
-            .on_demand
-            .keys()
-            .filter(|id| {
-                !targets.iter().any(|t| {
-                    &t.server_id == *id
-                        && !t.cleanup_pending
-                        && t.power_state() != Some(conn_desktop::orbit::tasks::PowerState::Stopped)
-                })
-            })
-            .cloned()
-            .collect();
-        for environment_id in gone {
-            self.linked.on_demand.remove(&environment_id);
-            if let Some(set) = self.linked.set.as_mut() {
-                set.disconnect(&environment_id);
-                self.stop_engine(&environment_id);
-            }
-            self.linked.statuses.remove(&environment_id);
-        }
-        plan.disconnect
-            .retain(|id| !self.linked.on_demand.contains_key(id));
         let mut changed = false;
         // The primary environment is listed by its own connection, so a saved copy of it goes.
         changed |= self.linked.shells.remove(&primary_id);
@@ -1719,12 +1727,12 @@ impl ConnApp {
                     Ok(Ok(ticket)) => ticket,
                     Ok(Err(err)) => {
                         eprintln!("linked environment {label}: pairing failed: {err}");
-                        app.drop_on_demand_pairing(&environment_id);
+                        app.cancel_pending_child(Some(&environment_id));
                         return;
                     }
                     Err(err) => {
                         eprintln!("linked environment {label}: pairing task failed: {err}");
-                        app.drop_on_demand_pairing(&environment_id);
+                        app.cancel_pending_child(Some(&environment_id));
                         return;
                     }
                 };
@@ -1748,14 +1756,6 @@ impl ConnApp {
                     cx,
                 );
                 app.remerge_linked_shells();
-                if let Some(pending) = app
-                    .linked
-                    .pending_child
-                    .take_if(|pending| pending.environment == environment_id)
-                    && pending.selected == app.layout.selected_thread_id
-                {
-                    app.open_remote_child(&environment_id, &pending.thread_id, cx);
-                }
                 app.sync_chat(cx);
                 cx.notify();
             });
@@ -1796,25 +1796,18 @@ impl ConnApp {
         self.linked
             .urls
             .insert(environment_id.clone(), config.http_base_url.to_string());
-        let reported = self.linked.on_demand.get(&environment_id).cloned();
-        if reported.is_none() {
-            self.linked.shells.ensure(&environment_id, &label);
-        }
+        self.linked.shells.ensure(&environment_id, &label);
         let device_name = self.device_name();
         let Some(set) = self.linked.set.as_mut() else {
             return;
         };
-        let target = EnvironmentTarget {
+        // Its threads' agents drive their panels here too (`startAgentPanelRequests`
+        // follows every connected environment).
+        let connection = set.connect(EnvironmentTarget {
             environment_id: environment_id.clone(),
             label,
             config,
-        };
-        // Its threads' agents drive their panels here too (`startAgentPanelRequests`
-        // follows every connected environment).
-        let connection = match reported {
-            Some(reported) => set.connect_child(target, reported),
-            None => set.connect(target),
-        };
+        });
         connection.subscribe_panel_requests(Some(device_name));
         self.start_engine(&environment_id, connection, cx);
     }
@@ -1891,10 +1884,6 @@ impl ConnApp {
                 self.linked.statuses.insert(environment_id, status);
                 None
             }
-            // An on-demand server keeps no bearer: a saved one would list it at the next start.
-            ClientEvent::BearerIssued(_) if self.linked.on_demand.contains_key(&environment_id) => {
-                None
-            }
             ClientEvent::BearerIssued(token) => {
                 let url = self
                     .linked
@@ -1922,6 +1911,7 @@ impl ConnApp {
                 let change = self.linked.shells.apply(&environment_id, item)?;
                 if synchronized {
                     self.linked_shell_synced(&environment_id, true);
+                    self.open_pending_child(&environment_id, cx);
                     self.schedule_kept(cx);
                 }
                 if change.snapshot_required

@@ -234,6 +234,12 @@ pub struct StartOptions {
     pub expected_environment: Option<String>,
 }
 
+/// The environment id the server at `base` reports for itself (`/.well-known/t3/environment`),
+/// read without credentials. `None` when it can't be reached or doesn't say.
+pub async fn fetch_environment_id(base: &url::Url) -> Option<String> {
+    driver::fetch_environment(base).await
+}
+
 /// Handle to a running connection. Cheap to clone; every method is non-blocking.
 #[derive(Clone)]
 pub struct Connection {

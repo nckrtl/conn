@@ -15,6 +15,8 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let thread_id = thread_id.into();
+        // A subagent still waiting on its server opens only over the selection that asked for it.
+        self.cancel_pending_child(None);
         let project_id = self
             .shell
             .find_thread(&thread_id)

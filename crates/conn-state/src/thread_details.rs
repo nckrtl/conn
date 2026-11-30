@@ -630,7 +630,9 @@ pub fn thread_lineage<'a, 'b>(
         let Some(from) = child.delegated_from.as_ref() else {
             continue;
         };
+        // A subagent or side chat goes by its own lineage, whatever `delegatedFrom` it inherited.
         if child.deleted_at.is_some()
+            || !crate::shell::is_listed_lineage(&child.lineage)
             || from.thread_id != thread.id()
             || !shell.delegated_by(from, parent_env)
             || !seen.insert(child.id.clone())
@@ -767,6 +769,12 @@ mod tests {
                 parent.clone(),
                 thread("sub", "p", |t| t["delegatedFrom"] = from("parent")),
                 thread("other", "p", |t| t["delegatedFrom"] = from("someone-else")),
+                // An older local child that inherited its parent's remote parent.
+                thread("nested", "p", |t| {
+                    t["delegatedFrom"] = from("parent");
+                    t["lineage"]["parentThreadId"] = json!("sub");
+                    t["lineage"]["relationshipToParent"] = json!("subagent");
+                }),
             ],
             Vec::new(),
             Some(1),

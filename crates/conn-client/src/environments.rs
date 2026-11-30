@@ -94,40 +94,6 @@ impl EnvironmentSet {
         connection
     }
 
-    /// Connects to `target` for its threads opened one by one: no shell stream, and the
-    /// credential goes only to a server whose descriptor names `expected_environment`, on every
-    /// handshake (an address can be handed to another server).
-    pub fn connect_child(
-        &mut self,
-        target: EnvironmentTarget,
-        expected_environment: String,
-    ) -> Connection {
-        self.disconnect(&target.environment_id);
-        let (connection, events) = Connection::start_with_options(
-            target.config,
-            &self.rt,
-            crate::StartOptions {
-                expected_environment: Some(expected_environment),
-                ..crate::StartOptions::default()
-            },
-        );
-        connection.subscribe_server_config();
-        let forwarder = self.rt.spawn(forward(
-            target.environment_id.clone(),
-            events,
-            self.tx.clone(),
-        ));
-        self.entries.insert(
-            target.environment_id,
-            Entry {
-                label: target.label,
-                connection: connection.clone(),
-                forwarder,
-            },
-        );
-        connection
-    }
-
     /// Closes and forgets the connection to `environment_id`. Events it already queued are
     /// dropped by the forwarder's abort, but one in flight may still arrive: callers ignore
     /// events of environments they no longer hold.

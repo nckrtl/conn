@@ -167,3 +167,19 @@ matches need separate representations. For example, the OAuth request structs
 implement Default for omitted fields, whereas the generated contract types
 provide different derives. Check actual decoding, defaults and error handling
 before treating a matching field list as a replaceable type.
+
+### Git selector candidate
+
+The production workload on Beast reported 1,513,606 allocations, down from
+1,610,525 (−96,919, 6.02%). Total allocated bytes fell from 392,587,423 to
+376,938,690. Peak live heap was 8,936,095 bytes versus 8,906,248 (+0.34%).
+The musl binary shrank from 36,669,720 to 36,665,624 bytes, and conn-vcs
+went from 15,181 to 15,175 physical Rust lines.
+
+The first candidate run retained 34.3 MiB RSS and 11.0 MiB Pss_Anon after
+120 seconds idle. As a separate parity check, both production binaries answered
+vcs.listRefs against the same kind of single-branch fixture with all six Git
+selectors set in the server environment. Three had empty values and three had
+invalid UTF-8 in their paths. Both returned only the fixture branch, marked
+current, and its correct worktree root. Caller-supplied Git variables are
+still applied after the inherited selectors are removed.

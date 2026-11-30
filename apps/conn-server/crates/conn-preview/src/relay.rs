@@ -561,9 +561,11 @@ impl Relay {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Outcome::Disconnected,
             Err(_) => {
-                // Never replay an action that may have run; a slow read keeps the host.
+                // Never replay an action that may have run. The host stays registered either
+                // way: a slow page is not a gone desktop (its stream ending is), and dropping it
+                // would send the agent's next call to the server's own browser. A late answer
+                // finds no pending request and is dropped (`respond`).
                 if call.update_current_tab {
-                    disconnect(&mut state, &context.connection_id);
                     let mut failure = context.timeout(None);
                     failure.message.push_str(
                         " The desktop did not answer, so the action may have run. Check the page before retrying.",

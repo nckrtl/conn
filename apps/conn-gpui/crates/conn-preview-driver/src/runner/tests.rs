@@ -833,6 +833,28 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
     ] {
         assert!(!refused(&panel, op, json!({})), "{op:?} is allowed");
     }
+    assert!(
+        refused(&panel, Op::WaitFor, json!({"urlIncludes": "token=a"})),
+        "urlIncludes reads the raw address inside the page"
+    );
+    assert!(!refused(&panel, Op::WaitFor, json!({"text": "Nodes"})));
+    let token_only = PagePolicy {
+        private_params: vec!["token".to_owned()],
+        ..PagePolicy::default()
+    };
+    assert!(refused(
+        &token_only,
+        Op::WaitFor,
+        json!({"urlIncludes": "t"})
+    ));
+    assert!(
+        !refused(
+            &PagePolicy::default(),
+            Op::WaitFor,
+            json!({"urlIncludes": "x"})
+        ),
+        "a Browser tab keeps urlIncludes"
+    );
     let same = json!({"url": "https://orbit-panel.test/nodes?x=1"});
     assert!(!refused(&panel, Op::Navigate, same.clone()));
     assert!(!refused(&panel, Op::Open, same));

@@ -107,6 +107,17 @@ impl PagePolicy {
                     self.name
                 )))
             }
+            // `urlIncludes` is matched inside the page against the raw address, private
+            // params included, so it would leak a bridge credential one guess at a time.
+            PreviewAutomationOperation::WaitFor
+                if (!self.scripts || !self.private_params.is_empty())
+                    && input.get("urlIncludes").is_some_and(|v| !v.is_null()) =>
+            {
+                Some(OperationError::execution(format!(
+                    "urlIncludes is not allowed on {}: its address holds credentials. Wait for a selector or text instead.",
+                    self.name
+                )))
+            }
             PreviewAutomationOperation::Navigate => self.navigation_refusal(navigation_url(input)),
             PreviewAutomationOperation::Open if open_names_a_target(input) => {
                 self.navigation_refusal(navigation_url(input))

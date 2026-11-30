@@ -1450,7 +1450,11 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let contents = temp.path().join("Conn GPUI.app/Contents");
         let exe = contents.join("MacOS/conn-app");
-        assert_eq!(bundled_panels_dir_for_exe(&exe), None, "no Resources/panels yet");
+        assert_eq!(
+            bundled_panels_dir_for_exe(&exe),
+            None,
+            "no Resources/panels yet"
+        );
         let panels = stage_bundled_api_client(&contents.join("Resources"));
         assert_eq!(bundled_panels_dir_for_exe(&exe), Some(panels));
     }
@@ -1469,11 +1473,20 @@ mod tests {
         assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
         assert_eq!(api.manifest.name, "API Client");
         assert!(!api.manifest.needs_project, "opens in projectless threads");
-        assert_eq!(api.external_url(), None, "served from the bundle, not a dev URL");
-        assert_eq!(api.root_dir.as_deref(), Some(bundled.join(API_CLIENT_ADDON_ID).as_path()));
+        assert_eq!(
+            api.external_url(),
+            None,
+            "served from the bundle, not a dev URL"
+        );
+        // The loader canonicalizes roots (macOS temp dirs sit behind `/var` -> `/private/var`).
+        let bundled_root = fs::canonicalize(bundled.join(API_CLIENT_ADDON_ID)).expect("root");
+        assert_eq!(api.root_dir.as_deref(), Some(bundled_root.as_path()));
         assert_eq!(api.entry_rel_path.as_deref(), Some("dist/index.html"));
 
-        assert_eq!(resolve_addon_id(LEGACY_API_PANEL_ID, &addons), API_CLIENT_ADDON_ID);
+        assert_eq!(
+            resolve_addon_id(LEGACY_API_PANEL_ID, &addons),
+            API_CLIENT_ADDON_ID
+        );
         let catalog = build_tool_catalog(&addons, false, Some(LEGACY_API_PANEL_ID));
         assert_eq!(catalog.len(), 1, "agents' `api` id lists the API Client");
         assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
@@ -1497,15 +1510,16 @@ mod tests {
         let addons = load_addons_with_orbit(&[]);
         assert_eq!(addons.len(), 1, "one API Client, the user's");
         assert_eq!(addons[0].manifest.name, "My API");
-        assert_eq!(addons[0].external_url().as_deref(), Some("http://127.0.0.1:5181"));
+        assert_eq!(
+            addons[0].external_url().as_deref(),
+            Some("http://127.0.0.1:5181")
+        );
 
         // An Orbit profile panel with the same id also outranks what ships in the app.
         let mut profile = gateway_panel("https://api.orbit", None);
         profile.id = API_CLIENT_ADDON_ID.to_owned();
-        let merged = merge_bundled_addons(
-            merge_addons(Vec::new(), &[profile]),
-            scan_bundled_addons(),
-        );
+        let merged =
+            merge_bundled_addons(merge_addons(Vec::new(), &[profile]), scan_bundled_addons());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].manifest.url.as_deref(), Some("https://api.orbit"));
 
@@ -1513,7 +1527,10 @@ mod tests {
         let mut legacy_api = local_panel(None, &["api.send"]);
         legacy_api.manifest.id = LEGACY_API_PANEL_ID.to_owned();
         let both = merge_bundled_addons(vec![legacy_api], scan_bundled_addons());
-        assert_eq!(resolve_addon_id(LEGACY_API_PANEL_ID, &both), LEGACY_API_PANEL_ID);
+        assert_eq!(
+            resolve_addon_id(LEGACY_API_PANEL_ID, &both),
+            LEGACY_API_PANEL_ID
+        );
     }
 
     #[test]

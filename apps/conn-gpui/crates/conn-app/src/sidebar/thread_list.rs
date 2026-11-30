@@ -345,7 +345,10 @@ pub(crate) fn render_thread_sidebar(
         .flex_1()
         .min_w_0()
         .h(px(geometry.toolbar_height_px))
-        .px(px(10.0))
+        // The icon sits over the row favicons and the placeholder starts where thread titles
+        // do: inset + border + this padding = `ROW_HORIZONTAL_INSET_PX`.
+        .pl(px(ROW_HORIZONTAL_INSET_PX - 1.0))
+        .pr(px(10.0))
         .rounded_full()
         .bg(field_bg)
         .border_1()
@@ -372,6 +375,7 @@ pub(crate) fn render_thread_sidebar(
             div().flex_1().min_w_0().child(
                 Input::new(search_input)
                     .appearance(false)
+                    .px_0()
                     .text_size(px(TITLE_FONT_SIZE_PX)),
             ),
         );

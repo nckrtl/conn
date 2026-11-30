@@ -488,7 +488,12 @@ impl ChatView {
                     .child(
                         self.ghost_button(&format!("mcp-open-{id}"), "Open sign-in page", true, cx)
                             .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))
-                            .on_click(move |_, _, cx| cx.open_url(&open_url))
+                            .on_click(move |_, _, cx| {
+                                // A hostile MCP server could hand back any scheme; open only web pages.
+                                if is_web_url(&open_url) {
+                                    cx.open_url(&open_url);
+                                }
+                            })
                             .test_support(),
                     )
                     .child(self.render_copy_button(
@@ -555,6 +560,12 @@ impl ChatView {
     }
 }
 
+/// Whether `url` is an http(s) address, the only kind the sign-in button opens.
+fn is_web_url(url: &str) -> bool {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 #[cfg(test)]
 mod tests {
     use conn_contract::{ProviderMcpSignInCompleteResult, ProviderMcpSignInStartResult};
@@ -565,6 +576,16 @@ mod tests {
     use super::super::ChatView;
     use super::McpSignInPhase;
     use crate::app::ConnApp;
+
+    #[test]
+    fn sign_in_button_opens_only_web_urls() {
+        assert!(super::is_web_url("https://auth.example.com/authorize?x=1"));
+        assert!(super::is_web_url("HTTP://localhost:1455/callback"));
+        assert!(!super::is_web_url("file:///etc/passwd"));
+        assert!(!super::is_web_url("javascript:alert(1)"));
+        assert!(!super::is_web_url("vscode://open"));
+        assert!(!super::is_web_url(""));
+    }
 
     const THREAD: &str = "thread-selected";
     const SIGNED_IN_AT: &str = "2026-11-22T10:00:10.000Z";

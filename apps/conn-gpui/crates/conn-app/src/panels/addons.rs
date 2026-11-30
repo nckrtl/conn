@@ -1542,6 +1542,14 @@ mod tests {
         assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
         assert_eq!(catalog[0].url, None);
         assert!(catalog[0].tools.iter().any(|t| t.name == "api_request"));
+        #[cfg(feature = "panel-api")]
+        assert!(
+            super::super::web_panel::WebPanelConfig::for_addon(api)
+                .bridge_config()
+                .requests_store
+                .is_some(),
+            "the bundled API Client reaches the saved requests"
+        );
     }
 
     #[test]
@@ -1572,6 +1580,15 @@ mod tests {
             merge_bundled_addons(merge_addons(Vec::new(), &[profile]), scan_bundled_addons());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].manifest.url.as_deref(), Some("https://api.orbit"));
+        // Overrides keep working but never reach the saved requests.
+        for addon in [&addons[0], &merged[0]] {
+            let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
+            assert!(
+                config.bridge_config().requests_store.is_none(),
+                "{}",
+                addon.manifest.name
+            );
+        }
 
         // A panel that already answers to `api` keeps that id for agents.
         let mut legacy_api = local_panel(None, &["api.send"]);

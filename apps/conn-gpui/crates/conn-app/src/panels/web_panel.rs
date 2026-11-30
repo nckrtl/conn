@@ -94,6 +94,8 @@ pub(crate) struct WebPanelConfig {
     pub(crate) static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
     pub(crate) capabilities: Vec<String>,
+    /// The saved-requests file, for the trusted API Client only (never from a manifest).
+    pub(crate) requests_store: Option<std::path::PathBuf>,
 }
 
 impl WebPanelConfig {
@@ -107,6 +109,7 @@ impl WebPanelConfig {
             external_url: Some(url),
             static_root: None,
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            requests_store: conn_api_client::store::default_store_path(),
         }
     }
 
@@ -127,6 +130,7 @@ impl WebPanelConfig {
             static_root,
             // Only at the panel's configured origin; a route elsewhere gets no bridge.
             capabilities: addon.bridge_capabilities(),
+            requests_store: trusted_requests_store(addon),
         }
     }
 
@@ -195,10 +199,17 @@ impl WebPanelConfig {
             None => self.capabilities.iter().cloned().collect(),
             Some(external) => self.effective_capabilities(external),
         };
+        // Saved requests never reach a remote origin.
+        let requests_store = if remote {
+            None
+        } else {
+            self.requests_store.clone()
+        };
         WebBridgeConfig {
             static_roots,
             capabilities,
             allowed_origins: self.remote_bridge_origin().into_iter().collect(),
+            requests_store,
         }
     }
 
@@ -239,6 +250,25 @@ impl WebPanelConfig {
         };
         (target_url, attach_credentials)
     }
+}
+
+/// Only the API Client that ships in the app bundle, at its configured origin, reads and writes
+/// the saved requests; user, profile and Orbit panels with the same id do not.
+fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
+    #[cfg(feature = "panel-api")]
+    if addon.bundled
+        && !addon.synced
+        && addon.manifest.id == super::addons::API_CLIENT_ADDON_ID
+        && addon
+            .bridge_capabilities()
+            .iter()
+            .any(|cap| cap == CAPABILITY_API_SEND)
+    {
+        return conn_api_client::store::default_store_path();
+    }
+    #[cfg(not(feature = "panel-api"))]
+    let _ = addon;
+    None
 }
 
 /// Active thread/project context pushed to `window.__connPanel.setContext(...)`.
@@ -535,6 +565,9 @@ impl WebPanelHost {
         } else {
             None
         };
+        if let Some(bridge) = &bridge {
+            bridge.set_requests_scope(context.project_id.as_deref());
+        }
         let bridge_url_owned = bridge.as_ref().map(WebBridge::url);
         let bridge_parts = bridge
             .as_ref()
@@ -593,6 +626,9 @@ impl WebPanelHost {
     pub(crate) fn set_context(&mut self, context: WebPanelContext, cx: &mut Context<'_, Self>) {
         if self.context == context {
             return;
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.set_requests_scope(context.project_id.as_deref());
         }
         self.context = context;
         if self.page_loaded {
@@ -952,6 +988,7 @@ mod tests {
             external_url: Some("https://example.com".to_owned()),
             static_root: None,
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            requests_store: None,
         };
         assert!(!public_cfg.needs_bridge());
         assert!(
@@ -977,6 +1014,7 @@ mod tests {
             external_url: external.map(str::to_owned),
             static_root: Some(root.clone()),
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            requests_store: None,
         };
 
         let remote = config(Some("https://orbit-panel.test")).bridge_config();
@@ -1035,6 +1073,7 @@ mod tests {
                 external_url: Some("http://127.0.0.1:5173".to_owned()),
                 static_root: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+                requests_store: None,
             }
             .remote_bridge_origin(),
             None
@@ -1079,6 +1118,7 @@ mod tests {
             external_url: Some("http://127.0.0.1:5181".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
+            requests_store: None,
         };
         assert!(loopback_dev.needs_bridge());
         let (dev_url, dev_attach) =
@@ -1093,6 +1133,7 @@ mod tests {
             external_url: Some("http://127.0.0.1:5182".to_owned()),
             static_root: None,
             capabilities: Vec::new(),
+            requests_store: None,
         };
         assert!(!loopback_no_caps.needs_bridge());
         let (no_caps_url, no_caps_attach) =

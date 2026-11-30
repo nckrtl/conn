@@ -8,6 +8,9 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +68,12 @@ pub struct ApiRequestDraft {
     pub url: String,
     pub headers: Vec<ApiHeaderRow>,
     pub body: String,
+    /// The web API Client's body mode (`json`, `raw`, `form`, `none`); the native panel keeps it.
+    #[serde(default, rename = "bodyMode", skip_serializing_if = "Option::is_none")]
+    pub body_mode: Option<String>,
+    /// The web API Client's query rows, disabled ones included (the URL holds only enabled ones).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Vec<ApiHeaderRow>>,
 }
 
 impl ApiRequestDraft {
@@ -84,6 +93,8 @@ impl ApiRequestDraft {
                 ApiHeaderRow::new("X-Toolbar", "1"),
             ],
             body: String::new(),
+            body_mode: None,
+            params: None,
         }
     }
 
@@ -368,6 +379,59 @@ impl ApiRequestStore {
     }
 }
 
+/// Where the desktop app keeps every project's saved requests.
+pub fn default_store_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/conn-gpui/api-requests.json"))
+}
+
+/// Serializes read-modify-write of the store file between the native panel and the web bridge.
+static STORE_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_store_file(path: &Path) -> io::Result<Option<ApiRequestStore>> {
+    match std::fs::read_to_string(path) {
+        Ok(json) => ApiRequestStore::from_persisted_json(&json)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads the whole store file; a missing or unreadable file reads as empty.
+pub fn load_store_file(path: &Path) -> ApiRequestStore {
+    let _guard = STORE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    read_store_file(path).ok().flatten().unwrap_or_default()
+}
+
+/// One project's saved requests from the store file.
+pub fn read_project_from_file(path: &Path, project_key: &str) -> Option<ApiProjectRequests> {
+    load_store_file(path).by_project_key.remove(project_key)
+}
+
+/// Replaces only `project_key`'s requests in the store file, so one writer never clobbers
+/// another project's (or another surface's) requests. An unparsable file is left alone.
+pub fn write_project_to_file(
+    path: &Path,
+    project_key: &str,
+    project: ApiProjectRequests,
+) -> io::Result<()> {
+    let _guard = STORE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut store = read_store_file(path)?.unwrap_or_default();
+    store.by_project_key.insert(project_key.to_owned(), project);
+    let json = store.to_persisted_json().map_err(io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +672,37 @@ mod tests {
             "base 36"
         );
         assert_ne!(new_row_id(), new_row_id(), "unique");
+    }
+
+    #[test]
+    fn writes_one_project_without_touching_the_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested/api-requests.json");
+        assert!(
+            read_project_from_file(&path, "a").is_none(),
+            "missing file reads empty"
+        );
+        let mut store = ApiRequestStore::default();
+        store.ensure_request("a", Some("https://a.test"));
+        store.ensure_request("b", Some("https://b.test"));
+        let b = store.project("b").cloned().expect("b");
+        let mut a = store.project("a").cloned().expect("a");
+        write_project_to_file(&path, "a", a.clone()).expect("write a");
+        write_project_to_file(&path, "b", b.clone()).expect("write b");
+        a.requests[0].url = "https://a.test/edited".to_owned();
+        a.requests[0].body_mode = Some("form".to_owned());
+        let mut off = ApiHeaderRow::new("page", "2");
+        off.enabled = false;
+        a.requests[0].params = Some(vec![off]);
+        write_project_to_file(&path, "a", a.clone()).expect("rewrite a");
+        assert_eq!(read_project_from_file(&path, "a"), Some(a), "a edited");
+        assert_eq!(read_project_from_file(&path, "b"), Some(b), "b kept");
+
+        std::fs::write(&path, "not json").expect("corrupt");
+        assert!(
+            write_project_to_file(&path, "a", ApiProjectRequests::default()).is_err(),
+            "an unparsable file is not overwritten"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "not json");
     }
 }

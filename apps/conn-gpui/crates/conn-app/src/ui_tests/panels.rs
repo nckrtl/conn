@@ -2370,4 +2370,26 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
         local_resp.addon_result.as_ref().unwrap()["syncedToProfile"],
         false
     );
+
+    // 8. A later profile update keeps that local route.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(
+                make_fetch(3, Some("https://other-feat.orbit-panel.test")),
+                cx,
+            );
+        });
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let addons = app.read(cx).right_panel_for_test().read(cx).addons_arc();
+        let orbit = addons
+            .iter()
+            .find(|a| a.manifest.id == "orbit")
+            .expect("orbit addon");
+        assert_eq!(
+            orbit.external_url().as_deref(),
+            Some("http://localhost:5174")
+        );
+    });
 }

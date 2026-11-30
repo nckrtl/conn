@@ -253,8 +253,16 @@ impl ConnApp {
                     .set_orbit_profile_channel(profile_channel, cx);
                 self.sync_linked_environments(cx);
                 if effects.panels_changed {
+                    // The profile now holds synced panels' routes; a local panel keeps its own.
                     for panel in &self.orbit.profile_panels {
-                        self.panel_route_overrides.remove(&panel.id);
+                        let synced = self
+                            .panel_addons
+                            .iter()
+                            .find(|addon| addon.manifest.id == panel.id)
+                            .is_none_or(|addon| addon.synced);
+                        if synced {
+                            self.panel_route_overrides.remove(&panel.id);
+                        }
                     }
                     self.reload_panel_addons(cx);
                 }

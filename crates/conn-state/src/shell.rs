@@ -1045,42 +1045,6 @@ impl ShellState {
         self.requests = requests;
     }
 
-    /// Every thread [`Self::every_thread`] yields, with the merged-in environment that supplied
-    /// that row (`None`: this shell's own). Two environments' older pages can hold the same id;
-    /// each row keeps its own.
-    pub fn every_thread_with_environment(
-        &self,
-    ) -> impl Iterator<Item = (&ThreadShell, Option<&str>)> {
-        self.threads
-            .iter()
-            .chain(self.archived_threads.iter())
-            .map(|t| (t, self.merged_environment_of(&t.id)))
-            .chain(self.older.threads.iter().map(|t| (t, None)))
-            .chain(self.foreign.iter().flat_map(|foreign| {
-                foreign
-                    .loaded
-                    .iter()
-                    .map(|t| (t, Some(foreign.environment_id.as_str())))
-            }))
-    }
-
-    /// Whether `environment` (`None`: this shell's own) supplied a row with id `thread_id`.
-    #[must_use]
-    pub fn holds_in(&self, thread_id: &str, environment: Option<&str>) -> bool {
-        self.every_thread_with_environment()
-            .any(|(thread, env)| thread.id == thread_id && env == environment)
-    }
-
-    /// The merged-in environment `thread_id` came from, older settled pages included; `None`
-    /// for this shell's own threads and ids no merge added.
-    #[must_use]
-    pub fn merged_environment_of(&self, thread_id: &str) -> Option<&str> {
-        self.foreign_of
-            .get(thread_id)
-            .and_then(|&index| self.foreign.get(index))
-            .map(|foreign| foreign.environment_id.as_str())
-    }
-
     /// The environment `thread_id` came from, when a merge named it.
     fn environment_of(&self, thread_id: &str) -> Option<&str> {
         match self.foreign_of.get(thread_id) {

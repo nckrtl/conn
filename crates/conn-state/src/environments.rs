@@ -1119,12 +1119,6 @@ mod tests {
         let lineage = crate::thread_details::thread_lineage(&primary, &parent, None, 0);
         let keys: Vec<&str> = lineage.previous.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, ["task"]);
-        assert_eq!(
-            lineage.previous[0].environment_id.as_deref(),
-            Some("mini"),
-            "it opens on the environment that paged it in"
-        );
-        assert_eq!(primary.merged_environment_of("task"), Some("mini"));
     }
 
     #[test]
@@ -2063,48 +2057,5 @@ mod tests {
         let shell = linked.merged("a", "a", &primary).shell;
         assert_eq!(shell.listed_ancestor("task"), Some("task"));
         assert!(shell.child_approval_threads("parent").is_empty());
-    }
-    #[test]
-    fn two_environments_paging_in_one_id_keep_their_own_rows() {
-        let mut primary = ShellState::default();
-        primary.apply(snapshot(
-            vec![],
-            vec![thread_json("parent", "p", |_| {})],
-            vec![],
-        ));
-        let mut linked = LinkedShells::default();
-        for env in ["mini", "other"] {
-            linked.ensure(env, env);
-            linked.apply(
-                env,
-                older_snapshot(
-                    vec![],
-                    vec![],
-                    "2026-11-12T00:00:00.000Z",
-                    json!([{ "projectId": "p", "count": 1 }]),
-                ),
-            );
-            let req = linked.next_older_page(env, 0, 5).unwrap();
-            linked.older_page_started(env, &req);
-            let page: OlderSettledPage = from_json(json!({"snapshotSequence": 5,
-                "threads":[thread_json("task", "p", |t| {
-                    settled("2026-11-09T09:00:00.000Z")(t);
-                    t["title"] = json!(env);
-                    if env == "mini" {
-                        t["delegatedFrom"] = json!({"environmentId":"nick","threadId":"parent","title":"P"});
-                    }
-                })], "counts": []})).unwrap();
-            linked.apply_older_page(env, &req, page);
-        }
-        linked.merge_into("nick", "nick", &mut primary, &Origins::default());
-        let parent = primary.find_thread("parent").unwrap();
-        let lineage = crate::thread_details::thread_lineage(&primary, parent, None, 0);
-        let row = &lineage.previous[0];
-        assert_eq!(row.title, "mini");
-        assert_eq!(
-            row.environment_id.as_deref(),
-            Some("mini"),
-            "owner of mini's visible row"
-        );
     }
 }

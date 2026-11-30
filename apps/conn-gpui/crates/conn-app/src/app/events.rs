@@ -323,9 +323,11 @@ impl ConnApp {
         }
         self.save_primary_shell(false);
         if self.shell.synchronized
-            && self.layout.selected_thread_id.as_deref().is_some_and(|id| {
-                self.shell.find_thread(id).is_none() && !self.opened_child_served(id)
-            })
+            && self
+                .layout
+                .selected_thread_id
+                .as_deref()
+                .is_some_and(|id| self.shell.find_thread(id).is_none())
         {
             self.layout.selected_thread_id = None;
         }

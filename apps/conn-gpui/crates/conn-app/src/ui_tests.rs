@@ -1002,28 +1002,3 @@ fn settle_timeline(cx: &mut TestAppContext, window: AnyWindowHandle) {
         cx.run_until_parked();
     }
 }
-
-mod subagent_open;
-
-/// Connects linked environment `mini` to a loopback server and waits until it is up. Returns the
-/// ids of the threads the app subscribes to there.
-pub(crate) fn connect_mini(
-    cx: &mut TestAppContext,
-    app: &Entity<ConnApp>,
-) -> std::sync::mpsc::Receiver<String> {
-    cx.executor().allow_parking();
-    let (server, rx) = hover_prefetch::thread_subscribe_server();
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.connect_linked_for_test("mini", server.config, cx);
-        });
-    });
-    for _ in 0..250 {
-        cx.run_until_parked();
-        if cx.read(|cx| app.read(cx).linked_connected_for_test("mini")) {
-            return rx;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    panic!("mini did not connect");
-}

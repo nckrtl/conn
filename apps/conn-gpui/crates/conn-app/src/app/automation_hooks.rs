@@ -81,23 +81,7 @@ impl ConnApp {
             })
         });
         let chat_metrics = self.chat.read(cx).timeline_metrics();
-        // Sidebar rows (not archived) under #540's rule, which listed every top-level thread, and
-        // now, with delegated tasks under their listed parent.
-        let shown = |t: &&conn_state::ThreadShell| {
-            t.deleted_at.is_none() && t.archived_at.as_deref().is_none_or(str::is_empty)
-        };
-        let top_level =
-            |t: &&conn_state::ThreadShell| shown(t) && conn_state::is_listed_lineage(&t.lineage);
-        let rows = serde_json::json!({
-            "activeBefore": self.shell.threads.iter().filter(top_level)
-                .filter(|t| !conn_state::ShellState::is_settled(t)).count(),
-            "activeAfter": self.shell.top_level_active_threads().filter(shown).count(),
-            "settledBefore": self.shell.every_thread().filter(top_level)
-                .filter(|t| conn_state::ShellState::is_settled(t)).count(),
-            "settledAfter": self.shell.all_settled_threads().into_iter().filter(shown).count(),
-        });
         serde_json::json!({
-            "rows": rows,
             "theme": self.theme_id(),
             "live": self.connection().is_some(),
             "serverUrl": self.server_url,

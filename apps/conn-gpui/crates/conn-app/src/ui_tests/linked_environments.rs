@@ -87,7 +87,6 @@ fn threads_of_a_linked_environment_are_listed_and_name_their_environment_in_the_
 #[gpui_kit::test]
 fn remote_child_opens_from_its_parent_card_without_a_sidebar_row(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
-    let _subscriptions = connect_mini(cx, &app);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             let mut shell = kitchen_sink_shell();

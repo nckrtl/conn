@@ -30,7 +30,6 @@ impl ChatView {
         self.thread_title = title;
 
         let Some(thread) = thread else {
-            self.unconnected_server = None;
             self.synced_revision = None;
             self.has_thread = false;
             self.thread_id = None;
@@ -69,10 +68,6 @@ impl ChatView {
         };
 
         let switched_thread = self.thread_id.as_deref() != Some(thread.thread_id.as_str());
-        // A server's "isn't connected" notice covers the thread it was asked over only.
-        if switched_thread {
-            self.unconnected_server = None;
-        }
         if switched_thread {
             self.anchored_prompt = None;
             self.pending_prompt = None;

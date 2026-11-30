@@ -211,7 +211,6 @@ fn rows_carry_environment_model_status_and_elapsed(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_click_on_the_remote_row_opens_its_thread_on_its_environment(cx: &mut TestAppContext) {
     let (window, app) = mount(cx, true, true);
-    let _subscriptions = connect_mini(cx, &app);
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
     click_row(
         cx,
@@ -267,12 +266,10 @@ fn a_delegated_child_the_shell_does_not_link_to_its_parent_is_still_listed(
 }
 
 /// A task delegated to a linked environment that the parent's loaded timeline no longer lists
-/// still shows under its Subagents, from the linked shell, and opens there; the thread list
-/// leaves it out.
+/// is no thread-list row, and still shows under its parent's Subagents, from the linked shell.
 #[gpui_kit::test]
 fn a_linked_delegated_task_beyond_the_timeline_is_a_subagent_not_a_row(cx: &mut TestAppContext) {
     let (window, app) = mount(cx, false, false);
-    let _subscriptions = connect_mini(cx, &app);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             let mut mini = linked_mini_shell("/work/mini", "Mini diagnostics");
@@ -293,65 +290,9 @@ fn a_linked_delegated_task_beyond_the_timeline_is_a_subagent_not_a_row(cx: &mut 
     );
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
     click_row(cx, window, "Previous agents", MouseButton::Left);
-    click_row(
-        cx,
-        window,
-        "Open thread Mini diagnostics",
-        MouseButton::Left,
-    );
-    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-mini"));
-    assert_eq!(
-        cx.read(|cx| app.read(cx).thread_environment_for_test("thread-mini")),
-        Some("mini".to_owned())
-    );
-}
-
-/// A settled task `mini` paged in under Previous opens on `mini`, not on the primary server: its
-/// row carries the environment that supplied it, and so does the thread lookup.
-#[gpui_kit::test]
-fn a_paged_in_delegated_task_opens_on_the_environment_that_paged_it_in(cx: &mut TestAppContext) {
-    let (window, app) = mount(cx, false, false);
-    let _subscriptions = connect_mini(cx, &app);
-    let base = linked_mini_shell("/work/mini", "Mini diagnostics");
-    let mut task = base.threads[0].clone();
-    task.id = "thread-old-task".to_owned();
-    task.title = "Old mini task".to_owned();
-    task.settled_at = Some("2026-11-09T09:00:00.000Z".to_owned());
-    task.delegated_from = Some(
-        from_json(json!({"environmentId": "agent", "threadId": PARENT, "title": "Parent"}))
-            .unwrap(),
-    );
-    let mut mini = ShellState::default();
-    mini.apply(
-        from_json(json!({"kind": "snapshot", "snapshot": {
-            "schemaVersion": 1, "snapshotSequence": 5,
-            "projects": [serde_json::to_value(&base.projects[0]).unwrap()],
-            "threads": [], "archivedThreads": [],
-            "olderSettled": {"before": "2026-11-12T00:00:00.000Z", "asOfSequence": 5,
-                "counts": [{"projectId": "proj-mini", "count": 1}]}
-        }}))
-        .unwrap(),
-    );
-    let request = mini.next_older_page(0, 5).expect("a page to read");
-    mini.older_page_started(&request);
-    mini.apply_older_page(
-        &request,
-        from_json(json!({"snapshotSequence": 5, "counts": [],
-            "threads": [serde_json::to_value(&task).unwrap()]}))
-        .unwrap(),
-    );
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.add_linked_shell_for_test("mini", "nick", mini, cx);
-        });
-    });
-    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
-    click_row(cx, window, "Previous agents", MouseButton::Left);
-    click_row(cx, window, "Open thread Old mini task", MouseButton::Left);
-    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-old-task"));
-    assert_eq!(
-        cx.read(|cx| app.read(cx).thread_environment_for_test("thread-old-task")),
-        Some("mini".to_owned())
+    assert!(
+        labels(cx, window).contains(&"Open thread Mini diagnostics".to_owned()),
+        "listed under the parent's Subagents"
     );
 }
 

@@ -1584,7 +1584,7 @@ fn agent_row(
         .hover(move |s| s.bg(highlight))
         .on_click(cx.listener(move |app, _, _, cx| match &environment_id {
             Some(environment) => app.open_remote_child(environment, &thread_id, cx),
-            None => app.open_local_child(&thread_id, cx),
+            None => app.select_thread(thread_id.clone(), cx),
         }))
         .test_support()
         .into_any_element()

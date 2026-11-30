@@ -15,7 +15,7 @@ use crate::live::RT;
 use crate::sidebar::hover_card_state::OPEN_DELAY;
 
 /// A loopback server that reports the thread id of every `subscribeThread` request it hears.
-pub(super) fn thread_subscribe_server() -> (
+fn thread_subscribe_server() -> (
     crate::live::StartupServer,
     std::sync::mpsc::Receiver<String>,
 ) {

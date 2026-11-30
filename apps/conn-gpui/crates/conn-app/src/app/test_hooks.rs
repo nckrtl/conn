@@ -296,10 +296,3 @@ impl ConnApp {
         cx.notify();
     }
 }
-
-impl ConnApp {
-    /// The server an "isn't connected" notice names, if one shows.
-    pub(crate) fn unconnected_notice_for_test(&self, cx: &gpui_kit::App) -> Option<String> {
-        self.chat.read(cx).unconnected_notice().map(str::to_owned)
-    }
-}

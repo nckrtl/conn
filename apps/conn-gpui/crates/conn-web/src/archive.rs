@@ -128,7 +128,8 @@ impl Layout {
     /// `~/Library/Application Support/conn-gpui/cef`.
     pub(crate) fn default_root() -> Result<PathBuf, WebError> {
         if let Some(dir) = std::env::var_os(CEF_DIR_ENV).filter(|d| !d.is_empty()) {
-            return Ok(PathBuf::from(dir));
+            // CEF rejects relative paths, and the helpers' framework link must be absolute.
+            return Ok(std::path::absolute(dir)?);
         }
         let home = std::env::var_os("HOME")
             .filter(|d| !d.is_empty())
@@ -467,8 +468,13 @@ pub(crate) fn make_helpers(
             return Err(err);
         }
     };
-    if let Err(err) = std::fs::rename(&partial, &dir) {
-        // Another process of this same build finished first.
+    let mut renamed = std::fs::rename(&partial, &dir);
+    if renamed.is_err() && !claim_complete(&dir) && retire(&root, &dir, &key) {
+        // The folder there had lost files and nobody was using it.
+        renamed = std::fs::rename(&partial, &dir);
+    }
+    if let Err(err) = renamed {
+        // Another process of this same build finished first, or the folder is in use.
         drop(lock);
         let _ = std::fs::remove_dir_all(&partial);
         if !claim_complete(&dir) {
@@ -552,23 +558,29 @@ fn prune_helpers(root: &Path, keep: &str) {
             let _ = std::fs::remove_dir_all(&path);
             continue;
         }
-        // A folder without a lock file is still being set up.
-        let Ok(file) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(path.join(IN_USE))
-        else {
-            continue;
-        };
-        if file.try_lock().is_err() {
-            continue;
-        }
-        let trash = root.join(format!(".trash.{}.{name}", std::process::id()));
-        let moved = std::fs::rename(&path, &trash).is_ok();
-        drop(file);
-        if moved {
-            let _ = std::fs::remove_dir_all(&trash);
-        }
+        retire(root, &path, &name);
     }
+}
+
+/// Deletes the helper folder at `path` when no process holds it. A folder without a lock file
+/// is still being set up and is left alone.
+fn retire(root: &Path, path: &Path, name: &str) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path.join(IN_USE))
+    else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    let trash = root.join(format!(".trash.{}.{name}", std::process::id()));
+    let moved = std::fs::rename(path, &trash).is_ok();
+    drop(file);
+    if moved {
+        let _ = std::fs::remove_dir_all(&trash);
+    }
+    moved
 }
 
 /// Writes the runtime bundle into `dir`: its `Info.plist`, a link to the shared CEF framework,

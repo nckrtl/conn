@@ -341,6 +341,11 @@ impl ChatView {
         }
     }
 
+    /// The thread's folder on its server, if it has one.
+    pub(crate) fn workspace_root(&self) -> Option<&str> {
+        self.workspace_root.as_deref()
+    }
+
     /// The editor the `Open in` card picked; `None` lets the file menu use the first installed.
     pub(crate) fn set_preferred_editor(
         &mut self,
@@ -474,6 +479,7 @@ impl ChatView {
         self._typing_guard_idle = None;
         self.user_input_cards.clear();
         self.secret_forms.clear();
+        self.mcp_sign_in_cards.clear();
         self.changed_files_expanded.clear();
         self.changed_files_dir_overrides.clear();
         self.fetched_details.clear();

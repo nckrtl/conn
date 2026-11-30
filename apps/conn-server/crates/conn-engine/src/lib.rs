@@ -373,6 +373,16 @@ pub struct WorktreeRequest {
     pub missing_base: conn_vcs::setup::MissingBase,
 }
 
+/// A thread with an active run ([`Engine::working_threads`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingThread {
+    pub id: String,
+    pub title: String,
+    pub project_id: String,
+    /// `None` for a thread in its project's own checkout.
+    pub worktree_path: Option<String>,
+}
+
 /// A thread's worktree as a terminal needs it (`getThreadShell` in T3's
 /// `prepareTerminalLaunch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,6 +563,19 @@ pub trait Engine: Send + Sync {
         ))))
     }
 
+    /// [`Engine::dispatch`] for a `message.dispatch` that a caller limited to `limit`
+    /// (`{runtimeMode, interactionMode}`, T3 `DispatchModeLimit`). The check runs in the
+    /// command's write, so a user who raised the thread's modes meanwhile wins. Refused, with
+    /// `code` `runtime_mode_escalation_denied` or `interaction_mode_escalation_denied`, when the
+    /// thread runs above it. Resolves with the sequence of the last event.
+    fn dispatch_within_modes(
+        &self,
+        _command: Command,
+        _limit: Value,
+    ) -> BoxFuture<'_, Result<u64, EngineError<Value>>> {
+        unsupported("a dispatch with a mode limit")
+    }
+
     /// Whether a thread with this ID was ever deleted, so its ID may carry an earlier
     /// thread's rows. An engine that cannot tell answers `true`.
     fn thread_ever_deleted(&self, _thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
@@ -629,6 +652,12 @@ pub trait Engine: Send + Sync {
         _thread_id: &str,
     ) -> BoxFuture<'_, Result<Option<ThreadWorktree>, String>> {
         Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Live and archived threads with an active run (`activityRunStatus` set). An engine
+    /// without them answers none.
+    fn working_threads(&self) -> BoxFuture<'_, Result<Vec<WorkingThread>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     /// Holds the workspace lock that turn preparation and checkpoint capture take for the

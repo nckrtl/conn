@@ -218,6 +218,7 @@ impl Fixture {
                 scripts,
                 origin: Some("https://orbit-panel.test".to_owned()),
                 name: "the Orbit (panel) tab".to_owned(),
+                private_params: crate::panels::web_panel::bridge_url_params(),
             },
         }
     }
@@ -450,7 +451,7 @@ async fn a_web_panel_registers_under_its_own_id_and_releases_on_close() {
     eventually("its stream to end", || fx.server.live_streams() == 1).await;
 }
 
-/// A panel with Orbit Gateway access refuses agent scripts, and no panel navigates off its
+/// A panel whose bridge grants a capability refuses agent scripts, and no panel navigates off its
 /// origin. Both answer at once, without making the panel's page.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_panel_refuses_scripts_and_off_origin_navigation() {
@@ -500,6 +501,125 @@ async fn a_gateway_panel_refuses_scripts_and_off_origin_navigation() {
         .await;
     let id = panel_tab_id(&PanelOwner::new("env", "thread-a"), "orbit");
     assert!(matches!(fx.ui.try_recv(), Ok(UiRequest::Materialize(tab)) if tab == id));
+}
+
+/// The reason a refused answer gives the agent.
+fn refusal_reason(response: &PreviewAutomationResponse) -> String {
+    assert!(!response.ok, "{response:?}");
+    response
+        .error
+        .as_ref()
+        .and_then(|error| error.detail.clone().flatten())
+        .and_then(|detail| detail["reason"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// One panel page serves every thread that holds the panel. While it shows thread B, thread A's
+/// agent is refused everything, a status read included, and no page is made for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_refuses_agents_of_a_thread_it_is_not_showing() {
+    let mut fx = Fixture::new();
+    let panel = Fixture::panel("thread-a", "orbit", "https://orbit-panel.test/", true);
+    let mine = panel.id;
+    let theirs = panel_tab_id(&PanelOwner::new("env", "thread-b"), "orbit");
+    fx.host.sync(vec![fx.env(true)], vec![panel]);
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+    let (serving, gate) = watch::channel(Some(theirs));
+    fx.host
+        .handles()
+        .get_or_create(mine)
+        .set_panel_gate(Some(gate));
+
+    for operation in [
+        PreviewAutomationOperation::Snapshot,
+        PreviewAutomationOperation::Status,
+        PreviewAutomationOperation::Click,
+    ] {
+        let answer = fx.ask(operation, json!({})).await;
+        assert_eq!(
+            refusal_reason(&answer),
+            PANEL_ON_ANOTHER_THREAD,
+            "{operation:?}"
+        );
+    }
+    assert!(fx.ui.try_recv().is_err(), "a refusal makes no page");
+
+    // Once the user opens thread A, its agent gets the page.
+    serving.send_replace(Some(mine));
+    let _ = fx
+        .ask(PreviewAutomationOperation::Snapshot, json!({}))
+        .await;
+    assert!(matches!(fx.ui.try_recv(), Ok(UiRequest::Materialize(tab)) if tab == mine));
+}
+
+/// A loopback panel's address carries its bridge credentials; no answer does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panels_answers_never_carry_its_bridge_credentials() {
+    let mut fx = Fixture::new();
+    let mut panel = Fixture::panel(
+        "thread-a",
+        "api-addon",
+        "http://127.0.0.1:5000/panels/api-addon/dist/index.html?bridge=http%3A%2F%2F127.0.0.1%3A5000&token=secret&view=history",
+        false,
+    );
+    panel.policy.origin = Some("http://127.0.0.1:5000".to_owned());
+    fx.host.sync(vec![fx.env(true)], vec![panel]);
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+
+    let status = fx.ask(PreviewAutomationOperation::Status, json!({})).await;
+    let result = status.result.clone().flatten().expect("a status");
+    assert_eq!(
+        result["url"],
+        "http://127.0.0.1:5000/panels/api-addon/dist/index.html?view=history"
+    );
+    let text = serde_json::to_string(&status).unwrap();
+    assert!(
+        !text.contains("secret") && !text.contains("bridge="),
+        "{text}"
+    );
+}
+
+/// The gate holds for the whole operation: a thread switch mid-run drops the run.
+#[tokio::test]
+async fn a_panel_operation_runs_only_while_the_page_shows_its_thread() {
+    let (mine, theirs) = (PANEL_TAB_BIT | 1, PANEL_TAB_BIT | 2);
+    assert_eq!(
+        while_serving(None, mine, async { 1 }).await,
+        None,
+        "no page yet"
+    );
+    let (serving, gate) = watch::channel(Some(theirs));
+    assert_eq!(
+        while_serving(Some(gate.clone()), mine, async { 1 }).await,
+        None
+    );
+    serving.send_replace(Some(mine));
+    assert_eq!(
+        while_serving(Some(gate.clone()), mine, async { 1 }).await,
+        Some(1)
+    );
+
+    // The user switches threads while the run waits on the page.
+    let (release, page) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(while_serving(Some(gate.clone()), mine, async move {
+        let _ = page.await;
+        1
+    }));
+    tokio::task::yield_now().await;
+    serving.send_replace(Some(theirs));
+    assert_eq!(run.await.unwrap(), None);
+    drop(release);
+
+    // The panel goes away mid-run.
+    serving.send_replace(Some(mine));
+    let run = tokio::spawn(while_serving(
+        Some(gate),
+        mine,
+        std::future::pending::<i32>(),
+    ));
+    tokio::task::yield_now().await;
+    drop(serving);
+    assert_eq!(run.await.unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

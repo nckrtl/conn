@@ -80,6 +80,9 @@ pub(crate) enum SurfaceEvent {
     /// The reader pressed a mouse button or key in the surface. Owners use it to allow
     /// actions that need a recent user gesture, such as opening a link.
     UserInput,
+    /// A surface held to one origin asked to show a link in a browser tab: a user's click off
+    /// that origin, or a new-tab link.
+    OpenTab(conn_web::NewTabRequest),
 }
 
 pub(crate) struct IsolatedSurface {
@@ -108,6 +111,8 @@ pub(crate) struct IsolatedSurface {
     visible: Rc<Cell<bool>>,
     /// Make the page even while hidden, so an agent can drive it.
     view_while_hidden: Rc<Cell<bool>>,
+    /// The only origin the page's main frame may load (a web panel's); `None` leaves it open.
+    navigation_origin: Rc<RefCell<Option<String>>>,
     phase: SurfacePhase,
     polling_runtime: bool,
     wake_task: Option<Task<()>>,
@@ -221,6 +226,7 @@ impl IsolatedSurface {
             creating_view: Rc::new(Cell::new(false)),
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
+            navigation_origin: Rc::new(RefCell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -277,6 +283,7 @@ impl IsolatedSurface {
             creating_view: Rc::new(Cell::new(false)),
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
+            navigation_origin: Rc::new(RefCell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -321,6 +328,15 @@ impl IsolatedSurface {
     #[must_use]
     pub(crate) fn control(&self) -> Option<conn_web::PageControl> {
         self.view.borrow().as_ref().and_then(BrowserView::control)
+    }
+
+    /// Holds the page's main frame to `origin`: Chromium cancels every navigation and redirect
+    /// off it before it commits, and a user's click there becomes [`SurfaceEvent::OpenTab`].
+    pub(crate) fn set_navigation_origin(&mut self, origin: Option<String>) {
+        if let Some(view) = self.view.borrow().as_ref() {
+            view.set_navigation_origin(origin.clone());
+        }
+        *self.navigation_origin.borrow_mut() = origin;
     }
 
     /// Makes the page while the surface is hidden, at `bounds` until it is laid out, so an
@@ -503,6 +519,7 @@ impl IsolatedSurface {
         let visible = self.visible.clone();
         let view_while_hidden = self.view_while_hidden.clone();
         let applied_hidden = self.applied_hidden.clone();
+        let navigation_origin = self.navigation_origin.clone();
         let entity = cx.entity().downgrade();
 
         // Defer BrowserView creation until after GPUI finishes the current frame.
@@ -541,6 +558,15 @@ impl IsolatedSurface {
                         }
                         true
                     });
+                    // Read now, not when the view was asked for: the owner may set it after.
+                    let navigation_origin = navigation_origin.borrow().clone();
+                    if navigation_origin.is_some() {
+                        let tab_tx = event_tx.clone();
+                        browser_view.on_open_tab(move |request| {
+                            let _ = tab_tx.try_send(SurfaceEvent::OpenTab(request));
+                        });
+                        browser_view.set_navigation_origin(navigation_origin);
+                    }
                     browser_view.on_load_end(move |url, _status| {
                         let _ = event_tx.try_send(SurfaceEvent::PageLoaded {
                             url: url.to_owned(),

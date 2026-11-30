@@ -14,6 +14,7 @@ mod spec;
 pub use cdp::{Cdp, CdpFuture, EventListener, Subscription};
 pub use runner::{
     DesktopTabRunner, DialogInfo, FileChooserInfo, OperationError, PagePolicy, PageTarget,
+    strip_query_params,
 };
 
 /// A page operation failed.

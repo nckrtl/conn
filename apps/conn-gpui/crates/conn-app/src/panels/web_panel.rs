@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_preview_driver::PagePolicy;
+use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled,
@@ -493,29 +494,22 @@ const HIDDEN_PAGE_BOUNDS: conn_web::Rect = conn_web::Rect {
     height: 700.0,
 };
 
+/// The query parameters that carry a loopback panel's bridge credentials in its address.
+pub(crate) const BRIDGE_URL_PARAMS: [&str; 2] = ["bridge", "token"];
+
+/// [`BRIDGE_URL_PARAMS`] as the preview policy's private parameters, which the preview host
+/// cuts from every answer a panel tab gives.
+pub(crate) fn bridge_url_params() -> Vec<String> {
+    BRIDGE_URL_PARAMS
+        .iter()
+        .map(|&key| key.to_owned())
+        .collect()
+}
+
 /// `raw` without the bridge credentials a loopback panel's address carries, so they never reach
-/// the server or an agent through the tab's reported address.
+/// the server or an agent through the tab's reported address. The same cut as every answer's.
 fn public_panel_url(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw) else {
-        return raw.to_owned();
-    };
-    if !url
-        .query_pairs()
-        .any(|(key, _)| key == "bridge" || key == "token")
-    {
-        return raw.to_owned();
-    }
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(key, _)| key != "bridge" && key != "token")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(kept);
-    }
-    url.into()
+    conn_preview_driver::strip_query_params(raw, &bridge_url_params())
 }
 
 /// What a web panel tells its owner.
@@ -523,6 +517,9 @@ fn public_panel_url(raw: &str) -> String {
 pub(crate) enum WebPanelEvent {
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
+    /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
+    /// tab, and the panel stays where it is.
+    OpenTab { url: String, background: bool },
 }
 
 struct PendingToolCall {
@@ -556,14 +553,19 @@ pub(crate) struct WebPanelHost {
     preview_handles: Vec<Arc<BrowserHandle>>,
     /// Whether the page's control went to the handles since the page was made.
     control_attached: bool,
+    /// The desktop tab whose thread the shared page shows now. Agents of other threads holding
+    /// this panel are refused while it shows someone else's.
+    serving: tokio::sync::watch::Sender<Option<BrowserTabId>>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
+        self.serving.send_replace(None);
         for handle in &self.preview_handles {
             handle.set_control(None);
+            handle.set_panel_gate(None);
         }
     }
 }
@@ -610,6 +612,7 @@ impl WebPanelHost {
         let label = config.label;
         let preview_title = format!("{label} (panel)");
         let surface_url = target_url.clone();
+        let surface_url_origin = target_url.clone();
         let surface = cx.new(|cx| {
             let mut surface = IsolatedSurface::new_url(
                 surface_url,
@@ -620,10 +623,12 @@ impl WebPanelHost {
                 cx,
             );
             surface.set_annotator_surface(annotator_id, label);
+            // The panel never leaves the origin it was made with, whatever it clicks or follows.
+            surface.set_navigation_origin(super::addons::origin_of_url(&surface_url_origin));
             surface
         });
-        let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
-            if let SurfaceEvent::PageLoaded { url } = event {
+        let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| match event {
+            SurfaceEvent::PageLoaded { url } => {
                 this.page_loaded = true;
                 this.loaded_url = Some(url.clone());
                 this.push_bridge(url, cx);
@@ -633,6 +638,11 @@ impl WebPanelHost {
                 this.sync_preview_handles(cx);
                 cx.emit(WebPanelEvent::PageChanged);
             }
+            SurfaceEvent::OpenTab(request) => cx.emit(WebPanelEvent::OpenTab {
+                url: request.url.clone(),
+                background: request.background,
+            }),
+            SurfaceEvent::Message(_) | SurfaceEvent::UserInput => {}
         });
 
         Self {
@@ -651,7 +661,18 @@ impl WebPanelHost {
             preview_title,
             preview_handles: Vec::new(),
             control_attached: false,
+            serving: tokio::sync::watch::Sender::new(None),
         }
+    }
+
+    /// Records whose thread the shared page shows now: `tab` is that thread's desktop tab for
+    /// this panel, `None` for no thread (a draft).
+    pub(crate) fn set_serving_tab(&self, tab: Option<BrowserTabId>) {
+        self.serving.send_if_modified(|held| {
+            let changed = *held != tab;
+            *held = tab;
+            changed
+        });
     }
 
     /// The title of this panel's desktop tabs, which tells agents it is a panel.
@@ -686,10 +707,13 @@ impl WebPanelHost {
         for old in &self.preview_handles {
             if !handles.iter().any(|handle| Arc::ptr_eq(handle, old)) {
                 old.set_control(None);
+                old.set_panel_gate(None);
             }
         }
         for handle in &handles {
             handle.set_policy(policy.clone());
+            // Before the page: no request may reach it unchecked.
+            handle.set_panel_gate(Some(self.serving.subscribe()));
             let known = self
                 .preview_handles
                 .iter()

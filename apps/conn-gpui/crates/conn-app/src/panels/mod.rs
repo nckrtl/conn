@@ -1288,10 +1288,22 @@ impl RightPanel {
             let ctx_copy = context.clone();
             web_api.update(cx, |host, cx| host.set_context(ctx_copy, cx));
         }
-        for host in self.addon_hosts.values() {
+        for (id, host) in &self.addon_hosts {
             let ctx_copy = context.clone();
-            host.update(cx, |host, cx| host.set_context(ctx_copy, cx));
+            let serving = self.addon_serving_tab(id);
+            host.update(cx, |host, cx| {
+                host.set_context(ctx_copy, cx);
+                host.set_serving_tab(serving);
+            });
         }
+    }
+
+    /// The desktop tab of add-on `id`'s panel in the shown thread: the one whose agent may use
+    /// the shared panel page now.
+    fn addon_serving_tab(&self, id: &str) -> Option<BrowserTabId> {
+        self.owner
+            .as_ref()
+            .map(|owner| crate::preview_host::panel_tab_id(owner, id))
     }
 
     /// Sets the desktop tabs of each add-on's panel (one per thread that holds it) and hands
@@ -1410,12 +1422,24 @@ impl RightPanel {
         let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
         let visible = self.surface_visible
             && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
-        host.update(cx, |panel, cx| panel.set_visible(visible, cx));
+        let serving = self.addon_serving_tab(id);
+        host.update(cx, |panel, cx| {
+            panel.set_visible(visible, cx);
+            panel.set_serving_tab(serving);
+        });
         cx.subscribe(
             &host,
             |_, _, event: &web_panel::WebPanelEvent, cx| match event {
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
+                }
+                // The shared page shows the shown thread, so the tab joins that thread.
+                web_panel::WebPanelEvent::OpenTab { url, background } => {
+                    cx.emit(RightPanelEvent::OpenBrowserTab {
+                        url: url.clone(),
+                        background: *background,
+                        from: None,
+                    });
                 }
             },
         )

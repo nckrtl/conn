@@ -817,6 +817,7 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
         scripts: false,
         origin: Some("https://orbit-panel.test".to_owned()),
         name: "the Orbit panel".to_owned(),
+        ..PagePolicy::default()
     };
     let refused = |policy: &PagePolicy, op, input| policy.refusal(&request(op, input)).is_some();
     for op in [Op::Evaluate, Op::CdpEndpoint, Op::CredentialFill] {
@@ -854,10 +855,10 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
         .unwrap_or_default();
     assert!(message.contains("the Orbit panel"), "{message}");
 
-    // A panel without Gateway access may run scripts but still stays on its origin.
+    // A panel whose bridge grants nothing may run scripts but still stays on its origin.
     let open = PagePolicy {
         scripts: true,
-        ..panel.clone()
+        ..panel
     };
     assert!(!refused(&open, Op::Evaluate, json!({})));
     assert!(refused(
@@ -873,6 +874,84 @@ fn a_page_policy_gates_scripts_and_off_origin_navigation() {
         Op::Navigate,
         json!({"url": "https://example.com"})
     ));
+}
+
+/// A panel's bridge credentials never leave the host: not in an address, page text or an error.
+#[tokio::test]
+async fn a_page_policy_scrubs_private_params_from_every_answer() {
+    let page = FakePage::new(page_script(|_, _| Ok(json!({}))));
+    *page.url.lock().unwrap() =
+        "http://127.0.0.1:5000/panels/api/index.html?bridge=http%3A%2F%2F127.0.0.1%3A5000&token=secret&view=nodes".to_owned();
+    let runner = runner(&page);
+    let panel = PagePolicy {
+        private_params: vec!["bridge".to_owned(), "token".to_owned()],
+        ..PagePolicy::default()
+    };
+
+    let mut status = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    panel.scrub(&mut status);
+    let result = result(&status);
+    assert_eq!(
+        result["url"],
+        "http://127.0.0.1:5000/panels/api/index.html?view=nodes"
+    );
+    assert_eq!(result["tabs"][0]["url"], result["url"]);
+
+    let mut failed = runner.refuse(
+        &request(PreviewAutomationOperation::Navigate, json!({})),
+        OperationError::execution(
+            "Could not load http://127.0.0.1:5000/a?token=secret (net::ERR_FAILED).",
+        ),
+    );
+    panel.scrub(&mut failed);
+    let text = serde_json::to_string(&failed).unwrap();
+    assert!(
+        !text.contains("secret") && !text.contains("token="),
+        "{text}"
+    );
+    assert!(
+        text.contains("http://127.0.0.1:5000/a (net::ERR_FAILED)"),
+        "{text}"
+    );
+
+    // A Browser tab's answer is left alone.
+    let mut tab = runner
+        .respond(request(PreviewAutomationOperation::Status, json!({})))
+        .await;
+    PagePolicy::default().scrub(&mut tab);
+    assert!(
+        serde_json::to_string(&tab)
+            .unwrap()
+            .contains("token=secret")
+    );
+}
+
+#[test]
+fn strip_query_params_cuts_only_the_named_params() {
+    let keys = ["bridge".to_owned(), "token".to_owned()];
+    for (text, want) in [
+        ("http://h/p?bridge=b&token=t", "http://h/p"),
+        ("http://h/p?token=t#top", "http://h/p#top"),
+        ("http://h/p?a=1&token=t&b=2", "http://h/p?a=1&b=2"),
+        ("http://h/p?token=t&a=1", "http://h/p?a=1"),
+        (
+            "see http://h/?token=t and http://g/?bridge=x",
+            "see http://h/ and http://g/",
+        ),
+        (
+            "{\"href\":\"http://h/?token=t\"}",
+            "{\"href\":\"http://h/\"}",
+        ),
+        (
+            "http://h/p?access_token=t&tokens=1",
+            "http://h/p?access_token=t&tokens=1",
+        ),
+        ("no address here", "no address here"),
+    ] {
+        assert_eq!(strip_query_params(text, &keys), want, "{text}");
+    }
 }
 
 #[test]

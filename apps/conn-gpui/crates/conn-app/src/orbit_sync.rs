@@ -341,7 +341,16 @@ impl OrbitSyncState {
                 node_name: result.node.name,
                 wireguard_ip: result.node.wireguard_ip,
             };
-            return OrbitAdoptEffects::default();
+            // An unbound node keeps no profile panels, nor the grants they carried.
+            let mut effects = OrbitAdoptEffects::default();
+            if !self.profile_panels.is_empty() || !self.snapshot.panels.is_empty() {
+                self.profile_panels.clear();
+                self.snapshot.panels.clear();
+                self.snapshot.panels_base = None;
+                self.persist_snapshot();
+                effects.panels_changed = true;
+            }
+            return effects;
         };
 
         let mut effects = OrbitAdoptEffects::default();
@@ -938,6 +947,47 @@ pub(crate) async fn fetch_orbit_project_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unbound_node_drops_its_profile_panels() {
+        let panels = vec![OrbitPanelDescriptor {
+            id: "orbit".to_owned(),
+            name: "Orbit".to_owned(),
+            icon: None,
+            url: "https://orbit.test".to_owned(),
+            preview_url: None,
+            orbit_project: None,
+            needs_project: false,
+            platforms: Vec::new(),
+            capabilities: vec!["orbit.gateway".to_owned()],
+            tools: Vec::new(),
+        }];
+        let mut state = OrbitSyncState {
+            profile_panels: panels.clone(),
+            ..OrbitSyncState::default()
+        };
+        state.snapshot.panels = panels;
+        let unbound = OrbitFetchResult {
+            node: OrbitNode {
+                id: 1,
+                name: "node".to_owned(),
+                wireguard_ip: "10.0.0.1".to_owned(),
+                profile: None,
+                profile_channel: None,
+            },
+            profiles: Vec::new(),
+            settings: None,
+            fleet: OrbitFleet::default(),
+        };
+        let effects = state.apply_fetch(unbound.clone(), Appearance::Dark, false);
+        assert!(effects.panels_changed);
+        assert!(state.profile_panels.is_empty() && state.snapshot.panels.is_empty());
+        assert!(
+            !state
+                .apply_fetch(unbound, Appearance::Dark, false)
+                .panels_changed
+        );
+    }
 
     #[test]
     fn workspace_tile_color_parses_hex_and_named_palettes() {

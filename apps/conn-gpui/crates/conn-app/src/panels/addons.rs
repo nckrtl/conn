@@ -914,6 +914,13 @@ pub(crate) fn apply_route_overrides(
         match entry {
             Some(url) if is_valid_panel_url(url) => {
                 let trimmed = url.trim().to_owned();
+                // The bridge checks the loaded origin only for Orbit-hosted https routes.
+                if !is_orbit_hosted_panel_url(&trimmed) {
+                    addon
+                        .manifest
+                        .capabilities
+                        .retain(|cap| cap != super::web_bridge::CAPABILITY_ORBIT_GATEWAY);
+                }
                 if addon.default_url().as_deref() == Some(trimmed.as_str()) {
                     addon.manifest.preview_url = None;
                 } else {
@@ -1509,6 +1516,18 @@ mod tests {
             "a revoked grant remounts the panel"
         );
         assert!(!without.same_host(&with), "and so does a new one");
+
+        let switched = |route: &str| {
+            let mut addons = vec![with.clone()];
+            let overrides = HashMap::from([("orbit".to_owned(), Some(route.to_owned()))]);
+            apply_route_overrides(&mut addons, &overrides);
+            !addons[0].manifest.capabilities.is_empty()
+        };
+        assert!(switched("https://feature.orbit-panel.test"));
+        assert!(
+            !switched("http://localhost:5173"),
+            "a loopback route drops the grant"
+        );
     }
 
     #[test]

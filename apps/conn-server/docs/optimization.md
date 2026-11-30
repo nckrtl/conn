@@ -135,6 +135,17 @@ The stripped musl executable remained 33,720,672 bytes. Clean builds took
 521.62 seconds before and 523.54 seconds after on shared Beast. The engine
 added five physical Rust lines.
 
+The full workload rejected this change. Median diff-preview p99 across three
+paired runs rose from 172.20 to 334.30 ms. Two concurrent comparisons on
+swapped core sets gave 85.5/177.5 and 131.9/222.1 ms (control/candidate).
+One control/control pair also had large tail variation. A separate run
+gave both servers the same Git repository and CPU affinity. It alternated
+the order of 20 pairs of 40 diff-preview calls after ten recorded turns.
+Across 800 successful calls per executable, p50 was 34.98/36.40 ms and
+p99 was 175.62/320.48 ms. Both servers exited successfully. The allocation
+gain was repeatable, but the latency gate failed. The three production
+constructor changes were reverted. The cause of the higher tail is unknown.
+
 ### SQLite statement preparation
 
 The deeper selector DHAT run had 407,919 allocation calls with SQLite

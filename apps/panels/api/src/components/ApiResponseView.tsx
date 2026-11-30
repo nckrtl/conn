@@ -85,7 +85,6 @@ export function ApiResponseView({
       <StatusBadge status={summary.status} variant={summary.variant} />
       <span className="whitespace-nowrap">{summary.duration}</span>
       <span className="whitespace-nowrap">{summary.size}</span>
-      {tab === "body" && !body.empty && body.text ? <CopyBodyButton text={body.text} /> : null}
     </div>
   ) : null;
 
@@ -104,7 +103,12 @@ export function ApiResponseView({
       {responseNotices(response).map((notice) => (
         <WarningNotice key={notice}>{notice}</WarningNotice>
       ))}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="group relative min-h-0 flex-1 overflow-y-auto">
+        {tab === "body" && !body.empty && body.text ? (
+          <div className="absolute end-2 top-1 opacity-0 focus-within:opacity-100 group-hover:opacity-100">
+            <CopyBodyButton text={body.text} />
+          </div>
+        ) : null}
         {tab === "body" ? (
           <div
             className={cn(

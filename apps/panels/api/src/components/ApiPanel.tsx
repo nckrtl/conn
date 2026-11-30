@@ -1,7 +1,9 @@
+import { useState } from "react";
+
 import { sendApiRequest } from "@/bridge";
 import { IconButton } from "@/components/chrome";
 import { Icon } from "@/components/Icon";
-import { ApiRequestEditor } from "@/components/ApiRequestEditor";
+import { ApiRequestEditor, type EditorTab } from "@/components/ApiRequestEditor";
 import { ApiResponseView } from "@/components/ApiResponseView";
 import {
   Menu,
@@ -20,6 +22,7 @@ import { API_METHODS, type ApiRequestDraft } from "@/types";
 // Layout and behavior follow the native panel, `apps/conn-gpui/crates/conn-panel-api/src/lib.rs`.
 
 export function ApiPanel() {
+  const [editorTab, setEditorTab] = useState<EditorTab>("headers");
   const activeOwnerKey = useApiPanelStore((state) => state.activeOwnerKey);
   const bucket = useApiPanelStore((state) => state.byOwner[state.activeOwnerKey]);
   const requests = bucket?.tabs ?? [];
@@ -62,7 +65,12 @@ export function ApiPanel() {
       <div
         className="flex h-full min-h-0 flex-col bg-background text-ui text-foreground"
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          if (
+            !event.defaultPrevented &&
+            !event.nativeEvent.isComposing &&
+            event.key === "Enter" &&
+            (event.metaKey || event.ctrlKey)
+          ) {
             event.preventDefault();
             void handleSend();
           }
@@ -93,6 +101,9 @@ export function ApiPanel() {
                 Duplicate
               </MenuItem>
               <MenuItem onClick={() => closeTab(activeOwnerKey, selected.id)}>Delete</MenuItem>
+              <MenuSeparator />
+              <MenuItem onClick={() => setEditorTab("params")}>Query parameters</MenuItem>
+              <MenuItem onClick={() => setEditorTab("auth")}>Authentication</MenuItem>
             </MenuPopup>
           </Menu>
 
@@ -134,7 +145,7 @@ export function ApiPanel() {
               aria-label="Request URL"
               spellCheck={false}
               autoComplete="off"
-              className="h-full min-w-0 flex-1 bg-transparent ps-1 pe-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground"
+              className="h-full min-w-0 flex-1 bg-transparent ps-[14px] pe-3 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground"
             />
           </div>
 
@@ -155,6 +166,8 @@ export function ApiPanel() {
         <ApiRequestEditor
           key={selected.id}
           request={selected}
+          tab={editorTab}
+          setTab={setEditorTab}
           onChange={patchSelected}
           onParamsChange={(params) => updateParams(activeOwnerKey, selected.id, params)}
         />

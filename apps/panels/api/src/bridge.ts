@@ -47,10 +47,20 @@ export function bootstrapConnPanel(): void {
     });
   }
 
+  // On a cold mount CEF can invoke a tool before it delivers the owning thread.
+  let contextReceived: (() => void) | undefined;
+  const contextReady =
+    bridgeUrl && !ownerKey && window.location.pathname?.startsWith("/panels/api-addon/")
+      ? new Promise<void>((resolve) => {
+          contextReceived = resolve;
+        })
+      : undefined;
+
   // 2. Register window.__connPanel host API
   const api = {
     setContext(context: ConnPanelContext) {
       useApiPanelStore.getState().setContext(context);
+      contextReceived?.();
     },
     setTheme(theme: ConnPanelTheme) {
       applyTheme(theme);
@@ -58,7 +68,8 @@ export function bootstrapConnPanel(): void {
     setBridge(bridge: ConnPanelBridgeConfig) {
       useApiPanelStore.getState().setBridge(bridge);
     },
-    handleToolCall(tool: string, args: unknown) {
+    async handleToolCall(tool: string, args: unknown) {
+      if (contextReady) await contextReady;
       return handleToolCall(tool, args);
     },
   };

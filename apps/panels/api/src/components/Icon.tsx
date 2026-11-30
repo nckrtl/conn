@@ -39,7 +39,6 @@ export function Icon({
       aria-hidden
       className={cn("inline-flex shrink-0 [&>svg]:size-full", className)}
       style={{ width: size, height: size }}
-      // oxlint-disable-next-line react/no-danger -- bundled static SVG files, not user input
       dangerouslySetInnerHTML={{ __html: ICONS[name] }}
     />
   );

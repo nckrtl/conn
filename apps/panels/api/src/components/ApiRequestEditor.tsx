@@ -1,5 +1,4 @@
 import type * as React from "react";
-import { useState } from "react";
 
 import { Checkbox, IconButton, SectionTabs, TextButton } from "@/components/chrome";
 import { Icon } from "@/components/Icon";
@@ -16,9 +15,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { cn, newRowId } from "@/lib/utils";
 import type { ApiRequestDraft, AuthConfig, AuthType, BodyMode, KeyValueRow } from "@/types";
 
-// `render_editor` of the native panel: Headers and Body come first, as there. Params and Auth
-// are this panel's additions, kept in the same section-tab chrome.
-type EditorTab = "headers" | "body" | "params" | "auth";
+export type EditorTab = "headers" | "body" | "params" | "auth";
 
 const BODY_PLACEHOLDER = '{\n  "name": "value"\n}';
 
@@ -37,7 +34,7 @@ const AUTH_TYPES: ReadonlyArray<{ readonly id: AuthType; readonly label: string 
 ];
 
 const rowFieldClass =
-  "h-9 min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground";
+  "h-9 min-w-0 flex-1 bg-transparent px-[10px] font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground";
 
 /** The native header rows: checkbox, name, value, a remove button on hover. */
 function KeyValueRows({
@@ -221,12 +218,15 @@ export function ApiRequestEditor({
   request,
   onChange,
   onParamsChange,
+  tab,
+  setTab,
 }: {
   request: ApiRequestDraft;
+  tab: EditorTab;
+  setTab: (tab: EditorTab) => void;
   onChange: (patch: Partial<ApiRequestDraft>) => void;
   onParamsChange: (params: readonly KeyValueRow[]) => void;
 }) {
-  const [tab, setTab] = useState<EditorTab>("headers");
   const activeCount = (rows: readonly KeyValueRow[]) =>
     rows.filter((row) => row.enabled && row.name.trim() !== "").length;
   const bodyless = request.method === "GET" || request.method === "HEAD";
@@ -289,8 +289,10 @@ export function ApiRequestEditor({
         tabs={[
           { id: "headers", label: "Headers", count: activeCount(request.headers) },
           { id: "body", label: "Body" },
-          { id: "params", label: "Params", count: activeCount(request.params) },
-          { id: "auth", label: "Auth" },
+          ...(tab === "params"
+            ? [{ id: tab, label: "Params", count: activeCount(request.params) }]
+            : []),
+          ...(tab === "auth" ? [{ id: tab, label: "Auth" }] : []),
         ]}
         trailing={trailing}
       />
@@ -320,7 +322,7 @@ export function ApiRequestEditor({
               placeholder={request.bodyMode === "form" ? "key=value&other=value" : BODY_PLACEHOLDER}
               aria-label="Request body"
               spellCheck={false}
-              className="field-sizing-content block max-h-64 min-h-26 w-full resize-none bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground"
+              className="field-sizing-content block max-h-64 min-h-28 w-full resize-none px-[10px] py-2 bg-transparent font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground"
             />
           </div>
         )}

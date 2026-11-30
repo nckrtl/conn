@@ -797,6 +797,21 @@ gaps in the crate README, "Antigravity"). The server lists the default `antigrav
   opens a throwaway session in a scratch folder and closes it, as T3's health check now does,
   so the entry is `ready` with its models after start. `--version` keeps the version.
 
+## Grok through the AI router (2026-11-28)
+
+Orbit points a grok instance at its AI router with two instance variables:
+`GROK_MODELS_BASE_URL` = `http://<router>:8317/v1`, and `XAI_API_KEY` = the router key, marked
+`sensitive`. The driver needed no change: it already passes the instance's variables to
+every grok process, secrets included. Details are in the crate README, Wire, "Another endpoint".
+
+- **Proof:** `a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key` posts that
+  instance over `POST /api/settings/provider-instances`. The key leaves `settings.json` and the
+  response. A stub `grok` is started with both variables and reports `api_key` auth.
+- **The CLI (hand run, 2026-11-28):** grok 1.0.52 (linux-x64 from npm) against a local stub
+  router. `grok models` and ACP `session/new` listed the stub's models.
+  A prompt sent `POST /v1/chat/completions` to the stub with `Bearer <key>`. No live router
+  turn has run yet.
+
 ## Environment themes (2026-11-20)
 
 Agents can restyle the clients with `conn_theme_read` and `conn_theme_set`, and clients that ask
@@ -1521,6 +1536,7 @@ builder with a test that fails without the fix.
 - **Release `conn-server-v0.6.0`** (`conn-server-v0.5.10` was tagged but never released: the macOS app build cannot encode 0.5.10 as `CFBundleVersion`): new `preview_run` MCP tool runs a multi-step browser goal fast through TypeSafe Jev (direct push), and its `TYPESAFE_*` variables are kept out of sealed test runs (#511); agent instructions prefer `preview_run` for multi-step browser goals (#510). The version bump is its own PR.
 - **Release `conn-server-v0.6.1`**: `conn-server serve --scratch-dir` (or `$CONN_SCRATCH_DIR`) sets the No project folder (#515); Git commands no longer copy the whole process environment (#525); the static Linux musl release packs relative relocations, so the binary is about 8% smaller (#526); the Claude and Codex adapters share one argument tokenizer (#529). The version bump is its own PR.
 - **Release `conn-server-v0.6.2`**: ref switches are refused while another thread works in the same checkout, and dropped Conn MCP tool results are recovered for ACP agents (#535); four upstream security fixes for secrets, MCP retries and asset types (#536); a repository's own config can no longer run programs through the server's git, and background reads get fixed safe settings (#538). The version bump is its own PR.
+- **Release `conn-server-v0.6.3`**: a thread launch is refused for a project this server lacks (#544); desktop preview tabs answer in time and say what went wrong (#546), agent browser calls stay on Conn Desktop (#550), and snapshots include frames while compact trees skip what is out of sight (#547); routed provider instances are provisioned over HTTP (#507); delegated subagents stay under their parent and agents' launches list as threads (#540); Conn Server.app uses the shared Conn icon (#555). The version bump is its own PR.
 
 ## Partly followed to Conn `444f032be7` (the 2026-11-18 sync)
 

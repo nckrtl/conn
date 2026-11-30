@@ -466,6 +466,9 @@ pub struct ShellState {
     /// `delegatedFrom` carries its server's configured id, while a merge may name that
     /// environment by an Orbit target id or a URL.
     environment_aliases: HashMap<String, String>,
+    /// Named by its own server's id ([`Self::name_environment`]), the id a `delegatedFrom`
+    /// carries: any other id is another environment, never a possible alias of this one.
+    named_by_server: bool,
     /// The Settled paging of the other environments merged in (`extend_with_environment`).
     foreign: Vec<ForeignOlder>,
     /// Which of `foreign` a merged-in thread belongs to, by thread id.
@@ -1055,7 +1058,7 @@ impl ShellState {
 
     /// [`Self::find_thread`] with the environment of the row it found. An id listed in more than
     /// one environment's older pages has one `foreign_of` entry, so the row decides.
-    fn find_thread_with_environment(
+    pub(crate) fn find_thread_with_environment(
         &self,
         thread_id: &str,
     ) -> Option<(&ThreadShell, Option<&str>)> {
@@ -1081,7 +1084,7 @@ impl ShellState {
     }
 
     /// Whether a thread of environment `env` with `from`'s thread id delegated the task.
-    fn delegated_by(
+    pub(crate) fn delegated_by(
         &self,
         from: &conn_contract::OrchestrationV2LinkedSender,
         env: Option<&str>,
@@ -1094,10 +1097,10 @@ impl ShellState {
     /// configured ids, its server offline) matches by thread id alone, as unmerged shells do.
     fn names_environment(&self, env: &str, named: &str) -> bool {
         env == named
-            || self
-                .environment_aliases
-                .get(named)
-                .map_or(!self.knows_environment(named), |id| id == env)
+            || self.environment_aliases.get(named).map_or(
+                !self.named_by_server && !self.knows_environment(named),
+                |id| id == env,
+            )
     }
 
     /// Whether `named` is a merged environment's id or an alias of one.
@@ -1112,6 +1115,24 @@ impl ShellState {
         if &self.environment_aliases != aliases {
             self.environment_aliases.clone_from(aliases);
         }
+    }
+
+    /// Names the environment this unmerged shell came from, so a task delegated from another
+    /// environment's thread with the same id does not flag the thread here.
+    pub fn name_environment(&mut self, environment_id: &str) {
+        if self.environment_id.as_deref() != Some(environment_id) || !self.named_by_server {
+            self.set_environment_id(environment_id);
+            self.named_by_server = true;
+            self.refresh_derived();
+        }
+    }
+
+    /// The server id [`Self::name_environment`] named this shell by, if any.
+    #[must_use]
+    pub fn server_environment_id(&self) -> Option<&str> {
+        self.environment_id
+            .as_deref()
+            .filter(|_| self.named_by_server)
     }
 
     /// Names the environment this shell's own threads came from.

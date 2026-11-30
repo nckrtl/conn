@@ -7,7 +7,7 @@
 //! lighter color (the shaping cache ignores color) and painted through thin vertical masks, each
 //! a little less lit towards the band's edges. The colors are mixed solid ([`lit`]): see-through
 //! text over the same text did not show on Threadbear's Linux build. One link glints at a time,
-//! for about a third of a second, and nothing plays with Reduce Motion on.
+//! for 100 ms (no UI animation runs longer), and nothing plays with Reduce Motion on.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 /// How long the ripple takes to leave a link.
-const DURATION: Duration = Duration::from_millis(340);
+const DURATION: Duration = Duration::from_millis(100);
 /// How many strips the band is painted in; more is a smoother edge.
 const STRIPS: usize = 10;
 /// The most the whole link lightens, at the middle of the glint.

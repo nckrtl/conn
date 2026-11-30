@@ -1208,6 +1208,7 @@ mod tests {
             root_dir: Some(PathBuf::from("/tmp/panel-addon")),
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
+            bundled: false,
         }
     }
 
@@ -1292,6 +1293,24 @@ mod tests {
         assert_eq!(without.len(), with.len() - project_gated.len());
     }
 
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn the_api_dev_url_keeps_one_api_client_row_in_and_out_of_a_project() {
+        let _api_url =
+            super::super::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
+        let addons = vec![sample_addon("api-addon", "API Client", Some("plug"), false)];
+        for has_project in [true, false] {
+            let items = panel_menu_items(&RightPanelTab::MENU_ORDER, &addons, has_project);
+            let api_rows: Vec<_> = items
+                .iter()
+                .filter(|item| item.tab == RightPanelTab::Api || item.label.starts_with("API"))
+                .collect();
+            assert_eq!(api_rows.len(), 1, "has_project={has_project}");
+            assert_eq!(api_rows[0].tab, RightPanelTab::Addon("api-addon".into()));
+            assert_eq!(api_rows[0].shortcut, RightPanelTab::Api.menu_shortcut());
+        }
+    }
+
     #[test]
     fn menu_includes_addons_and_filters_needs_project_addons() {
         let addons = vec![
@@ -1318,13 +1337,6 @@ mod tests {
             assert!(!with_project.iter().any(|i| i.tab == RightPanelTab::Api));
             let api_rows = with_project.iter().filter(|i| i.label.starts_with("API"));
             assert_eq!(api_rows.count(), 1);
-
-            // A deliberate `CONN_WEB_PANEL_API_URL` keeps the native API row it routes.
-            let _url = crate::panels::web_panel::set_test_api_panel_url(Some(
-                "http://127.0.0.1:5181".to_owned(),
-            ));
-            let overridden = panel_menu_items(&available, &addons, true);
-            assert!(overridden.iter().any(|i| i.tab == RightPanelTab::Api));
         }
 
         let repo_row = with_project

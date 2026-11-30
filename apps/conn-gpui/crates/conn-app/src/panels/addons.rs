@@ -86,6 +86,8 @@ pub(crate) struct PanelAddon {
     /// Advertised by Orbit rather than installed locally. A synced panel holds no bridge grant
     /// unless the user configured its URL locally (`CONN_ORBIT_PANEL_URL`).
     pub(crate) synced: bool,
+    /// Ships in the app bundle's `Resources/panels`, the lowest-priority source.
+    pub(crate) bundled: bool,
 }
 
 impl PanelAddon {
@@ -98,7 +100,13 @@ impl PanelAddon {
     /// Returns `CONN_WEB_PANEL_<UPPER_ID>_URL` if set and non-empty in the environment.
     #[must_use]
     pub(crate) fn env_url_override(&self) -> Option<String> {
-        env_url_override_for_id(&self.manifest.id)
+        let own = env_url_override_for_id(&self.manifest.id);
+        // The bundled API Client stands in for API everywhere, so it carries API's dev URL too.
+        #[cfg(feature = "panel-api")]
+        if own.is_none() && self.bundled && self.manifest.id == API_CLIENT_ADDON_ID {
+            return super::web_panel::configured_api_panel_url();
+        }
+        own
     }
 
     /// Returns the panel's canonical default URL (`manifest.devUrl`, else `manifest.url`),
@@ -625,6 +633,7 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
         root_dir: Some(canonical_root),
         entry_rel_path,
         synced: false,
+        bundled: false,
     })
 }
 
@@ -818,6 +827,7 @@ pub(crate) fn addon_from_orbit_panel(
         root_dir: None,
         entry_rel_path: None,
         synced: true,
+        bundled: false,
     })
 }
 
@@ -947,9 +957,13 @@ pub(crate) fn merge_bundled_addons(
 }
 
 fn scan_bundled_addons() -> Vec<PanelAddon> {
-    bundled_panels_dir()
+    let mut addons = bundled_panels_dir()
         .map(|dir| scan_addons_in(&dir))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for addon in &mut addons {
+        addon.bundled = true;
+    }
+    addons
 }
 
 /// Maps an agent's legacy `api` panel id to the API Client add-on unless a panel claims `api`.
@@ -960,6 +974,42 @@ pub(crate) fn resolve_addon_id<'a>(id: &'a str, addons: &[PanelAddon]) -> &'a st
         API_CLIENT_ADDON_ID
     } else {
         id
+    }
+}
+
+/// The add-on an agent's panel `id` reaches, through the legacy `api` alias.
+#[must_use]
+pub(crate) fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a PanelAddon> {
+    let id = resolve_addon_id(id, addons);
+    addons.iter().find(|addon| addon.manifest.id == id)
+}
+
+/// Whether a cached lookup must be rescanned before it is trusted: a miss, a tool the panel does not
+/// declare, or the bundled fallback answering, which a newly installed panel would outrank.
+#[must_use]
+pub(crate) fn addon_lookup_may_be_stale(
+    found: Option<&PanelAddon>,
+    tool_name: Option<&str>,
+) -> bool {
+    found.is_none_or(|addon| {
+        addon.bundled
+            || tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
+    })
+}
+
+/// Whether `id` names the opt-in `CONN_WEB_PANEL_API_URL` panel: the legacy `api` id with no API
+/// Client add-on to carry that URL.
+#[must_use]
+pub(crate) fn routes_to_configured_web_api(id: &str, addons: &[PanelAddon]) -> bool {
+    #[cfg(feature = "panel-api")]
+    {
+        resolve_addon_id(id, addons) == LEGACY_API_PANEL_ID
+            && super::web_panel::configured_api_panel_url().is_some()
+    }
+    #[cfg(not(feature = "panel-api"))]
+    {
+        let _ = (id, addons);
+        false
     }
 }
 
@@ -1533,6 +1583,65 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn the_api_dev_url_alias_and_new_installs_reach_one_api_client() {
+        let temp = TempDir::new().expect("tempdir");
+        let user = temp.path().join("profile");
+        let _user = set_test_panels_dir(user.clone());
+        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
+        let _bundled = set_test_bundled_panels_dir(Some(bundled));
+        let _orbit = set_test_orbit_panel_url(None);
+        let _api_url =
+            super::super::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
+
+        // The API dev URL points the one bundled API Client at the dev server for every entry.
+        let addons = load_addons_with_orbit(&[]);
+        let api = find_addon(LEGACY_API_PANEL_ID, &addons).expect("api alias");
+        assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
+        assert!(
+            !api.manifest.needs_project,
+            "projectless threads reach it too"
+        );
+        assert_eq!(api.external_url().as_deref(), Some("http://127.0.0.1:5181"));
+        assert!(!routes_to_configured_web_api(LEGACY_API_PANEL_ID, &addons));
+        let catalog = build_tool_catalog(&addons, false, Some(LEGACY_API_PANEL_ID));
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
+        assert!(
+            routes_to_configured_web_api(LEGACY_API_PANEL_ID, &[]),
+            "without the bundle the dev URL keeps the native web panel"
+        );
+
+        // The bundled fallback never answers from cache alone, so a panel installed after startup
+        // wins on the first direct call by either id, and keeps its own URL.
+        assert!(addon_lookup_may_be_stale(Some(api), Some("api_request")));
+        write_file(
+            &user.join("mine/conn-panel.json"),
+            r#"{ "id": "api-addon", "name": "My API", "devUrl": "http://127.0.0.1:5199",
+                 "tools": [{ "name": "my_tool", "description": "Mine",
+                             "inputSchema": { "type": "object" } }] }"#,
+        );
+        let rescanned = load_addons_with_orbit(&[]);
+        for id in [LEGACY_API_PANEL_ID, API_CLIENT_ADDON_ID] {
+            let mine = find_addon(id, &rescanned).expect("installed");
+            assert_eq!(mine.manifest.name, "My API", "{id}");
+            assert_eq!(
+                mine.external_url().as_deref(),
+                Some("http://127.0.0.1:5199")
+            );
+            assert!(
+                !addon_lookup_may_be_stale(Some(mine), Some("my_tool")),
+                "{id}"
+            );
+            assert!(
+                addon_lookup_may_be_stale(Some(mine), Some("unknown")),
+                "{id}"
+            );
+        }
+        assert!(addon_lookup_may_be_stale(None, None));
+    }
+
     #[test]
     fn build_tool_catalog_merges_addons_web_api_and_filters() {
         let temp = TempDir::new().expect("tempdir");
@@ -1724,6 +1833,7 @@ mod tests {
             root_dir: url.is_none().then(|| PathBuf::from("/tmp/orbit-addon")),
             entry_rel_path: url.is_none().then(|| "dist/index.html".to_owned()),
             synced: false,
+            bundled: false,
         }
     }
 

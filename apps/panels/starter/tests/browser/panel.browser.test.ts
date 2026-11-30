@@ -5,6 +5,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { type Browser, chromium, type Page } from "playwright-core";
 
+import { panel } from "@/panel";
+
 import { hostPanelCallJs, hostToolCallJs, LIGHT_THEME, THREAD_CONTEXT } from "../host-sim";
 
 const dist = NodePath.join(import.meta.dir, "../../dist");
@@ -21,8 +23,11 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(request) {
-    const path = new URL(request.url).pathname;
-    const file = Bun.file(NodePath.join(dist, path === "/" ? "index.html" : path));
+    const path = decodeURIComponent(new URL(request.url).pathname);
+    const resolved = NodePath.join(dist, path === "/" ? "index.html" : path);
+    if (!resolved.startsWith(dist + NodePath.sep))
+      return new Response("Forbidden", { status: 403 });
+    const file = Bun.file(resolved);
     return (await file.exists()) ? new Response(file) : new Response("Not found", { status: 404 });
   },
 });
@@ -63,6 +68,15 @@ describe("starter panel in a browser", () => {
       "add_note.text must not be empty",
     );
 
+    await expect(page.getByRole("heading").textContent()).resolves.toBe(panel.definition.name);
+    await page.getByLabel("Note", { exact: true }).fill("  \n ");
+    await page.getByRole("button", { name: "Add note" }).click();
+    await expect(page.getByRole("alert").textContent()).resolves.toBe(
+      "add_note.text must not be blank",
+    );
+
+    await page.getByLabel("Note", { exact: true }).fill("🙂".repeat(3));
+    await expect(page.getByTestId("count").textContent()).resolves.toBe("3/280");
     await page.getByLabel("Note", { exact: true }).fill("Ship the starter");
     await page.getByLabel("Tone").selectOption("success");
     await page.getByRole("button", { name: "Add note" }).click();

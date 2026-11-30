@@ -1,13 +1,15 @@
 import { useState, useSyncExternalStore, type FormEvent } from "react";
 
 import { type NoteTone, notesStore } from "@/notes";
-import type { panel } from "@/panel";
+import { panel } from "@/panel";
 import type { ConnPanelClient } from "@conn/panel-sdk";
 import { useConnHost } from "@conn/panel-sdk/react";
 
 type Client = ConnPanelClient<typeof panel.definition.tools>;
 
 const TONES: readonly NoteTone[] = ["info", "success", "warning"];
+// Shown next to the editor; the schema's limit is what actually enforces it, in code points.
+const MAX_NOTE_LENGTH = panel.definition.tools.add_note.input.shape.text.json.maxLength as number;
 
 export function App({ client }: { client: Client }) {
   const host = useConnHost(client);
@@ -31,7 +33,7 @@ export function App({ client }: { client: Client }) {
   return (
     <main className="panel">
       <header className="panel-header">
-        <h1>Starter Panel</h1>
+        <h1>{panel.definition.name}</h1>
         <span className="badge" data-testid="mode">
           {host.mode === "embedded" ? "Embedded in Conn" : "Standalone"}
         </span>
@@ -56,6 +58,9 @@ export function App({ client }: { client: Client }) {
           rows={3}
         />
         <div className="row">
+          <span className="count" data-testid="count">
+            {[...text].length}/{MAX_NOTE_LENGTH}
+          </span>
           <select
             aria-label="Tone"
             value={tone}

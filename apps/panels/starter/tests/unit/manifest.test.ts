@@ -39,17 +39,44 @@ describe("conn-panel.json", () => {
     }
   });
 
+  // Each row mirrors a rule in `load_addon_dir` (apps/conn-gpui/.../panels/addons.rs).
+  const base = { id: "x", name: "x", entry: "dist/index.html" };
   test.each([
-    [{ id: "Bad_Id", name: "x", entry: "dist/index.html", tools: [] }, "id must match"],
-    [{ id: "x", name: " ", entry: "dist/index.html", tools: [] }, "name must be a non-empty"],
-    [{ id: "x", name: "x", tools: [] }, "declare at least one of entry"],
-    [{ id: "x", name: "x", entry: "../outside.html", tools: [] }, "entry must be a relative"],
-    [{ id: "x", name: "x", devUrl: "http://example.com", tools: [] }, "devUrl must be http://"],
-    [
-      { id: "x", name: "x", entry: "a.html", tools: [{ name: "t", description: "d" }] },
-      'inputSchema must be a JSON Schema with type "object"',
-    ],
-  ])("rejects an invalid manifest", (manifest, message) => {
+    [{ ...base, id: "Bad_Id" }, "id must match"],
+    [{ ...base, id: "a".repeat(49) }, "id must match"],
+    [{ ...base, name: " " }, "name must be a non-empty"],
+    [{ id: "x", name: "x" }, "declare at least one of entry"],
+    [{ ...base, entry: "../outside.html" }, "entry must stay inside the add-on folder"],
+    [{ ...base, entry: "/abs/index.html" }, "entry must be relative"],
+    [{ ...base, entry: "dist\\index.html" }, "entry contains illegal characters"],
+    [{ ...base, entry: "./" }, "entry must reference a file"],
+    [{ ...base, devUrl: "http://example.com" }, "devUrl must be an http:// loopback"],
+    [{ ...base, devUrl: "http://127.0.0.2:5190" }, "devUrl must be an http:// loopback"],
+    [{ ...base, devUrl: "https://localhost:5190" }, "devUrl must be an http:// loopback"],
+    [{ ...base, devUrl: "http://u:p@localhost:5190" }, "devUrl must be an http:// loopback"],
+    [{ ...base, url: "http://example.com" }, "url must be an https://"],
+    [{ ...base, previewUrl: "ftp://example.com" }, "previewUrl must be an https://"],
+    [{ ...base, orbitProject: "Orbit Panel" }, "orbitProject must be a lowercase slug"],
+    [{ ...base, needsProject: "yes" }, "needsProject must be a boolean"],
+    [{ ...base, capabilities: "api.send" }, "capabilities must be an array of strings"],
+    [{ ...base, tools: {} }, "tools must be an array"],
+    [{ ...base, tools: [{ description: "d" }] }, "tools[0].name must be a string"],
+    [{ ...base, tools: [{ name: "t", description: 1 }] }, "tools[0].description must be a string"],
+  ])("rejects what Conn rejects: %j", (manifest, message) => {
     expect(validateManifest(manifest).join("; ")).toContain(message);
+  });
+
+  test.each([
+    [base],
+    [{ id: "x", name: " Spaced ", devUrl: "http://localhost:5190" }],
+    [{ id: "x", name: "x", devUrl: "http://[::1]:5190" }],
+    [{ id: "x", name: "x", devUrl: "https://panel.orbit" }],
+    [{ id: "x", name: "x", devUrl: "http://panel.test" }],
+    [{ id: "x", name: "x", url: "https://example.com/panel" }],
+    [{ id: "x", name: "x", previewUrl: "http://127.0.0.1:4000" }],
+    [{ ...base, entry: "./dist//index.html", orbitProject: "orbit-panel", unknownField: 1 }],
+    [{ ...base, tools: [{ name: "any name Conn accepts" }] }],
+  ])("accepts what Conn accepts: %j", (manifest) => {
+    expect(validateManifest(manifest)).toEqual([]);
   });
 });

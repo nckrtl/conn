@@ -120,6 +120,16 @@ describe("host tool calls", () => {
     expect(notesStore.list(STANDALONE_OWNER_KEY)).toHaveLength(0);
   });
 
+  test("accepts 280 code points of emoji and stores the text trimmed", async () => {
+    const { win } = installWindow();
+    connectConnPanel(panel, { window: win });
+    const text = "🙂".repeat(278);
+    const result = await runHostJs<Promise<unknown>>(
+      hostToolCallJs("add_note", { text: ` ${text} ` }),
+    );
+    expect(result).toMatchObject({ note: { text, tone: "info" }, count: 1 });
+  });
+
   test("waits for a panel that registers after the host's call starts", async () => {
     const { win } = installWindow();
     const pending = runHostJs<Promise<unknown>>(hostToolCallJs("add_note", { text: "early" }));
@@ -148,7 +158,10 @@ describe("host tool calls", () => {
       { text: "x", priority: 1 },
       "add_note.priority is not a known argument",
     ],
-    ["blank text", "add_note", { text: "   " }, "add_note.text must not be blank"],
+    ["blank text", "add_note", { text: " \n " }, "add_note.text must not be blank"],
+    ["null arguments", "add_note", null, "add_note must be an object"],
+    ["null text", "add_note", { text: null }, "add_note.text must be a string"],
+    ["too long", "add_note", { text: "é".repeat(281) }, "add_note.text must be at most 280"],
   ])("rejects %s with a readable message", async (_label, tool, args, message) => {
     const { win } = installWindow();
     connectConnPanel(panel, { window: win });

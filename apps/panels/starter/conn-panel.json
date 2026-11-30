@@ -14,7 +14,8 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 280,
-            "description": "The note text."
+            "description": "The note text. Leading and trailing whitespace is removed.",
+            "pattern": "\\S"
           },
           "tone": {
             "type": "string",

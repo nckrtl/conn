@@ -8,16 +8,8 @@ import * as NodeUtil from "node:util";
 
 const STARTER_ID = "starter-panel";
 const STARTER_NAME = "Starter Panel";
-const RENAMED_FILES = [
-  "package.json",
-  "bun.lock",
-  "index.html",
-  "conn-panel.json",
-  "README.md",
-  "src/panel.ts",
-  "src/App.tsx",
-];
-const SKIPPED = new Set(["node_modules", "dist", "scripts/create.ts"]);
+// The generator and its own test stay in the starter; generated panels do not need them.
+const SKIPPED = new Set(["node_modules", "dist", "scripts/create.ts", "tests/unit/create.test.ts"]);
 
 const { values, positionals } = NodeUtil.parseArgs({
   args: Bun.argv.slice(2),
@@ -56,11 +48,36 @@ NodeFS.cpSync(starter, target, {
   filter: (source) => !SKIPPED.has(NodePath.relative(starter, source)),
 });
 
-for (const file of RENAMED_FILES) {
+const envVar = `CONN_WEB_PANEL_${id.toUpperCase().replaceAll("-", "_")}_URL`;
+const htmlEscape = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+
+// Each anchor is replaced with the name escaped for its own file format, so any display name
+// (quotes, `$`, `<`, backslashes, emoji) produces valid JSON, TypeScript and HTML.
+const edits: Record<string, [anchor: string, replacement: string][]> = {
+  "package.json": [[`"name": "${STARTER_ID}"`, `"name": "${id}"`]],
+  "bun.lock": [[`"name": "${STARTER_ID}"`, `"name": "${id}"`]],
+  "conn-panel.json": [
+    [`"id": "${STARTER_ID}"`, `"id": "${id}"`],
+    [`"name": "${STARTER_NAME}"`, `"name": ${JSON.stringify(name)}`],
+  ],
+  "src/panel.ts": [
+    [`id: "${STARTER_ID}"`, `id: "${id}"`],
+    [`name: "${STARTER_NAME}"`, `name: ${JSON.stringify(name)}`],
+  ],
+  "index.html": [[`<title>${STARTER_NAME}</title>`, `<title>${htmlEscape(name)}</title>`]],
+  "README.md": [
+    [`# ${STARTER_NAME}\n`, `# ${name.replace(/\s+/g, " ")}\n`],
+    ["CONN_WEB_PANEL_STARTER_PANEL_URL", envVar],
+    ["~/.conn/panels/<id>", `~/.conn/panels/${id}`],
+  ],
+};
+for (const [file, replacements] of Object.entries(edits)) {
   const path = NodePath.join(target, file);
-  const text = NodeFS.readFileSync(path, "utf8")
-    .replaceAll(STARTER_ID, id)
-    .replaceAll(STARTER_NAME, name);
+  let text = NodeFS.readFileSync(path, "utf8");
+  for (const [anchor, replacement] of replacements) {
+    if (!text.includes(anchor)) throw new Error(`${file} no longer contains ${anchor}`);
+    text = text.replaceAll(anchor, () => replacement);
+  }
   NodeFS.writeFileSync(path, text);
 }
 
@@ -70,13 +87,19 @@ const manifest = Bun.spawnSync(["bun", "scripts/manifest.ts", "--check"], {
 });
 if (manifest.exitCode !== 0) process.exit(manifest.exitCode ?? 1);
 
+const shellQuote = (text: string) =>
+  /^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replaceAll("'", `'\\''`)}'`;
+
 console.log(`
 Created ${name} (${id}) in ${target}
 
-  cd ${NodePath.relative(process.cwd(), target) || "."}
+  cd ${shellQuote(NodePath.relative(process.cwd(), target) || ".")}
   bun install --frozen-lockfile
   bun run dev        # standalone at http://127.0.0.1:5190
   bun run verify     # typecheck, tests, build, browser test
+
+Embedded with hot reload: keep bun run dev running and start Conn with
+  ${envVar}=http://127.0.0.1:5190
 
 Install it in Conn by placing or linking the folder at ~/.conn/panels/${id} and running bun run build.
 `);

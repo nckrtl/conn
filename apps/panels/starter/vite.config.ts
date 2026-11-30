@@ -1,5 +1,9 @@
 import react from "@vitejs/plugin-react";
+import * as NodeUrl from "node:url";
 import { defineConfig } from "vite";
+
+// `fileURLToPath`, not `URL.pathname`: the latter keeps spaces and quotes percent-encoded.
+const local = (path: string) => NodeUrl.fileURLToPath(new URL(path, import.meta.url));
 
 const port = Number(process.env.PORT ?? 5190);
 
@@ -9,9 +13,9 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      "@conn/panel-sdk/react": new URL("./src/sdk/react.ts", import.meta.url).pathname,
-      "@conn/panel-sdk": new URL("./src/sdk/index.ts", import.meta.url).pathname,
-      "@": new URL("./src", import.meta.url).pathname,
+      "@conn/panel-sdk/react": local("./src/sdk/react.ts"),
+      "@conn/panel-sdk": local("./src/sdk/index.ts"),
+      "@": local("./src"),
     },
   },
   server: {

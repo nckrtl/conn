@@ -2,7 +2,16 @@ import type { ConnPanelBridgeConfig, ConnPanelContext } from "./protocol";
 import type { InferShape, InferShapeInput, JsonSchema, ObjectSchema, Schema } from "./schema";
 import { ToolArgumentError } from "./schema";
 
-type AnyShape = Record<string, Schema<unknown>>;
+type AnyShape = Record<string, Schema<unknown, unknown>>;
+
+/** A value Conn can return to an agent unchanged: it reads tool results by value as JSON. */
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue | undefined };
 
 /** What a handler can read about where it runs. Identical for UI and agent calls. */
 export interface ToolCallEnv {
@@ -11,20 +20,21 @@ export interface ToolCallEnv {
   readonly source: "ui" | "agent";
 }
 
-export interface ToolDefinition<S extends AnyShape, R> {
+export interface ToolDefinition<S extends AnyShape, R extends JsonValue | void> {
   readonly description: string;
   readonly input: ObjectSchema<S>;
   readonly handler: (args: InferShape<S>, env: ToolCallEnv) => R | Promise<R>;
 }
 
 /** Keeps a tool's handler argument type tied to its input schema. */
-export function defineTool<S extends AnyShape, R>(
+export function defineTool<S extends AnyShape, R extends JsonValue | void>(
   tool: ToolDefinition<S, R>,
 ): ToolDefinition<S, R> {
   return tool;
 }
 
-export type AnyTool = ToolDefinition<any, unknown>;
+// oxlint-disable-next-line typescript/no-explicit-any -- a registry of heterogeneous tool types.
+export type AnyTool = ToolDefinition<any, JsonValue | void>;
 
 export interface PanelDefinition<Tools extends Record<string, AnyTool>> {
   readonly id: string;
@@ -34,13 +44,19 @@ export interface PanelDefinition<Tools extends Record<string, AnyTool>> {
   readonly entry?: string;
   readonly devUrl?: string;
   readonly url?: string;
+  readonly previewUrl?: string;
+  readonly orbitProject?: string;
   readonly capabilities?: readonly string[];
   readonly tools: Tools;
 }
 
-export type ToolInput<T> = T extends ToolDefinition<infer S, unknown> ? InferShapeInput<S> : never;
+export type ToolInput<T> =
+  T extends ToolDefinition<infer S, JsonValue | void> ? InferShapeInput<S> : never;
+/** `void` handlers resolve to `null`, the same value an agent receives. */
 export type ToolResult<T> = T extends { handler: (...args: never[]) => infer R }
-  ? Awaited<R>
+  ? Awaited<R> extends void
+    ? null
+    : Awaited<R>
   : never;
 
 export interface ConnPanelManifestTool {
@@ -50,34 +66,30 @@ export interface ConnPanelManifestTool {
 }
 
 /** The `conn-panel.json` shape Conn reads (`PanelAddonManifest` in panels/addons.rs). */
-export interface ConnPanelManifest {
-  readonly id: string;
-  readonly name: string;
-  readonly icon?: string;
-  readonly needsProject?: boolean;
-  readonly entry?: string;
-  readonly devUrl?: string;
-  readonly url?: string;
-  readonly capabilities?: readonly string[];
+export type ConnPanelManifest = Omit<PanelDefinition<never>, "tools"> & {
   readonly tools: readonly ConnPanelManifestTool[];
-}
+};
 
 export class UnknownToolError extends Error {
   override name = "UnknownToolError";
 }
 
+export class ToolResultError extends Error {
+  override name = "ToolResultError";
+}
+
 export interface ConnPanel<Tools extends Record<string, AnyTool>> {
   readonly definition: PanelDefinition<Tools>;
   readonly manifest: ConnPanelManifest;
-  /** Validates `args` against the tool's schema, then runs its handler. */
-  run(tool: string, args: unknown, env: ToolCallEnv): Promise<unknown>;
+  /** Validates `args`, runs the handler, and returns its result as plain JSON. */
+  run(tool: string, args: unknown, env: ToolCallEnv): Promise<JsonValue>;
 }
 
 export function definePanel<Tools extends Record<string, AnyTool>>(
   definition: PanelDefinition<Tools>,
 ): ConnPanel<Tools> {
   const manifest = buildManifest(definition);
-  const problems = validateManifest(manifest);
+  const problems = [...validateManifest(manifest), ...lintTools(manifest.tools)];
   if (problems.length > 0) {
     throw new Error(`Invalid Conn panel "${definition.id}": ${problems.join("; ")}`);
   }
@@ -90,10 +102,54 @@ export function definePanel<Tools extends Record<string, AnyTool>>(
         throw new UnknownToolError(`Unknown tool "${tool}". Available tools: ${known}.`);
       }
       const spec = definition.tools[tool]!;
-      const parsed = spec.input.parse(args ?? {}, tool);
-      return spec.handler(parsed, env);
+      // Conn sends `{}` when an agent omits arguments; `null` is a real (invalid) value.
+      const parsed = spec.input.parse(args === undefined ? {} : args, tool);
+      return toJsonResult(await spec.handler(parsed, env), tool);
     },
   };
+}
+
+/**
+ * Copies a handler result into plain JSON, or throws naming the offending path. Both the UI and
+ * agents get this copy, so they can never see different values.
+ */
+export function toJsonResult(value: unknown, tool: string): JsonValue {
+  const seen = new Set<object>();
+  const walk = (current: unknown, path: string): JsonValue => {
+    if (current === null || typeof current === "string" || typeof current === "boolean") {
+      return current;
+    }
+    if (typeof current === "number") {
+      if (!Number.isFinite(current)) throw new ToolResultError(`${path} must be a finite number`);
+      return current;
+    }
+    if (typeof current !== "object") {
+      throw new ToolResultError(`${path} is a ${typeof current}, which JSON cannot carry`);
+    }
+    if (seen.has(current)) throw new ToolResultError(`${path} is a circular reference`);
+    seen.add(current);
+    try {
+      if (Array.isArray(current)) {
+        return current.map((item, index) => {
+          if (item === undefined) throw new ToolResultError(`${path}[${index}] is undefined`);
+          return walk(item, `${path}[${index}]`);
+        });
+      }
+      const proto = Object.getPrototypeOf(current);
+      if (proto !== Object.prototype && proto !== null) {
+        const kind = (current as object).constructor?.name ?? "object";
+        throw new ToolResultError(`${path} is a ${kind}; return plain objects, arrays and values`);
+      }
+      const out: Record<string, JsonValue> = {};
+      for (const [key, item] of Object.entries(current)) {
+        if (item !== undefined) out[key] = walk(item, `${path}.${key}`);
+      }
+      return out;
+    } finally {
+      seen.delete(current);
+    }
+  };
+  return value === undefined ? null : walk(value, `${tool} result`);
 }
 
 function buildManifest<Tools extends Record<string, AnyTool>>(
@@ -111,78 +167,146 @@ function buildManifest<Tools extends Record<string, AnyTool>>(
 }
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const ORBIT_PROJECT_PATTERN = /^[a-z0-9][a-z0-9-]{0,99}$/;
 const TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
-function isLoopback(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "[::1]";
+function parseUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    return parsed.username || parsed.password ? null : parsed;
+  } catch {
+    return null;
+  }
 }
 
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+function hasDomainSuffix(host: string, suffix: string): boolean {
+  if (host.startsWith("[") || /^\d+(\.\d+){3}$/.test(host)) return false;
+  const lower = host.replace(/\.+$/, "");
+  return lower.length > suffix.length && lower.endsWith(suffix) && !lower.startsWith(".");
+}
+
+/** `is_valid_dev_url` in panels/addons.rs. */
+function isValidDevUrl(raw: string): boolean {
+  const url = parseUrl(raw);
+  if (!url) return false;
+  if (url.protocol === "http:") {
+    return isLoopbackHost(url.hostname) || hasDomainSuffix(url.hostname, ".test");
+  }
+  if (url.protocol === "https:") {
+    return hasDomainSuffix(url.hostname, ".test") || hasDomainSuffix(url.hostname, ".orbit");
+  }
+  return false;
+}
+
+/** `is_valid_panel_url` in panels/addons.rs. */
+function isValidPanelUrl(raw: string): boolean {
+  const url = parseUrl(raw);
+  if (!url) return false;
+  if (url.protocol === "https:") return url.hostname !== "";
+  return url.protocol === "http:" && isLoopbackHost(url.hostname);
+}
+
+/** The path checks of `validate_entry_path`, minus the on-disk ones. */
+function entryProblem(entry: string): string | null {
+  if (entry.includes("\0") || entry.includes("\\")) return "entry contains illegal characters";
+  if (entry.startsWith("/")) return "entry must be relative";
+  const segments = entry.split("/").filter((part) => part !== "" && part !== ".");
+  if (segments.includes("..")) return "entry must stay inside the add-on folder";
+  if (segments.length === 0) return "entry must reference a file";
+  return null;
+}
+
+const optionalString = (value: unknown) => value === undefined || typeof value === "string";
+const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+
 /**
- * Mirrors the checks Conn applies when it loads `conn-panel.json` (`load_addon_dir`), plus the
- * tool-schema rules agents rely on. Returns human-readable problems; empty means valid.
+ * Accepts and rejects what Conn's loader (`load_addon_dir` in panels/addons.rs) does, except
+ * that Conn also needs the `entry` file on disk when no URL is set. Empty means valid.
  */
 export function validateManifest(value: unknown): string[] {
-  const problems: string[] = [];
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return ["manifest must be a JSON object"];
   }
   const manifest = value as Record<string, unknown>;
+  const problems: string[] = [];
+
   if (typeof manifest.id !== "string" || !ID_PATTERN.test(manifest.id)) {
     problems.push("id must match ^[a-z0-9][a-z0-9-]{0,47}$");
   }
   if (typeof manifest.name !== "string" || manifest.name.trim() === "") {
     problems.push("name must be a non-empty string");
   }
-  const entry = typeof manifest.entry === "string" ? manifest.entry.trim() : "";
-  const devUrl = typeof manifest.devUrl === "string" ? manifest.devUrl.trim() : "";
-  const url = typeof manifest.url === "string" ? manifest.url.trim() : "";
-  if (!entry && !devUrl && !url) {
+  for (const key of ["icon", "entry", "url", "previewUrl", "orbitProject", "devUrl"]) {
+    if (!optionalString(manifest[key])) problems.push(`${key} must be a string`);
+  }
+  if (manifest.needsProject !== undefined && typeof manifest.needsProject !== "boolean") {
+    problems.push("needsProject must be a boolean");
+  }
+  const caps = manifest.capabilities;
+  if (caps !== undefined && (!Array.isArray(caps) || caps.some((c) => typeof c !== "string"))) {
+    problems.push("capabilities must be an array of strings");
+  }
+
+  const devUrl = trimmed(manifest.devUrl);
+  const url = trimmed(manifest.url);
+  const previewUrl = trimmed(manifest.previewUrl);
+  const orbitProject = trimmed(manifest.orbitProject);
+  const entry = trimmed(manifest.entry);
+  if (devUrl && !isValidDevUrl(devUrl)) {
+    problems.push("devUrl must be an http:// loopback, http(s)://*.test, or https://*.orbit URL");
+  }
+  if (url && !isValidPanelUrl(url)) {
+    problems.push("url must be an https:// or loopback http:// URL");
+  }
+  if (previewUrl && !isValidPanelUrl(previewUrl)) {
+    problems.push("previewUrl must be an https:// or loopback http:// URL");
+  }
+  if (orbitProject && !ORBIT_PROJECT_PATTERN.test(orbitProject)) {
+    problems.push("orbitProject must be a lowercase slug");
+  }
+  if (!entry && !devUrl && !url && !previewUrl) {
     problems.push("declare at least one of entry, devUrl, or url");
   }
-  if (entry && (entry.startsWith("/") || entry.split(/[\\/]/).includes(".."))) {
-    problems.push("entry must be a relative path inside the panel folder");
-  }
-  if (devUrl) {
-    try {
-      const parsed = new URL(devUrl);
-      const host = parsed.hostname;
-      const ok =
-        (parsed.protocol === "http:" && (isLoopback(host) || host.endsWith(".test"))) ||
-        (parsed.protocol === "https:" && (host.endsWith(".test") || host.endsWith(".orbit")));
-      if (!ok || parsed.username || parsed.password) {
-        problems.push("devUrl must be http:// loopback, http(s)://*.test, or https://*.orbit");
-      }
-    } catch {
-      problems.push("devUrl must be a URL");
-    }
-  }
-  if (manifest.capabilities !== undefined) {
-    const caps = manifest.capabilities;
-    if (!Array.isArray(caps) || caps.some((cap) => typeof cap !== "string")) {
-      problems.push("capabilities must be an array of strings");
-    }
-  }
-  if (!Array.isArray(manifest.tools)) {
-    problems.push("tools must be an array");
-    return problems;
-  }
-  const seen = new Set<string>();
-  for (const [index, raw] of manifest.tools.entries()) {
-    const tool = (raw ?? {}) as Record<string, unknown>;
-    const label = typeof tool.name === "string" ? tool.name : `tools[${index}]`;
-    if (typeof tool.name !== "string" || !TOOL_NAME_PATTERN.test(tool.name)) {
-      problems.push(`${label}: name must match ^[a-zA-Z0-9_-]{1,64}$`);
-    } else if (seen.has(tool.name)) {
-      problems.push(`${label}: duplicate tool name`);
+  const badEntry = entry ? entryProblem(entry) : null;
+  if (badEntry) problems.push(badEntry);
+
+  if (manifest.tools !== undefined) {
+    if (!Array.isArray(manifest.tools)) {
+      problems.push("tools must be an array");
     } else {
-      seen.add(tool.name);
+      for (const [index, raw] of manifest.tools.entries()) {
+        const tool = raw as Record<string, unknown> | null;
+        if (tool === null || typeof tool !== "object" || Array.isArray(tool)) {
+          problems.push(`tools[${index}] must be an object`);
+        } else if (typeof tool.name !== "string") {
+          problems.push(`tools[${index}].name must be a string`);
+        } else if (!optionalString(tool.description)) {
+          problems.push(`tools[${index}].description must be a string`);
+        }
+      }
     }
-    if (typeof tool.description !== "string" || tool.description.trim() === "") {
-      problems.push(`${label}: description must be a non-empty string`);
+  }
+  return problems;
+}
+
+/** Rules beyond Conn's loader that keep tools usable by agents. `definePanel` enforces them. */
+export function lintTools(tools: readonly ConnPanelManifestTool[]): string[] {
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const tool of tools) {
+    if (!TOOL_NAME_PATTERN.test(tool.name)) {
+      problems.push(`${tool.name}: name must match ^[a-zA-Z0-9_-]{1,64}$`);
+    } else if (seen.has(tool.name)) {
+      problems.push(`${tool.name}: duplicate tool name`);
     }
-    const schema = tool.inputSchema as Record<string, unknown> | undefined;
-    if (!schema || schema.type !== "object") {
-      problems.push(`${label}: inputSchema must be a JSON Schema with type "object"`);
+    seen.add(tool.name);
+    if (tool.description.trim() === "") problems.push(`${tool.name}: description is empty`);
+    if (tool.inputSchema.type !== "object") {
+      problems.push(`${tool.name}: inputSchema must have type "object"`);
     }
   }
   return problems;

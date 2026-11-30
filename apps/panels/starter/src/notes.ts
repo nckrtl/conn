@@ -1,10 +1,10 @@
 export type NoteTone = "info" | "success" | "warning";
 
-export interface Note {
+export type Note = {
   readonly id: number;
   readonly text: string;
   readonly tone: NoteTone;
-}
+};
 
 type Listener = () => void;
 

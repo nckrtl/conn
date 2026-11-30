@@ -104,8 +104,7 @@ export function connectConnPanel<T extends Record<string, AnyTool>>(
     // Conn evaluates this with `returnByValue`, so results must be plain JSON and failures
     // must reject with an Error whose message the agent will read.
     async handleToolCall(tool, args) {
-      const result = await panel.run(tool, args, env("agent"));
-      return result === undefined ? null : JSON.parse(JSON.stringify(result));
+      return panel.run(tool, args, env("agent"));
     },
   };
   win.__connPanel = api;

@@ -148,6 +148,13 @@ button {
   cursor: pointer;
 }
 
+.count {
+  margin-right: auto;
+  align-self: center;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
 .error {
   margin: 0;
   color: var(--destructive-foreground);

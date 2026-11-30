@@ -13,16 +13,19 @@ export const panel = definePanel({
       description:
         "Add a note for the current Conn thread and return it with the thread's note count.",
       input: t.object({
-        text: t.string({ minLength: 1, maxLength: 280, description: "The note text." }),
+        text: t.string({
+          minLength: 1,
+          maxLength: 280,
+          nonBlank: true,
+          description: "The note text. Leading and trailing whitespace is removed.",
+        }),
         tone: t.default(
           t.enum(["info", "success", "warning"], { description: "Color of the note." }),
           "info",
         ),
       }),
       handler({ text, tone }, { context }) {
-        const trimmed = text.trim();
-        if (trimmed === "") throw new Error("add_note.text must not be blank");
-        const note = notesStore.add(context.ownerKey, trimmed, tone);
+        const note = notesStore.add(context.ownerKey, text.trim(), tone);
         return {
           note,
           ownerKey: context.ownerKey,

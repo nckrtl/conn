@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { t, ToolArgumentError } from "@conn/panel-sdk";
+import { type Infer, type InferInput, t, ToolArgumentError } from "@conn/panel-sdk";
 
 const input = t.object({
   text: t.string({ minLength: 1, maxLength: 5 }),
@@ -50,7 +50,69 @@ describe("t schema", () => {
     [{ text: "a", tags: ["x", "y", "z"] }, "args.tags must have at most 2 items"],
     [{ text: "a", pinned: "yes" }, "args.pinned must be a boolean"],
     [{ text: "a", colour: "red" }, "args.colour is not a known argument"],
+    [{ text: "a", toString: "x" }, "args.toString is not a known argument"],
+    [{ text: null }, "args.text must be a string"],
+    [{ text: "a", tone: null }, 'args.tone must be one of "info", "warning"'],
+    [{ text: "a", count: null }, "args.count must be a number"],
+    [{ text: "🙂🙂🙂🙂🙂🙂" }, "args.text must be at most 5 characters"],
   ])("rejects %j", (value, message) => {
     expect(() => input.parse(value, "args")).toThrow(new ToolArgumentError(message));
+  });
+});
+
+describe("JSON Schema and runtime agree", () => {
+  test("lengths count code points, as JSON Schema does", () => {
+    expect(input.parse({ text: "🙂🙂🙂🙂🙂" }, "args")).toMatchObject({ text: "🙂🙂🙂🙂🙂" });
+  });
+
+  test("nonBlank is a schema pattern and a runtime rule", () => {
+    const text = t.string({ minLength: 1, nonBlank: true });
+    expect(text.json).toEqual({ type: "string", minLength: 1, pattern: "\\S" });
+    expect(() => text.parse(" \n\t ", "text")).toThrow(
+      new ToolArgumentError("text must not be blank"),
+    );
+    expect(text.parse(" ok ", "text")).toBe(" ok ");
+  });
+
+  test("a default must satisfy its schema", () => {
+    expect(() => t.default(t.string({ minLength: 3 }), "no")).toThrow(
+      "default must be at least 3 characters",
+    );
+  });
+
+  test("nested defaults fill in, and each call gets its own copy", () => {
+    const options = t.object({
+      filters: t.default(
+        t.object({
+          tags: t.default(t.array(t.string()), []),
+          limit: t.default(t.number({ integer: true }), 10),
+        }),
+        {},
+      ),
+    });
+    expect(options.json.properties).toEqual({
+      filters: {
+        type: "object",
+        properties: {
+          tags: { type: "array", items: { type: "string" }, default: [] },
+          limit: { type: "integer", default: 10 },
+        },
+        additionalProperties: false,
+        default: {},
+      },
+    });
+    const first = options.parse({}, "args");
+    first.filters.tags.push("mutated");
+    expect(options.parse({}, "args")).toEqual({ filters: { tags: [], limit: 10 } });
+    expect(options.parse({ filters: { limit: 3 } }, "args")).toEqual({
+      filters: { tags: [], limit: 3 },
+    });
+
+    // Callers may omit defaulted fields at any depth; handlers always receive them.
+    const input: InferInput<typeof options> = { filters: { limit: 3 } };
+    const output: Infer<typeof options> = { filters: { tags: [], limit: 3 } };
+    // @ts-expect-error -- the handler-side type always has the defaulted `tags`.
+    const missing: Infer<typeof options> = { filters: { limit: 3 } };
+    expect([input, output, missing]).toHaveLength(3);
   });
 });

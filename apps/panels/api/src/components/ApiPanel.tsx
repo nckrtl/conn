@@ -23,7 +23,6 @@ import { API_METHODS, type ApiRequestDraft } from "@/types";
 
 export function ApiPanel() {
   const [editorTab, setEditorTab] = useState<EditorTab>("headers");
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to window key events
   useEffect(() => installSendShortcut(window, sendActiveDraft), []);
   const bridge = useApiPanelStore((state) => state.bridge);
   const activeOwnerKey = useApiPanelStore((state) => state.activeOwnerKey);

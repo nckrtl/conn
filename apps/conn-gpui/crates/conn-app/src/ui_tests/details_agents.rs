@@ -211,6 +211,7 @@ fn rows_carry_environment_model_status_and_elapsed(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_click_on_the_remote_row_opens_its_thread_on_its_environment(cx: &mut TestAppContext) {
     let (window, app) = mount(cx, true, true);
+    let _subscriptions = connect_mini(cx, &app);
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
     click_row(
         cx,
@@ -271,6 +272,7 @@ fn a_delegated_child_the_shell_does_not_link_to_its_parent_is_still_listed(
 #[gpui_kit::test]
 fn a_linked_delegated_task_beyond_the_timeline_is_a_subagent_not_a_row(cx: &mut TestAppContext) {
     let (window, app) = mount(cx, false, false);
+    let _subscriptions = connect_mini(cx, &app);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             let mut mini = linked_mini_shell("/work/mini", "Mini diagnostics");
@@ -309,6 +311,7 @@ fn a_linked_delegated_task_beyond_the_timeline_is_a_subagent_not_a_row(cx: &mut 
 #[gpui_kit::test]
 fn a_paged_in_delegated_task_opens_on_the_environment_that_paged_it_in(cx: &mut TestAppContext) {
     let (window, app) = mount(cx, false, false);
+    let _subscriptions = connect_mini(cx, &app);
     let base = linked_mini_shell("/work/mini", "Mini diagnostics");
     let mut task = base.threads[0].clone();
     task.id = "thread-old-task".to_owned();

@@ -626,7 +626,7 @@ pub fn thread_lineage<'a, 'b>(
     let parent_env = shell
         .find_thread_with_environment(thread.id())
         .and_then(|(_, env)| env);
-    for child in shell.every_thread() {
+    for (child, environment) in shell.every_thread_with_environment() {
         let Some(from) = child.delegated_from.as_ref() else {
             continue;
         };
@@ -641,7 +641,7 @@ pub fn thread_lineage<'a, 'b>(
         }
         // The environment that supplied it, so a click opens it there.
         let mut agent = shell_agent(child, timeline, now_secs);
-        agent.environment_id = shell.merged_environment_of(&child.id).map(str::to_owned);
+        agent.environment_id = environment.map(str::to_owned);
         rows.push(agent);
     }
     for row in rows {

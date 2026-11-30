@@ -1049,3 +1049,10 @@ impl ChatView {
         cx.notify();
     }
 }
+
+#[cfg(test)]
+impl ChatView {
+    pub(crate) fn unconnected_notice(&self) -> Option<&str> {
+        self.unconnected_server.as_deref()
+    }
+}

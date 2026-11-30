@@ -305,15 +305,41 @@ impl ConnApp {
         if origins.is_linked_thread(thread_id) {
             return Some(origins.environment_of_thread(thread_id));
         }
-        // A linked environment's older settled pages are merged in without an origin entry.
-        if let Some(environment) = self.shell.merged_environment_of(thread_id) {
-            return Some(environment);
+        // A child opened from its row, on the server that row came from (older pages of two
+        // servers can share an id).
+        if let Some((_, environment)) = self
+            .linked
+            .opened_child
+            .as_ref()
+            .filter(|(child, _)| child == thread_id)
+        {
+            return Some(environment.as_str());
         }
+        // A linked environment's older settled pages are merged in without an origin entry.
+        self.shell.merged_environment_of(thread_id)
+    }
+
+    /// The child opened on its own server, if one is.
+    pub(super) fn linked_opened_child(&self) -> Option<&str> {
         self.linked
             .opened_child
             .as_ref()
-            .filter(|(child, _)| child == thread_id && self.shell.find_thread(thread_id).is_none())
-            .map(|(_, environment)| environment.as_str())
+            .map(|(child, _)| child.as_str())
+    }
+
+    pub(super) fn forget_opened_child(&mut self) {
+        self.linked.opened_child = None;
+    }
+
+    /// Whether `thread_id` is a child opened on a server whose connection serves it, which the
+    /// merged shell need not list.
+    pub(super) fn opened_child_served(&self, thread_id: &str) -> bool {
+        self.linked
+            .opened_child
+            .as_ref()
+            .is_some_and(|(child, environment)| {
+                child == thread_id && self.linked_connection(environment).is_some()
+            })
     }
 
     pub(crate) fn open_remote_child(
@@ -323,18 +349,28 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let primary = self.primary_environment_id();
-        if self.shell.find_thread(child).is_some() {
-            let owner = self.linked_environment_of_thread(child).unwrap_or(&primary);
-            if owner != environment {
-                self.chat.update(cx, |chat, cx| {
-                    chat.set_error(
-                        Some("This thread ID is also in another environment.".to_owned()),
-                        cx,
-                    )
-                });
-                return;
-            }
-        } else if environment != primary && self.linked_connection(environment).is_none() {
+        // A task's receipt names the server by the id it reports for itself; the app knows it
+        // by its Orbit target id, through the config that server sent.
+        let environment = match self.link_environment(environment) {
+            super::thread_links::LinkEnvironment::Target(target) => target,
+            super::thread_links::LinkEnvironment::Primary => primary.clone(),
+            super::thread_links::LinkEnvironment::Unknown => environment.to_owned(),
+        };
+        let environment = environment.as_str();
+        let linked = environment != primary;
+        // The row's own server must hold it: another server's copy of the id is not it.
+        if self.shell.find_thread(child).is_some()
+            && !self.shell.holds_in(child, linked.then_some(environment))
+        {
+            self.chat.update(cx, |chat, cx| {
+                chat.set_error(
+                    Some("This thread ID is also in another environment.".to_owned()),
+                    cx,
+                )
+            });
+            return;
+        }
+        if linked && self.linked_connection(environment).is_none() {
             // Switching a server on from here is a follow-up; this says where to do it.
             let name = self
                 .orbit
@@ -345,8 +381,7 @@ impl ConnApp {
                 .update(cx, |chat, cx| chat.set_unconnected_server(Some(name), cx));
             return;
         }
-        self.linked.opened_child =
-            (environment != primary).then(|| (child.to_owned(), environment.to_owned()));
+        self.linked.opened_child = linked.then(|| (child.to_owned(), environment.to_owned()));
         self.select_thread(child, cx);
     }
 

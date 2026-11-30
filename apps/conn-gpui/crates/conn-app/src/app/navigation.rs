@@ -15,8 +15,10 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let thread_id = thread_id.into();
-        self.chat
-            .update(cx, |chat, cx| chat.set_unconnected_server(None, cx));
+        // A child opened on its own server is forgotten once another thread opens.
+        if self.linked_opened_child() != Some(thread_id.as_str()) {
+            self.forget_opened_child();
+        }
         let project_id = self
             .shell
             .find_thread(&thread_id)

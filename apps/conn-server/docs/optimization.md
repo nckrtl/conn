@@ -100,3 +100,20 @@ conn-server out of 22,659,287 bytes of musl executable text. Cargo llvm-lines
 on the conn-server library counted 3,177,966 lines of release IR. The largest
 specialization accounted for 5,627 lines (0.18%); it deserializes the thread
 shell. Neither number by itself establishes removable binary size.
+
+### Rejected experiment: TCP_NODELAY on the main listener
+
+A one-line listener change reduced command-to-both-streams p50 from 43.03–47.11 ms
+in three baseline runs to 7.52 ms in the first candidate run. Both stripped
+binaries were 36,669,720 bytes. The candidate retained 34.2 MiB RSS after
+120 seconds idle.
+
+The socket change also increased CPU per reply when the client pipelined requests.
+On loopback an authenticated client sent batches of 64 Effect RPC Ping frames,
+waited for all 64 Pong frames, and repeated. After 12 warmup batches it timed
+100 batches. The test alternated binaries in ABBA order twice. Linux process
+CPU (user + system, 100 ticks/s) was 6–7 ticks for every baseline run and
+9–11 ticks for every candidate run. At 600 batches (38,400 replies), the two
+baselines used 39 and 40 ticks, and the candidates used 58 and 65 ticks.
+The candidate completed the bursts faster, but the per-reply CPU regression
+exceeded the variation between repeats. Reverted before committing production code.

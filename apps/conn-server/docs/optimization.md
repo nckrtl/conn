@@ -146,6 +146,36 @@ p99 was 175.62/320.48 ms. Both servers exited successfully. The allocation
 gain was repeatable, but the latency gate failed. The three production
 constructor changes were reverted. The cause of the higher tail is unknown.
 
+### Shell snapshot arrays
+
+The packed control made 37,980 allocations on stacks containing both the
+shell snapshot constructor and the JSON value serializer (2.42% of all
+1,569,168 calls). They allocated 3,346,440 bytes in total. A deeper selector
+profile attributed 33,325 of 1,506,617 calls (2.21%) to the same pair of
+frames. These counts identify the opportunity before changing the constructor.
+
+A probe built one snapshot from ten distinct recorded thread rows and one
+fixture project. Moving the two owned arrays into their existing object
+positions reduced construction from 983 allocation calls to eight. Both
+versions produced the same 18,997 bytes, SHA-256
+`dfe653d4bb1ec505785f07900e127da50ca9586bb716491c89df51509a468e68`.
+The probe excluded fixture parsing from its count. Whole-server measurements
+use the restored control after the event-envelope change was reverted.
+
+Two whole-server DHAT comparisons used ten recorded turns and the same
+RPC workload. On the restored base the candidate removed all 33,798 calls
+on snapshot serializer stacks. Total allocations fell from 1,504,249 to
+1,443,659 (4.03%) and total allocated bytes from 374,988,069 to 366,875,379
+(2.16%). Peak heap rose from 8,583,802 to 8,932,597 bytes (4.06%).
+At global peak, live bytes on snapshot stacks fell from 92,570 to 5,725.
+Higher live allocations elsewhere outweighed that local saving in this run.
+The measurement does not establish why the global peak rose.
+
+On the earlier owned-JSON base, total allocations fell from 1,462,121 to
+1,391,467 and peak heap rose from 8,476,663 to 8,743,216 bytes (3.14%).
+Reject the candidate because neither comparison passed the whole-process
+peak heap gate. The original constructor was restored.
+
 ### SQLite statement preparation
 
 The deeper selector DHAT run had 407,919 allocation calls with SQLite
@@ -368,3 +398,50 @@ Initial allocation counts stayed at 4,818 and 2,567. Reallocations rose from
 551 to 837 for RPC and from 334 to 487 for MCP. The probe used the system
 allocator and counted retained bytes as allocated minus deallocated bytes.
 Measure startup and which tables the workload initializes before adopting this.
+
+### Parity audit observations
+
+The Codex comparison with the checked-in T3 server found 47 frame and result
+differences in six rollback scenarios. The other 41 scenarios had zero open
+differences. The untouched baseline reproduced all 47 in the same order by
+scenario, frame or result, and field. The three named rollback cases had 6,
+9 and 6 differences. Their recorded counterparts had 7, 11 and 8.
+The Rust provider source is identical in the baseline and Git selector builds.
+Before the optimization baseline, commit `deb8a3d85c` ported upstream
+`fd9b7e83ec` to make a retry stop at the kept native turn. Its first page
+asks for one more turn to include that boundary. The checked-in TypeScript
+server still requests the number of turns to drop. With a single recorded
+turn per page, Rust follows a cursor for which the stub has no reply.
+The comparison records the discrepancy and retains the original expectation.
+
+The Claude model catalog check also reports that the generated catalog is out
+of date on both the untouched baseline and the selector build.
+The baseline and candidate status probes produced identical differences.
+In the Claude disabled, missing-cli, version-fails and version-hangs cases,
+the only changed JSON field was the third model's additional `fastMode`
+option in Rust. In the Codex models-hang case, Rust's stub recorded SIGTERM
+and T3's recorded no signal. The selector change preserves both behaviors.
+
+The selector workspace passed 2,314 tests with 19 ignored across 54 targets,
+both in CI and locally. The successful local serial run used a fresh PID
+namespace with a child reaper. Earlier shared-host runs hit timeouts and
+a GitHub fixture failure. The Orbit flow passed after its release replay
+binary was built, and the Claude T3 recorded-session check passed.
+The full BeautifulRust lint configuration completed with warnings elsewhere
+in the workspace and none on the changed Git selector lines. The standard
+workspace Clippy run with warnings denied passed. The direct Claude adapter
+comparison also passed, including its additional login-shell environments.
+
+The selector and baseline engine replays each passed 73 of 164 fixture
+variants. Both reported the same three unexpected Codex rollback failures.
+The standalone Grok ACP comparison matched all 17 scenarios. The two
+Antigravity cases reported the same initialization identity differences on
+baseline and candidate. The Grok status comparator varied across runs on
+shared Beast. Running both Rust probe executables on one retained plan gave
+identical status entries in all 14 cases. Provider authentication,
+text generation and the environment canary passed.
+
+A repeat GNU selector profile measured 1,524,398 allocations and 8,270,127
+peak bytes. The first alternating clean builds took 735.31 seconds for the
+baseline and 509.85 for the selector on the shared host. The optimization
+claims no change in build speed.

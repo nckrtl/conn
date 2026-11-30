@@ -183,6 +183,20 @@ impl WebPanelConfig {
         super::addons::origin_of_url(external)
     }
 
+    /// The one origin whose documents may receive the bridge credentials: the remote origin, the
+    /// configured loopback dev origin (scheme, host and port), or the bridge's own origin for
+    /// bundled files. A navigation or redirect anywhere else gets nothing.
+    #[must_use]
+    pub(crate) fn credential_origin(&self, bridge_url: Option<&str>) -> Option<String> {
+        match self.external_url.as_deref() {
+            Some(external) if super::addons::is_loopback_url(external) => {
+                super::addons::origin_of_url(external)
+            }
+            Some(_) => self.remote_bridge_origin(),
+            None => bridge_url.and_then(super::addons::origin_of_url),
+        }
+    }
+
     /// The bridge setup for this panel. A remote panel gets no static root, so its origin
     /// cannot read the add-on directory through the bridge.
     #[must_use]
@@ -210,6 +224,7 @@ impl WebPanelConfig {
             capabilities,
             allowed_origins: self.remote_bridge_origin().into_iter().collect(),
             requests_store,
+            requests_origin: self.credential_origin(None),
         }
     }
 
@@ -574,7 +589,7 @@ impl WebPanelHost {
             .zip(bridge_url_owned.as_deref())
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
-        let config_bridge_origin = config.remote_bridge_origin();
+        let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         let ax_id = format!("web-panel-{}", config.id);
         let annotator_id = format!("web-panel.{}", config.id);
         let label = config.label;
@@ -1140,5 +1155,44 @@ mod tests {
             loopback_no_caps.resolve_target_url(Some(("http://127.0.0.1:54321", "tok123")));
         assert_eq!(no_caps_url, "http://127.0.0.1:5182");
         assert!(!no_caps_attach);
+    }
+
+    #[test]
+    fn bridge_credentials_reach_only_the_configured_origin() {
+        let dev = WebPanelConfig {
+            id: "api-addon".to_owned(),
+            label: "API Client".to_owned(),
+            external_url: Some("http://127.0.0.1:5181/".to_owned()),
+            static_root: None,
+            capabilities: vec!["api.send".to_owned()],
+            requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
+        };
+        let origin = dev.credential_origin(Some("http://127.0.0.1:40000"));
+        assert_eq!(origin.as_deref(), Some("http://127.0.0.1:5181"));
+        let payload = json!({ "url": "http://127.0.0.1:40000", "token": "t" });
+        for other in [
+            "http://127.0.0.1:5182/",
+            "http://localhost:5181/",
+            "https://127.0.0.1:5181/",
+        ] {
+            assert!(
+                build_bridge_delivery_js(origin.as_deref(), other, &payload).is_none(),
+                "{other}"
+            );
+        }
+        assert!(
+            build_bridge_delivery_js(origin.as_deref(), "http://127.0.0.1:5181/x", &payload)
+                .is_some()
+        );
+        let bundled = WebPanelConfig {
+            external_url: None,
+            ..dev
+        };
+        assert_eq!(
+            bundled
+                .credential_origin(Some("http://127.0.0.1:40000"))
+                .as_deref(),
+            Some("http://127.0.0.1:40000")
+        );
     }
 }

@@ -1317,8 +1317,10 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>> {
+        // Same rule as validation: an `api` that resolves to an installed add-on (the bundled API
+        // Client carrying the dev URL, or a user/profile override) dispatches to that add-on.
         #[cfg(feature = "panel-api")]
-        if addon_id == "api"
+        if addons::routes_to_configured_web_api(addon_id, &self.addons)
             && let Some(url) = web_panel::configured_api_panel_url()
         {
             let host = self.ensure_web_api(&url, window, cx);

@@ -63,6 +63,9 @@ pub(crate) struct WebBridgeConfig {
     /// The saved-requests file this bridge may read and write. Set by the host for the bundled
     /// API Client only, never from a manifest.
     pub(crate) requests_store: Option<PathBuf>,
+    /// The page origin allowed to call `/api/requests` (the configured dev origin); `None` means
+    /// the bridge's own origin, which serves the bundled files.
+    pub(crate) requests_origin: Option<String>,
 }
 
 /// The project whose saved requests a bridge may reach, as the host last set it.
@@ -76,6 +79,7 @@ struct RequestsScope {
 #[cfg_attr(not(feature = "panel-api"), allow(dead_code))]
 struct RequestsAccess {
     path: PathBuf,
+    origin: String,
     scope: Arc<Mutex<RequestsScope>>,
 }
 
@@ -114,6 +118,7 @@ impl WebBridge {
             capabilities,
             allowed_origins: HashSet::new(),
             requests_store: None,
+            requests_origin: None,
         })
     }
 
@@ -130,8 +135,10 @@ impl WebBridge {
             let _guard = crate::live::RT.enter();
             TcpListener::from_std(std_listener)?
         };
+        let own_origin = format!("http://127.0.0.1:{port}");
         let requests = config.requests_store.map(|path| RequestsAccess {
             path,
+            origin: config.requests_origin.unwrap_or(own_origin),
             scope: Arc::new(Mutex::new(RequestsScope::default())),
         });
         let requests_scope = requests.as_ref().map(|access| Arc::clone(&access.scope));
@@ -858,6 +865,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
             let is_get = head.method == "GET";
             handle_requests(
                 &mut stream,
+                head.origin.as_deref(),
                 is_get,
                 head.content_length,
                 head.body_prefix,
@@ -884,6 +892,9 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
 #[derive(serde::Deserialize)]
 struct SaveRequests {
     scope: String,
+    /// What the panel last read or saved for this scope; edits merge against it by request id.
+    #[serde(default)]
+    base: Option<conn_api_client::store::ApiProjectRequests>,
     project: conn_api_client::store::ApiProjectRequests,
 }
 
@@ -893,6 +904,7 @@ struct SaveRequests {
 #[cfg(feature = "panel-api")]
 async fn handle_requests(
     stream: &mut TcpStream,
+    origin: Option<&str>,
     is_get: bool,
     content_length: usize,
     body_prefix: Vec<u8>,
@@ -903,6 +915,16 @@ async fn handle_requests(
     let Some(access) = state.requests.as_ref() else {
         return build_http_response(404, "Not Found", json, cors, &json_error_body("Not found"));
     };
+    // Only the authorized page: another loopback origin holding a leaked token gets nothing.
+    if origin.is_some_and(|origin| origin != access.origin) {
+        return build_http_response(
+            403,
+            "Forbidden",
+            json,
+            cors,
+            &json_error_body("Origin not allowed"),
+        );
+    }
     if is_get {
         let current = access
             .scope
@@ -962,8 +984,17 @@ async fn handle_requests(
             &json_error_body("Requests scope is not this panel's project"),
         );
     }
-    match conn_api_client::store::write_project_to_file(&access.path, &save.scope, save.project) {
-        Ok(()) => build_http_response(200, "OK", json, cors, b"{\"ok\":true}"),
+    match conn_api_client::store::write_project_to_file(
+        &access.path,
+        &save.scope,
+        save.base.as_ref(),
+        save.project,
+    ) {
+        Ok(merged) => {
+            let body = serde_json::to_vec(&serde_json::json!({ "ok": true, "project": merged }))
+                .unwrap_or_else(|_| json_error_body("Failed to serialize requests"));
+            build_http_response(200, "OK", json, cors, &body)
+        }
         Err(err) => build_http_response(
             500,
             "Internal Server Error",
@@ -1160,6 +1191,7 @@ mod tests {
             capabilities: HashSet::new(), // no api.send capability
             allowed_origins: HashSet::new(),
             requests_store: None,
+            requests_origin: None,
         })
         .expect("start bridge");
 
@@ -1443,6 +1475,7 @@ mod tests {
             capabilities,
             allowed_origins,
             requests_store: None,
+            requests_origin: None,
         })
         .expect("start scoped orbit.gateway bridge");
 
@@ -1569,6 +1602,16 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             if body != serde_json::json!({ "scope": null, "project": null }) {
                 return Err(format!("projectless read {body}"));
+            }
+
+            let other_origin = client
+                .get(format!("{}/api/requests", trusted.url()))
+                .header("Authorization", format!("Bearer {}", trusted.token()))
+                .header("Origin", "http://127.0.0.1:5182")
+                .send()
+                .await;
+            if status(other_origin)? != 403 {
+                return Err("another loopback origin read saved requests".into());
             }
 
             trusted.set_requests_scope(Some("proj-a"));

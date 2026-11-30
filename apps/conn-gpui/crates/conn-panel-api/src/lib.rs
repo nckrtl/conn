@@ -50,6 +50,8 @@ pub struct ApiPanel {
     tokens: Tokens,
     project_key: Option<String>,
     store: ApiRequestStore,
+    /// The shown project as last read from or written to the shared file, to merge edits against.
+    saved_base: Option<conn_api_client::store::ApiProjectRequests>,
     url_input: Entity<InputState>,
     body_input: Entity<TextareaState>,
     header_inputs: HashMap<String, (Entity<InputState>, Entity<InputState>)>,
@@ -129,6 +131,7 @@ impl ApiPanel {
             tokens,
             project_key: None,
             store: load_store(),
+            saved_base: None,
             url_input,
             body_input,
             header_inputs: HashMap::new(),
@@ -185,9 +188,9 @@ impl ApiPanel {
         self.project_key = project_key;
         if let Some(key) = &self.project_key {
             // The web API Client may have edited this project since this panel last read it.
-            if let Some(project) =
-                default_store_path().and_then(|path| read_project_from_file(&path, key))
-            {
+            self.saved_base =
+                default_store_path().and_then(|path| read_project_from_file(&path, key));
+            if let Some(project) = self.saved_base.clone() {
                 self.store.by_project_key.insert(key.clone(), project);
             }
             self.store.ensure_request(key, None);
@@ -210,15 +213,21 @@ impl ApiPanel {
 
     /// Writes only the shown project, so a stale copy of another project never overwrites
     /// what the web API Client saved there.
-    fn persist(&self) {
-        let (Some(path), Some(key)) = (default_store_path(), self.project_key.as_deref()) else {
+    /// Edits merge by request id against what this panel last read, so another surface's edits
+    /// to other requests of the project survive; the merged result becomes what this panel shows.
+    fn persist(&mut self) {
+        let (Some(path), Some(key)) = (default_store_path(), self.project_key.clone()) else {
             return;
         };
-        let Some(project) = self.store.project(key).cloned() else {
+        let Some(project) = self.store.project(&key).cloned() else {
             return;
         };
-        if let Err(error) = write_project_to_file(&path, key, project) {
-            eprintln!("api panel: could not save requests: {error}");
+        match write_project_to_file(&path, &key, self.saved_base.as_ref(), project) {
+            Ok(merged) => {
+                self.store.by_project_key.insert(key, merged.clone());
+                self.saved_base = Some(merged);
+            }
+            Err(error) => eprintln!("api panel: could not save requests: {error}"),
         }
     }
 

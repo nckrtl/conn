@@ -958,15 +958,20 @@ fn a_plain_link_does_not_reschedule_chip_conversion_on_every_render(cx: &mut Tes
             )),
             cx,
         );
+        // Read it before the update ends: in tests gpui draws dirty windows when effects flush,
+        // so the render takes the change as soon as this update returns.
+        assert!(
+            composer.token_context_dirty_for_test(),
+            "a thread-list change marks the token context dirty"
+        );
     });
-    assert!(composer.read_with(cx, |composer, _| composer.token_context_dirty_for_test()));
     for _ in 0..3 {
         step(cx, window, |window, cx| window.render_frame(cx));
     }
     composer.read_with(cx, |composer, cx| {
         assert!(
             !composer.token_context_dirty_for_test(),
-            "the render took the context change once"
+            "the render took the context change once and nothing marked it again"
         );
         assert_eq!(
             composer.inline_token_count_for_test(cx),

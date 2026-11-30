@@ -130,6 +130,29 @@ describe("lossless JSON formatting", () => {
     );
   });
 
+  test("an 8 MiB string field formats exactly in the response pane and Format JSON", () => {
+    const blob = `${"a".repeat(8 * 1024 * 1024)}\\u00e9\\"`;
+    const text = `{"id":9007199254740993,"blob":"${blob}","n":1e400}`;
+    const expected = `{\n  "id": 9007199254740993,\n  "blob": "${blob}",\n  "n": 1e400\n}`;
+    expect(formatRequestBody(text)).toBe(expected);
+    expect(
+      formatResponseBody({
+        error: null,
+        status: 200,
+        statusText: "OK",
+        url: "https://app.test/",
+        headers: [{ name: "Content-Type", value: "application/json" }],
+        body: text,
+        bodyEncoding: "text",
+        size: text.length,
+        truncated: false,
+        durationMs: 1,
+      }),
+    ).toBe(expected);
+    const unterminated = text.slice(0, -12);
+    expect(formatRequestBody(unterminated)).toBe(unterminated);
+  });
+
   test("text that is not strict JSON stays exactly as typed", () => {
     for (const text of ['{"a":1,}', "{'a':1}", '{"a":01}', '{"a":1} x', "", "NaN"]) {
       expect(prettyJson(text)).toBeNull();

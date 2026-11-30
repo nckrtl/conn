@@ -361,6 +361,10 @@ impl ConnApp {
                 });
                 return;
             }
+            // Its saved copy opens now; its environment is linked (and woken) to bring it live.
+            if environment != primary && self.linked_connection(environment).is_none() {
+                self.link_child_environment(environment, cx);
+            }
         } else if environment != primary && self.linked_connection(environment).is_none() {
             self.connect_for_child(environment, child, cx);
             return;
@@ -398,22 +402,7 @@ impl ConnApp {
             chat.set_error(None, cx);
             chat.set_notice(Some(format!("Connecting to {label}…")), cx);
         });
-        if !self.linked.settings.is_enabled(environment) {
-            self.set_linked_environment_enabled(environment, true, cx);
-        }
-        if let Some(instance_id) = target.instance_id() {
-            if !target.is_awake() {
-                self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
-            }
-            // Already chosen: the switch is on, so ask the plan again (it may pair now).
-            if self.linked.settings.instances.contains(environment) {
-                self.sync_linked_environments(cx);
-            } else {
-                self.set_linked_instance(environment, true, cx);
-            }
-        } else {
-            self.sync_linked_environments(cx);
-        }
+        self.link_child_environment(environment, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PENDING_CHILD_TIMEOUT).await;
             let _ = this.update(cx, |app, cx| {
@@ -432,6 +421,45 @@ impl ConnApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Links a child's environment through Orbit, as Settings › Connections does: a switched-off
+    /// environment is switched on again, an Instance is switched on and woken when it sleeps,
+    /// and the plan pairs it now, even when a recent attempt failed.
+    fn link_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
+            return;
+        };
+        self.linked.pair_attempted_at_ms.remove(environment);
+        if !self.linked.settings.is_enabled(environment) {
+            self.set_linked_environment_enabled(environment, true, cx);
+        }
+        if let Some(instance_id) = target.instance_id() {
+            if !target.is_awake() {
+                self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
+            }
+            // Already chosen: the switch is on, so ask the plan again (it may pair now).
+            if self.linked.settings.instances.contains(environment) {
+                self.sync_linked_environments(cx);
+            } else {
+                self.set_linked_instance(environment, true, cx);
+            }
+        } else {
+            self.sync_linked_environments(cx);
+        }
+    }
+
+    /// Drops a waiting subagent open once the user leaves the thread it was clicked from, so
+    /// its notice, or a late error, never shows in another thread.
+    pub(super) fn leave_pending_child(&mut self, selected: &str, cx: &mut Context<'_, Self>) {
+        if self
+            .linked
+            .pending_child
+            .as_ref()
+            .is_some_and(|pending| pending.from_thread.as_deref() != Some(selected))
+        {
+            self.clear_pending_child(cx);
+        }
     }
 
     /// Opens the subagent that waited for `environment`, now that it is connected, while the
@@ -469,9 +497,18 @@ impl ConnApp {
         }
     }
 
+    /// Ends the waiting subagent open with `message`, shown only while the thread it was clicked
+    /// from is still the open one (a draft opened meanwhile does not go through `select_thread`).
     fn fail_pending_child(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        let still_there = self
+            .linked
+            .pending_child
+            .as_ref()
+            .is_some_and(|pending| pending.from_thread == self.layout.selected_thread_id);
         self.clear_pending_child(cx);
-        self.show_child_error(message, cx);
+        if still_there {
+            self.show_child_error(message, cx);
+        }
     }
 
     fn clear_pending_child(&mut self, cx: &mut Context<'_, Self>) {

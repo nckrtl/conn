@@ -620,3 +620,47 @@ fn a_subagent_on_a_machine_orbit_does_not_list_says_so(cx: &mut TestAppContext) 
     );
     assert_eq!(chat_notice(cx, &app), None);
 }
+
+#[gpui_kit::test]
+fn leaving_the_parent_while_a_subagent_connects_clears_its_notice_at_once(cx: &mut TestAppContext) {
+    let app = click_unlinked_subagent(cx);
+    assert!(chat_notice(cx, &app).is_some());
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-pinned", cx)));
+    cx.read(|cx| assert_eq!(app.read(cx).pending_child_for_test(), None));
+    assert_eq!(chat_notice(cx, &app), None);
+    assert_eq!(chat_error(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn a_saved_subagent_of_an_unconnected_instance_opens_and_links_that_instance(
+    cx: &mut TestAppContext,
+) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unlinked_instance("env-dlf")],
+                None,
+            ));
+            // Its saved copy lists the child; nothing connects it.
+            app.add_linked_shell_for_test(
+                "env-dlf",
+                "dlf-leden",
+                linked_mini_shell("/srv/workspace", "Profile width"),
+                cx,
+            );
+            app.open_remote_child("env-dlf", "thread-mini", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
+        assert_eq!(
+            app.linked_instance_settings_for_test(),
+            vec!["env-dlf".to_owned()]
+        );
+        assert_eq!(app.pending_child_for_test(), None);
+    });
+}

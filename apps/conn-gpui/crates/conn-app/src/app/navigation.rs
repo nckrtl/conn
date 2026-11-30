@@ -15,6 +15,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let thread_id = thread_id.into();
+        self.leave_pending_child(&thread_id, cx);
         let project_id = self
             .shell
             .find_thread(&thread_id)

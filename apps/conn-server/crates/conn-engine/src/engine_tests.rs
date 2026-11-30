@@ -6384,7 +6384,10 @@ async fn working_threads_include_archived_runs_and_skip_idle_threads() {
         project_id: project_id(),
         worktree_path: None,
     };
-    assert_eq!(engine.working_threads().await.unwrap(), [working.clone()]);
+    assert_eq!(
+        engine.working_threads().await.unwrap(),
+        std::slice::from_ref(&working)
+    );
     dispatch(
         &engine,
         json!({"type": "thread.archive", "commandId": "c4", "threadId": "t1"}),

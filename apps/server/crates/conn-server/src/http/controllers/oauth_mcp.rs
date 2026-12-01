@@ -22,13 +22,14 @@ use crate::{
 
 use super::{app_state, no_store};
 
-fn urls(headers: &HeaderMap) -> Urls {
+fn urls(headers: &HeaderMap, forwarded_proto: Option<&crate::http::ForwardedProto>) -> Urls {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| forwarded_proto.and_then(|p| p.0.as_deref()));
     Urls::from_host(
         headers.get(header::HOST).and_then(|v| v.to_str().ok()),
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            == Some("https"),
+        proto == Some("https"),
     )
 }
 
@@ -107,14 +108,20 @@ pub struct DecisionRequest {
 }
 
 fn approval_error(message: &str) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"_tag": "AuthMcpApprovalError", "message": message})),
+    no_store(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"_tag": "AuthMcpApprovalError", "message": message})),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
-pub async fn decision(headers: HeaderMap, Json(request): Json<DecisionRequest>) -> Response {
+pub async fn decision(
+    forwarded_proto: Option<Extension<crate::http::ForwardedProto>>,
+    headers: HeaderMap,
+    payload: Result<Json<DecisionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
     let state = match app_state().await {
         Ok(state) => state,
         Err(response) => return response,
@@ -122,8 +129,12 @@ pub async fn decision(headers: HeaderMap, Json(request): Json<DecisionRequest>) 
     let Some(oauth) = service(&state).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Json(request) = match payload {
+        Ok(json) => json,
+        Err(error) => return approval_error(&format!("Invalid approval request: {error}")),
+    };
     let auth = state.auth.clone();
-    let urls = urls(&headers);
+    let urls = urls(&headers, forwarded_proto.as_deref());
     // Spending the code writes `auth.json`.
     let decided = tokio::task::spawn_blocking(move || {
         oauth.decide(&auth, &urls, &request.authorization, &request.decision)
@@ -138,8 +149,9 @@ pub async fn decision(headers: HeaderMap, Json(request): Json<DecisionRequest>) 
 
 pub async fn token(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    forwarded_proto: Option<Extension<crate::http::ForwardedProto>>,
     headers: HeaderMap,
-    Form(request): Form<TokenRequest>,
+    payload: Result<Form<TokenRequest>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let state = match app_state().await {
         Ok(state) => state,
@@ -148,8 +160,12 @@ pub async fn token(
     let Some(oauth) = service(&state).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Form(request) = match payload {
+        Ok(form) => form,
+        Err(error) => return registration_error("invalid_request", &error.body_text()),
+    };
     let auth = state.auth.clone();
-    let urls = urls(&headers);
+    let urls = urls(&headers, forwarded_proto.as_deref());
     let client = ClientInfo::from_request(
         None,
         None,

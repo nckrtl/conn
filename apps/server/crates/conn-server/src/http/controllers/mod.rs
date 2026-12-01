@@ -17,11 +17,8 @@ use laravel::http::middleware::LimitBody;
 
 use crate::{
     AppState,
-    http::{
-        MAX_MESSAGE_BYTES,
-        middleware::{
-            require_bearer, require_orchestration_protocol, require_providers_manage, require_scope,
-        },
+    http::middleware::{
+        require_bearer, require_orchestration_protocol, require_providers_manage, require_scope,
     },
     laravel_app::LateAppState,
 };
@@ -153,10 +150,7 @@ pub fn register_routes(routing: &mut laravel::routing::Routing) {
                 "/api/settings/provider-instances",
                 settings::mutate_provider_instances,
             )
-            .middleware((
-                require_providers_manage,
-                LimitBody::bytes(MAX_MESSAGE_BYTES),
-            ));
+            .middleware((require_providers_manage, LimitBody::none()));
 
         // DefinitionsController
         route

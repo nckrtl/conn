@@ -67,8 +67,43 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(ws))
         .merge(crate::routes::router())
         .with_state(state)
-        .fallback_service(laravel_router)
+        .fallback_service(laravel_router.layer(axum_middleware::from_fn(laravel_parity)))
         .layer(axum_middleware::from_fn(cors))
+}
+
+/// Original `x-forwarded-proto` header captured before Laravel's `TrustProxies` runs, so
+/// `OAuthMcpController` sees the exact proxy scheme even when `ConnectInfo<SocketAddr>` is
+/// absent (such as in unit tests).
+#[derive(Clone, Debug)]
+pub struct ForwardedProto(pub(crate) Option<String>);
+
+/// Preserves exact Axum path matching and `405 Method Not Allowed` empty-body semantics for
+/// routes served by the embedded Laravel router:
+/// - Rejects non-root trailing slashes (e.g. `/health/`) with `404` instead of normalizing.
+/// - Captures `x-forwarded-proto` before Laravel's `TrustProxies` runs.
+/// - Strips Laravel's negotiated error body on `405`, preserving the `Allow` header.
+async fn laravel_parity(mut request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path.len() > 1 && path.ends_with('/') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let forwarded_proto = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    request
+        .extensions_mut()
+        .insert(ForwardedProto(forwarded_proto));
+    let response = next.run(request).await;
+    if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+        let mut empty = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        if let Some(allow) = response.headers().get(header::ALLOW) {
+            empty.headers_mut().insert(header::ALLOW, allow.clone());
+        }
+        return empty;
+    }
+    response
 }
 
 /// Packaged T3 allows any origin: credentials are bearer tokens, never cookies.
@@ -3451,6 +3486,297 @@ done
                 "{label} must return internal_error code"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_returns_404_and_method_not_allowed_has_empty_body_and_allow_header() {
+        let (addr, _auth) = serve().await;
+
+        let (status, _) = call(addr, "GET /health/ HTTP/1.1", "").await;
+        assert_eq!(status, 404, "trailing slash on /health/ must return 404");
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"POST /health HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").expect("HTTP response");
+        assert!(
+            head.starts_with("HTTP/1.1 405 "),
+            "POST /health must return 405, got: {head}"
+        );
+        assert!(
+            body.is_empty(),
+            "405 response body must be empty, got: {body:?}"
+        );
+        let has_allow = head
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("allow:"));
+        assert!(has_allow, "405 response must preserve Allow header: {head}");
+    }
+
+    #[tokio::test]
+    async fn provider_instances_oversized_content_length_checks_auth_and_engine_first() {
+        let (addr, auth) = serve().await;
+        let session = auth
+            .issue_session(auth::SessionRequest {
+                scopes: vec!["providers:manage".into()],
+                label: Some("admin".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap();
+
+        // Unauthenticated with >16 MiB Content-Length -> 401 (never early 413).
+        let unauth_req = "POST /api/settings/provider-instances HTTP/1.1\r\n\
+             host: localhost\r\n\
+             content-type: application/json\r\n\
+             content-length: 20000000\r\n\
+             connection: close\r\n\r\n";
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(unauth_req.as_bytes()).await.unwrap();
+        let mut unauth_resp = String::new();
+        stream.read_to_string(&mut unauth_resp).await.unwrap();
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 401 "),
+            "unauthenticated oversized request must return 401, got: {unauth_resp}"
+        );
+
+        // Authenticated with providers:manage and no engine -> 503 engine_unavailable (never early 413).
+        let auth_req = format!(
+            "POST /api/settings/provider-instances HTTP/1.1\r\n\
+             host: localhost\r\n\
+             authorization: Bearer {}\r\n\
+             content-type: application/json\r\n\
+             content-length: 20000000\r\n\
+             connection: close\r\n\r\n",
+            session.token
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(auth_req.as_bytes()).await.unwrap();
+        let mut auth_resp = String::new();
+        stream.read_to_string(&mut auth_resp).await.unwrap();
+        assert!(
+            auth_resp.starts_with("HTTP/1.1 503 "),
+            "authenticated oversized request without engine must return 503, got: {auth_resp}"
+        );
+        let (_, body) = auth_resp.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json, json!({ "reason": "engine_unavailable" }));
+    }
+
+    #[tokio::test]
+    async fn malformed_oauth_inputs_return_custom_400_envelopes_with_no_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-malformed-oauth-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = AuthStore::open(dir.join("auth.json")).unwrap();
+        let oauth = Arc::new(crate::oauth::McpOAuth::new(&dir));
+        let deps = crate::methods::Deps {
+            oauth: Some(oauth),
+            ..crate::methods::Deps::default()
+        };
+        let (_, descriptor) = tokio::sync::watch::channel(json!({}));
+        let state = AppState {
+            table: Arc::new(crate::method_table(&deps)),
+            auth,
+            descriptor,
+            engine: None,
+            deps,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+        let send_raw = |head: String, body: String| async move {
+            let req = format!(
+                "{head}\r\nhost: localhost\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            raw
+        };
+
+        let assert_no_store = |head: &str| {
+            let lower = head.to_ascii_lowercase();
+            assert!(
+                lower.contains("cache-control: no-store"),
+                "missing cache-control: no-store in: {head}"
+            );
+            assert!(
+                lower.contains("pragma: no-cache"),
+                "missing pragma: no-cache in: {head}"
+            );
+        };
+
+        // POST /oauth/token with malformed form body -> 400 EnvironmentRequestInvalidError + no-store
+        let raw = send_raw(
+            "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded".into(),
+            "grant_type=only".into(),
+        )
+        .await;
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 400 "), "{raw}");
+        assert_no_store(head);
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["_tag"], "EnvironmentRequestInvalidError");
+
+        // POST /oauth/mcp/decision with `{}` -> 400 AuthMcpApprovalError + no-store
+        let raw = send_raw(
+            "POST /oauth/mcp/decision HTTP/1.1\r\ncontent-type: application/json".into(),
+            "{}".into(),
+        )
+        .await;
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 400 "), "{raw}");
+        assert_no_store(head);
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["_tag"], "AuthMcpApprovalError");
+
+        // POST /oauth/mcp/token with malformed content-type/body -> 400 RFC 6749 error + no-store
+        let raw = send_raw(
+            "POST /oauth/mcp/token HTTP/1.1\r\ncontent-type: application/json".into(),
+            "{}".into(),
+        )
+        .await;
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 400 "), "{raw}");
+        assert_no_store(head);
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["error"], "invalid_request");
+        assert!(value["error_description"].as_str().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oauth_mcp_preserves_x_forwarded_proto_https_behind_tls_proxy() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-oauth-mcp-proto-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":true}"#,
+        )
+        .unwrap();
+        let env = Arc::new(
+            crate::environment::Environment::load(
+                &dir,
+                None,
+                dir.clone(),
+                crate::restart::Restart::default(),
+            )
+            .unwrap(),
+        );
+        let auth = env.auth.clone();
+        let oauth = Arc::new(crate::oauth::McpOAuth::new(&dir));
+        let deps = crate::methods::Deps {
+            oauth: Some(oauth),
+            environment: Some(env),
+            ..crate::methods::Deps::default()
+        };
+        let (_, descriptor) = tokio::sync::watch::channel(json!({}));
+        let state = AppState {
+            table: Arc::new(crate::method_table(&deps)),
+            auth: auth.clone(),
+            descriptor,
+            engine: None,
+            deps,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+        // 1. Register an MCP client.
+        let reg_body = json!({
+            "client_name": "peer-test",
+            "redirect_uris": ["http://127.0.0.1:9999/callback"],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        })
+        .to_string();
+        let (reg_status, reg_resp) = call(
+            addr,
+            "POST /oauth/mcp/register HTTP/1.1\r\ncontent-type: application/json",
+            &reg_body,
+        )
+        .await;
+        assert_eq!(reg_status, 201, "{reg_resp}");
+        let client_id = serde_json::from_str::<Value>(&reg_resp).unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 2. Issue a pairing code and approve with `x-forwarded-proto: https`.
+        let pairing = auth
+            .issue_pairing(auth::PairingRequest {
+                scopes: auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some("peer".into()),
+                ttl_ms: auth::PAIRING_CODE_TTL_MS,
+                session_ttl_ms: None,
+            })
+            .unwrap();
+        let decision_body = json!({
+            "authorization": {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": "http://127.0.0.1:9999/callback",
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                "code_challenge_method": "S256",
+                "resource": "https://proxy.example.test/mcp",
+                "state": "st-1",
+            },
+            "decision": {
+                "_tag": "pairing-code",
+                "code": pairing.code,
+                "access": "read-only",
+            },
+        })
+        .to_string();
+        let req = format!(
+            "POST /oauth/mcp/decision HTTP/1.1\r\n\
+             host: proxy.example.test\r\n\
+             x-forwarded-proto: https\r\n\
+             content-type: application/json\r\n\
+             content-length: {}\r\n\
+             connection: close\r\n\r\n{}",
+            decision_body.len(),
+            decision_body
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        assert!(
+            raw.starts_with("HTTP/1.1 200 "),
+            "expected 200 with https resource when x-forwarded-proto: https is preserved, got: {raw}"
+        );
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let redirect_to = serde_json::from_str::<Value>(body).unwrap()["redirectTo"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            redirect_to.contains("code="),
+            "expected authorization code in redirectTo, got: {redirect_to}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -78,11 +78,22 @@ pub struct TokenRequest {
 pub async fn token(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Form(request): Form<TokenRequest>,
+    payload: Result<Form<TokenRequest>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let state = match app_state().await {
         Ok(state) => state,
         Err(response) => return response,
+    };
+    let Form(request) = match payload {
+        Ok(form) => form,
+        Err(_) => {
+            return no_store(error(
+                StatusCode::BAD_REQUEST,
+                "EnvironmentRequestInvalidError",
+                "invalid_request",
+                "invalid_command",
+            ));
+        }
     };
     // The exchange writes `auth.json` and may read T3's pairing table: blocking work.
     let exchanged =

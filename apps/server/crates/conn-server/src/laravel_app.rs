@@ -316,6 +316,7 @@ pub(crate) fn router_for_state(state: crate::AppState) -> axum::Router {
         })
         .with_middleware(|middleware, _| {
             middleware.remove::<TrustHosts>();
+            middleware.trust_proxies(["*"]);
             middleware.remove::<TrimStrings>();
             middleware.remove::<ConvertEmptyStringsToNull>();
             middleware.remove::<SpoofMethods>();
@@ -396,6 +397,7 @@ fn build_application(
             // Conn listens on loopback ephemeral ports, Tailscale IPs, LAN IPs, and Orbit
             // proxy hosts; TrustHosts would reject those Host headers with 400 Bad Request.
             middleware.remove::<TrustHosts>();
+            middleware.trust_proxies(["*"]);
             middleware.remove::<TrimStrings>();
             middleware.remove::<ConvertEmptyStringsToNull>();
             middleware.remove::<SpoofMethods>();

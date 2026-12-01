@@ -2202,13 +2202,13 @@ fn map_item_status(status: TurnItemStatus) -> ItemStatus {
 
 fn upsert_entry(
     entries: &mut Vec<TimelineEntry>,
-    entry: TimelineEntry,
+    mut entry: TimelineEntry,
     ordinal: Option<i64>,
     ordinals: &HashMap<String, i64>,
 ) -> bool {
     if let TimelineEntry::QueuedUser {
-        ref id,
-        ref run_id,
+        ref mut id,
+        ref mut run_id,
         ref message_id,
         ..
     } = entry
@@ -2244,9 +2244,19 @@ fn upsert_entry(
             .min_by_key(|(_, rank)| *rank)
             .map(|(idx, _)| idx);
         if let Some(mut idx) = matching_idx {
-            let mut changed = removed || entries[idx] != entry;
+            let matched_run_id = match &entries[idx] {
+                TimelineEntry::QueuedUser { run_id, .. } => run_id.clone(),
+                _ => unreachable!("only queued rows match"),
+            };
+            let mut changed = removed;
             for i in (0..entries.len()).rev() {
-                if i != idx && match_rank(&entries[i]).is_some() {
+                let distinct_run = matches!(
+                    &entries[i],
+                    TimelineEntry::QueuedUser { run_id, .. }
+                        if !run_id.is_empty() && !matched_run_id.is_empty()
+                            && run_id != &matched_run_id
+                );
+                if i != idx && !distinct_run && match_rank(&entries[i]).is_some() {
                     entries.remove(i);
                     if i < idx {
                         idx -= 1;
@@ -2254,8 +2264,23 @@ fn upsert_entry(
                     changed = true;
                 }
             }
+            if run_id.is_empty() {
+                *run_id = matched_run_id;
+            }
+            // Server updates reuse the message's ID across distinct queued runs.
+            if entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != idx && e.id() == id)
+            {
+                *id = entries[idx].id().to_owned();
+            }
+            changed |= entries[idx] != entry;
             entries[idx] = entry;
             return changed;
+        }
+        if entries.iter().any(|e| e.id() == id) {
+            *id = format!("{id}:{run_id}");
         }
         entries.push(entry);
         return true;
@@ -3669,7 +3694,11 @@ mod queued_user_tests {
             expected,
             "reconciliation keeps both runs"
         );
-        for (id, run) in [("turn-item:m:r2", "r2"), ("turn-item:m", "r1")] {
+        for (id, run) in [
+            ("turn-item:m:r2", "r2"),
+            ("turn-item:m", "r2"),
+            ("turn-item:m", "r1"),
+        ] {
             for _ in 0..2 {
                 let before = state.entries.clone();
                 assert!(
@@ -3684,6 +3713,58 @@ mod queued_user_tests {
                     queued_rows(&state),
                     expected,
                     "queue identities and order must survive"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pending_items_before_run_created_keep_distinct_row_ids() {
+        let mut state = ThreadState::new("t");
+        for run in ["r1", "r2"] {
+            assert!(
+                state.apply_domain_event(item("turn-item:m", run, "m", "queued_turn", "pending")),
+                "each distinct run must insert a queued row"
+            );
+        }
+        let expected = vec![("turn-item:m", "r1", "m"), ("turn-item:m:r2", "r2", "m")];
+        assert_eq!(
+            queued_rows(&state),
+            expected,
+            "server IDs must be disambiguated"
+        );
+        for run in ["r2", "r1"] {
+            assert!(
+                !state.apply_domain_event(item("turn-item:m", run, "m", "queued_turn", "pending")),
+                "replaying a server ID must preserve the disambiguated row"
+            );
+            assert_eq!(
+                queued_rows(&state),
+                expected,
+                "queue identities must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_replay_without_run_id_preserves_known_runs() {
+        let mut state = ThreadState::new("t");
+        state.apply_domain_event(message("m"));
+        state.apply_domain_event(run("run.created", "r1", "m", "queued", 1));
+        state.apply_domain_event(run("run.created", "r2", "m", "queued", 2));
+        let expected = vec![("turn-item:m", "r1", "m"), ("turn-item:m:r2", "r2", "m")];
+        for id in ["turn-item:m", "turn-item:m:r2"] {
+            for _ in 0..2 {
+                let before = state.entries.clone();
+                assert!(
+                    !state.apply_domain_event(item(id, "", "m", "queued_turn", "pending")),
+                    "a replay without a run ID must retain the matched run ID"
+                );
+                assert_eq!(state.entries, before, "neither known run may be removed");
+                assert_eq!(
+                    queued_rows(&state),
+                    expected,
+                    "queue identities must survive"
                 );
             }
         }

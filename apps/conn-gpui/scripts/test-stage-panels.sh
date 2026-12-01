@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Checks stage-panels.sh, the one routine that builds the bundled web panels for bundle-app.sh and
-# dev-hot.sh and publishes them into a bundle. Fixture cases run with a stub `bun` (node answers
-# its `-e` manifest reads) and, for fault injection, a stub `mv`; the DX cases run dev-hot.sh and
-# the dx codesign wrapper with stub `dx`, `cargo` and real codesign. When the pinned Bun is
-# installed, it also builds and stages the real apps/panels list. Runs on Linux.
+# dev-hot.sh and publishes them into a bundle. Fixture cases run with a stub `bun` whose `-e`
+# scripts (manifest reads, the atomic directory exchange) run on the real pinned Bun; the stub can
+# fail the exchange or SIGKILL the helper around it. The DX cases run dev-hot.sh and the dx
+# codesign wrapper with stub `dx`, `cargo` and real codesign. It also builds and stages the real
+# apps/panels list. Needs Bun 1.4.3 (set CONN_BUN); runs on Linux and macOS.
 set -euo pipefail
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPTS/../../.." && pwd)"
-REAL_MV="$(command -v mv)"
+REAL_BUN="${CONN_BUN:-$(command -v bun || true)}"
+if [[ -z "$REAL_BUN" || "$("$REAL_BUN" --version 2>/dev/null || true)" != 1.4.3 ]]; then
+  echo "test-stage-panels.sh needs bun 1.4.3; set CONN_BUN" >&2
+  exit 1
+fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -40,12 +45,26 @@ setup() {
     echo
     for folder in "$@"; do echo "apps/panels/$folder  # one panel"; done
   } > "$root/apps/panels/bundled-panels.txt"
-  # Stub bun: version 1.4.3, logs cwd and args. `install` drains stdin, as a prompt would. `run
-  # build` writes dist/ unless FAIL_BUILD or NO_ENTRY exists, then runs BUILD_HOOK if present.
-  cat > "$root/stubs/bun" <<'STUB'
+  # Stub bun: version 1.4.3, logs cwd and args. `-e` runs on the real Bun; STUB_SWAP=fail fails
+  # the exchange, kill-before/kill-after SIGKILL the helper just before/after it. `install` drains
+  # stdin, as a prompt would. `run build` writes dist/ unless FAIL_BUILD or NO_ENTRY exists, then
+  # runs BUILD_HOOK if present.
+  cat > "$root/stubs/bun" <<STUB
 #!/usr/bin/env bash
+REAL_BUN="$REAL_BUN"
+STUB
+  cat >> "$root/stubs/bun" <<'STUB'
 if [[ "$1" == "--version" ]]; then echo 1.4.3; exit 0; fi
-if [[ "$1" == "-e" ]]; then exec node "$@"; fi
+if [[ "$1" == "-e" ]]; then
+  if [[ "$2" == *renameat* && -n "${STUB_SWAP:-}" ]]; then
+    case "$STUB_SWAP" in
+      fail) exit 1 ;;
+      kill-before) kill -KILL "$PPID"; exit 1 ;;
+      kill-after) "$REAL_BUN" "$@"; kill -KILL "$PPID"; exit 0 ;;
+    esac
+  fi
+  exec "$REAL_BUN" "$@"
+fi
 echo "$PWD|$*" >> "$STUB_BUN_LOG"
 [[ "$1" == "install" ]] && cat > /dev/null
 if [[ "$*" == "run build" ]]; then
@@ -58,17 +77,6 @@ if [[ "$*" == "run build" ]]; then
 fi
 exit 0
 STUB
-  # Stub mv: on call STUB_MV_AT it fails (`fail`) or SIGTERMs its caller (`term`).
-  cat > "$root/stubs/mv" <<STUB
-#!/usr/bin/env bash
-n=\$(( \$(cat "\$STUB_MV_COUNT" 2>/dev/null || echo 0) + 1 ))
-echo "\$n" > "\$STUB_MV_COUNT"
-if [[ "\$n" == "\${STUB_MV_AT:-0}" ]]; then
-  [[ "\$STUB_MV_MODE" == term ]] && kill -TERM "\$PPID"
-  exit 1
-fi
-exec "$REAL_MV" "\$@"
-STUB
   chmod +x "$root/stubs/"*
   echo "$root"
 }
@@ -77,7 +85,7 @@ stage_env() {
   local root="$1"
   shift
   env -u CONN_BUN -u CONN_DX_PANELS PATH="$root/stubs:$PATH" STUB_BUN_LOG="$root/bun.log" \
-    STUB_MV_COUNT="$root/mv.count" "$@"
+    "$@"
 }
 
 stage() {
@@ -189,7 +197,7 @@ root="$(setup no-entry alpha)"
 panel "$root" alpha alpha
 touch "$root/apps/panels/alpha/NO_ENTRY"
 seed_previous "$root/panels"
-expect_untouched no-entry "$root" "$root/panels" "built no entry 'dist/index.html'"
+expect_untouched no-entry "$root" "$root/panels" 'entry "dist/index.html" does not exist'
 
 root="$(setup duplicate-id alpha beta)"
 panel "$root" alpha same
@@ -216,7 +224,7 @@ bad_manifest id-not-string '{ "id": 7, "entry": "dist/index.html" }'
 bad_manifest entry-backslash '{ "id": "alpha", "entry": "dist\\index.html" }'
 bad_manifest entry-parent '{ "id": "alpha", "entry": "dist/../../index.html" }'
 bad_manifest entry-absolute '{ "id": "alpha", "entry": "/dist/index.html" }'
-bad_manifest entry-outside-dist '{ "id": "alpha", "entry": "conn-panel.json" }'
+bad_manifest entry-trailing-slash '{ "id": "alpha", "entry": "dist/" }'
 bad_manifest entry-symlink-out '{ "id": "alpha", "entry": "dist/index.html" }' \
   'rm dist/index.html; ln -s /etc/hostname dist/index.html'
 bad_manifest entry-dir-symlink-out '{ "id": "alpha", "entry": "dist/assets/index.js" }' \
@@ -224,22 +232,75 @@ bad_manifest entry-dir-symlink-out '{ "id": "alpha", "entry": "dist/assets/index
 bad_manifest entry-dangling '{ "id": "alpha", "entry": "dist/index.html" }' \
   'rm dist/index.html; ln -s missing.html dist/index.html'
 
-# Publication: a failed rename or a SIGTERM after the old tree moves aside restores it whole.
-for mode in fail term; do
-  for at in 1 2; do
-    root="$(setup "publish-$mode-$at" alpha)"
-    panel "$root" alpha alpha
-    seed_previous "$root/panels"
-    rm -f "$root/mv.count"
-    if STUB_MV_AT="$at" STUB_MV_MODE="$mode" stage "$root" "$root/panels"; then
-      fail "publish-$mode-$at: stage-panels.sh succeeded"
-    fi
-    previous_intact "publish-$mode-$at" "$root/panels"
-  done
+# The build may rewrite conn-panel.json; what ships is what gets validated and named.
+root="$(setup regenerated alpha)"
+panel "$root" alpha alpha
+cat > "$root/apps/panels/alpha/BUILD_HOOK" <<'HOOK'
+printf x > dist/released.html
+printf '{ "id": "released-panel", "entry": "dist/released.html" }\n' > conn-panel.json
+HOOK
+if ! stage "$root" "$root/panels"; then
+  fail "regenerated: a valid rewritten manifest was rejected: $(cat "$root/out.log")"
+elif ! grep -q released-panel "$root/panels/released-panel/conn-panel.json" 2>/dev/null \
+  || [[ -e "$root/panels/alpha" ]]; then
+  fail "regenerated: expected the rewritten manifest at released-panel, got: $(ls -A "$root/panels")"
+fi
+bad_manifest regenerated-missing-entry '{ "id": "alpha", "entry": "dist/index.html" }' \
+  "printf '{ \"id\": \"released-panel\", \"entry\": \"dist/released.html\" }' > conn-panel.json"
+bad_manifest regenerated-bad-id '{ "id": "alpha", "entry": "dist/index.html" }' \
+  "printf '{ \"id\": \"Released\", \"entry\": \"dist/index.html\" }' > conn-panel.json"
+
+# conn-app accepts an internal tab in an entry name; so does staging, on a real file.
+root="$(setup tab-entry alpha)"
+panel "$root" alpha alpha
+printf '{ "id": "alpha", "entry": "dist/a\\tb.html" }\n' > "$root/apps/panels/alpha/conn-panel.json"
+printf 'printf x > "dist/a\tb.html"\n' > "$root/apps/panels/alpha/BUILD_HOOK"
+if ! stage "$root" "$root/panels"; then
+  fail "tab-entry: an entry with an internal tab was rejected: $(cat "$root/out.log")"
+elif [[ ! -f "$root/panels/alpha/dist/a"$'\t'"b.html" ]]; then
+  fail "tab-entry: the tab-named entry was not staged"
+fi
+
+# Publication exchanges the new tree with the published one, so the published path always holds a
+# complete tree. Exchange really swaps on this OS: after it, both trees exist at once.
+root="$(setup exchange alpha)"
+panel "$root" alpha alpha
+seed_previous "$root/panels"
+STUB_SWAP=kill-after stage "$root" "$root/panels" && fail "exchange: the helper was not killed"
+[[ -f "$root/panels/alpha/dist/index.html" && ! -e "$root/panels/old-panel" ]] \
+  || fail "exchange: the new tree is not at the published path: $(ls -A "$root/panels")"
+old="$(cd "$root" && ls -d .panels-staging.* 2>/dev/null)"
+[[ -n "$old" && "$(cat "$root/$old/old-panel/marker" 2>/dev/null)" == keep ]] \
+  || fail "exchange: the previous tree was not swapped out whole"
+
+# A persistent exchange failure or a SIGKILL before it leaves the previous tree published.
+for mode in fail kill-before; do
+  root="$(setup "publish-$mode" alpha)"
+  panel "$root" alpha alpha
+  seed_previous "$root/panels"
+  STUB_SWAP="$mode" stage "$root" "$root/panels" && fail "publish-$mode: stage-panels.sh succeeded"
+  [[ "$(cat "$root/panels/old-panel/marker" 2>/dev/null)" == keep && "$(ls -A "$root/panels")" == old-panel ]] \
+    || fail "publish-$mode: the previous panels changed: $(ls -A "$root/panels" 2>&1)"
 done
 
+# A real permission error on the published directory's parent fails safely too.
+root="$(setup publish-readonly alpha)"
+panel "$root" alpha alpha
+seed_previous "$root/out/panels"
+echo "chmod 555 '$root/out'" > "$root/apps/panels/alpha/BUILD_HOOK"
+stage "$root" "$root/out/panels" && fail "publish-readonly: stage-panels.sh succeeded"
+chmod 755 "$root/out"
+[[ "$(ls -A "$root/out/panels")" == old-panel ]] \
+  || fail "publish-readonly: the previous panels changed: $(ls -A "$root/out/panels")"
+
+# First install: nothing published yet, a plain atomic rename.
+root="$(setup first-install alpha)"
+panel "$root" alpha alpha
+stage "$root" "$root/new/panels" || fail "first-install: failed: $(cat "$root/out.log")"
+[[ -f "$root/new/panels/alpha/dist/index.html" ]] || fail "first-install: nothing published"
+
 # The dx codesign wrapper publishes the dev-hot cache before signing. A missing cache, a failed
-# rename or a SIGTERM fails the signing and leaves the bundle's previous panels whole.
+# exchange or a SIGKILL before it fails the signing and leaves the bundle's previous panels whole.
 wrapper_setup() {
   local root
   root="$(setup "$1" alpha)"
@@ -279,17 +340,18 @@ else
   [[ "$(wc -l < "$root/sign.log")" -eq 2 ]] || fail "wrapper: expected binary + bundle signatures"
 fi
 
-for case in missing:0: fail:2:fail term:2:term; do
-  IFS=: read -r name at mode <<< "$case"
+for name in missing fail kill-before; do
   root="$(wrapper_setup "wrapper-$name")"
   cache="$root/cache"
   [[ "$name" == missing ]] && cache="$root/no-such-cache"
-  if wrap_sign "$root" "$cache" STUB_MV_AT="$at" STUB_MV_MODE="$mode"; then
+  if wrap_sign "$root" "$cache" STUB_SWAP="$name"; then
     fail "wrapper-$name: signing succeeded"
   elif [[ -s "$root/sign.log" ]]; then
     fail "wrapper-$name: signed a bundle without its panels"
   fi
-  previous_intact "wrapper-$name" "$root/B.app/Contents/Resources/panels"
+  panels="$root/B.app/Contents/Resources/panels"
+  [[ "$(cat "$panels/old-panel/marker" 2>/dev/null)" == keep && "$(ls -A "$panels")" == old-panel ]] \
+    || fail "wrapper-$name: the previous panels changed: $(ls -A "$panels" 2>&1)"
 done
 
 # DX: dev-hot.sh builds once before `dx serve`; the codesign wrapper publishes the panels into each
@@ -385,11 +447,11 @@ for case in panel cargo; do
   fi
 done
 
-# Real Bun: build the real list with the real panels when the pinned Bun is installed.
+# Real Bun: build the real list with the real panels.
 pinned="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' "$REPO/apps/panels/api/package.json")"
-if [[ "$("${CONN_BUN:-bun}" --version 2>/dev/null || true)" == "$pinned" ]]; then
+if [[ "$("$REAL_BUN" --version 2>/dev/null || true)" == "$pinned" ]]; then
   dest="$WORK/real/Conn GPUI.app/Contents/Resources/panels"
-  if ! "$SCRIPTS/stage-panels.sh" "$dest" > "$WORK/real.log" 2>&1; then
+  if ! CONN_BUN="$REAL_BUN" "$SCRIPTS/stage-panels.sh" "$dest" > "$WORK/real.log" 2>&1; then
     fail "real: stage-panels.sh failed: $(tail -20 "$WORK/real.log")"
   else
     cmp -s "$dest/api-addon/conn-panel.json" "$REPO/apps/panels/api/conn-panel.json" \

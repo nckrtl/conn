@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds every web panel in apps/panels/bundled-panels.txt and stages it at <dest>/<manifest id>
 # (conn-panel.json plus dist/). Each panel builds with the Bun its package.json pins, from its
-# bun.lock (frozen). `--publish` copies an already staged tree into an app bundle. Either way <dest>
-# is swapped in whole: a failed or interrupted run leaves the previous <dest> in place.
+# bun.lock (frozen). `--publish` copies an already staged tree into an app bundle. Either way the
+# new tree is built beside <dest> and exchanged with it in one atomic rename, so <dest> always
+# holds a complete tree, the old one or the new one, even if this script is killed.
 #
 #   scripts/stage-panels.sh <dest>                   # build into a cache, e.g. target/debug/bundled-panels
 #   scripts/stage-panels.sh --publish <src> <dest>   # e.g. into "Conn GPUI.app/Contents/Resources/panels"
@@ -26,24 +27,7 @@ fi
 DEST="${1:?usage: stage-panels.sh [--publish <src>] <dest>}"
 DEST="${DEST%/}"
 STAGING=""
-BACKUP=""
-
-# Puts the previous tree back if the swap did not finish, then drops the leftovers.
-cleanup() {
-  if [[ -n "$BACKUP" && -e "$BACKUP" && ! -e "$DEST" ]]; then
-    mv "$BACKUP" "$DEST" || {
-      echo "stage-panels: could not restore $DEST; the previous panels are at $BACKUP" >&2
-      BACKUP=""
-    }
-  fi
-  if [[ -n "$BACKUP" && -e "$BACKUP" && -e "$DEST" ]]; then
-    rm -rf "$BACKUP"
-  fi
-  if [[ -n "$STAGING" ]]; then
-    rm -rf "$STAGING"
-  fi
-}
-trap cleanup EXIT
+trap '[[ -z "$STAGING" ]] || rm -rf "$STAGING"' EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
@@ -51,44 +35,65 @@ trap 'exit 129' HUP
 mkdir -p "$(dirname "$DEST")"
 STAGING="$(mktemp -d "$(dirname "$DEST")/.panels-staging.XXXXXX")"
 
+# Atomically puts <new> at <dest>: exchanges the two when <dest> exists (renameat2 RENAME_EXCHANGE
+# on Linux, renameatx_np RENAME_SWAP on macOS), else renames without replacing. On any failure
+# <dest> is untouched; there is no fallback that empties it.
+swap_into_place() {
+  "$BUN_BIN" -e '
+    const { dlopen, FFIType } = require("bun:ffi");
+    const fs = require("fs");
+    const [from, to] = process.argv.slice(-2);
+    const darwin = process.platform === "darwin";
+    if (!darwin && process.platform !== "linux") { console.error(`no atomic exchange on ${process.platform}`); process.exit(1); }
+    const name = darwin ? "renameatx_np" : "renameat2";
+    const { symbols } = dlopen(darwin ? "libSystem.B.dylib" : "libc.so.6", {
+      [name]: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
+    });
+    let exists = true;
+    try { fs.lstatSync(to); } catch { exists = false; }
+    const flag = exists ? 2 : darwin ? 4 : 1; // RENAME_SWAP / RENAME_EXCHANGE, else RENAME_EXCL / RENAME_NOREPLACE
+    const at = darwin ? -2 : -100; // AT_FDCWD
+    const c = (p) => Buffer.from(`${p}\0`);
+    if (symbols[name](at, c(from), at, c(to), flag) !== 0) { console.error(`${name} failed for ${to}`); process.exit(1); }
+  ' "$1" "$2" < /dev/null
+}
+
 # Swaps the finished $STAGING in for $DEST, readable by every account (the app may run as another).
+# Afterwards $STAGING holds the previous tree, which the EXIT trap removes.
 publish() {
   chmod -R u+rwX,go+rX,go-w "$STAGING"
-  if [[ -e "$DEST" || -L "$DEST" ]]; then
-    BACKUP="$(dirname "$DEST")/.panels-previous.$$"
-    rm -rf "$BACKUP"
-    mv "$DEST" "$BACKUP" || die "could not move the previous $DEST aside"
-  fi
-  mv "$STAGING" "$DEST" || die "could not publish $DEST"
-  STAGING=""
+  swap_into_place "$STAGING" "$DEST" || die "could not publish $DEST; it is unchanged"
 }
 
-# Reads conn-panel.json the way conn-app's add-on loader does and prints `<id>\n<entry>`, the entry
-# trimmed and normalized. Only dist/ is staged, so the entry must live there.
+# Reads the conn-panel.json in <dir>, the exact bytes that ship, the way conn-app's add-on loader
+# does: raw id `^[a-z0-9][a-z0-9-]{0,47}$`; entry trimmed, no NUL or backslash, relative, no `..`,
+# `.` and empty segments dropped; it must resolve to a regular file inside <dir>, symlinks included.
+# Prints the id only.
 read_manifest() {
   "$BUN_BIN" -e '
+    const fs = require("fs");
+    const path = require("path");
     const fail = (m) => { console.error(m); process.exit(1); };
+    const dir = process.argv.at(-1);
     let m;
-    try { m = JSON.parse(require("fs").readFileSync(process.argv.at(-1), "utf8")); }
-    catch (e) { fail(`invalid JSON: ${e.message}`); }
+    try { m = JSON.parse(fs.readFileSync(path.join(dir, "conn-panel.json"), "utf8")); }
+    catch (e) { fail(`invalid conn-panel.json: ${e.message}`); }
     if (typeof m?.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(m.id))
       fail(`invalid id ${JSON.stringify(m?.id)}`);
-    const raw = typeof m.entry === "string" ? m.entry.trim() : "";
+    const raw = typeof m.entry === "string" ? m.entry.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : "";
     if (!raw) fail("no entry");
-    if (/[\u0000-\u001f\\]/.test(raw) || raw.startsWith("/")) fail(`illegal entry ${JSON.stringify(raw)}`);
+    if (raw.includes("\0") || raw.includes("\\")) fail(`entry ${JSON.stringify(raw)} contains illegal characters`);
+    if (raw.startsWith("/")) fail(`entry ${JSON.stringify(raw)} must be relative`);
     const parts = raw.split("/").filter((p) => p !== "" && p !== ".");
     if (parts.includes("..")) fail(`entry ${JSON.stringify(raw)} leaves the panel folder`);
-    if (parts[0] !== "dist" || parts.length < 2) fail(`entry ${JSON.stringify(raw)} is not under dist/`);
-    console.log(`${m.id}\n${parts.join("/")}`);
+    if (!parts.length) fail("entry must reference a file");
+    const root = fs.realpathSync(dir);
+    let real;
+    try { real = fs.realpathSync(path.join(root, ...parts)); } catch { fail(`entry ${JSON.stringify(parts.join("/"))} does not exist`); }
+    if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile())
+      fail(`entry ${JSON.stringify(parts.join("/"))} is not a file inside the panel`);
+    console.log(m.id);
   ' "$1" < /dev/null
-}
-
-# The entry must resolve to a regular file inside the staged panel, symlinks included.
-check_entry() {
-  local root="$1" entry="$2" real_root real_entry
-  real_root="$(cd -P "$root" && pwd)"
-  real_entry="$(realpath "$root/$entry" 2>/dev/null)" || return 1
-  [[ "$real_entry" == "$real_root/"* && -f "$real_entry" ]]
 }
 
 if [[ -n "$PUBLISH_SRC" ]]; then
@@ -107,8 +112,7 @@ while IFS= read -r line <&3 || [[ -n "$line" ]]; do
   folder="$(echo "$folder" | xargs)"
   [[ -n "$folder" ]] || continue
   src="$REPO_ROOT/$folder"
-  [[ -f "$src/package.json" && -f "$src/conn-panel.json" ]] \
-    || die "$folder needs package.json and conn-panel.json"
+  [[ -f "$src/package.json" ]] || die "$folder needs package.json"
   [[ -f "$src/bun.lock" ]] || die "$folder has no bun.lock"
 
   pinned="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' "$src/package.json")"
@@ -116,18 +120,19 @@ while IFS= read -r line <&3 || [[ -n "$line" ]]; do
   if [[ -z "$pinned" || "$found" != "$pinned" ]]; then
     die "$folder needs bun ${pinned:-<unpinned>} (found ${found:-none}); set CONN_BUN"
   fi
-  manifest="$(read_manifest "$src/conn-panel.json")" || die "$folder/conn-panel.json is not a valid panel manifest"
-  id="${manifest%%$'\n'*}"
-  entry="${manifest#*$'\n'}"
-  [[ ! -e "$STAGING/$id" ]] || die "$folder repeats panel id '$id'"
-
   (cd "$src" && "$BUN_BIN" install --frozen-lockfile && "$BUN_BIN" run build) < /dev/null \
     || die "failed to build $folder"
 
-  mkdir "$STAGING/$id"
-  cp "$src/conn-panel.json" "$STAGING/$id/conn-panel.json"
-  cp -R "$src/dist" "$STAGING/$id/dist"
-  check_entry "$STAGING/$id" "$entry" || die "$folder built no entry '$entry' inside its staged panel"
+  # Copy what ships first, then validate that copy: a build may rewrite conn-panel.json.
+  scratch="$STAGING/.package"
+  rm -rf "$scratch"
+  mkdir "$scratch"
+  [[ -f "$src/conn-panel.json" ]] || die "$folder has no conn-panel.json after its build"
+  cp "$src/conn-panel.json" "$scratch/conn-panel.json"
+  [[ -d "$src/dist" ]] && cp -R "$src/dist" "$scratch/dist"
+  id="$(read_manifest "$scratch")" || die "$folder does not ship a valid panel manifest and entry"
+  [[ ! -e "$STAGING/$id" ]] || die "$folder repeats panel id '$id'"
+  mv "$scratch" "$STAGING/$id"
 done
 exec 3<&-
 

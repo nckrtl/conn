@@ -17,6 +17,13 @@ fail() {
 }
 
 PINNED_BUN=1.4.3
+# The stub bun's `-e` scripts (manifest reads, the atomic exchange) run on the real pinned Bun.
+REAL_BUN="${CONN_BUN:-$(command -v bun || true)}"
+if [[ -z "$REAL_BUN" || "$("$REAL_BUN" --version 2>/dev/null || true)" != "$PINNED_BUN" ]]; then
+  echo "test-bundle-app.sh needs bun $PINNED_BUN; set CONN_BUN" >&2
+  exit 1
+fi
+export REAL_BUN
 
 # Scratch layout: <repo>/apps/conn-gpui/scripts/bundle-app.sh plus stubs on PATH.
 setup() {
@@ -57,7 +64,7 @@ STUB
   cat > "$repo/stubs/bun" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
-if [[ "$1" == "-e" ]]; then exec node "$@"; fi
+if [[ "$1" == "-e" ]]; then exec "$REAL_BUN" "$@"; fi
 echo "$PWD|$*" >> "$STUB_BUN_LOG"
 if [[ "$*" == "run build" ]]; then
   mkdir -p dist/assets

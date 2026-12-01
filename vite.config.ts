@@ -16,6 +16,8 @@ const TEST_EXCLUDE = [
   "apps/conn-server/**",
   // The standalone API panel uses bun:test.
   "apps/panels/api/tests/**",
+  // The standalone panel starter runs these with bun:test.
+  "apps/panels/starter/tests/**",
 ];
 
 // Directories whose tests belong to a package's own test config. desktop also

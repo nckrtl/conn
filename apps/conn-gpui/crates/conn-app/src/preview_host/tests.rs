@@ -63,6 +63,8 @@ pub(crate) struct FakeServer {
     registered: Mutex<Vec<(String, String)>>,
     /// The environment each registration's binding named, in order.
     environments: Mutex<Vec<String>>,
+    /// Each registration's `panel` flag, in order.
+    panels: Mutex<Vec<Option<bool>>>,
     closed: Mutex<Vec<String>>,
     reports: Mutex<Vec<PreviewReportStatusInput>>,
     responses: Mutex<Vec<PreviewAutomationResponse>>,
@@ -91,6 +93,13 @@ impl FakeServer {
     }
     pub(crate) fn closed(&self) -> Vec<String> {
         self.closed.lock().unwrap().clone()
+    }
+    /// Whether the host reported server tab `record` at `url`.
+    pub(crate) fn reported(&self, record: &str, url: &str) -> bool {
+        self.reports.lock().unwrap().iter().any(|report| {
+            report.tab_id == record
+                && matches!(&report.nav_status, PreviewNavStatus::Success(status) if status.url == url)
+        })
     }
 }
 
@@ -138,6 +147,7 @@ impl PreviewApi for FakeServer {
             .lock()
             .unwrap()
             .push(binding.environment_id.clone());
+        self.panels.lock().unwrap().push(binding.panel);
         let mut registered = self.registered.lock().unwrap();
         registered.push((binding.thread_id, binding.tab_id));
         done(DesktopTabConnection {
@@ -202,7 +212,77 @@ impl Fixture {
             id,
             url: url.to_owned(),
             title: String::new(),
+            policy: PagePolicy::default(),
         }
+    }
+
+    /// Add-on `addon`'s panel in `thread`, at `url`, as the app lists it.
+    fn panel(thread: &str, addon: &str, url: &str, scripts: bool) -> DesiredTab {
+        let owner = PanelOwner::new("env", thread);
+        DesiredTab {
+            id: panel_tab_id(&owner, addon),
+            owner,
+            url: url.to_owned(),
+            title: "Orbit (panel)".to_owned(),
+            policy: PagePolicy {
+                scripts,
+                origin: Some("https://orbit-panel.test".to_owned()),
+                name: "the Orbit (panel) tab".to_owned(),
+                private_params: crate::panels::web_panel::bridge_url_params(),
+            },
+        }
+    }
+
+    /// Sends an agent request for the first registration's tab and waits for its answer.
+    async fn ask(
+        &self,
+        operation: PreviewAutomationOperation,
+        input: Value,
+    ) -> PreviewAutomationResponse {
+        let sent = self.send(operation, input);
+        self.answer(sent).await
+    }
+
+    /// Sends an agent request for the first registration's tab. Returns what
+    /// [`Self::answer`] waits on.
+    fn send(&self, operation: PreviewAutomationOperation, input: Value) -> usize {
+        let (tx, connection, record) = {
+            let streams = self.server.streams.lock().unwrap();
+            let registered = self.server.registrations();
+            (
+                streams[0].1.clone(),
+                streams[0].0.clone(),
+                registered[0].clone(),
+            )
+        };
+        let before = self.server.responses.lock().unwrap().len();
+        tx.send(PreviewAutomationStreamEvent::Request(
+            PreviewAutomationStreamEventRequest {
+                r#type: lit::Request,
+                connection_id: connection,
+                request: PreviewAutomationRequest {
+                    request_id: format!("preview-{before}"),
+                    thread_id: record.0,
+                    tab_id: Some(record.1),
+                    tab_id_explicit: None,
+                    agent_session_id: None,
+                    operation,
+                    input,
+                    timeout_ms: 1000,
+                },
+            },
+        ))
+        .unwrap();
+        before
+    }
+
+    /// The answer to the request [`Self::send`] sent.
+    async fn answer(&self, before: usize) -> PreviewAutomationResponse {
+        eventually("the answer", || {
+            self.server.responses.lock().unwrap().len() > before
+        })
+        .await;
+        self.server.responses.lock().unwrap()[before].clone()
     }
 }
 
@@ -270,6 +350,7 @@ async fn each_environment_registers_its_threads_tabs_on_its_own_connection() {
         id: 2,
         url: String::new(),
         title: String::new(),
+        policy: PagePolicy::default(),
     };
     host.sync(
         envs.clone(),
@@ -329,6 +410,534 @@ async fn closing_a_tab_releases_its_registration_and_record() {
     assert_eq!(fx.server.closed(), [record_of(1)]);
     eventually("the stream to end", || fx.server.live_streams() == 1).await;
     assert_eq!(fx.host.hosted_for_test(), [(2, Some(record_of(2)))]);
+}
+
+/// A thread's open web panel is a desktop tab of its own, under an id no Browser tab can take,
+/// titled as a panel; closing the panel releases it like a Browser tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_panel_registers_under_its_own_id_and_releases_on_close() {
+    let owner = PanelOwner::new("env", "thread-a");
+    let id = panel_tab_id(&owner, "orbit");
+    assert!(is_panel_tab(id) && !is_panel_tab(1) && !is_panel_tab(u64::from(u32::MAX)));
+    assert_eq!(id, panel_tab_id(&owner, "orbit"), "the id is stable");
+    assert_ne!(id, panel_tab_id(&owner, "radar"));
+    assert_ne!(
+        id,
+        panel_tab_id(&PanelOwner::new("env", "thread-b"), "orbit")
+    );
+
+    let mut fx = Fixture::new();
+    let panel = Fixture::panel("thread-a", "orbit", "https://orbit-panel.test/", false);
+    fx.host.sync(
+        vec![fx.env(true)],
+        vec![Fixture::tab("thread-a", 1, ""), panel.clone()],
+    );
+    eventually("both registrations", || {
+        fx.server.registrations().len() == 2
+    })
+    .await;
+    let record = fx
+        .host
+        .hosted_for_test()
+        .into_iter()
+        .find_map(|(tab, record)| (tab == id).then_some(record).flatten())
+        .expect("the panel's record");
+    // An agent's `panel_open` of a desktop tab never opens a panel as a Browser tab.
+    assert_eq!(fx.host.browser_tab_of("env", &record), None);
+    // The server hears which registration is the panel: calls that name no tab skip it.
+    let mut panels = fx.server.panels.lock().unwrap().clone();
+    panels.sort();
+    assert_eq!(panels, [None, Some(true)]);
+
+    fx.host.report_status();
+    eventually("the panel's report", || {
+        fx.server
+            .reports
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|report| report.tab_id == record)
+    })
+    .await;
+    let reports = fx.server.reports.lock().unwrap().clone();
+    let report = reports
+        .iter()
+        .find(|report| report.tab_id == record)
+        .expect("a report");
+    let PreviewNavStatus::Success(status) = &report.nav_status else {
+        panic!("{:?}", report.nav_status);
+    };
+    assert_eq!(status.title, "Orbit (panel)");
+    assert_eq!(status.url, "https://orbit-panel.test/");
+
+    fx.host
+        .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
+    eventually("the panel's close", || fx.server.closed().len() == 1).await;
+    assert_eq!(fx.server.closed(), [record]);
+    eventually("its stream to end", || fx.server.live_streams() == 1).await;
+}
+
+/// A panel whose bridge grants a capability refuses agent scripts, and no panel navigates off its
+/// origin. Both answer at once, without making the panel's page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gateway_panel_refuses_scripts_and_off_origin_navigation() {
+    let mut fx = Fixture::new();
+    fx.host.sync(
+        vec![fx.env(true)],
+        vec![Fixture::panel(
+            "thread-a",
+            "orbit",
+            "https://orbit-panel.test/",
+            false,
+        )],
+    );
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+    let reason = |response: &PreviewAutomationResponse| {
+        assert!(!response.ok, "{response:?}");
+        response
+            .error
+            .as_ref()
+            .and_then(|error| error.detail.clone().flatten())
+            .and_then(|detail| detail["reason"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+
+    let evaluate = fx
+        .ask(
+            PreviewAutomationOperation::Evaluate,
+            json!({"expression": "document.cookie"}),
+        )
+        .await;
+    assert!(
+        reason(&evaluate).contains("Scripts are not allowed"),
+        "{evaluate:?}"
+    );
+    let away = fx
+        .ask(
+            PreviewAutomationOperation::Navigate,
+            json!({"url": "https://example.com/"}),
+        )
+        .await;
+    assert!(reason(&away).contains("Navigation is limited to https://orbit-panel.test"));
+    assert!(fx.ui.try_recv().is_err(), "a refusal makes no page");
+
+    // A snapshot passes the gate and asks the window for the panel's page.
+    let _ = fx
+        .ask(PreviewAutomationOperation::Snapshot, json!({}))
+        .await;
+    let id = panel_tab_id(&PanelOwner::new("env", "thread-a"), "orbit");
+    assert!(matches!(fx.ui.try_recv(), Ok(UiRequest::Materialize(tab)) if tab == id));
+}
+
+/// The reason a refused answer gives the agent.
+fn refusal_reason(response: &PreviewAutomationResponse) -> String {
+    assert!(!response.ok, "{response:?}");
+    response
+        .error
+        .as_ref()
+        .and_then(|error| error.detail.clone().flatten())
+        .and_then(|detail| detail["reason"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// One panel page serves every thread that holds the panel. While it shows thread B, thread A's
+/// agent is refused everything, a status read included, and no page is made for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_refuses_agents_of_a_thread_it_is_not_showing() {
+    let mut fx = Fixture::new();
+    let panel = Fixture::panel("thread-a", "orbit", "https://orbit-panel.test/", true);
+    let mine = panel.id;
+    let theirs = panel_tab_id(&PanelOwner::new("env", "thread-b"), "orbit");
+    fx.host.sync(vec![fx.env(true)], vec![panel]);
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+    let (serving, gate) = watch::channel(Some(theirs));
+    fx.host
+        .handles()
+        .get_or_create(mine)
+        .set_panel_gate(Some(gate));
+
+    for operation in [
+        PreviewAutomationOperation::Snapshot,
+        PreviewAutomationOperation::Status,
+        PreviewAutomationOperation::Click,
+    ] {
+        let answer = fx.ask(operation, json!({})).await;
+        assert_eq!(
+            refusal_reason(&answer),
+            PANEL_ON_ANOTHER_THREAD,
+            "{operation:?}"
+        );
+    }
+    assert!(fx.ui.try_recv().is_err(), "a refusal makes no page");
+
+    // Once the user opens thread A, its agent gets the page.
+    serving.send_replace(Some(mine));
+    let _ = fx
+        .ask(PreviewAutomationOperation::Snapshot, json!({}))
+        .await;
+    assert!(matches!(fx.ui.try_recv(), Ok(UiRequest::Materialize(tab)) if tab == mine));
+}
+
+/// A loopback panel's address carries its bridge credentials; no answer does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panels_answers_never_carry_its_bridge_credentials() {
+    let mut fx = Fixture::new();
+    let mut panel = Fixture::panel(
+        "thread-a",
+        "api-addon",
+        "http://127.0.0.1:5000/panels/api-addon/dist/index.html?bridge=http%3A%2F%2F127.0.0.1%3A5000&token=secret&view=history",
+        false,
+    );
+    panel.policy.origin = Some("http://127.0.0.1:5000".to_owned());
+    fx.host.sync(vec![fx.env(true)], vec![panel]);
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+
+    let status = fx.ask(PreviewAutomationOperation::Status, json!({})).await;
+    let result = status.result.clone().flatten().expect("a status");
+    assert_eq!(
+        result["url"],
+        "http://127.0.0.1:5000/panels/api-addon/dist/index.html?view=history"
+    );
+    let text = serde_json::to_string(&status).unwrap();
+    assert!(
+        !text.contains("secret") && !text.contains("bridge="),
+        "{text}"
+    );
+}
+
+/// The gate holds for the whole operation: a thread switch mid-run drops the run.
+#[tokio::test]
+async fn a_panel_operation_runs_only_while_the_page_shows_its_thread() {
+    let (mine, theirs) = (PANEL_TAB_BIT | 1, PANEL_TAB_BIT | 2);
+    assert_eq!(
+        while_serving(None, mine, async { 1 }).await,
+        None,
+        "no page yet"
+    );
+    let (serving, gate) = watch::channel(Some(theirs));
+    assert_eq!(
+        while_serving(Some(gate.clone()), mine, async { 1 }).await,
+        None
+    );
+    serving.send_replace(Some(mine));
+    assert_eq!(
+        while_serving(Some(gate.clone()), mine, async { 1 }).await,
+        Some(1)
+    );
+
+    // The user switches threads while the run waits on the page.
+    let (release, page) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(while_serving(Some(gate.clone()), mine, async move {
+        let _ = page.await;
+        1
+    }));
+    tokio::task::yield_now().await;
+    serving.send_replace(Some(theirs));
+    assert_eq!(run.await.unwrap(), None);
+    drop(release);
+
+    // The panel goes away mid-run.
+    serving.send_replace(Some(mine));
+    let run = tokio::spawn(while_serving(
+        Some(gate),
+        mine,
+        std::future::pending::<i32>(),
+    ));
+    tokio::task::yield_now().await;
+    drop(serving);
+    assert_eq!(run.await.unwrap(), None);
+}
+
+/// A panel page for the host's runs: answers what the driver asks, and its scripts read the
+/// page's bridge token. It can hold its first frame read until the test lets it go.
+struct ScriptedPage {
+    token: &'static str,
+    /// The expressions agents ran in the page's own world.
+    scripts: Mutex<Vec<String>>,
+    hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    held: AtomicBool,
+}
+
+impl ScriptedPage {
+    fn new(token: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            scripts: Mutex::default(),
+            hold: Mutex::default(),
+            held: AtomicBool::new(false),
+        })
+    }
+
+    /// A page whose first frame read waits for the returned sender.
+    fn holding(token: &'static str) -> (Arc<Self>, tokio::sync::oneshot::Sender<()>) {
+        let page = Self::new(token);
+        let (release, hold) = tokio::sync::oneshot::channel();
+        *page.hold.lock().unwrap() = Some(hold);
+        (page, release)
+    }
+
+    fn scripts(&self) -> Vec<String> {
+        self.scripts.lock().unwrap().clone()
+    }
+}
+
+impl Cdp for ScriptedPage {
+    fn send(&self, method: &str, params: Value) -> CdpFuture {
+        let expression = params["expression"].as_str().unwrap_or_default().to_owned();
+        let reply = match method {
+            "Page.getFrameTree" => {
+                let reply = json!({"frameTree": {"frame": {"id": "frame"}}});
+                if let Some(hold) = self.hold.lock().unwrap().take() {
+                    self.held.store(true, Ordering::SeqCst);
+                    return Box::pin(async move {
+                        let _ = hold.await;
+                        Ok(reply)
+                    });
+                }
+                reply
+            }
+            "Page.createIsolatedWorld" => json!({"executionContextId": 7}),
+            "Page.getLayoutMetrics" => json!({
+                "cssLayoutViewport": {"clientWidth": 800, "clientHeight": 600},
+            }),
+            "Runtime.evaluate" if params.get("contextId").is_some() => {
+                // The driver's own world: its script is there, and no field holds a secret.
+                if expression == "!!globalThis.__connInjected" {
+                    json!({"result": {"value": true}})
+                } else {
+                    json!({"result": {"value": []}})
+                }
+            }
+            "Runtime.evaluate" if expression.contains("__t3codeCredentialLocked") => {
+                json!({"result": {"value": false}})
+            }
+            "Runtime.evaluate" if expression == "document.title" => {
+                json!({"result": {"value": "Orbit"}})
+            }
+            "Runtime.evaluate" => {
+                self.scripts.lock().unwrap().push(expression);
+                json!({"result": {"value": self.token}})
+            }
+            _ => json!({}),
+        };
+        Box::pin(std::future::ready(Ok(reply)))
+    }
+
+    fn on_event(&self, _listener: EventListener) -> Subscription {
+        Subscription::new(|| {})
+    }
+}
+
+/// The Orbit panel of thread A, registered and shown, with no page yet.
+async fn shown_panel(fx: &mut Fixture, scripts: bool) -> (DesiredTab, Arc<BrowserHandle>) {
+    let panel = Fixture::panel("thread-a", "orbit", "https://orbit-panel.test/", scripts);
+    fx.host.sync(vec![fx.env(true)], vec![panel.clone()]);
+    eventually("the registration", || fx.server.live_streams() == 1).await;
+    let handle = fx.host.handles().get_or_create(panel.id);
+    let (serving, gate) = watch::channel(Some(panel.id));
+    // The gate outlives the test's own sender.
+    std::mem::forget(serving);
+    handle.set_panel_gate(Some(gate));
+    (panel, handle)
+}
+
+/// Waits until the host asks the window for `tab`'s page: the request is in its page wait.
+async fn page_wait_began(fx: &mut Fixture, tab: BrowserTabId) {
+    let request = tokio::time::timeout(Duration::from_secs(5), fx.ui.recv())
+        .await
+        .expect("the host asks for the page")
+        .expect("the UI channel is open");
+    assert!(matches!(request, UiRequest::Materialize(id) if id == tab));
+}
+
+/// The panel's bridge grant changes while a script request waits for the page: the panel
+/// remounts with a privileged bridge (its policy, then its page), and the request, cleared
+/// while scripts were allowed, must not run on the new page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_remounted_with_a_privileged_bridge_during_the_page_wait_runs_no_script() {
+    let mut fx = Fixture::new();
+    let (panel, handle) = shown_panel(&mut fx, true).await;
+    let sent = fx.send(
+        PreviewAutomationOperation::Evaluate,
+        json!({"expression": "window.__connPanel.token"}),
+    );
+    page_wait_began(&mut fx, panel.id).await;
+
+    let privileged = DesiredTab {
+        policy: PagePolicy {
+            scripts: false,
+            ..panel.policy.clone()
+        },
+        ..panel
+    };
+    fx.host.sync(vec![fx.env(true)], vec![privileged]);
+    let page = ScriptedPage::new("bridge-token");
+    handle.set_scripted_page(Some(page.clone()));
+
+    let answer = fx.answer(sent).await;
+    assert!(
+        refusal_reason(&answer).contains("Scripts are not allowed"),
+        "{answer:?}"
+    );
+    assert_eq!(page.scripts(), Vec::<String>::new(), "no script ran");
+    assert!(
+        !serde_json::to_string(&answer)
+            .unwrap()
+            .contains("bridge-token")
+    );
+}
+
+/// The same change while the request already runs: the run stops at its next step on the page,
+/// and none of its steps reaches the new page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_remounted_with_a_privileged_bridge_during_a_run_runs_no_script_there() {
+    let mut fx = Fixture::new();
+    let (panel, handle) = shown_panel(&mut fx, true).await;
+    let (first, release) = ScriptedPage::holding("first-token");
+    handle.set_scripted_page(Some(first.clone()));
+    let sent = fx.send(
+        PreviewAutomationOperation::Evaluate,
+        json!({"expression": "window.__connPanel.token"}),
+    );
+    eventually("the run to reach the page", || {
+        first.held.load(Ordering::SeqCst)
+    })
+    .await;
+
+    let privileged = DesiredTab {
+        policy: PagePolicy {
+            scripts: false,
+            ..panel.policy.clone()
+        },
+        ..panel
+    };
+    fx.host.sync(vec![fx.env(true)], vec![privileged]);
+    let second = ScriptedPage::new("bridge-token");
+    handle.set_scripted_page(Some(second.clone()));
+    let _ = release.send(());
+
+    let answer = fx.answer(sent).await;
+    assert_eq!(refusal_reason(&answer), PAGE_POLICY_CHANGED);
+    assert_eq!(
+        second.scripts(),
+        Vec::<String>::new(),
+        "no script ran there"
+    );
+    assert!(
+        !serde_json::to_string(&answer)
+            .unwrap()
+            .contains("bridge-token")
+    );
+}
+
+/// A privileged panel's page that is still attached when the panel's grant goes away (its host
+/// not yet dropped) is not driven under the looser policy: the request waits for the new page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_from_a_privileged_mount_is_not_driven_under_a_looser_policy() {
+    let mut fx = Fixture::new();
+    let (panel, handle) = shown_panel(&mut fx, false).await;
+    let privileged = ScriptedPage::new("bridge-token");
+    handle.set_scripted_page(Some(privileged.clone()));
+
+    // The grant is revoked: the app lists the panel with scripts allowed before the old host
+    // lets go of its page.
+    let open = DesiredTab {
+        policy: PagePolicy {
+            scripts: true,
+            ..panel.policy.clone()
+        },
+        ..panel.clone()
+    };
+    fx.host.sync(vec![fx.env(true)], vec![open]);
+    let sent = fx.send(
+        PreviewAutomationOperation::Evaluate,
+        json!({"expression": "document.cookie"}),
+    );
+    page_wait_began(&mut fx, panel.id).await;
+    let remounted = ScriptedPage::new("no-token");
+    handle.set_scripted_page(Some(remounted.clone()));
+
+    let answer = fx.answer(sent).await;
+    assert!(answer.ok, "{answer:?}");
+    assert_eq!(privileged.scripts(), Vec::<String>::new());
+    assert_eq!(remounted.scripts(), ["document.cookie"]);
+}
+
+/// Only a change to what a policy allows starts a generation, and a page is driven only under
+/// the generation it came under.
+#[test]
+fn a_policy_change_retires_the_page_it_found() {
+    let handle = BrowserHandle::default();
+    let open = PagePolicy {
+        origin: Some("https://orbit-panel.test".to_owned()),
+        ..PagePolicy::default()
+    };
+    handle.set_policy(open.clone());
+    let (_, first) = handle.policy();
+    handle.set_scripted_page(Some(ScriptedPage::new("no-token")));
+    assert_eq!(handle.mounted().map(|m| m.generation), Some(first));
+
+    // A new name words the refusals only.
+    handle.set_policy(PagePolicy {
+        name: "the Orbit (panel) tab".to_owned(),
+        ..open.clone()
+    });
+    assert_eq!(handle.policy().1, first);
+    assert!(handle.mounted().is_some());
+
+    // Scripts refused: the page held now came under the old policy.
+    handle.set_policy(PagePolicy {
+        scripts: false,
+        ..open
+    });
+    let (_, second) = handle.policy();
+    assert_ne!(second, first);
+    assert!(handle.mounted().is_none());
+    assert!(handle.page().is_some(), "the host still sees it");
+    // A run cleared under either generation finds no page.
+    for generation in [first, second] {
+        assert!(
+            RUN_GENERATION
+                .sync_scope(generation, || handle.cdp())
+                .is_none()
+        );
+    }
+
+    // The page that comes under the new policy is driven under it.
+    handle.set_scripted_page(Some(ScriptedPage::new("bridge-token")));
+    assert_eq!(handle.mounted().map(|m| m.generation), Some(second));
+    assert!(RUN_GENERATION.sync_scope(second, || handle.cdp()).is_some());
+    assert!(RUN_GENERATION.sync_scope(first, || handle.cdp()).is_none());
+}
+
+/// Navigation is checked against the origin of the panel that is mounted when the page is
+/// ready, not the one listed when the request came in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_navigation_is_checked_against_the_origin_mounted_after_the_page_wait() {
+    let mut fx = Fixture::new();
+    let (panel, handle) = shown_panel(&mut fx, true).await;
+    let sent = fx.send(
+        PreviewAutomationOperation::Navigate,
+        json!({"url": "https://orbit-panel.test/next"}),
+    );
+    page_wait_began(&mut fx, panel.id).await;
+
+    let moved = DesiredTab {
+        policy: PagePolicy {
+            origin: Some("https://moved-panel.test".to_owned()),
+            ..panel.policy.clone()
+        },
+        ..panel
+    };
+    fx.host.sync(vec![fx.env(true)], vec![moved]);
+    let page = ScriptedPage::new("no-token");
+    handle.set_scripted_page(Some(page.clone()));
+
+    let answer = fx.answer(sent).await;
+    assert!(
+        refusal_reason(&answer).contains("Navigation is limited to https://moved-panel.test"),
+        "{answer:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -628,6 +1237,69 @@ async fn a_request_for_a_tab_without_a_page_asks_the_window_to_make_it() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
     assert!(matches!(request, UiRequest::Materialize(7)));
+}
+
+/// T3's `open` with `reuseExistingTab: false` on a Browser tab asks the window for a new Browser
+/// tab in that thread and answers with the new tab's record, never the asking tab's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_without_reuse_answers_with_a_new_browser_tabs_record() {
+    let mut fx = Fixture::new();
+    fx.host
+        .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
+    eventually("the registration", || fx.server.registrations().len() == 1).await;
+    let tx = fx.server.streams.lock().unwrap()[0].1.clone();
+    tx.send(PreviewAutomationStreamEvent::Request(
+        PreviewAutomationStreamEventRequest {
+            r#type: lit::Request,
+            connection_id: "connection-1".to_owned(),
+            request: PreviewAutomationRequest {
+                request_id: "preview-1".to_owned(),
+                thread_id: "thread-a".to_owned(),
+                tab_id: Some("server-tab-1".to_owned()),
+                tab_id_explicit: Some(true),
+                agent_session_id: None,
+                operation: PreviewAutomationOperation::Open,
+                input: json!({"reuseExistingTab": false}),
+                timeout_ms: 5000,
+            },
+        },
+    ))
+    .unwrap();
+    let began = Instant::now();
+    let request = loop {
+        if let Ok(request) = fx.ui.try_recv() {
+            break request;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "no new-tab request"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let UiRequest::NewBrowserTab { from, reply } = request else {
+        panic!("{request:?}");
+    };
+    assert_eq!(from, 1);
+    // The window makes tab 2 in the thread, which the host then hosts.
+    reply.send(Some(2)).unwrap();
+    fx.host.sync(
+        vec![fx.env(true)],
+        vec![
+            Fixture::tab("thread-a", 1, ""),
+            Fixture::tab("thread-a", 2, ""),
+        ],
+    );
+    eventually("the answer", || {
+        !fx.server.responses.lock().unwrap().is_empty()
+    })
+    .await;
+    let response = fx.server.responses.lock().unwrap()[0].clone();
+    assert!(response.ok, "{response:?}");
+    assert_eq!(
+        response.result,
+        Some(Some(json!({"tabId": "server-tab-2"}))),
+        "the new tab's record"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

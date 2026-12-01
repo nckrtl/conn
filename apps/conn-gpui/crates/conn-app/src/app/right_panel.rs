@@ -142,6 +142,28 @@ impl ConnApp {
         self.sync_preview_host(cx);
     }
 
+    /// An agent's new Browser tab in the thread of Browser tab `from`, behind the active one, so
+    /// it never takes the user's view. `None` when no thread holds `from`.
+    pub(crate) fn new_agent_browser_tab(
+        &mut self,
+        from: conn_state::BrowserTabId,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<conn_state::BrowserTabId> {
+        let owner = self
+            .thread_panels
+            .owner_of_browser(from, &self.right_panel_tabs)?;
+        let id = if self.thread_panels.owner() == Some(&owner) {
+            self.right_panel_tabs.new_background_browser()
+        } else {
+            self.thread_panels
+                .open_parked_browser(&owner, true, &mut self.right_panel_tabs)
+        };
+        self.save_thread_panels(cx);
+        self.sync_preview_host(cx);
+        cx.notify();
+        Some(id)
+    }
+
     /// Opens `url` in a new browser tab (`openUrlInPreview`): it shows, unless `background`
     /// keeps the tab behind the active one.
     pub(crate) fn open_browser_tab(
@@ -880,7 +902,7 @@ impl ConnApp {
     /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser and
     /// Tasks are always available; project/thread surfaces (including Pull request and Linked
     /// items, which render Conn's link/empty states when no PR is attached yet) need a thread.
-    /// A thread without a project also lacks Files, MCP and API.
+    /// A thread without a project also lacks Files (MCP and API work in every thread).
     pub(super) fn available_right_panel_tabs(&self) -> Vec<RightPanelTab> {
         let thread = self.layout.selected_thread_id.is_some();
         let has_project = self.shown_thread_has_project();

@@ -145,11 +145,13 @@ describe("check:changed", () => {
     }),
   );
 
-  it("routes server, script and standalone API panel tests to their own runners", () => {
+  it("leaves standalone Bun panel suites out of Vitest and routes the other tests to their runners", () => {
     assert.deepStrictEqual(
       splitTests([
         "apps/server/src/ws.test.ts",
         "apps/panels/api/tests/responseView.test.ts",
+        "apps/panels/starter/tests/unit/schema.test.ts",
+        "apps\\panels\\starter\\tests\\browser\\panel.browser.test.ts",
         ".github/scripts/ci-changes.test.cjs",
         ".github\\scripts\\thread-transfer-report.test.cjs",
         "scripts/check-changed.test.ts",

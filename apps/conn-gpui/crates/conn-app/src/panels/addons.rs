@@ -133,11 +133,13 @@ impl PanelAddon {
     }
 
     /// Whether a mounted host for `self` can keep serving `next`: same page, same files and the
-    /// same bridge grant, so a revoked or added capability remounts the panel.
+    /// same effective bridge grant. The grant also follows the configured origin, so a revoked or
+    /// added capability, or a new configured origin, remounts the panel and its script policy
+    /// never disagrees with the bridge it runs with.
     #[must_use]
     pub(crate) fn same_host(&self, next: &Self) -> bool {
         self.external_url() == next.external_url()
-            && self.manifest.capabilities == next.manifest.capabilities
+            && self.bridge_capabilities() == next.bridge_capabilities()
             && self.root_dir == next.root_dir
             && self.entry_rel_path == next.entry_rel_path
     }
@@ -170,6 +172,21 @@ impl PanelAddon {
             self.manifest.capabilities.clone()
         } else {
             Vec::new()
+        }
+    }
+
+    /// What agents may do on this panel's desktop tabs. A panel whose bridge grants any
+    /// capability (`api.send`, `orbit.gateway`, ...) runs no agent scripts: a script could read
+    /// the bridge token and act as this Mac. Every panel stays on `origin`, and its answers never
+    /// carry the bridge credentials of its address.
+    #[must_use]
+    pub(crate) fn preview_policy(&self, origin: Option<String>) -> conn_preview_driver::PagePolicy {
+        let config = super::web_panel::WebPanelConfig::for_addon(self);
+        conn_preview_driver::PagePolicy {
+            scripts: config.bridge_config().capabilities.is_empty(),
+            origin,
+            name: format!("the {} (panel) tab", self.manifest.name),
+            private_params: super::web_panel::bridge_url_params(),
         }
     }
 
@@ -1099,6 +1116,50 @@ mod tests {
         fs::write(path, content).expect("write file");
     }
 
+    /// Manifests as installed on a Mac (`~/.conn/panels/<id>/conn-panel.json`), loaded the way
+    /// the app loads them.
+    fn installed_addon(id: &str, manifest: &str) -> (TempDir, PanelAddon) {
+        let dir = TempDir::new().expect("temp dir");
+        let addon_dir = dir.path().join(id);
+        write_file(&addon_dir.join(MANIFEST_FILENAME), manifest);
+        write_file(&addon_dir.join("dist/index.html"), "<!doctype html>");
+        let addon = load_addon_dir(&addon_dir).expect("the manifest loads");
+        (dir, addon)
+    }
+
+    /// Any capability on a panel's bridge stops agent scripts on its desktop tabs: a script
+    /// could read the bridge token from the page and use it as this Mac.
+    #[test]
+    fn a_panel_whose_bridge_grants_any_capability_runs_no_agent_scripts() {
+        for (id, manifest, scripts) in [
+            (
+                "api-addon",
+                include_str!("fixtures/api-addon/conn-panel.json"),
+                false,
+            ),
+            (
+                "orbit",
+                include_str!("fixtures/orbit/conn-panel.json"),
+                false,
+            ),
+            (
+                "radar",
+                include_str!("fixtures/radar/conn-panel.json"),
+                true,
+            ),
+        ] {
+            let (_dir, addon) = installed_addon(id, manifest);
+            let policy = addon.preview_policy(None);
+            assert_eq!(policy.scripts, scripts, "{id}");
+            assert_eq!(policy.private_params, ["bridge", "token"], "{id}");
+        }
+        let (_dir, api) = installed_addon(
+            "api-addon",
+            include_str!("fixtures/api-addon/conn-panel.json"),
+        );
+        assert_eq!(api.manifest.capabilities, ["api.send"]);
+    }
+
     #[test]
     fn addon_id_validation_matches_regex() {
         assert!(is_valid_addon_id("a"));
@@ -1725,6 +1786,22 @@ mod tests {
             !local.same_host(&revoked),
             "a revoked grant remounts the panel"
         );
+
+        // A rescan moves the configured origin while the panel stays on its route: the grant
+        // goes, so the panel remounts, and its script policy follows the new bridge.
+        let mut routed_home = local;
+        routed_home.manifest.preview_url = Some("https://orbit-panel.test/route".to_owned());
+        let mut moved = routed_home.clone();
+        moved.manifest.url = Some("https://moved.orbit-panel.test".to_owned());
+        assert_eq!(routed_home.external_url(), moved.external_url());
+        assert_eq!(routed_home.bridge_capabilities(), vec![gateway.to_owned()]);
+        assert!(moved.bridge_capabilities().is_empty());
+        assert!(
+            !routed_home.same_host(&moved),
+            "a new configured origin remounts the panel"
+        );
+        assert!(!routed_home.preview_policy(None).scripts);
+        assert!(moved.preview_policy(None).scripts);
     }
 
     #[test]

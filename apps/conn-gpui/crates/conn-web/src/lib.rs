@@ -731,6 +731,16 @@ impl BrowserView {
         let _ = callback;
     }
 
+    /// Registers a callback invoked whenever the main frame's address changes, with the new URL:
+    /// on a load, and on a same-document change such as `history.pushState` or a hash change,
+    /// which [`Self::on_load_end`] never sees.
+    pub fn on_address_change(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_address_change(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
     /// Registers a callback invoked when the main frame starts a new document, with its URL. A
     /// script it returns runs in that document's main world at once, in the same callback, so it
     /// is ahead of the page's own scripts as far as the browser process can make it. Runs on a
@@ -787,6 +797,17 @@ impl BrowserView {
         self.inner.on_context_menu(callback);
         #[cfg(not(target_os = "macos"))]
         let _ = callback;
+    }
+
+    /// Holds the main frame to `origin` (`scheme://host[:port]`): every main-frame navigation
+    /// and redirect off it is cancelled before it commits, and a user's click on such a link
+    /// goes to [`Self::on_open_tab`] instead. Subframes and subresources are not affected.
+    /// `None` lifts the hold.
+    pub fn set_navigation_origin(&self, origin: Option<String>) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_navigation_origin(origin);
+        #[cfg(not(target_os = "macos"))]
+        let _ = origin;
     }
 
     /// Registers the host's handler for links the page opens in a new tab (`target=_blank`,

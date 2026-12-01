@@ -256,3 +256,141 @@ fn a_background_threads_new_browser_tab_registers_without_showing(cx: &mut TestA
     wait_for("the close", || server.closed().len() == 1);
     wait_for("the stream to end", || server.live_streams() == 0);
 }
+
+/// A web-panel add-on a thread opens registers as its own desktop tab, under a panel id no
+/// Browser tab can take, and closing the panel releases the registration and record.
+#[gpui_kit::test]
+fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
+    use crate::panels::addons::{PanelAddon, PanelAddonManifest};
+    use crate::preview_host::{is_panel_tab, panel_tab_id};
+
+    let (window, app) = mount_two_thread_app(cx);
+    let frames = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            let _ = cx.update_window(window, |_, w, cx| w.render_frame(cx));
+            cx.run_until_parked();
+        }
+    };
+    let server = Arc::new(FakeServer::default());
+    let owner = cx.update(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
+    let addon = PanelAddon {
+        manifest: PanelAddonManifest {
+            id: "gateway-demo".to_owned(),
+            name: "Gateway Demo".to_owned(),
+            icon: None,
+            needs_project: false,
+            entry: None,
+            url: Some("https://gateway-demo.example/".to_owned()),
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            capabilities: vec!["orbit.gateway".to_owned()],
+            tools: Vec::new(),
+        },
+        root_dir: None,
+        entry_rel_path: None,
+        synced: false,
+    };
+    let tab = conn_state::RightPanelTab::Addon("gateway-demo".to_owned());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.right_panel_for_test()
+                .update(cx, |panel, _| panel.set_addons_for_test(Arc::from([addon])));
+            app.set_preview_envs_for_test(
+                vec![EnvConnection {
+                    environment: owner.environment.clone(),
+                    api: server.clone(),
+                    connection: None,
+                    connected: true,
+                }],
+                cx,
+            );
+            app.add_right_panel_tab(tab.clone(), cx);
+        })
+    });
+    frames(cx);
+    wait_for("the panel's registration", || {
+        server.registrations().len() == 1
+    });
+    assert_eq!(server.registrations()[0].0, "thread-selected");
+    let id = panel_tab_id(&owner, "gateway-demo");
+    assert!(is_panel_tab(id));
+    assert_eq!(
+        cx.update(|cx| app.read(cx).preview_hosted_for_test()),
+        [(id, Some(server.registrations()[0].1.clone()))]
+    );
+
+    // Thread B opens the same panel and its single-page app moves on (`pushState`, no load):
+    // only B's tab takes the new address, and the host reports it. A's agent still sees the
+    // address its own tab last had, not the page B shows.
+    let other = cx.update(|cx| app.read(cx).panel_owner_for_test("thread-other"));
+    let other_id = panel_tab_id(&other, "gateway-demo");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-other", cx);
+            app.add_right_panel_tab(tab.clone(), cx);
+        })
+    });
+    frames(cx);
+    wait_for("thread B's panel registration", || {
+        server.registrations().len() == 2
+    });
+    let route = "https://gateway-demo.example/b-route";
+    cx.update(|cx| {
+        let panel = app.read(cx).right_panel_for_test().clone();
+        panel.update(cx, |panel, cx| {
+            panel.addon_address_changed_for_test("gateway-demo", route, cx)
+        });
+    });
+    let url_of =
+        |cx: &mut TestAppContext, id| cx.update(|cx| app.read(cx).preview_url_for_test(id));
+    assert_eq!(url_of(cx, other_id), route);
+    assert_eq!(url_of(cx, id), "https://gateway-demo.example/");
+    let (a_record, b_record) = (
+        server.registrations()[0].1.clone(),
+        server.registrations()[1].1.clone(),
+    );
+    wait_for("B's report of the route", || {
+        server.reported(&b_record, route)
+    });
+    assert!(!server.reported(&a_record, route));
+
+    // Back on A, the page is A's: A's tab takes the route the page shows, with no load, and the
+    // host reports it. B's keeps its own last address.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    frames(cx);
+    assert_eq!(url_of(cx, id), route);
+    wait_for("A's report after the switch", || {
+        server.reported(&a_record, route)
+    });
+    let a_route = "https://gateway-demo.example/a-route";
+    cx.update(|cx| {
+        let panel = app.read(cx).right_panel_for_test().clone();
+        panel.update(cx, |panel, cx| {
+            panel.addon_address_changed_for_test("gateway-demo", a_route, cx)
+        });
+    });
+    assert_eq!(url_of(cx, id), a_route);
+    assert_eq!(url_of(cx, other_id), route);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.close_right_panel_tab(&PanelSurface::Kind(tab.clone()), cx)
+        })
+    });
+    frames(cx);
+    wait_for("the panel's close", || server.closed().len() == 1);
+    assert_eq!(server.closed()[0], server.registrations()[0].1);
+    wait_for("its stream to end", || server.live_streams() == 1);
+
+    // No run may outlive the app: B's panel closes too.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-other", cx);
+            app.close_right_panel_tab(&PanelSurface::Kind(tab), cx)
+        })
+    });
+    frames(cx);
+    wait_for("B's stream to end", || server.live_streams() == 0);
+}

@@ -502,7 +502,7 @@ pub(crate) fn render_thread_sidebar(
         RowCtx {
             row_key,
             thread,
-            project: shell.project(&thread.project_id),
+            project: shell.project_for_thread(&thread.id, &thread.project_id),
             project_label: filing(thread)
                 .map(|p| p.slug.as_str())
                 .or_else(|| project_labels.get(&thread.project_id).map(String::as_str)),
@@ -568,7 +568,7 @@ pub(crate) fn render_thread_sidebar(
             let result = SearchResultRow {
                 row_key: idx,
                 thread,
-                project: shell.project(&thread.project_id),
+                project: shell.project_for_thread(&thread.id, &thread.project_id),
                 settled: settled_ids.contains(thread.id.as_str()),
                 open: selected_id == Some(thread.id.as_str()),
                 highlighted: highlighted_id == Some(thread.id.as_str()),
@@ -2853,7 +2853,11 @@ pub(crate) fn sidebar_lists<'a>(
     let in_scope =
         |thread: &&ThreadShell| thread_in_scope(shell, workspaces, active_workspace, thread);
     let title_match = |thread: &&ThreadShell| {
-        thread_matches_search(thread, shell.project(&thread.project_id), query)
+        thread_matches_search(
+            thread,
+            shell.project_for_thread(&thread.id, &thread.project_id),
+            query,
+        )
     };
     let held_out = pending.map(|(drop, _)| drop.id.as_str());
     // `filterSidebarV2VisibleThreads`: an archived thread is on no list of the sidebar, the

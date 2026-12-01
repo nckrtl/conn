@@ -550,7 +550,7 @@ impl ConnApp {
                 .iter()
                 .map(|row| DraftRowView {
                     row,
-                    project: self.shell.project(&row.project_id),
+                    project: self.shell.project_for_thread(&row.id, &row.project_id),
                 })
                 .collect(),
             undo: self

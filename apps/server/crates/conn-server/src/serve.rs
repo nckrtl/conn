@@ -281,6 +281,10 @@ pub async fn serve_with_instances(
         auth.set_desktop_bootstrap(desktop);
     }
 
+    let laravel_app = or_exit(
+        crate::laravel_app::AppHandle::boot(&state_dir).await,
+        "cannot boot the Laravel application",
+    );
     let files = Some(Arc::new(or_exit(
         conn_files::Files::open(&state_dir),
         "cannot open the files store",
@@ -419,6 +423,7 @@ pub async fn serve_with_instances(
         // An inert copy holds the original's peer links: it must not use them.
         peers: (!inert).then(|| crate::peers::PeerLinks::new(environment.clone(), engine.clone())),
         provider_status: crate::methods::provider::ProviderStatus::with_notifier(status_notifier),
+        laravel_app: Some(laravel_app.clone()),
         ..Deps::default()
     };
     deps.mcp = crate::routes::mcp::service(&deps, addr);
@@ -567,15 +572,16 @@ pub async fn serve_with_instances(
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
         }
     }
-    stop_in_order(
+    stop_in_order(StopParts {
         managed_server,
         settlement,
         worktree_cleanup,
-        &host,
-        &terminals,
-        mcp.as_deref(),
-        engine.as_ref(),
-    )
+        host: &host,
+        terminals: &terminals,
+        mcp: mcp.as_deref(),
+        engine: engine.as_ref(),
+        laravel_app: &laravel_app,
+    })
     .await;
     let _ = tokio::task::spawn_blocking(move || runtime.clear(&state_dir)).await;
     if restart.requested() {
@@ -584,19 +590,32 @@ pub async fn serve_with_instances(
     }
 }
 
+struct StopParts<'a> {
+    managed_server: Option<tokio::task::JoinHandle<()>>,
+    settlement: Option<tokio::task::JoinHandle<()>>,
+    worktree_cleanup: Option<crate::worktree_cleanup::Running>,
+    host: &'a Host,
+    terminals: &'a conn_terminal::TerminalManager,
+    mcp: Option<&'a conn_mcp::McpService>,
+    engine: &'a dyn Engine,
+    laravel_app: &'a crate::laravel_app::AppHandle,
+}
+
 /// Stops a running server's parts, one after the other. The order is the point: each step
 /// says why it sits where it does, and a new part's stop gets its own line at the place its
 /// needs give it. On a signal the caller has already marked the shutdown on the engine and
 /// told the listener to stop.
-async fn stop_in_order(
-    managed_server: Option<tokio::task::JoinHandle<()>>,
-    settlement: Option<tokio::task::JoinHandle<()>>,
-    worktree_cleanup: Option<crate::worktree_cleanup::Running>,
-    host: &Host,
-    terminals: &conn_terminal::TerminalManager,
-    mcp: Option<&conn_mcp::McpService>,
-    engine: &dyn Engine,
-) {
+async fn stop_in_order(parts: StopParts<'_>) {
+    let StopParts {
+        managed_server,
+        settlement,
+        worktree_cleanup,
+        host,
+        terminals,
+        mcp,
+        engine,
+        laravel_app,
+    } = parts;
     if let Some(managed) = managed_server {
         managed.abort();
     }
@@ -634,6 +653,9 @@ async fn stop_in_order(
     if let Some(devices) = features.and_then(|f| f.devices.as_ref()) {
         let _ = tokio::time::timeout(Duration::from_secs(10), devices.stop_all()).await;
     }
+    // Close the embedded Laravel app's `app.sqlite` pool last, after the listener, engine,
+    // and feature tasks that may read or write Laravel models have drained.
+    laravel_app.shutdown().await;
 }
 
 /// Builds the feature services, in the order they need each other: the secret requests

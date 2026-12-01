@@ -458,13 +458,14 @@ mod tests {
         let typed: ExecutionEnvironmentDescriptor =
             conn_contract::from_json(descriptor.clone()).unwrap();
         assert_eq!(typed.server_version, conn_contract::T3_SERVER_VERSION);
-        let advertised: Vec<&String> = descriptor["capabilities"]
+        let mut advertised: Vec<&String> = descriptor["capabilities"]
             .as_object()
             .unwrap()
             .iter()
             .filter(|(_, v)| *v != &Value::Bool(false))
             .map(|(k, _)| k)
             .collect();
+        advertised.sort_unstable();
         assert_eq!(
             advertised,
             [

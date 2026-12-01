@@ -59,7 +59,12 @@ impl std::fmt::Debug for AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let laravel_router = state
+        .deps
+        .laravel_app
+        .as_ref()
+        .map(crate::laravel_app::AppHandle::router);
+    let router = Router::new()
         .route("/", get(root))
         .route("/health", get(health))
         .route("/.well-known/t3/environment", get(descriptor))
@@ -106,7 +111,13 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(ws))
         .merge(crate::routes::router())
         .layer(middleware::from_fn(cors))
-        .with_state(state)
+        .with_state(state);
+    // Existing conn-server routes match first; unmatched paths fall through to the embedded
+    // Laravel router (with TrustHosts removed so loopback/Tailscale/LAN/Orbit hosts work).
+    match laravel_router {
+        Some(laravel) => router.fallback_service(laravel),
+        None => router,
+    }
 }
 
 /// Packaged T3 allows any origin: credentials are bearer tokens, never cookies.
@@ -2038,12 +2049,13 @@ mod tests {
     /// The contract's bodies: `{reason, index, message}` and nothing else.
     fn assert_invalid(status: u16, body: &Value, index: usize) {
         assert_eq!(status, 400, "{body}");
-        let keys: Vec<&str> = body
+        let mut keys: Vec<&str> = body
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
+        keys.sort_unstable();
         assert_eq!(keys, ["index", "message", "reason"], "{body}");
         assert_eq!(body["reason"], "invalid_mutation");
         assert_eq!(body["index"], index, "{body}");

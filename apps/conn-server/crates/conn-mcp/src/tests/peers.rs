@@ -862,3 +862,92 @@ async fn shutdown_drains_a_completion_already_submitted() {
     assert!(!row["result"].is_null(), "{row}");
     assert_eq!((results, wakes), (1, 1));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn attach_subagent_registers_existing_remote_thread_and_is_idempotent() {
+    let peers = Arc::new(StandIn {
+        enabled: true,
+        hold_first: true,
+        ..StandIn::default()
+    });
+    let f = fixture_full(
+        "peers-attach-subagent",
+        None,
+        FakeProvider::new("claudeAgent"),
+        Some(peers.clone()),
+    );
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
+    until_provider_turn(&f, &parent).await;
+    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+
+    // Rejects the local environment id.
+    let local_err = agent
+        .request(
+            "tools/call",
+            json!({
+                "name": "attach_subagent",
+                "arguments": {
+                    "environmentId": f.service.config.environment_id,
+                    "threadId": "thread-local",
+                },
+            }),
+        )
+        .await;
+    assert_eq!(local_err["result"]["isError"], true, "{local_err}");
+
+    // Attaches an existing remote thread without launching a new one.
+    let first = agent
+        .ok(
+            "attach_subagent",
+            json!({
+                "environmentId": "env-peer",
+                "threadId": "thread-4225",
+                "title": "Gateway Rust feasibility spike",
+            }),
+        )
+        .await;
+    let task_id = first["taskId"].as_str().expect("taskId").to_owned();
+    assert_eq!(first["remoteChild"]["threadId"], "thread-4225");
+    assert_eq!(first["remoteChild"]["environmentId"], "env-peer");
+
+    // Re-attaching the same open remote thread is idempotent.
+    let second = agent
+        .ok(
+            "attach_subagent",
+            json!({
+                "environmentId": "env-peer",
+                "threadId": "thread-4225",
+            }),
+        )
+        .await;
+    assert_eq!(second["taskId"], task_id);
+
+    {
+        let calls = crate::lock(&peers.calls);
+        assert!(
+            calls.iter().any(|call| call.tool == "conn_thread_read"),
+            "verifies the remote thread via conn_thread_read"
+        );
+        assert!(
+            !calls.iter().any(|call| call.tool == "conn_thread_launch"),
+            "never launches a new thread"
+        );
+    }
+
+    let all_rows = f
+        .service
+        .config
+        .engine
+        .subagent_rows(&parent)
+        .await
+        .unwrap();
+    let rows: Vec<&Value> = all_rows
+        .iter()
+        .filter(|row| row["remoteChild"]["threadId"] == "thread-4225")
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "Gateway Rust feasibility spike");
+    peers.release.notify_waiters();
+    f.service.stop_remote_tasks().await;
+}

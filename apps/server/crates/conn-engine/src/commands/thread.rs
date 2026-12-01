@@ -71,10 +71,10 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
     });
     if let Some(origin) = link_origin {
         thread["linkOrigin"] = origin;
-        // Only stamped work names a remote parent.
-        if let Some(from) = delegated_from.filter(Value::is_object) {
-            thread["delegatedFrom"] = from;
-        }
+    }
+    // Only the server names a parent: a client's create loses it (`withCreationProvenance`).
+    if let Some(from) = delegated_from.filter(Value::is_object) {
+        thread["delegatedFrom"] = from;
     }
     tx.append(
         Draft::new(&c.thread_id, "thread.created", thread)

@@ -400,6 +400,7 @@ async fn a_peer_links_work_stays_within_its_link() {
 
 /// Only a remote `delegate_task` names a parent there: a launch an agent forwards loses the
 /// `delegatedFrom` it passed, so its thread is a top-level one; the task's launch keeps it.
+/// Here an agent's launch keeps it only when it names the agent's own thread.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_remote_task_names_its_parent_there() {
     let peers = Arc::new(StandIn {
@@ -473,6 +474,27 @@ async fn only_a_remote_task_names_its_parent_there() {
             .await
             .is_null(),
         "an agent's own launch is top-level"
+    );
+
+    // An agent that names its own thread here as the parent launches its subagent; a launch
+    // naming another thread here stays top-level.
+    let launch_from = |thread: &str| {
+        json!({"projectId": project_id(), "title": "sub", "modelSelection": model,
+            "delegatedFrom": {"environmentId": "env-test", "threadId": thread, "title": "P"}})
+    };
+    let sub = agent
+        .ok("conn_thread_launch", launch_from(parent.as_str()))
+        .await;
+    assert_eq!(
+        delegated_from(&f, sub["threadId"].as_str().unwrap()).await["threadId"],
+        parent.as_str()
+    );
+    let other = agent.ok("conn_thread_launch", launch_from(&task)).await;
+    assert!(
+        delegated_from(&f, other["threadId"].as_str().unwrap())
+            .await
+            .is_null(),
+        "only the calling thread can be the parent"
     );
 }
 

@@ -81,7 +81,8 @@ async fn boot_rig(name: &str, provider: Arc<dyn conn_provider::Provider>) -> Rig
         secret_requests: Some(secrets.clone()),
         start_timer: false,
     })
-    .await;
+    .await
+    .expect("start scheduled tasks");
     let listed = default_listing();
     let service = McpService::new(McpConfig {
         listen_address: "0.0.0.0:4711".parse().unwrap(),
@@ -319,7 +320,8 @@ async fn a_bound_schedule_never_sends_to_an_archived_thread() {
         secret_requests: None,
         start_timer: true,
     })
-    .await;
+    .await
+    .expect("start scheduled tasks");
     let task = |id: &str, thread: Option<&str>| {
         let every = if id == "timed" { 60_000 } else { 86_400_000 };
         serde_json::from_value(json!({
@@ -527,7 +529,8 @@ async fn an_archive_between_the_timers_read_and_dispatch_still_sends_nothing() {
         secret_requests: None,
         start_timer: true,
     })
-    .await;
+    .await
+    .expect("start scheduled tasks");
     let task = |id: &str, thread: Option<&str>| {
         serde_json::from_value(json!({
             "id": id, "title": id, "prompt": id, "enabled": true,

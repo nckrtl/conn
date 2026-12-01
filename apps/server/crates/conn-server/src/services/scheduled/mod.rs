@@ -315,7 +315,11 @@ struct Inner {
     /// Tasks with a run between its start and its record (`activeRuns`).
     active: StdMutex<HashSet<String>>,
     /// One outcome follower per task, the newest run's.
-    followers: StdMutex<HashMap<String, tokio::task::AbortHandle>>,
+    followers: StdMutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Set by `stop()` to cancel the timer loop cleanly.
+    stopped: std::sync::atomic::AtomicBool,
+    /// Handle to the background timer task, if started.
+    timer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Bumped on every change; subscribers list again.
     changes: watch::Sender<u64>,
     /// Wakes the timer to plan again.
@@ -346,13 +350,12 @@ type Loaded = (Vec<ScheduledTask>, HashMap<String, webhook::Credentials>);
 /// Loads a legacy `scheduled-tasks.json` file (including one written by `t3_carry`). A file
 /// that does not parse moves aside, so the server still starts; a task that does not decode
 /// is dropped with a warning.
-fn load_legacy_json(path: &Path) -> Loaded {
+fn load_legacy_json(path: &Path) -> Result<Loaded, String> {
     let text = match std::fs::read(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Default::default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => {
-            eprintln!("scheduled tasks: cannot read {}: {error}", path.display());
-            return Default::default();
+            return Err(format!("cannot read {}: {error}", path.display()));
         }
     };
     let mut credentials: HashMap<String, webhook::Credentials> = HashMap::new();
@@ -378,7 +381,7 @@ fn load_legacy_json(path: &Path) -> Loaded {
                 aside.display()
             );
             let _ = std::fs::rename(path, aside);
-            return Default::default();
+            return Ok(Default::default());
         }
     };
     let mut tasks = Vec::with_capacity(rows.len().min(MAX_TASKS));
@@ -400,7 +403,7 @@ fn load_legacy_json(path: &Path) -> Loaded {
             .get(&task.id)
             .map(|c| webhook::endpoint(&task.id, c));
     }
-    (tasks, credentials)
+    Ok((tasks, credentials))
 }
 
 /// Writes `scheduled-tasks.json` in `state_dir` from a T3 server's tasks, once, before the
@@ -617,7 +620,7 @@ async fn import_legacy_json(app: &AppHandle, state_dir: &Path, now_ms: i64) -> R
     let (legacy_tasks, legacy_credentials) =
         tokio::task::spawn_blocking(move || load_legacy_json(&legacy_path))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())??;
 
     app.scope(async || {
         laravel::db::transaction(async |tx| {
@@ -649,17 +652,11 @@ async fn import_legacy_json(app: &AppHandle, state_dir: &Path, now_ms: i64) -> R
     .map_err(|e| format!("{e:#}"))
 }
 
-async fn load_from_db(app: &AppHandle) -> Loaded {
-    let records = match app
+async fn load_from_db(app: &AppHandle) -> Result<Loaded, String> {
+    let records = app
         .scope(async || ScheduledTaskRecord::query().get().await)
         .await
-    {
-        Ok(records) => records,
-        Err(error) => {
-            eprintln!("scheduled tasks: cannot load from app.sqlite: {error:#}");
-            return Default::default();
-        }
-    };
+        .map_err(|error| format!("scheduled tasks: cannot load from app.sqlite: {error:#}"))?;
     let mut tasks = Vec::with_capacity(records.len().min(MAX_TASKS));
     let mut credentials = HashMap::new();
     for record in records {
@@ -674,24 +671,25 @@ async fn load_from_db(app: &AppHandle) -> Loaded {
             Err(error) => eprintln!("scheduled tasks: skipped an undecodable task: {error}"),
         }
     }
-    (tasks, credentials)
+    Ok((tasks, credentials))
 }
 
 impl ScheduledTasks {
     /// Opens the store and starts the timer on the current runtime. Runs left `running` by a
     /// stopped server are recorded as failed first (`Run was interrupted by a server restart.`).
-    pub async fn start(config: Config) -> Self {
+    pub async fn start(config: Config) -> Result<Self, String> {
         let now_ms = config.clock.now_ms();
         if let Err(error) = import_legacy_json(&config.app, &config.state_dir, now_ms).await {
             eprintln!("scheduled tasks: legacy JSON import failed: {error}");
         }
+        let mut hooks = webhook::State::default();
         if let Err(error) =
             webhook::store::import_legacy_sqlite(&config.app, &config.state_dir, now_ms).await
         {
             eprintln!("scheduled tasks: legacy webhook SQLite import failed: {error}");
+            hooks.replay_import_failed = true;
         }
-        let (tasks, credentials) = load_from_db(&config.app).await;
-        let hooks = webhook::State::default();
+        let (tasks, credentials) = load_from_db(&config.app).await?;
         if let Ok(mut stored) = hooks.credentials.lock() {
             *stored = credentials;
         }
@@ -706,6 +704,8 @@ impl ScheduledTasks {
                 tasks: Mutex::new(tasks),
                 active: StdMutex::new(HashSet::new()),
                 followers: StdMutex::new(HashMap::new()),
+                stopped: std::sync::atomic::AtomicBool::new(false),
+                timer_handle: Mutex::new(None),
                 changes,
                 wake: Notify::new(),
                 #[cfg(test)]
@@ -720,9 +720,38 @@ impl ScheduledTasks {
         service.recover_interrupted_runs().await;
         if config.start_timer {
             let timer = service.clone();
-            tokio::spawn(async move { timer.run_timer().await });
+            let handle = tokio::spawn(async move { timer.run_timer().await });
+            *service.inner.timer_handle.lock().await = Some(handle);
         }
-        service
+        Ok(service)
+    }
+
+    /// Stops the background timer loop and drains all in-flight run outcome followers so their
+    /// completion writes commit cleanly before `engine` and `laravel_app` shut down.
+    pub async fn stop(&self) {
+        self.inner
+            .stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake.notify_waiters();
+        if let Some(handle) = self.inner.timer_handle.lock().await.take() {
+            let _ = handle.await;
+        }
+        loop {
+            let pending: Vec<tokio::task::JoinHandle<()>> = {
+                let mut followers = self
+                    .inner
+                    .followers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                followers.drain().map(|(_, handle)| handle).collect()
+            };
+            if pending.is_empty() {
+                break;
+            }
+            for handle in pending {
+                let _ = handle.await;
+            }
+        }
     }
 
     fn now(&self) -> i64 {
@@ -1682,7 +1711,7 @@ impl ScheduledTasks {
             }
         });
         if let Ok(mut followers) = self.inner.followers.lock()
-            && let Some(previous) = followers.insert(key, handle.abort_handle())
+            && let Some(previous) = followers.insert(key, handle)
         {
             previous.abort();
         }
@@ -1884,6 +1913,9 @@ impl ScheduledTasks {
     async fn run_timer(&self) {
         let mut log = TimerLog::default();
         loop {
+            if self.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             let pass = self.run_due().await;
             let lines = log.report(&pass);
             if !lines.is_empty() {
@@ -1905,14 +1937,18 @@ impl ScheduledTasks {
             });
             #[cfg(test)]
             self.inner.timer_pass.send_modify(|pass| *pass += 1);
+            let notified = self.inner.wake.notified();
+            if self.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
             match wait {
                 Some(wait) => {
                     tokio::select! {
                         () = tokio::time::sleep(wait) => {}
-                        () = self.inner.wake.notified() => {}
+                        () = notified => {}
                     }
                 }
-                None => self.inner.wake.notified().await,
+                None => notified.await,
             }
         }
     }

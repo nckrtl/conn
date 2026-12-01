@@ -127,6 +127,9 @@ pub(super) struct State {
     permits: StdMutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     /// Serializes replay-key claim transactions against SQLite WAL.
     replay_claim_lock: tokio::sync::Mutex<()>,
+    /// Set when legacy webhook SQLite import failed on boot; fails webhook dispatch closed
+    /// rather than admitting duplicate deliveries.
+    pub(super) replay_import_failed: bool,
     next_reservation: std::sync::atomic::AtomicU64,
 }
 
@@ -795,6 +798,12 @@ impl ScheduledTasks {
     /// `triggerWebhook`: checks a request in T3's order and starts the run. A wrong token
     /// and an unknown hook look the same, and neither is logged.
     pub async fn trigger_webhook(&self, delivery: Delivery) -> Result<TriggerResult, TaskError> {
+        if self.hooks().replay_import_failed {
+            return Err(TaskError::new(
+                "Webhook dispatch is unavailable because legacy replay-key import failed.",
+                None,
+            ));
+        }
         let Some(task) = self.find(&delivery.hook_id).await else {
             return Ok(TriggerResult::NotFound);
         };

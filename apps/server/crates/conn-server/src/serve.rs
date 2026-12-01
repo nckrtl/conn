@@ -404,15 +404,18 @@ pub async fn serve_with_instances(
         "cannot open the engine",
     ));
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
-    let features = feature_services(
-        &state_dir,
-        &laravel_app,
-        &environment,
-        &engine,
-        inert,
-        mcp_tool_results,
-    )
-    .await;
+    let features = or_exit(
+        feature_services(
+            &state_dir,
+            &laravel_app,
+            &environment,
+            &engine,
+            inert,
+            mcp_tool_results,
+        )
+        .await,
+        "cannot start feature services",
+    );
     let mut deps = Deps {
         features,
         engine: Some(engine.clone()),
@@ -649,9 +652,14 @@ async fn stop_in_order(parts: StopParts<'_>) {
     if let Some(mcp) = mcp {
         mcp.stop_remote_tasks().await;
     }
+    let features = hooks.map(|h| &h.features);
+    // Stop the scheduler timer and drain in-flight run outcome followers before closing the
+    // engine and app.sqlite pool so completion writes commit cleanly.
+    if let Some(scheduled) = features.and_then(|f| f.scheduled_tasks.as_ref()) {
+        scheduled.stop().await;
+    }
     engine.shutdown().await;
     // The feature services with something to stop, after the engine's sessions that used them.
-    let features = hooks.map(|h| &h.features);
     if let Some(preview) = features.and_then(|f| f.preview.as_ref()) {
         preview.shutdown().await;
     }
@@ -676,7 +684,7 @@ async fn feature_services(
     engine: &Arc<dyn Engine>,
     inert: bool,
     tool_results: conn_provider::McpToolResults,
-) -> crate::feature_ports::ServerFeatures {
+) -> Result<crate::feature_ports::ServerFeatures, String> {
     let secrets = crate::services::secrets::SecretRequests::new(
         laravel_app.clone(),
         state_dir,
@@ -695,9 +703,9 @@ async fn feature_services(
             secret_requests: Some(secrets.clone()),
             start_timer: !inert,
         })
-        .await;
+        .await?;
     // Every field by name: a new service fails to compile until it has its line here.
-    crate::feature_ports::ServerFeatures {
+    Ok(crate::feature_ports::ServerFeatures {
         preview: Some(conn_preview::tabs::Preview::new(state_dir.to_owned())),
         panels: Some(crate::services::panels::PanelBroker::default()),
         secrets: Some(secrets),
@@ -714,7 +722,7 @@ async fn feature_services(
         )),
         devices: Some(crate::methods::devices::start(environment.clone())),
         tool_results: Some(tool_results),
-    }
+    })
 }
 
 /// Gives the host its services built on the engine, then starts the effects the engine held,

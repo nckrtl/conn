@@ -86,9 +86,16 @@ fn run_on_test_runtime<T: Send>(future: impl std::future::Future<Output = T> + S
 impl AppHandle {
     /// Boots the embedded Laravel application for `state_dir`, persisting `APP_KEY` at
     /// `<state-dir>/laravel-app.key` (unless `APP_KEY` is set in the process environment),
-    /// opening `<state-dir>/app.sqlite`, and running pending migrations programmatically.
+    /// forwarding `APP_PREVIOUS_KEYS` when present, opening `<state-dir>/app.sqlite`, and
+    /// running pending migrations programmatically.
     pub async fn boot(state_dir: &Path) -> Result<Self, LaravelAppError> {
-        Self::boot_with_options(state_dir, std::env::var("APP_KEY").ok(), None).await
+        Self::boot_with_keys(
+            state_dir,
+            std::env::var("APP_KEY").ok(),
+            std::env::var("APP_PREVIOUS_KEYS").ok(),
+            None,
+        )
+        .await
     }
 
     /// Boots the embedded Laravel application with an explicit `APP_KEY` override and optional
@@ -99,15 +106,35 @@ impl AppHandle {
         app_key_override: Option<String>,
         configure_routing: Option<RouteConfigurator>,
     ) -> Result<Self, LaravelAppError> {
+        Self::boot_with_keys(state_dir, app_key_override, None, configure_routing).await
+    }
+
+    /// Boots the embedded Laravel application with explicit `APP_KEY` and `APP_PREVIOUS_KEYS`
+    /// overrides and an optional routing callback.
+    pub async fn boot_with_keys(
+        state_dir: &Path,
+        app_key_override: Option<String>,
+        app_previous_keys_override: Option<String>,
+        configure_routing: Option<RouteConfigurator>,
+    ) -> Result<Self, LaravelAppError> {
         let state_dir_owned = state_dir.to_path_buf();
-        let (app_key, key_path) = tokio::task::spawn_blocking(move || {
-            load_or_create_app_key(&state_dir_owned, app_key_override.as_deref())
+        let (app_key, key_path, db_path) = tokio::task::spawn_blocking(move || {
+            let (app_key, key_path) =
+                load_or_create_app_key(&state_dir_owned, app_key_override.as_deref())?;
+            let db_path = state_dir_owned.join(APP_DB_FILE);
+            ensure_private_sqlite_file(&db_path)?;
+            Ok::<_, io::Error>((app_key, key_path, db_path))
         })
         .await
         .map_err(|error| LaravelAppError::Join(error.to_string()))??;
 
-        let db_path = state_dir.join(APP_DB_FILE);
-        let app = build_application(state_dir, &db_path, app_key, configure_routing)?;
+        let app = build_application(
+            state_dir,
+            &db_path,
+            app_key,
+            app_previous_keys_override,
+            configure_routing,
+        )?;
         app.boot()
             .await
             .map_err(|error| LaravelAppError::Boot(format!("{error:#}")))?;
@@ -120,6 +147,11 @@ impl AppHandle {
                 output: output.trim().to_owned(),
             });
         }
+
+        let db_path_for_perms = db_path.clone();
+        tokio::task::spawn_blocking(move || tighten_sqlite_sidecar_permissions(&db_path_for_perms))
+            .await
+            .map_err(|error| LaravelAppError::Join(error.to_string()))??;
 
         Ok(Self {
             app,
@@ -204,6 +236,7 @@ fn build_application(
     state_dir: &Path,
     db_path: &Path,
     app_key: String,
+    app_previous_keys: Option<String>,
     configure_routing: Option<RouteConfigurator>,
 ) -> Result<Application, LaravelAppError> {
     let sqlite_options = SqliteConnectOptions::new()
@@ -220,7 +253,7 @@ fn build_application(
 
     // Isolate the embedded Laravel app from any `.env` file in the server's working
     // directory (which may belong to a user's project).
-    let env = Env::from_iter([
+    let mut env_entries = vec![
         ("APP_NAME", "conn-server".to_owned()),
         ("APP_ENV", "production".to_owned()),
         ("APP_DEBUG", "false".to_owned()),
@@ -235,7 +268,15 @@ fn build_application(
         ("SMS_SENDER", "log".to_owned()),
         ("FEATURE_STORE", "memory".to_owned()),
         ("WORKFLOW_STORE", "memory".to_owned()),
-    ]);
+    ];
+    if let Some(previous_keys) = app_previous_keys
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        env_entries.push(("APP_PREVIOUS_KEYS", previous_keys.to_owned()));
+    }
+    let env = Env::from_iter(env_entries);
 
     let mut builder = Application::configure()
         .replace_env(env)
@@ -282,6 +323,48 @@ fn load_or_create_app_key(
     let generated = Encrypter::generate_key(Cipher::Aes256Cbc);
     conn_support::fs::write_private(&key_path, format!("{generated}\n").as_bytes())?;
     Ok((generated, key_path))
+}
+
+/// Ensures `<state-dir>/app.sqlite` exists with owner-only `0600` permissions before SQLite
+/// opens it, and repairs permissions on any pre-existing database or WAL sidecar files.
+fn ensure_private_sqlite_file(db_path: &Path) -> io::Result<()> {
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(db_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    tighten_sqlite_sidecar_permissions(db_path)
+}
+
+/// Tightens `<state-dir>/app.sqlite` and its live `-wal` / `-shm` sidecars to `0600` on Unix.
+fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = db_path.as_os_str().to_os_string();
+            path.push(suffix);
+            let path = PathBuf::from(path);
+            match fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -520,6 +603,57 @@ mod tests {
         );
 
         server.abort();
+        app.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_file_and_wal_sidecars_have_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("sqlite-perms");
+        let db_path = dir.0.join(APP_DB_FILE);
+
+        // Pre-create app.sqlite with overly permissive 0644 mode to verify boot repairs it.
+        fs::write(&db_path, b"").expect("pre-create db");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).expect("set 0644");
+
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+
+        // Trigger a live WAL write so -wal and -shm sidecars are guaranteed to exist.
+        app.scope(async || {
+            let _ = laravel::db::query!("SELECT 1")
+                .select()
+                .await
+                .expect("ping sqlite");
+        })
+        .await;
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut raw = db_path.as_os_str().to_os_string();
+            raw.push(suffix);
+            let path = PathBuf::from(raw);
+            assert!(
+                path.exists(),
+                "expected SQLite file {} to exist while pool is open",
+                path.display()
+            );
+            let mode = fs::metadata(&path)
+                .expect("stat sqlite file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "SQLite file {} must be 0600, got {:o}",
+                path.display(),
+                mode
+            );
+        }
+
         app.shutdown().await;
     }
 }

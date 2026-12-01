@@ -295,6 +295,14 @@ pub async fn claim_replay_key(
     let expires_at = now.saturating_add(REPLAY_KEY_MS);
     app.scope(async || {
         laravel::db::transaction(async |tx| {
+            // Execute a write first so SQLite acquires the RESERVED write lock before reading,
+            // avoiding WAL SQLITE_BUSY_SNAPSHOT when another writer commits concurrently.
+            laravel::db::query!(
+                tx,
+                "DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= {now}"
+            )
+            .delete()
+            .await?;
             let held = !laravel::db::query!(
                 tx,
                 "SELECT 1 FROM scheduled_task_webhook_replay_keys
@@ -307,12 +315,6 @@ pub async fn claim_replay_key(
             if held {
                 return Ok(false);
             }
-            laravel::db::query!(
-                tx,
-                "DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= {now}"
-            )
-            .delete()
-            .await?;
             laravel::db::query!(
                 tx,
                 "INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
@@ -472,78 +474,94 @@ fn read_legacy_sqlite(
     path: &Path,
     now_ms: i64,
 ) -> Result<(Vec<DeliveryRow>, Vec<LegacyReplayKey>)> {
-    if !path.is_file() {
+    if !path.try_exists().map_err(|error| {
+        format!(
+            "cannot stat legacy webhook store {}: {error}",
+            path.display()
+        )
+    })? {
         return Ok((Vec::new(), Vec::new()));
     }
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match rusqlite::Connection::open_with_flags(path, flags) {
-        Ok(conn) => conn,
-        Err(error) => {
-            eprintln!(
-                "scheduled tasks: cannot open legacy webhook store {}: {error}",
-                path.display()
-            );
-            return Ok((Vec::new(), Vec::new()));
-        }
-    };
-    let has_table = |name: &str| -> bool {
-        conn.query_row(
+    let conn = rusqlite::Connection::open_with_flags(path, flags).map_err(|error| {
+        format!(
+            "cannot open legacy webhook store {}: {error}",
+            path.display()
+        )
+    })?;
+    let has_table = |name: &str| -> Result<bool> {
+        match conn.query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
             [name],
             |_| Ok(()),
-        )
-        .is_ok()
+        ) {
+            Ok(()) => Ok(true),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(error) => Err(format!(
+                "cannot inspect legacy webhook store table {name}: {error}"
+            )),
+        }
     };
     let mut deliveries = Vec::new();
-    if has_table("scheduled_task_webhook_deliveries")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes,
-                    body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error
-             FROM scheduled_task_webhook_deliveries
-             ORDER BY received_at ASC, rowid ASC",
-        )
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok(DeliveryRow {
-                delivery_id: row.get(0)?,
-                task_id: row.get(1)?,
-                received_at: row.get(2)?,
-                method: row.get(3)?,
-                query: row.get(4)?,
-                headers_json: row.get(5)?,
-                body: row.get(6)?,
-                body_bytes: row.get(7)?,
-                body_truncated: row.get(8)?,
-                outcome: row.get(9)?,
-                signature_verified: row.get(10)?,
-                missing_fields_json: row.get(11)?,
-                rendered_prompt: row.get(12)?,
-                error: row.get(13)?,
+    if has_table("scheduled_task_webhook_deliveries")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes,
+                        body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error
+                 FROM scheduled_task_webhook_deliveries
+                 ORDER BY received_at ASC, rowid ASC",
+            )
+            .map_err(|error| format!("cannot prepare legacy webhook deliveries query: {error}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(DeliveryRow {
+                    delivery_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    received_at: row.get(2)?,
+                    method: row.get(3)?,
+                    query: row.get(4)?,
+                    headers_json: row.get(5)?,
+                    body: row.get(6)?,
+                    body_bytes: row.get(7)?,
+                    body_truncated: row.get(8)?,
+                    outcome: row.get(9)?,
+                    signature_verified: row.get(10)?,
+                    missing_fields_json: row.get(11)?,
+                    rendered_prompt: row.get(12)?,
+                    error: row.get(13)?,
+                })
             })
-        })
-    {
-        for row in rows.flatten() {
-            deliveries.push(row);
+            .map_err(|error| format!("cannot query legacy webhook deliveries: {error}"))?;
+        for row in rows {
+            deliveries.push(
+                row.map_err(|error| format!("cannot read legacy webhook delivery row: {error}"))?,
+            );
         }
     }
     let mut keys = Vec::new();
-    if has_table("scheduled_task_webhook_replay_keys")
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT task_id, replay_key, delivery_id, expires_at
-             FROM scheduled_task_webhook_replay_keys
-             WHERE expires_at > ?1",
-        )
-        && let Ok(rows) = stmt.query_map([now_ms], |row| {
-            Ok(LegacyReplayKey {
-                task_id: row.get(0)?,
-                replay_key: row.get(1)?,
-                delivery_id: row.get(2)?,
-                expires_at: row.get(3)?,
+    if has_table("scheduled_task_webhook_replay_keys")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id, replay_key, delivery_id, expires_at
+                 FROM scheduled_task_webhook_replay_keys
+                 WHERE expires_at > ?1",
+            )
+            .map_err(|error| format!("cannot prepare legacy webhook replay keys query: {error}"))?;
+        let rows = stmt
+            .query_map([now_ms], |row| {
+                Ok(LegacyReplayKey {
+                    task_id: row.get(0)?,
+                    replay_key: row.get(1)?,
+                    delivery_id: row.get(2)?,
+                    expires_at: row.get(3)?,
+                })
             })
-        })
-    {
-        for row in rows.flatten() {
-            keys.push(row);
+            .map_err(|error| format!("cannot query legacy webhook replay keys: {error}"))?;
+        for row in rows {
+            keys.push(
+                row.map_err(|error| format!("cannot read legacy webhook replay key row: {error}"))?,
+            );
         }
     }
     Ok((deliveries, keys))
@@ -783,6 +801,113 @@ mod tests {
                 .await
                 .expect("no resurrect")
         );
+        app.shutdown().await;
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn claim_replay_key_handles_concurrent_sqlite_writer_without_busy_snapshot() {
+        let (dir, app) = boot_temp("replay-concurrent-writer").await;
+        let claim_lock = Mutex::new(());
+        let db_path = app.db_path().to_path_buf();
+
+        // Spawn an independent SQLite writer hammering app.sqlite in WAL mode while
+        // claim_replay_key runs repeatedly.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_writer = std::sync::Arc::clone(&stop);
+        let writer = tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(&db_path).expect("open external writer");
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .expect("busy_timeout");
+            let mut n = 0_i64;
+            while !stop_writer.load(std::sync::atomic::Ordering::Relaxed) {
+                n += 1;
+                let source = format!("concurrent-writer-{n}");
+                conn.execute(
+                    "INSERT OR REPLACE INTO legacy_imports (source, imported_at_ms) VALUES (?1, ?2)",
+                    rusqlite::params![source, n],
+                )
+                .expect("external writer commit");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+
+        for i in 0..40 {
+            let key = format!("k-{i}");
+            let delivery = format!("d-{i}");
+            let claimed = claim_replay_key(&app, &claim_lock, "task-race", &key, &delivery, 1_000)
+                .await
+                .expect("claim_replay_key must not fail with SQLITE_BUSY_SNAPSHOT");
+            assert!(claimed, "first claim for {key} must succeed");
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.await.expect("writer join");
+        app.shutdown().await;
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_webhook_import_fails_closed_on_unreadable_file_and_retries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, app) = boot_temp("legacy-webhook-retry").await;
+        let legacy_path = dir.join("scheduled-task-webhooks.sqlite");
+        let conn = rusqlite::Connection::open(&legacy_path).expect("open legacy");
+        conn.execute_batch(
+            "CREATE TABLE scheduled_task_webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                method TEXT NOT NULL,
+                query TEXT NOT NULL,
+                headers_json TEXT NOT NULL,
+                body TEXT NOT NULL,
+                body_bytes INTEGER NOT NULL,
+                body_truncated INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                signature_verified INTEGER NOT NULL,
+                missing_fields_json TEXT NOT NULL,
+                rendered_prompt TEXT,
+                error TEXT
+            );
+            CREATE TABLE scheduled_task_webhook_replay_keys (
+                task_id TEXT NOT NULL,
+                replay_key TEXT NOT NULL,
+                delivery_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY (task_id, replay_key)
+            );
+            INSERT INTO scheduled_task_webhook_replay_keys VALUES ('task-1', 'dup-key', 'd-1', 999999);",
+        )
+        .expect("seed legacy");
+        drop(conn);
+
+        std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let err = import_legacy_sqlite(&app, &dir, 1000)
+            .await
+            .expect_err("unreadable legacy sqlite must fail import");
+        assert!(
+            err.contains("cannot open legacy webhook store"),
+            "unexpected error: {err}"
+        );
+
+        // Restore permissions and retry: marker must not have been written, so replay key imports now.
+        std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+        import_legacy_sqlite(&app, &dir, 1000)
+            .await
+            .expect("retry import succeeds");
+        assert!(
+            has_replay_key(&app, "task-1", "dup-key", 1000)
+                .await
+                .expect("has replay key"),
+            "replay key must be imported on retry"
+        );
+
         app.shutdown().await;
         std::fs::remove_dir_all(dir).expect("clean up");
     }

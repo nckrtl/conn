@@ -322,9 +322,8 @@ fn load_legacy_project(dir: &Path) -> io::Result<Option<LegacyProjectData>> {
         if name.starts_with('_') || !is_annotation_id(id) || deleted_set.contains(id) {
             continue;
         }
-        let parsed = std::fs::read_to_string(dir.join(&name))
-            .ok()
-            .and_then(|text| parse_disk_json(&text));
+        let text = std::fs::read_to_string(dir.join(&name))?;
+        let parsed = parse_disk_json(&text);
         let Some(Value::Object(raw)) = parsed else {
             eprintln!("annotations: skipped an unreadable legacy annotation file {name}");
             continue;
@@ -806,53 +805,72 @@ impl Annotations {
             .inner
             .app
             .scope(async || -> Result<(Annotation, i64), AnnotationError> {
-                let (last_number, revision) = load_sequence(&project).await?;
-                let next_revision = revision + 1;
-                let has_screenshot =
-                    has_new_image || existing.as_ref().is_some_and(|row| row.has_screenshot);
-                let updated_at = Timestamp::now();
-                let saved = if let Some(existing) = existing {
-                    let row_id = existing.id;
-                    laravel::db::query!(
-                        "UPDATE annotations \
-                         SET comment = {comment}, \
-                             has_screenshot = {has_screenshot}, \
-                             payload_json = {payload_json}, \
-                             revision = {next_revision}, \
-                             updated_at = {updated_at} \
-                         WHERE id = {row_id}"
-                    )
-                    .update()
-                    .await
-                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
-                    save_sequence(&project, last_number.max(existing.number), next_revision)
+                let next_revision = laravel::db::transaction(async |tx| {
+                    let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                    let next_revision = revision + 1;
+                    let has_screenshot =
+                        has_new_image || existing.as_ref().is_some_and(|row| row.has_screenshot);
+                    let updated_at = Timestamp::now();
+                    if let Some(existing) = existing {
+                        let row_id = existing.id;
+                        laravel::db::query!(
+                            tx,
+                            "UPDATE annotations \
+                             SET comment = {comment}, \
+                                 has_screenshot = {has_screenshot}, \
+                                 payload_json = {payload_json}, \
+                                 revision = {next_revision}, \
+                                 updated_at = {updated_at} \
+                             WHERE id = {row_id}"
+                        )
+                        .update()
                         .await?;
-                    Annotation::find(row_id)
-                        .await
-                        .map_err(|_| AnnotationError::store("Could not save the annotation."))?
-                        .ok_or_else(|| AnnotationError::store("Could not save the annotation."))?
-                } else {
-                    let number = last_number + 1;
-                    let created = create!(Annotation {
-                        project_id: project.clone(),
-                        annotation_id: id.clone(),
-                        number,
-                        revision: next_revision,
-                        status: "todo".to_owned(),
-                        comment,
-                        summary: None,
-                        question: false,
-                        has_screenshot,
-                        created_at_iso: now_iso,
-                        claimed_at_iso: None,
-                        completed_at_iso: None,
-                        payload_json,
-                    })
+                        save_sequence_tx(
+                            tx,
+                            &project,
+                            last_number.max(existing.number),
+                            next_revision,
+                        )
+                        .await?;
+                    } else {
+                        let number = last_number + 1;
+                        let created_at = updated_at;
+                        let status = "todo".to_owned();
+                        let summary: Option<String> = None;
+                        let question = false;
+                        let claimed_at_iso: Option<String> = None;
+                        let completed_at_iso: Option<String> = None;
+                        laravel::db::query!(
+                            tx,
+                            "INSERT INTO annotations ( \
+                                project_id, annotation_id, number, revision, status, comment, \
+                                summary, question, has_screenshot, created_at_iso, \
+                                claimed_at_iso, completed_at_iso, payload_json, \
+                                created_at, updated_at \
+                             ) VALUES ( \
+                                {project}, {id}, {number}, {next_revision}, {status}, {comment}, \
+                                {summary}, {question}, {has_screenshot}, {now_iso}, \
+                                {claimed_at_iso}, {completed_at_iso}, {payload_json}, \
+                                {created_at}, {updated_at} \
+                             )"
+                        )
+                        .insert()
+                        .await?;
+                        save_sequence_tx(tx, &project, number, next_revision).await?;
+                    }
+                    Ok(next_revision)
+                })
+                .await
+                .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
+                let saved = Annotation::query()
+                    .filter(
+                        Annotation::project_id.eq(project.clone())
+                            & Annotation::annotation_id.eq(id.clone()),
+                    )
+                    .first()
                     .await
-                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
-                    save_sequence(&project, number, next_revision).await?;
-                    created
-                };
+                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?
+                    .ok_or_else(|| AnnotationError::store("Could not save the annotation."))?;
                 Ok((saved, next_revision))
             })
             .await?;
@@ -909,40 +927,46 @@ impl Annotations {
                         return Ok((Vec::new(), None));
                     }
 
-                    for id in &removed {
+                    let next_revision = laravel::db::transaction(async |tx| {
+                        for id in &removed {
+                            laravel::db::query!(
+                                tx,
+                                "INSERT OR IGNORE INTO annotation_tombstones (project_id, annotation_id) \
+                                 VALUES ({project}, {id})"
+                            )
+                            .insert()
+                            .await?;
+                            laravel::db::query!(
+                                tx,
+                                "DELETE FROM annotations \
+                                 WHERE project_id = {project} AND annotation_id = {id}"
+                            )
+                            .delete()
+                            .await?;
+                        }
+
+                        // Prune oldest tombstones beyond MAX_TOMBSTONES.
+                        let keep = i64::try_from(MAX_TOMBSTONES).unwrap_or(10_000);
                         laravel::db::query!(
-                        "INSERT OR IGNORE INTO annotation_tombstones (project_id, annotation_id) \
-                         VALUES ({project}, {id})"
-                    )
-                    .insert()
-                    .await
-                    .map_err(|_| AnnotationError::store("Could not remove the annotations."))?;
-                        laravel::db::query!(
-                            "DELETE FROM annotations \
-                         WHERE project_id = {project} AND annotation_id = {id}"
+                            tx,
+                            "DELETE FROM annotation_tombstones \
+                             WHERE project_id = {project} AND id NOT IN ( \
+                                 SELECT id FROM annotation_tombstones \
+                                 WHERE project_id = {project} \
+                                 ORDER BY id DESC LIMIT {keep} \
+                             )"
                         )
                         .delete()
-                        .await
-                        .map_err(|_| AnnotationError::store("Could not remove the annotations."))?;
-                    }
+                        .await?;
 
-                    // Prune oldest tombstones beyond MAX_TOMBSTONES.
-                    let keep = i64::try_from(MAX_TOMBSTONES).unwrap_or(10_000);
-                    laravel::db::query!(
-                        "DELETE FROM annotation_tombstones \
-                     WHERE project_id = {project} AND id NOT IN ( \
-                         SELECT id FROM annotation_tombstones \
-                         WHERE project_id = {project} \
-                         ORDER BY id DESC LIMIT {keep} \
-                     )"
-                    )
-                    .delete()
+                        let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                        let next_revision = revision + 1;
+                        save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                        Ok(next_revision)
+                    })
                     .await
                     .map_err(|_| AnnotationError::store("Could not remove the annotations."))?;
 
-                    let (last_number, revision) = load_sequence(&project).await?;
-                    let next_revision = revision + 1;
-                    save_sequence(&project, last_number, next_revision).await?;
                     Ok((removed, Some(next_revision)))
                 },
             )
@@ -986,62 +1010,67 @@ impl Annotations {
             .app
             .scope(
                 async || -> Result<Option<(Annotation, i64)>, AnnotationError> {
-                    let (last_number, revision) = load_sequence(&project).await?;
-                    let next_revision = revision + 1;
                     let updated_at = Timestamp::now();
-
                     match id {
                         Some(target_id) => {
-                            let affected = laravel::db::query!(
-                                "UPDATE annotations \
-                             SET status = 'in_progress', \
-                                 claimed_at_iso = {now_iso}, \
-                                 completed_at_iso = NULL, \
-                                 summary = CASE WHEN question = 1 THEN NULL ELSE summary END, \
-                                 question = 0, \
-                                 revision = {next_revision}, \
-                                 updated_at = {updated_at} \
-                             WHERE project_id = {project} \
-                               AND annotation_id = {target_id} \
-                               AND status = 'todo'"
-                            )
-                            .update()
+                            let existing = Annotation::query()
+                                .filter(
+                                    Annotation::project_id.eq(project.clone())
+                                        & Annotation::annotation_id.eq(target_id.clone()),
+                                )
+                                .first()
+                                .await
+                                .map_err(|_| {
+                                    AnnotationError::store("Could not read the annotations.")
+                                })?
+                                .ok_or_else(|| AnnotationError::NotFound {
+                                    project_id: project.clone(),
+                                    id: target_id.clone(),
+                                })?;
+                            if existing.status != "todo" {
+                                return Err(AnnotationError::Conflict {
+                                    id: existing.annotation_id,
+                                    status: existing.status,
+                                    expected: "todo".to_owned(),
+                                });
+                            }
+                            let row_id = existing.id;
+                            let next_revision = laravel::db::transaction(async |tx| {
+                                let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                                let next_revision = revision + 1;
+                                let affected = laravel::db::query!(
+                                    tx,
+                                    "UPDATE annotations \
+                                     SET status = 'in_progress', \
+                                         claimed_at_iso = {now_iso}, \
+                                         completed_at_iso = NULL, \
+                                         summary = CASE WHEN question = 1 THEN NULL ELSE summary END, \
+                                         question = 0, \
+                                         revision = {next_revision}, \
+                                         updated_at = {updated_at} \
+                                     WHERE id = {row_id} \
+                                       AND status = 'todo'"
+                                )
+                                .update()
+                                .await?;
+                                if affected == 0 {
+                                    return Ok(None);
+                                }
+                                save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                                Ok(Some(next_revision))
+                            })
                             .await
                             .map_err(|_| {
                                 AnnotationError::store("Could not save the annotation.")
                             })?;
-
-                            if affected == 0 {
-                                let existing = Annotation::query()
-                                    .filter(
-                                        Annotation::project_id.eq(project.clone())
-                                            & Annotation::annotation_id.eq(target_id.clone()),
-                                    )
-                                    .first()
-                                    .await
-                                    .map_err(|_| {
-                                        AnnotationError::store("Could not read the annotations.")
-                                    })?;
-                                return match existing {
-                                    None => Err(AnnotationError::NotFound {
-                                        project_id: project,
-                                        id: target_id,
-                                    }),
-                                    Some(row) => Err(AnnotationError::Conflict {
-                                        id: row.annotation_id,
-                                        status: row.status,
-                                        expected: "todo".to_owned(),
-                                    }),
-                                };
-                            }
-
-                            save_sequence(&project, last_number, next_revision).await?;
-                            let updated = Annotation::query()
-                                .filter(
-                                    Annotation::project_id.eq(project)
-                                        & Annotation::annotation_id.eq(target_id),
-                                )
-                                .first()
+                            let Some(next_revision) = next_revision else {
+                                return Err(AnnotationError::Conflict {
+                                    id: existing.annotation_id,
+                                    status: existing.status,
+                                    expected: "todo".to_owned(),
+                                });
+                            };
+                            let updated = Annotation::find(row_id)
                                 .await
                                 .map_err(|_| {
                                     AnnotationError::store("Could not save the annotation.")
@@ -1068,27 +1097,37 @@ impl Annotations {
                                 return Ok(None);
                             };
                             let row_id = candidate.id;
-                            let affected = laravel::db::query!(
-                                "UPDATE annotations \
-                             SET status = 'in_progress', \
-                                 claimed_at_iso = {now_iso}, \
-                                 completed_at_iso = NULL, \
-                                 question = 0, \
-                                 revision = {next_revision}, \
-                                 updated_at = {updated_at} \
-                             WHERE id = {row_id} \
-                               AND status = 'todo' \
-                               AND question = 0"
-                            )
-                            .update()
+                            let next_revision = laravel::db::transaction(async |tx| {
+                                let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                                let next_revision = revision + 1;
+                                let affected = laravel::db::query!(
+                                    tx,
+                                    "UPDATE annotations \
+                                     SET status = 'in_progress', \
+                                         claimed_at_iso = {now_iso}, \
+                                         completed_at_iso = NULL, \
+                                         question = 0, \
+                                         revision = {next_revision}, \
+                                         updated_at = {updated_at} \
+                                     WHERE id = {row_id} \
+                                       AND status = 'todo' \
+                                       AND question = 0"
+                                )
+                                .update()
+                                .await?;
+                                if affected == 0 {
+                                    return Ok(None);
+                                }
+                                save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                                Ok(Some(next_revision))
+                            })
                             .await
                             .map_err(|_| {
                                 AnnotationError::store("Could not save the annotation.")
                             })?;
-                            if affected == 0 {
+                            let Some(next_revision) = next_revision else {
                                 return Ok(None);
-                            }
-                            save_sequence(&project, last_number, next_revision).await?;
+                            };
                             let updated = Annotation::find(row_id)
                                 .await
                                 .map_err(|_| {
@@ -1162,24 +1201,29 @@ impl Annotations {
                             expected: "in_progress".to_owned(),
                         });
                     }
-                    let (last_number, revision) = load_sequence(&project).await?;
-                    let next_revision = revision + 1;
                     let updated_at = Timestamp::now();
                     let next_summary = trimmed_summary.or(current.summary);
                     let row_id = current.id;
-                    laravel::db::query!(
-                        "UPDATE annotations \
-                     SET status = 'done', \
-                         completed_at_iso = {now_iso}, \
-                         summary = {next_summary}, \
-                         revision = {next_revision}, \
-                         updated_at = {updated_at} \
-                     WHERE id = {row_id} AND status = 'in_progress'"
-                    )
-                    .update()
+                    let next_revision = laravel::db::transaction(async |tx| {
+                        let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                        let next_revision = revision + 1;
+                        laravel::db::query!(
+                            tx,
+                            "UPDATE annotations \
+                             SET status = 'done', \
+                                 completed_at_iso = {now_iso}, \
+                                 summary = {next_summary}, \
+                                 revision = {next_revision}, \
+                                 updated_at = {updated_at} \
+                             WHERE id = {row_id} AND status = 'in_progress'"
+                        )
+                        .update()
+                        .await?;
+                        save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                        Ok(next_revision)
+                    })
                     .await
                     .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
-                    save_sequence(&project, last_number, next_revision).await?;
                     let updated = Annotation::find(row_id)
                         .await
                         .map_err(|_| AnnotationError::store("Could not save the annotation."))?
@@ -1249,26 +1293,31 @@ impl Annotations {
                             expected: "in_progress".to_owned(),
                         });
                     }
-                    let (last_number, revision) = load_sequence(&project).await?;
-                    let next_revision = revision + 1;
                     let updated_at = Timestamp::now();
                     let next_summary = text_summary.or(current.summary);
                     let row_id = current.id;
-                    laravel::db::query!(
-                        "UPDATE annotations \
-                     SET status = 'todo', \
-                         claimed_at_iso = NULL, \
-                         completed_at_iso = NULL, \
-                         question = {question}, \
-                         summary = {next_summary}, \
-                         revision = {next_revision}, \
-                         updated_at = {updated_at} \
-                     WHERE id = {row_id} AND status = 'in_progress'"
-                    )
-                    .update()
+                    let next_revision = laravel::db::transaction(async |tx| {
+                        let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                        let next_revision = revision + 1;
+                        laravel::db::query!(
+                            tx,
+                            "UPDATE annotations \
+                             SET status = 'todo', \
+                                 claimed_at_iso = NULL, \
+                                 completed_at_iso = NULL, \
+                                 question = {question}, \
+                                 summary = {next_summary}, \
+                                 revision = {next_revision}, \
+                                 updated_at = {updated_at} \
+                             WHERE id = {row_id} AND status = 'in_progress'"
+                        )
+                        .update()
+                        .await?;
+                        save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                        Ok(next_revision)
+                    })
                     .await
                     .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
-                    save_sequence(&project, last_number, next_revision).await?;
                     let updated = Annotation::find(row_id)
                         .await
                         .map_err(|_| AnnotationError::store("Could not save the annotation."))?
@@ -1395,13 +1444,16 @@ impl AnnotationsPort for Annotations {
     }
 }
 
-async fn load_sequence(project_id: &str) -> Result<(i64, i64), AnnotationError> {
+async fn load_sequence_tx(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    project_id: &str,
+) -> Result<(i64, i64), laravel::Error> {
     let rows = laravel::db::query!(
+        tx,
         "SELECT last_number, revision FROM annotation_project_sequences WHERE project_id = {project_id}"
     )
     .select()
-    .await
-    .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
+    .await?;
     let Some(row) = rows.first() else {
         return Ok((0, 0));
     };
@@ -1410,12 +1462,14 @@ async fn load_sequence(project_id: &str) -> Result<(i64, i64), AnnotationError> 
     Ok((last_number, revision))
 }
 
-async fn save_sequence(
+async fn save_sequence_tx(
+    tx: &mut laravel::db::AnyTransaction<'_>,
     project_id: &str,
     last_number: i64,
     revision: i64,
-) -> Result<(), AnnotationError> {
+) -> Result<(), laravel::Error> {
     laravel::db::query!(
+        tx,
         "INSERT INTO annotation_project_sequences (project_id, last_number, revision) \
          VALUES ({project_id}, {last_number}, {revision}) \
          ON CONFLICT(project_id) DO UPDATE SET \
@@ -1423,8 +1477,7 @@ async fn save_sequence(
            revision = excluded.revision"
     )
     .insert()
-    .await
-    .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
+    .await?;
     Ok(())
 }
 
@@ -1779,6 +1832,125 @@ mod tests {
             legacy_dir.join("legacy-note.json").exists(),
             "legacy file kept on disk for safe downgrade"
         );
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn create_rolls_back_annotation_row_when_sequence_write_fails() {
+        let dir = TempDir::new("annotations-atomic-rollback");
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+        let store = Annotations::new(
+            app.clone(),
+            &dir.0,
+            Arc::new(TestClock::new(1_700_000_000_000)),
+            Arc::new(FixedProjects(vec!["proj:atomic".into()])),
+        );
+        let mut rx = store.subscribe("proj:atomic").await.expect("subscribe");
+        // Consume the initial snapshot emitted asynchronously on subscribe.
+        let _ = rx.recv().await;
+
+        // Inject a sequence table failure to simulate a crash/error after inserting the annotation row.
+        {
+            let conn = rusqlite::Connection::open(app.db_path()).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_annotation_seq \
+                 BEFORE INSERT ON annotation_project_sequences \
+                 BEGIN \
+                   SELECT RAISE(ABORT, 'injected sequence failure'); \
+                 END;",
+            )
+            .expect("create trigger");
+        }
+
+        let err = store
+            .create("proj:atomic", capture("first-note", "Will roll back", None))
+            .await
+            .expect_err("create must fail when sequence write fails");
+        assert!(matches!(err, AnnotationError::Store { .. }));
+        assert!(
+            rx.try_recv().is_err(),
+            "AnnotationChanged must not broadcast on rolled-back mutation"
+        );
+
+        // Drop the trigger and verify the failed insert was rolled back cleanly:
+        // creating again must succeed as #1 without hitting the (project_id, number) unique constraint.
+        {
+            let conn = rusqlite::Connection::open(app.db_path()).expect("open sqlite");
+            conn.execute_batch("DROP TRIGGER fail_annotation_seq;")
+                .expect("drop trigger");
+        }
+
+        let created = store
+            .create("proj:atomic", capture("second-note", "Clean retry", None))
+            .await
+            .expect("create after rollback succeeds");
+        assert_eq!(created["number"], 1);
+        let refreshed = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timeout waiting for AnnotationChanged")
+            .expect("channel open")
+            .expect("list ok");
+        assert_eq!(refreshed["annotations"].as_array().map(Vec::len), Some(1));
+
+        app.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_import_retries_after_transient_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("annotations-import-retry");
+        let legacy_dir = dir.0.join("annotations").join("proj_retry");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        let record_path = legacy_dir.join("retry-note.json");
+        std::fs::write(
+            &record_path,
+            json!({
+                "id": "retry-note",
+                "projectId": "proj:retry",
+                "number": 1,
+                "revision": 1,
+                "status": "todo",
+                "comment": "Must not be lost on transient read error",
+                "hasScreenshot": false,
+                "createdAt": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .expect("write legacy record");
+        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+        let store = Annotations::new(
+            app.clone(),
+            &dir.0,
+            Arc::new(TestClock::new(1_700_000_000_000)),
+            Arc::new(FixedProjects(vec!["proj:retry".into()])),
+        );
+
+        let err = store
+            .list("proj:retry")
+            .await
+            .expect_err("unreadable legacy file must fail import");
+        assert!(matches!(err, AnnotationError::Store { .. }));
+
+        // Restore permissions and retry: legacy_imports marker must not have been written.
+        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+
+        let listed = store
+            .list("proj:retry")
+            .await
+            .expect("retry after restoring permissions succeeds");
+        assert_eq!(listed["annotations"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listed["annotations"][0]["id"], "retry-note");
 
         app.shutdown().await;
     }

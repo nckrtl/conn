@@ -62,10 +62,20 @@ struct Inner {
     engine: Arc<dyn Engine>,
     clock: Arc<dyn Clock>,
     file_lock: Mutex<()>,
+    legacy_import_lock: Mutex<()>,
     waits: Arc<Semaphore>,
     /// Per-reference lock so a caller reading a reference and spending it only after its own
     /// write succeeds holds it against concurrent answers or consumes of the same reference.
     claims: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// On-disk JSON payload stored inside legacy `<state-dir>/secrets/secret-request-<id>.bin` files.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyStored {
+    project_id: String,
+    value: String,
+    saved_at: i64,
 }
 
 #[derive(Clone)]
@@ -90,6 +100,7 @@ impl std::fmt::Debug for Claim {
 impl Claim {
     /// Returns the decrypted saved value while leaving the reference unspent.
     pub async fn read(&self, project: &str) -> Result<String, SecretError> {
+        self.service.import_legacy_answers().await?;
         let reference = self.reference.clone();
         let project = project.to_owned();
         let now = self.service.0.clock.now_ms();
@@ -194,6 +205,7 @@ impl SecretRequests {
             engine,
             clock,
             file_lock: Mutex::new(()),
+            legacy_import_lock: Mutex::new(()),
             waits: Arc::new(Semaphore::new(MAX_REQUESTS)),
             claims: std::sync::Mutex::new(HashMap::new()),
         }));
@@ -262,8 +274,105 @@ impl SecretRequests {
             .map_err(|_| SecretError("load_failed"))
     }
 
+    /// Imports any legacy `<state-dir>/secrets/secret-request-<id>.bin` files into `app.sqlite`.
+    ///
+    /// Live (unexpired) entries are inserted into `secret_requests` preserving their original
+    /// `secret-ref:<id>`, `project_id`, `saved_at_ms`, and `expires_at_ms`; the legacy `.bin` file
+    /// is removed only after SQLite commit succeeds. Expired `.bin` files are removed immediately
+    /// without importing.
+    pub async fn import_legacy_answers(&self) -> Result<(), SecretError> {
+        let _guard = self.0.legacy_import_lock.lock().await;
+        let legacy_files = self
+            .disk(|dir, _| {
+                let mut found = Vec::new();
+                for entry in entries(dir)? {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let Some(id) = name
+                        .strip_prefix("secret-request-")
+                        .and_then(|rest| rest.strip_suffix(".bin"))
+                        .filter(|id| is_ref_id(id))
+                    else {
+                        continue;
+                    };
+                    found.push((id.to_owned(), format!("secret-request-{id}")));
+                }
+                Ok(found)
+            })
+            .await?;
+
+        if legacy_files.is_empty() {
+            return Ok(());
+        }
+
+        let now = self.0.clock.now_ms();
+        for (id, store_name) in legacy_files {
+            let store_name_read = store_name.clone();
+            let raw = self
+                .disk(move |dir, _| {
+                    secret_store::read(dir, &store_name_read)
+                        .map_err(|_| SecretError("read_failed"))
+                })
+                .await?;
+            let Some(bytes) = raw else {
+                continue;
+            };
+            let stored: LegacyStored =
+                serde_json::from_slice(&bytes).map_err(|_| SecretError("read_failed"))?;
+            let expires_at_ms = stored.saved_at.saturating_add(TTL_MS);
+
+            if now > expires_at_ms || now.saturating_sub(stored.saved_at) > TTL_MS {
+                let store_name_remove = store_name.clone();
+                self.disk(move |dir, _| {
+                    secret_store::remove(dir, &store_name_remove)
+                        .map_err(|_| SecretError("store_failed"))
+                })
+                .await?;
+                continue;
+            }
+
+            let reference = format!("secret-ref:{id}");
+            let project_id = stored.project_id;
+            let value = stored.value;
+            let saved_at_ms = stored.saved_at;
+            self.0
+                .app
+                .scope(async || -> Result<(), SecretError> {
+                    let existing = SecretRequest::query()
+                        .filter(SecretRequest::reference.eq(reference.clone()))
+                        .first()
+                        .await
+                        .map_err(|_| SecretError("store_failed"))?;
+                    if existing.is_none() {
+                        create!(SecretRequest {
+                            reference,
+                            project_id,
+                            value,
+                            saved_at_ms,
+                            expires_at_ms,
+                            spent: false,
+                        })
+                        .await
+                        .map_err(|_| SecretError("store_failed"))?;
+                    }
+                    Ok(())
+                })
+                .await?;
+
+            // Remove the legacy .bin file only after SQLite commit succeeded.
+            let store_name_remove = store_name.clone();
+            self.disk(move |dir, _| {
+                secret_store::remove(dir, &store_name_remove)
+                    .map_err(|_| SecretError("store_failed"))
+            })
+            .await?;
+        }
+
+        Ok(())
+    }
+
     /// Expires DB rows past their 24h TTL and removes expired shell delivery files.
     pub async fn sweep(&self) -> Result<(), SecretError> {
+        self.import_legacy_answers().await?;
         let now = self.0.clock.now_ms();
         self.0
             .app
@@ -448,6 +557,7 @@ impl SecretRequests {
     }
 
     pub async fn saved_ref(&self, thread: &str, item: &str) -> Result<Option<String>, SecretError> {
+        self.import_legacy_answers().await?;
         let (thread, item) = (thread.to_owned(), item.to_owned());
         let reference = self
             .disk(move |dir, _| ref_for(dir, &thread, &item))
@@ -693,7 +803,13 @@ fn entries(dir: &Path) -> Result<impl Iterator<Item = std::fs::DirEntry>, Secret
 fn sweep_files(dir: &Path, now: i64) -> Result<(), SecretError> {
     for entry in entries(&dir.join("files"))? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let suffix = name.strip_suffix(".partial").unwrap_or(&name);
+        let suffix = name
+            .strip_suffix(".partial")
+            .or_else(|| {
+                let (prefix, pid) = name.split_once(".tmp-")?;
+                (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
+            })
+            .unwrap_or(&name);
         if !is_ref_id(suffix) {
             continue;
         }
@@ -1111,6 +1227,145 @@ pub(crate) mod tests {
                 .expect("saved_ref"),
             None,
             "SecretRequests::claim spends reference"
+        );
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upgrades_live_and_purges_expired_legacy_bin_answers() {
+        let dir = TempDir::new("legacy-bin-upgrade");
+        let secrets_dir = dir.0.join("secrets");
+        let now_ms = 2_000_000_000_000_i64;
+        let clock = Arc::new(TestClock::new(now_ms));
+
+        let live_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expired_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let live_ref = format!("secret-ref:{live_id}");
+        let expired_ref = format!("secret-ref:{expired_id}");
+
+        let live_payload = serde_json::to_vec(&json!({
+            "projectId": "proj-live",
+            "value": "migrated-secret-value",
+            "savedAt": now_ms - 1_000,
+        }))
+        .expect("serialize live payload");
+        let expired_payload = serde_json::to_vec(&json!({
+            "projectId": "proj-expired",
+            "value": "stale-secret-value",
+            "savedAt": now_ms - TTL_MS - 1_000,
+        }))
+        .expect("serialize expired payload");
+
+        conn_support::secret_store::write(
+            &secrets_dir,
+            &format!("secret-request-{live_id}"),
+            &live_payload,
+        )
+        .expect("write live legacy bin");
+        conn_support::secret_store::write(
+            &secrets_dir,
+            &format!("secret-request-{expired_id}"),
+            &expired_payload,
+        )
+        .expect("write expired legacy bin");
+
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+        let engine = Arc::new(TestEngine {
+            records: std::sync::Mutex::new(json!({})),
+            fail_record: false,
+        });
+        let secrets = SecretRequests::new(app.clone(), &dir.0, engine, clock);
+
+        secrets
+            .import_legacy_answers()
+            .await
+            .expect("import legacy answers");
+
+        assert!(
+            !secrets_dir
+                .join(format!("secret-request-{live_id}.bin"))
+                .exists(),
+            "live legacy .bin must be removed after SQLite commit"
+        );
+        assert!(
+            !secrets_dir
+                .join(format!("secret-request-{expired_id}.bin"))
+                .exists(),
+            "expired legacy .bin must be removed immediately"
+        );
+
+        // Live secret is readable in its original project scope and fails in another project.
+        assert_eq!(
+            secrets
+                .consume(&live_ref, "proj-other")
+                .await
+                .expect_err("wrong project rejected"),
+            SecretError("ref_unavailable")
+        );
+        assert_eq!(
+            secrets
+                .consume(&live_ref, "proj-live")
+                .await
+                .expect("consume migrated secret"),
+            "migrated-secret-value"
+        );
+
+        // Expired secret was never imported.
+        assert_eq!(
+            secrets
+                .consume(&expired_ref, "proj-expired")
+                .await
+                .expect_err("expired secret not imported"),
+            SecretError("ref_unavailable")
+        );
+
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sweeps_abandoned_write_private_tmp_files() {
+        let dir = TempDir::new("sweep-tmp-files");
+        let files_dir = dir.0.join("secrets").join("files");
+        std::fs::create_dir_all(&files_dir).expect("create files dir");
+
+        let tmp_file = files_dir.join("0123456789abcdef0123456789abcdef.tmp-4242");
+        let keep_file = files_dir.join("not-a-secret-file.txt");
+        std::fs::write(&tmp_file, b"orphaned-secret").expect("write tmp file");
+        std::fs::write(&keep_file, b"keep-me").expect("write keep file");
+
+        // Advance clock past TTL_MS relative to current system time so the newly written file is expired.
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_millis(),
+        )
+        .expect("now_ms")
+            + TTL_MS
+            + 60_000;
+        let clock = Arc::new(TestClock::new(now_ms));
+
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+        let engine = Arc::new(TestEngine {
+            records: std::sync::Mutex::new(json!({})),
+            fail_record: false,
+        });
+        let secrets = SecretRequests::new(app.clone(), &dir.0, engine, clock);
+
+        secrets.sweep().await.expect("sweep");
+
+        assert!(
+            !tmp_file.exists(),
+            "abandoned write_private .tmp-<pid> file must be swept after TTL"
+        );
+        assert!(
+            keep_file.exists(),
+            "unrelated file must not be touched by sweeper"
         );
 
         app.shutdown().await;

@@ -154,6 +154,7 @@ impl Env {
             start_timer: timer,
         })
         .await
+        .expect("start scheduled tasks")
     }
 }
 
@@ -2400,4 +2401,288 @@ async fn legacy_json_imports_once_encrypts_secrets_and_never_resurrects_deletes(
         tasks(&restarted).await.is_empty(),
         "deleted task must not resurrect from legacy JSON on restart"
     );
+}
+
+#[tokio::test]
+async fn key_rotation_with_app_previous_keys_loads_signed_webhook_and_timer() {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let dir = std::env::temp_dir().join(format!(
+        "conn-scheduled-key-rotation-{}",
+        conn_support::uuid_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let clock = TestClock::new(1_740_000_000_000);
+    let key_v1 = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let key_v2 = Encrypter::generate_key(Cipher::Aes256Cbc);
+
+    // 1. Seed both a signed webhook (encrypted secret) and an ordinary timer under key_v1.
+    let hook_task = json!({
+        "id": "scheduled-task:rot-hook",
+        "title": "Rotated Hook",
+        "prompt": "Webhook payload",
+        "enabled": true,
+        "schedule": {
+            "type": "webhook",
+            "signature": {
+                "type": "hmac_sha256",
+                "header": "x-sig",
+                "encoding": "hex",
+                "prefix": "sha256="
+            }
+        },
+        "projectId": "p1",
+        "threadId": null,
+        "workspaceStrategy": { "type": "root" },
+        "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "auto",
+        "interactionMode": "default",
+        "createdAt": "2026-04-01T00:00:00.000Z",
+        "updatedAt": "2026-04-01T00:00:00.000Z",
+        "nextRunAt": null,
+        "lastRunAt": null,
+        "lastRunStatus": "never",
+        "lastRunError": null,
+        "runCount": 0,
+        "createdBy": "user",
+        "creationSource": "web",
+    });
+    let timer_task = json!({
+        "id": "scheduled-task:rot-timer",
+        "title": "Rotated Timer",
+        "prompt": "Timer prompt",
+        "enabled": true,
+        "schedule": { "type": "interval", "everyMs": 60_000 },
+        "projectId": "p1",
+        "threadId": null,
+        "workspaceStrategy": { "type": "root" },
+        "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "auto",
+        "interactionMode": "default",
+        "createdAt": "2026-04-01T00:00:00.000Z",
+        "updatedAt": "2026-04-01T00:00:00.000Z",
+        "nextRunAt": "2026-04-01T00:01:00.000Z",
+        "lastRunAt": null,
+        "lastRunStatus": "never",
+        "lastRunError": null,
+        "runCount": 0,
+        "createdBy": "user",
+        "creationSource": "web",
+    });
+    super::write_t3_import(
+        &dir,
+        vec![
+            (
+                hook_task,
+                Some(super::webhook::Credentials {
+                    token: "rot-token-123".into(),
+                    secret: Some("rot-signing-secret".into()),
+                }),
+            ),
+            (timer_task, None),
+        ],
+    )
+    .expect("seed legacy json");
+
+    let app_v1 = AppHandle::boot_with_keys(&dir, Some(key_v1.clone()), None, None)
+        .await
+        .expect("boot v1");
+    let service_v1 = ScheduledTasks::start(Config {
+        app: app_v1.clone(),
+        state_dir: dir.clone(),
+        clock: Arc::new(clock.clone()),
+        zone: TimeZone::UTC,
+        runner: Arc::new(Fake::default()),
+        secret_requests: None,
+        start_timer: false,
+    })
+    .await
+    .expect("start v1");
+    assert_eq!(tasks(&service_v1).await.len(), 2);
+    service_v1.stop().await;
+    app_v1.shutdown().await;
+
+    // 2. Restarting with key_v2 WITHOUT APP_PREVIOUS_KEYS must surface the decryption failure
+    //    rather than silently booting an empty scheduler.
+    let app_bad = AppHandle::boot_with_keys(&dir, Some(key_v2.clone()), None, None)
+        .await
+        .expect("boot bad");
+    let bad_err = ScheduledTasks::start(Config {
+        app: app_bad.clone(),
+        state_dir: dir.clone(),
+        clock: Arc::new(clock.clone()),
+        zone: TimeZone::UTC,
+        runner: Arc::new(Fake::default()),
+        secret_requests: None,
+        start_timer: false,
+    })
+    .await
+    .expect_err("missing APP_PREVIOUS_KEYS must fail startup load");
+    assert!(
+        bad_err.contains("cannot load from app.sqlite"),
+        "unexpected error: {bad_err}"
+    );
+    app_bad.shutdown().await;
+
+    // 3. Restarting with key_v2 + APP_PREVIOUS_KEYS=key_v1 loads and runs both cleanly.
+    let app_v2 = AppHandle::boot_with_keys(&dir, Some(key_v2), Some(key_v1), None)
+        .await
+        .expect("boot v2 with previous keys");
+    let fake_v2 = Fake {
+        launch: Box::new(|_| Box::pin(async { Ok("t-rot".into()) })),
+        ..Fake::default()
+    };
+    let service_v2 = ScheduledTasks::start(Config {
+        app: app_v2.clone(),
+        state_dir: dir.clone(),
+        clock: Arc::new(clock.clone()),
+        zone: TimeZone::UTC,
+        runner: Arc::new(fake_v2),
+        secret_requests: None,
+        start_timer: false,
+    })
+    .await
+    .expect("start v2 with APP_PREVIOUS_KEYS");
+
+    let loaded = tasks(&service_v2).await;
+    assert_eq!(loaded.len(), 2, "both webhook and timer must load");
+
+    // Run the ordinary timer.
+    service_v2
+        .run_now("scheduled-task:rot-timer")
+        .await
+        .expect("run timer");
+    // Trigger the signed webhook using the original secret decrypted via APP_PREVIOUS_KEYS.
+    let body = br#"{"event":"ping"}"#.to_vec();
+    let sig = conn_support::hex::hex(&conn_support::hmac::hmac_sha256(
+        b"rot-signing-secret",
+        &body,
+    ));
+    let outcome = service_v2
+        .trigger_webhook(super::webhook::Delivery {
+            hook_id: "scheduled-task:rot-hook".into(),
+            token: "rot-token-123".into(),
+            method: "POST".into(),
+            query: String::new(),
+            headers: vec![("x-sig".into(), format!("sha256={sig}"))],
+            body,
+        })
+        .await
+        .expect("trigger signed webhook");
+    assert!(
+        matches!(outcome, super::webhook::TriggerResult::Accepted { .. }),
+        "signed webhook must verify and accept after key rotation, got {outcome:?}"
+    );
+
+    service_v2.stop().await;
+    app_v2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stop_drains_inflight_follower_completion_write_before_shutdown() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-scheduled-stop-drain-{}",
+        conn_support::uuid_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let clock = TestClock::new(1_740_000_000_000);
+    let app = AppHandle::boot_with_options(&dir, None, None)
+        .await
+        .expect("boot app");
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let rx = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+    let fake = Fake {
+        launch: Box::new(|_| Box::pin(async { Ok("t-drain".into()) })),
+        outcome: Box::new(move |_, _| {
+            let rx = Arc::clone(&rx);
+            Box::pin(async move {
+                let receiver = rx.lock().await.take();
+                match receiver {
+                    Some(rx) => rx.await.unwrap_or(RunEnd::Unknown),
+                    None => RunEnd::Unknown,
+                }
+            })
+        }),
+        ..Fake::default()
+    };
+
+    let service = ScheduledTasks::start(Config {
+        app: app.clone(),
+        state_dir: dir.clone(),
+        clock: Arc::new(clock.clone()),
+        zone: TimeZone::UTC,
+        runner: Arc::new(fake),
+        secret_requests: None,
+        start_timer: true,
+    })
+    .await
+    .expect("start service");
+
+    // Create a one-shot task (`once`) and run it; its follower awaits `rx` and removes the task
+    // from `app.sqlite` once `RunEnd::Completed` arrives.
+    let created = service
+        .upsert(
+            conn_contract::from_json(json!({
+                "title": "Drain Once",
+                "prompt": "Run once",
+                "enabled": true,
+                "schedule": { "type": "once", "runAt": "2026-04-01T00:05:00.000Z" },
+                "projectId": "p1",
+                "workspaceStrategy": { "type": "root" },
+                "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+                "runtimeMode": "auto",
+                "interactionMode": "default",
+            }))
+            .expect("once input"),
+        )
+        .await
+        .expect("upsert once");
+    service.run_now(&created.id).await.expect("run_now");
+
+    // Start `stop()` concurrently and release the follower outcome shortly after.
+    let stop_service = service.clone();
+    let stop_handle = tokio::spawn(async move {
+        stop_service.stop().await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !stop_handle.is_finished(),
+        "stop() must wait for in-flight follower to finish"
+    );
+    let _ = tx.send(RunEnd::Failed("follower-drain-marker".into()));
+    stop_handle.await.expect("stop completes");
+
+    // Shutdown pool immediately after stop() returns; the follower's failure write must already be committed.
+    app.shutdown().await;
+
+    let reopened = AppHandle::boot_with_options(&dir, None, None)
+        .await
+        .expect("reopen app");
+    let restarted = ScheduledTasks::start(Config {
+        app: reopened.clone(),
+        state_dir: dir.clone(),
+        clock: Arc::new(clock),
+        zone: TimeZone::UTC,
+        runner: Arc::new(Fake::default()),
+        secret_requests: None,
+        start_timer: false,
+    })
+    .await
+    .expect("restart");
+    let persisted = tasks(&restarted).await;
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(
+        persisted[0].last_run_status,
+        ScheduledTaskRunStatus::Failed,
+        "drained follower completion write must have persisted before pool shutdown"
+    );
+    assert_eq!(
+        persisted[0].last_run_error.as_deref(),
+        Some("follower-drain-marker")
+    );
+    restarted.stop().await;
+    reopened.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

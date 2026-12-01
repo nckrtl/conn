@@ -1641,15 +1641,25 @@ pub fn orbit_derive_instance_name(message: String, suffix: String) -> String {
 // ---------------------------------------------------------------------------
 
 struct RealtimeHandle {
-    _follower: TasksFollower,
+    _follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
+    /// Binds and renews the private profile channel; holds the follower only weakly.
+    profile_channel_task: JoinHandle<()>,
 }
 
 impl Drop for RealtimeHandle {
     fn drop(&mut self) {
         self.forward_task.abort();
+        self.profile_channel_task.abort();
     }
 }
+
+/// How often `start_realtime` reads `GET /api/v1/conn/me` again for a fresh profile channel
+/// key: the Gateway's key lasts 15 minutes (`ConnProfileEvents::RenewalMinutes`); the desktop
+/// app renews every 5 minutes too.
+const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
+/// The wait before trying `/conn/me` again after it failed.
+const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 
 /// UniFFI handle to the Orbit Gateway client, Reverb realtime follower, and Tokio runtime.
 #[derive(uniffi::Object)]
@@ -2513,14 +2523,40 @@ impl OrbitCore {
         .await
     }
 
-    /// Starts Orbit's Reverb WebSocket + 30 s fallback poll follower (`conn_orbit::realtime`)
-    /// and forwards task/fleet/profile invalidations to `listener`. Replaces any active follower.
+    /// Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit Relay or Reverb, plus a
+    /// 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
+    /// the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+    /// Replaces any active follower.
     pub fn start_realtime(&self, listener: Arc<dyn OrbitListener>) {
         let tasks_client = self.tasks_client();
         let mut invalidations = tasks_client.subscribe();
-        let follower = follow_orbit_tasks(&self.runtime_handle, tasks_client);
+        let follower = Arc::new(follow_orbit_tasks(&self.runtime_handle, tasks_client));
         let mut status_rx = follower.status();
         let mut events_rx = follower.subscribe_events();
+
+        // `conn.profile.updated` arrives on the caller's private `private-conn-profile.<key>`
+        // channel, which `GET /api/v1/conn/me` names. Bind it, and renew it before its key
+        // expires, as the desktop app does. A failed read keeps the channel already bound.
+        let profile_client = self.profile_client();
+        let weak_follower = Arc::downgrade(&follower);
+        let profile_channel_task = self.runtime_handle.spawn(async move {
+            loop {
+                let wait = match profile_client.me().await {
+                    Ok(node) => {
+                        let Some(follower) = weak_follower.upgrade() else {
+                            return;
+                        };
+                        follower.set_profile_channel(node.profile_channel);
+                        PROFILE_CHANNEL_RENEWAL
+                    }
+                    Err(_) => PROFILE_CHANNEL_RETRY,
+                };
+                if weak_follower.strong_count() == 0 {
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+            }
+        });
 
         let forward_task = self.runtime_handle.spawn(async move {
             let initial = *status_rx.borrow_and_update();
@@ -2558,6 +2594,7 @@ impl OrbitCore {
         let handle = RealtimeHandle {
             _follower: follower,
             forward_task,
+            profile_channel_task,
         };
         let previous = self
             .realtime
@@ -3957,6 +3994,7 @@ pub(crate) mod tests {
 
     #[test]
     fn realtime_subscription_delivers_tasks_status_fleet_and_profile_callbacks() {
+        const PROFILE_CHANNEL: &str = "private-conn-profile.k3y0123456789abc";
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4006,23 +4044,49 @@ pub(crate) mod tests {
                         Some("private-orbit"),
                     ))
                     .await;
-                let _ = ws
-                    .send(frame(
-                        "conn.profile.updated",
-                        json!({ "id": 7 }),
-                        Some("private-orbit"),
-                    ))
-                    .await;
+                // The profile change goes out on the private profile channel only, once the
+                // follower subscribed it with the key `/conn/me` named.
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                    if v["event"] == "pusher:subscribe" && v["data"]["channel"] == PROFILE_CHANNEL {
+                        let _ = ws
+                            .send(frame(
+                                "pusher_internal:subscription_succeeded",
+                                json!({}),
+                                Some(PROFILE_CHANNEL),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(frame(
+                                "conn.profile.updated",
+                                json!({ "profile_id": 7, "version": 2 }),
+                                Some(PROFILE_CHANNEL),
+                            ))
+                            .await;
+                        break;
+                    }
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await;
             });
             (format!("ws://{addr}"), task)
         });
 
+        let profile_auths = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
+        let seen_auths = Arc::clone(&profile_auths);
         let transport = MockGateway::new(move |req| {
-            let body = if req.path == "/realtime" {
-                json!({ "data": { "url": ws_url, "key": "k" } })
-            } else {
-                json!({ "auth": "sig" })
+            let body = match req.path.as_str() {
+                "/realtime" => json!({ "data": { "url": ws_url, "key": "k" } }),
+                // `GET /api/v1/conn/me`: names the private profile channel.
+                "/me" => json!({ "data": {
+                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                    "profile": null, "profile_channel": PROFILE_CHANNEL,
+                } }),
+                _ => {
+                    if let Ok(mut auths) = seen_auths.lock() {
+                        auths.push((req.root, req.body.clone().unwrap_or_default()));
+                    }
+                    json!({ "auth": "sig" })
+                }
             };
             Ok(GatewayResponse {
                 status: 200,
@@ -4096,6 +4160,14 @@ pub(crate) mod tests {
         assert!(guard.fleet_changed > 0, "on_fleet_changed fired");
         assert!(guard.profile_changed > 0, "on_profile_changed fired");
         drop(guard);
+        // The profile channel was signed through `/api/v1/conn/broadcasting/auth` (not root).
+        let auths = profile_auths.lock().map(|a| a.clone()).unwrap_or_default();
+        assert!(
+            auths
+                .iter()
+                .any(|(root, body)| !root && body.contains(PROFILE_CHANNEL)),
+            "{auths:?}"
+        );
 
         orbit.stop_realtime();
         server_task.abort();

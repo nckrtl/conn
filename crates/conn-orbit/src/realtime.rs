@@ -52,6 +52,26 @@ const CHANNEL: &str = "private-orbit";
 /// Relay events buffered between the subscription task and the follower: bounded, so a slow
 /// follower slows the pulls instead of growing a queue.
 const RELAY_BUFFER: usize = 64;
+/// The first wait before the profile channel's authorization or subscription is tried again;
+/// each failure doubles it, up to [`PROFILE_RETRY_MAX`].
+const PROFILE_RETRY_MIN: Duration = Duration::from_secs(2);
+const PROFILE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The follower's clock: the poll period and the profile retry backoff. Tests shorten it.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    refresh: Duration,
+    profile_retry_min: Duration,
+    profile_retry_max: Duration,
+}
+
+impl Timing {
+    const LIVE: Self = Self {
+        refresh: ORBIT_TASKS_REFRESH,
+        profile_retry_min: PROFILE_RETRY_MIN,
+        profile_retry_max: PROFILE_RETRY_MAX,
+    };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TasksLiveStatus {
@@ -136,8 +156,9 @@ pub fn relay_realtime_event(event: &EventEnvelope) -> Option<OrbitRealtimeEvent>
 }
 
 /// The relay URL that `GET /realtime` names. `Ok(None)` when it names none (absent or
-/// `null`): Reverb then carries the events. Any other value must be a `wss://` URL with a host
-/// and no user info, or it is refused (`Err`): never a plain socket.
+/// `null`): Reverb then carries the events. Any other value must be a `wss://` URL with a host,
+/// no user info, no query and no fragment, or it is refused (`Err`): never a plain socket.
+/// async-nats logs its server address with the query, so a token there would leak.
 pub fn relay_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, RelayUrlError> {
     let raw = match config.get("relay_url") {
         None | Some(Value::Null) => return Ok(None),
@@ -149,6 +170,8 @@ pub fn relay_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, RelayU
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
         || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
     {
         return Err(RelayUrlError);
     }
@@ -196,13 +219,19 @@ impl RelayEvents for NatsEvents {
     }
 }
 
-/// Connects to the relay with the platform TLS verifier and opens this connection's `EVENTS`
-/// consumer. The Gateway admits the caller by its WireGuard peer: no credential.
-fn open_nats_relay(url: Url) -> BoxFuture<'static, Result<Box<dyn RelayEvents>, String>> {
-    Box::pin(async move {
-        let tls = platform_tls_config().map_err(|e| e.to_string())?;
-        let (lost_tx, lost) = watch::channel(false);
-        let client = async_nats::ConnectOptions::new()
+/// How often async-nats may reconnect on its own after a disconnect. The follower drops the
+/// client at the first `Disconnected`, but async-nats's connection task keeps reconnecting
+/// without reading its command channel, so a dropped client cannot stop it: only this bound
+/// does. Its count restarts at each successful connect. `0` would mean unlimited.
+const RELAY_MAX_RECONNECTS: usize = 1;
+
+/// The connect options of a relay client: `tls` for `wss://`, and `lost` raised when the
+/// socket drops or the client closes.
+fn relay_connect_options(
+    tls: rustls::ClientConfig,
+    lost: watch::Sender<bool>,
+) -> async_nats::ConnectOptions {
+    async_nats::ConnectOptions::new()
             // async-nats uses this config for `wss://` as given.
             // async-nats 0.51 still calls `rustls_native_certs::load_native_certs()` first and
             // throws the roots away; only an error from it (a broken `SSL_CERT_FILE` or
@@ -211,16 +240,26 @@ fn open_nats_relay(url: Url) -> BoxFuture<'static, Result<Box<dyn RelayEvents>, 
             // Only the URL the Gateway named: a server the broker advertises could be `ws://`.
             .ignore_discovered_servers()
             .connection_timeout(HANDSHAKE)
+            .max_reconnects(RELAY_MAX_RECONNECTS)
             .name("conn")
             .event_callback(move |event| {
                 if matches!(
                     event,
                     async_nats::Event::Disconnected | async_nats::Event::Closed
                 ) {
-                    lost_tx.send_replace(true);
+                    lost.send_replace(true);
                 }
                 std::future::ready(())
             })
+}
+
+/// Connects to the relay with the platform TLS verifier and opens this connection's `EVENTS`
+/// consumer. The Gateway admits the caller by its WireGuard peer: no credential.
+fn open_nats_relay(url: Url) -> BoxFuture<'static, Result<Box<dyn RelayEvents>, String>> {
+    Box::pin(async move {
+        let tls = platform_tls_config().map_err(|e| e.to_string())?;
+        let (lost_tx, lost) = watch::channel(false);
+        let client = relay_connect_options(tls, lost_tx)
             .connect(url.as_str())
             .await
             .map_err(|e| e.to_string())?;
@@ -318,14 +357,15 @@ pub fn follow_orbit_tasks(
     runtime: &tokio::runtime::Handle,
     client: OrbitTasksClient,
 ) -> TasksFollower {
-    follow_with_relay(runtime, client, Arc::new(open_nats_relay))
+    follow_with_relay(runtime, client, Arc::new(open_nats_relay), Timing::LIVE)
 }
 
-/// [`follow_orbit_tasks`] with the relay connection supplied, for tests.
+/// [`follow_orbit_tasks`] with the relay connection and the clock supplied, for tests.
 fn follow_with_relay(
     runtime: &tokio::runtime::Handle,
     client: OrbitTasksClient,
     relay_opener: RelayOpener,
+    timing: Timing,
 ) -> TasksFollower {
     let (sender, status) = watch::channel(TasksLiveStatus::Connecting);
     let (events, _) = broadcast::channel(64);
@@ -336,6 +376,7 @@ fn follow_with_relay(
         events.clone(),
         profile_channel_rx,
         relay_opener,
+        timing,
     ));
     TasksFollower {
         status,
@@ -478,6 +519,7 @@ struct Follow {
     status: watch::Sender<TasksLiveStatus>,
     events: broadcast::Sender<OrbitRealtimeEvent>,
     relay_opener: RelayOpener,
+    timing: Timing,
     /// Whether the Gateway named a relay at the last `GET /realtime`: record events then come
     /// from `relay`, and the Reverb socket carries the profile channel only.
     relay_mode: bool,
@@ -486,6 +528,10 @@ struct Follow {
     socket_id: Option<String>,
     desired_profile_channel: Option<String>,
     subscribed_profile_channel: Option<String>,
+    /// When to try the profile channel again after a failed authorization or subscription.
+    profile_retry_at: Option<Instant>,
+    /// The wait before the next profile retry; doubles per failure, resets on success.
+    profile_backoff: Duration,
     /// Record events flow: the relay consumer is open, or `private-orbit` is subscribed.
     live: bool,
     /// The Reverb socket can carry the profile channel: `private-orbit` is subscribed, or in
@@ -544,6 +590,15 @@ impl Follow {
         self.subscribed_profile_channel = None;
         self.reverb_ready = false;
         self.handshake = None;
+        // A new socket subscribes the profile channel again once it is established.
+        self.profile_retry_at = None;
+    }
+
+    /// The profile channel's authorization or subscription failed: try again after the
+    /// backoff, which doubles up to its bound.
+    fn retry_profile_later(&mut self) {
+        self.profile_retry_at = Some(Instant::now() + self.profile_backoff);
+        self.profile_backoff = (self.profile_backoff * 2).min(self.timing.profile_retry_max);
     }
 
     /// No realtime at all: poll until the next attempt.
@@ -583,6 +638,7 @@ impl Follow {
             return;
         };
         if self.subscribed_profile_channel == self.desired_profile_channel {
+            self.profile_retry_at = None;
             return;
         }
         if let Some(old) = self.subscribed_profile_channel.take() {
@@ -608,6 +664,10 @@ impl Follow {
             });
             self.subscribed_profile_channel = Some(next);
             self.send(subscribe).await;
+        } else {
+            // The Gateway did not sign it (unreachable, or the key is rotating): the socket
+            // and the relay stay, and the profile channel is tried again.
+            self.retry_profile_later();
         }
     }
 
@@ -625,8 +685,11 @@ impl Follow {
             return;
         }
         let Some(config) = request(&*self.transport, "/realtime", None).await else {
+            // Discovery failed. A Reverb socket that still works stays: in relay mode it is the
+            // profile channel's only path. Record events wait for the next attempt.
             if !self.live {
-                self.fallback();
+                self.relay = None;
+                self.publish(TasksLiveStatus::Polling);
             }
             return;
         };
@@ -754,12 +817,18 @@ impl Follow {
                 self.sync_profile_subscription().await;
             }
             "pusher_internal:subscription_succeeded"
-                if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() => {}
+                if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() =>
+            {
+                self.profile_backoff = self.timing.profile_retry_min;
+                self.profile_retry_at = None;
+            }
             "pusher:subscription_error"
                 if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() =>
             {
-                // Profile channel key may have expired or rotated; clear it without dropping `private-orbit`.
+                // Profile channel key may have expired or rotated; clear it without dropping
+                // `private-orbit`, and try it again after the backoff.
                 self.subscribed_profile_channel = None;
+                self.retry_profile_later();
             }
             "pusher:error" | "pusher:subscription_error" => self.socket_failed(),
             _ if !self.relay_mode && self.live && channel == Some(CHANNEL) && !event.is_empty() => {
@@ -790,6 +859,7 @@ async fn run(
     events: broadcast::Sender<OrbitRealtimeEvent>,
     mut profile_channel_rx: watch::Receiver<Option<String>>,
     relay_opener: RelayOpener,
+    timing: Timing,
 ) {
     let transport = client.transport();
     let initial_profile_channel = profile_channel_rx.borrow().clone();
@@ -799,12 +869,15 @@ async fn run(
         status,
         events,
         relay_opener,
+        timing,
         relay_mode: false,
         relay: None,
         socket: None,
         socket_id: None,
         desired_profile_channel: initial_profile_channel,
         subscribed_profile_channel: None,
+        profile_retry_at: None,
+        profile_backoff: timing.profile_retry_min,
         live: false,
         reverb_ready: false,
         handshake: None,
@@ -815,7 +888,7 @@ async fn run(
     };
     follow.publish(TasksLiveStatus::Connecting);
     follow.connect().await;
-    let mut next_tick = Instant::now() + ORBIT_TASKS_REFRESH;
+    let mut next_tick = Instant::now() + timing.refresh;
     let mut cycles: u64 = 0;
     loop {
         tokio::select! {
@@ -831,8 +904,15 @@ async fn run(
             changed = profile_channel_rx.changed() => {
                 if changed.is_ok() {
                     follow.desired_profile_channel = profile_channel_rx.borrow().clone();
+                    // A new key starts a fresh backoff.
+                    follow.profile_backoff = follow.timing.profile_retry_min;
+                    follow.profile_retry_at = None;
                     follow.sync_profile_subscription().await;
                 }
+            }
+            () = sleep_until_some(follow.profile_retry_at) => {
+                follow.profile_retry_at = None;
+                follow.sync_profile_subscription().await;
             }
             () = sleep_until_some(follow.batch_at) => follow.flush(),
             () = sleep_until_some(follow.handshake) => follow.socket_failed(),
@@ -843,7 +923,7 @@ async fn run(
                 if follow.needs_connect() && cycles.is_multiple_of(2) {
                     follow.connect().await;
                 }
-                next_tick += ORBIT_TASKS_REFRESH;
+                next_tick += timing.refresh;
             }
         }
     }
@@ -852,7 +932,9 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
@@ -932,6 +1014,35 @@ mod tests {
         url: String,
         seen: Mutex<Vec<GatewayRequest>>,
         relay_url: Option<Value>,
+        /// `GET /realtime` answers 503 while set.
+        fail_realtime: AtomicBool,
+        realtime_calls: AtomicUsize,
+        /// How many profile channel authorizations still answer 503.
+        profile_auth_failures: AtomicUsize,
+    }
+
+    impl Reverb {
+        fn new(url: String, relay_url: Option<Value>) -> Self {
+            Self {
+                url,
+                seen: Mutex::new(Vec::new()),
+                relay_url,
+                fail_realtime: AtomicBool::new(false),
+                realtime_calls: AtomicUsize::new(0),
+                profile_auth_failures: AtomicUsize::new(0),
+            }
+        }
+
+        fn profile_auths(&self) -> usize {
+            self.seen
+                .lock()
+                .map(|seen| {
+                    seen.iter()
+                        .filter(|r| r.path == "/broadcasting/auth" && !r.root)
+                        .count()
+                })
+                .unwrap_or_default()
+        }
     }
 
     impl GatewayTransport for Reverb {
@@ -939,6 +1050,27 @@ mod tests {
             &self,
             request: GatewayRequest,
         ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            let refused = if request.path == "/realtime" {
+                self.realtime_calls.fetch_add(1, Ordering::SeqCst);
+                self.fail_realtime.load(Ordering::SeqCst)
+            } else if request.path == "/broadcasting/auth" && !request.root {
+                self.profile_auth_failures
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            } else {
+                false
+            };
+            if refused {
+                if let Ok(mut seen) = self.seen.lock() {
+                    seen.push(request);
+                }
+                return Box::pin(async {
+                    Ok(GatewayResponse {
+                        status: 503,
+                        body: "{}".to_owned(),
+                    })
+                });
+            }
             let body = if request.path == "/realtime" {
                 let mut data = json!({ "url": self.url, "key": "test", "channel": "orbit" });
                 if let Some(relay_url) = &self.relay_url {
@@ -1024,11 +1156,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let transport = Arc::new(Reverb {
-            url: format!("ws://{address}"),
-            seen: Mutex::new(Vec::new()),
-            relay_url: None,
-        });
+        let transport = Arc::new(Reverb::new(format!("ws://{address}"), None));
         let client = OrbitTasksClient::new(transport.clone());
         let mut invalidations = client.subscribe();
         let follower = follow_orbit_tasks(&tokio::runtime::Handle::current(), client.clone());
@@ -1152,11 +1280,7 @@ mod tests {
             }
         });
 
-        let transport = Arc::new(Reverb {
-            url: format!("ws://{address}"),
-            seen: Mutex::new(Vec::new()),
-            relay_url: None,
-        });
+        let transport = Arc::new(Reverb::new(format!("ws://{address}"), None));
         let client = OrbitTasksClient::new(transport.clone());
         let follower = follow_orbit_tasks(&tokio::runtime::Handle::current(), client);
         let mut events = follower.subscribe_events();
@@ -1305,6 +1429,11 @@ mod tests {
             json!(""),
             json!("wss://"),
             json!("wss://conn-client:x@10.44.0.1:4223"),
+            // async-nats logs the server address with its query: a token there would leak.
+            json!("wss://relay.example.test/?token=secret-sentinel"),
+            json!("wss://relay.example.test/?"),
+            json!("wss://relay.example.test/#frag"),
+            json!("wss://relay.example.test/#token=secret-sentinel"),
             json!(4223),
             json!(["wss://10.44.0.1:4223"]),
         ] {
@@ -1377,9 +1506,20 @@ mod tests {
         }
     }
 
+    /// What a test can do to the Reverb stand-in: push `(event, channel)` frames to every
+    /// open socket, and count the sockets it accepted.
+    struct ReverbControl {
+        push: broadcast::Sender<(String, String)>,
+        accepts: Arc<AtomicUsize>,
+    }
+
     /// A Reverb stand-in that records every frame it receives, answers each subscribe with
     /// success, and sends `conn.profile.updated` on a subscribed profile channel.
-    async fn reverb_server() -> (std::net::SocketAddr, mpsc::UnboundedReceiver<Value>) {
+    async fn reverb_server() -> (
+        std::net::SocketAddr,
+        mpsc::UnboundedReceiver<Value>,
+        ReverbControl,
+    ) {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
             panic!("bind");
         };
@@ -1387,9 +1527,17 @@ mod tests {
             panic!("address");
         };
         let (frames_tx, frames) = mpsc::unbounded_channel();
+        let (push, _) = broadcast::channel::<(String, String)>(16);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let control = ReverbControl {
+            push: push.clone(),
+            accepts: accepts.clone(),
+        };
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
                 let frames_tx = frames_tx.clone();
+                let mut pushed = push.subscribe();
                 tokio::spawn(async move {
                     let Ok(mut socket) = accept_async(stream).await else {
                         return;
@@ -1401,7 +1549,21 @@ mod tests {
                             None,
                         ))
                         .await;
-                    while let Some(Ok(message)) = socket.next().await {
+                    loop {
+                        let message = tokio::select! {
+                            message = socket.next() => message,
+                            pushed = pushed.recv() => {
+                                if let Ok((event, channel)) = pushed {
+                                    let _ = socket
+                                        .send(frame(&event, json!({ "version": 4 }), Some(&channel)))
+                                        .await;
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(Ok(message)) = message else {
+                            break;
+                        };
                         let Message::Text(text) = message else {
                             continue;
                         };
@@ -1431,15 +1593,11 @@ mod tests {
                 });
             }
         });
-        (address, frames)
+        (address, frames, control)
     }
 
     fn relay_transport(address: std::net::SocketAddr, relay_url: Value) -> Arc<Reverb> {
-        Arc::new(Reverb {
-            url: format!("ws://{address}"),
-            seen: Mutex::new(Vec::new()),
-            relay_url: Some(relay_url),
-        })
+        Arc::new(Reverb::new(format!("ws://{address}"), Some(relay_url)))
     }
 
     async fn wait_status(follower: &TasksFollower, wanted: TasksLiveStatus) {
@@ -1452,14 +1610,18 @@ mod tests {
     /// subscribed on Reverb, and the profile channel still is.
     #[tokio::test]
     async fn follows_events_over_the_relay_and_keeps_the_profile_channel_on_reverb() {
-        let (address, mut frames) = reverb_server().await;
+        let (address, mut frames, _) = reverb_server().await;
         let transport = relay_transport(address, json!("wss://10.44.0.1:4223"));
         let relay = ScriptedRelay::default();
         let events_tx = relay.feed();
         let client = OrbitTasksClient::new(transport.clone());
         let mut invalidations = client.subscribe();
-        let follower =
-            follow_with_relay(&tokio::runtime::Handle::current(), client, relay.opener());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            Timing::LIVE,
+        );
         let mut events = follower.subscribe_events();
         let profile_channel = "private-conn-profile.abcdef0123456789";
         follower.set_profile_channel(Some(profile_channel.to_owned()));
@@ -1522,15 +1684,19 @@ mod tests {
     /// onto `private-orbit`.
     #[tokio::test]
     async fn a_refused_relay_polls_without_falling_back_to_private_orbit() {
-        let (address, mut frames) = reverb_server().await;
+        let (address, mut frames, _) = reverb_server().await;
         let transport = relay_transport(address, json!("wss://10.44.0.1:4223"));
         let relay = ScriptedRelay {
             refuse: true,
             ..ScriptedRelay::default()
         };
         let client = OrbitTasksClient::new(transport.clone());
-        let follower =
-            follow_with_relay(&tokio::runtime::Handle::current(), client, relay.opener());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            Timing::LIVE,
+        );
         wait_status(&follower, TasksLiveStatus::Polling).await;
         assert_eq!(relay.opened().len(), 1);
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1545,13 +1711,17 @@ mod tests {
     /// A plaintext `relay_url` is refused before any relay connection.
     #[tokio::test]
     async fn refuses_a_plaintext_relay_url() {
-        let (address, _frames) = reverb_server().await;
+        let (address, _frames, _) = reverb_server().await;
         let transport = relay_transport(address, json!("ws://10.44.0.1:4223"));
         let relay = ScriptedRelay::default();
         let _events_tx = relay.feed();
         let client = OrbitTasksClient::new(transport);
-        let follower =
-            follow_with_relay(&tokio::runtime::Handle::current(), client, relay.opener());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            Timing::LIVE,
+        );
         wait_status(&follower, TasksLiveStatus::Polling).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(relay.opened().is_empty());
@@ -1561,21 +1731,236 @@ mod tests {
     /// Without a `relay_url` the relay is never opened, and Reverb carries `private-orbit`.
     #[tokio::test]
     async fn without_a_relay_url_reverb_carries_private_orbit() {
-        let (address, mut frames) = reverb_server().await;
-        let transport = Arc::new(Reverb {
-            url: format!("ws://{address}"),
-            seen: Mutex::new(Vec::new()),
-            relay_url: None,
-        });
+        let (address, mut frames, _) = reverb_server().await;
+        let transport = Arc::new(Reverb::new(format!("ws://{address}"), None));
         let relay = ScriptedRelay::default();
         let client = OrbitTasksClient::new(transport);
-        let follower =
-            follow_with_relay(&tokio::runtime::Handle::current(), client, relay.opener());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            Timing::LIVE,
+        );
         wait_status(&follower, TasksLiveStatus::Live).await;
         let subscribe = timeout(Duration::from_secs(5), frames.recv()).await;
         let subscribe = subscribe.ok().flatten().unwrap_or_default();
         assert_eq!(subscribe["data"]["channel"], CHANNEL);
         assert!(relay.opened().is_empty());
         drop(follower);
+    }
+
+    /// Short clocks, so retries happen within a test.
+    const FAST: Timing = Timing {
+        refresh: Duration::from_millis(100),
+        profile_retry_min: Duration::from_millis(50),
+        profile_retry_max: Duration::from_millis(200),
+    };
+
+    async fn wait_until(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits for the next `ProfileChanged`, skipping other notices.
+    async fn profile_changed(events: &mut broadcast::Receiver<OrbitRealtimeEvent>) {
+        let found = timeout(Duration::from_secs(5), async {
+            while let Ok(event) = events.recv().await {
+                if event == OrbitRealtimeEvent::ProfileChanged {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        assert!(found.is_ok_and(|found| found), "no ProfileChanged");
+    }
+
+    /// The relay fails and the next `/realtime` discovery fails too: the Reverb socket that
+    /// carries the profile channel stays open and keeps delivering profile changes.
+    #[tokio::test]
+    async fn keeps_the_profile_socket_across_a_failed_rediscovery() {
+        let (address, _frames, control) = reverb_server().await;
+        let transport = relay_transport(address, json!("wss://10.44.0.1:4223"));
+        let relay = ScriptedRelay::default();
+        let events_tx = relay.feed();
+        let client = OrbitTasksClient::new(transport.clone());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        let profile_channel = "private-conn-profile.abcdef0123456789";
+        follower.set_profile_channel(Some(profile_channel.to_owned()));
+        wait_status(&follower, TasksLiveStatus::Live).await;
+        profile_changed(&mut events).await;
+
+        transport.fail_realtime.store(true, Ordering::SeqCst);
+        let discoveries = transport.realtime_calls.load(Ordering::SeqCst);
+        let _ = events_tx.send(Err("relay pull refused".to_owned()));
+        wait_status(&follower, TasksLiveStatus::Polling).await;
+        wait_until("a failed rediscovery", || {
+            transport.realtime_calls.load(Ordering::SeqCst) > discoveries
+        })
+        .await;
+        // Let the failed discovery settle before pushing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let _ = control.push.send((
+            "conn.profile.updated".to_owned(),
+            profile_channel.to_owned(),
+        ));
+        profile_changed(&mut events).await;
+        assert_eq!(
+            control.accepts.load(Ordering::SeqCst),
+            1,
+            "one Reverb socket"
+        );
+        assert_eq!(*follower.status().borrow(), TasksLiveStatus::Polling);
+        drop(follower);
+    }
+
+    /// The profile channel's authorization fails twice: it is tried again with backoff, while
+    /// the relay and the socket stay up, and then profile changes arrive.
+    #[tokio::test]
+    async fn retries_the_profile_channel_after_a_transient_authorization_failure() {
+        let (address, mut frames, _control) = reverb_server().await;
+        let transport = relay_transport(address, json!("wss://10.44.0.1:4223"));
+        transport.profile_auth_failures.store(2, Ordering::SeqCst);
+        let relay = ScriptedRelay::default();
+        let _events_tx = relay.feed();
+        let client = OrbitTasksClient::new(transport.clone());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        let profile_channel = "private-conn-profile.abcdef0123456789";
+        follower.set_profile_channel(Some(profile_channel.to_owned()));
+        wait_status(&follower, TasksLiveStatus::Live).await;
+
+        let subscribe = timeout(Duration::from_secs(5), frames.recv()).await;
+        let subscribe = subscribe.ok().flatten().unwrap_or_default();
+        assert_eq!(subscribe["event"], "pusher:subscribe");
+        assert_eq!(subscribe["data"]["channel"], profile_channel);
+        profile_changed(&mut events).await;
+        assert_eq!(
+            transport.profile_auths(),
+            3,
+            "two refusals, then the signature"
+        );
+        assert_eq!(*follower.status().borrow(), TasksLiveStatus::Live);
+        drop(follower);
+    }
+
+    /// A NATS server stand-in: the first connection completes the handshake and is closed when
+    /// `close_first` fires; every later one is closed at once, as a broker that is down. It
+    /// counts the connections it accepted.
+    async fn fake_nats(close_first: tokio::sync::oneshot::Receiver<()>) -> (u16, Arc<AtomicUsize>) {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind");
+        };
+        let Ok(address) = listener.local_addr() else {
+            panic!("address");
+        };
+        let port = address.port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let count = accepts.clone();
+        tokio::spawn(async move {
+            let mut close_first = Some(close_first);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let info = json!({
+                    "server_id": "FAKE", "server_name": "fake", "version": "2.15.2",
+                    "go": "go", "host": "127.0.0.1", "port": port, "headers": true,
+                    "max_payload": 1_048_576, "proto": 1, "client_id": 1,
+                });
+                let _ = stream
+                    .write_all(format!("INFO {info}\r\n").as_bytes())
+                    .await;
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !seen.windows(6).any(|w| w == b"PING\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(buffer.get(..n).unwrap_or_default()),
+                    }
+                }
+                let _ = stream.write_all(b"PONG\r\n").await;
+                if let Some(close) = close_first.take() {
+                    let _ = close.await;
+                }
+                drop(stream);
+            }
+        });
+        (port, accepts)
+    }
+
+    /// How many connections a client makes after its server drops it and the client is
+    /// dropped at the `Disconnected` event, as the follower does.
+    async fn reconnects_after_drop(
+        options: async_nats::ConnectOptions,
+        lost: &mut watch::Receiver<bool>,
+    ) -> usize {
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+        let (port, accepts) = fake_nats(close_rx).await;
+        let client = timeout(
+            Duration::from_secs(5),
+            options.connect(format!("nats://127.0.0.1:{port}")),
+        )
+        .await;
+        let Ok(Ok(client)) = client else {
+            panic!("the fake server handshake failed");
+        };
+        let _ = close_tx.send(());
+        let disconnected = timeout(Duration::from_secs(5), lost.wait_for(|lost| *lost)).await;
+        assert!(disconnected.is_ok(), "no Disconnected event");
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        accepts.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    fn no_roots() -> rustls::ClientConfig {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let Ok(builder) = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+        else {
+            panic!("tls versions");
+        };
+        builder
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
+    }
+
+    /// A relay client dropped while disconnected stops reconnecting: async-nats's connection
+    /// task does not see the drop, so only `max_reconnects` ends it. Without the bound
+    /// (async-nats's default) the same scenario keeps reconnecting.
+    #[tokio::test]
+    async fn a_dropped_relay_client_stops_reconnecting() {
+        let (lost_tx, mut lost) = watch::channel(false);
+        let bounded =
+            reconnects_after_drop(relay_connect_options(no_roots(), lost_tx), &mut lost).await;
+        assert!(
+            bounded <= RELAY_MAX_RECONNECTS,
+            "{bounded} reconnects after the drop"
+        );
+
+        let (lost_tx, mut lost) = watch::channel(false);
+        let unbounded = async_nats::ConnectOptions::new().event_callback(move |event| {
+            if matches!(event, async_nats::Event::Disconnected) {
+                lost_tx.send_replace(true);
+            }
+            std::future::ready(())
+        });
+        let runaway = reconnects_after_drop(unbounded, &mut lost).await;
+        assert!(runaway > 3, "the default keeps reconnecting: {runaway}");
     }
 }

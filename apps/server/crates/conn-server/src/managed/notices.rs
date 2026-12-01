@@ -80,8 +80,10 @@ fn data(message: &Value) -> Option<Value> {
 }
 
 /// The relay URL that `/realtime` names. `None` when it names none (absent or `null`): Reverb
-/// then carries the notices. Any other value must be a `wss://` URL with a host and no
-/// user info; everything else is an error, so the link stays down instead of falling back.
+/// then carries the notices. Any other value must be a `wss://` URL with a host, no user
+/// info, no query and no fragment; everything else is an error, so the link stays down
+/// instead of falling back. async-nats logs its server address with the query, so a token
+/// there would leak.
 pub fn relay_url(realtime: &Value) -> Result<Option<url::Url>, String> {
     let raw = match realtime.get("relay_url") {
         None | Some(Value::Null) => return Ok(None),
@@ -98,7 +100,48 @@ pub fn relay_url(realtime: &Value) -> Result<Option<url::Url>, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("relay_url must not carry credentials".into());
     }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("relay_url must not carry a query or fragment".into());
+    }
     Ok(Some(url))
+}
+
+/// How often async-nats may reconnect on its own after a disconnect. The link drops the
+/// client at the first `Disconnected`, but async-nats's connection task keeps reconnecting
+/// without reading its command channel, so a dropped client cannot stop it: only this bound
+/// does. Its count restarts at each successful connect. `0` would mean unlimited.
+pub const RELAY_MAX_RECONNECTS: usize = 1;
+
+/// The connect options of the target's relay client: `tls` (the lab CA) for `wss://`, the
+/// target's relay user and credential, and `lost` raised when the socket drops or the client
+/// closes, so the link fails closed at once instead of waiting for the next pull to time out.
+pub fn relay_connect_options(
+    tls: &rustls::ClientConfig,
+    user: String,
+    credential: String,
+    lost: watch::Sender<bool>,
+) -> async_nats::ConnectOptions {
+    async_nats::ConnectOptions::new()
+        // async-nats uses this config for `wss://` as given: the lab CA only.
+        // async-nats 0.51 still calls `rustls_native_certs::load_native_certs()` first and
+        // throws the roots away; only an error from it (a broken `SSL_CERT_FILE` or
+        // `SSL_CERT_DIR`) fails the connect, which leaves the link down and retried.
+        .tls_client_config(tls.clone())
+        .user_and_password(user, credential)
+        // Only the URL the Gateway named: a server the broker advertises could be plain `ws://`.
+        .ignore_discovered_servers()
+        .connection_timeout(SUBSCRIBE_TIMEOUT)
+        .max_reconnects(RELAY_MAX_RECONNECTS)
+        .name("conn-server")
+        .event_callback(move |event| {
+            if matches!(
+                event,
+                async_nats::Event::Disconnected | async_nats::Event::Closed
+            ) {
+                lost.send_replace(true);
+            }
+            std::future::ready(())
+        })
 }
 
 /// The relay user of this target: the Gateway binds it to the serving peer, the credential
@@ -160,29 +203,13 @@ async fn relay_link(
     let environment: EnvironmentId = shared
         .read(|a| a.environment_id().parse())
         .map_err(|_| "the environment ID is not a relay ID".to_owned())?;
-    // Raised by async-nats when the socket drops or the client closes, so the link fails
-    // closed at once instead of waiting for the next pull to time out.
     let (lost_tx, lost) = watch::channel(false);
-    let options = async_nats::ConnectOptions::new()
-        // async-nats uses this config for `wss://` as given: the lab CA only.
-        // async-nats 0.51 still calls `rustls_native_certs::load_native_certs()` first and
-        // throws the roots away; only an error from it (a broken `SSL_CERT_FILE` or
-        // `SSL_CERT_DIR`) fails the connect, which leaves the link down and retried.
-        .tls_client_config(tls.as_ref().clone())
-        .user_and_password(relay_user(&environment, generation), credential.to_string())
-        // Only the URL the Gateway named: a server the broker advertises could be plain `ws://`.
-        .ignore_discovered_servers()
-        .connection_timeout(SUBSCRIBE_TIMEOUT)
-        .name("conn-server")
-        .event_callback(move |event| {
-            if matches!(
-                event,
-                async_nats::Event::Disconnected | async_nats::Event::Closed
-            ) {
-                lost_tx.send_replace(true);
-            }
-            std::future::ready(())
-        });
+    let options = relay_connect_options(
+        tls,
+        relay_user(&environment, generation),
+        credential.to_string(),
+        lost_tx,
+    );
     let subscription = tokio::time::timeout(SUBSCRIBE_TIMEOUT, async {
         let client = options
             .connect(url.as_str())
@@ -411,12 +438,23 @@ mod tests {
             json!("not a url"),
             json!("wss://user:secret@10.44.0.2:4223"),
             json!("wss://user@10.44.0.2:4223"),
+            // async-nats logs the server address with its query: a token there would leak.
+            json!("wss://relay.example.test/?token=secret-sentinel"),
+            json!("wss://relay.example.test/?"),
+            json!("wss://relay.example.test/#frag"),
+            json!("wss://relay.example.test/#token=secret-sentinel"),
             json!(4223),
             json!({"url": "wss://10.44.0.2:4223"}),
             json!(true),
         ] {
             let answer = json!({"url": "wss://reverb.lab", "relay_url": bad.clone()});
-            assert!(relay_url(&answer).is_err(), "{bad} was accepted");
+            let refused = relay_url(&answer);
+            assert!(refused.is_err(), "{bad} was accepted");
+            // The reason is logged: it never repeats the URL or its token.
+            assert!(
+                refused.is_err_and(|reason| !reason.contains("secret-sentinel")),
+                "{bad}"
+            );
         }
     }
 
@@ -513,20 +551,294 @@ mod tests {
         assert_eq!(ended, Err("relay subscription ended".to_owned()));
     }
 
-    /// A notice for another environment is lost authority, as on Reverb.
+    /// Opens `shared` as a probe with a snapshot does (edges 11 and 12, revision 0), and
+    /// admits a handler on edge 12. Returns the handler's closed flag.
+    fn open_with_handler(shared: &Shared) -> watch::Receiver<bool> {
+        use super::super::authority::{AuthorityReply, SnapshotEdge};
+        let now = tokio::time::Instant::now();
+        let wall = conn_support::time::now_ms();
+        shared.with(|a| {
+            let probe = a.begin_probe("nonce-1".into(), now, wall).unwrap();
+            let reply = AuthorityReply {
+                nonce: probe.nonce,
+                environment_id: ENV.into(),
+                generation: 1,
+                head_revision: 0,
+                server_time: Some(conn_support::time::iso_from_ms(wall)),
+                kind: "snapshot".into(),
+                edges: Some(vec![
+                    SnapshotEdge {
+                        edge_id: 11,
+                        consumer_node_id: 111,
+                    },
+                    SnapshotEdge {
+                        edge_id: 12,
+                        consumer_node_id: 112,
+                    },
+                ]),
+                revisions: None,
+                owed: vec![],
+            };
+            let effects = a.apply_reply(&reply, now, wall);
+            assert!(a.available(now), "the snapshot opens the authority");
+            let epoch = a.epoch();
+            let far = now + Duration::from_secs(3600);
+            let (_, closed) = a.admit(12, 0, far, epoch, None, now, wall).unwrap();
+            (closed, effects)
+        })
+    }
+
+    /// With the link up, an open authority and an admitted handler, a relay notice for another
+    /// environment or generation fails everything closed: the authority closes with
+    /// `WrongIdentity` and the handler is closed.
     #[tokio::test]
-    async fn a_foreign_relay_notice_fails_closed() {
-        let shared = Shared::new(ENV.into(), 1);
-        let (items, source) = mpsc::unbounded_channel();
-        let (_lost_tx, lost) = watch::channel(false);
-        let foreign: AuthorityRevokedNotice = serde_json::from_value(json!({
-            "environment_id": "another", "generation": 1, "revision": 1, "edge_ids": [11],
-        }))
+    async fn a_foreign_relay_notice_closes_an_open_authority_and_its_handlers() {
+        use super::super::authority::Loss;
+        for (environment, generation) in [("another", 1), (ENV, 2)] {
+            let shared = Shared::new(ENV.into(), 1);
+            let (items, source) = mpsc::unbounded_channel();
+            let (_lost_tx, lost) = watch::channel(false);
+            let task = tokio::spawn({
+                let shared = shared.clone();
+                async move { follow(&shared, Script(source), lost).await }
+            });
+            until("link up", || link_up(&shared)).await;
+            let mut closed = open_with_handler(&shared);
+            assert!(!*closed.borrow());
+
+            let foreign: AuthorityRevokedNotice = serde_json::from_value(json!({
+                "environment_id": environment, "generation": generation,
+                "revision": 1, "edge_ids": [11],
+            }))
+            .unwrap();
+            items.send(Ok(Some(foreign))).unwrap();
+            let handler_closed =
+                tokio::time::timeout(Duration::from_secs(3), closed.wait_for(|c| *c)).await;
+            assert!(
+                handler_closed.is_ok(),
+                "{environment}/{generation}: handler stayed open"
+            );
+            assert!(!shared.read(|a| a.is_open()));
+            assert_eq!(
+                shared.read(|a| a.last_loss),
+                Some(Loss::WrongIdentity),
+                "{environment}/{generation}"
+            );
+            task.abort();
+        }
+    }
+
+    /// A NATS server stand-in on loopback for the relay protocol `orbit_relay` speaks: it
+    /// answers `relay.open.*` with the consumer name and the first `relay.MSG.NEXT.*` with
+    /// `notice`, and never answers later pulls. The first connection lives until `close`
+    /// fires; every later connection is closed at once, as a broker that is down. It counts
+    /// the connections it accepted.
+    async fn fake_relay(
+        notice: Option<Value>,
+    ) -> (u16, Arc<AtomicUsize>, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let count = accepts.clone();
+        tokio::spawn(async move {
+            let mut close = Some(close_rx);
+            while let Ok((stream, _)) = listener.accept().await {
+                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let Some(mut close) = close.take() else {
+                    continue;
+                };
+                let notice = notice.clone();
+                let (read, mut write) = stream.into_split();
+                let info = json!({
+                    "server_id": "FAKE", "server_name": "fake", "version": "2.15.2",
+                    "go": "go", "host": "127.0.0.1", "port": port, "headers": true,
+                    "max_payload": 1_048_576, "proto": 1, "client_id": 7,
+                });
+                let _ = write.write_all(format!("INFO {info}\r\n").as_bytes()).await;
+                let mut lines = BufReader::new(read);
+                let mut subscriptions = std::collections::HashMap::new();
+                let mut pulls = 0;
+                loop {
+                    let mut line = String::new();
+                    let read = tokio::select! {
+                        _ = &mut close => break,
+                        read = lines.read_line(&mut line) => read,
+                    };
+                    if !matches!(read, Ok(n) if n > 0) {
+                        break;
+                    }
+                    let parts: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+                    match parts.first().map(String::as_str) {
+                        Some("PING") => {
+                            let _ = write.write_all(b"PONG\r\n").await;
+                        }
+                        Some("SUB") if parts.len() >= 3 => {
+                            subscriptions.insert(parts[1].clone(), parts[parts.len() - 1].clone());
+                        }
+                        Some("PUB") if parts.len() == 4 => {
+                            let (subject, reply) = (&parts[1], &parts[2]);
+                            let len: usize = parts[3].parse().unwrap();
+                            let mut payload = vec![0; len + 2];
+                            if lines.read_exact(&mut payload).await.is_err() {
+                                break;
+                            }
+                            let answer = if subject.starts_with("relay.open.") {
+                                let name = subject.split('.').nth(3).unwrap_or_default();
+                                Some(json!({ "name": name }))
+                            } else if subject.starts_with("relay.MSG.NEXT.") {
+                                pulls += 1;
+                                if pulls == 1 { notice.clone() } else { None }
+                            } else {
+                                None
+                            };
+                            if let (Some(answer), Some(sid)) = (answer, subscriptions.get(reply)) {
+                                let body = answer.to_string();
+                                let message =
+                                    format!("MSG {reply} {sid} {}\r\n{body}\r\n", body.len());
+                                let _ = write.write_all(message.as_bytes()).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        (port, accepts, close_tx)
+    }
+
+    /// No roots: plain `nats://` to the stand-in never uses TLS.
+    fn no_roots() -> rustls::ClientConfig {
+        rustls::ClientConfig::clone(&untrusting_tls())
+    }
+
+    /// The real `RevocationSubscription` over a real async-nats client. Returns the
+    /// subscription and the lost flag.
+    async fn subscribe_through(
+        port: u16,
+    ) -> (
+        RevocationSubscription,
+        watch::Receiver<bool>,
+        async_nats::Client,
+    ) {
+        let environment: EnvironmentId = ENV.parse().unwrap();
+        let (lost_tx, lost) = watch::channel(false);
+        let client = relay_connect_options(
+            &no_roots(),
+            relay_user(&environment, 1),
+            "conn_ms_secret".into(),
+            lost_tx,
+        )
+        .connect(format!("nats://127.0.0.1:{port}"))
+        .await
         .unwrap();
-        items.send(Ok(Some(foreign))).unwrap();
-        items.send(Err("stop".into())).unwrap();
-        let _ = follow(&shared, Script(source), lost).await;
-        assert!(!shared.read(|a| a.is_open()));
+        let subscription = RelayClient::new(client.clone())
+            .revocations(&environment, 1)
+            .await
+            .unwrap();
+        (subscription, lost, client)
+    }
+
+    /// The real relay stack end to end: a matching notice from `TARGET_NOTICES` fences its
+    /// edge.
+    #[tokio::test]
+    async fn a_relay_notice_through_orbit_relay_fences_its_edge() {
+        let notice =
+            json!({"environment_id": ENV, "generation": 1, "revision": 1, "edge_ids": [11]});
+        let (port, _, _close) = fake_relay(Some(notice)).await;
+        let (subscription, lost, _client) = subscribe_through(port).await;
+        let shared = Shared::new(ENV.into(), 1);
+        let task = tokio::spawn({
+            let shared = shared.clone();
+            async move { follow(&shared, subscription, lost).await }
+        });
+        until("edge 11 fenced", || shared.read(|a| a.is_fenced(11))).await;
+        assert!(link_up(&shared));
+        task.abort();
+    }
+
+    /// Transport level: `RevocationSubscription` itself refuses a notice for another
+    /// environment, before `Authority::notice` sees it. The link ends with that error; the
+    /// open authority is not touched by the notice (no `WrongIdentity`, no fence) and is
+    /// closed only by the link going down.
+    #[tokio::test]
+    async fn orbit_relay_refuses_a_foreign_notice_before_the_authority() {
+        use super::super::authority::Loss;
+        let foreign =
+            json!({"environment_id": "another", "generation": 1, "revision": 1, "edge_ids": [11]});
+        let (port, _, _close) = fake_relay(Some(foreign)).await;
+        let (subscription, lost, _client) = subscribe_through(port).await;
+        let shared = Shared::new(ENV.into(), 1);
+        shared.set_notice_link(true);
+        let closed = open_with_handler(&shared);
+        let ended =
+            tokio::time::timeout(Duration::from_secs(5), follow(&shared, subscription, lost))
+                .await
+                .unwrap();
+        let reason = ended.unwrap_err();
+        assert!(reason.contains("does not match"), "{reason}");
+        assert!(!shared.read(|a| a.is_fenced(11)));
+        assert!(
+            shared.read(|a| a.is_open()),
+            "the notice never reached the authority"
+        );
+        assert_eq!(shared.read(|a| a.last_loss), None);
+        assert!(!*closed.borrow());
+        // What `run` does next: the link goes down, and access fails closed.
+        shared.set_notice_link(false);
+        assert_eq!(shared.read(|a| a.last_loss), Some(Loss::NoticeLinkClosed));
+        assert!(*closed.borrow());
+    }
+
+    /// How many connections a client makes after its server drops it and the client is
+    /// dropped at the `Disconnected` event, as the link does.
+    async fn reconnects_after_drop(
+        options: async_nats::ConnectOptions,
+        lost: &mut watch::Receiver<bool>,
+    ) -> usize {
+        let (port, accepts, close) = fake_relay(None).await;
+        let client = tokio::time::timeout(
+            Duration::from_secs(5),
+            options.connect(format!("nats://127.0.0.1:{port}")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = close.send(());
+        tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|l| *l))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        accepts.load(Ordering::SeqCst).saturating_sub(1)
+    }
+
+    /// A relay client dropped while disconnected stops reconnecting: async-nats's connection
+    /// task does not see the drop, so only `max_reconnects` ends it. Without the bound
+    /// (async-nats's default) the same scenario keeps reconnecting.
+    #[tokio::test]
+    async fn a_dropped_relay_client_stops_reconnecting() {
+        let (lost_tx, mut lost) = watch::channel(false);
+        let options = relay_connect_options(&no_roots(), "u".into(), "p".into(), lost_tx);
+        let bounded = reconnects_after_drop(options, &mut lost).await;
+        assert!(
+            bounded <= RELAY_MAX_RECONNECTS,
+            "{bounded} reconnects after the drop"
+        );
+
+        let (lost_tx, mut lost) = watch::channel(false);
+        let unbounded = async_nats::ConnectOptions::new().event_callback(move |event| {
+            if matches!(event, async_nats::Event::Disconnected) {
+                lost_tx.send_replace(true);
+            }
+            std::future::ready(())
+        });
+        let runaway = reconnects_after_drop(unbounded, &mut lost).await;
+        assert!(runaway > 3, "the default keeps reconnecting: {runaway}");
     }
 
     #[tokio::test]

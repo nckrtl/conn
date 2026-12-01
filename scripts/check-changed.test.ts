@@ -145,7 +145,7 @@ describe("check:changed", () => {
     }),
   );
 
-  it("leaves standalone Bun panel suites out of Vitest and routes the other tests to their runners", () => {
+  it("leaves standalone API and starter panel suites to Bun and routes the other tests to their runners", () => {
     assert.deepStrictEqual(
       splitTests([
         "apps/server/src/ws.test.ts",

@@ -225,32 +225,33 @@ impl RelayEvents for NatsEvents {
 /// does. Its count restarts at each successful connect. `0` would mean unlimited.
 const RELAY_MAX_RECONNECTS: usize = 1;
 
-/// The connect options of a relay client: `tls` for `wss://`, and `lost` raised when the
-/// socket drops or the client closes.
+/// The connect options of a relay client: `tls` for `wss://` (async-nats uses it as given,
+/// reads no system roots, and refuses a server that does not offer TLS), on top of
+/// [`relay_policy`].
 fn relay_connect_options(
     tls: rustls::ClientConfig,
     lost: watch::Sender<bool>,
 ) -> async_nats::ConnectOptions {
+    relay_policy(lost).tls_client_config(tls)
+}
+
+/// Everything but TLS: only the URL the Gateway named (a server the broker advertises could be
+/// `ws://`), the reconnect bound, and `lost` raised when the socket drops or the client closes.
+fn relay_policy(lost: watch::Sender<bool>) -> async_nats::ConnectOptions {
     async_nats::ConnectOptions::new()
-            // async-nats uses this config for `wss://` as given.
-            // async-nats 0.51 still calls `rustls_native_certs::load_native_certs()` first and
-            // throws the roots away; only an error from it (a broken `SSL_CERT_FILE` or
-            // `SSL_CERT_DIR`) fails the connect, which leaves the link down and retried.
-            .tls_client_config(tls)
-            // Only the URL the Gateway named: a server the broker advertises could be `ws://`.
-            .ignore_discovered_servers()
-            .connection_timeout(HANDSHAKE)
-            .max_reconnects(RELAY_MAX_RECONNECTS)
-            .name("conn")
-            .event_callback(move |event| {
-                if matches!(
-                    event,
-                    async_nats::Event::Disconnected | async_nats::Event::Closed
-                ) {
-                    lost.send_replace(true);
-                }
-                std::future::ready(())
-            })
+        .ignore_discovered_servers()
+        .connection_timeout(HANDSHAKE)
+        .max_reconnects(RELAY_MAX_RECONNECTS)
+        .name("conn")
+        .event_callback(move |event| {
+            if matches!(
+                event,
+                async_nats::Event::Disconnected | async_nats::Event::Closed
+            ) {
+                lost.send_replace(true);
+            }
+            std::future::ready(())
+        })
 }
 
 /// Connects to the relay with the platform TLS verifier and opens this connection's `EVENTS`
@@ -1940,14 +1941,29 @@ mod tests {
             .with_no_client_auth()
     }
 
+    /// With the platform TLS config, async-nats refuses a server that does not offer TLS.
+    #[tokio::test]
+    async fn the_relay_client_refuses_a_plaintext_server() {
+        let (_close, close_rx) = tokio::sync::oneshot::channel();
+        let (port, _) = fake_nats(close_rx).await;
+        let (lost_tx, _lost) = watch::channel(false);
+        let connected = relay_connect_options(no_roots(), lost_tx)
+            .connect(format!("nats://127.0.0.1:{port}"))
+            .await;
+        assert_eq!(
+            connected.err().map(|e| e.kind()),
+            Some(async_nats::ConnectErrorKind::Tls)
+        );
+    }
+
     /// A relay client dropped while disconnected stops reconnecting: async-nats's connection
     /// task does not see the drop, so only `max_reconnects` ends it. Without the bound
-    /// (async-nats's default) the same scenario keeps reconnecting.
+    /// (async-nats's default) the same scenario keeps reconnecting. The stand-in speaks plain
+    /// NATS, so this runs the relay policy without its TLS config.
     #[tokio::test]
     async fn a_dropped_relay_client_stops_reconnecting() {
         let (lost_tx, mut lost) = watch::channel(false);
-        let bounded =
-            reconnects_after_drop(relay_connect_options(no_roots(), lost_tx), &mut lost).await;
+        let bounded = reconnects_after_drop(relay_policy(lost_tx), &mut lost).await;
         assert!(
             bounded <= RELAY_MAX_RECONNECTS,
             "{bounded} reconnects after the drop"

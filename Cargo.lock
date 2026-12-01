@@ -112,9 +112,8 @@ dependencies = [
 
 [[package]]
 name = "async-nats"
-version = "0.51.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4f92759f418774b78c36ef07885849150ce950c67d9bcdeff8a9c253f57d9a1"
+version = "0.53.0"
+source = "git+https://github.com/nats-io/nats.rs?rev=5e7011dcf1afc1062b19fa4e0495506a00eb3eea#5e7011dcf1afc1062b19fa4e0495506a00eb3eea"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -126,7 +125,6 @@ dependencies = [
  "rand 0.10.4",
  "regex",
  "ring",
- "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -1628,7 +1626,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "orbit-relay"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit?rev=4e385d0130e90907307f72149bbd71fff49559c9#4e385d0130e90907307f72149bbd71fff49559c9"
+source = "git+https://github.com/hardimpactdev/orbit?rev=0b3b0ae72d12696e1db21e6e42a315eed7e85031#0b3b0ae72d12696e1db21e6e42a315eed7e85031"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -2892,11 +2890,9 @@ dependencies = [
  "http",
  "httparse",
  "rand 0.10.4",
- "rustls-pki-types",
  "sha1_smol",
  "simdutf8",
  "tokio",
- "tokio-rustls",
  "tokio-util",
 ]
 

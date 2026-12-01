@@ -123,9 +123,6 @@ pub fn relay_connect_options(
 ) -> async_nats::ConnectOptions {
     async_nats::ConnectOptions::new()
         // async-nats uses this config for `wss://` as given: the lab CA only.
-        // async-nats 0.51 still calls `rustls_native_certs::load_native_certs()` first and
-        // throws the roots away; only an error from it (a broken `SSL_CERT_FILE` or
-        // `SSL_CERT_DIR`) fails the connect, which leaves the link down and retried.
         .tls_client_config(tls.clone())
         .user_and_password(user, credential)
         // Only the URL the Gateway named: a server the broker advertises could be plain `ws://`.
@@ -628,91 +625,393 @@ mod tests {
         }
     }
 
+    /// What the stand-in answers to a connection's first `relay.MSG.NEXT` pull. Later pulls
+    /// are never answered (an idle consumer).
+    #[derive(Clone)]
+    enum FirstPull {
+        /// A delivered message with this JSON body.
+        Notice(Value),
+        /// A status reply: `404`/`409` (the consumer is gone or replaced), `503` (no
+        /// responders: nothing serves the consumer any more).
+        Status(u16),
+        Nothing,
+    }
+
+    /// How the NATS stand-in behaves.
+    #[derive(Clone)]
+    struct RelayScript {
+        /// Serve `wss://` with the test CA's server certificate (`testdata/relay-tls`), as the
+        /// Gateway's relay does; otherwise plain `nats://`.
+        tls: bool,
+        first_pull: FirstPull,
+        /// Hold the first connection's first pull answer until `release` fires.
+        hold_first_pull: bool,
+        /// Serve connections after the first (pulls stay idle); otherwise close them at once,
+        /// as a broker that is down.
+        serve_later: bool,
+    }
+
+    struct StandIn {
+        port: u16,
+        accepts: Arc<AtomicUsize>,
+        /// Closes the first connection.
+        close: tokio::sync::oneshot::Sender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    const RELAY_CA: &[u8] = include_bytes!("testdata/relay-tls/ca.pem");
+    const RELAY_CERT: &[u8] = include_bytes!("testdata/relay-tls/server.pem");
+    const RELAY_KEY: &[u8] = include_bytes!("testdata/relay-tls/server.key");
+
+    fn relay_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let certs = CertificateDer::pem_slice_iter(RELAY_CERT)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(RELAY_KEY).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
     /// A NATS server stand-in on loopback for the relay protocol `orbit_relay` speaks: it
-    /// answers `relay.open.*` with the consumer name and the first `relay.MSG.NEXT.*` with
-    /// `notice`, and never answers later pulls. The first connection lives until `close`
-    /// fires; every later connection is closed at once, as a broker that is down. It counts
+    /// answers `relay.open.*` with the consumer name, and pulls as `script` says. It counts
     /// the connections it accepted.
-    async fn fake_relay(
-        notice: Option<Value>,
-    ) -> (u16, Arc<AtomicUsize>, tokio::sync::oneshot::Sender<()>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    async fn relay_stand_in(script: RelayScript) -> StandIn {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let accepts = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
         let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
-        let count = accepts.clone();
+        let (count, hold) = (accepts.clone(), release.clone());
         tokio::spawn(async move {
             let mut close = Some(close_rx);
             while let Ok((stream, _)) = listener.accept().await {
-                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                if !first && !script.serve_later {
                     continue;
                 }
-                let Some(mut close) = close.take() else {
-                    continue;
+                let script = script.clone();
+                let close = if first { close.take() } else { None };
+                let hold = (first && script.hold_first_pull).then(|| hold.clone());
+                let first_pull = if first {
+                    script.first_pull.clone()
+                } else {
+                    FirstPull::Nothing
                 };
-                let notice = notice.clone();
-                let (read, mut write) = stream.into_split();
-                let info = json!({
-                    "server_id": "FAKE", "server_name": "fake", "version": "2.15.2",
-                    "go": "go", "host": "127.0.0.1", "port": port, "headers": true,
-                    "max_payload": 1_048_576, "proto": 1, "client_id": 7,
+                tokio::spawn(async move {
+                    if script.tls {
+                        let Some(pipe) = websocket_pipe(stream).await else {
+                            return;
+                        };
+                        serve_nats(pipe, port, first_pull, hold, close).await;
+                    } else {
+                        serve_nats(stream, port, first_pull, hold, close).await;
+                    }
                 });
-                let _ = write.write_all(format!("INFO {info}\r\n").as_bytes()).await;
-                let mut lines = BufReader::new(read);
-                let mut subscriptions = std::collections::HashMap::new();
-                let mut pulls = 0;
-                loop {
-                    let mut line = String::new();
-                    let read = tokio::select! {
-                        _ = &mut close => break,
-                        read = lines.read_line(&mut line) => read,
-                    };
-                    if !matches!(read, Ok(n) if n > 0) {
-                        break;
-                    }
-                    let parts: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-                    match parts.first().map(String::as_str) {
-                        Some("PING") => {
-                            let _ = write.write_all(b"PONG\r\n").await;
-                        }
-                        Some("SUB") if parts.len() >= 3 => {
-                            subscriptions.insert(parts[1].clone(), parts[parts.len() - 1].clone());
-                        }
-                        Some("PUB") if parts.len() == 4 => {
-                            let (subject, reply) = (&parts[1], &parts[2]);
-                            let len: usize = parts[3].parse().unwrap();
-                            let mut payload = vec![0; len + 2];
-                            if lines.read_exact(&mut payload).await.is_err() {
-                                break;
-                            }
-                            let answer = if subject.starts_with("relay.open.") {
-                                let name = subject.split('.').nth(3).unwrap_or_default();
-                                Some(json!({ "name": name }))
-                            } else if subject.starts_with("relay.MSG.NEXT.") {
-                                pulls += 1;
-                                if pulls == 1 { notice.clone() } else { None }
-                            } else {
-                                None
-                            };
-                            if let (Some(answer), Some(sid)) = (answer, subscriptions.get(reply)) {
-                                let body = answer.to_string();
-                                let message =
-                                    format!("MSG {reply} {sid} {}\r\n{body}\r\n", body.len());
-                                let _ = write.write_all(message.as_bytes()).await;
-                            }
-                        }
-                        _ => {}
-                    }
+            }
+        });
+        StandIn {
+            port,
+            accepts,
+            close: close_tx,
+            release,
+        }
+    }
+
+    /// TLS with the test certificate, then a WebSocket, bridged to a byte pipe that carries
+    /// the NATS protocol, as NATS's WebSocket listener does.
+    async fn websocket_pipe(stream: tokio::net::TcpStream) -> Option<tokio::io::DuplexStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tls = relay_tls_acceptor().accept(stream).await.ok()?;
+        let socket = tokio_tungstenite::accept_async(tls).await.ok()?;
+        let (mut to_client, mut from_client) = socket.split();
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (mut pipe_read, mut pipe_write) = tokio::io::split(ours);
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = from_client.next().await {
+                let bytes = match message {
+                    Message::Binary(bytes) => bytes.to_vec(),
+                    Message::Text(text) => text.as_bytes().to_vec(),
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                if pipe_write.write_all(&bytes).await.is_err() {
+                    break;
                 }
             }
         });
-        (port, accepts, close_tx)
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 16 * 1024];
+            loop {
+                match pipe_read.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = buffer[..n].to_vec();
+                        if to_client.send(Message::Binary(chunk.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = to_client.close().await;
+        });
+        Some(theirs)
     }
 
-    /// No roots: plain `nats://` to the stand-in never uses TLS.
-    fn no_roots() -> rustls::ClientConfig {
-        rustls::ClientConfig::clone(&untrusting_tls())
+    /// The NATS protocol side of the stand-in, over any byte stream.
+    async fn serve_nats<S>(
+        stream: S,
+        port: u16,
+        first_pull: FirstPull,
+        hold: Option<Arc<tokio::sync::Notify>>,
+        mut close: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let (read, mut write) = tokio::io::split(stream);
+        let info = json!({
+            "server_id": "FAKE", "server_name": "fake", "version": "2.15.2",
+            "go": "go", "host": "127.0.0.1", "port": port, "headers": true,
+            "max_payload": 1_048_576, "proto": 1, "client_id": 7,
+        });
+        let _ = write.write_all(format!("INFO {info}\r\n").as_bytes()).await;
+        let mut lines = BufReader::new(read);
+        let mut subscriptions = std::collections::HashMap::new();
+        let mut pulls = 0;
+        loop {
+            let mut line = String::new();
+            let read = tokio::select! {
+                _ = async {
+                    match close.as_mut() {
+                        Some(close) => { let _ = close.await; }
+                        None => std::future::pending().await,
+                    }
+                } => break,
+                read = lines.read_line(&mut line) => read,
+            };
+            if !matches!(read, Ok(n) if n > 0) {
+                break;
+            }
+            let parts: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            match parts.first().map(String::as_str) {
+                Some("PING") => {
+                    let _ = write.write_all(b"PONG\r\n").await;
+                }
+                Some("SUB") if parts.len() >= 3 => {
+                    subscriptions.insert(parts[1].clone(), parts[parts.len() - 1].clone());
+                }
+                Some("PUB") if parts.len() == 4 => {
+                    let (subject, reply) = (&parts[1], &parts[2]);
+                    let len: usize = parts[3].parse().unwrap();
+                    let mut payload = vec![0; len + 2];
+                    if lines.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    let Some(sid) = subscriptions.get(reply) else {
+                        continue;
+                    };
+                    let message = if subject.starts_with("relay.open.") {
+                        let name = subject.split('.').nth(3).unwrap_or_default();
+                        let body = json!({ "name": name }).to_string();
+                        Some(format!("MSG {reply} {sid} {}\r\n{body}\r\n", body.len()))
+                    } else if subject.starts_with("relay.MSG.NEXT.") {
+                        pulls += 1;
+                        if pulls == 1
+                            && let Some(hold) = &hold
+                        {
+                            hold.notified().await;
+                        }
+                        match (&first_pull, pulls) {
+                            (FirstPull::Notice(notice), 1) => {
+                                let body = notice.to_string();
+                                Some(format!("MSG {reply} {sid} {}\r\n{body}\r\n", body.len()))
+                            }
+                            (FirstPull::Status(code), 1) => {
+                                let header = format!("NATS/1.0 {code}\r\n\r\n");
+                                let n = header.len();
+                                Some(format!("HMSG {reply} {sid} {n} {n}\r\n{header}\r\n"))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(message) = message {
+                        let _ = write.write_all(message.as_bytes()).await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The `wss://` stand-in: `notice` answers the first pull; the first connection lives
+    /// until `close` fires and later ones are closed at once.
+    async fn fake_relay(
+        notice: Option<Value>,
+    ) -> (u16, Arc<AtomicUsize>, tokio::sync::oneshot::Sender<()>) {
+        let stand_in = relay_stand_in(RelayScript {
+            tls: true,
+            first_pull: notice.map_or(FirstPull::Nothing, FirstPull::Notice),
+            hold_first_pull: false,
+            serve_later: false,
+        })
+        .await;
+        (stand_in.port, stand_in.accepts, stand_in.close)
+    }
+
+    /// The realtime answer that names the stand-in as the relay.
+    fn relay_realtime(port: u16) -> Value {
+        json!({
+            "url": "wss://127.0.0.1:1", "key": "k", "channel": "private-conn-target.7.1",
+            "relay_url": format!("wss://127.0.0.1:{port}"),
+        })
+    }
+
+    /// Blocking #1 of the relay review: the production `run` loop over real `wss://`, an open
+    /// authority with an admitted handler, then the revocation consumer is lost (`404`, `409`,
+    /// or `503` no responders). `orbit_relay` ends the subscription instead of quietly making
+    /// a new consumer, so the link goes down, the handler closes, and managed access stays
+    /// closed even after the link is back, until a fresh snapshot.
+    #[tokio::test]
+    async fn losing_the_revocation_consumer_fails_closed_until_a_fresh_snapshot() {
+        use super::super::gateway::lab_tls;
+        for status in [404, 409, 503] {
+            let stand_in = relay_stand_in(RelayScript {
+                tls: true,
+                first_pull: FirstPull::Status(status),
+                hold_first_pull: true,
+                serve_later: true,
+            })
+            .await;
+            let shared = Shared::new(ENV.into(), 1);
+            let gateway = Arc::new(RealtimeGateway {
+                realtime: relay_realtime(stand_in.port),
+                auths: AtomicUsize::new(0),
+            });
+            let task = tokio::spawn(run(
+                shared.clone(),
+                gateway,
+                lab_tls(RELAY_CA).unwrap(),
+                1,
+                Arc::from("conn_ms_secret"),
+            ));
+            until("link up over wss", || link_up(&shared)).await;
+            let mut closed = open_with_handler(&shared);
+            assert!(!*closed.borrow());
+
+            stand_in.release.notify_one();
+            let handler_closed =
+                tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|c| *c)).await;
+            assert!(handler_closed.is_ok(), "{status}: the handler stayed open");
+            assert!(!link_up(&shared), "{status}: the link stayed up");
+            assert!(!shared.read(|a| a.is_open()), "{status}");
+            assert_eq!(
+                shared.read(|a| a.last_loss),
+                Some(super::super::authority::Loss::NoticeLinkClosed),
+                "{status}"
+            );
+
+            // The link comes back on a new connection; access stays closed without a snapshot.
+            until("link up again", || link_up(&shared)).await;
+            assert!(stand_in.accepts.load(Ordering::SeqCst) >= 2, "{status}");
+            let now = tokio::time::Instant::now();
+            assert!(
+                !shared.read(|a| a.available(now)),
+                "{status}: open without a snapshot"
+            );
+            assert!(!shared.read(|a| a.is_open()), "{status}");
+            // A fresh snapshot opens it (asserted inside), and admits again.
+            let reopened = open_with_handler(&shared);
+            assert!(!*reopened.borrow());
+            task.abort();
+        }
+    }
+
+    /// The marker of the child run of
+    /// [`relay_over_wss_with_an_unusable_ssl_cert_file`].
+    const SSL_CHILD: &str = "CONN_RELAY_TEST_SSL_CHILD";
+    const MISSING_CERTS: &str = "/nonexistent/conn-relay-test/certs";
+
+    /// Blocking #2 of the relay review: with a supplied `rustls::ClientConfig`, async-nats
+    /// never reads the system roots, so `SSL_CERT_FILE` and `SSL_CERT_DIR` that point nowhere
+    /// do not break the relay. async-nats 0.51 loaded them anyway and failed the connect.
+    /// The variables are set only in a child run of this test binary: changing the process
+    /// environment would race the other tests, and `set_var` is `unsafe`.
+    #[test]
+    fn a_supplied_tls_config_ignores_an_unusable_ssl_cert_file() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "managed::notices::tests::relay_over_wss_with_an_unusable_ssl_cert_file",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SSL_CERT_FILE", format!("{MISSING_CERTS}/ca.pem"))
+            .env("SSL_CERT_DIR", MISSING_CERTS)
+            .env(SSL_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        assert!(stdout.contains("relay over wss: edge fenced"), "{stdout}");
+    }
+
+    #[tokio::test]
+    #[ignore = "the child run of a_supplied_tls_config_ignores_an_unusable_ssl_cert_file"]
+    async fn relay_over_wss_with_an_unusable_ssl_cert_file() {
+        use super::super::gateway::lab_tls;
+        if std::env::var_os(SSL_CHILD).is_none() {
+            return;
+        }
+        assert_eq!(
+            std::env::var("SSL_CERT_FILE").ok(),
+            Some(format!("{MISSING_CERTS}/ca.pem"))
+        );
+        assert!(!std::path::Path::new(MISSING_CERTS).exists());
+        let notice =
+            json!({"environment_id": ENV, "generation": 1, "revision": 1, "edge_ids": [11]});
+        let stand_in = relay_stand_in(RelayScript {
+            tls: true,
+            first_pull: FirstPull::Notice(notice),
+            hold_first_pull: false,
+            serve_later: true,
+        })
+        .await;
+        let shared = Shared::new(ENV.into(), 1);
+        let gateway = Arc::new(RealtimeGateway {
+            realtime: relay_realtime(stand_in.port),
+            auths: AtomicUsize::new(0),
+        });
+        let task = tokio::spawn(run(
+            shared.clone(),
+            gateway,
+            lab_tls(RELAY_CA).unwrap(),
+            1,
+            Arc::from("conn_ms_secret"),
+        ));
+        until("edge 11 fenced over wss", || {
+            shared.read(|a| a.is_fenced(11))
+        })
+        .await;
+        assert!(link_up(&shared));
+        println!("relay over wss: edge fenced");
+        task.abort();
+    }
+
+    /// The lab-CA config that trusts the stand-in's test certificate.
+    fn relay_ca() -> rustls::ClientConfig {
+        rustls::ClientConfig::clone(&super::super::gateway::lab_tls(RELAY_CA).unwrap())
     }
 
     /// The real `RevocationSubscription` over a real async-nats client. Returns the
@@ -727,12 +1026,12 @@ mod tests {
         let environment: EnvironmentId = ENV.parse().unwrap();
         let (lost_tx, lost) = watch::channel(false);
         let client = relay_connect_options(
-            &no_roots(),
+            &relay_ca(),
             relay_user(&environment, 1),
             "conn_ms_secret".into(),
             lost_tx,
         )
-        .connect(format!("nats://127.0.0.1:{port}"))
+        .connect(format!("wss://127.0.0.1:{port}"))
         .await
         .unwrap();
         let subscription = RelayClient::new(client.clone())
@@ -802,7 +1101,7 @@ mod tests {
         let (port, accepts, close) = fake_relay(None).await;
         let client = tokio::time::timeout(
             Duration::from_secs(5),
-            options.connect(format!("nats://127.0.0.1:{port}")),
+            options.connect(format!("wss://127.0.0.1:{port}")),
         )
         .await
         .unwrap()
@@ -823,7 +1122,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_relay_client_stops_reconnecting() {
         let (lost_tx, mut lost) = watch::channel(false);
-        let options = relay_connect_options(&no_roots(), "u".into(), "p".into(), lost_tx);
+        let options = relay_connect_options(&relay_ca(), "u".into(), "p".into(), lost_tx);
         let bounded = reconnects_after_drop(options, &mut lost).await;
         assert!(
             bounded <= RELAY_MAX_RECONNECTS,
@@ -831,12 +1130,14 @@ mod tests {
         );
 
         let (lost_tx, mut lost) = watch::channel(false);
-        let unbounded = async_nats::ConnectOptions::new().event_callback(move |event| {
-            if matches!(event, async_nats::Event::Disconnected) {
-                lost_tx.send_replace(true);
-            }
-            std::future::ready(())
-        });
+        let unbounded = async_nats::ConnectOptions::new()
+            .tls_client_config(relay_ca())
+            .event_callback(move |event| {
+                if matches!(event, async_nats::Event::Disconnected) {
+                    lost_tx.send_replace(true);
+                }
+                std::future::ready(())
+            });
         let runaway = reconnects_after_drop(unbounded, &mut lost).await;
         assert!(runaway > 3, "the default keeps reconnecting: {runaway}");
     }
@@ -870,6 +1171,25 @@ mod tests {
         assert_eq!(ended, Err("relay disconnected".to_owned()));
         assert!(!link_up(&shared));
         assert!(!shared.read(|a| a.is_fenced(11)));
+    }
+
+    /// Defense in depth below `relay_url`'s own check: with a TLS config, async-nats refuses a
+    /// server that does not offer TLS, so the credential never goes out in plain text.
+    #[tokio::test]
+    async fn the_relay_client_refuses_a_plaintext_server() {
+        let stand_in = relay_stand_in(RelayScript {
+            tls: false,
+            first_pull: FirstPull::Nothing,
+            hold_first_pull: false,
+            serve_later: true,
+        })
+        .await;
+        let (lost_tx, _lost) = watch::channel(false);
+        let connected = relay_connect_options(&relay_ca(), "u".into(), "secret".into(), lost_tx)
+            .connect(format!("nats://127.0.0.1:{}", stand_in.port))
+            .await;
+        let refused = connected.err().map(|e| e.kind());
+        assert_eq!(refused, Some(async_nats::ConnectErrorKind::Tls));
     }
 
     /// A Gateway whose `/realtime` answers `realtime`, and that counts Reverb's channel

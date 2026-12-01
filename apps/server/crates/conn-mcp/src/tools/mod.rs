@@ -288,6 +288,9 @@ fn names_own_thread_here(service: &McpService, caller: &Caller, args: &Args) -> 
     stays_here
         && from.and_then(|f| f.get("environmentId")) == Some(&Value::from(here))
         && from.and_then(|f| f.get("threadId")) == Some(&Value::from(thread.thread_id.as_str()))
+        && from
+            .and_then(|f| f.get("title"))
+            .is_some_and(Value::is_string)
 }
 
 async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {

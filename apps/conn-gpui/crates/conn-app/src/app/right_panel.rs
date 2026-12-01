@@ -142,6 +142,28 @@ impl ConnApp {
         self.sync_preview_host(cx);
     }
 
+    /// An agent's new Browser tab in the thread of Browser tab `from`, behind the active one, so
+    /// it never takes the user's view. `None` when no thread holds `from`.
+    pub(crate) fn new_agent_browser_tab(
+        &mut self,
+        from: conn_state::BrowserTabId,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<conn_state::BrowserTabId> {
+        let owner = self
+            .thread_panels
+            .owner_of_browser(from, &self.right_panel_tabs)?;
+        let id = if self.thread_panels.owner() == Some(&owner) {
+            self.right_panel_tabs.new_background_browser()
+        } else {
+            self.thread_panels
+                .open_parked_browser(&owner, true, &mut self.right_panel_tabs)
+        };
+        self.save_thread_panels(cx);
+        self.sync_preview_host(cx);
+        cx.notify();
+        Some(id)
+    }
+
     /// Opens `url` in a new browser tab (`openUrlInPreview`): it shows, unless `background`
     /// keeps the tab behind the active one.
     pub(crate) fn open_browser_tab(
@@ -316,7 +338,11 @@ impl ConnApp {
                 ));
             }
         }
-        let tab = agent_panel_tab(request.panel, request.addon_id.as_deref());
+        let tab = agent_panel_tab(
+            request.panel,
+            request.addon_id.as_deref(),
+            &self.panel_addons,
+        );
         let tab = if self.thread_has_project(&owner.thread) || !self.tab_needs_project(&tab) {
             tab
         } else {
@@ -380,6 +406,23 @@ impl ConnApp {
         shared
     }
 
+    /// The add-on agent id `id` reaches, rescanning when the cache could be stale (see
+    /// [`crate::panels::addons::addon_lookup_may_be_stale`]).
+    pub(crate) fn resolve_panel_addon(
+        &mut self,
+        id: &str,
+        tool_name: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<crate::panels::addons::PanelAddon> {
+        use crate::panels::addons::{addon_lookup_may_be_stale, find_addon};
+        let cached = find_addon(id, &self.panel_addons).cloned();
+        if !addon_lookup_may_be_stale(cached.as_ref(), tool_name) {
+            return cached;
+        }
+        let reloaded = self.reload_panel_addons(cx);
+        find_addon(id, &reloaded).cloned()
+    }
+
     /// Switches the active route powering external web-panel add-on `panel_id`, or resets it to
     /// its canonical default route when `next_url` is `None`.
     ///
@@ -392,18 +435,11 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) -> Result<serde_json::Value, String> {
         let id = panel_id.trim();
-        let mut addon = self
-            .panel_addons
-            .iter()
-            .find(|a| a.manifest.id == id)
-            .cloned();
-        if addon.is_none() {
-            let reloaded = self.reload_panel_addons(cx);
-            addon = reloaded.iter().find(|a| a.manifest.id == id).cloned();
-        }
+        let addon = self.resolve_panel_addon(id, None, cx);
         let Some(addon) = addon else {
             return Err(format!("Add-on panel '{id}' is not installed."));
         };
+        let id = addon.manifest.id.as_str();
 
         let normalized = match next_url {
             None => None,
@@ -880,7 +916,7 @@ impl ConnApp {
     /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser and
     /// Tasks are always available; project/thread surfaces (including Pull request and Linked
     /// items, which render Conn's link/empty states when no PR is attached yet) need a thread.
-    /// A thread without a project also lacks Files, MCP and API.
+    /// A thread without a project also lacks Files (MCP and API work in every thread).
     pub(super) fn available_right_panel_tabs(&self) -> Vec<RightPanelTab> {
         let thread = self.layout.selected_thread_id.is_some();
         let has_project = self.shown_thread_has_project();
@@ -905,6 +941,17 @@ impl ConnApp {
         tabs
     }
 
+    /// The surface a menu letter opens; `R` opens the API Client add-on where it replaces API.
+    fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
+        let tab = RightPanelTab::from_menu_shortcut(key)?;
+        if tab == RightPanelTab::Api
+            && let Some(addon) = crate::panels::api_client_addon(&self.panel_addons)
+        {
+            return Some(RightPanelTab::Addon(addon.manifest.id.clone()));
+        }
+        Some(tab)
+    }
+
     /// Handles a surface's letter while the launcher shows and nothing has the keyboard, as
     /// Conn's launcher does. Returns whether the key was used.
     pub(super) fn handle_launcher_key(
@@ -926,7 +973,7 @@ impl ConnApp {
         {
             return false;
         }
-        match RightPanelTab::from_menu_shortcut(&event.keystroke.key) {
+        match self.menu_shortcut_tab(&event.keystroke.key) {
             Some(tab) if self.available_right_panel_tabs().contains(&tab) => {
                 self.add_right_panel_tab(tab, cx);
                 true
@@ -955,7 +1002,7 @@ impl ConnApp {
             cx.notify();
             return true;
         }
-        if let Some(tab) = RightPanelTab::from_menu_shortcut(&keystroke.key)
+        if let Some(tab) = self.menu_shortcut_tab(&keystroke.key)
             && self.available_right_panel_tabs().contains(&tab)
         {
             self.right_panel_add_menu_open = false;

@@ -8,12 +8,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
+use conn_preview_driver::PagePolicy;
+use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
-    Window, div,
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window, div,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -24,6 +27,7 @@ use super::addons::PanelAddon;
 use super::web_bridge::CAPABILITY_API_SEND;
 use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, WebBridgeConfig};
 use crate::chat::embedded_document::{IsolatedSurface, SurfaceEvent};
+use crate::preview_host::{BrowserHandle, PageFacts};
 
 /// Environment variable that opts the API right-panel tab into the web panel host.
 /// When unset or blank, `RightPanelTab::Api` renders native `conn-panel-api` identically to today.
@@ -94,6 +98,8 @@ pub(crate) struct WebPanelConfig {
     pub(crate) static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
     pub(crate) capabilities: Vec<String>,
+    /// The saved-requests file, for the trusted API Client only (never from a manifest).
+    pub(crate) requests_store: Option<std::path::PathBuf>,
 }
 
 impl WebPanelConfig {
@@ -107,6 +113,7 @@ impl WebPanelConfig {
             external_url: Some(url),
             static_root: None,
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            requests_store: conn_api_client::store::default_store_path(),
         }
     }
 
@@ -127,6 +134,7 @@ impl WebPanelConfig {
             static_root,
             // Only at the panel's configured origin; a route elsewhere gets no bridge.
             capabilities: addon.bridge_capabilities(),
+            requests_store: trusted_requests_store(addon),
         }
     }
 
@@ -179,6 +187,20 @@ impl WebPanelConfig {
         super::addons::origin_of_url(external)
     }
 
+    /// The one origin whose documents may receive the bridge credentials: the remote origin, the
+    /// configured loopback dev origin (scheme, host and port), or the bridge's own origin for
+    /// bundled files. A navigation or redirect anywhere else gets nothing.
+    #[must_use]
+    pub(crate) fn credential_origin(&self, bridge_url: Option<&str>) -> Option<String> {
+        match self.external_url.as_deref() {
+            Some(external) if super::addons::is_loopback_url(external) => {
+                super::addons::origin_of_url(external)
+            }
+            Some(_) => self.remote_bridge_origin(),
+            None => bridge_url.and_then(super::addons::origin_of_url),
+        }
+    }
+
     /// The bridge setup for this panel. A remote panel gets no static root, so its origin
     /// cannot read the add-on directory through the bridge.
     #[must_use]
@@ -195,11 +217,19 @@ impl WebPanelConfig {
             None => self.capabilities.iter().cloned().collect(),
             Some(external) => self.effective_capabilities(external),
         };
+        // Saved requests never reach a remote origin.
+        let requests_store = if remote {
+            None
+        } else {
+            self.requests_store.clone()
+        };
         WebBridgeConfig {
             orbit_panel: self.id == "orbit",
             static_roots,
             capabilities,
             allowed_origins: self.remote_bridge_origin().into_iter().collect(),
+            requests_store,
+            requests_origin: self.credential_origin(None),
         }
     }
 
@@ -240,6 +270,25 @@ impl WebPanelConfig {
         };
         (target_url, attach_credentials)
     }
+}
+
+/// Only the API Client that ships in the app bundle, at its configured origin, reads and writes
+/// the saved requests; user, profile and Orbit panels with the same id do not.
+fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
+    #[cfg(feature = "panel-api")]
+    if addon.bundled
+        && !addon.synced
+        && addon.manifest.id == super::addons::API_CLIENT_ADDON_ID
+        && addon
+            .bridge_capabilities()
+            .iter()
+            .any(|cap| cap == CAPABILITY_API_SEND)
+    {
+        return conn_api_client::store::default_store_path();
+    }
+    #[cfg(not(feature = "panel-api"))]
+    let _ = addon;
+    None
 }
 
 /// Active thread/project context pushed to `window.__connPanel.setContext(...)`.
@@ -483,6 +532,42 @@ fn evaluate_tool_call_on_cdp(
     result_rx
 }
 
+/// The size a hidden panel's page gets until the panel is laid out.
+const HIDDEN_PAGE_BOUNDS: conn_web::Rect = conn_web::Rect {
+    x: 0.0,
+    y: 0.0,
+    width: 900.0,
+    height: 700.0,
+};
+
+/// The query parameters that carry a loopback panel's bridge credentials in its address.
+pub(crate) const BRIDGE_URL_PARAMS: [&str; 2] = ["bridge", "token"];
+
+/// [`BRIDGE_URL_PARAMS`] as the preview policy's private parameters, which the preview host
+/// cuts from every answer a panel tab gives.
+pub(crate) fn bridge_url_params() -> Vec<String> {
+    BRIDGE_URL_PARAMS
+        .iter()
+        .map(|&key| key.to_owned())
+        .collect()
+}
+
+/// `raw` without the bridge credentials a loopback panel's address carries, so they never reach
+/// the server or an agent through the tab's reported address. The same cut as every answer's.
+fn public_panel_url(raw: &str) -> String {
+    conn_preview_driver::strip_query_params(raw, &bridge_url_params())
+}
+
+/// What a web panel tells its owner.
+#[derive(Debug)]
+pub(crate) enum WebPanelEvent {
+    /// The panel loaded a page; the preview host reports its address.
+    PageChanged,
+    /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
+    /// tab, and the panel stays where it is.
+    OpenTab { url: String, background: bool },
+}
+
 struct PendingToolCall {
     id: u64,
     tool: String,
@@ -504,6 +589,32 @@ pub(crate) struct WebPanelHost {
     page_loaded: bool,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
+    /// The address the panel was made with, credentials included.
+    target_url: String,
+    /// The main frame's address: the last load, or a same-document change such as the
+    /// `pushState` of a single-page panel.
+    address: Option<String>,
+    /// The name agents see for this panel's desktop tabs, such as "Orbit (panel)".
+    preview_title: String,
+    /// The desktop tabs agents drive this panel through: one per thread that holds it.
+    preview_handles: Vec<(BrowserTabId, Arc<BrowserHandle>)>,
+    /// Whether the page's control went to the handles since the page was made.
+    control_attached: bool,
+    /// The desktop tab whose thread the shared page shows now. Agents of other threads holding
+    /// this panel are refused while it shows someone else's.
+    serving: tokio::sync::watch::Sender<Option<BrowserTabId>>,
+}
+
+impl EventEmitter<WebPanelEvent> for WebPanelHost {}
+
+impl Drop for WebPanelHost {
+    fn drop(&mut self) {
+        self.serving.send_replace(None);
+        for (_, handle) in &self.preview_handles {
+            handle.set_control(None);
+            handle.set_panel_gate(None);
+        }
+    }
 }
 
 impl fmt::Debug for WebPanelHost {
@@ -536,19 +647,25 @@ impl WebPanelHost {
         } else {
             None
         };
+        if let Some(bridge) = &bridge {
+            bridge.set_requests_scope(context.project_id.as_deref());
+        }
         let bridge_url_owned = bridge.as_ref().map(WebBridge::url);
         let bridge_parts = bridge
             .as_ref()
             .zip(bridge_url_owned.as_deref())
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
-        let config_bridge_origin = config.remote_bridge_origin();
+        let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         let ax_id = format!("web-panel-{}", config.id);
         let annotator_id = format!("web-panel.{}", config.id);
         let label = config.label;
+        let preview_title = format!("{label} (panel)");
+        let surface_url = target_url.clone();
+        let surface_url_origin = target_url.clone();
         let surface = cx.new(|cx| {
             let mut surface = IsolatedSurface::new_url(
-                target_url,
+                surface_url,
                 ax_id,
                 label.clone(),
                 tokens.clone(),
@@ -556,6 +673,8 @@ impl WebPanelHost {
                 cx,
             );
             surface.set_annotator_surface(annotator_id, label);
+            // The panel never leaves the origin it was made with, whatever it clicks or follows.
+            surface.set_navigation_origin(super::addons::origin_of_url(&surface_url_origin));
             surface
         });
         let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
@@ -567,12 +686,23 @@ impl WebPanelHost {
                     _ => {}
                 }
             }
-            if let SurfaceEvent::PageLoaded { url } = event {
-                this.page_loaded = true;
-                this.push_bridge(url, cx);
-                this.push_theme(cx);
-                this.push_context(cx);
-                this.flush_pending_tool_calls(cx);
+            match event {
+                SurfaceEvent::PageLoaded { url } => {
+                    this.page_loaded = true;
+                    this.address = Some(url.clone());
+                    this.push_bridge(url, cx);
+                    this.push_theme(cx);
+                    this.push_context(cx);
+                    this.flush_pending_tool_calls(cx);
+                    this.sync_preview_handles(cx);
+                    cx.emit(WebPanelEvent::PageChanged);
+                }
+                SurfaceEvent::AddressChanged { url } => this.address_changed(url, cx),
+                SurfaceEvent::OpenTab(request) => cx.emit(WebPanelEvent::OpenTab {
+                    url: request.url.clone(),
+                    background: request.background,
+                }),
+                SurfaceEvent::Message(_) | SurfaceEvent::UserInput => {}
             }
         });
 
@@ -587,7 +717,142 @@ impl WebPanelHost {
             page_loaded: false,
             next_tool_call_id: 1,
             pending_tool_calls: Vec::new(),
+            target_url,
+            address: None,
+            preview_title,
+            preview_handles: Vec::new(),
+            control_attached: false,
+            serving: tokio::sync::watch::Sender::new(None),
         }
+    }
+
+    /// Records whose thread the shared page shows now: `tab` is that thread's desktop tab for
+    /// this panel, `None` for no thread (a draft).
+    pub(crate) fn set_serving_tab(&self, tab: Option<BrowserTabId>, cx: &mut Context<'_, Self>) {
+        let changed = self.serving.send_if_modified(|held| {
+            let changed = *held != tab;
+            *held = tab;
+            changed
+        });
+        // The page is now the new thread's; the others keep what they last saw. Its tab took
+        // new facts without a load, so the host must hear of them.
+        if changed && self.write_preview_facts() {
+            cx.emit(WebPanelEvent::PageChanged);
+        }
+    }
+
+    /// The main frame moved to `url`. Only the serving thread's tab takes it.
+    fn address_changed(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        if self.address.as_deref() == Some(url) {
+            return;
+        }
+        self.address = Some(url.to_owned());
+        if self.write_preview_facts() {
+            cx.emit(WebPanelEvent::PageChanged);
+        }
+    }
+
+    /// The title of this panel's desktop tabs, which tells agents it is a panel.
+    pub(crate) fn preview_title(&self) -> &str {
+        &self.preview_title
+    }
+
+    /// The origin agents may navigate this panel within: the one it was made with.
+    pub(crate) fn origin(&self) -> Option<String> {
+        super::addons::origin_of_url(&self.target_url)
+    }
+
+    /// The address the panel shows, without bridge credentials.
+    pub(crate) fn current_url(&self) -> String {
+        public_panel_url(self.address.as_deref().unwrap_or(&self.target_url))
+    }
+
+    /// Hands the panel the desktop tabs agents drive it through, with what they may do there.
+    /// The panel's page, once it exists, is theirs; tabs no longer listed let go of it.
+    pub(crate) fn set_preview_handles(
+        &mut self,
+        handles: Vec<(BrowserTabId, Arc<BrowserHandle>)>,
+        policy: PagePolicy,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let policy = PagePolicy {
+            origin: self.origin(),
+            name: format!("the {} tab", self.preview_title),
+            ..policy
+        };
+        let control = self.surface.read(cx).control();
+        for (_, old) in &self.preview_handles {
+            if !handles.iter().any(|(_, handle)| Arc::ptr_eq(handle, old)) {
+                old.set_control(None);
+                old.set_panel_gate(None);
+            }
+        }
+        for (_, handle) in &handles {
+            handle.set_policy(policy.clone());
+            // Before the page: no request may reach it unchecked.
+            handle.set_panel_gate(Some(self.serving.subscribe()));
+            let known = self
+                .preview_handles
+                .iter()
+                .any(|(_, old)| Arc::ptr_eq(handle, old));
+            if (!known || !self.control_attached) && control.is_some() {
+                handle.set_control(control.clone());
+            }
+        }
+        self.preview_handles = handles;
+        self.control_attached = control.is_some();
+        if self.write_preview_facts() {
+            cx.emit(WebPanelEvent::PageChanged);
+        }
+    }
+
+    /// Makes the panel's page even while it is hidden, for an agent's request.
+    pub(crate) fn make_page_for_agent(&mut self, cx: &mut Context<'_, Self>) {
+        self.surface.update(cx, |surface, cx| {
+            surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
+        });
+    }
+
+    /// Gives the handles the page once it exists, and the panel's address and title.
+    fn sync_preview_handles(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.control_attached
+            && let Some(control) = self.surface.read(cx).control()
+        {
+            for (_, handle) in &self.preview_handles {
+                handle.set_control(Some(control.clone()));
+            }
+            self.control_attached = true;
+        }
+        self.write_preview_facts();
+    }
+
+    /// The page's address and title go to the tab of the thread it shows. The other threads'
+    /// tabs keep their own last facts: the page is not theirs now. Whether that tab's facts
+    /// changed.
+    fn write_preview_facts(&self) -> bool {
+        let Some(serving) = *self.serving.borrow() else {
+            return false;
+        };
+        let Some((_, handle)) = self.preview_handles.iter().find(|(id, _)| *id == serving) else {
+            return false;
+        };
+        handle.set_facts(PageFacts {
+            url: self.current_url(),
+            title: self.preview_title.clone(),
+            ..PageFacts::default()
+        })
+    }
+
+    /// The address the panel was made with, without bridge credentials: what a thread's tab
+    /// shows before the shared page serves it.
+    pub(crate) fn resting_url(&self) -> String {
+        public_panel_url(&self.target_url)
+    }
+
+    /// Stands in for the main frame's address changing to `url`, by a load or a `pushState`.
+    #[cfg(test)]
+    pub(crate) fn address_changed_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+        self.address_changed(url, cx);
     }
 
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -606,6 +871,9 @@ impl WebPanelHost {
         #[cfg(feature = "panel-api")]
         if let Some(nodes) = self.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
             nodes.revoke("Panel context changed");
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.set_requests_scope(context.project_id.as_deref());
         }
         self.context = context;
         if self.page_loaded {
@@ -892,6 +1160,7 @@ mod tests {
             root_dir: None,
             entry_rel_path: None,
             synced: false,
+            bundled: false,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -939,6 +1208,7 @@ mod tests {
             root_dir: None,
             entry_rel_path: None,
             synced: false,
+            bundled: false,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(config.needs_bridge());
@@ -963,6 +1233,7 @@ mod tests {
             external_url: Some("https://example.com".to_owned()),
             static_root: None,
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            requests_store: None,
         };
         assert!(!public_cfg.needs_bridge());
         assert!(
@@ -988,6 +1259,7 @@ mod tests {
             external_url: external.map(str::to_owned),
             static_root: Some(root.clone()),
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            requests_store: None,
         };
 
         let remote = config(Some("https://orbit-panel.test")).bridge_config();
@@ -1004,6 +1276,24 @@ mod tests {
         let bundled = config(None).bridge_config();
         assert!(bundled.static_roots.contains_key("orbit"));
         assert!(bundled.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn a_panels_reported_url_never_carries_bridge_credentials() {
+        assert_eq!(
+            public_panel_url(
+                "http://127.0.0.1:5000/panels/api/dist/index.html?bridge=http%3A%2F%2F127.0.0.1%3A5000&token=secret"
+            ),
+            "http://127.0.0.1:5000/panels/api/dist/index.html"
+        );
+        assert_eq!(
+            public_panel_url("http://127.0.0.1:5000/a?view=nodes&token=secret"),
+            "http://127.0.0.1:5000/a?view=nodes"
+        );
+        assert_eq!(
+            public_panel_url("https://orbit-panel.test/nodes?view=all"),
+            "https://orbit-panel.test/nodes?view=all"
+        );
     }
 
     #[test]
@@ -1046,6 +1336,7 @@ mod tests {
                 external_url: Some("http://127.0.0.1:5173".to_owned()),
                 static_root: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
+                requests_store: None,
             }
             .remote_bridge_origin(),
             None
@@ -1072,6 +1363,7 @@ mod tests {
             root_dir: Some(std::path::PathBuf::from("/tmp/api-addon")),
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
+            bundled: false,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(static_cfg.needs_bridge());
@@ -1089,6 +1381,7 @@ mod tests {
             external_url: Some("http://127.0.0.1:5181".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
+            requests_store: None,
         };
         assert!(loopback_dev.needs_bridge());
         let (dev_url, dev_attach) =
@@ -1103,11 +1396,51 @@ mod tests {
             external_url: Some("http://127.0.0.1:5182".to_owned()),
             static_root: None,
             capabilities: Vec::new(),
+            requests_store: None,
         };
         assert!(!loopback_no_caps.needs_bridge());
         let (no_caps_url, no_caps_attach) =
             loopback_no_caps.resolve_target_url(Some(("http://127.0.0.1:54321", "tok123")));
         assert_eq!(no_caps_url, "http://127.0.0.1:5182");
         assert!(!no_caps_attach);
+    }
+
+    #[test]
+    fn bridge_credentials_reach_only_the_configured_origin() {
+        let dev = WebPanelConfig {
+            id: "api-addon".to_owned(),
+            label: "API Client".to_owned(),
+            external_url: Some("http://127.0.0.1:5181/".to_owned()),
+            static_root: None,
+            capabilities: vec!["api.send".to_owned()],
+            requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
+        };
+        let origin = dev.credential_origin(Some("http://127.0.0.1:40000"));
+        assert_eq!(origin.as_deref(), Some("http://127.0.0.1:5181"));
+        let payload = json!({ "url": "http://127.0.0.1:40000", "token": "t" });
+        for other in [
+            "http://127.0.0.1:5182/",
+            "http://localhost:5181/",
+            "https://127.0.0.1:5181/",
+        ] {
+            assert!(
+                build_bridge_delivery_js(origin.as_deref(), other, &payload).is_none(),
+                "{other}"
+            );
+        }
+        assert!(
+            build_bridge_delivery_js(origin.as_deref(), "http://127.0.0.1:5181/x", &payload)
+                .is_some()
+        );
+        let bundled = WebPanelConfig {
+            external_url: None,
+            ..dev
+        };
+        assert_eq!(
+            bundled
+                .credential_origin(Some("http://127.0.0.1:40000"))
+                .as_deref(),
+            Some("http://127.0.0.1:40000")
+        );
     }
 }

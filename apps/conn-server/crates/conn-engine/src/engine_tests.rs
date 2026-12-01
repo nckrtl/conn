@@ -2277,6 +2277,501 @@ async fn a_shutdown_leaves_the_running_turn_for_the_next_start() {
     assert_eq!(p["runs"][1]["restartContinuationOfRunId"], "run:t1:1");
 }
 
+/// Regression test: shutdown must wait for an in-flight `provider-turn.start` whose provider
+/// already accepted the turn to settle its outbox row before returning. Otherwise `drop` fences
+/// the settlement, the next start's `reconcile_after_process_loss` cancels the still-running
+/// start row, and `restart::recover` rewinds the accepted turn into the held queue instead of
+/// continuing it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_waits_for_an_accepted_turn_start_to_settle() {
+    let db = TempDb::new("shutdown-start-settle");
+    {
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).settle_pause =
+            Some(("provider-turn.start", paused_tx, release_rx));
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, message("t1", "c2", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        timeout(Duration::from_secs(5), paused_rx)
+            .await
+            .expect("the turn start ran and paused before settlement")
+            .unwrap();
+        engine.begin_shutdown();
+        let mut shutdown = tokio::spawn(async move {
+            engine.shutdown().await;
+            engine
+        });
+        assert!(
+            timeout(Duration::from_millis(50), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown must wait for the accepted provider-turn.start row to settle"
+        );
+        assert_eq!(outbox_statuses(&db, "provider-turn.start"), ["running"]);
+        release_tx.send(()).unwrap();
+        let engine = timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown finishes once the start settles")
+            .unwrap();
+        assert_eq!(outbox_statuses(&db, "provider-turn.start"), ["succeeded"]);
+        drop(engine);
+    }
+    let (engine, _) = open(&db);
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(
+        run_statuses(&p),
+        [
+            ("run:t1:1".into(), "cancelled".into()),
+            ("run:t1:2".into(), "completed".into())
+        ]
+    );
+    assert_eq!(p["runs"][1]["restartContinuationOfRunId"], "run:t1:1");
+}
+
+/// Companion invariant: if shutdown interrupts a `provider-turn.start` before the provider
+/// accepts the prompt, shutdown must neither mark the run `failed` nor settle the start row as
+/// accepted; the next start holds the user's unaccepted prompt at the head of the queue.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_during_an_unaccepted_turn_start_leaves_it_unaccepted() {
+    let db = TempDb::new("shutdown-start-unaccepted");
+    {
+        let (engine, provider) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (_release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *crate::lock(&provider.start_turn_gate) = Some((entered_tx, release_rx));
+        dispatch(&engine, message("t1", "c2", "hello")).await;
+        timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("start_turn entered the provider before shutdown")
+            .unwrap();
+        engine.begin_shutdown();
+        engine.shutdown().await;
+        assert_eq!(
+            outbox_statuses(&db, "provider-turn.start"),
+            ["running"],
+            "an unaccepted start interrupted by shutdown stays unsettled"
+        );
+        let p = projection(&engine, "t1").await;
+        assert_eq!(
+            run_statuses(&p),
+            [("run:t1:1".into(), "running".into())],
+            "shutdown does not fail an interrupted turn start"
+        );
+    }
+    let (engine, _) = open(&db);
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run_statuses(&p), [("run:t1:1".into(), "queued".into())]);
+    assert_eq!(p["runs"][0]["queueHeld"], true);
+    assert_eq!(outbox_statuses(&db, "provider-turn.start"), ["cancelled"]);
+}
+
+/// Regression test: once `begin_shutdown` marks shutdown (connection drain), the effect worker
+/// stops claiming new `provider-turn.start` rows, but still delivers non-start live controls
+/// (runtime answers and steers) admitted before shutdown or during connection drain.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_drain_still_delivers_live_controls_without_starting_new_turns() {
+    let db = TempDb::new("shutdown-drain-live-controls");
+    let (engine, provider) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, create("t2", "c2")).await;
+    dispatch(&engine, create("t3", "c3")).await;
+    let mut t1 = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    let mut t2 = engine
+        .subscribe_thread(from_json(json!({"threadId": "t2"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut t1).await;
+    next(&mut t2).await;
+
+    dispatch(&engine, message("t1", "c4", "question")).await;
+    let request_id = loop {
+        let item = next(&mut t1).await;
+        if item["event"]["type"] == "runtime-request.updated" {
+            break item["event"]["payload"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    dispatch(&engine, message("t2", "c5", "hang")).await;
+    until_provider_turn(&mut t2).await;
+
+    let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+    let (resp_ran_tx, resp_ran_rx) = tokio::sync::oneshot::channel();
+    let (resp_release_tx, resp_release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).settle_pause =
+        Some(("runtime-request.respond", resp_ran_tx, resp_release_rx));
+    let (steer_entered_tx, steer_entered_rx) = tokio::sync::oneshot::channel();
+    let (steer_release_tx, steer_release_rx) = tokio::sync::oneshot::channel();
+    *crate::lock(&provider.steer_receipt) = Some((steer_entered_tx, steer_release_rx));
+
+    // Admitted right before `begin_shutdown()` (before the worker wakes to claim it).
+    dispatch(
+        &engine,
+        json!({
+            "type": "runtime-request.respond",
+            "commandId": "c7",
+            "threadId": "t1",
+            "requestId": request_id,
+            "answers": {"q": "yes"}
+        }),
+    )
+    .await;
+
+    // Begin shutdown (connection drain): live sessions remain open until `engine.shutdown()`.
+    engine.begin_shutdown();
+
+    // A new turn on t3 must not be claimed once shutdown began.
+    dispatch(&engine, message("t3", "c6", "do not start")).await;
+    // A steer admitted during connection drain on t2 must still be claimed and delivered.
+    dispatch(
+        &engine,
+        message_with(
+            "t2",
+            "c8",
+            "steer during drain",
+            json!({"type": "start_immediately"}),
+            Some("steer"),
+        ),
+    )
+    .await;
+
+    timeout(Duration::from_secs(5), resp_ran_rx)
+        .await
+        .expect("runtime answer reached the live session during shutdown drain")
+        .unwrap();
+    timeout(Duration::from_secs(5), steer_entered_rx)
+        .await
+        .expect("steer reached the live session during shutdown drain")
+        .unwrap();
+    resp_release_tx.send(()).unwrap();
+    steer_release_tx.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if outbox_statuses(&db, "runtime-request.respond") == ["succeeded"]
+                && outbox_statuses(&db, "provider-turn.steer") == ["succeeded"]
+            {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("runtime answer and steer outbox rows settled during shutdown drain");
+    engine.shutdown().await;
+
+    assert_eq!(*crate::lock(&provider.answers), vec![json!({"q": "yes"})]);
+    assert_eq!(
+        outbox_statuses(&db, "runtime-request.respond"),
+        ["succeeded"]
+    );
+    assert_eq!(outbox_statuses(&db, "provider-turn.steer"), ["succeeded"]);
+    assert_eq!(
+        outbox_statuses(&db, "provider-turn.start"),
+        ["succeeded", "succeeded", "pending"],
+        "t3's start stays pending while t1's answer and t2's steer both delivered"
+    );
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let t3_attempts: i64 = conn
+        .query_row(
+            "SELECT attempt_count FROM effect_outbox
+             WHERE thread_id = 't3' AND effect_type = 'provider-turn.start'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        t3_attempts, 0,
+        "a start submitted after begin_shutdown() must never be claimed"
+    );
+}
+
+/// Regression test: during shutdown drain, a withheld `provider-turn.start` in a thread's lane
+/// (whether `pending` or `running` interrupted during cold startup) must not block later
+/// non-start controls in that same lane from reaching their live session or taking their normal
+/// durable fallback.
+#[tokio::test(flavor = "current_thread")]
+async fn a_withheld_turn_start_does_not_block_same_lane_controls_during_shutdown() {
+    let db = TempDb::new("shutdown-same-lane-controls");
+    {
+        let (engine, provider) = open(&db);
+        let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, create("t2", "c2")).await;
+
+        // t1: establish a live session via a completed turn.
+        dispatch(&engine, message("t1", "c3", "hello")).await;
+        run_to_end(&engine, "t1", "run:t1:1").await;
+
+        // t2: enter cold startup with a running provider turn and running `provider-turn.start`.
+        let mut t2 = engine
+            .subscribe_thread(from_json(json!({"threadId": "t2"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut t2).await;
+        let (cold_entered_tx, cold_entered_rx) = tokio::sync::oneshot::channel();
+        let (cold_release_tx, cold_release_rx) = tokio::sync::oneshot::channel();
+        *crate::lock(&provider.start_turn_gate) = Some((cold_entered_tx, cold_release_rx));
+        dispatch(&engine, message("t2", "c4", "coldstart-gated")).await;
+        timeout(Duration::from_secs(5), cold_entered_rx)
+            .await
+            .expect("t2 entered coldstart-gated")
+            .unwrap();
+        until_provider_turn(&mut t2).await;
+
+        // Begin shutdown drain, then let t2's cold start abort as interrupted (`LeaveUnsettled`,
+        // leaving t2's `provider-turn.start` row `running` in `t2`'s lane).
+        engine.begin_shutdown();
+        cold_release_tx.send(()).unwrap();
+
+        // Case 1 (t1): pending `provider-turn.start` + acknowledged native rename in the same lane.
+        dispatch(&engine, message("t1", "c5", "do not start")).await;
+        dispatch(
+            &engine,
+            json!({
+                "type": "thread.metadata.update",
+                "commandId": "c6",
+                "threadId": "t1",
+                "title": "Renamed during drain"
+            }),
+        )
+        .await;
+
+        // Case 2 (t2): running interrupted `provider-turn.start` + acknowledged steer in the same lane.
+        dispatch(
+            &engine,
+            message_with(
+                "t2",
+                "c7",
+                "steer behind interrupted cold start",
+                json!({"type": "start_immediately"}),
+                Some("steer"),
+            ),
+        )
+        .await;
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = settled.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if outbox_statuses(&db, "provider-thread.rename") == ["succeeded"]
+                    && outbox_statuses(&db, "provider-turn.steer") == ["succeeded"]
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("rename behind pending start and steer behind running start both settled");
+
+        engine.shutdown().await;
+
+        assert_eq!(
+            *crate::lock(&provider.native_controls),
+            [json!({"rename": "Renamed during drain"})],
+            "native rename reached t1's live session despite the pending start ahead of it"
+        );
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        let t1_pending: (String, i64) = conn
+            .query_row(
+                "SELECT status, attempt_count FROM effect_outbox
+                 WHERE thread_id = 't1' AND effect_type = 'provider-turn.start'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            t1_pending,
+            ("pending".into(), 0),
+            "t1's post-shutdown start stayed pending with 0 attempts"
+        );
+        let t2_start: String = conn
+            .query_row(
+                "SELECT status FROM effect_outbox
+                 WHERE thread_id = 't2' AND effect_type = 'provider-turn.start'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            t2_start, "running",
+            "t2's interrupted cold start stayed unsettled for restart recovery"
+        );
+
+        let p2 = projection(&engine, "t2").await;
+        assert_eq!(
+            run_statuses(&p2),
+            [
+                ("run:t2:1".into(), "running".into()),
+                ("run:t2:2".into(), "queued".into()),
+            ],
+            "t2's steer fell back durably to a queued follow-up run"
+        );
+    }
+
+    // After restart, both t2's interrupted cold-start prompt and the steer follow-up survive.
+    let (engine, _) = open(&db);
+    let p2 = projection(&engine, "t2").await;
+    assert_eq!(
+        run_statuses(&p2),
+        [
+            ("run:t2:1".into(), "queued".into()),
+            ("run:t2:2".into(), "queued".into()),
+        ]
+    );
+    assert_eq!(p2["runs"][0]["queueHeld"], true);
+}
+
+/// Regression test: if shutdown interrupts a turn start after `deliver_handoffs` recorded a
+/// pending marker and the provider declined native injection (preparing an inline handoff), the
+/// unsent handoff must be restored before returning so resuming the held prompt preserves the
+/// healthy native thread instead of replacing it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_after_declined_injection_restores_the_pending_handoff() {
+    let db = TempDb::new("shutdown-restore-declined-handoff");
+    let original_codex_thread_id;
+    {
+        let (engine, _claude, codex) = open_two_injecting(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(&engine, model_selection_set("c2", "codex")).await;
+        dispatch(&engine, message("t1", "c3", "codex seed context")).await;
+        let p1 = run_to_end(&engine, "t1", "run:t1:1").await;
+        original_codex_thread_id = p1["runs"][0]["providerThreadId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        dispatch(&engine, model_selection_set("c4", "claudeAgent")).await;
+        dispatch(&engine, message("t1", "c5", "claude middle turn")).await;
+        run_to_end(&engine, "t1", "run:t1:2").await;
+
+        dispatch(&engine, model_selection_set("c6", "codex")).await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *crate::lock(&codex.decline_injection_gate) = Some((entered_tx, release_rx));
+        dispatch(&engine, message("t1", "c7", "back on codex")).await;
+
+        timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("inject_history entered after recording pending handoff")
+            .unwrap();
+        // Signal shutdown while inject_history is in flight, then let it decline native injection
+        // so deliver_handoffs returns an inline handoff plan before the pre-send shutdown check.
+        engine.begin_shutdown();
+        release_tx.send(()).unwrap();
+        engine.shutdown().await;
+
+        let p = projection(&engine, "t1").await;
+        assert!(
+            handoff_of(&p, "run:t1:3")["delivery"].is_null(),
+            "unsent inline handoff must have its pending marker restored before shutdown returns: {p}"
+        );
+    }
+
+    let (engine, _claude, codex) = open_two_injecting(&db);
+    let held = projection(&engine, "t1").await;
+    assert_eq!(held["runs"][2]["status"], "queued");
+    assert_eq!(held["runs"][2]["queueHeld"], true);
+
+    dispatch(
+        &engine,
+        json!({"type": "queue.resume", "commandId": "c8", "threadId": "t1"}),
+    )
+    .await;
+    let resumed = run_to_end(&engine, "t1", "run:t1:3").await;
+    assert_eq!(resumed["runs"][2]["status"], "completed");
+    assert_eq!(
+        resumed["runs"][2]["providerThreadId"], original_codex_thread_id,
+        "resuming the held prompt must preserve the original healthy native thread"
+    );
+    let codex_threads: Vec<_> = resumed["providerThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|pt| pt["providerInstanceId"] == "codex")
+        .collect();
+    assert_eq!(
+        codex_threads.len(),
+        1,
+        "no replacement codex provider thread should be created"
+    );
+    assert!(
+        !crate::lock(&codex.injected).is_empty(),
+        "the restored handoff should be delivered on resume"
+    );
+    engine.shutdown().await;
+}
+
+/// Regression test: if `try_start_turn` returns a definitive preparation/provider failure before
+/// shutdown, and shutdown is signalled while `start_turn` is performing its bookkeeping write,
+/// the definitive `failed` state must be preserved instead of leaving the run starting/unsettled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shutdown_during_bookkeeping_preserves_a_definitive_start_failure() {
+    let db = TempDb::new("shutdown-preserve-start-failure");
+    {
+        let (engine, provider) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        provider
+            .fail_ensure_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).start_result_pause =
+            Some((paused_tx, release_rx));
+
+        dispatch(&engine, message("t1", "c2", "hello")).await;
+        timeout(Duration::from_secs(5), paused_rx)
+            .await
+            .expect("try_start_turn returned definitive ensure_thread failure before shutdown")
+            .unwrap();
+
+        engine.begin_shutdown();
+        let shutdown = tokio::spawn(async move {
+            engine.shutdown().await;
+            engine
+        });
+        release_tx.send(()).unwrap();
+        let engine = timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown finishes after recording the failure")
+            .unwrap();
+
+        let p = projection(&engine, "t1").await;
+        assert_eq!(
+            run_statuses(&p),
+            [("run:t1:1".into(), "failed".into())],
+            "definitive failure before shutdown must be preserved"
+        );
+        assert_eq!(
+            outbox_statuses(&db, "provider-turn.start"),
+            ["succeeded"],
+            "settled start row must not be left unsettled"
+        );
+        drop(engine);
+    }
+    let (engine, _) = open(&db);
+    let p = projection(&engine, "t1").await;
+    assert_eq!(
+        run_statuses(&p),
+        [("run:t1:1".into(), "failed".into())],
+        "restart must keep the failed run instead of rewinding it to queued"
+    );
+}
+
 /// Under systemd the stop signal reaches the provider processes too, and they exit while the
 /// server still drains its connections, before [`Engine::shutdown`]. Once shutdown began, that
 /// exit must not end the run: the next start continues it, as after any clean stop. Before

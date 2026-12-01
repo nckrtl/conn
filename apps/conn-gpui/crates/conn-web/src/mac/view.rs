@@ -40,6 +40,8 @@ type ContextMenuCallback = Arc<dyn Fn(ContextMenuEvent) + Send + Sync>;
 type OpenTabCallback = Arc<dyn Fn(crate::NewTabRequest) + Send + Sync>;
 /// The host's new-tab handler, shared by the popup and request handlers.
 pub(crate) type OpenTabSlot = Arc<Mutex<Option<OpenTabCallback>>>;
+/// The origin a view's main frame is held to, shared with the request handler.
+pub(crate) type NavigationOriginSlot = Arc<Mutex<Option<String>>>;
 
 /// Ref-counted CEF `Browser` handle marshaled onto `ThreadId::UI` for CDP dispatch.
 #[derive(Clone)]
@@ -118,6 +120,8 @@ struct Shared {
     on_frame: Mutex<Option<FrameCallback>>,
     on_load_end: Mutex<Option<LoadEndCallback>>,
     on_load_start: Mutex<Option<LoadStartCallback>>,
+    /// The main frame's address changed: a load, or a same-document `pushState` or hash change.
+    on_address_change: Mutex<Option<LoadStartCallback>>,
     /// Makes the script that runs in each new main-frame document at once (`on_document_start`).
     on_document_start: Mutex<Option<DocumentStartCallback>>,
     /// The Laravel Toolbar's response headers (`toolbar_hooks`); shared with the request handler.
@@ -126,6 +130,8 @@ struct Shared {
     on_favicon: Mutex<Option<FaviconCallback>>,
     on_context_menu: Mutex<Option<ContextMenuCallback>>,
     on_open_tab: OpenTabSlot,
+    /// The only origin the main frame may load, for a view held to one (a web panel).
+    navigation_origin: NavigationOriginSlot,
     /// When the last `load_url` was called, and how many paints came since (trace only).
     load_began: Mutex<Option<std::time::Instant>>,
     paints_since_load: AtomicU32,
@@ -332,12 +338,14 @@ impl MacBrowserView {
             on_frame: Mutex::new(None),
             on_load_end: Mutex::new(None),
             on_load_start: Mutex::new(None),
+            on_address_change: Mutex::new(None),
             on_document_start: Mutex::new(None),
             toolbar_response: Arc::new(Mutex::new(None)),
             on_console_message: Mutex::new(None),
             on_favicon: Mutex::new(None),
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
+            navigation_origin: Arc::new(Mutex::new(None)),
             load_began: Mutex::new(None),
             paints_since_load: AtomicU32::new(0),
             load_error: Mutex::new(None),
@@ -370,6 +378,7 @@ impl MacBrowserView {
             super::toolbar_hooks::ToolbarRequestHandler::new(
                 shared.toolbar_response.clone(),
                 shared.on_open_tab.clone(),
+                shared.navigation_origin.clone(),
             ),
             ViewJsDialogHandler::new(shared.clone()),
             ViewDialogHandler::new(shared.clone()),
@@ -572,6 +581,12 @@ impl MacBrowserView {
         }
     }
 
+    pub(crate) fn on_address_change(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.shared.on_address_change.lock() {
+            *slot = Some(Arc::new(callback));
+        }
+    }
+
     pub(crate) fn on_document_start(
         &self,
         callback: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
@@ -609,6 +624,12 @@ impl MacBrowserView {
     ) {
         if let Ok(mut slot) = self.shared.on_open_tab.lock() {
             *slot = Some(Arc::new(callback));
+        }
+    }
+
+    pub(crate) fn set_navigation_origin(&self, origin: Option<String>) {
+        if let Ok(mut slot) = self.shared.navigation_origin.lock() {
+            *slot = origin;
         }
     }
 
@@ -873,6 +894,9 @@ impl MacBrowserView {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_load_end.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.on_address_change.lock() {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_console_message.lock() {
@@ -2015,10 +2039,20 @@ wrap_display_handler! {
             if !frame.is_some_and(|f| f.is_main() == 1) {
                 return;
             }
+            let url = url.map(|u| u.to_string()).unwrap_or_default();
             if let Ok(mut current) = self.shared.url.lock() {
-                *current = url.map(|u| u.to_string()).unwrap_or_default();
+                current.clone_from(&url);
             }
             trace(&format!("address changed {}", self.shared.since_load()));
+            let callback = self
+                .shared
+                .on_address_change
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(callback) = callback {
+                callback(&url);
+            }
             self.shared.notify_frame();
         }
 

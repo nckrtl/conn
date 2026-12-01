@@ -221,11 +221,6 @@ fn draft_workspace_strategy(draft: &DraftThreadState) -> serde_json::Value {
 pub(crate) const PRIMARY_NOT_READY: &str =
     "Conn is still connecting to this server, so it did not open the panel. Try again in a moment.";
 
-/// Why an agent's MCP request did not run on a thread without a project: that thread has no MCP
-/// panel, so Tasks opened instead.
-const NO_PROJECT_MCP: &str =
-    "This thread has no project, so it has no MCP panel. The Tasks panel opened instead.";
-
 /// Why an agent's Files request (`files_reveal`, `files_selection`) did not run on a thread
 /// without a project: that thread has no Files panel to reveal in or read a selection from.
 const NO_PROJECT_FILES: &str = "Files isn't available on threads without a project.";
@@ -1163,7 +1158,11 @@ pub(crate) fn start_frame_log(cx: &mut App) {
 }
 
 /// The right-panel tab an agent's `panel_open` request shows.
-fn agent_panel_tab(panel: conn_contract::AgentPanelKind, addon_id: Option<&str>) -> RightPanelTab {
+fn agent_panel_tab(
+    panel: conn_contract::AgentPanelKind,
+    addon_id: Option<&str>,
+    addons: &[crate::panels::addons::PanelAddon],
+) -> RightPanelTab {
     use conn_contract::AgentPanelKind;
     match panel {
         AgentPanelKind::Browser => RightPanelTab::Browser,
@@ -1174,10 +1173,12 @@ fn agent_panel_tab(panel: conn_contract::AgentPanelKind, addon_id: Option<&str>)
         AgentPanelKind::Terminal => RightPanelTab::Terminal,
         AgentPanelKind::Addon => match addon_id {
             #[cfg(feature = "panel-api")]
-            Some("api") if crate::panels::web_panel::configured_api_panel_url().is_some() => {
+            Some(id) if crate::panels::addons::routes_to_configured_web_api(id, addons) => {
                 RightPanelTab::Api
             }
-            Some(id) if !id.is_empty() => RightPanelTab::Addon(id.to_owned()),
+            Some(id) if !id.is_empty() => {
+                RightPanelTab::Addon(crate::panels::addons::resolve_addon_id(id, addons).to_owned())
+            }
             _ => RightPanelTab::Files,
         },
     }

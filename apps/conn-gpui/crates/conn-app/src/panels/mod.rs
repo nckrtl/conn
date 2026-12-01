@@ -604,30 +604,33 @@ impl RightPanel {
         cx.subscribe_in(
             &panel,
             window,
-            |this, _, event: &declarative_browser::DeclarativeBrowserEvent, window, cx| match event
-            {
-                declarative_browser::DeclarativeBrowserEvent::TitleChanged => {
-                    cx.emit(RightPanelEvent::BrowserTitleChanged);
-                }
-                declarative_browser::DeclarativeBrowserEvent::AddressChanged => {
-                    cx.emit(RightPanelEvent::BrowserAddressChanged);
-                }
-                declarative_browser::DeclarativeBrowserEvent::NavChanged => {
-                    cx.emit(RightPanelEvent::BrowserNavChanged);
-                }
-                declarative_browser::DeclarativeBrowserEvent::OpenTab(request, from) => {
-                    cx.emit(RightPanelEvent::OpenBrowserTab {
-                        url: request.url.clone(),
-                        background: request.background,
-                        from: *from,
-                    });
-                }
-                declarative_browser::DeclarativeBrowserEvent::Annotation(action) => {
-                    cx.emit(RightPanelEvent::Annotation(action.clone()));
-                }
-                #[cfg(feature = "panel-laravel-toolbar")]
-                declarative_browser::DeclarativeBrowserEvent::OpenDatabaseQuery(sql) => {
-                    this.open_database_query(sql.clone(), window, cx);
+            |this, _, event: &declarative_browser::DeclarativeBrowserEvent, window, cx| {
+                #[cfg(not(feature = "panel-laravel-toolbar"))]
+                let _ = (this, window);
+                match event {
+                    declarative_browser::DeclarativeBrowserEvent::TitleChanged => {
+                        cx.emit(RightPanelEvent::BrowserTitleChanged);
+                    }
+                    declarative_browser::DeclarativeBrowserEvent::AddressChanged => {
+                        cx.emit(RightPanelEvent::BrowserAddressChanged);
+                    }
+                    declarative_browser::DeclarativeBrowserEvent::NavChanged => {
+                        cx.emit(RightPanelEvent::BrowserNavChanged);
+                    }
+                    declarative_browser::DeclarativeBrowserEvent::OpenTab(request, from) => {
+                        cx.emit(RightPanelEvent::OpenBrowserTab {
+                            url: request.url.clone(),
+                            background: request.background,
+                            from: *from,
+                        });
+                    }
+                    declarative_browser::DeclarativeBrowserEvent::Annotation(action) => {
+                        cx.emit(RightPanelEvent::Annotation(action.clone()));
+                    }
+                    #[cfg(feature = "panel-laravel-toolbar")]
+                    declarative_browser::DeclarativeBrowserEvent::OpenDatabaseQuery(sql) => {
+                        this.open_database_query(sql.clone(), window, cx);
+                    }
                 }
             },
         )
@@ -1772,13 +1775,11 @@ impl RightPanel {
     /// The shown thread's panel owner, for what waits per thread (the Database query). Set it
     /// before [`Self::set_context`], so a waiting query never lands in another project.
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
-        self.owner = owner.clone();
+        self.owner = owner;
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
-            database.update(cx, |p, _| p.set_owner(owner));
+            database.update(cx, |p, _| p.set_owner(self.owner.clone()));
         }
-        #[cfg(not(feature = "panel-database"))]
-        let _ = owner;
         self.sync_web_panel_contexts(cx);
     }
 

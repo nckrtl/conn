@@ -53,7 +53,10 @@ pub(crate) struct StaticAddonRoot {
 /// Configuration for a [`WebBridge`] instance.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WebBridgeConfig {
-    #[cfg_attr(not(feature = "panel-api"), allow(dead_code))]
+    #[cfg_attr(
+        all(not(feature = "panel-api"), not(test)),
+        expect(dead_code, reason = "Nodes sessions require panel-api")
+    )]
     pub(crate) orbit_panel: bool,
     /// Registered add-on static roots keyed by add-on id.
     pub(crate) static_roots: HashMap<String, StaticAddonRoot>,
@@ -78,7 +81,10 @@ struct RequestsScope {
     held: HashSet<String>,
 }
 
-#[cfg_attr(not(feature = "panel-api"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "panel-api"),
+    expect(dead_code, reason = "Saved-request routes require panel-api")
+)]
 struct RequestsAccess {
     path: PathBuf,
     origin: String,
@@ -92,6 +98,10 @@ struct BridgeState {
     static_roots: HashMap<String, StaticAddonRoot>,
     capabilities: HashSet<String>,
     allowed_origins: HashSet<String>,
+    #[cfg_attr(
+        not(feature = "panel-api"),
+        expect(dead_code, reason = "Saved-request routes require panel-api")
+    )]
     requests: Option<RequestsAccess>,
 }
 

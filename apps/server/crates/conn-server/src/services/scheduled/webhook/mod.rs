@@ -1,17 +1,15 @@
 //! Webhook tasks: a request to `/api/hooks/<task id>/<token>` runs the task with a prompt
 //! filled in from the request. Behaviour follows `apps/server/src/scheduledTasks/` in the T3
 //! server (`webhookRoute.ts`, `ScheduledTaskService.ts`, `webhookTemplate.ts`,
-//! `webhookFilter.ts`, `webhookVerification.ts`, `webhookDedupe.ts`); `README.md` lists where
-//! it differs.
+//! `webhookFilter.ts`, `webhookVerification.ts`, `webhookDedupe.ts`).
 //!
 //! What a delivery holds while it waits: its rendered prompt (at most 120,000 characters) in
 //! one parked task, at most [`MAX_QUEUED_PER_TASK`] per task. The rate windows hold at most
-//! 60 times per task. The delivery log and the replay keys live in SQLite on disk
-//! (`store.rs`), opened per call.
+//! 60 times per task. The delivery log and the replay keys live in `<state-dir>/app.sqlite`
+//! (`store.rs`).
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
 };
 
@@ -24,6 +22,7 @@ use conn_contract::{
 use serde_json::Value;
 
 use super::{ScheduledTasks, TaskError, Trigger, schedule::format_iso};
+use crate::services::secrets::{Claim as SecretClaim, SecretError, SecretRequests};
 
 pub mod filter;
 pub mod store;
@@ -59,8 +58,8 @@ const LEGACY_OUTCOMES: [&str; 6] = [
 ];
 const MINUTE_MS: i64 = 60_000;
 
-/// A webhook task's URL token and signing secret, stored with the task (T3: the
-/// `webhook_token` and `webhook_secret` columns of its row, in clear text).
+/// A webhook task's URL token and signing secret, stored in `scheduled_tasks` (`webhook_token`
+/// in plain text, `webhook_secret` encrypted at rest with `APP_KEY`).
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Credentials {
     pub token: String,
@@ -116,7 +115,7 @@ enum Slot {
 /// The webhook state a service holds in memory: one entry per webhook task, each bounded.
 #[derive(Debug, Default)]
 pub(super) struct State {
-    /// The token and secret of each webhook task, written with the task list.
+    /// The token and secret of each webhook task, mirrored from `app.sqlite`.
     pub(super) credentials: StdMutex<HashMap<String, Credentials>>,
     rate: StdMutex<HashMap<String, RateWindow>>,
     rejected: StdMutex<HashMap<String, RateWindow>>,
@@ -126,6 +125,8 @@ pub(super) struct State {
     queued: StdMutex<HashMap<String, usize>>,
     /// One run at a time per task (`webhookPermit`).
     permits: StdMutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Serializes replay-key claim transactions against SQLite WAL.
+    replay_claim_lock: tokio::sync::Mutex<()>,
     next_reservation: std::sync::atomic::AtomicU64,
 }
 
@@ -387,7 +388,7 @@ pub(super) struct WebhookSave {
     pub schedule: ScheduledTaskSchedule,
     pub credentials: Credentials,
     /// The secretRef this save read, held until the task write; spend it once that lands.
-    pub claim: Option<Box<dyn super::SecretClaim>>,
+    pub claim: Option<SecretClaim>,
 }
 
 /// Decodes and checks an upsert's webhook schedule, before anything is read or spent.
@@ -420,7 +421,7 @@ pub(super) async fn prepare_save(
     request: &super::UpsertInput,
     task_id: &str,
     existing: Option<(&ScheduledTask, Option<&Credentials>)>,
-    secrets: Option<&dyn super::SecretStore>,
+    secrets: Option<&SecretRequests>,
 ) -> Result<WebhookSave, super::Failure> {
     let stored_schedule = existing.and_then(|(task, _)| match &task.schedule {
         ScheduledTaskSchedule::Webhook(webhook) => Some(webhook),
@@ -471,7 +472,7 @@ pub(super) async fn prepare_save(
                 Some(reference) => {
                     let read = match secrets {
                         Some(secrets) => read_held(secrets, reference, &request.project_id).await,
-                        None => Err(crate::secrets::SecretError("ref_unavailable").message()),
+                        None => Err(SecretError("ref_unavailable").message()),
                     };
                     match read {
                         Ok((value, held)) => {
@@ -509,12 +510,12 @@ pub(super) async fn prepare_save(
 
 /// Claims `reference` and reads its value, leaving it in the store.
 async fn read_held(
-    secrets: &dyn super::SecretStore,
+    secrets: &SecretRequests,
     reference: &str,
     project: &str,
-) -> Result<(String, Box<dyn super::SecretClaim>), String> {
-    let claim = secrets.claim(reference).await?;
-    let value = claim.read(project).await?;
+) -> Result<(String, SecretClaim), String> {
+    let claim = secrets.claim(reference).await.map_err(|e| e.message())?;
+    let value = claim.read(project).await.map_err(|e| e.message())?;
     Ok((value, claim))
 }
 
@@ -633,21 +634,6 @@ impl ScheduledTasks {
         &self.inner.hooks
     }
 
-    fn hooks_db(&self) -> PathBuf {
-        self.inner.hooks_db.clone()
-    }
-
-    async fn blocking<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Path) -> store::Result<T> + Send + 'static,
-    ) -> Result<T, String> {
-        let path = self.hooks_db();
-        tokio::task::spawn_blocking(move || work(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
-    }
-
     /// `rotateWebhookToken`: a new URL token; the old URL stops working at once.
     pub async fn rotate_webhook_token(&self, id: &str) -> Result<ScheduledTask, TaskError> {
         let mut tasks = self.inner.tasks.lock().await;
@@ -673,15 +659,20 @@ impl ScheduledTasks {
         task.webhook = Some(endpoint(id, &credentials));
         task.updated_at = format_iso(self.now());
         let rotated = task.clone();
-        lock(&self.hooks().credentials).insert(id.to_owned(), credentials);
+        lock(&self.hooks().credentials).insert(id.to_owned(), credentials.clone());
         if let Err(error) = self
-            .save(&next_tasks, "Could not rotate webhook token.", Some(id))
+            .save_task(
+                &rotated,
+                Some(&credentials),
+                "Could not rotate webhook token.",
+                Some(id),
+            )
             .await
         {
-            let mut credentials = lock(&self.hooks().credentials);
+            let mut stored = lock(&self.hooks().credentials);
             match previous {
-                Some(previous) => credentials.insert(id.to_owned(), previous),
-                None => credentials.remove(id),
+                Some(previous) => stored.insert(id.to_owned(), previous),
+                None => stored.remove(id),
             };
             return Err(error);
         }
@@ -698,9 +689,7 @@ impl ScheduledTasks {
         id: &str,
         accept_any_outcome: bool,
     ) -> Result<Vec<ScheduledTaskWebhookDeliverySummary>, TaskError> {
-        let owned = id.to_owned();
-        let rows = self
-            .blocking(move |db| store::list(db, &owned))
+        let rows = store::list(&self.inner.app, id)
             .await
             .map_err(|_| TaskError::new("Could not list webhook deliveries.", Some(id)))?;
         Ok(rows
@@ -717,9 +706,7 @@ impl ScheduledTasks {
         delivery_id: &str,
         accept_any_outcome: bool,
     ) -> Result<ScheduledTaskWebhookDelivery, TaskError> {
-        let (task, delivery) = (id.to_owned(), delivery_id.to_owned());
-        let row = self
-            .blocking(move |db| store::get(db, &task, &delivery))
+        let row = store::get(&self.inner.app, id, delivery_id)
             .await
             .map_err(|_| TaskError::new("Could not load webhook delivery.", Some(id)))?;
         let Some(row) =
@@ -751,11 +738,7 @@ impl ScheduledTasks {
     /// Drops a deleted task's deliveries, keys and in-memory state.
     pub(super) async fn forget_webhooks(&self, id: &str) {
         self.hooks().forget(id);
-        let owned = id.to_owned();
-        if let Err(error) = self
-            .blocking(move |db| store::delete_task(db, &owned))
-            .await
-        {
+        if let Err(error) = store::delete_task(&self.inner.app, id).await {
             eprintln!("scheduled tasks: could not remove the webhook deliveries of {id}: {error}");
         }
     }
@@ -796,23 +779,17 @@ impl ScheduledTasks {
                 .map(|p| js_prefix(&p, LOG_PROMPT_LIMIT).to_owned()),
             error: details.error,
         };
-        self.blocking(move |db| store::record(db, &row))
+        store::record(&self.inner.app, &row)
             .await
             .map_err(|_| TaskError::new("Could not record webhook delivery.", Some(task_id)))
     }
 
     async fn release_replay(&self, delivery_id: &str) {
-        let owned = delivery_id.to_owned();
-        let _ = self
-            .blocking(move |db| store::release_replay(db, &owned))
-            .await;
+        let _ = store::release_replay(&self.inner.app, delivery_id).await;
     }
 
     async fn mark_delivery_failed(&self, delivery_id: &str, message: &str) {
-        let (owned, message) = (delivery_id.to_owned(), message.to_owned());
-        let _ = self
-            .blocking(move |db| store::mark_failed(db, &owned, &message))
-            .await;
+        let _ = store::mark_failed(&self.inner.app, delivery_id, message).await;
     }
 
     /// `triggerWebhook`: checks a request in T3's order and starts the run. A wrong token
@@ -910,13 +887,9 @@ impl ScheduledTasks {
             return Ok(TriggerResult::RateLimited("rate_limited"));
         }
         let replay_key = dedupe_key(replay_template.as_deref(), &request);
-        let has_key = |key: String| {
-            let task_id = task.id.clone();
-            self.blocking(move |db| store::has_replay_key(db, &task_id, &key, now))
-        };
         let dedupe_error = || TaskError::new("Could not persist webhook dedupe state.", None);
         if schedule.dedupe.is_some()
-            && has_key(replay_key.clone())
+            && store::has_replay_key(&self.inner.app, &task.id, &replay_key, now)
                 .await
                 .map_err(|_| dedupe_error())?
         {
@@ -988,11 +961,16 @@ impl ScheduledTasks {
         };
         // Checked and claimed in one transaction, so two requests with one key run once.
         if !replay_key.is_empty() {
-            let (task_id, key, id) = (task.id.clone(), replay_key.clone(), delivery_id.clone());
-            let claimed = self
-                .blocking(move |db| store::claim_replay_key(db, &task_id, &key, &id, now))
-                .await
-                .map_err(|_| dedupe_error())?;
+            let claimed = store::claim_replay_key(
+                &self.inner.app,
+                &hooks.replay_claim_lock,
+                &task.id,
+                &replay_key,
+                &delivery_id,
+                now,
+            )
+            .await
+            .map_err(|_| dedupe_error())?;
             if !claimed {
                 drop(place);
                 return Ok(TriggerResult::Accepted {

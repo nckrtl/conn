@@ -9,9 +9,7 @@ use std::{
     time::Duration,
 };
 
-use conn_contract::{
-    ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskThreadMode, from_json, to_json,
-};
+use conn_contract::{ScheduledTask, ScheduledTaskRunStatus, ScheduledTaskThreadMode, to_json};
 use conn_engine::BoxFuture;
 use jiff::tz::TimeZone;
 use serde_json::{Value, json};
@@ -22,7 +20,10 @@ use super::{
     ThreadShell, UpsertInput,
     schedule::{format_iso, parse_iso},
 };
-use crate::{clock::TestClock, secrets::SecretRequests};
+use crate::{
+    laravel_app::AppHandle,
+    services::{clock::TestClock, secrets::SecretRequests},
+};
 
 type Launch =
     Box<dyn Fn(LaunchRequest) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
@@ -103,19 +104,32 @@ pub(super) fn shell(project: &str) -> Option<ThreadShell> {
 pub(super) struct Env {
     pub(super) dir: PathBuf,
     pub(super) clock: TestClock,
+    app: tokio::sync::OnceCell<AppHandle>,
 }
 
 impl Env {
     pub(super) fn new(name: &str, now: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "conn-features-{name}-{}-{}",
+            "conn-scheduled-{name}-{}-{}",
             std::process::id(),
             conn_support::uuid_v4()
         ));
         Self {
             dir,
             clock: TestClock::new(ms(now)),
+            app: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub(super) async fn app(&self) -> AppHandle {
+        self.app
+            .get_or_init(|| async {
+                AppHandle::boot_for_paused_test(&self.dir)
+                    .await
+                    .expect("boot app.sqlite")
+            })
+            .await
+            .clone()
     }
 
     pub(super) async fn start(&self, fake: Fake, zone: &str, timer: bool) -> ScheduledTasks {
@@ -129,12 +143,14 @@ impl Env {
         timer: bool,
         secret_requests: Option<SecretRequests>,
     ) -> ScheduledTasks {
+        let app = self.app().await;
         ScheduledTasks::start(Config {
+            app,
             state_dir: self.dir.clone(),
             clock: Arc::new(self.clock.clone()),
             zone: TimeZone::get(zone).expect("zone"),
             runner: Arc::new(fake),
-            secret_requests: secret_requests.map(|s| Arc::new(s) as Arc<dyn super::SecretStore>),
+            secret_requests,
             start_timer: timer,
         })
         .await
@@ -1241,7 +1257,6 @@ async fn a_first_run_never_binds_to_a_recreated_or_moved_task() {
 /// `checks a task's destination thread only when the destination changes`.
 #[tokio::test(start_paused = true)]
 async fn the_destination_thread_is_checked_only_when_it_changes() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new("destination", "2026-07-01T09:00:00.000Z");
     let archived = Arc::new(StdMutex::new(false));
     let flag = archived.clone();
@@ -1264,8 +1279,14 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
         }),
         ..Fake::default()
     };
-    let answered =
-        crate::secrets::tests::answered_reference(&env.dir, "project:test", "s3cret").await;
+    let app = env.app().await;
+    let answered = crate::services::secrets::tests::answered_reference(
+        app,
+        &env.dir,
+        "project:test",
+        "s3cret",
+    )
+    .await;
     let (secrets, reference) = (answered.service.clone(), answered.reference.clone());
     let service = env
         .start_with_secrets(fake, "UTC", false, Some(secrets.clone()))
@@ -1328,9 +1349,9 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
         "a blank secretRef is invalid input"
     );
     // A task write that fails puts the spent reference back.
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    set_fail_writes(&service, true);
     let unwritten = failure(&service, signed("thread:destination", "task:signed")).await;
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    set_fail_writes(&service, false);
     assert_eq!(unwritten, "Could not save schedule task.");
     assert!(unspent().await, "a failed write left the reference usable");
     assert!(tasks(&service).await.is_empty());
@@ -1386,14 +1407,22 @@ fn pause_next_write(service: &ScheduledTasks) -> (oneshot::Receiver<()>, oneshot
     (at_write, go)
 }
 
-fn set_mode(dir: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+fn set_fail_writes(service: &ScheduledTasks, fail: bool) {
+    service
+        .inner
+        .fail_writes
+        .store(fail, std::sync::atomic::Ordering::Release);
 }
 
 /// A service whose store can resolve `thread:destination`, and a one-use reference to
 /// `s3cret` in `project:test`.
-async fn signed_service(name: &str) -> (Env, ScheduledTasks, crate::secrets::tests::Answered) {
+async fn signed_service(
+    name: &str,
+) -> (
+    Env,
+    ScheduledTasks,
+    crate::services::secrets::tests::Answered,
+) {
     let env = Env::new(name, "2026-07-01T09:00:00.000Z");
     let fake = Fake {
         shell: Box::new(|thread| {
@@ -1405,8 +1434,14 @@ async fn signed_service(name: &str) -> (Env, ScheduledTasks, crate::secrets::tes
         }),
         ..Fake::default()
     };
-    let answered =
-        crate::secrets::tests::answered_reference(&env.dir, "project:test", "s3cret").await;
+    let app = env.app().await;
+    let answered = crate::services::secrets::tests::answered_reference(
+        app,
+        &env.dir,
+        "project:test",
+        "s3cret",
+    )
+    .await;
     let service = env
         .start_with_secrets(fake, "UTC", false, Some(answered.service.clone()))
         .await;
@@ -1424,7 +1459,7 @@ fn signed_save(reference: &str, id: &str) -> UpsertInput {
 /// spends the reference, once.
 async fn retry_spends_it_once(
     service: &ScheduledTasks,
-    answered: &crate::secrets::tests::Answered,
+    answered: &crate::services::secrets::tests::Answered,
 ) {
     let unspent = async || {
         answered
@@ -1440,10 +1475,12 @@ async fn retry_spends_it_once(
         .await
         .expect("the retry saves");
     assert!(task.webhook.as_ref().is_some_and(|w| w.has_secret));
-    assert!(
-        std::fs::read_to_string(service.inner.path.clone())
-            .expect("store")
-            .contains("s3cret"),
+    assert_eq!(
+        service
+            .get_credentials(&task.id)
+            .and_then(|c| c.secret)
+            .as_deref(),
+        Some("s3cret"),
         "the retry bound the saved value"
     );
     assert!(!unspent().await, "spent by the retry");
@@ -1464,7 +1501,7 @@ async fn retry_spends_it_once(
 /// consume gets it once, and it never comes back.
 #[tokio::test(start_paused = true)]
 async fn a_second_answer_and_a_consume_wait_for_a_save_of_the_same_reference() {
-    let (env, service, answered) = signed_service("claim-race").await;
+    let (_env, service, answered) = signed_service("claim-race").await;
     let answered = Arc::new(answered);
     let reference = answered.reference.clone();
     let (at_write, go) = pause_next_write(&service);
@@ -1474,7 +1511,7 @@ async fn a_second_answer_and_a_consume_wait_for_a_save_of_the_same_reference() {
         async move { service.upsert(save).await }
     });
     at_write.await.expect("the save reached its write");
-    set_mode(&env.dir, 0o555);
+    set_fail_writes(&service, true);
     let mut again = tokio::spawn({
         let answered = answered.clone();
         async move { answered.answer_again("second").await }
@@ -1494,7 +1531,7 @@ async fn a_second_answer_and_a_consume_wait_for_a_save_of_the_same_reference() {
     );
     go.send(()).expect("release");
     let saved = saving.await.expect("join");
-    set_mode(&env.dir, 0o755);
+    set_fail_writes(&service, false);
     assert_eq!(
         saved.map_err(|e| e.to_string()),
         Err("Could not save schedule task.".to_owned())
@@ -1539,7 +1576,7 @@ async fn a_save_dropped_during_its_write_leaves_the_reference_usable() {
 /// leaves the reference usable, and the retry spends it once.
 #[tokio::test(start_paused = true)]
 async fn a_failed_write_with_a_read_only_store_leaves_the_reference_usable() {
-    let (env, service, answered) = signed_service("claim-read-only").await;
+    let (_env, service, answered) = signed_service("claim-read-only").await;
     let (at_write, go) = pause_next_write(&service);
     let saving = tokio::spawn({
         let service = service.clone();
@@ -1547,12 +1584,10 @@ async fn a_failed_write_with_a_read_only_store_leaves_the_reference_usable() {
         async move { service.upsert(save).await }
     });
     at_write.await.expect("the save reached its write");
-    // Read-only without search: nothing below the state folder can be written, the secret
-    // store included.
-    set_mode(&env.dir, 0o444);
+    set_fail_writes(&service, true);
     go.send(()).expect("release");
     let saved = saving.await.expect("join");
-    set_mode(&env.dir, 0o755);
+    set_fail_writes(&service, false);
     assert_eq!(
         saved.map_err(|e| e.to_string()),
         Err("Could not save schedule task.".to_owned())
@@ -1787,11 +1822,18 @@ async fn the_store_survives_a_restart_and_runs_use_t3_ids() {
         listed[0].last_run_at.as_deref(),
         Some(format_iso(started).as_str())
     );
-    let stored: Value =
-        serde_json::from_slice(&std::fs::read(env.dir.join("scheduled-tasks.json")).expect("file"))
-            .expect("json");
-    let decoded: Vec<ScheduledTask> = from_json(stored["tasks"].clone()).expect("contract rows");
-    assert_eq!(decoded.len(), 1);
+    let stored_count: i64 = env
+        .app()
+        .await
+        .scope(async || -> laravel::Result<i64> {
+            let rows = laravel::db::query!("SELECT COUNT(*) AS count FROM scheduled_tasks")
+                .select()
+                .await?;
+            rows[0].try_get("count")
+        })
+        .await
+        .expect("count rows");
+    assert_eq!(stored_count, 1);
 }
 
 /// Finding 3: a due bound task whose thread holds a queued copy, while the store cannot be
@@ -1799,7 +1841,6 @@ async fn the_store_survives_a_restart_and_runs_use_t3_ids() {
 /// `STALLED_RETRY` (T3's poll interval) instead of looping with a zero wait.
 #[tokio::test(start_paused = true)]
 async fn the_timer_waits_when_a_due_task_cannot_be_saved() {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let env = Env::new("stalled-timer", "2026-07-01T09:00:00.000Z");
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1818,7 +1859,7 @@ async fn the_timer_waits_when_a_due_task_cannot_be_saved() {
         json!({"id": "task:spin", "projectId": "project-spin", "threadId": "thread:spin"}),
     )
     .await;
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    set_fail_writes(&service, true);
     clock_jumps::ready(&service).await;
     clock_jumps::advance(&service, Duration::from_secs(61)).await;
     let at_once = calls.load(Ordering::SeqCst);
@@ -1826,7 +1867,7 @@ async fn the_timer_waits_when_a_due_task_cannot_be_saved() {
         clock_jumps::advance(&service, Duration::from_secs(5)).await;
     }
     let after_a_minute = calls.load(Ordering::SeqCst);
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    set_fail_writes(&service, false);
     assert_eq!(at_once, 1, "one pass while no time passes");
     assert!(
         (12..=14).contains(&after_a_minute),
@@ -1839,7 +1880,6 @@ async fn the_timer_waits_when_a_due_task_cannot_be_saved() {
 /// reports the cause; the timer's log says so once, not on every pass.
 #[tokio::test(start_paused = true)]
 async fn a_failed_scheduled_save_is_logged_once_per_state() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new("stalled-log", "2026-07-01T09:00:00.000Z");
     let service = env.start(Fake::default(), "UTC", false).await;
     upsert(
@@ -1848,12 +1888,12 @@ async fn a_failed_scheduled_save_is_logged_once_per_state() {
                "threadMode": "new_thread"}),
     )
     .await;
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    set_fail_writes(&service, true);
     tokio::time::advance(Duration::from_secs(61)).await;
     let mut log = super::TimerLog::default();
     let first = service.run_due().await;
     let second = service.run_due().await;
-    std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    set_fail_writes(&service, false);
     assert!(first.stalled, "the row is still due");
     assert_eq!(first, second);
     let [failure] = first.failures.as_slice() else {
@@ -1981,7 +2021,7 @@ mod clock_jumps {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::clock::Clock;
+    use crate::services::clock::Clock;
 
     const MIN: u64 = 60;
     const JUMPS: [u64; 3] = [10 * MIN, 2 * 60 * MIN, 3 * 24 * 60 * MIN];
@@ -2273,5 +2313,91 @@ async fn a_symlinked_project_saves_and_runs_the_strategy_of_the_folder_git_sees(
         *launched.lock().unwrap(),
         [json!("root"), json!("worktree")],
         "run"
+    );
+}
+
+/// Legacy `scheduled-tasks.json` (including T3 carry-over via `write_t3_import`) imports once
+/// into `app.sqlite` with `webhook_secret` encrypted at rest, and deleted tasks never resurrect
+/// on restart even while the legacy file remains on disk.
+#[tokio::test(start_paused = true)]
+async fn legacy_json_imports_once_encrypts_secrets_and_never_resurrects_deletes() {
+    let env = Env::new("legacy-json-import", "2026-07-01T09:00:00.000Z");
+    std::fs::create_dir_all(&env.dir).expect("dir");
+    let carried = json!({
+        "id": "scheduled-task:carried-hook",
+        "title": "Carried hook",
+        "prompt": "Handle {{body.event}}",
+        "enabled": true,
+        "schedule": {
+            "type": "webhook",
+            "signature": {"header": "x-sig", "encoding": "hex", "prefix": "sha256="}
+        },
+        "projectId": "project:carried",
+        "threadId": null,
+        "threadMode": "new_thread",
+        "workspaceStrategy": {"type": "root"},
+        "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+        "runtimeMode": "full-access",
+        "interactionMode": "default",
+        "createdBy": "user",
+        "creationSource": "web",
+        "createdAt": "2026-07-01T08:00:00.000Z",
+        "updatedAt": "2026-07-01T08:00:00.000Z",
+        "nextRunAt": null,
+        "lastRunAt": null,
+        "lastRunStatus": "never",
+        "lastRunError": null,
+        "runCount": 0,
+    });
+    let count = super::write_t3_import(
+        &env.dir,
+        vec![(
+            carried,
+            Some(super::webhook::Credentials {
+                token: "legacy-token-123".into(),
+                secret: Some("legacy-signing-secret".into()),
+            }),
+        )],
+    )
+    .expect("write_t3_import");
+    assert_eq!(count, 1);
+
+    let service = env.start(Fake::default(), "UTC", false).await;
+    let listed = tasks(&service).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "scheduled-task:carried-hook");
+    assert!(listed[0].webhook.as_ref().is_some_and(|w| w.has_secret));
+
+    // Secret must be encrypted at rest in `app.sqlite`.
+    let ciphertext: Option<String> = env
+        .app()
+        .await
+        .scope(async || -> laravel::Result<Option<String>> {
+            let rows = laravel::db::query!(
+                "SELECT webhook_secret FROM scheduled_tasks WHERE task_id = 'scheduled-task:carried-hook'"
+            )
+            .select()
+            .await?;
+            rows[0].try_get("webhook_secret")
+        })
+        .await
+        .expect("query ciphertext");
+    assert!(
+        ciphertext
+            .as_deref()
+            .is_some_and(|c| !c.contains("legacy-signing-secret")),
+        "imported secret must be encrypted at rest"
+    );
+
+    // Deleting the task and restarting must NOT resurrect it even though the legacy file stays.
+    service
+        .delete("scheduled-task:carried-hook")
+        .await
+        .expect("delete");
+    assert!(env.dir.join("scheduled-tasks.json").exists());
+    let restarted = env.start(Fake::default(), "UTC", false).await;
+    assert!(
+        tasks(&restarted).await.is_empty(),
+        "deleted task must not resurrect from legacy JSON on restart"
     );
 }

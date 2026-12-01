@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{Delivery, TriggerResult};
-use crate::scheduled::{
+use crate::services::scheduled::{
     Failure, LaunchRequest, ScheduledTasks,
     tests::{Env, Fake, input, ms},
 };
@@ -332,23 +332,39 @@ async fn checks_the_configured_signature_and_keeps_the_secret_write_only() {
             ("rejected_signature".to_owned(), false)
         ]
     );
-    // The secret is stored with the task (0600) and never shown.
+    // The secret is encrypted at rest in `app.sqlite` and never shown in RPC or plaintext SQL.
     let listed = serde_json::to_string(&service.list().await).expect("json");
     assert!(!listed.contains("s3cret"));
-    let file = std::fs::read_to_string(env.dir.join("scheduled-tasks.json")).expect("file");
+    let task_id = task.id.clone();
+    let stored_ciphertext: Option<String> = env
+        .app()
+        .await
+        .scope(async || -> laravel::Result<Option<String>> {
+            let rows = laravel::db::query!(
+                "SELECT webhook_secret FROM scheduled_tasks WHERE task_id = {task_id}"
+            )
+            .select()
+            .await?;
+            rows[0].try_get("webhook_secret")
+        })
+        .await
+        .expect("query webhook_secret");
+    let ciphertext = stored_ciphertext.expect("ciphertext stored");
     assert!(
-        file.contains("s3cret"),
-        "kept for the check, as T3 keeps it in the row"
+        !ciphertext.contains("s3cret"),
+        "webhook_secret must be encrypted at rest in app.sqlite"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(env.dir.join("scheduled-tasks.json"))
-            .expect("metadata")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    // Restarting from app.sqlite decrypts the secret and continues verifying signatures.
+    let restarted = env.start(Fake::default(), "UTC", false).await;
+    let mut signed_again = request(&task);
+    signed_again.headers.push((
+        "x-hub-signature-256".into(),
+        signature("s3cret", &signed_again.body),
+    ));
+    assert!(matches!(
+        trigger(&restarted, signed_again).await,
+        TriggerResult::Accepted { .. }
+    ));
     // This service is not wired to the secret request store yet.
     assert!(
         refused(

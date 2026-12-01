@@ -17,29 +17,45 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        conn_support::time::now_ms() as i64
+        i64::try_from(conn_support::time::now_ms()).unwrap_or(i64::MAX)
     }
 }
 
-/// Deterministic test clock for unit tests.
+/// Wall time that follows tokio's clock: with `tokio::time::pause`, `advance` moves both.
+/// [`TestClock::set`] jumps the wall time, and [`TestClock::advance_ms`] shifts it forward.
 #[cfg(test)]
 #[derive(Clone, Debug)]
-pub struct TestClock(Arc<AtomicI64>);
+pub struct TestClock {
+    base: Arc<AtomicI64>,
+    start: tokio::time::Instant,
+}
 
 #[cfg(test)]
 impl TestClock {
     pub fn new(now_ms: i64) -> Self {
-        Self(Arc::new(AtomicI64::new(now_ms)))
+        Self {
+            base: Arc::new(AtomicI64::new(now_ms)),
+            start: tokio::time::Instant::now(),
+        }
+    }
+
+    pub fn set(&self, now_ms: i64) {
+        let elapsed = self.elapsed_ms();
+        self.base.store(now_ms - elapsed, Ordering::SeqCst);
     }
 
     pub fn advance_ms(&self, delta_ms: i64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+        self.base.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.start.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 }
 
 #[cfg(test)]
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        self.base.load(Ordering::SeqCst) + self.elapsed_ms()
     }
 }

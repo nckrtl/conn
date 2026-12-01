@@ -55,6 +55,32 @@ pub struct AppHandle {
     app: Application,
     db_path: PathBuf,
     key_path: PathBuf,
+    /// Test-only: route DB operations through an unpaused helper runtime so `#[tokio::test(start_paused = true)]`
+    /// tests do not trip SQLx's `acquire_timeout` or Laravel's connection-parking sweep timer.
+    #[cfg(test)]
+    use_test_runtime: bool,
+}
+
+#[cfg(test)]
+fn paused_test_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test DB runtime")
+    });
+    &RUNTIME
+}
+
+#[cfg(test)]
+fn run_on_test_runtime<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| paused_test_runtime().block_on(future))
+            .join()
+            .expect("test DB runtime thread")
+    })
 }
 
 impl AppHandle {
@@ -99,13 +125,41 @@ impl AppHandle {
             app,
             db_path,
             key_path,
+            #[cfg(test)]
+            use_test_runtime: false,
         })
+    }
+
+    /// Boots `AppHandle` on an isolated unpaused runtime for tests that run with
+    /// `#[tokio::test(start_paused = true)]`.
+    #[cfg(test)]
+    pub(crate) async fn boot_for_paused_test(state_dir: &Path) -> Result<Self, LaravelAppError> {
+        let dir = state_dir.to_path_buf();
+        let mut handle =
+            run_on_test_runtime(async move { Self::boot_with_options(&dir, None, None).await })?;
+        handle.use_test_runtime = true;
+        Ok(handle)
     }
 
     /// Runs async work inside the Laravel application context so `laravel::db`, models,
     /// `laravel::crypt`, and `laravel::resolve` work cleanly from RPC methods and background tasks.
+    #[cfg(not(test))]
     pub async fn scope<T>(&self, callback: impl AsyncFnOnce() -> T) -> T {
         self.app.scope(callback).await
+    }
+
+    /// Runs async work inside the Laravel application context so `laravel::db`, models,
+    /// `laravel::crypt`, and `laravel::resolve` work cleanly from RPC methods and background tasks.
+    #[cfg(test)]
+    pub async fn scope<T: Send, Fut, F>(&self, callback: F) -> T
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = T> + Send,
+    {
+        if self.use_test_runtime {
+            return run_on_test_runtime(self.app.scope(async move || callback().await));
+        }
+        self.app.scope(async move || callback().await).await
     }
 
     /// Returns a cloned Axum router for the Laravel application, ready to mount alongside
@@ -131,6 +185,14 @@ impl AppHandle {
 
     /// Gracefully closes the `app.sqlite` database pool during server shutdown.
     pub async fn shutdown(&self) {
+        #[cfg(test)]
+        if self.use_test_runtime {
+            run_on_test_runtime(async {
+                let manager = self.app.resolve::<DatabaseManager>().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await;
+            });
+            return;
+        }
         let manager = self.app.resolve::<DatabaseManager>().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await;
     }
@@ -345,6 +407,9 @@ mod tests {
             "annotation_project_sequences",
             "annotation_tombstones",
             "secret_requests",
+            "scheduled_tasks",
+            "scheduled_task_webhook_deliveries",
+            "scheduled_task_webhook_replay_keys",
         ] {
             let has_table = app
                 .scope(async || {
@@ -378,6 +443,7 @@ mod tests {
             "2026_12_01_000002_create_test_logins_table",
             "2026_12_01_000003_create_annotations_table",
             "2026_12_01_000004_create_secret_requests_table",
+            "2026_12_01_000005_create_scheduled_tasks_tables",
         ] {
             assert!(
                 ran.iter().any(|name| name == expected),

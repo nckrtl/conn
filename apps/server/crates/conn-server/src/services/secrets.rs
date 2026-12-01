@@ -586,32 +586,6 @@ impl SecretsPort for SecretRequests {
     }
 }
 
-impl conn_features::scheduled::SecretClaim for Claim {
-    fn read(&self, project: &str) -> BoxFuture<'_, Result<String, String>> {
-        let project = project.to_owned();
-        Box::pin(async move { Claim::read(self, &project).await.map_err(|e| e.message()) })
-    }
-
-    fn spend(self: Box<Self>) -> BoxFuture<'static, Result<(), String>> {
-        Box::pin(async move { Claim::spend(*self).await.map_err(|e| e.message()) })
-    }
-}
-
-impl conn_features::scheduled::SecretStore for SecretRequests {
-    fn claim(
-        &self,
-        reference: &str,
-    ) -> BoxFuture<'_, Result<Box<dyn conn_features::scheduled::SecretClaim>, String>> {
-        let reference = reference.to_owned();
-        Box::pin(async move {
-            SecretRequests::claim(self, &reference)
-                .await
-                .map(|claim| Box::new(claim) as Box<dyn conn_features::scheduled::SecretClaim>)
-                .map_err(|e| e.message())
-        })
-    }
-}
-
 pub fn turn_item<'a>(projection: &'a Value, id: &str) -> Option<&'a Value> {
     projection
         .get("turnItems")?
@@ -740,7 +714,7 @@ fn sweep_files(dir: &Path, now: i64) -> Result<(), SecretError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use conn_contract::{SecretRequestAnswerInput, ThreadId, from_json};
@@ -860,6 +834,50 @@ mod tests {
                 "reason": "Fixture"
             }]
         }))
+    }
+
+    /// A test-only answered `secretRef` saved in `app.sqlite` for `project`.
+    pub(crate) struct Answered {
+        pub(crate) service: SecretRequests,
+        pub(crate) reference: String,
+        engine: Arc<TestEngine>,
+    }
+
+    impl Answered {
+        pub(crate) async fn answer_again(&self, secret: &str) -> Result<(), SecretError> {
+            self.engine.records.lock().expect("lock")["turnItems"][0]["secretStatus"] =
+                json!("pending");
+            self.service.answer(save_answer(secret)).await
+        }
+    }
+
+    pub(crate) async fn answered_reference(
+        app: AppHandle,
+        dir: &std::path::Path,
+        project: &str,
+        secret: &str,
+    ) -> Answered {
+        let engine = Arc::new(TestEngine {
+            records: pending_projection(project, "secretRef"),
+            fail_record: false,
+        });
+        let service = SecretRequests::new(
+            app,
+            dir,
+            engine.clone(),
+            Arc::new(crate::services::clock::SystemClock),
+        );
+        service.answer(save_answer(secret)).await.expect("answer");
+        let reference = service
+            .saved_ref("thread", "item")
+            .await
+            .expect("saved_ref")
+            .expect("reference");
+        Answered {
+            service,
+            reference,
+            engine,
+        }
     }
 
     fn save_answer(secret: &str) -> SecretRequestAnswerInput {
@@ -1068,7 +1086,7 @@ mod tests {
         let permit = SecretsPort::reserve(&secrets).expect("reserve permit");
         drop(permit);
 
-        // `conn_features::scheduled::SecretStore` bridge reads and spends from `app.sqlite`.
+        // Direct `SecretRequests::claim` reads and spends from `app.sqlite`.
         engine.records.lock().expect("lock")["turnItems"][0]["secretStatus"] = json!("pending");
         secrets
             .answer(save_answer("webhook-signing-key"))
@@ -1079,21 +1097,20 @@ mod tests {
             .await
             .expect("saved_ref")
             .expect("ref present");
-        let store: &dyn conn_features::scheduled::SecretStore = &secrets;
-        let held = store.claim(&webhook_ref).await.expect("bridge claim");
+        let held = secrets.claim(&webhook_ref).await.expect("claim");
         assert_eq!(
-            held.read("proj-a").await.expect("bridge read"),
+            held.read("proj-a").await.expect("read"),
             "webhook-signing-key",
-            "scheduled SecretStore bridge reads decrypted value"
+            "SecretRequests::claim reads decrypted value"
         );
-        held.spend().await.expect("bridge spend");
+        held.spend().await.expect("spend");
         assert_eq!(
             secrets
                 .saved_ref("thread", "item")
                 .await
                 .expect("saved_ref"),
             None,
-            "scheduled SecretStore bridge spends reference"
+            "SecretRequests::claim spends reference"
         );
 
         app.shutdown().await;

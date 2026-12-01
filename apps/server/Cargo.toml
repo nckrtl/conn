@@ -27,11 +27,10 @@ conn-vcs = { path = "crates/conn-vcs" }
 conn-files = { path = "crates/conn-files" }
 conn-terminal = { path = "crates/conn-terminal" }
 conn-support = { path = "crates/conn-support" }
-conn-features = { path = "crates/conn-features" }
 conn-devices = { path = "crates/conn-devices" }
 # Fixed-time scheduled tasks run on the server's local calendar, across daylight saving, as
 # the T3 server's `DateTime.withCurrentZoneLocal`. The system's tz database only: no bundled
-# copy. Cost measured in crates/conn-features/README.md.
+# copy.
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 conn-source-control = { path = "crates/conn-source-control" }
 conn-source-control-core = { path = "crates/conn-source-control-core" }

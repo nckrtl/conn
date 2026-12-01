@@ -1,9 +1,9 @@
 //! Scheduled tasks: the store, the schedule rules, the timer, and runs that start turns
-//! through the engine. Behaviour follows `apps/server/src/scheduledTasks/ScheduledTaskService.ts`;
-//! `README.md` lists where it differs.
+//! through the engine. Behaviour follows `apps/server/src/scheduledTasks/ScheduledTaskService.ts`.
 //!
-//! State lives in `<state-dir>/scheduled-tasks.json`, written whole and atomically after each
-//! change, and in memory as the list of tasks (at most [`MAX_TASKS`]). One task (the timer)
+//! State lives in `<state-dir>/app.sqlite` (`scheduled_tasks`, `scheduled_task_webhook_deliveries`,
+//! `scheduled_task_webhook_replay_keys`) with `webhook_secret` encrypted at rest using `APP_KEY`,
+//! mirrored in memory as the list of tasks (at most [`MAX_TASKS`]). One task (the timer)
 //! sleeps until the earliest next run, or until a change; it never polls.
 
 use std::{
@@ -20,12 +20,17 @@ use conn_contract::{
     ScheduledTaskThreadMode, from_json, to_json,
 };
 use conn_engine::BoxFuture;
+use conn_mcp::{ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort};
 use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 
-use crate::clock::Clock;
+use crate::{
+    laravel_app::AppHandle,
+    models::ScheduledTaskRecord,
+    services::{clock::Clock, secrets::SecretRequests},
+};
 
 mod engine;
 pub mod schedule;
@@ -64,7 +69,7 @@ pub async fn base_ref(project_root: &Path) -> String {
 use schedule::{format_iso, is_missed_fixed_time_run, is_same_schedule, next_run_at, parse_iso};
 
 /// The most tasks one server keeps. The T3 server has no limit; a bound keeps the list, the
-/// file and every subscriber's copy small.
+/// table and every subscriber's copy small.
 pub const MAX_TASKS: usize = 500;
 /// The longest the timer sleeps before it reads the wall clock again, so a clock change or a
 /// host that slept is seen within this time (the T3 server's due hint ages out after the same).
@@ -74,9 +79,10 @@ const MAX_SLEEP: Duration = Duration::from_secs(10 * 60);
 const STALLED_RETRY: Duration = Duration::from_secs(5);
 /// `RUN_OUTCOME_WAIT_MS`: how long a run's outcome is followed after its message went out.
 pub const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Legacy JSON file name (also written by `t3_carry` before `ScheduledTasks::start`).
 const FILE_NAME: &str = "scheduled-tasks.json";
-/// The webhook delivery log and replay keys (`webhook/store.rs`).
-const HOOKS_FILE_NAME: &str = "scheduled-task-webhooks.sqlite";
+/// Marker key in `legacy_imports` preventing re-import after user deletions.
+const LEGACY_IMPORT_SOURCE: &str = "scheduled_tasks";
 
 /// `ScheduledTaskError`, the contract's failure for every scheduled task method.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -278,50 +284,15 @@ pub struct RunOutcome {
     pub thread_id: Option<String>,
 }
 
-/// One held secret reference, claimed until dropped; [`SecretClaim::spend`] deletes it.
-pub trait SecretClaim: Send {
-    fn read(&self, project: &str) -> BoxFuture<'_, Result<String, String>>;
-    fn spend(self: Box<Self>) -> BoxFuture<'static, Result<(), String>>;
-}
-
-/// Secret reference store used by webhook schedules to read and spend signing secrets.
-pub trait SecretStore: Send + Sync + std::fmt::Debug {
-    fn claim(&self, reference: &str) -> BoxFuture<'_, Result<Box<dyn SecretClaim>, String>>;
-}
-
-struct LegacySecretClaim(crate::secrets::Claim);
-
-impl SecretClaim for LegacySecretClaim {
-    fn read(&self, project: &str) -> BoxFuture<'_, Result<String, String>> {
-        let project = project.to_owned();
-        Box::pin(async move { self.0.read(&project).await.map_err(|e| e.message()) })
-    }
-
-    fn spend(self: Box<Self>) -> BoxFuture<'static, Result<(), String>> {
-        Box::pin(async move { self.0.spend().await.map_err(|e| e.message()) })
-    }
-}
-
-impl SecretStore for crate::secrets::SecretRequests {
-    fn claim(&self, reference: &str) -> BoxFuture<'_, Result<Box<dyn SecretClaim>, String>> {
-        let reference = reference.to_owned();
-        Box::pin(async move {
-            self.claim(&reference)
-                .await
-                .map(|claim| Box::new(LegacySecretClaim(claim)) as Box<dyn SecretClaim>)
-                .map_err(|e| e.message())
-        })
-    }
-}
-
 /// The settings a service starts with.
 #[derive(Debug)]
 pub struct Config {
+    pub app: AppHandle,
     pub state_dir: PathBuf,
     pub clock: Arc<dyn Clock>,
     pub zone: TimeZone,
     pub runner: Arc<dyn TaskRunner>,
-    pub secret_requests: Option<Arc<dyn SecretStore>>,
+    pub secret_requests: Option<SecretRequests>,
     /// `false` leaves the timer parked: only `runNow` runs tasks. Tests use it as the T3
     /// server's tests park their scheduler.
     pub start_timer: bool,
@@ -334,12 +305,12 @@ pub struct ScheduledTasks {
 }
 
 struct Inner {
-    path: PathBuf,
+    app: AppHandle,
     clock: Arc<dyn Clock>,
     zone: TimeZone,
     runner: Arc<dyn TaskRunner>,
-    secret_requests: Option<Arc<dyn SecretStore>>,
-    /// The store: every task, in no order. Held across a file write so writes land in order.
+    secret_requests: Option<SecretRequests>,
+    /// The store: every task, in no order. Held across DB writes so writes land in order.
     tasks: Mutex<Vec<ScheduledTask>>,
     /// Tasks with a run between its start and its record (`activeRuns`).
     active: StdMutex<HashSet<String>>,
@@ -354,25 +325,28 @@ struct Inner {
     /// Holds the next store write until the test lets it go.
     #[cfg(test)]
     write_gate: StdMutex<Option<tests::WriteGate>>,
+    /// Fails store writes in tests (simulating a read-only or full disk).
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
     /// Webhook tokens and secrets, rate windows, queue counts and run permits.
     hooks: webhook::State,
-    hooks_db: PathBuf,
 }
 
 impl std::fmt::Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScheduledTasks")
-            .field("path", &self.path)
+            .field("db_path", &self.app.db_path())
             .finish_non_exhaustive()
     }
 }
 
-/// Loads the stored tasks. A file that does not parse moves aside, so the server still starts;
-/// a task that does not decode is dropped with a warning (the T3 server skips such rows).
 /// The stored tasks and the credentials of their webhooks.
 type Loaded = (Vec<ScheduledTask>, HashMap<String, webhook::Credentials>);
 
-fn load(path: &Path) -> Loaded {
+/// Loads a legacy `scheduled-tasks.json` file (including one written by `t3_carry`). A file
+/// that does not parse moves aside, so the server still starts; a task that does not decode
+/// is dropped with a warning.
+fn load_legacy_json(path: &Path) -> Loaded {
     let text = match std::fs::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Default::default(),
@@ -468,15 +442,255 @@ pub fn write_t3_import(
     Ok(count)
 }
 
+fn enum_to_str<T: serde::Serialize>(value: &T) -> String {
+    match to_json(value) {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
+}
+
+async fn upsert_task_in_tx(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    task: &ScheduledTask,
+    credentials: Option<&webhook::Credentials>,
+) -> laravel::Result<()> {
+    let task_id = task.id.clone();
+    let title = task.title.clone();
+    let prompt = task.prompt.clone();
+    let enabled = task.enabled;
+    let schedule_json = to_json(&task.schedule).to_string();
+    let project_id = task.project_id.clone();
+    let thread_id = task.thread_id.clone();
+    let thread_mode = task.thread_mode.as_ref().map(enum_to_str);
+    let workspace_strategy_json = to_json(&task.workspace_strategy).to_string();
+    let model_selection_json = to_json(&task.model_selection).to_string();
+    let runtime_mode = enum_to_str(&task.runtime_mode);
+    let interaction_mode = enum_to_str(&task.interaction_mode);
+    let created_by = enum_to_str(&task.created_by);
+    let creation_source = enum_to_str(&task.creation_source);
+    let created_at = task.created_at.clone();
+    let updated_at = task.updated_at.clone();
+    let next_run_at = task.next_run_at.clone();
+    let last_run_at = task.last_run_at.clone();
+    let last_run_status = enum_to_str(&task.last_run_status);
+    let last_run_error = task.last_run_error.clone();
+    let run_count = task.run_count;
+    let webhook_token = credentials.map(|c| c.token.clone());
+    let webhook_secret = credentials
+        .and_then(|c| c.secret.as_deref())
+        .map(laravel::crypt::encrypt_string)
+        .transpose()?;
+
+    laravel::db::query!(
+        tx,
+        "INSERT INTO scheduled_tasks (
+           task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+           workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+           created_by, creation_source, created_at, updated_at, next_run_at, last_run_at,
+           last_run_status, last_run_error, run_count, webhook_token, webhook_secret)
+         VALUES (
+           {task_id}, {title}, {prompt}, {enabled}, {schedule_json}, {project_id}, {thread_id}, {thread_mode},
+           {workspace_strategy_json}, {model_selection_json}, {runtime_mode}, {interaction_mode},
+           {created_by}, {creation_source}, {created_at}, {updated_at}, {next_run_at}, {last_run_at},
+           {last_run_status}, {last_run_error}, {run_count}, {webhook_token}, {webhook_secret})
+         ON CONFLICT (task_id) DO UPDATE SET
+           title = excluded.title,
+           prompt = excluded.prompt,
+           enabled = excluded.enabled,
+           schedule_json = excluded.schedule_json,
+           project_id = excluded.project_id,
+           thread_id = excluded.thread_id,
+           thread_mode = excluded.thread_mode,
+           workspace_strategy_json = excluded.workspace_strategy_json,
+           model_selection_json = excluded.model_selection_json,
+           runtime_mode = excluded.runtime_mode,
+           interaction_mode = excluded.interaction_mode,
+           created_by = excluded.created_by,
+           creation_source = excluded.creation_source,
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at,
+           next_run_at = excluded.next_run_at,
+           last_run_at = excluded.last_run_at,
+           last_run_status = excluded.last_run_status,
+           last_run_error = excluded.last_run_error,
+           run_count = excluded.run_count,
+           webhook_token = excluded.webhook_token,
+           webhook_secret = excluded.webhook_secret"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+fn decode_record(
+    record: ScheduledTaskRecord,
+) -> Result<(ScheduledTask, Option<webhook::Credentials>), String> {
+    let parse_json = |text: &str, field: &str| -> Result<Value, String> {
+        serde_json::from_str(text).map_err(|e| format!("bad {field}: {e}"))
+    };
+    let schedule: ScheduledTaskSchedule = from_json(parse_json(&record.schedule_json, "schedule")?)
+        .map_err(|e| format!("bad schedule: {e}"))?;
+    let workspace_strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy = from_json(parse_json(
+        &record.workspace_strategy_json,
+        "workspaceStrategy",
+    )?)
+    .map_err(|e| format!("bad workspaceStrategy: {e}"))?;
+    let model_selection: ModelSelection =
+        from_json(parse_json(&record.model_selection_json, "modelSelection")?)
+            .map_err(|e| format!("bad modelSelection: {e}"))?;
+    let thread_mode = record
+        .thread_mode
+        .map(|s| from_json(Value::String(s)).map_err(|e| format!("bad threadMode: {e}")))
+        .transpose()?;
+    let runtime_mode: RuntimeMode = from_json(Value::String(record.runtime_mode))
+        .map_err(|e| format!("bad runtimeMode: {e}"))?;
+    let interaction_mode: ProviderInteractionMode =
+        from_json(Value::String(record.interaction_mode))
+            .map_err(|e| format!("bad interactionMode: {e}"))?;
+    let created_by: OrchestrationV2Actor =
+        from_json(Value::String(record.created_by)).map_err(|e| format!("bad createdBy: {e}"))?;
+    let creation_source: OrchestrationV2CreationSource =
+        from_json(Value::String(record.creation_source))
+            .map_err(|e| format!("bad creationSource: {e}"))?;
+    let last_run_status: ScheduledTaskRunStatus = from_json(Value::String(record.last_run_status))
+        .map_err(|e| format!("bad lastRunStatus: {e}"))?;
+
+    let credentials = if matches!(schedule, ScheduledTaskSchedule::Webhook(_)) {
+        record.webhook_token.map(|token| webhook::Credentials {
+            token,
+            secret: record
+                .webhook_secret
+                .map(laravel::crypt::Encrypted::into_inner),
+        })
+    } else {
+        None
+    };
+    let webhook = credentials
+        .as_ref()
+        .map(|c| webhook::endpoint(&record.task_id, c));
+
+    let task = ScheduledTask {
+        id: record.task_id,
+        title: record.title,
+        prompt: record.prompt,
+        enabled: record.enabled,
+        schedule,
+        project_id: record.project_id,
+        thread_id: record.thread_id,
+        thread_mode,
+        workspace_strategy,
+        model_selection,
+        runtime_mode,
+        interaction_mode,
+        created_by,
+        creation_source,
+        created_at: record.created_at_iso,
+        updated_at: record.updated_at_iso,
+        next_run_at: record.next_run_at,
+        last_run_at: record.last_run_at,
+        last_run_status,
+        last_run_error: record.last_run_error,
+        run_count: record.run_count,
+        webhook,
+        blocked_by_policy: None,
+    };
+    Ok((task, credentials))
+}
+
+async fn import_legacy_json(app: &AppHandle, state_dir: &Path, now_ms: i64) -> Result<(), String> {
+    let already_recorded = app
+        .scope(async || -> laravel::Result<bool> {
+            let source = LEGACY_IMPORT_SOURCE;
+            let rows =
+                laravel::db::query!("SELECT source FROM legacy_imports WHERE source = {source}")
+                    .select()
+                    .await?;
+            Ok(!rows.is_empty())
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if already_recorded {
+        return Ok(());
+    }
+
+    let legacy_path = state_dir.join(FILE_NAME);
+    let (legacy_tasks, legacy_credentials) =
+        tokio::task::spawn_blocking(move || load_legacy_json(&legacy_path))
+            .await
+            .map_err(|e| e.to_string())?;
+
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            for task in &legacy_tasks {
+                let id = task.id.clone();
+                let exists = !laravel::db::query!(
+                    tx,
+                    "SELECT 1 FROM scheduled_tasks WHERE task_id = {id} LIMIT 1"
+                )
+                .select()
+                .await?
+                .is_empty();
+                if !exists {
+                    upsert_task_in_tx(tx, task, legacy_credentials.get(&task.id)).await?;
+                }
+            }
+            let source = LEGACY_IMPORT_SOURCE;
+            laravel::db::query!(
+                tx,
+                "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms) VALUES ({source}, {now_ms})"
+            )
+            .insert()
+            .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+async fn load_from_db(app: &AppHandle) -> Loaded {
+    let records = match app
+        .scope(async || ScheduledTaskRecord::query().get().await)
+        .await
+    {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("scheduled tasks: cannot load from app.sqlite: {error:#}");
+            return Default::default();
+        }
+    };
+    let mut tasks = Vec::with_capacity(records.len().min(MAX_TASKS));
+    let mut credentials = HashMap::new();
+    for record in records {
+        match decode_record(record) {
+            Ok((task, creds)) if tasks.len() < MAX_TASKS => {
+                if let Some(creds) = creds {
+                    credentials.insert(task.id.clone(), creds);
+                }
+                tasks.push(task);
+            }
+            Ok((task, _)) => eprintln!("scheduled tasks: over {MAX_TASKS}; dropped {}", task.id),
+            Err(error) => eprintln!("scheduled tasks: skipped an undecodable task: {error}"),
+        }
+    }
+    (tasks, credentials)
+}
+
 impl ScheduledTasks {
     /// Opens the store and starts the timer on the current runtime. Runs left `running` by a
     /// stopped server are recorded as failed first (`Run was interrupted by a server restart.`).
     pub async fn start(config: Config) -> Self {
-        let path = config.state_dir.join(FILE_NAME);
-        let read_path = path.clone();
-        let (tasks, credentials) = tokio::task::spawn_blocking(move || load(&read_path))
-            .await
-            .unwrap_or_default();
+        let now_ms = config.clock.now_ms();
+        if let Err(error) = import_legacy_json(&config.app, &config.state_dir, now_ms).await {
+            eprintln!("scheduled tasks: legacy JSON import failed: {error}");
+        }
+        if let Err(error) =
+            webhook::store::import_legacy_sqlite(&config.app, &config.state_dir, now_ms).await
+        {
+            eprintln!("scheduled tasks: legacy webhook SQLite import failed: {error}");
+        }
+        let (tasks, credentials) = load_from_db(&config.app).await;
         let hooks = webhook::State::default();
         if let Ok(mut stored) = hooks.credentials.lock() {
             *stored = credentials;
@@ -484,7 +698,7 @@ impl ScheduledTasks {
         let (changes, _) = watch::channel(0);
         let service = Self {
             inner: Arc::new(Inner {
-                path,
+                app: config.app,
                 clock: config.clock,
                 zone: config.zone,
                 runner: config.runner,
@@ -498,8 +712,9 @@ impl ScheduledTasks {
                 timer_pass: watch::channel(0).0,
                 #[cfg(test)]
                 write_gate: StdMutex::new(None),
+                #[cfg(test)]
+                fail_writes: std::sync::atomic::AtomicBool::new(false),
                 hooks,
-                hooks_db: config.state_dir.join(HOOKS_FILE_NAME),
             }),
         };
         service.recover_interrupted_runs().await;
@@ -526,8 +741,6 @@ impl ScheduledTasks {
         self.inner.wake.notify_one();
     }
 
-    /// Writes the tasks and the webhook credentials (0600). The credentials are what the T3
-    /// server keeps in the task's row: the URL token and the signing secret, in clear text.
     /// Sets or clears a task's webhook credentials in memory; returns what was there.
     fn set_credentials(
         &self,
@@ -546,23 +759,17 @@ impl ScheduledTasks {
         }
     }
 
-    /// Writes the store. A failed write is logged with `log`, from the blocking worker.
-    async fn persist(&self, tasks: &[ScheduledTask], log: Option<&str>) -> Result<(), String> {
-        let hooks: serde_json::Map<String, Value> = self
-            .inner
+    fn get_credentials(&self, id: &str) -> Option<webhook::Credentials> {
+        self.inner
             .hooks
             .credentials
             .lock()
-            .map(|c| {
-                c.iter()
-                    .filter(|(id, _)| tasks.iter().any(|t| &t.id == *id))
-                    .filter_map(|(id, c)| Some((id.clone(), serde_json::to_value(c).ok()?)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let body = json!({"version": 1, "tasks": tasks, "webhooks": hooks}).to_string();
-        let path = self.inner.path.clone();
-        let log = log.map(str::to_owned);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    async fn before_write(&self) -> Result<(), String> {
         #[cfg(test)]
         {
             let gate = self
@@ -574,29 +781,92 @@ impl ScheduledTasks {
             if let Some(gate) = gate {
                 gate.hold().await;
             }
+            if self
+                .inner
+                .fail_writes
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("simulated read-only store".to_owned());
+            }
         }
-        tokio::task::spawn_blocking(move || {
-            conn_support::fs::write_private(&path, body.as_bytes()).map_err(|error| {
-                if let Some(message) = log {
-                    eprintln!("scheduled tasks: {message} {error}");
-                }
-                error.to_string()
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        Ok(())
     }
 
-    /// Writes the store, mapping a failure to the task error T3 uses for that write.
-    async fn save(
+    /// Persists one task row to `app.sqlite`. A failed write is logged with `log`.
+    async fn persist_task(
         &self,
-        tasks: &[ScheduledTask],
+        task: &ScheduledTask,
+        credentials: Option<&webhook::Credentials>,
+        log: Option<&str>,
+    ) -> Result<(), String> {
+        if let Err(error) = self.before_write().await {
+            if let Some(message) = log {
+                eprintln!("scheduled tasks: {message} {error}");
+            }
+            return Err(error);
+        }
+        let task = task.clone();
+        let credentials = credentials.cloned();
+        self.inner
+            .app
+            .scope(async || {
+                laravel::db::transaction(async |tx| {
+                    upsert_task_in_tx(tx, &task, credentials.as_ref()).await
+                })
+                .await
+            })
+            .await
+            .map_err(|error| {
+                let text = format!("{error:#}");
+                if let Some(message) = log {
+                    eprintln!("scheduled tasks: {message} {text}");
+                }
+                text
+            })
+    }
+
+    /// Persists one task row, mapping a failure to the task error T3 uses for that write.
+    pub(super) async fn save_task(
+        &self,
+        task: &ScheduledTask,
+        credentials: Option<&webhook::Credentials>,
         message: &str,
         task_id: Option<&str>,
     ) -> Result<(), TaskError> {
-        self.persist(tasks, Some(message))
+        self.persist_task(task, credentials, Some(message))
             .await
             .map_err(|_| TaskError::new(message, task_id))
+    }
+
+    async fn delete_rows(&self, ids: &[String], log: Option<&str>) -> Result<(), String> {
+        if let Err(error) = self.before_write().await {
+            if let Some(message) = log {
+                eprintln!("scheduled tasks: {message} {error}");
+            }
+            return Err(error);
+        }
+        let ids = ids.to_vec();
+        self.inner
+            .app
+            .scope(async || {
+                laravel::db::transaction(async |tx| {
+                    for id in ids {
+                        laravel::db::query!(tx, "DELETE FROM scheduled_tasks WHERE task_id = {id}")
+                            .delete()
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await
+            })
+            .await
+            .map_err(|error| {
+                let text = format!("{error:#}");
+                if let Some(message) = log {
+                    eprintln!("scheduled tasks: {message} {text}");
+                }
+                text
+            })
     }
 
     /// `list`: newest first by creation, then by id, so toggles and runs never reorder.
@@ -635,7 +905,30 @@ impl ScheduledTasks {
     async fn edit_store(&self, edit: impl FnOnce(&mut Vec<ScheduledTask>)) {
         let mut tasks = self.inner.tasks.lock().await;
         edit(&mut tasks);
-        let _ = self.persist(&tasks, None).await;
+        let snapshot = tasks.clone();
+        let creds = self
+            .inner
+            .hooks
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let _ = self
+            .inner
+            .app
+            .scope(async || {
+                laravel::db::transaction(async |tx| {
+                    laravel::db::query!(tx, "DELETE FROM scheduled_tasks")
+                        .delete()
+                        .await?;
+                    for task in &snapshot {
+                        upsert_task_in_tx(tx, task, creds.get(&task.id)).await?;
+                    }
+                    Ok(())
+                })
+                .await
+            })
+            .await;
     }
 
     pub async fn find(&self, id: &str) -> Option<ScheduledTask> {
@@ -749,19 +1042,13 @@ impl ScheduledTasks {
         let (schedule, credentials, claim) = match decoded {
             Requested::Schedule(schedule) => (schedule, None, None),
             Requested::Webhook(webhook_input) => {
-                let stored = self
-                    .inner
-                    .hooks
-                    .credentials
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.get(&id).cloned());
+                let stored = self.get_credentials(&id);
                 let save = webhook::prepare_save(
                     webhook_input,
                     &input,
                     &id,
                     existing.as_ref().map(|e| (e, stored.as_ref())),
-                    self.inner.secret_requests.as_deref(),
+                    self.inner.secret_requests.as_ref(),
                 )
                 .await?;
                 (save.schedule, Some(save.credentials), save.claim)
@@ -825,9 +1112,14 @@ impl ScheduledTasks {
             Some(slot) => *slot = task.clone(),
             None => next_tasks.push(task.clone()),
         }
-        let previous = self.set_credentials(&id, credentials);
+        let previous = self.set_credentials(&id, credentials.clone());
         if let Err(error) = self
-            .save(&next_tasks, "Could not save schedule task.", Some(&id))
+            .save_task(
+                &task,
+                credentials.as_ref(),
+                "Could not save schedule task.",
+                Some(&id),
+            )
             .await
         {
             self.set_credentials(&id, previous);
@@ -929,8 +1221,14 @@ impl ScheduledTasks {
         task.next_run_at = next;
         task.updated_at = format_iso(now);
         let updated = task.clone();
-        self.save(&next_tasks, "Could not update schedule task.", Some(id))
-            .await?;
+        let creds = self.get_credentials(id);
+        self.save_task(
+            &updated,
+            creds.as_ref(),
+            "Could not update schedule task.",
+            Some(id),
+        )
+        .await?;
         *tasks = next_tasks;
         drop(tasks);
         self.notify_changed();
@@ -941,8 +1239,9 @@ impl ScheduledTasks {
     pub async fn delete(&self, id: &str) -> Result<String, TaskError> {
         let mut tasks = self.inner.tasks.lock().await;
         let next_tasks: Vec<ScheduledTask> = tasks.iter().filter(|t| t.id != id).cloned().collect();
-        self.save(&next_tasks, "Could not delete schedule task.", Some(id))
-            .await?;
+        self.delete_rows(&[id.to_owned()], Some("Could not delete schedule task."))
+            .await
+            .map_err(|_| TaskError::new("Could not delete schedule task.", Some(id)))?;
         *tasks = next_tasks;
         drop(tasks);
         self.forget(id);
@@ -962,8 +1261,13 @@ impl ScheduledTasks {
         if removed.is_empty() {
             return Ok(());
         }
-        self.save(&kept, "Could not delete thread's schedule tasks.", None)
-            .await?;
+        let removed_ids: Vec<String> = removed.iter().map(|t| t.id.clone()).collect();
+        self.delete_rows(
+            &removed_ids,
+            Some("Could not delete thread's schedule tasks."),
+        )
+        .await
+        .map_err(|_| TaskError::new("Could not delete thread's schedule tasks.", None))?;
         *tasks = kept;
         drop(tasks);
         for task in &removed {
@@ -1018,7 +1322,13 @@ impl ScheduledTasks {
         slot.next_run_at = self.next_run_after_run(&source, Some(started_iso), now);
         slot.updated_at = format_iso(now);
         slot.run_count = slot.run_count.saturating_add(1);
-        if self.persist(&next_tasks, None).await.is_ok() {
+        let updated = slot.clone();
+        let creds = self.get_credentials(id);
+        if self
+            .persist_task(&updated, creds.as_ref(), None)
+            .await
+            .is_ok()
+        {
             *tasks = next_tasks;
             drop(tasks);
             self.notify_changed();
@@ -1221,10 +1531,12 @@ impl ScheduledTasks {
         task.last_run_at = Some(started_iso.to_owned());
         task.last_run_status = ScheduledTaskRunStatus::Running;
         task.last_run_error = None;
+        let updated = task.clone();
+        let creds = self.get_credentials(id);
         let message = "Could not mark schedule task as running.";
         // The timer logs a scheduled run's failure with its cause, once while it repeats.
         let log = (!matches!(trigger, Trigger::Scheduled)).then_some(message);
-        if let Err(error) = self.persist(&next_tasks, log).await {
+        if let Err(error) = self.persist_task(&updated, creds.as_ref(), log).await {
             return Err(match trigger {
                 Trigger::Manual | Trigger::Webhook => TaskError::new(message, Some(id)),
                 // The timer logs it with its cause, once while it repeats.
@@ -1280,9 +1592,11 @@ impl ScheduledTasks {
             slot.run_count = done.run_count;
             done = slot.clone();
         }
+        let creds = self.get_credentials(&task.id);
         if let Err(error) = self
-            .save(
-                &next_tasks,
+            .save_task(
+                &done,
+                creds.as_ref(),
                 "Could not record schedule task run.",
                 Some(&task.id),
             )
@@ -1316,9 +1630,12 @@ impl ScheduledTasks {
                 return;
             };
             slot.thread_id = Some(thread_id.to_owned());
+            let bound = slot.clone();
+            let creds = self.get_credentials(&task.id);
             if self
-                .save(
-                    &next_tasks,
+                .save_task(
+                    &bound,
+                    creds.as_ref(),
                     "Could not bind a scheduled task to its first thread.",
                     Some(&task.id),
                 )
@@ -1384,7 +1701,13 @@ impl ScheduledTasks {
         };
         slot.last_run_status = ScheduledTaskRunStatus::Failed;
         slot.last_run_error = Some(error);
-        if self.persist(&next_tasks, None).await.is_ok() {
+        let updated = slot.clone();
+        let creds = self.get_credentials(task_id);
+        if self
+            .persist_task(&updated, creds.as_ref(), None)
+            .await
+            .is_ok()
+        {
             *tasks = next_tasks;
             drop(tasks);
             self.notify_changed();
@@ -1411,7 +1734,7 @@ impl ScheduledTasks {
         }
         let next_tasks: Vec<ScheduledTask> =
             tasks.iter().filter(|t| t.id != task_id).cloned().collect();
-        if self.persist(&next_tasks, None).await.is_err() {
+        if self.delete_rows(&[task_id.to_owned()], None).await.is_err() {
             return;
         }
         *tasks = next_tasks;
@@ -1443,7 +1766,13 @@ impl ScheduledTasks {
             slot.last_run_status = ScheduledTaskRunStatus::Failed;
             slot.last_run_error = Some(error.to_owned());
         }
-        if self.persist(&next_tasks, None).await.is_ok() {
+        let updated = slot.clone();
+        let creds = self.get_credentials(&seen.id);
+        if self
+            .persist_task(&updated, creds.as_ref(), None)
+            .await
+            .is_ok()
+        {
             *tasks = next_tasks;
             drop(tasks);
             self.notify_changed();
@@ -1461,6 +1790,7 @@ impl ScheduledTasks {
             return;
         }
         let mut next_tasks = tasks.clone();
+        let mut changed = Vec::new();
         for task in next_tasks
             .iter_mut()
             .filter(|t| t.last_run_status == ScheduledTaskRunStatus::Running)
@@ -1470,10 +1800,24 @@ impl ScheduledTasks {
             task.last_run_error = Some("Run was interrupted by a server restart.".into());
             task.updated_at = format_iso(now);
             task.run_count = task.run_count.saturating_add(1);
+            changed.push((task.clone(), self.get_credentials(&task.id)));
         }
-        let _ = self
-            .persist(&next_tasks, Some("could not reset interrupted runs:"))
-            .await;
+        if let Err(error) = self
+            .inner
+            .app
+            .scope(async || {
+                laravel::db::transaction(async |tx| {
+                    for (task, creds) in &changed {
+                        upsert_task_in_tx(tx, task, creds.as_ref()).await?;
+                    }
+                    Ok(())
+                })
+                .await
+            })
+            .await
+        {
+            eprintln!("scheduled tasks: could not reset interrupted runs: {error:#}");
+        }
         *tasks = next_tasks;
         drop(tasks);
         self.notify_changed();
@@ -1571,6 +1915,56 @@ impl ScheduledTasks {
                 None => self.inner.wake.notified().await,
             }
         }
+    }
+}
+
+impl ScheduledTasksPort for ScheduledTasks {
+    fn list(&self) -> BoxFuture<'_, ScheduledTaskListResult> {
+        Box::pin(async move { ScheduledTasks::list(self).await })
+    }
+
+    fn find(&self, id: &str) -> BoxFuture<'_, Option<ScheduledTask>> {
+        let id = id.to_owned();
+        Box::pin(async move { ScheduledTasks::find(self, &id).await })
+    }
+
+    fn upsert(
+        &self,
+        input: Value,
+    ) -> BoxFuture<'_, Result<ScheduledTask, ScheduledTaskUpsertError>> {
+        Box::pin(async move {
+            let decoded: UpsertInput = serde_json::from_value(input).map_err(|e| {
+                ScheduledTaskUpsertError::Internal(format!("bad scheduled task input: {e}"))
+            })?;
+            ScheduledTasks::upsert(self, decoded)
+                .await
+                .map_err(|error| match error {
+                    Failure::Task(err) => ScheduledTaskUpsertError::Task(err.message),
+                    Failure::Invalid(msg) => ScheduledTaskUpsertError::Invalid(msg),
+                })
+        })
+    }
+
+    fn delete(&self, id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            ScheduledTasks::delete(self, &id)
+                .await
+                .map_err(|e| e.message)
+        })
+    }
+
+    fn run_now(&self, id: &str) -> BoxFuture<'_, Result<ScheduledTaskRunOutcome, String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            ScheduledTasks::run_now(self, &id)
+                .await
+                .map(|outcome| ScheduledTaskRunOutcome {
+                    task: outcome.task,
+                    thread_id: outcome.thread_id,
+                })
+                .map_err(|e| e.message)
+        })
     }
 }
 
@@ -1702,5 +2096,7 @@ impl Drop for Reservation {
     }
 }
 
+#[cfg(test)]
+mod mcp_integration;
 #[cfg(test)]
 mod tests;

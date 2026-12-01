@@ -613,26 +613,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-features"
-version = "0.6.5"
-dependencies = [
- "conn-contract",
- "conn-engine",
- "conn-support",
- "conn-vcs",
- "getrandom 0.4.3",
- "jiff 1.0.3",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "sha2",
- "thiserror",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "conn-files"
 version = "0.6.5"
 dependencies = [
@@ -676,7 +656,6 @@ dependencies = [
  "conn-contract",
  "conn-devices",
  "conn-engine",
- "conn-features",
  "conn-files",
  "conn-preview",
  "conn-provider",
@@ -688,7 +667,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "http",
- "jiff 1.0.3",
  "rusqlite",
  "serde_json",
  "sha2",
@@ -805,7 +783,6 @@ dependencies = [
  "conn-contract",
  "conn-devices",
  "conn-engine",
- "conn-features",
  "conn-files",
  "conn-mcp",
  "conn-preview",

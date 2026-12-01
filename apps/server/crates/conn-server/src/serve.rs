@@ -684,12 +684,15 @@ async fn feature_services(
         Arc::new(crate::services::clock::SystemClock),
     );
     let scheduled_tasks =
-        conn_features::scheduled::ScheduledTasks::start(conn_features::scheduled::Config {
+        crate::services::scheduled::ScheduledTasks::start(crate::services::scheduled::Config {
+            app: laravel_app.clone(),
             state_dir: state_dir.to_owned(),
-            clock: Arc::new(conn_features::clock::SystemClock),
+            clock: Arc::new(crate::services::clock::SystemClock),
             zone: jiff::tz::TimeZone::system(),
-            runner: Arc::new(conn_features::scheduled::EngineRunner::new(engine.clone())),
-            secret_requests: Some(Arc::new(secrets.clone())),
+            runner: Arc::new(crate::services::scheduled::EngineRunner::new(
+                engine.clone(),
+            )),
+            secret_requests: Some(secrets.clone()),
             start_timer: !inert,
         })
         .await;

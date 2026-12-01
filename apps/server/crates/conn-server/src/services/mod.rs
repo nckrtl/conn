@@ -4,5 +4,6 @@
 pub mod annotations;
 pub mod clock;
 pub mod panels;
+pub mod scheduled;
 pub mod secrets;
 pub mod test_logins;

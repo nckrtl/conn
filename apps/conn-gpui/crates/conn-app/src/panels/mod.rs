@@ -2427,9 +2427,18 @@ impl RightPanel {
     /// Forgets a tab the shell closed; a browser tab's Chromium view closes with it.
     pub fn close_surface(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
         self.tabs.close(surface);
+        self.revoke_closed_addon(surface, cx);
         self.drop_browser(surface, cx);
         self.release_closed_file(surface, cx);
         cx.notify();
+    }
+
+    fn revoke_closed_addon(&self, surface: &PanelSurface, cx: &App) {
+        if let PanelSurface::Kind(RightPanelTab::Addon(id)) = surface
+            && let Some(host) = self.addon_hosts.get(id)
+        {
+            host.read(cx).tab_closed();
+        }
     }
 
     pub(crate) fn release_closed_file(&mut self, tab: &PanelSurface, cx: &mut Context<'_, Self>) {
@@ -2446,6 +2455,7 @@ impl RightPanel {
             return;
         }
         if let Some(closed) = self.tabs.close(surface) {
+            self.revoke_closed_addon(surface, cx);
             self.drop_browser(surface, cx);
             self.release_closed_file(surface, cx);
             if let Some(next) = closed.activated {

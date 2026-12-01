@@ -78,6 +78,7 @@ objc2-core-video = { version = "=0.3.2", default-features = false, features = ["
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 conn-state = { workspace = true, features = ["testkit"] }
 conn-ui = { workspace = true, features = ["test-support"] }
 conn-wire.workspace = true

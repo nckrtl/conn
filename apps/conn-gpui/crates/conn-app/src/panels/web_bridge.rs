@@ -53,6 +53,7 @@ pub(crate) struct StaticAddonRoot {
 /// Configuration for a [`WebBridge`] instance.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WebBridgeConfig {
+    #[cfg_attr(not(feature = "panel-api"), allow(dead_code))]
     pub(crate) orbit_panel: bool,
     /// Registered add-on static roots keyed by add-on id.
     pub(crate) static_roots: HashMap<String, StaticAddonRoot>,
@@ -792,7 +793,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                     "OK",
                     Some("application/json"),
                     &cors,
-                    &serde_json::to_vec(&status).expect("serializable status"),
+                    &serde_json::to_vec(&status)
+                        .unwrap_or_else(|_| json_error_body("Failed to serialize status")),
                 ),
                 Err((code, message)) => build_http_response(
                     code,
@@ -1563,6 +1565,16 @@ mod tests {
                         .status(),
                     403
                 );
+                assert_eq!(
+                    client
+                        .get(format!("{url}/status"))
+                        .bearer_auth(bridge.token())
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    403
+                );
                 let r = get(origin)
                     .bearer_auth(bridge.token())
                     .send()
@@ -1595,6 +1607,41 @@ mod tests {
                         .unwrap()["state"],
                     "awaitingBrowser"
                 );
+                let detach = || {
+                    client
+                        .post(format!("{url}/detach"))
+                        .header("Origin", origin)
+                        .bearer_auth(bridge.token())
+                };
+                for invalid in ["", "null", "[]", r#"{"extra":true}"#, "{broken"] {
+                    assert_eq!(detach().body(invalid).send().await.unwrap().status(), 400);
+                }
+                assert_eq!(
+                    detach()
+                        .body(" ".repeat(513))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    413
+                );
+                assert_eq!(
+                    get(origin)
+                        .bearer_auth(bridge.token())
+                        .send()
+                        .await
+                        .unwrap()
+                        .json::<serde_json::Value>()
+                        .await
+                        .unwrap()["state"],
+                    "awaitingBrowser"
+                );
+                let detached = detach().body("{}").send().await.unwrap();
+                assert_eq!(detached.status(), 200);
+                let status = detached.json::<serde_json::Value>().await.unwrap();
+                assert_eq!(status["state"], "detached");
+                assert_eq!(status["reason"], "Detached");
+                assert!(status["selectionId"].is_null());
             });
         }
     }

@@ -49,8 +49,31 @@ pub(super) struct Status {
 #[derive(Default)]
 struct State {
     gesture: Option<Instant>,
+    selection_deadline: Option<Instant>,
     status: Status,
     stop: Option<oneshot::Sender<()>>,
+}
+
+impl State {
+    fn detach(&mut self, reason: &'static str) {
+        self.gesture = None;
+        self.selection_deadline = None;
+        self.stop.take();
+        self.status = Status {
+            reason: Some(reason),
+            ..Status::default()
+        };
+    }
+
+    fn expire_selection(&mut self) {
+        if self.status.state == Phase::AwaitingBrowser
+            && self
+                .selection_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.detach("Selection expired");
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -76,21 +99,21 @@ type ReadFuture = Pin<Box<dyn Future<Output = (Value, Value)> + Send>>;
 
 impl Relay {
     pub(super) fn user_input(&self) {
-        self.0.lock().unwrap().gesture = Some(Instant::now());
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .gesture = Some(Instant::now());
     }
 
     pub(super) fn status(&self) -> Status {
-        self.0.lock().unwrap().status.clone()
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.expire_selection();
+        state.status.clone()
     }
 
     pub(super) fn revoke(&self, reason: &'static str) {
-        let mut state = self.0.lock().unwrap();
-        state.gesture = None;
-        state.stop.take();
-        state.status = Status {
-            reason: Some(reason),
-            ..Status::default()
-        };
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.detach(reason);
     }
 
     pub(super) fn command(
@@ -99,18 +122,14 @@ impl Relay {
         body: &[u8],
         origin: &str,
     ) -> Result<Status, Rejection> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.expire_selection();
         match path {
             "/api/desktop-nodes/detach" => {
                 if serde_json::from_slice::<Value>(body).ok() != Some(json!({})) {
                     return Err((400, "Expected an empty object"));
                 }
-                state.gesture = None;
-                state.stop.take();
-                state.status = Status {
-                    reason: Some("Detached"),
-                    ..Status::default()
-                };
+                state.detach("Detached");
             }
             "/api/desktop-nodes/select" => {
                 let input: Selection =
@@ -123,11 +142,13 @@ impl Relay {
                     return Err((403, "Select a target in the Orbit Panel"));
                 }
                 state.stop.take();
+                state.selection_deadline = None;
                 state.status = Status::default();
                 if (input.project_id, input.instance_id) != (89, 4197) {
                     return Err((400, "Unsupported target"));
                 }
                 let selection = Uuid::new_v4();
+                state.selection_deadline = Some(Instant::now() + PAIRING);
                 state.status = Status {
                     state: Phase::AwaitingBrowser,
                     selection_id: Some(selection),
@@ -155,6 +176,7 @@ impl Relay {
     fn start(&self, state: &mut State, selection: Uuid, browser: Uuid, origin: &str) {
         let (stop, cancelled) = oneshot::channel();
         state.stop = Some(stop);
+        state.selection_deadline = None;
         state.status.state = Phase::Connecting;
         state.status.browser = Some(browser);
         let relay = self.clone();
@@ -174,7 +196,7 @@ impl Relay {
     }
 
     fn update(&self, id: Uuid, f: impl FnOnce(&mut Status)) -> bool {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         if state.status.selection_id != Some(id) {
             return false;
         }
@@ -218,11 +240,28 @@ async fn session(
         false,
         Some(Connector::Rustls(Arc::new(tls))),
     );
-    let (mut socket, _) = tokio::select! {
+    let (socket, _) = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
         result = timeout(Duration::from_secs(15), connect) => result.map_err(|_| "Connection timed out")?.map_err(|_| "Desktop connection failed")?,
     };
+    run_session(relay, selection, browser, stop, socket, |id| {
+        Box::pin(read_nodes(id))
+    })
+    .await
+}
+
+async fn run_session<S>(
+    relay: &Relay,
+    selection: Uuid,
+    browser: Uuid,
+    mut stop: oneshot::Receiver<()>,
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    mut reader: impl FnMut(Uuid) -> ReadFuture,
+) -> Result<(), &'static str>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let mut phase = Phase::Connecting;
     let mut deadline = Instant::now() + PAIRING;
     let mut read: Option<ReadFuture> = None;
@@ -263,12 +302,17 @@ async fn session(
                     }
                     Incoming::Read {id} if phase == Phase::Ready && read.is_none() => {
                         if !relay.update(selection, |s| s.receipt = None) {return Ok(());}
-                        read = Some(Box::pin(read_nodes(id))); None
+                        read = Some(reader(id)); None
                     }
                     _ => return Err("Invalid relay sequence"),
                 }
             }
-            (reply, receipt) = async { read.as_mut().expect("guarded").await }, if read.is_some() => {
+            Some((reply, receipt)) = async {
+                match read.as_mut() {
+                    Some(future) => Some(future.await),
+                    None => None,
+                }
+            }, if read.is_some() => {
                 if Instant::now() >= deadline { return Err("Session expired"); }
                 if !relay.update(selection, |s| s.receipt = Some(receipt)) { return Ok(()); }
                 read = None;
@@ -334,8 +378,8 @@ async fn read_nodes(id: Uuid) -> (Value, Value) {
         && result.error.is_none()
         && !result.truncated
         && let Some(rows) = display_rows(&result.body)
+        && let Ok(payload) = serde_json::to_vec(&(id, &rows))
     {
-        let payload = serde_json::to_vec(&(id, &rows)).expect("serializable display fields");
         let digest = format!("{:x}", Sha256::digest(payload));
         return (
             json!({"type":"result","id":id,"rows":rows}),
@@ -356,6 +400,154 @@ async fn read_nodes(id: Uuid) -> (Value, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestSocket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    async fn test_session(
+        reader: impl FnMut(Uuid) -> ReadFuture + Send + 'static,
+    ) -> (
+        Relay,
+        TestSocket,
+        tokio::task::JoinHandle<Result<(), &'static str>>,
+    ) {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        let (client, server) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let relay = Relay::default();
+        let selection = Uuid::new_v4();
+        let browser = Uuid::new_v4();
+        let (stop, cancelled) = oneshot::channel();
+        {
+            let mut state = relay.0.lock().unwrap();
+            state.status = Status {
+                state: Phase::Connecting,
+                selection_id: Some(selection),
+                browser: Some(browser),
+                ..Status::default()
+            };
+            state.stop = Some(stop);
+        }
+        let task_relay = relay.clone();
+        let task = tokio::spawn(async move {
+            run_session(&task_relay, selection, browser, cancelled, client, reader).await
+        });
+        (relay, server, task)
+    }
+
+    async fn receive(socket: &mut TestSocket) -> Value {
+        serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap()
+    }
+
+    async fn ready(relay: &Relay, socket: &mut TestSocket) {
+        let desktop = Uuid::new_v4();
+        socket
+            .send(Message::text(
+                json!({"type":"hello", "id":desktop}).to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            receive(socket).await,
+            json!({"type":"offer", "browser":relay.status().browser})
+        );
+        assert!(relay.status().state == Phase::Offered);
+        assert_eq!(relay.status().desktop, Some(desktop));
+        socket
+            .send(Message::text(r#"{"type":"ready"}"#))
+            .await
+            .unwrap();
+        socket
+            .send(Message::text(r#"{"type":"ping"}"#))
+            .await
+            .unwrap();
+        assert_eq!(receive(socket).await, json!({"type":"pong"}));
+        assert!(relay.status().state == Phase::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_handshake_read_receipt_and_detach() {
+        let (relay, mut socket, task) = test_session(|id| {
+            Box::pin(async move {
+                (
+                    json!({"type":"result", "id":id, "rows":[]}),
+                    json!({"id":id,"count":0}),
+                )
+            })
+        })
+        .await;
+        ready(&relay, &mut socket).await;
+        let id = Uuid::new_v4();
+        socket
+            .send(Message::text(json!({"type":"read", "id":id}).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(
+            receive(&mut socket).await,
+            json!({"type":"result", "id":id, "rows":[]})
+        );
+        assert_eq!(relay.status().receipt, Some(json!({"id":id, "count":0})));
+        relay
+            .command("/api/desktop-nodes/detach", b"{}", "http://127.0.0.1:12345")
+            .unwrap();
+        assert_eq!(receive(&mut socket).await, json!({"type":"detach"}));
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(relay.status().state == Phase::Detached);
+        assert!(relay.status().receipt.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_revocation_cancels_an_in_flight_read() {
+        let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        let (relay, mut socket, task) = test_session(move |id| {
+            let started = started.clone();
+            Box::pin(async move {
+                started.send(id).unwrap();
+                std::future::pending().await
+            })
+        })
+        .await;
+        ready(&relay, &mut socket).await;
+        let id = Uuid::new_v4();
+        socket
+            .send(Message::text(json!({"type":"read", "id":id}).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(reads.recv().await, Some(id));
+        relay.revoke("Panel closed");
+        assert_eq!(receive(&mut socket).await, json!({"type":"detach"}));
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert!(relay.status().receipt.is_none());
+        assert_eq!(relay.status().reason, Some("Panel closed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_rejects_reads_before_ready_and_expires_without_heartbeat() {
+        for offered in [false, true] {
+            let (relay, mut socket, task) = test_session(|_| panic!("read before pairing")).await;
+            if offered {
+                socket
+                    .send(Message::text(
+                        json!({"type":"hello", "id":Uuid::new_v4()}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(receive(&mut socket).await["type"], "offer");
+            }
+            socket
+                .send(Message::text(
+                    json!({"type":"read", "id":Uuid::new_v4()}).to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(task.await.unwrap(), Err("Invalid relay sequence"));
+            assert!(relay.status().receipt.is_none());
+        }
+        let (relay, mut socket, task) = test_session(|_| panic!("unexpected read")).await;
+        ready(&relay, &mut socket).await;
+        tokio::time::advance(LEASE).await;
+        assert_eq!(task.await.unwrap(), Err("Session expired"));
+    }
 
     #[test]
     fn nodes_relay_selection_consumes_input_and_revocation_invalidates_pending_pair() {
@@ -398,6 +590,79 @@ mod tests {
         ] {
             relay.user_input();
             assert_eq!(relay.command(select, bad, origin).err().unwrap().0, 400);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_browser_expires_in_status_and_pair() {
+        for check_status_first in [true, false] {
+            let relay = Relay::default();
+            relay.user_input();
+            let selected = relay
+                .command(
+                    "/api/desktop-nodes/select",
+                    br#"{"projectId":89,"instanceId":4197}"#,
+                    "http://127.0.0.1:12345",
+                )
+                .unwrap();
+            tokio::time::advance(PAIRING - Duration::from_millis(1)).await;
+            assert!(relay.status().state == Phase::AwaitingBrowser);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            if check_status_first {
+                assert!(relay.status().state == Phase::Detached);
+            }
+            let pair = serde_json::to_vec(&json!({
+                "selectionId": selected.selection_id, "browserId": Uuid::new_v4()
+            }))
+            .unwrap();
+            assert_eq!(
+                relay
+                    .command("/api/desktop-nodes/pair", &pair, "http://127.0.0.1:12345")
+                    .err(),
+                Some((409, "Selection expired or already paired"))
+            );
+            let expired = relay.status();
+            assert!(expired.state == Phase::Detached);
+            assert_eq!(expired.reason, Some("Selection expired"));
+            assert!(expired.selection_id.is_none());
+            assert!(!relay.update(selected.selection_id.unwrap(), |s| s.state = Phase::Ready));
+        }
+    }
+
+    #[test]
+    fn display_rows_enforces_row_and_utf16_field_bounds() {
+        let row = json!({"name":"node", "agent":{"state":"active"}});
+        assert_eq!(
+            display_rows(&json!({"data": vec![row.clone(); 2048]}).to_string())
+                .unwrap()
+                .len(),
+            2048
+        );
+        assert!(display_rows(&json!({"data": vec![row; 2049]}).to_string()).is_none());
+        for field in ["name", "status"] {
+            for (value, valid) in [
+                ("a".repeat(256), true),
+                ("a".repeat(257), false),
+                ("😀".repeat(128), true),
+                ("😀".repeat(129), false),
+                (String::new(), false),
+            ] {
+                let mut row = json!({"name":"node", "status":"active"});
+                row[field] = json!(value);
+                assert_eq!(
+                    display_rows(&json!({"data":[row]}).to_string()).is_some(),
+                    valid
+                );
+            }
+        }
+        for invalid in [
+            "null",
+            "{broken",
+            r#"{"data":{}}"#,
+            r#"{"data":[null]}"#,
+            r#"{"data":[{"name":"node","agent":{"state":""},"status":"active"}]}"#,
+        ] {
+            assert!(display_rows(invalid).is_none());
         }
     }
 

@@ -1849,7 +1849,14 @@ impl ThreadState {
             }
         }
 
-        let changed = interleaved || next_queued != old_queued;
+        let non_queued_before = non_queued.len();
+        if !seen_ids.is_empty() {
+            non_queued.retain(|entry| {
+                !(matches!(entry, TimelineEntry::User { .. }) && seen_ids.contains(entry.id()))
+            });
+        }
+        let changed =
+            interleaved || non_queued.len() != non_queued_before || next_queued != old_queued;
         non_queued.extend(next_queued);
         self.entries = non_queued;
         changed
@@ -2199,6 +2206,66 @@ fn upsert_entry(
     ordinal: Option<i64>,
     ordinals: &HashMap<String, i64>,
 ) -> bool {
+    if let TimelineEntry::QueuedUser {
+        ref id,
+        ref run_id,
+        ref message_id,
+        ..
+    } = entry
+    {
+        let before = entries.len();
+        entries.retain(|e| !(matches!(e, TimelineEntry::User { .. }) && e.id() == id));
+        let mut removed = entries.len() != before;
+        let matching_idx = entries.iter().position(|e| match e {
+            TimelineEntry::QueuedUser {
+                id: eid,
+                run_id: er,
+                message_id: em,
+                ..
+            } => {
+                eid == id
+                    || (!run_id.is_empty() && er == run_id)
+                    || (!message_id.is_empty() && em == message_id)
+            }
+            _ => false,
+        });
+        if let Some(idx) = matching_idx {
+            let mut changed = removed || entries[idx] != entry;
+            entries[idx] = entry;
+            let mut i = idx + 1;
+            while i < entries.len() {
+                let dup = matches!(
+                    &entries[i],
+                    TimelineEntry::QueuedUser {
+                        id: eid,
+                        run_id: er,
+                        message_id: em,
+                        ..
+                    } if eid == entries[idx].id()
+                        || (!er.is_empty() && Some(er.as_str()) == match &entries[idx] {
+                            TimelineEntry::QueuedUser { run_id, .. } => Some(run_id.as_str()),
+                            _ => None,
+                        })
+                        || (!em.is_empty() && Some(em.as_str()) == match &entries[idx] {
+                            TimelineEntry::QueuedUser { message_id, .. } => {
+                                Some(message_id.as_str())
+                            }
+                            _ => None,
+                        })
+                );
+                if dup {
+                    entries.remove(i);
+                    changed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            return changed;
+        }
+        entries.push(entry);
+        removed = true;
+        return removed;
+    }
     if let Some(existing) = entries.iter_mut().find(|e| e.id() == entry.id()) {
         if *existing == entry {
             return false;
@@ -2206,30 +2273,7 @@ fn upsert_entry(
         *existing = entry;
         return true;
     }
-    if let TimelineEntry::QueuedUser {
-        ref run_id,
-        ref message_id,
-        ..
-    } = entry
     {
-        if let Some(existing) = entries.iter_mut().find(|e| match e {
-            TimelineEntry::QueuedUser {
-                run_id: er,
-                message_id: em,
-                ..
-            } => {
-                (!run_id.is_empty() && er == run_id) || (!message_id.is_empty() && em == message_id)
-            }
-            _ => false,
-        }) {
-            if *existing == entry {
-                return false;
-            }
-            *existing = entry;
-            return true;
-        }
-        entries.push(entry);
-    } else {
         // Before the queued rows, and before the first row the server places after it.
         let later = |e: &TimelineEntry| {
             ordinal.is_some_and(|ordinal| ordinals.get(e.id()).is_some_and(|o| *o > ordinal))

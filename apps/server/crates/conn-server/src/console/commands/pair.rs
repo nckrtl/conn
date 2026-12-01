@@ -5,7 +5,7 @@ use laravel::console::{Console, clap};
 
 use crate::{
     auth::{PAIRING_CODE_TTL_MS, PairingRequest},
-    console::{GlobalStateDirArgs, open_auth, resolve_scopes, resolve_ttl},
+    console::{GlobalStateDirArgs, open_auth, parse_scopes_arg, parse_ttl_arg, resolve_scopes},
     home,
 };
 
@@ -16,11 +16,16 @@ pub struct PairCommand {
     #[command(flatten)]
     pub state: GlobalStateDirArgs,
     /// Space- or comma-separated scope list replacing the default scopes.
-    #[arg(long = "scopes")]
+    #[arg(
+        long = "scopes",
+        value_parser = parse_scopes_arg,
+        action = clap::ArgAction::Set,
+        overrides_with = "scopes"
+    )]
     pub scopes: Option<String>,
     /// Pairing credential TTL (e.g. `15m`, `1h`).
-    #[arg(long = "ttl")]
-    pub ttl: Option<String>,
+    #[arg(long = "ttl", value_parser = parse_ttl_arg)]
+    pub ttl: Option<u64>,
     /// Human-readable label for the pairing credential.
     #[arg(long = "label", default_value = "t3 pair")]
     pub label: String,
@@ -31,8 +36,7 @@ impl PairCommand {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let state_dir = self.state.resolve().map_err(laravel::Error::msg)?;
         let scopes = resolve_scopes(&[], self.scopes.as_deref()).map_err(laravel::Error::msg)?;
-        let ttl_ms =
-            resolve_ttl(self.ttl.as_deref(), PAIRING_CODE_TTL_MS).map_err(laravel::Error::msg)?;
+        let ttl_ms = self.ttl.unwrap_or(PAIRING_CODE_TTL_MS);
         let label = self.label;
 
         let (origin, issued) = tokio::task::spawn_blocking(move || {

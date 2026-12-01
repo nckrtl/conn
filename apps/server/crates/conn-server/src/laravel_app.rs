@@ -348,8 +348,39 @@ fn load_or_create_app_key(
         }
     }
     let generated = Encrypter::generate_key(Cipher::Aes256Cbc);
-    conn_support::fs::write_private(&key_path, format!("{generated}\n").as_bytes())?;
-    Ok((generated, key_path))
+    write_new_private_key(&key_path, &generated)
+}
+
+/// Atomically creates `<state-dir>/laravel-app.key` (`0600`) without clobbering a key written by
+/// a concurrent process. If another process created the file first, reads and returns its key.
+fn write_new_private_key(key_path: &Path, generated: &str) -> io::Result<(String, PathBuf)> {
+    use std::io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(key_path) {
+        Ok(mut file) => {
+            file.write_all(format!("{generated}\n").as_bytes())?;
+            file.sync_all()?;
+            Ok((generated.to_owned(), key_path.to_path_buf()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing = fs::read_to_string(key_path)?;
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                Ok((trimmed.to_owned(), key_path.to_path_buf()))
+            } else {
+                conn_support::fs::write_private(key_path, format!("{generated}\n").as_bytes())?;
+                Ok((generated.to_owned(), key_path.to_path_buf()))
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Ensures `<state-dir>/app.sqlite` exists with owner-only `0600` permissions before SQLite
@@ -419,12 +450,39 @@ pub fn build_cli_application(state_dir: &Path) -> Result<Application, LaravelApp
     let mut connection = ConnectionConfig::sqlite(sqlite_options);
     connection.max_connections = 4;
 
-    let env = Env::from_iter([
+    build_cli_app_with_connection(
+        state_dir.to_string_lossy().into_owned(),
+        app_key,
+        connection,
+    )
+}
+
+/// Builds an ephemeral, read-only `laravel::Application` for CLI `--help` / inspection without
+/// touching or creating any files in the state directory.
+pub fn build_cli_application_ephemeral() -> Result<Application, LaravelAppError> {
+    let app_key = std::env::var("APP_KEY")
+        .ok()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| Encrypter::generate_key(Cipher::Aes256Cbc));
+    let sqlite_options = SqliteConnectOptions::new().in_memory(true);
+    let mut connection = ConnectionConfig::sqlite(sqlite_options);
+    connection.max_connections = 1;
+
+    build_cli_app_with_connection(String::new(), app_key, connection)
+}
+
+fn build_cli_app_with_connection(
+    base_path: String,
+    app_key: String,
+    connection: ConnectionConfig,
+) -> Result<Application, LaravelAppError> {
+    let mut pairs = vec![
         ("APP_NAME", "conn-server".to_owned()),
         ("APP_ENV", "production".to_owned()),
         ("APP_DEBUG", "false".to_owned()),
         ("APP_KEY", app_key),
-        ("APP_BASE_PATH", state_dir.to_string_lossy().into_owned()),
+        ("APP_BASE_PATH", base_path),
         ("DB_CONNECTION", "sqlite".to_owned()),
         ("CACHE_STORE", "memory".to_owned()),
         ("SESSION_DRIVER", "memory".to_owned()),
@@ -434,7 +492,14 @@ pub fn build_cli_application(state_dir: &Path) -> Result<Application, LaravelApp
         ("SMS_SENDER", "log".to_owned()),
         ("FEATURE_STORE", "memory".to_owned()),
         ("WORKFLOW_STORE", "memory".to_owned()),
-    ]);
+    ];
+    if let Ok(previous_keys) = std::env::var("APP_PREVIOUS_KEYS")
+        && !previous_keys.trim().is_empty()
+    {
+        pairs.push(("APP_PREVIOUS_KEYS", previous_keys));
+    }
+
+    let env = Env::from_iter(pairs);
 
     let app = Application::configure()
         .replace_env(env)

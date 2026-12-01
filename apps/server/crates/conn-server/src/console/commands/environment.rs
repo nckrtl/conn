@@ -2,7 +2,10 @@
 
 use laravel::console::{Console, clap};
 
-use crate::{auth, console::GlobalStateDirArgs, orbit_link};
+use crate::{
+    console::{GlobalStateDirArgs, parse_access_arg},
+    orbit_link,
+};
 
 /// Manage linked environments.
 #[derive(Debug, clap::Parser)]
@@ -22,7 +25,7 @@ pub enum EnvironmentAction {
         /// Gateway environment id to link with.
         environment_id: String,
         /// Access ceiling for the linked environment.
-        #[arg(long = "access", default_value = "approval-required")]
+        #[arg(long = "access", default_value = "approval-required", value_parser = parse_access_arg)]
         access: String,
         /// Orbit Gateway base URL.
         #[arg(long = "gateway-url", default_value = orbit_link::DEFAULT_GATEWAY_URL)]
@@ -40,11 +43,6 @@ impl EnvironmentCommand {
                 access,
                 gateway_url,
             } => {
-                if !auth::is_mcp_access(&access) {
-                    return Err(laravel::Error::msg(format!(
-                        "--access must be one of read-only, approval-required, auto-accept-edits, auto, full-access, not `{access}`"
-                    )));
-                }
                 match orbit_link::link_from_state_dir(
                     &state_dir,
                     &environment_id,

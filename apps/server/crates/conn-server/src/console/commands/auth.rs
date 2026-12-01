@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::{PAIRING_CODE_TTL_MS, PairingRequest, SESSION_TTL_MS, SessionRequest},
-    console::{GlobalStateDirArgs, open_auth, resolve_scopes, resolve_ttl},
+    console::{
+        GlobalStateDirArgs, open_auth, parse_scope_arg, parse_scopes_arg, parse_ttl_arg,
+        resolve_scopes,
+    },
 };
 
 /// Manage pairing credentials and bearer sessions.
@@ -38,14 +41,19 @@ pub enum PairingAction {
     /// Issue a new pairing credential.
     Create {
         /// Repeatable scope flag replacing the default scopes.
-        #[arg(long = "scope")]
+        #[arg(long = "scope", value_parser = parse_scope_arg)]
         scope: Vec<String>,
         /// Space- or comma-separated scope list replacing the default scopes.
-        #[arg(long = "scopes")]
+        #[arg(
+            long = "scopes",
+            value_parser = parse_scopes_arg,
+            action = clap::ArgAction::Set,
+            overrides_with = "scopes"
+        )]
         scopes: Option<String>,
         /// Pairing credential TTL (e.g. `15m`, `1h`).
-        #[arg(long = "ttl")]
-        ttl: Option<String>,
+        #[arg(long = "ttl", value_parser = parse_ttl_arg)]
+        ttl: Option<u64>,
         /// Human-readable label for the pairing credential.
         #[arg(long = "label")]
         label: Option<String>,
@@ -74,14 +82,19 @@ pub enum SessionAction {
     /// Issue a bearer access session.
     Issue {
         /// Repeatable scope flag replacing the default scopes.
-        #[arg(long = "scope")]
+        #[arg(long = "scope", value_parser = parse_scope_arg)]
         scope: Vec<String>,
         /// Space- or comma-separated scope list replacing the default scopes.
-        #[arg(long = "scopes")]
+        #[arg(
+            long = "scopes",
+            value_parser = parse_scopes_arg,
+            action = clap::ArgAction::Set,
+            overrides_with = "scopes"
+        )]
         scopes: Option<String>,
         /// Session TTL (e.g. `1h`, `30d`).
-        #[arg(long = "ttl")]
-        ttl: Option<String>,
+        #[arg(long = "ttl", value_parser = parse_ttl_arg)]
+        ttl: Option<u64>,
         /// Human-readable client label.
         #[arg(long = "label")]
         label: Option<String>,
@@ -153,7 +166,7 @@ impl AuthCommand {
                     json,
                 } => {
                     let scopes = resolve_scopes(&scope, scopes.as_deref())?;
-                    let ttl_ms = resolve_ttl(ttl.as_deref(), PAIRING_CODE_TTL_MS)?;
+                    let ttl_ms = ttl.unwrap_or(PAIRING_CODE_TTL_MS);
                     let issued = open_auth(&state_dir)?
                         .issue_pairing(PairingRequest {
                             scopes,
@@ -272,7 +285,7 @@ impl AuthCommand {
                     json,
                 } => {
                     let scopes = resolve_scopes(&scope, scopes.as_deref())?;
-                    let ttl_ms = resolve_ttl(ttl.as_deref(), SESSION_TTL_MS)?;
+                    let ttl_ms = ttl.unwrap_or(SESSION_TTL_MS);
                     let issued = open_auth(&state_dir)?
                         .issue_session(SessionRequest {
                             scopes,

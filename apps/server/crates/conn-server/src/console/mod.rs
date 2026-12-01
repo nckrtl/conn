@@ -42,6 +42,30 @@ pub fn register(commands: &mut Commands) {
     commands::register(commands);
 }
 
+pub(crate) fn parse_scope_arg(raw: &str) -> Result<String, String> {
+    auth::parse_scopes(raw)?;
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn parse_scopes_arg(raw: &str) -> Result<String, String> {
+    auth::parse_scopes(raw)?;
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn parse_ttl_arg(raw: &str) -> Result<u64, String> {
+    auth::parse_ttl_ms(raw).ok_or_else(|| format!("invalid --ttl `{raw}`"))
+}
+
+pub(crate) fn parse_access_arg(raw: &str) -> Result<String, String> {
+    if auth::is_mcp_access(raw) {
+        Ok(raw.to_owned())
+    } else {
+        Err(format!(
+            "--access must be one of read-only, approval-required, auto-accept-edits, auto, full-access, not `{raw}`"
+        ))
+    }
+}
+
 pub(crate) fn resolve_scopes(
     repeated_scope: &[String],
     scopes_list: Option<&str>,
@@ -52,13 +76,6 @@ pub(crate) fn resolve_scopes(
     match scopes_list {
         Some(list) => auth::parse_scopes(list),
         None => Ok(STANDARD_SCOPES.iter().map(|s| (*s).to_owned()).collect()),
-    }
-}
-
-pub(crate) fn resolve_ttl(ttl: Option<&str>, default: u64) -> Result<u64, String> {
-    match ttl {
-        Some(ttl) => auth::parse_ttl_ms(ttl).ok_or_else(|| format!("invalid --ttl `{ttl}`")),
-        None => Ok(default),
     }
 }
 
@@ -247,5 +264,64 @@ mod tests {
             "environment link-orbit when links are off should exit 1"
         );
         env_res.assert_error_output_contains("links_off:");
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_exit_2_and_repeated_scopes_use_last_value() {
+        let state = TempDir::new("arg-validation");
+        let app = build_cli_application(&state.0).expect("build cli app");
+        let sd = state.0.display().to_string();
+
+        // Invalid --scope exits 2 (usage error).
+        let bad_scope = app
+            .command(&format!(
+                "auth session issue --state-dir {sd} --scope not-a-valid-scope"
+            ))
+            .await;
+        assert_eq!(
+            bad_scope.exit_code(),
+            2,
+            "invalid --scope must exit 2, got {}",
+            bad_scope.exit_code()
+        );
+
+        // Invalid --ttl exits 2 (usage error).
+        let bad_ttl = app
+            .command(&format!("auth pairing create --state-dir {sd} --ttl bogus"))
+            .await;
+        assert_eq!(
+            bad_ttl.exit_code(),
+            2,
+            "invalid --ttl must exit 2, got {}",
+            bad_ttl.exit_code()
+        );
+
+        // Invalid --access on environment link-orbit exits 2 (usage error).
+        let bad_access = app
+            .command(&format!(
+                "environment link-orbit env-1 --state-dir {sd} --access superuser"
+            ))
+            .await;
+        assert_eq!(
+            bad_access.exit_code(),
+            2,
+            "invalid --access must exit 2, got {}",
+            bad_access.exit_code()
+        );
+
+        // Repeated --scopes uses the last list (last-wins).
+        let repeated = app
+            .command(&format!(
+                "auth session issue --state-dir {sd} --scopes orchestration:read --scopes orchestration:operate --json"
+            ))
+            .await;
+        repeated.assert_successful();
+        let parsed: serde_json::Value =
+            serde_json::from_str(repeated.output().trim()).expect("valid session json");
+        assert_eq!(
+            parsed["scopes"],
+            serde_json::json!(["orchestration:operate"]),
+            "repeated --scopes must use the last list"
+        );
     }
 }

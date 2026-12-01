@@ -62,6 +62,8 @@ pub struct HttpRequest {
     pub timeout: Duration,
     pub max_response_bytes: usize,
     pub link_local: LinkLocal,
+    /// When true, bypasses `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` via `reqwest::ClientBuilder::no_proxy`.
+    pub no_proxy: bool,
 }
 
 impl HttpRequest {
@@ -74,6 +76,7 @@ impl HttpRequest {
             timeout: DEFAULT_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             link_local: LinkLocal::Allow,
+            no_proxy: false,
         }
     }
 
@@ -110,6 +113,11 @@ impl HttpRequest {
 
     pub fn link_local(mut self, link_local: LinkLocal) -> Self {
         self.link_local = link_local;
+        self
+    }
+
+    pub fn no_proxy(mut self) -> Self {
+        self.no_proxy = true;
         self
     }
 }
@@ -190,6 +198,24 @@ pub fn default_client() -> &'static Client {
     &CLIENT
 }
 
+/// Shared pooled client with `Policy::none()`, no transport retries, OS CA trust, and proxies
+/// disabled (`no_proxy()`) so peer traffic over loopback/Tailscale/WireGuard cannot leak pairing
+/// codes or bearer tokens to `HTTP_PROXY`/`ALL_PROXY`.
+pub fn no_proxy_client() -> &'static Client {
+    static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+        ensure_crypto_provider();
+        Client::new()
+            .connect_timeout(Duration::ZERO)
+            .configure_transport(|transport| {
+                transport
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .no_proxy()
+            })
+    });
+    &CLIENT
+}
+
 /// Shared pooled client that also refuses DNS answers in link-local ranges (`169.254.0.0/16`,
 /// `fe80::/10`) and bypasses environment proxies so SSRF protection cannot be bypassed.
 pub fn no_link_local_client() -> &'static Client {
@@ -238,12 +264,13 @@ fn ensure_crypto_provider() {
     }
 }
 
-/// Sends `request` using the appropriate pooled client (`default_client` or
-/// `no_link_local_client` depending on `request.link_local`).
+/// Sends `request` using the appropriate pooled client (`default_client`, `no_proxy_client`, or
+/// `no_link_local_client` depending on `request.link_local` and `request.no_proxy`).
 pub async fn send(request: HttpRequest) -> Result<HttpResponse, HttpError> {
-    let client = match request.link_local {
-        LinkLocal::Allow => default_client(),
-        LinkLocal::Refuse => no_link_local_client(),
+    let client = match (request.link_local, request.no_proxy) {
+        (LinkLocal::Refuse, _) => no_link_local_client(),
+        (LinkLocal::Allow, true) => no_proxy_client(),
+        (LinkLocal::Allow, false) => default_client(),
     };
     send_with_client(client, request).await
 }
@@ -323,17 +350,24 @@ async fn send_with_client_logged(
         pending = pending.body(body, ct);
     }
 
-    // When `CONN_NETWORK_LOG` is set (canary / sealed cargo-runner) and the target is outside
-    // loopback, block the real transport inside `configure_transport` rather than pre-flight:
-    // `laravel::http::client::fake()` intercepts before transport construction, so faked tests
-    // still pass while any real outbound dial is refused and recorded without hitting the wire.
+    // When `CONN_NETWORK_LOG` is set (canary / sealed cargo-runner):
+    // - Loopback targets disable proxies (`no_proxy()`) so `HTTP_PROXY`/`ALL_PROXY` cannot
+    //   divert a loopback request outside loopback and bypass `CONN_NETWORK_LOG`.
+    // - Non-loopback targets block the real transport inside `configure_transport` rather than
+    //   pre-flight: `laravel::http::client::fake()` intercepts before transport construction, so
+    //   faked tests still pass while any real outbound dial is refused and recorded without
+    //   hitting the wire.
     let network_blocked = Arc::new(AtomicBool::new(false));
-    if network_log.is_some() && !is_loopback_host(&target.host) {
-        let flag = Arc::clone(&network_blocked);
-        pending = pending.configure_transport(move |builder| {
-            flag.store(true, Ordering::Release);
-            builder.user_agent("\n")
-        });
+    if network_log.is_some() {
+        if is_loopback_host(&target.host) {
+            pending = pending.configure_transport(|builder| builder.no_proxy());
+        } else {
+            let flag = Arc::clone(&network_blocked);
+            pending = pending.configure_transport(move |builder| {
+                flag.store(true, Ordering::Release);
+                builder.user_agent("\n")
+            });
+        }
     }
 
     let host = target.host.clone();
@@ -692,5 +726,183 @@ mod tests {
             client_with_certs_only(b"not a cert", Duration::from_secs(2)).is_err(),
             "invalid CA bundle must be rejected"
         );
+    }
+
+    async fn serve_counting(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::AcqRel);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, hits)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sealed_loopback_requests_ignore_configured_proxies() {
+        let (target_base, target_hits) = serve_counting("direct-ok").await;
+        let (proxy_base, proxy_hits) = serve_counting("via-proxy").await;
+        let proxy = reqwest::Proxy::all(&proxy_base).expect("build proxy");
+        let proxied_client = Client::new()
+            .connect_timeout(Duration::ZERO)
+            .configure_transport(move |transport| {
+                transport
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .proxy(proxy.clone())
+            });
+
+        // Unsealed request through a proxied client reaches the proxy.
+        let via_proxy = send_with_client_logged(
+            &proxied_client,
+            HttpRequest::new(Method::GET, format!("{target_base}/unsealed")),
+            None,
+        )
+        .await
+        .expect("unsealed proxied request");
+        assert_eq!(
+            via_proxy.text(),
+            "via-proxy",
+            "unsealed proxied client must route through configured proxy"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::Acquire),
+            1,
+            "proxy should receive the unsealed request"
+        );
+
+        // Sealed loopback request (`CONN_NETWORK_LOG` active) applies `.no_proxy()` so an HTTP
+        // proxy cannot divert loopback traffic outside loopback and bypass `CONN_NETWORK_LOG`.
+        let dir =
+            std::env::temp_dir().join(format!("conn-http-proxy-seal-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let log = dir.join("network.log");
+        let sealed = send_with_client_logged(
+            &proxied_client,
+            HttpRequest::new(Method::GET, format!("{target_base}/sealed")),
+            Some(log.into()),
+        )
+        .await
+        .expect("sealed loopback request");
+        assert_eq!(
+            sealed.text(),
+            "direct-ok",
+            "sealed loopback request must connect directly instead of via proxy"
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::Acquire),
+            1,
+            "sealed loopback request must not touch proxy"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::Acquire),
+            1,
+            "sealed loopback request must hit target directly"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_and_sealed_loopback_clients_ignore_proxy_env_vars() {
+        let (target_base, target_hits) = serve_counting("direct-ok").await;
+        let (proxy_base, proxy_hits) = serve_counting("via-proxy").await;
+        let exe = std::env::current_exe().expect("current test executable");
+
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "services::http_client::tests::proxy_env_child_helper",
+            "--nocapture",
+        ])
+        .env("CONN_PROXY_ENV_CHILD", "1")
+        .env("CONN_PROXY_TEST_TARGET", &target_base)
+        .env("HTTP_PROXY", &proxy_base)
+        .env("http_proxy", &proxy_base)
+        .env("ALL_PROXY", &proxy_base)
+        .env("all_proxy", &proxy_base)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "");
+
+        let output = cmd.output().await.expect("run proxy env child test");
+        assert!(
+            output.status.success(),
+            "proxy env child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            proxy_hits.load(Ordering::Acquire),
+            1,
+            "only the unsealed default client probe should hit HTTP_PROXY, never peer or sealed loopback requests"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::Acquire),
+            2,
+            "both peer no_proxy and sealed loopback requests must hit target directly"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn proxy_env_child_helper() {
+        if std::env::var_os("CONN_PROXY_ENV_CHILD").is_none() {
+            return;
+        }
+        let target_base = std::env::var("CONN_PROXY_TEST_TARGET").expect("target url");
+
+        // Control: unsealed `default_client()` picks up `HTTP_PROXY` from the environment.
+        let control = send_with_client_logged(
+            default_client(),
+            HttpRequest::new(Method::GET, format!("{target_base}/control")),
+            None,
+        )
+        .await
+        .expect("control request via proxy");
+        assert_eq!(
+            control.text(),
+            "via-proxy",
+            "control request proves HTTP_PROXY is active in the child environment"
+        );
+
+        // Peer traffic (`HttpRequest::no_proxy()` -> `no_proxy_client()`) must bypass HTTP_PROXY.
+        let peer = send(HttpRequest::new(Method::GET, format!("{target_base}/peer")).no_proxy())
+            .await
+            .expect("peer no_proxy request");
+        assert_eq!(
+            peer.text(),
+            "direct-ok",
+            "peer no_proxy client must ignore HTTP_PROXY/ALL_PROXY"
+        );
+
+        // Sealed loopback (`CONN_NETWORK_LOG` set) on `default_client()` must also bypass HTTP_PROXY.
+        let dir = std::env::temp_dir().join(format!(
+            "conn-http-proxy-env-child-{}",
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let log = dir.join("network.log");
+        let sealed = send_with_client_logged(
+            default_client(),
+            HttpRequest::new(Method::GET, format!("{target_base}/sealed-loopback")),
+            Some(log.into()),
+        )
+        .await
+        .expect("sealed loopback request");
+        assert_eq!(
+            sealed.text(),
+            "direct-ok",
+            "sealed loopback request must ignore HTTP_PROXY/ALL_PROXY"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }

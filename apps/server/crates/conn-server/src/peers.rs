@@ -261,6 +261,12 @@ fn random_b64(len: usize) -> String {
     base64::url_encode(&bytes)
 }
 
+/// Sends a peer HTTP request with proxies disabled (`no_proxy()`) so plain HTTP pairing codes
+/// and bearer tokens on loopback/Tailscale/WireGuard can never leak to `HTTP_PROXY`/`ALL_PROXY`.
+async fn send_peer(request: HttpRequest) -> Result<HttpResponse, HttpError> {
+    http_client::send(request.no_proxy()).await
+}
+
 /// The body of an MCP answer: JSON, or one server-sent event carrying JSON.
 fn response_json(response: &HttpResponse) -> String {
     let text = response.text();
@@ -364,9 +370,7 @@ impl PeerLinks {
         let timeout = probe_timeout(origin);
         let url = format!("{origin}/.well-known/t3/environment");
         let once = || async {
-            match http_client::send(HttpRequest::new(Method::GET, url.clone()).timeout(timeout))
-                .await
-            {
+            match send_peer(HttpRequest::new(Method::GET, url.clone()).timeout(timeout)).await {
                 Ok(response) => descriptor_of(&response).ok_or(Probed::NotT3),
                 Err(error) => Err(Probed::Http(error)),
             }
@@ -568,7 +572,7 @@ impl PeerLinks {
                 .body(body.to_string().into_bytes())
                 .timeout(Duration::from_secs(30))
         };
-        let registered = http_client::send(post_json(
+        let registered = send_peer(post_json(
             "/oauth/mcp/register",
             json!({
                 "client_name": client_name,
@@ -603,7 +607,7 @@ impl PeerLinks {
         let challenge = base64::url_encode(&conn_support::hmac::sha256(verifier.as_bytes()));
         let state = random_b64(16);
         let resource = format!("{origin}/mcp");
-        let decided = http_client::send(post_json(
+        let decided = send_peer(post_json(
             "/oauth/mcp/decision",
             json!({
                 "authorization": {
@@ -664,7 +668,7 @@ impl PeerLinks {
             .append_pair("code_verifier", &verifier)
             .append_pair("resource", &resource)
             .finish();
-        let token = http_client::send(
+        let token = send_peer(
             HttpRequest::new(Method::POST, format!("{origin}/oauth/mcp/token"))
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(form.into_bytes())
@@ -1006,7 +1010,7 @@ impl PeerLinks {
     ) -> Result<String, PeerFailure> {
         let timeout = probe_timeout(url);
         let open = async {
-            let initialized = http_client::send(
+            let initialized = send_peer(
                 Self::mcp_request(
                     url,
                     token,
@@ -1040,7 +1044,7 @@ impl PeerLinks {
                     )
                 });
             };
-            let _ = http_client::send(
+            let _ = send_peer(
                 Self::mcp_request(
                     url,
                     token,
@@ -1141,7 +1145,7 @@ impl PeerLinks {
             let mut headers = headers.clone();
             headers.push(("mcp-session-id", session));
             headers.push(("mcp-protocol-version", PROTOCOL_VERSION.to_owned()));
-            http_client::send(
+            send_peer(
                 Self::mcp_request(&resolved.url, &resolved.token, &body, &headers)
                     .timeout(CALL_TIMEOUT),
             )
@@ -1351,7 +1355,7 @@ const MIN_SELF_EXTEND_VERSION: (u64, u64, u64) = (0, 5, 1);
 /// Extends the link's session at `url` to `until-revoked`, after the `/health` gate. Returns
 /// the new end the peer reports.
 async fn extend_at(url: &str, token: &str) -> Result<u64, String> {
-    let health = http_client::send(
+    let health = send_peer(
         HttpRequest::new(Method::GET, format!("{url}/health")).timeout(LIST_PROBE_TIMEOUT),
     )
     .await
@@ -1373,7 +1377,7 @@ async fn extend_at(url: &str, token: &str) -> Result<u64, String> {
             health["server"], health["version"]
         ));
     }
-    let reply = http_client::send(
+    let reply = send_peer(
         HttpRequest::new(Method::POST, format!("{url}/api/auth/clients/extend"))
             .header("content-type", "application/json")
             .secret_header("authorization", "Bearer ", Secret::new(token))

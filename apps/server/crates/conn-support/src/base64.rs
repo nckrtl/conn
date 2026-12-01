@@ -2,9 +2,27 @@
 //! without padding, as in signed URL tokens.
 
 use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _, alphabet,
+    engine::{
+        DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig,
+        general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    },
 };
+
+const STANDARD_DECODE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+
+const URL_SAFE_DECODE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+);
 
 /// Standard base64 with `=` padding.
 pub fn encode(bytes: &[u8]) -> String {
@@ -17,18 +35,18 @@ pub fn url_encode(bytes: &[u8]) -> String {
 }
 
 /// Standard base64 with padding; `None` when the length is not a multiple of 4 or a character
-/// is outside the alphabet.
+/// is outside the alphabet. Allows nonzero trailing bits for legacy wire parity.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
-    STANDARD.decode(text).ok()
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    STANDARD_DECODE.decode(text).ok()
 }
 
-/// Base64url, with or without padding; `None` for a character outside the alphabet or an
-/// impossible length.
+/// Base64url, with or without trailing `=` padding (including partial or excess trailing `=`);
+/// `None` for a character outside the alphabet or an impossible length.
 pub fn url_decode(text: &str) -> Option<Vec<u8>> {
-    URL_SAFE_NO_PAD
-        .decode(text)
-        .or_else(|_| URL_SAFE.decode(text))
-        .ok()
+    URL_SAFE_DECODE.decode(text.trim_end_matches('=')).ok()
 }
 
 #[cfg(test)]
@@ -77,5 +95,58 @@ mod tests {
         );
         assert_eq!(url_decode("+/8"), None, "standard symbols");
         assert_eq!(url_decode("a"), None, "impossible length");
+    }
+
+    #[test]
+    fn decode_allows_nonzero_trailing_bits_and_keeps_length_checks() {
+        assert_eq!(
+            decode("Zh=="),
+            Some(b"f".to_vec()),
+            "nonzero trailing bits must decode for legacy wire parity"
+        );
+        assert_eq!(
+            decode("Zm9="),
+            Some(b"fo".to_vec()),
+            "nonzero trailing bits in 3-char block must decode"
+        );
+        assert_eq!(decode("Zg="), None, "length not multiple of 4");
+        assert_eq!(decode("Zg==="), None, "excess padding breaks multiple of 4");
+        assert_eq!(decode("Z==="), None, "impossible data length");
+        assert_eq!(decode("Zg=a"), None, "interior padding is invalid");
+    }
+
+    #[test]
+    fn url_decode_accepts_lenient_trailing_padding_and_trailing_bits() {
+        assert_eq!(
+            url_decode("Zg="),
+            Some(b"f".to_vec()),
+            "partial trailing padding is trimmed"
+        );
+        assert_eq!(
+            url_decode("Zg==="),
+            Some(b"f".to_vec()),
+            "excess trailing padding is trimmed"
+        );
+        assert_eq!(
+            url_decode("-_8==="),
+            Some(vec![0xfb, 0xff]),
+            "url-safe excess trailing padding is trimmed"
+        );
+        assert_eq!(
+            url_decode("Zh=="),
+            Some(b"f".to_vec()),
+            "url-safe nonzero trailing bits with padding"
+        );
+        assert_eq!(
+            url_decode("Zh"),
+            Some(b"f".to_vec()),
+            "url-safe nonzero trailing bits without padding"
+        );
+        assert_eq!(url_decode("Z=g"), None, "interior padding is rejected");
+        assert_eq!(
+            url_decode("a==="),
+            None,
+            "impossible trimmed length is rejected"
+        );
     }
 }

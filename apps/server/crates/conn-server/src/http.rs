@@ -180,25 +180,35 @@ async fn descriptor(State(state): State<AppState>) -> Json<Value> {
     Json(state.descriptor.borrow().clone())
 }
 
-async fn session_state(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+async fn session_state(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let principal = match bearer(&headers).map(str::to_owned) {
-        Some(token) => state
+        Some(token) => match state
             .auth
             .blocking(move |auth| auth.authenticate_bearer(&token))
             .await
-            .ok()
-            .flatten(),
+        {
+            Ok(Ok(principal)) => principal,
+            Ok(Err(error)) => {
+                eprintln!("conn-server: session auth check failed: {error}");
+                return internal_reason("auth_verification_failed");
+            }
+            Err(error) => {
+                eprintln!("conn-server: session auth task failed: {error}");
+                return internal_reason("auth_verification_failed");
+            }
+        },
         None => None,
     };
     let Some(principal) = principal else {
-        return Json(json!({ "authenticated": false, "auth": state.auth.descriptor() }));
+        return Json(json!({ "authenticated": false, "auth": state.auth.descriptor() }))
+            .into_response();
     };
     let mut body = scope_response(&principal.scopes);
     body["authenticated"] = json!(true);
     body["auth"] = state.auth.descriptor();
     body["sessionMethod"] = json!("bearer-access-token");
     body["expiresAt"] = json!(iso_from_ms(principal.expires_at_ms));
-    Json(body)
+    Json(body).into_response()
 }
 
 /// `AuthTokenExchangeRequest`, form encoded.
@@ -333,12 +343,19 @@ async fn issue_ticket(state: &AppState, headers: &HeaderMap, route: Option<&str>
         .blocking(move |auth| auth.issue_ticket(&token, route.as_deref()))
         .await;
     match issued {
-        Ok(Some((ticket, expires_at_ms))) => no_store(
+        Ok(Ok(Some((ticket, expires_at_ms)))) => no_store(
             Json(json!({ "ticket": ticket, "expiresAt": iso_from_ms(expires_at_ms) }))
                 .into_response(),
         ),
-        Ok(None) => auth_invalid("invalid_credential"),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok(Ok(None)) => auth_invalid("invalid_credential"),
+        Ok(Err(error)) => {
+            eprintln!("conn-server: websocket ticket auth failed: {error}");
+            internal_reason("websocket_ticket_issuance_failed")
+        }
+        Err(error) => {
+            eprintln!("conn-server: websocket ticket task failed: {error}");
+            internal_reason("websocket_ticket_issuance_failed")
+        }
     }
 }
 
@@ -375,7 +392,7 @@ fn invalid_session_ttl() -> Response {
     )
 }
 
-/// The bearer session behind a request, or the 401 refusing it (sync, for blocking tasks).
+/// The bearer session behind a request, or the 401/500 refusing it (sync, for blocking tasks).
 fn authenticated_blocking(
     state: &AppState,
     headers: &HeaderMap,
@@ -383,10 +400,14 @@ fn authenticated_blocking(
     let Some(token) = bearer(headers) else {
         return Err(Box::new(auth_invalid("missing_credential")));
     };
-    state
-        .auth
-        .authenticate_bearer(token)
-        .ok_or_else(|| Box::new(auth_invalid("invalid_credential")))
+    match state.auth.authenticate_bearer(token) {
+        Ok(Some(principal)) => Ok(principal),
+        Ok(None) => Err(Box::new(auth_invalid("invalid_credential"))),
+        Err(error) => {
+            eprintln!("conn-server: bearer auth check failed: {error}");
+            Err(Box::new(internal_reason("auth_verification_failed")))
+        }
+    }
 }
 
 /// The bearer session behind a request that needs `scope` (sync, for blocking tasks).
@@ -407,12 +428,22 @@ async fn authenticated(state: &AppState, headers: &HeaderMap) -> Result<Principa
     let Some(token) = bearer(headers).map(str::to_owned) else {
         return Err(Box::new(auth_invalid("missing_credential")));
     };
-    let principal = state
+    match state
         .auth
         .blocking(move |auth| auth.authenticate_bearer(&token))
         .await
-        .map_err(|_| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
-    principal.ok_or_else(|| Box::new(auth_invalid("invalid_credential")))
+    {
+        Ok(Ok(Some(principal))) => Ok(principal),
+        Ok(Ok(None)) => Err(Box::new(auth_invalid("invalid_credential"))),
+        Ok(Err(error)) => {
+            eprintln!("conn-server: bearer auth check failed: {error}");
+            Err(Box::new(internal_reason("auth_verification_failed")))
+        }
+        Err(error) => {
+            eprintln!("conn-server: bearer auth task failed: {error}");
+            Err(Box::new(internal_reason("auth_verification_failed")))
+        }
+    }
 }
 
 /// The bearer session behind a request that needs `scope`, checked off the Tokio reactor thread.
@@ -694,7 +725,16 @@ fn extend_client_blocking(
 ) -> Response {
     // A peer link's MCP session may extend itself, so links upgrade without a re-pair.
     // Any other MCP session, and any `sessionId`, needs a native session with access:write.
-    let mcp = bearer(headers).and_then(|token| state.auth.authenticate_mcp_client(token));
+    let mcp = match bearer(headers) {
+        Some(token) => match state.auth.authenticate_mcp_client(token) {
+            Ok(mcp) => mcp,
+            Err(error) => {
+                eprintln!("conn-server: extend auth check failed: {error}");
+                return internal_reason("auth_verification_failed");
+            }
+        },
+        None => None,
+    };
     let id = match (mcp, request.session_id) {
         (Some(mcp), None) if mcp.peer_link => mcp.session_id,
         (Some(_), _) => return scope_required("access:write"),
@@ -1170,14 +1210,18 @@ async fn ws(
         }))
         .with_status(StatusCode::UPGRADE_REQUIRED);
     }
-    let Some(principal) = authenticate_upgrade(&state, &query, &headers, "rpc").await else {
-        let reason =
-            if query.contains_key("wsTicket") || headers.contains_key(header::AUTHORIZATION) {
-                "invalid_credential"
-            } else {
-                "missing_credential"
-            };
-        return auth_invalid(reason);
+    let principal = match authenticate_upgrade(&state, &query, &headers, "rpc").await {
+        Ok(Some(principal)) => principal,
+        Ok(None) => {
+            let reason =
+                if query.contains_key("wsTicket") || headers.contains_key(header::AUTHORIZATION) {
+                    "invalid_credential"
+                } else {
+                    "missing_credential"
+                };
+            return auth_invalid(reason);
+        }
+        Err(response) => return *response,
     };
     let session_id = principal.session_id.clone();
     let options = SessionOptions {
@@ -1223,9 +1267,17 @@ pub(crate) async fn revoked(auth: &Arc<AuthStore>, session_id: &str) {
     let session_active = || {
         let id = session_id.to_owned();
         async move {
-            auth.blocking(move |auth| auth.session_active(&id))
-                .await
-                .unwrap_or(true)
+            match auth.blocking(move |auth| auth.session_active(&id)).await {
+                Ok(Ok(active)) => active,
+                Ok(Err(error)) => {
+                    eprintln!("conn-server: failed to verify active session: {error}");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("conn-server: active session check task failed: {error}");
+                    false
+                }
+            }
         }
     };
     loop {
@@ -1250,12 +1302,13 @@ pub(crate) async fn revoked(auth: &Arc<AuthStore>, session_id: &str) {
 }
 
 /// `authenticateWebSocketUpgrade`: a ticket for the route's scope, else a bearer header.
+/// Fails closed with a `500 EnvironmentInternalError` response when the auth store cannot be read.
 pub(crate) async fn authenticate_upgrade(
     state: &AppState,
     query: &HashMap<String, String>,
     headers: &HeaderMap,
     scope: &str,
-) -> Option<Principal> {
+) -> Result<Option<Principal>, Box<Response>> {
     let ticket = query
         .get("wsTicket")
         .map(|t| t.trim())
@@ -1266,18 +1319,30 @@ pub(crate) async fn authenticate_upgrade(
         .then(|| bearer(headers).map(str::to_owned))
         .flatten();
     if ticket.is_none() && bearer_token.is_none() {
-        return None;
+        return Ok(None);
     }
     let scope = scope.to_owned();
-    state
+    match state
         .auth
         .blocking(move |auth| match ticket {
             Some(ticket) => auth.authenticate_ticket(&ticket, &scope),
-            None => bearer_token.and_then(|t| auth.authenticate_bearer(&t)),
+            None => match bearer_token {
+                Some(t) => auth.authenticate_bearer(&t),
+                None => Ok(None),
+            },
         })
         .await
-        .ok()
-        .flatten()
+    {
+        Ok(Ok(principal)) => Ok(principal),
+        Ok(Err(error)) => {
+            eprintln!("conn-server: websocket upgrade auth failed: {error}");
+            Err(Box::new(internal_reason("auth_verification_failed")))
+        }
+        Err(error) => {
+            eprintln!("conn-server: websocket upgrade auth task failed: {error}");
+            Err(Box::new(internal_reason("auth_verification_failed")))
+        }
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -1672,10 +1737,10 @@ mod tests {
             "GET {url}&wsTicket=%20%20 HTTP/1.1\r\n{UPGRADE}\r\nauthorization: Bearer {read}"
         );
         assert_eq!(call(addr, &blank_ticket, "").await.0, 404);
-        let ticket = auth.issue_ticket(&read, Some("rpc")).unwrap().0;
+        let ticket = auth.issue_ticket(&read, Some("rpc")).unwrap().unwrap().0;
         let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
         assert_eq!(call(addr, &head, "").await.0, 401);
-        let ticket = auth.issue_ticket(&read, Some("media")).unwrap().0;
+        let ticket = auth.issue_ticket(&read, Some("media")).unwrap().unwrap().0;
         let head = format!("GET {url}&wsTicket={ticket} HTTP/1.1\r\n{UPGRADE}");
         assert_eq!(call(addr, &head, "").await.0, 404);
         assert_eq!(
@@ -3500,6 +3565,7 @@ done
         let before = auth
             .authenticate_bearer(&device.token)
             .unwrap()
+            .unwrap()
             .expires_at_ms;
         let device_head = format!(
             "POST /api/auth/clients/extend HTTP/1.1\r\nauthorization: Bearer {}\r\ncontent-type: application/json",
@@ -3521,6 +3587,7 @@ done
         }
         assert_eq!(
             auth.authenticate_bearer(&device.token)
+                .unwrap()
                 .unwrap()
                 .expires_at_ms,
             before
@@ -3594,6 +3661,7 @@ done
         assert!(
             auth.authenticate_bearer(&device.token)
                 .unwrap()
+                .unwrap()
                 .expires_at_ms
                 > admin.principal.expires_at_ms + auth::SESSION_TTL_MS
         );
@@ -3614,7 +3682,7 @@ done
         let theirs = format!(r#"{{"sessionId":"{}"}}"#, device.principal.session_id);
         let (status, body) = post("/api/auth/clients/revoke", &theirs).await;
         assert_eq!((status, body.as_str()), (200, r#"{"revoked":true}"#));
-        assert!(auth.authenticate_bearer(&device.token).is_none());
+        assert!(auth.authenticate_bearer(&device.token).unwrap().is_none());
 
         let unused = auth
             .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
@@ -3640,7 +3708,7 @@ done
             changes.try_recv().unwrap(),
             AccessChange::ClientRemoved(held.principal.session_id.clone())
         );
-        assert!(auth.authenticate_bearer(&held.token).is_none());
+        assert!(auth.authenticate_bearer(&held.token).unwrap().is_none());
         let (status, _) = call(addr, &logout, "").await;
         assert_eq!(status, 401);
         let (status, _) = call(
@@ -3670,7 +3738,10 @@ done
                 ClientInfo::default(),
             )
             .unwrap();
-        let (ticket, _) = auth.issue_ticket(&session.token, Some("rpc")).unwrap();
+        let (ticket, _) = auth
+            .issue_ticket(&session.token, Some("rpc"))
+            .unwrap()
+            .unwrap();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let request = format!(
             "GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\nhost: {addr}\r\n{UPGRADE}\r\n\r\n"
@@ -4274,7 +4345,7 @@ done
             serde_json::from_str::<Value>(&others_resp).unwrap()["revokedCount"],
             json!(1)
         );
-        assert!(auth.authenticate_bearer(&other.token).is_none());
+        assert!(auth.authenticate_bearer(&other.token).unwrap().is_none());
 
         // External CLI writes are still observed via `refresh_read` on HTTP read endpoints.
         let cli = AuthStore::open(file).unwrap();
@@ -4300,6 +4371,99 @@ done
             serde_json::from_str::<Value>(&sess_body).unwrap()["authenticated"],
             json!(true)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finding 5: HTTP guards (`GET /api/auth/clients`, `GET /api/auth/session`,
+    /// `POST /api/auth/websocket-ticket`, `GET /ws`) must fail closed with `500`
+    /// (`EnvironmentInternalError`) when `AuthStore` refresh fails, rather than authorizing a
+    /// previously cached bearer token from stale in-memory state.
+    #[tokio::test]
+    async fn http_guards_return_500_on_auth_refresh_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-http-auth-fail-closed-{}",
+            auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("auth.json");
+        let auth = AuthStore::open(file).expect("open auth store");
+        let session = auth
+            .issue_session(auth::SessionRequest {
+                scopes: vec!["access:read".into(), "orchestration:read".into()],
+                label: Some("cached-http-client".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .expect("issue session");
+        let state = AppState {
+            table: Arc::new(MethodTable::new()),
+            auth: Arc::clone(&auth),
+            descriptor: tokio::sync::watch::channel(json!({})).1,
+            engine: None,
+            deps: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+        let bearer_header = format!("authorization: Bearer {}", session.token);
+        let (status, body) = call(
+            addr,
+            &format!("GET /api/auth/clients HTTP/1.1\r\n{bearer_header}"),
+            "",
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "cached session should work before DB failure: {body}"
+        );
+
+        // Break `auth_meta` to force SQLite refresh errors on every authorization check.
+        let app = auth.app_handle_for_test().expect("app handle").clone();
+        app.scope(async || {
+            laravel::db::query!("DROP TABLE auth_meta")
+                .statement()
+                .await
+        })
+        .await
+        .expect("drop auth_meta");
+
+        for (label, head) in [
+            (
+                "clients",
+                format!("GET /api/auth/clients HTTP/1.1\r\n{bearer_header}"),
+            ),
+            (
+                "session",
+                format!("GET /api/auth/session HTTP/1.1\r\n{bearer_header}"),
+            ),
+            (
+                "websocket-ticket",
+                format!("POST /api/auth/websocket-ticket HTTP/1.1\r\n{bearer_header}"),
+            ),
+            (
+                "ws",
+                format!("GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n{bearer_header}\r\n{UPGRADE}"),
+            ),
+        ] {
+            let (status, body) = call(addr, &head, "").await;
+            assert_eq!(
+                status, 500,
+                "{label} must fail closed with 500 on auth refresh error: {body}"
+            );
+            let parsed: Value = serde_json::from_str(&body).expect("json error body");
+            assert_eq!(
+                parsed["_tag"], "EnvironmentInternalError",
+                "{label} must return EnvironmentInternalError"
+            );
+            assert_eq!(
+                parsed["code"], "internal_error",
+                "{label} must return internal_error code"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -32,6 +32,16 @@ fn auth_invalid_response(reason: &str) -> Response {
     .with_status(StatusCode::UNAUTHORIZED)
 }
 
+fn internal_error_response(reason: &str) -> Response {
+    Json(json!({
+        "_tag": "EnvironmentInternalError",
+        "code": "internal_error",
+        "reason": reason,
+        "traceId": trace_id(),
+    }))
+    .with_status(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 fn scope_required_body(scope: &str) -> Value {
     json!({
         "_tag": "EnvironmentScopeRequiredError",
@@ -72,14 +82,23 @@ async fn authenticate_request(request: &Request) -> Result<Principal, Response> 
         return Err(auth_invalid_response("missing_credential"));
     };
     let Some(store) = resolve_auth_store().await else {
-        return Err(auth_invalid_response("invalid_credential"));
+        eprintln!("conn-server: auth middleware could not resolve AuthStore");
+        return Err(internal_error_response("auth_store_unavailable"));
     };
     match store
         .blocking(move |auth| auth.authenticate_bearer(&token))
         .await
     {
-        Ok(Some(principal)) => Ok(principal),
-        _ => Err(auth_invalid_response("invalid_credential")),
+        Ok(Ok(Some(principal))) => Ok(principal),
+        Ok(Ok(None)) => Err(auth_invalid_response("invalid_credential")),
+        Ok(Err(error)) => {
+            eprintln!("conn-server: auth middleware failed to refresh auth store: {error}");
+            Err(internal_error_response("auth_verification_failed"))
+        }
+        Err(error) => {
+            eprintln!("conn-server: auth middleware blocking task failed: {error}");
+            Err(internal_error_response("auth_verification_failed"))
+        }
     }
 }
 
@@ -323,6 +342,94 @@ mod tests {
             .await;
         res.assert_ok();
 
+        app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn middleware_returns_500_on_missing_or_failing_auth_store() {
+        // Case 1: AuthStore not registered in container -> 500 EnvironmentInternalError.
+        let missing_dir = TempDir::new("missing-store");
+        let missing_app = AppHandle::boot_with_options(
+            &missing_dir.0,
+            None,
+            Some(Box::new(|routing| {
+                routing.api(|route| {
+                    route
+                        .get("/test/bearer", || async { Json(json!({ "ok": true })) })
+                        .middleware(require_bearer);
+                    route
+                        .get("/test/scoped", || async { Json(json!({ "ok": true })) })
+                        .middleware(require_scope("settings:write"));
+                });
+            })),
+        )
+        .await
+        .expect("boot app without auth store");
+
+        for path in ["/api/test/bearer", "/api/test/scoped"] {
+            let res = missing_app
+                .app()
+                .get(path)
+                .header("authorization", "Bearer any-token")
+                .await;
+            res.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+            let body: Value = res.json();
+            assert_eq!(
+                body["_tag"], "EnvironmentInternalError",
+                "missing AuthStore on {path} must return EnvironmentInternalError"
+            );
+            assert_eq!(
+                body["code"], "internal_error",
+                "missing AuthStore on {path} must use internal_error code"
+            );
+            assert!(
+                body["traceId"].as_str().is_some_and(|s| !s.is_empty()),
+                "error envelope must carry a traceId"
+            );
+        }
+        missing_app.shutdown().await;
+
+        // Case 2: AuthStore present and token cached, then DB refresh fails -> 500 fail closed.
+        let (_dir, app, auth) = boot_with_auth_routes().await;
+        let issued = auth
+            .issue_session(SessionRequest {
+                scopes: vec!["orchestration:read".into(), "settings:write".into()],
+                label: Some("cached-client".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .expect("issue session");
+
+        let ok_res = app
+            .app()
+            .get("/api/test/bearer")
+            .header("authorization", format!("Bearer {}", issued.token))
+            .await;
+        ok_res.assert_ok();
+
+        app.scope(async || {
+            laravel::db::query!("DROP TABLE auth_meta")
+                .statement()
+                .await
+        })
+        .await
+        .expect("drop auth_meta to force refresh error");
+
+        let fail_res = app
+            .app()
+            .get("/api/test/bearer")
+            .header("authorization", format!("Bearer {}", issued.token))
+            .await;
+        fail_res.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        let body: Value = fail_res.json();
+        assert_eq!(
+            body["_tag"], "EnvironmentInternalError",
+            "refresh failure must fail closed with EnvironmentInternalError"
+        );
+        assert_eq!(
+            body["code"], "internal_error",
+            "refresh failure must return internal_error code"
+        );
         app.shutdown().await;
     }
 }

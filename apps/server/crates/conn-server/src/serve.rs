@@ -346,6 +346,12 @@ pub async fn serve_with_instances(
     .await;
     if matches!(imported, Ok(Ok(_))) {
         crate::t3_carry::finish_carry(&state_dir);
+        let auth = auth.clone();
+        if let Ok(Err(error)) =
+            tokio::task::spawn_blocking(move || auth.finalize_legacy_import()).await
+        {
+            eprintln!("conn-server: cannot finalize legacy auth import: {error}");
+        }
     }
     match imported {
         Ok(Ok(Some(report))) => eprintln!("conn-server: {}", report.summary()),

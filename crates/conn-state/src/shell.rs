@@ -867,10 +867,11 @@ impl ShellState {
         }
     }
 
-    /// Forgets the Settled paging of the environments merged in, before they are merged again.
+    /// Forgets the projects and Settled paging of merged environments before merging again.
     pub(crate) fn clear_foreign(&mut self) {
         self.foreign.clear();
         self.foreign_of.clear();
+        self.foreign_projects.clear();
     }
 
     /// Active threads of `project_id`, newest activity first.
@@ -1089,7 +1090,8 @@ impl ShellState {
 
     /// [`Self::find_thread`] with the environment of the row it found. An id listed in more than
     /// one environment's older pages has one `foreign_of` entry, so the row decides.
-    pub(crate) fn find_thread_with_environment(
+    #[must_use]
+    pub fn find_thread_with_environment(
         &self,
         thread_id: &str,
     ) -> Option<(&ThreadShell, Option<&str>)> {
@@ -1481,6 +1483,32 @@ impl ShellState {
         });
         self.older.status = PageStatus::Ready;
         self.older.generation += 1;
+    }
+
+    /// Sidebar group labels keyed by environment and project, including colliding project ids.
+    #[must_use]
+    pub fn project_group_labels<'a>(
+        &'a self,
+        origins: Option<&'a crate::environments::Origins>,
+    ) -> HashMap<(&'a str, &'a str), String> {
+        let mut projects: Vec<_> = self
+            .projects
+            .iter()
+            .map(|p| {
+                let env = origins.map_or_else(
+                    || self.environment_id.as_deref().unwrap_or(""),
+                    |origins| origins.environment_of_project(&p.id),
+                );
+                (env, p)
+            })
+            .collect();
+        let mut foreign: Vec<_> = self.foreign_projects.iter().collect();
+        foreign.sort_unstable_by_key(|(key, _)| *key);
+        projects.extend(foreign.into_iter().filter_map(|((env, id), project)| {
+            let listed_env = origins.map(|origins| origins.environment_of_project(id));
+            (listed_env != Some(env.as_str())).then_some((env.as_str(), project))
+        }));
+        crate::project_groups::scoped_project_group_labels(&projects)
     }
 
     /// Finds a project by id.

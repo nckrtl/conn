@@ -398,9 +398,14 @@ impl Agents {
             _ => started >= *kept_started,
         };
         if newer {
-            // A shell row knows no environment or entry; the task's row named them.
+            // A shell row or projection record may omit environment, label, or entry; keep them
+            // from the earlier task row when they refer to the same environment.
+            let same_env =
+                row.environment_id.is_none() || row.environment_id == kept.environment_id;
             if row.environment_id.is_none() {
                 row.environment_id = kept.environment_id.take();
+            }
+            if row.environment_label.is_none() && same_env {
                 row.environment_label = kept.environment_label.take();
             }
             if row.entry_id.is_none() {
@@ -488,6 +493,7 @@ fn timeline_agents(
             role,
             status,
             remote_child,
+            created_at,
             started_at,
             completed_at,
             ..
@@ -540,7 +546,7 @@ fn timeline_agents(
                 now_secs,
             ),
         };
-        agents.push(row, started_at.as_deref());
+        agents.push(row, started_at.as_deref().or(created_at.as_deref()));
     }
 }
 
@@ -617,7 +623,13 @@ fn record_agents(
                 now_secs,
             ),
         };
-        agents.push(row, record.started_at.as_deref());
+        agents.push(
+            row,
+            record
+                .started_at
+                .as_deref()
+                .or(Some(record.updated_at.as_str())),
+        );
     }
 }
 
@@ -912,6 +924,108 @@ mod tests {
                 vec![("follow-up".to_owned(), ThreadAgentState::Stopped, env)]
             )
         );
+    }
+
+    #[test]
+    fn remote_follow_up_preserves_label_handles_missing_started_at_and_shell_replacement() {
+        let parent = thread("parent", "p", |_| {});
+        let remote = |task: &str| -> conn_contract::OrchestrationV2RemoteTaskChild {
+            conn_contract::from_json(json!({
+                "environmentId": "env-b", "threadId": "child-b", "label": "panel-dev",
+                "title": task,
+            }))
+            .expect("remote child")
+        };
+        let entry =
+            |id: &str, status, created: &str, started: Option<&str>| TimelineEntry::Subagent {
+                id: id.to_owned(),
+                child_thread_id: None,
+                title: id.to_owned(),
+                role: "claudeAgent".to_owned(),
+                status,
+                summary: None,
+                remote_child: Some(remote(id)),
+                created_at: Some(created.to_owned()),
+                started_at: started.map(str::to_owned),
+                completed_at: None,
+            };
+
+        // 1. Live record_agents follow-up replacing a settled timeline_agents row preserves
+        //    environment_label and entry_id.
+        let shell_only_parent =
+            ShellState::from_parts(Vec::new(), vec![parent.clone()], Vec::new(), Some(1));
+        let mut timeline = ThreadState::new("parent");
+        timeline.entries = vec![entry(
+            "first",
+            TurnItemStatus::Completed,
+            "2026-12-01T11:00:00Z",
+            Some("2026-12-01T11:00:00Z"),
+        )];
+        timeline.subagents.insert(
+            "follow-up-rec".to_owned(),
+            SubagentRecord {
+                id: "follow-up-rec".to_owned(),
+                run_id: None,
+                title: "follow-up-rec".to_owned(),
+                status: TurnItemStatus::Running,
+                provider_instance_id: "claudeAgent".to_owned(),
+                child_thread_id: None,
+                remote_child: Some(("env-b".to_owned(), "child-b".to_owned())),
+                workflow: false,
+                started_at: None,
+                updated_at: "2026-12-01T13:00:00Z".to_owned(),
+                completed_at: None,
+            },
+        );
+        let lineage = thread_lineage(&shell_only_parent, &parent, Some(&timeline), 0);
+        assert_eq!(lineage.running.len(), 1);
+        assert_eq!(lineage.running[0].title, "follow-up-rec");
+        assert_eq!(lineage.running[0].environment_id.as_deref(), Some("env-b"));
+        assert_eq!(
+            lineage.running[0].environment_label.as_deref(),
+            Some("panel-dev")
+        );
+        assert_eq!(lineage.running[0].entry_id.as_deref(), Some("first"));
+
+        // 2. Settled follow-up with started_at: None falls back to updated_at/created_at and
+        //    beats the earlier completed first task.
+        timeline.subagents.get_mut("follow-up-rec").unwrap().status = TurnItemStatus::Failed;
+        let lineage = thread_lineage(&shell_only_parent, &parent, Some(&timeline), 0);
+        assert!(lineage.running.is_empty());
+        assert_eq!(lineage.previous.len(), 1);
+        assert_eq!(lineage.previous[0].title, "follow-up-rec");
+        assert_eq!(lineage.previous[0].state, ThreadAgentState::Failed);
+        assert_eq!(
+            lineage.previous[0].environment_label.as_deref(),
+            Some("panel-dev")
+        );
+
+        // 3. Live delegated_from shell row replacing a settled remote task row preserves
+        //    environment_id, environment_label, and entry_id.
+        let child = thread("child-b", "p", |t| {
+            t["title"] = json!("shell-child");
+            t["status"] = json!("running");
+            t["delegatedFrom"] =
+                json!({"environmentId": "env-a", "threadId": "parent", "title": "P"});
+        });
+        let shell_with_child =
+            ShellState::from_parts(Vec::new(), vec![parent.clone(), child], Vec::new(), Some(1));
+        let mut settled_timeline = ThreadState::new("parent");
+        settled_timeline.entries = vec![entry(
+            "first",
+            TurnItemStatus::Completed,
+            "2026-12-01T11:00:00Z",
+            Some("2026-12-01T11:00:00Z"),
+        )];
+        let lineage = thread_lineage(&shell_with_child, &parent, Some(&settled_timeline), 0);
+        assert_eq!(lineage.running.len(), 1);
+        assert_eq!(lineage.running[0].title, "shell-child");
+        assert_eq!(lineage.running[0].environment_id.as_deref(), Some("env-b"));
+        assert_eq!(
+            lineage.running[0].environment_label.as_deref(),
+            Some("panel-dev")
+        );
+        assert_eq!(lineage.running[0].entry_id.as_deref(), Some("first"));
     }
 
     fn link(number: i64, state: &str, draft: bool) -> Value {

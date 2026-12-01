@@ -165,6 +165,31 @@ describe("lossless JSON formatting", () => {
     expect(prettyJson(`{"s":"${s}","t":"${t}"}`)).toBe(`{\n  "s": "${s}",\n  "t": "${t}"\n}`);
   });
 
+  test("deeply nested or high-expansion JSON falls back to the original text", () => {
+    const deep = `${"[".repeat(8000)}0${"]".repeat(8000)}`;
+    expect(prettyJson(deep)).toBeNull();
+    expect(formatRequestBody(deep)).toBe(deep);
+    expect(
+      formatResponseBody({
+        error: null,
+        status: 200,
+        statusText: "OK",
+        url: "https://app.test/",
+        headers: [{ name: "Content-Type", value: "application/json" }],
+        body: deep,
+        bodyEncoding: "text",
+        size: deep.length,
+        truncated: false,
+        durationMs: 1,
+      }),
+    ).toBe(deep);
+
+    // Within MAX_DEPTH (256), but indentation would expand ~250x past the output budget.
+    const wideAtDepth = `${"[".repeat(250)}${Array.from({ length: 3000 }, () => "0").join(",")}${"]".repeat(250)}`;
+    expect(prettyJson(wideAtDepth)).toBeNull();
+    expect(formatRequestBody(wideAtDepth)).toBe(wideAtDepth);
+  });
+
   test("text that is not strict JSON stays exactly as typed", () => {
     for (const text of ['{"a":1,}', "{'a':1}", '{"a":01}', '{"a":1} x', "", "NaN"]) {
       expect(prettyJson(text)).toBeNull();

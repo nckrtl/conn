@@ -2,6 +2,9 @@
 // verbatim (9007199254740993 and 1e400 survive); null when the text is not JSON.
 
 const QUOTE = 0x22;
+const MAX_DEPTH = 256;
+const MIN_OUTPUT_BUDGET = 1024 * 1024;
+const MAX_OUTPUT_MULTIPLIER = 4;
 
 function isSpace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
@@ -60,6 +63,14 @@ function scanNumber(text: string, start: number): number {
 
 function format(text: string, indent: string): string | null {
   const out: string[] = [];
+  const maxOutput = Math.max(text.length * MAX_OUTPUT_MULTIPLIER, MIN_OUTPUT_BUDGET);
+  let outLength = 0;
+  const push = (chunk: string): boolean => {
+    outLength += chunk.length;
+    if (outLength > maxOutput) return false;
+    out.push(chunk);
+    return true;
+  };
   const stack: Array<{ readonly close: string; readonly object: boolean; items: number }> = [];
   const newlines: string[] = ["\n"];
   const newline = (depth: number) => (newlines[depth] ??= `\n${indent.repeat(depth)}`);
@@ -72,20 +83,20 @@ function format(text: string, indent: string): string | null {
   for (;;) {
     if (mode === "item") {
       const top = stack[stack.length - 1]!;
-      if (top.items > 0) out.push(",");
-      out.push(newline(stack.length));
+      if (top.items > 0 && !push(",")) return null;
+      if (!push(newline(stack.length))) return null;
       top.items++;
       if (top.object) {
         skip();
         if (text.charCodeAt(pos) !== QUOTE) return null;
         const end = scanString(text, pos);
         if (end === -1) return null;
-        out.push(text.slice(pos, end));
+        if (!push(text.slice(pos, end))) return null;
         pos = end;
         skip();
         if (text[pos] !== ":") return null;
         pos++;
-        out.push(": ");
+        if (!push(": ")) return null;
       }
       mode = "value";
       continue;
@@ -100,10 +111,11 @@ function format(text: string, indent: string): string | null {
         skip();
         if (text[pos] === close) {
           pos++;
-          out.push(ch + close);
+          if (!push(ch + close)) return null;
           mode = "after";
         } else {
-          out.push(ch);
+          if (stack.length >= MAX_DEPTH) return null;
+          if (!push(ch)) return null;
           stack.push({ close, object: ch === "{", items: 0 });
           mode = "item";
         }
@@ -118,7 +130,7 @@ function format(text: string, indent: string): string | null {
           if (text.startsWith(literal, pos)) end = pos + literal.length;
         }
       if (end === -1) return null;
-      out.push(text.slice(pos, end));
+      if (!push(text.slice(pos, end))) return null;
       pos = end;
       mode = "after";
       continue;
@@ -134,7 +146,7 @@ function format(text: string, indent: string): string | null {
     } else if (text[pos] === top.close) {
       pos++;
       stack.pop();
-      out.push(newline(stack.length), top.close);
+      if (!push(newline(stack.length)) || !push(top.close)) return null;
     } else {
       return null;
     }

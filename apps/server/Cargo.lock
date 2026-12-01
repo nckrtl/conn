@@ -1524,7 +1524,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "orbit-relay"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit?rev=0b3b0ae72d12696e1db21e6e42a315eed7e85031#0b3b0ae72d12696e1db21e6e42a315eed7e85031"
+source = "git+https://github.com/hardimpactdev/orbit?rev=15b8ac2b34c4b4280fa8cf1a6fea1d5621be190a#15b8ac2b34c4b4280fa8cf1a6fea1d5621be190a"
 dependencies = [
  "async-nats",
  "futures-util",

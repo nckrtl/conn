@@ -7325,7 +7325,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8322,7 +8322,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orbit-relay"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit?rev=0b3b0ae72d12696e1db21e6e42a315eed7e85031#0b3b0ae72d12696e1db21e6e42a315eed7e85031"
+source = "git+https://github.com/hardimpactdev/orbit?rev=15b8ac2b34c4b4280fa8cf1a6fea1d5621be190a#15b8ac2b34c4b4280fa8cf1a6fea1d5621be190a"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -9367,7 +9367,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10889,7 +10889,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11153,7 +11153,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

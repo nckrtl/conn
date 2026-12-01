@@ -1641,7 +1641,8 @@ pub fn orbit_derive_instance_name(message: String, suffix: String) -> String {
 // ---------------------------------------------------------------------------
 
 struct RealtimeHandle {
-    follower: Arc<TasksFollower>,
+    /// Keeps the follower alive; the feed and the renewal task hold it weakly.
+    _follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
     /// Binds and renews the private profile channel; holds the follower only weakly.
     profile_channel_task: JoinHandle<()>,
@@ -1661,6 +1662,54 @@ const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
 /// The wait before trying `/conn/me` again after it failed.
 const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 
+/// Hands the private profile channel that each `GET /api/v1/conn/me` read returns to the
+/// active realtime follower, in the order the reads were sent. Any read may rotate the key.
+/// A read takes a ticket before it is sent, and its answer applies only when no read sent
+/// after it has applied already, so a slow read never moves the follower back to an older key.
+#[derive(Debug, Default)]
+struct ProfileChannelFeed {
+    state: Mutex<ProfileChannelState>,
+}
+
+#[derive(Debug, Default)]
+struct ProfileChannelState {
+    issued: u64,
+    applied: u64,
+    follower: std::sync::Weak<TasksFollower>,
+}
+
+impl ProfileChannelFeed {
+    /// The ticket of a `/conn/me` read about to be sent.
+    fn ticket(&self) -> u64 {
+        self.state.lock().map_or(0, |mut state| {
+            state.issued += 1;
+            state.issued
+        })
+    }
+
+    /// The channel a `/conn/me` read with `ticket` returned. Checked and applied under one
+    /// lock, so two answers can never be applied in the wrong order.
+    fn note_profile_channel(&self, ticket: u64, channel: Option<String>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if ticket <= state.applied {
+            return;
+        }
+        state.applied = ticket;
+        if let Some(follower) = state.follower.upgrade() {
+            follower.set_profile_channel(channel);
+        }
+    }
+
+    /// The follower that later answers go to.
+    fn attach(&self, follower: &Arc<TasksFollower>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.follower = Arc::downgrade(follower);
+        }
+    }
+}
+
 /// UniFFI handle to the Orbit Gateway client, Reverb realtime follower, and Tokio runtime.
 #[derive(uniffi::Object)]
 pub struct OrbitCore {
@@ -1669,6 +1718,7 @@ pub struct OrbitCore {
     transport: Arc<dyn GatewayTransport>,
     reservation_pairings: Arc<Mutex<HashMap<String, OrbitPairingTicket>>>,
     realtime: Mutex<Option<RealtimeHandle>>,
+    profile_channels: Arc<ProfileChannelFeed>,
 }
 
 impl fmt::Debug for OrbitCore {
@@ -1734,6 +1784,7 @@ impl OrbitCore {
             transport,
             reservation_pairings: Arc::new(Mutex::new(HashMap::new())),
             realtime: Mutex::new(None),
+            profile_channels: Arc::default(),
         }))
     }
 
@@ -1819,9 +1870,13 @@ impl OrbitCore {
     {
         let profile = self.profile_client();
         let client = self.fleet_client();
+        let feed = Arc::clone(&self.profile_channels);
         let fleet = self
             .spawn_on_rt(async move {
-                profile.me().await.map_err(FfiError::from)?;
+                let ticket = feed.ticket();
+                let me = profile.me().await.map_err(FfiError::from)?;
+                // At once: the fleet read below may fail.
+                feed.note_profile_channel(ticket, me.profile_channel);
                 client.list_fleet(None).await.map_err(FfiError::from)
             })
             .await;
@@ -1943,6 +1998,7 @@ impl OrbitCore {
             transport: Arc::new(gateway),
             reservation_pairings: Arc::new(Mutex::new(HashMap::new())),
             realtime: Mutex::new(None),
+            profile_channels: Arc::default(),
         }))
     }
 
@@ -1954,25 +2010,17 @@ impl OrbitCore {
     /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
     pub async fn me(&self) -> Result<FfiOrbitMe, FfiError> {
         let client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
         let node = self
-            .spawn_on_rt(async move { client.me().await.map_err(FfiError::from) })
+            .spawn_on_rt(async move {
+                let ticket = feed.ticket();
+                let node = client.me().await.map_err(FfiError::from)?;
+                // A read may rotate the key: the live follower moves to it at once.
+                feed.note_profile_channel(ticket, node.profile_channel.clone());
+                Ok(node)
+            })
             .await?;
-        self.note_profile_channel(node.profile_channel.clone());
         Ok(node.into())
-    }
-
-    /// Every successful `GET /api/v1/conn/me` names the caller's current private profile
-    /// channel, and a read may rotate its key. Passes it to the active realtime follower, so
-    /// the follower never stays on a key that a read outside its renewal timer replaced.
-    fn note_profile_channel(&self, channel: Option<String>) {
-        let follower = self
-            .realtime
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|handle| Arc::clone(&handle.follower)));
-        if let Some(follower) = follower {
-            follower.set_profile_channel(channel);
-        }
     }
 
     /// Lists all Orbit Nodes and Instances registered on the Gateway (`GET /api/v1/conn/environments`).
@@ -2116,27 +2164,23 @@ impl OrbitCore {
     /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
     pub async fn bound_profile(&self) -> Result<Option<FfiOrbitBoundProfile>, FfiError> {
         let client = self.profile_client();
-        let (channel, bound) = self
-            .spawn_on_rt(async move {
-                let me = client.me().await.map_err(FfiError::from)?;
-                let channel = me.profile_channel.clone();
-                let bound = async {
-                    let Some(profile) = me.profile else {
-                        return Ok(None);
-                    };
-                    let settings = client.settings(profile.id).await.map_err(FfiError::from)?;
-                    Ok(Some(FfiOrbitBoundProfile {
-                        profile: profile.into(),
-                        settings: settings.into(),
-                    }))
-                }
-                .await;
-                Ok((channel, bound))
-            })
-            .await?;
-        // The `/me` read succeeded even if the settings read after it failed.
-        self.note_profile_channel(channel);
-        bound
+        let feed = Arc::clone(&self.profile_channels);
+        self.spawn_on_rt(async move {
+            let ticket = feed.ticket();
+            let me = client.me().await.map_err(FfiError::from)?;
+            // At once, before the settings read: a slow settings answer must not hold back,
+            // or later undo, a key another read rotated meanwhile.
+            feed.note_profile_channel(ticket, me.profile_channel);
+            let Some(profile) = me.profile else {
+                return Ok(None);
+            };
+            let settings = client.settings(profile.id).await.map_err(FfiError::from)?;
+            Ok(Some(FfiOrbitBoundProfile {
+                profile: profile.into(),
+                settings: settings.into(),
+            }))
+        })
+        .await
     }
 
     /// Lists startable Orbit Projects (`GET /api/v1/conn/projects`), matching `OrbitThreadStartScreen`.
@@ -2563,16 +2607,21 @@ impl OrbitCore {
         // `conn.profile.updated` arrives on the caller's private `private-conn-profile.<key>`
         // channel, which `GET /api/v1/conn/me` names. Bind it, and renew it before its key
         // expires, as the desktop app does. A failed read keeps the channel already bound.
+        // Every `/conn/me` read, this one's and any other's, reaches the follower through
+        // the same ordered feed.
         let profile_client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
+        feed.attach(&follower);
         let weak_follower = Arc::downgrade(&follower);
         let profile_channel_task = self.runtime_handle.spawn(async move {
             loop {
+                let ticket = feed.ticket();
                 let wait = match profile_client.me().await {
                     Ok(node) => {
-                        let Some(follower) = weak_follower.upgrade() else {
+                        if weak_follower.strong_count() == 0 {
                             return;
-                        };
-                        follower.set_profile_channel(node.profile_channel);
+                        }
+                        feed.note_profile_channel(ticket, node.profile_channel);
                         PROFILE_CHANNEL_RENEWAL
                     }
                     Err(_) => PROFILE_CHANNEL_RETRY,
@@ -2618,7 +2667,7 @@ impl OrbitCore {
         });
 
         let handle = RealtimeHandle {
-            follower,
+            _follower: follower,
             forward_task,
             profile_channel_task,
         };
@@ -4210,50 +4259,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .expect("reverb test rt");
-        let (subscribes_tx, subscribes_rx) = std::sync::mpsc::channel::<(String, String)>();
-        let (ws_url, server_task) = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reverb");
-            let addr = listener.local_addr().expect("reverb addr");
-            let task = tokio::spawn(async move {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut ws) = accept_async(stream).await else {
-                    return;
-                };
-                let frame = |event: &str, data: Value, channel: &str| {
-                    let msg =
-                        json!({ "event": event, "data": data.to_string(), "channel": channel });
-                    Message::Text(msg.to_string().into())
-                };
-                let established = json!({ "event": "pusher:connection_established",
-                    "data": json!({ "socket_id": "12.34" }).to_string() });
-                let _ = ws.send(Message::Text(established.to_string().into())).await;
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
-                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
-                    let event = v["event"].as_str().unwrap_or_default().to_owned();
-                    let channel = v["data"]["channel"].as_str().unwrap_or_default().to_owned();
-                    let _ = subscribes_tx.send((event.clone(), channel.clone()));
-                    if event != "pusher:subscribe" {
-                        continue;
-                    }
-                    let _ = ws
-                        .send(frame(
-                            "pusher_internal:subscription_succeeded",
-                            json!({}),
-                            &channel,
-                        ))
-                        .await;
-                    // Only the rotated key carries the change.
-                    if channel == NEW {
-                        let _ = ws
-                            .send(frame("conn.profile.updated", json!({ "version": 9 }), NEW))
-                            .await;
-                    }
-                }
-            });
-            (format!("ws://{addr}"), task)
-        });
+        let (ws_url, server_task, subscribes_rx) = profile_reverb(&rt, NEW);
 
         let key = Arc::new(Mutex::new(OLD));
         let current = Arc::clone(&key);
@@ -4329,6 +4335,186 @@ pub(crate) mod tests {
         assert!(
             rest.contains(&("pusher:subscribe".to_owned(), NEW.to_owned())),
             "{rest:?}"
+        );
+
+        orbit.stop_realtime();
+        server_task.abort();
+    }
+
+    /// A Reverb stand-in for the profile channel tests: it acknowledges every subscribe,
+    /// sends `conn.profile.updated` only on `carrier`, and reports each frame it receives as
+    /// `(event, channel)`.
+    fn profile_reverb(
+        rt: &tokio::runtime::Runtime,
+        carrier: &'static str,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::mpsc::Receiver<(String, String)>,
+    ) {
+        let (subscribes_tx, subscribes_rx) = std::sync::mpsc::channel::<(String, String)>();
+        let (ws_url, server_task) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reverb");
+            let addr = listener.local_addr().expect("reverb addr");
+            let task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let frame = |event: &str, data: Value, channel: &str| {
+                    let msg =
+                        json!({ "event": event, "data": data.to_string(), "channel": channel });
+                    Message::Text(msg.to_string().into())
+                };
+                let established = json!({ "event": "pusher:connection_established",
+                    "data": json!({ "socket_id": "12.34" }).to_string() });
+                let _ = ws.send(Message::Text(established.to_string().into())).await;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                    let event = v["event"].as_str().unwrap_or_default().to_owned();
+                    let channel = v["data"]["channel"].as_str().unwrap_or_default().to_owned();
+                    let _ = subscribes_tx.send((event.clone(), channel.clone()));
+                    if event != "pusher:subscribe" {
+                        continue;
+                    }
+                    let _ = ws
+                        .send(frame(
+                            "pusher_internal:subscription_succeeded",
+                            json!({}),
+                            &channel,
+                        ))
+                        .await;
+                    // Only the rotated key carries the change.
+                    if channel == carrier {
+                        let _ = ws
+                            .send(frame(
+                                "conn.profile.updated",
+                                json!({ "version": 9 }),
+                                carrier,
+                            ))
+                            .await;
+                    }
+                }
+            });
+            (format!("ws://{addr}"), task)
+        });
+
+        (ws_url, server_task, subscribes_rx)
+    }
+
+    /// A `GatewayTransport` for the race test: `/me` names `key`, and the bound profile's
+    /// settings read waits until `release` fires, then fails.
+    struct HeldSettings {
+        ws_url: String,
+        key: Mutex<&'static str>,
+        settings_asked: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatewayTransport for HeldSettings {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            Box::pin(async move {
+                let body = match request.path.as_str() {
+                    "/realtime" => json!({ "data": { "url": self.ws_url, "key": "k" } }),
+                    "/me" => {
+                        let channel = self.key.lock().map(|k| *k).unwrap_or_default();
+                        json!({ "data": {
+                            "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                            "profile": { "id": 7, "name": "Nick", "settings_version": 5,
+                                         "updated_at": "2026-11-22T10:00:00Z" },
+                            "profile_channel": channel,
+                        } })
+                    }
+                    "/profiles/7/settings" => {
+                        self.settings_asked.notify_one();
+                        self.release.notified().await;
+                        return Ok(GatewayResponse {
+                            status: 503,
+                            body: "{}".to_owned(),
+                        });
+                    }
+                    _ => json!({ "auth": "sig" }),
+                };
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    /// `bound_profile()` reads key A, and its settings read is held while a concurrent
+    /// `me()` rotates the follower to key B. When the settings answer comes, the follower
+    /// stays on key B: it never goes back to the stale key A.
+    #[test]
+    fn a_slow_bound_profile_never_moves_the_follower_back_to_an_older_key() {
+        const KEY_A: &str = "private-conn-profile.aaaa0123456789abc";
+        const KEY_B: &str = "private-conn-profile.bbbb0123456789abc";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("race test rt");
+        let (ws_url, server_task, frames) = profile_reverb(&rt, KEY_B);
+        let transport = Arc::new(HeldSettings {
+            ws_url,
+            key: Mutex::new(KEY_A),
+            settings_asked: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
+
+        struct Quiet;
+        impl OrbitListener for Quiet {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {}
+        }
+        orbit.start_realtime(Arc::new(Quiet));
+        let wait_for =
+            |frames: &std::sync::mpsc::Receiver<(String, String)>, event: &str, channel: &str| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let rem = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .unwrap_or_else(|| panic!("never {event} {channel}"));
+                    let frame = frames.recv_timeout(rem).expect("a frame");
+                    if frame.0 == event && frame.1 == channel {
+                        return;
+                    }
+                }
+            };
+        wait_for(&frames, "pusher:subscribe", KEY_A);
+
+        // bound_profile reads key A, then waits on its settings read.
+        let reading = Arc::clone(&orbit);
+        let bound = rt.spawn(async move { reading.bound_profile().await });
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), transport.settings_asked.notified())
+                .await
+                .expect("the settings read started");
+        });
+
+        // Meanwhile another read rotates the key to B.
+        *transport.key.lock().expect("lock") = KEY_B;
+        rt.block_on(orbit.me()).expect("me");
+        wait_for(&frames, "pusher:subscribe", KEY_B);
+
+        // The settings answer arrives late; nothing moves the follower back to A.
+        transport.release.notify_one();
+        let result = rt.block_on(bound).expect("bound_profile task");
+        assert!(result.is_err(), "the held settings read answered 503");
+        std::thread::sleep(Duration::from_millis(300));
+        let after: Vec<_> = frames.try_iter().collect();
+        assert!(
+            !after.contains(&("pusher:subscribe".to_owned(), KEY_A.to_owned())),
+            "the follower went back to key A: {after:?}"
         );
 
         orbit.stop_realtime();

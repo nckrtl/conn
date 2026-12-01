@@ -1,13 +1,15 @@
 //! HTTP routes: the environment descriptor, pairing and auth, and the `/ws` upgrade.
 //! Shapes follow `packages/contracts/src/environmentHttp.ts` and `auth.ts`.
 
+pub mod middleware;
+
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Form, Json, Router,
     extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{self, Next},
+    middleware::{self as axum_middleware, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -110,7 +112,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ws", get(ws))
         .merge(crate::routes::router())
-        .layer(middleware::from_fn(cors))
+        .layer(axum_middleware::from_fn(cors))
         .with_state(state);
     // Existing conn-server routes match first; unmatched paths fall through to the embedded
     // Laravel router (with TrustHosts removed so loopback/Tailscale/LAN/Orbit hosts work).
@@ -4023,10 +4025,8 @@ done
 
     /// A storage failure in the exchange is the server's fault (`access_token_issuance_failed`),
     /// never a bad credential.
-    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_storage_failure_in_the_exchange_answers_500() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("conn-server-http-ro-{}", auth::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let auth = AuthStore::open(dir.join("auth.json")).unwrap();
@@ -4050,9 +4050,25 @@ done
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let app = auth.app_handle_for_test().unwrap().clone();
+        app.scope(async || {
+            laravel::db::query!(
+                "CREATE TRIGGER fail_http_auth_insert BEFORE INSERT ON auth_sessions
+                 BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END"
+            )
+            .statement()
+            .await
+        })
+        .await
+        .unwrap();
         let (status, body) = call(addr, head, &form).await;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        app.scope(async || {
+            laravel::db::query!("DROP TRIGGER fail_http_auth_insert")
+                .statement()
+                .await
+        })
+        .await
+        .unwrap();
         assert_eq!(status, 500, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["reason"],
@@ -4156,6 +4172,10 @@ done
 
     /// Blocking `AuthStore` disk I/O (lock contention on `auth.lock`) must run on the blocking
     /// pool so `/health` stays responsive on the single-threaded Tokio reactor.
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "test intentionally holds auth write_lock across await to verify revoke endpoints block on spawn_blocking, not the reactor"
+    )]
     #[tokio::test(flavor = "current_thread")]
     async fn revoke_endpoints_do_not_block_the_single_threaded_reactor() {
         let dir = std::env::temp_dir().join(format!("conn-http-nonblock-{}", auth::random_hex(6)));
@@ -4196,15 +4216,8 @@ done
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
 
-        // Hold `auth.lock` exclusively from another thread while sending revoke requests.
-        let lock_path = file.with_extension("lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        lock_file.lock().unwrap();
+        // Hold the auth store's write lock so revoke requests block inside `spawn_blocking`.
+        let lock_file = auth.lock_writes_for_test();
 
         let revoke_link_head = format!(
             "POST /api/auth/pairing-links/revoke HTTP/1.1\r\nauthorization: Bearer {}\r\ncontent-type: application/json",

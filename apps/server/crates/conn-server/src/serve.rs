@@ -236,9 +236,18 @@ pub async fn serve_with_instances(
         Ok(Err(error)) => or_exit(Err(error), "cannot carry over the T3 server's state"),
         Err(error) => or_exit(Err(error), "cannot carry over the T3 server's state"),
     }
+    // Boot `app.sqlite` before `Environment::load_with_app` so `AuthStore` shares the same
+    // `AppHandle` and registers itself into the Laravel container.
+    let laravel_app = or_exit(
+        crate::laravel_app::AppHandle::boot(&state_dir).await,
+        "cannot boot the Laravel application",
+    );
     let load_environment = {
         let state_dir = state_dir.clone();
-        tokio::task::spawn_blocking(move || Environment::load(&state_dir, label, cwd, restart))
+        let laravel_app = laravel_app.clone();
+        tokio::task::spawn_blocking(move || {
+            Environment::load_with_app(&state_dir, label, cwd, restart, laravel_app)
+        })
     };
     let environment = or_exit(
         or_exit(
@@ -281,10 +290,6 @@ pub async fn serve_with_instances(
         auth.set_desktop_bootstrap(desktop);
     }
 
-    let laravel_app = or_exit(
-        crate::laravel_app::AppHandle::boot(&state_dir).await,
-        "cannot boot the Laravel application",
-    );
     let files = Some(Arc::new(or_exit(
         conn_files::Files::open(&state_dir),
         "cannot open the files store",

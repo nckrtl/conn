@@ -16,8 +16,8 @@ use std::{
     collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use conn_contract::{
@@ -34,6 +34,8 @@ use conn_support::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
+
+use crate::laravel_app::AppHandle;
 
 /// `AuthStandardClientScopes` in `packages/contracts/src/auth.ts`.
 pub const STANDARD_SCOPES: &[&str] = &[
@@ -609,20 +611,21 @@ struct SpentT3Pairing {
     expires_at_ms: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Ticket {
     session: Hash,
     audience: Option<String>,
     expires_at_ms: u64,
 }
 
-/// Size and modification time of the auth file as last read or written.
-type Stamp = (u64, SystemTime);
+/// Marker key in `legacy_imports` preventing re-import of `auth.json`.
+const LEGACY_IMPORT_SOURCE: &str = "auth_json";
 
 #[derive(Clone, Default)]
 struct State {
     pairing: HashMap<Hash, StoredPairing>,
     sessions: HashMap<Hash, StoredSession>,
+    /// In-memory WS ticket fallback when `AuthStore::in_memory()` is used without `AppHandle`.
     tickets: HashMap<Hash, Ticket>,
     /// Open sockets per session id.
     connections: HashMap<String, usize>,
@@ -633,7 +636,8 @@ struct State {
     spent_t3: HashMap<String, u64>,
     /// `AuthFile::t3_carried_at_ms`.
     t3_carried_at: Option<u64>,
-    stamp: Option<Stamp>,
+    /// Monotonically incremented `auth_meta.revision` last loaded from `app.sqlite`.
+    revision: i64,
 }
 
 impl State {
@@ -671,11 +675,14 @@ impl State {
 
 pub struct AuthStore {
     state: Mutex<State>,
+    write_lock: Mutex<()>,
     desktop: Mutex<Option<DesktopBootstrap>>,
     /// T3's `server-signing-key`, read once when a T3-signed token first arrives.
     t3_key: Mutex<Option<Option<Vec<u8>>>>,
-    /// Where sessions and pairing links persist; `None` keeps them in memory (tests).
-    file: Option<PathBuf>,
+    /// State directory (`<state-dir>`); `None` keeps everything in memory (tests).
+    state_dir: Option<PathBuf>,
+    /// Embedded Laravel application backing `app.sqlite` and `laravel::cache`.
+    app: Option<AppHandle>,
     changes: broadcast::Sender<AccessChange>,
 }
 
@@ -683,34 +690,56 @@ impl std::fmt::Debug for AuthStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The state holds token hashes and pairing codes.
         f.debug_struct("AuthStore")
-            .field("file", &self.file)
+            .field("state_dir", &self.state_dir)
             .finish_non_exhaustive()
     }
 }
 
 impl AuthStore {
     pub fn in_memory() -> Arc<Self> {
-        Arc::new(Self::new(None))
+        Arc::new(Self::new(None, None))
     }
 
-    fn new(file: Option<PathBuf>) -> Self {
+    fn new(state_dir: Option<PathBuf>, app: Option<AppHandle>) -> Self {
         Self {
             state: Mutex::default(),
+            write_lock: Mutex::default(),
             desktop: Mutex::default(),
             t3_key: Mutex::default(),
-            file,
+            state_dir,
+            app,
             changes: broadcast::channel(64).0,
         }
     }
 
-    /// Loads the sessions and pairing links saved in `file`, if it exists.
-    pub fn open(file: PathBuf) -> io::Result<Arc<Self>> {
-        let store = Self::new(Some(file));
+    /// Opens the auth store backed by `app.sqlite` and `laravel::cache` using an already-booted
+    /// [`AppHandle`]. Runs the safe one-shot legacy import from `<state-dir>/auth.json` if needed
+    /// and registers the store in the Laravel container.
+    pub fn open_with_app(state_dir: PathBuf, app: AppHandle) -> io::Result<Arc<Self>> {
+        ensure_imported(&state_dir, &app)?;
+        let store = Arc::new(Self::new(Some(state_dir), Some(app.clone())));
         {
             let mut state = store.lock();
             store.reload(&mut state)?;
         }
-        Ok(Arc::new(store))
+        app.set_auth_store(Arc::clone(&store));
+        Ok(store)
+    }
+
+    /// Loads the sessions and pairing links for `path` (either `<state-dir>/auth.json` or
+    /// `<state-dir>`), booting an embedded [`AppHandle`] for `<state-dir>/app.sqlite`.
+    pub fn open(path: PathBuf) -> io::Result<Arc<Self>> {
+        let state_dir = if path.file_name().and_then(|n| n.to_str()) == Some("auth.json") {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            path
+        };
+        let dir = state_dir.clone();
+        let app = run_async(async move { AppHandle::boot(&dir).await })
+            .map_err(|error| io::Error::other(format!("cannot boot auth app.sqlite: {error}")))?;
+        Self::open_with_app(state_dir, app)
     }
 
     /// Accept Conn desktop's bootstrap credential from now on.
@@ -896,7 +925,7 @@ impl AuthStore {
         requested: Option<&[String]>,
         client: ClientInfo,
     ) -> Result<IssuedSession, ExchangeError> {
-        let Some(dir) = self.file.as_ref().and_then(|f| f.parent()) else {
+        let Some(dir) = self.state_dir.as_deref() else {
             return Err(ExchangeError::InvalidCredential);
         };
         let link = match crate::t3_carry::read_t3_pairing_code(dir, code, now_ms()) {
@@ -1110,6 +1139,16 @@ impl AuthStore {
         Ok(issued)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_writes_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        crate::lock(&self.write_lock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_handle_for_test(&self) -> Option<&AppHandle> {
+        self.app.as_ref()
+    }
+
     /// Runs a blocking auth store operation on Tokio's blocking pool so disk I/O
     /// (`auth.json` stat/read/lock/write) never stalls the single-threaded reactor.
     pub async fn blocking<T, F>(self: &Arc<Self>, op: F) -> io::Result<T>
@@ -1174,31 +1213,61 @@ impl AuthStore {
         let (session, _) = self
             .resolve(&state, bearer_token, now)
             .filter(|(_, s)| native_audience(s))?;
-        let ticket = random_hex(32);
+        let ticket_str = random_hex(32);
         let expires_at_ms = expires_at(now, TICKET_TTL_MS);
-        state.tickets.insert(
-            hash(&ticket),
-            Ticket {
-                session,
-                audience: audience.map(str::to_owned),
-                expires_at_ms,
-            },
-        );
-        Some((ticket, expires_at_ms))
+        let ticket_hash = hash(&ticket_str);
+        let ticket = Ticket {
+            session,
+            audience: audience.map(str::to_owned),
+            expires_at_ms,
+        };
+        if let Some(app) = self.app.clone() {
+            drop(state);
+            let cache_key = ticket_cache_key(&ticket_hash);
+            let put_result = run_async(async move {
+                app.scope(async || {
+                    laravel::cache::put(&cache_key, &ticket, Duration::from_millis(TICKET_TTL_MS))
+                        .await
+                })
+                .await
+            });
+            if let Err(error) = put_result {
+                eprintln!("conn-server: could not cache ws ticket: {error}");
+                return None;
+            }
+        } else {
+            state.tickets.insert(ticket_hash, ticket);
+        }
+        Some((ticket_str, expires_at_ms))
     }
 
     /// The session behind a ticket. A ticket minted for one route (`rpc`, `media`) is
     /// refused on another; an unbound ticket from the bare path works on both.
+    /// Tickets are multi-use within their 5-minute TTL (`cache::get`, never `cache::pull`).
     pub fn authenticate_ticket(&self, ticket: &str, route: &str) -> Option<Principal> {
         let now = now_ms();
-        let state = self.refresh_read();
-        let ticket = state
-            .tickets
-            .get(&hash(ticket))
-            .filter(|t| t.expires_at_ms > now)?;
+        let ticket_hash = hash(ticket);
+        let ticket = if let Some(app) = self.app.clone() {
+            let cache_key = ticket_cache_key(&ticket_hash);
+            run_async(async move {
+                app.scope(async || laravel::cache::get::<Ticket>(&cache_key).await)
+                    .await
+            })
+            .ok()
+            .flatten()
+            .filter(|t| t.expires_at_ms > now)?
+        } else {
+            let state = self.refresh_read();
+            state
+                .tickets
+                .get(&ticket_hash)
+                .filter(|t| t.expires_at_ms > now)
+                .cloned()?
+        };
         if ticket.audience.as_deref().is_some_and(|aud| aud != route) {
             return None;
         }
+        let state = self.refresh_read();
         state
             .sessions
             .get(&ticket.session)
@@ -1471,7 +1540,7 @@ impl AuthStore {
     fn t3_signing_key(&self) -> Option<Vec<u8>> {
         let mut cached = crate::lock(&self.t3_key);
         if cached.is_none() {
-            let dir = self.file.as_ref().and_then(|f| f.parent())?.join("secrets");
+            let dir = self.state_dir.as_ref()?.join("secrets");
             let key = conn_support::secret_store::read(&dir, T3_SIGNING_SECRET_NAME)
                 .unwrap_or_else(|error| {
                     eprintln!("conn-server: cannot read the T3 signing key: {error}");
@@ -1483,95 +1552,108 @@ impl AuthStore {
         cached.clone().flatten()
     }
 
-    /// Locks `self.state` after checking whether another process changed `auth.json`.
-    /// Performs `stat` and `read` outside the mutex so disk I/O never stalls lock-only
+    /// Locks `self.state` after checking whether another process incremented `auth_meta.revision`
+    /// in `app.sqlite`. Performs DB reads outside the mutex so I/O never stalls lock-only
     /// operations like `connect`/`disconnect`.
     fn refresh_read(&self) -> std::sync::MutexGuard<'_, State> {
-        let Some(path) = &self.file else {
+        let Some(app) = self.app.clone() else {
             let mut state = self.lock();
             let changes = state.purge(now_ms());
             self.announce(changes);
             return state;
         };
-        let disk_stamp = stamp(path);
-        let prev_stamp = {
-            let mut state = self.lock();
-            if disk_stamp == state.stamp {
+        let db_revision = match read_db_revision(&app) {
+            Ok(rev) => rev,
+            Err(error) => {
+                eprintln!("conn-server: could not read auth revision: {error}");
+                let mut state = self.lock();
                 let changes = state.purge(now_ms());
                 self.announce(changes);
                 return state;
             }
-            state.stamp
         };
-        // Stamp changed on disk: read and parse without holding `self.state`.
-        let loaded = read_auth_file(path);
+        let prev_revision = {
+            let mut state = self.lock();
+            if db_revision == state.revision {
+                let changes = state.purge(now_ms());
+                self.announce(changes);
+                return state;
+            }
+            state.revision
+        };
+        // Revision changed in SQLite: reload without holding `self.state`.
+        let loaded = load_db_state(&app);
         let mut state = self.lock();
-        if state.stamp != prev_stamp {
+        if state.revision != prev_revision {
             // Another write or reload already updated `state` while we were reading.
             let changes = state.purge(now_ms());
             self.announce(changes);
             return state;
         }
         match loaded {
-            Ok((file, stamp_before)) => {
-                let changes = apply_reloaded(&mut state, file, stamp_before);
+            Ok((file, rev)) => {
+                let changes = apply_reloaded(&mut state, file, rev);
                 self.announce(changes);
             }
             Err(error) => {
-                eprintln!("conn-server: could not read {}: {error}", path.display());
+                eprintln!("conn-server: could not read auth tables: {error}");
             }
         }
         state
     }
 
-    /// Reloads the file when another process changed it, and announces what moved.
-    /// Reads the file again when another process changed it. `false` when it could not: the
-    /// state in memory may then be stale.
+    /// Reloads from `app.sqlite` when another process changed `auth_meta.revision`, and announces
+    /// what moved. Returns `false` when the DB could not be read.
     fn refresh(&self, state: &mut State) -> bool {
-        let Some(path) = &self.file else {
+        let Some(app) = self.app.clone() else {
             let changes = state.purge(now_ms());
             self.announce(changes);
             return true;
         };
-        if stamp(path) == state.stamp {
+        let db_revision = match read_db_revision(&app) {
+            Ok(rev) => rev,
+            Err(error) => {
+                eprintln!("conn-server: could not read auth revision: {error}");
+                return false;
+            }
+        };
+        if db_revision == state.revision {
             let changes = state.purge(now_ms());
             self.announce(changes);
             return true;
         }
-        let (file, stamp_before) = match read_auth_file(path) {
+        let (file, rev) = match load_db_state(&app) {
             Ok(loaded) => loaded,
             Err(error) => {
-                eprintln!("conn-server: could not read {}: {error}", path.display());
+                eprintln!("conn-server: could not read auth tables: {error}");
                 return false;
             }
         };
-        let changes = apply_reloaded(state, file, stamp_before);
+        let changes = apply_reloaded(state, file, rev);
         self.announce(changes);
         true
     }
 
-    /// Replaces the persistent part of `state` with the file's content.
+    /// Replaces the persistent part of `state` with `app.sqlite`'s content.
     fn reload(&self, state: &mut State) -> io::Result<()> {
-        let Some(path) = &self.file else {
+        let Some(app) = self.app.clone() else {
             return Ok(());
         };
-        let (file, stamp_before) = read_auth_file(path)?;
-        replace_persistent(state, file, stamp_before);
+        let (file, rev) = load_db_state(&app)?;
+        replace_persistent(state, file, rev);
         Ok(())
     }
 
-    /// Runs `change` on a copy of fresh state under the cross-process lock, saves it, and
-    /// only then keeps it and announces. When the save fails, memory stays as it was.
+    /// Runs `change` on a copy of fresh state, persists it atomically to `app.sqlite` (bumping
+    /// `auth_meta.revision`), and only then keeps it and announces. When the save fails, memory
+    /// stays as it was.
     fn write(&self, change: impl FnOnce(&mut State) -> Vec<AccessChange>) -> io::Result<()> {
-        let _file_lock = match &self.file {
-            Some(path) => Some(lock_file(path)?),
-            None => None,
-        };
+        let _write_guard = crate::lock(&self.write_lock);
         let mut state = self.lock();
         // A write from a stale snapshot could bring back what another process removed.
         if !self.refresh(&mut state) {
             return Err(io::Error::other(
-                "could not read the auth file before writing it",
+                "could not read the auth database before writing it",
             ));
         }
         let mut next = state.clone();
@@ -1587,8 +1669,8 @@ impl AuthStore {
                 .keys()
                 .any(|k| !state.sessions.contains_key(k))
             || next.spent_t3 != state.spent_t3;
-        if changed && let Some(path) = &self.file {
-            let file = AuthFile {
+        if changed && let Some(app) = self.app.clone() {
+            let snapshot = AuthFile {
                 version: 1,
                 sessions: next.sessions.values().cloned().collect(),
                 pairing_links: next.pairing.values().cloned().collect(),
@@ -1602,9 +1684,8 @@ impl AuthStore {
                     .collect(),
                 t3_carried_at_ms: next.t3_carried_at,
             };
-            let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-            write_private(path, &bytes)?;
-            next.stamp = stamp(path);
+            let new_rev = persist_db_state(&app, snapshot)?;
+            next.revision = new_rev;
         }
         *state = next;
         drop(state);
@@ -1910,19 +1991,461 @@ fn session_to_contract(
     }
 }
 
-/// Reads and parses `auth.json` alongside its pre-read stamp (without holding `State`'s lock).
-fn read_auth_file(path: &Path) -> io::Result<(AuthFile, Option<Stamp>)> {
-    let stamp_before = stamp(path);
-    let file: AuthFile = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => AuthFile::default(),
-        Err(error) => return Err(error),
-    };
-    Ok((file, stamp_before))
+fn auth_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build auth DB runtime")
+    });
+    &RUNTIME
 }
 
-fn replace_persistent(state: &mut State, file: AuthFile, stamp_before: Option<Stamp>) {
+fn run_async<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| auth_runtime().block_on(future))
+                .join()
+                .expect("auth DB runtime thread")
+        })
+    } else {
+        auth_runtime().block_on(future)
+    }
+}
+
+fn ticket_cache_key(ticket_hash: &Hash) -> String {
+    format!("ws_ticket:{}", hex(ticket_hash))
+}
+
+fn t3_carry_pending_lists_auth(state_dir: &Path) -> io::Result<bool> {
+    match fs::read_to_string(state_dir.join("t3-carry.pending")) {
+        Ok(content) => Ok(content.lines().any(|line| line.trim() == "auth.json")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn ms_to_i64(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+fn i64_to_ms(ms: i64) -> u64 {
+    u64::try_from(ms).unwrap_or(0)
+}
+
+/// Safe one-shot legacy import of `<state-dir>/auth.json` into `app.sqlite`.
+///
+/// - Skips if `legacy_imports` already has `source = "auth_json"`.
+/// - Reads `auth.json` while briefly holding `auth.lock`, then inserts sessions, pairing links,
+///   spent T3 pairings, and `t3_carried_at_ms` inside one transaction (`INSERT OR IGNORE`).
+/// - Writes the `legacy_imports("auth_json")` marker ONLY when `t3-carry.pending` does not list
+///   `auth.json` and the transaction succeeds. Never writes the marker on transient I/O or SQL
+///   errors. Leaves `auth.json` untouched on disk.
+fn ensure_imported(state_dir: &Path, app: &AppHandle) -> io::Result<()> {
+    let app_check = app.clone();
+    let already_imported = run_async(async move {
+        app_check
+            .scope(async || -> laravel::Result<bool> {
+                let source = LEGACY_IMPORT_SOURCE;
+                let row = laravel::db::query!(
+                    "SELECT source FROM legacy_imports WHERE source = {source}"
+                )
+                .select()
+                .await?
+                .into_iter()
+                .next();
+                Ok(row.is_some())
+            })
+            .await
+    })
+    .map_err(|error| io::Error::other(format!("cannot check legacy_imports: {error}")))?;
+    if already_imported {
+        return Ok(());
+    }
+
+    let auth_path = state_dir.join("auth.json");
+    let legacy_file: Option<AuthFile> = if auth_path.try_exists()? {
+        let _lock = lock_file(&auth_path)?;
+        match fs::read(&auth_path) {
+            Ok(bytes) => {
+                let parsed: AuthFile = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Some(parsed)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+
+    let mark_imported = !t3_carry_pending_lists_auth(state_dir)?;
+    let imported_at_ms = ms_to_i64(now_ms());
+    let app_tx = app.clone();
+    run_async(async move {
+        app_tx
+            .scope(async || -> laravel::Result<()> {
+                laravel::db::transaction(async |tx| {
+                    if let Some(file) = legacy_file {
+                        // While `t3-carry.pending` lists `auth.json`, a repeated carry-over may
+                        // have refreshed T3's sessions/links; replace only T3-carried rows so
+                        // sessions/links issued here stay intact.
+                        if !mark_imported {
+                            laravel::db::query!(
+                                tx,
+                                "DELETE FROM auth_sessions WHERE t3_signed = 1"
+                            )
+                            .statement()
+                            .await?;
+                            laravel::db::query!(tx, "DELETE FROM pairing_links WHERE t3 = 1")
+                                .statement()
+                                .await?;
+                        }
+                        for s in file.sessions {
+                            let scopes_json =
+                                serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
+                            let issued_at_ms = ms_to_i64(s.issued_at_ms);
+                            let expires_at_ms = ms_to_i64(s.expires_at_ms);
+                            let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
+                            laravel::db::query!(
+                                tx,
+                                "INSERT OR IGNORE INTO auth_sessions (
+                                    session_id, token_hash, subject, scopes_json, method,
+                                    client_label, client_ip_address, client_user_agent,
+                                    client_device_type, client_os, client_browser,
+                                    issued_at_ms, expires_at_ms, last_connected_at_ms,
+                                    runtime_mode_ceiling, peer_link, t3_signed
+                                ) VALUES (
+                                    {s.id}, {s.token_hash}, {s.subject}, {scopes_json}, {s.method},
+                                    {s.client.label}, {s.client.ip_address}, {s.client.user_agent},
+                                    {s.client.device_type}, {s.client.os}, {s.client.browser},
+                                    {issued_at_ms}, {expires_at_ms}, {last_connected_at_ms},
+                                    {s.runtime_mode_ceiling}, {s.peer_link}, {s.t3_signed}
+                                )"
+                            )
+                            .statement()
+                            .await?;
+                        }
+                        for spent in file.spent_t3_pairing {
+                            let expires_at_ms = ms_to_i64(spent.expires_at_ms);
+                            laravel::db::query!(
+                                tx,
+                                "INSERT OR IGNORE INTO auth_spent_t3_pairings (id, expires_at_ms)
+                                 VALUES ({spent.id}, {expires_at_ms})"
+                            )
+                            .statement()
+                            .await?;
+                        }
+                        for l in file.pairing_links {
+                            let scopes_json =
+                                serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
+                            let created_at_ms = ms_to_i64(l.created_at_ms);
+                            let expires_at_ms = ms_to_i64(l.expires_at_ms);
+                            let session_ttl_ms = l.session_ttl_ms.map(ms_to_i64);
+                            laravel::db::query!(
+                                tx,
+                                "INSERT OR IGNORE INTO pairing_links (
+                                    id, code_hash, scopes_json, subject, label,
+                                    created_at_ms, expires_at_ms, t3, session_ttl_ms
+                                ) SELECT
+                                    {l.id}, {l.code_hash}, {scopes_json}, {l.subject}, {l.label},
+                                    {created_at_ms}, {expires_at_ms}, {l.t3}, {session_ttl_ms}
+                                  WHERE NOT EXISTS (
+                                      SELECT 1 FROM auth_spent_t3_pairings WHERE id = {l.id}
+                                  )"
+                            )
+                            .statement()
+                            .await?;
+                        }
+                        if let Some(carried_at) = file.t3_carried_at_ms {
+                            let carried_i64 = ms_to_i64(carried_at);
+                            laravel::db::query!(
+                                tx,
+                                "INSERT INTO auth_meta (key, int_value)
+                                 VALUES ('t3_carried_at_ms', {carried_i64})
+                                 ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value"
+                            )
+                            .statement()
+                            .await?;
+                        } else if !mark_imported {
+                            laravel::db::query!(
+                                tx,
+                                "DELETE FROM auth_meta WHERE key = 't3_carried_at_ms'"
+                            )
+                            .statement()
+                            .await?;
+                        }
+                        laravel::db::query!(
+                            tx,
+                            "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
+                             ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1"
+                        )
+                        .statement()
+                        .await?;
+                    }
+                    if mark_imported {
+                        let source = LEGACY_IMPORT_SOURCE;
+                        laravel::db::query!(
+                            tx,
+                            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+                             VALUES ({source}, {imported_at_ms})"
+                        )
+                        .statement()
+                        .await?;
+                    }
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    })
+    .map_err(|error| io::Error::other(format!("cannot import legacy auth.json: {error}")))
+}
+
+fn read_db_revision(app: &AppHandle) -> io::Result<i64> {
+    let app = app.clone();
+    run_async(async move {
+        app.scope(async || -> laravel::Result<i64> {
+            let row = laravel::db::query!("SELECT int_value FROM auth_meta WHERE key = 'revision'")
+                .select()
+                .await?
+                .into_iter()
+                .next();
+            match row {
+                Some(row) => Ok(row.try_get::<Option<i64>>("int_value")?.unwrap_or(0)),
+                None => Ok(0),
+            }
+        })
+        .await
+    })
+    .map_err(|error| io::Error::other(format!("cannot read auth revision: {error}")))
+}
+
+fn load_db_state(app: &AppHandle) -> io::Result<(AuthFile, i64)> {
+    let app = app.clone();
+    run_async(async move {
+        app.scope(async || -> laravel::Result<(AuthFile, i64)> {
+            let session_rows = laravel::db::query!(
+                "SELECT session_id, token_hash, subject, scopes_json, method,
+                        client_label, client_ip_address, client_user_agent,
+                        client_device_type, client_os, client_browser,
+                        issued_at_ms, expires_at_ms, last_connected_at_ms,
+                        runtime_mode_ceiling, peer_link, t3_signed
+                 FROM auth_sessions"
+            )
+            .select()
+            .await?;
+
+            let mut sessions = Vec::with_capacity(session_rows.len());
+            for row in session_rows {
+                let scopes_json: String = row.try_get("scopes_json")?;
+                let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+                sessions.push(StoredSession {
+                    id: row.try_get("session_id")?,
+                    token_hash: row.try_get("token_hash")?,
+                    subject: row.try_get("subject")?,
+                    scopes,
+                    method: row.try_get("method")?,
+                    client: ClientInfo {
+                        label: row.try_get("client_label")?,
+                        ip_address: row.try_get("client_ip_address")?,
+                        user_agent: row.try_get("client_user_agent")?,
+                        device_type: row.try_get("client_device_type")?,
+                        os: row.try_get("client_os")?,
+                        browser: row.try_get("client_browser")?,
+                    },
+                    issued_at_ms: i64_to_ms(row.try_get::<i64>("issued_at_ms")?),
+                    expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
+                    last_connected_at_ms: row
+                        .try_get::<Option<i64>>("last_connected_at_ms")?
+                        .map(i64_to_ms),
+                    runtime_mode_ceiling: row.try_get("runtime_mode_ceiling")?,
+                    peer_link: row.try_get::<bool>("peer_link")?,
+                    t3_signed: row.try_get::<bool>("t3_signed")?,
+                });
+            }
+
+            let link_rows = laravel::db::query!(
+                "SELECT id, code_hash, scopes_json, subject, label,
+                        created_at_ms, expires_at_ms, t3, session_ttl_ms
+                 FROM pairing_links"
+            )
+            .select()
+            .await?;
+
+            let mut pairing_links = Vec::with_capacity(link_rows.len());
+            for row in link_rows {
+                let scopes_json: String = row.try_get("scopes_json")?;
+                let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+                pairing_links.push(StoredPairing {
+                    id: row.try_get("id")?,
+                    code_hash: row.try_get("code_hash")?,
+                    scopes,
+                    subject: row.try_get("subject")?,
+                    label: row.try_get("label")?,
+                    created_at_ms: i64_to_ms(row.try_get::<i64>("created_at_ms")?),
+                    expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
+                    t3: row.try_get::<bool>("t3")?,
+                    session_ttl_ms: row.try_get::<Option<i64>>("session_ttl_ms")?.map(i64_to_ms),
+                });
+            }
+
+            let spent_rows =
+                laravel::db::query!("SELECT id, expires_at_ms FROM auth_spent_t3_pairings")
+                    .select()
+                    .await?;
+            let mut spent_t3_pairing = Vec::with_capacity(spent_rows.len());
+            for row in spent_rows {
+                spent_t3_pairing.push(SpentT3Pairing {
+                    id: row.try_get("id")?,
+                    expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
+                });
+            }
+
+            let meta_rows = laravel::db::query!("SELECT key, int_value FROM auth_meta")
+                .select()
+                .await?;
+            let mut revision = 0i64;
+            let mut t3_carried_at_ms = None;
+            for row in meta_rows {
+                let key: String = row.try_get("key")?;
+                let val: Option<i64> = row.try_get("int_value")?;
+                if key == "revision" {
+                    revision = val.unwrap_or(0);
+                } else if key == "t3_carried_at_ms" {
+                    t3_carried_at_ms = val.map(i64_to_ms);
+                }
+            }
+
+            Ok((
+                AuthFile {
+                    version: 1,
+                    sessions,
+                    pairing_links,
+                    spent_t3_pairing,
+                    t3_carried_at_ms,
+                },
+                revision,
+            ))
+        })
+        .await
+    })
+    .map_err(|error| io::Error::other(format!("cannot load auth tables: {error}")))
+}
+
+fn persist_db_state(app: &AppHandle, file: AuthFile) -> io::Result<i64> {
+    let app = app.clone();
+    run_async(async move {
+        app.scope(async || -> laravel::Result<i64> {
+            laravel::db::transaction(async |tx| {
+                laravel::db::query!(tx, "DELETE FROM auth_sessions")
+                    .statement()
+                    .await?;
+                for s in file.sessions {
+                    let scopes_json =
+                        serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
+                    let issued_at_ms = ms_to_i64(s.issued_at_ms);
+                    let expires_at_ms = ms_to_i64(s.expires_at_ms);
+                    let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
+                    laravel::db::query!(
+                        tx,
+                        "INSERT INTO auth_sessions (
+                            session_id, token_hash, subject, scopes_json, method,
+                            client_label, client_ip_address, client_user_agent,
+                            client_device_type, client_os, client_browser,
+                            issued_at_ms, expires_at_ms, last_connected_at_ms,
+                            runtime_mode_ceiling, peer_link, t3_signed
+                        ) VALUES (
+                            {s.id}, {s.token_hash}, {s.subject}, {scopes_json}, {s.method},
+                            {s.client.label}, {s.client.ip_address}, {s.client.user_agent},
+                            {s.client.device_type}, {s.client.os}, {s.client.browser},
+                            {issued_at_ms}, {expires_at_ms}, {last_connected_at_ms},
+                            {s.runtime_mode_ceiling}, {s.peer_link}, {s.t3_signed}
+                        )"
+                    )
+                    .statement()
+                    .await?;
+                }
+
+                laravel::db::query!(tx, "DELETE FROM pairing_links")
+                    .statement()
+                    .await?;
+                for l in file.pairing_links {
+                    let scopes_json =
+                        serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
+                    let created_at_ms = ms_to_i64(l.created_at_ms);
+                    let expires_at_ms = ms_to_i64(l.expires_at_ms);
+                    let session_ttl_ms = l.session_ttl_ms.map(ms_to_i64);
+                    laravel::db::query!(
+                        tx,
+                        "INSERT INTO pairing_links (
+                            id, code_hash, scopes_json, subject, label,
+                            created_at_ms, expires_at_ms, t3, session_ttl_ms
+                        ) VALUES (
+                            {l.id}, {l.code_hash}, {scopes_json}, {l.subject}, {l.label},
+                            {created_at_ms}, {expires_at_ms}, {l.t3}, {session_ttl_ms}
+                        )"
+                    )
+                    .statement()
+                    .await?;
+                }
+
+                laravel::db::query!(tx, "DELETE FROM auth_spent_t3_pairings")
+                    .statement()
+                    .await?;
+                for spent in file.spent_t3_pairing {
+                    let expires_at_ms = ms_to_i64(spent.expires_at_ms);
+                    laravel::db::query!(
+                        tx,
+                        "INSERT INTO auth_spent_t3_pairings (id, expires_at_ms)
+                         VALUES ({spent.id}, {expires_at_ms})"
+                    )
+                    .statement()
+                    .await?;
+                }
+
+                if let Some(carried_at) = file.t3_carried_at_ms {
+                    let carried_i64 = ms_to_i64(carried_at);
+                    laravel::db::query!(
+                        tx,
+                        "INSERT INTO auth_meta (key, int_value)
+                         VALUES ('t3_carried_at_ms', {carried_i64})
+                         ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value"
+                    )
+                    .statement()
+                    .await?;
+                }
+
+                laravel::db::query!(
+                    tx,
+                    "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
+                     ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1"
+                )
+                .statement()
+                .await?;
+                let row = laravel::db::query!(
+                    tx,
+                    "SELECT int_value FROM auth_meta WHERE key = 'revision'"
+                )
+                .select()
+                .await?
+                .into_iter()
+                .next();
+                let new_rev = row
+                    .and_then(|r| r.try_get::<Option<i64>>("int_value").ok().flatten())
+                    .unwrap_or(1);
+                Ok(new_rev)
+            })
+            .await
+        })
+        .await
+    })
+    .map_err(|error| io::Error::other(format!("cannot persist auth tables: {error}")))
+}
+
+fn replace_persistent(state: &mut State, file: AuthFile, revision: i64) {
     state.sessions.clear();
     state.pairing.clear();
     state.spent_t3 = file
@@ -1941,15 +2464,11 @@ fn replace_persistent(state: &mut State, file: AuthFile, stamp_before: Option<St
             state.pairing.insert(hash, link);
         }
     }
-    state.stamp = stamp_before;
+    state.revision = revision;
     state.purge(now_ms());
 }
 
-fn apply_reloaded(
-    state: &mut State,
-    file: AuthFile,
-    stamp_before: Option<Stamp>,
-) -> Vec<AccessChange> {
+fn apply_reloaded(state: &mut State, file: AuthFile, revision: i64) -> Vec<AccessChange> {
     let before_links: Vec<String> = state.pairing.values().map(|l| l.id.clone()).collect();
     let hidden_before: Vec<String> = state
         .pairing
@@ -1958,7 +2477,7 @@ fn apply_reloaded(
         .map(|l| l.id.clone())
         .collect();
     let before_sessions: Vec<StoredSession> = state.sessions.values().cloned().collect();
-    replace_persistent(state, file, stamp_before);
+    replace_persistent(state, file, revision);
     let mut changes = Vec::new();
     for id in &before_links {
         if !state.pairing.values().any(|l| &l.id == id) {
@@ -1986,12 +2505,6 @@ fn apply_reloaded(
         }
     }
     changes
-}
-
-/// The file's size and modification time, or `None` when it does not exist.
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
 }
 
 /// Holds `<file>.lock` exclusively until dropped, so the server and the CLI never write over
@@ -2614,11 +3127,20 @@ mod tests {
                 ClientInfo::default(),
             )
             .unwrap();
-        let saved = fs::read_to_string(&file).unwrap();
+        let db_path = dir.join(crate::laravel_app::APP_DB_FILE);
+        let rev_before = read_db_revision(store.app.as_ref().unwrap()).unwrap();
+        let mtime_before = fs::metadata(&db_path).unwrap().modified().unwrap();
         let id = session.principal.session_id;
         let mut changes = store.subscribe();
         let guard = store.connect(&id);
-        assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+        assert_eq!(
+            read_db_revision(store.app.as_ref().unwrap()).unwrap(),
+            rev_before
+        );
+        assert_eq!(
+            fs::metadata(&db_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
         assert_eq!(
             changes.try_recv().unwrap(),
             AccessChange::ClientUpserted(id.clone())
@@ -2654,13 +3176,24 @@ mod tests {
         let link = store
             .issue_pairing_code(Some("later".into()), PAIRING_CODE_TTL_MS)
             .unwrap();
-        let saved = fs::read_to_string(&file).unwrap();
-        assert!(!saved.contains(&session.token));
-        assert!(!saved.contains(&link.code));
+        let db_bytes = fs::read(dir.join(crate::laravel_app::APP_DB_FILE)).unwrap();
+        assert!(
+            !db_bytes
+                .windows(session.token.len())
+                .any(|w| w == session.token.as_bytes())
+        );
+        assert!(
+            !db_bytes
+                .windows(link.code.len())
+                .any(|w| w == link.code.as_bytes())
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            let mode = fs::metadata(dir.join(crate::laravel_app::APP_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         let reopened = AuthStore::open(file).unwrap();
@@ -2674,10 +3207,8 @@ mod tests {
 
     /// A write that fails leaves memory as it was: the code stays unspent, no session appears
     /// that nobody holds, and the caller learns it was a storage failure.
-    #[cfg(unix)]
     #[test]
     fn a_failed_write_changes_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("auth-readonly");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file.clone()).unwrap();
@@ -2685,15 +3216,40 @@ mod tests {
             .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
             .unwrap()
             .code;
-        let saved = fs::read(&file).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let app = store.app.as_ref().unwrap().clone();
+        let rev_before = read_db_revision(&app).unwrap();
+        // Force a SQLite write failure inside the transaction.
+        let app_fail = app.clone();
+        run_async(async move {
+            app_fail
+                .scope(async || {
+                    laravel::db::query!(
+                        "CREATE TRIGGER fail_auth_insert BEFORE INSERT ON auth_sessions
+                         BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END"
+                    )
+                    .statement()
+                    .await
+                })
+                .await
+        })
+        .unwrap();
         let failed = store.exchange(&code, None, ClientInfo::default());
         let sessions_while_failed = store.client_sessions(None).len();
         let links_while_failed = store.pairing_links().len();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let app_clear = app.clone();
+        run_async(async move {
+            app_clear
+                .scope(async || {
+                    laravel::db::query!("DROP TRIGGER fail_auth_insert")
+                        .statement()
+                        .await
+                })
+                .await
+        })
+        .unwrap();
         assert_eq!(failed.unwrap_err(), ExchangeError::Storage);
         assert_eq!((sessions_while_failed, links_while_failed), (0, 1));
-        assert_eq!(fs::read(&file).unwrap(), saved);
+        assert_eq!(read_db_revision(&app).unwrap(), rev_before);
         // The next write saves only what it made; the code still works once.
         let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
         let reopened = AuthStore::open(file).unwrap();
@@ -2944,6 +3500,8 @@ mod tests {
         );
         // Without `replace`, an existing file is kept.
         assert!(!write_t3_import(&file, vec![], vec![], false, now_ms()).unwrap());
+        // Simulate `t3_carry::carry_t3_state` marking `auth.json` pending until thread import.
+        fs::write(dir.join("t3-carry.pending"), "auth.json\n").unwrap();
         let store = AuthStore::open(file.clone()).unwrap();
         let own = store
             .issue_session(SessionRequest {
@@ -3109,6 +3667,53 @@ mod tests {
         // Revoking ends the carried session.
         assert!(store.revoke_session(None, "s-native").unwrap().unwrap());
         assert!(store.authenticate_bearer(&token).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_import_failure_does_not_mark_imported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("auth-legacy-retry");
+        let auth_path = dir.join("auth.json");
+        let later = now_ms() + 60 * MINUTE_MS;
+        let token = "legacy-retry-token";
+        let legacy = AuthFile {
+            version: 1,
+            sessions: vec![StoredSession {
+                id: "s-retry".into(),
+                token_hash: hex(&hash(token)),
+                subject: SUBJECT_CLI_SESSION.into(),
+                scopes: vec!["orchestration:read".into()],
+                method: METHOD_BEARER.into(),
+                client: ClientInfo::default(),
+                issued_at_ms: now_ms(),
+                expires_at_ms: later,
+                last_connected_at_ms: None,
+                runtime_mode_ceiling: None,
+                peer_link: false,
+                t3_signed: false,
+            }],
+            pairing_links: Vec::new(),
+            spent_t3_pairing: Vec::new(),
+            t3_carried_at_ms: None,
+        };
+        write_private(&auth_path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        // Make auth.json unreadable: open must fail and leave legacy_imports unmarked.
+        fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let err = AuthStore::open(auth_path.clone()).expect_err("unreadable auth.json must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Restore permissions and retry: legacy_imports("auth_json") must not have been written,
+        // so the retry imports the session from auth.json.
+        fs::set_permissions(&auth_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = AuthStore::open(auth_path).expect("retry after restoring permissions succeeds");
+        let principal = store
+            .authenticate_bearer(token)
+            .expect("legacy session imported on retry");
+        assert_eq!(principal.session_id, "s-retry");
         let _ = fs::remove_dir_all(&dir);
     }
 }

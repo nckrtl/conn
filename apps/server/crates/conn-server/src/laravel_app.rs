@@ -6,6 +6,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -45,6 +46,20 @@ pub enum LaravelAppError {
     Migrate { code: u8, output: String },
 }
 
+/// Container service holding the process's [`crate::auth::AuthStore`] once opened.
+#[derive(Clone, Debug, Default)]
+pub struct AuthStoreSlot(Arc<OnceLock<Arc<crate::auth::AuthStore>>>);
+
+impl AuthStoreSlot {
+    pub fn get(&self) -> Option<&Arc<crate::auth::AuthStore>> {
+        self.0.get()
+    }
+
+    pub fn set(&self, store: Arc<crate::auth::AuthStore>) {
+        let _ = self.0.set(store);
+    }
+}
+
 /// Clonable handle to the booted `laravel-rust` [`Application`].
 ///
 /// Stored in [`crate::methods::Deps`] so RPC methods and background tasks can enter
@@ -55,6 +70,7 @@ pub struct AppHandle {
     app: Application,
     db_path: PathBuf,
     key_path: PathBuf,
+    auth_slot: AuthStoreSlot,
     /// Test-only: route DB operations through an unpaused helper runtime so `#[tokio::test(start_paused = true)]`
     /// tests do not trip SQLx's `acquire_timeout` or Laravel's connection-parking sweep timer.
     #[cfg(test)]
@@ -128,11 +144,13 @@ impl AppHandle {
         .await
         .map_err(|error| LaravelAppError::Join(error.to_string()))??;
 
+        let auth_slot = AuthStoreSlot::default();
         let app = build_application(
             state_dir,
             &db_path,
             app_key,
             app_previous_keys_override,
+            auth_slot.clone(),
             configure_routing,
         )?;
         app.boot()
@@ -157,6 +175,7 @@ impl AppHandle {
             app,
             db_path,
             key_path,
+            auth_slot,
             #[cfg(test)]
             use_test_runtime: false,
         })
@@ -192,6 +211,12 @@ impl AppHandle {
             return run_on_test_runtime(self.app.scope(async move || callback().await));
         }
         self.app.scope(async move || callback().await).await
+    }
+
+    /// Registers the opened [`crate::auth::AuthStore`] in the Laravel container so HTTP
+    /// middleware can resolve it via [`AuthStoreSlot`].
+    pub fn set_auth_store(&self, store: Arc<crate::auth::AuthStore>) {
+        self.auth_slot.set(store);
     }
 
     /// Returns a cloned Axum router for the Laravel application, ready to mount alongside
@@ -237,6 +262,7 @@ fn build_application(
     db_path: &Path,
     app_key: String,
     app_previous_keys: Option<String>,
+    auth_slot: AuthStoreSlot,
     configure_routing: Option<RouteConfigurator>,
 ) -> Result<Application, LaravelAppError> {
     let sqlite_options = SqliteConnectOptions::new()
@@ -284,7 +310,8 @@ fn build_application(
             config.database.default = "sqlite".to_owned();
             config.database.add_connection("sqlite", connection);
         })
-        .with_services(|registrar| {
+        .with_services(move |registrar| {
+            registrar.instance(auth_slot);
             registrar.discover(env!("CARGO_CRATE_NAME"));
         })
         .with_migrations(laravel::db::migrations!("database/migrations"))
@@ -493,6 +520,10 @@ mod tests {
             "scheduled_tasks",
             "scheduled_task_webhook_deliveries",
             "scheduled_task_webhook_replay_keys",
+            "auth_sessions",
+            "pairing_links",
+            "auth_spent_t3_pairings",
+            "auth_meta",
         ] {
             let has_table = app
                 .scope(async || {
@@ -527,6 +558,7 @@ mod tests {
             "2026_12_01_000003_create_annotations_table",
             "2026_12_01_000004_create_secret_requests_table",
             "2026_12_01_000005_create_scheduled_tasks_tables",
+            "2026_12_01_000006_create_auth_tables",
         ] {
             assert!(
                 ran.iter().any(|name| name == expected),

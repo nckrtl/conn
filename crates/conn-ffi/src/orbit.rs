@@ -1663,49 +1663,37 @@ const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
 const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 
 /// Hands the private profile channel that each `GET /api/v1/conn/me` read returns to the
-/// active realtime follower, in the order the reads were sent. Any read may rotate the key.
-/// A read takes a ticket before it is sent, and its answer applies only when no read sent
-/// after it has applied already, so a slow read never moves the follower back to an older key.
+/// active realtime follower. Any read may rotate the key, so reads run one at a time, each
+/// from sending the request to applying its channel: answers apply in the order the Gateway
+/// served them, and a slow read never moves the follower back to an older key. Only the `/me`
+/// read is inside the gate; what a caller reads after it (settings, the fleet) is not.
 #[derive(Debug, Default)]
 struct ProfileChannelFeed {
-    state: Mutex<ProfileChannelState>,
-}
-
-#[derive(Debug, Default)]
-struct ProfileChannelState {
-    issued: u64,
-    applied: u64,
-    follower: std::sync::Weak<TasksFollower>,
+    gate: tokio::sync::Mutex<()>,
+    follower: Mutex<std::sync::Weak<TasksFollower>>,
 }
 
 impl ProfileChannelFeed {
-    /// The ticket of a `/conn/me` read about to be sent.
-    fn ticket(&self) -> u64 {
-        self.state.lock().map_or(0, |mut state| {
-            state.issued += 1;
-            state.issued
-        })
+    /// `GET /api/v1/conn/me`, and its channel to the active follower before the next read
+    /// may start.
+    async fn read_me(
+        &self,
+        client: &OrbitProfileClient,
+    ) -> conn_orbit::profile::ProfileResult<OrbitNode> {
+        let _turn = self.gate.lock().await;
+        let node = client.me().await?;
+        let follower = self.follower.lock().ok().and_then(|weak| weak.upgrade());
+        if let Some(follower) = follower {
+            follower.set_profile_channel(node.profile_channel.clone());
+        }
+        Ok(node)
     }
 
-    /// The channel a `/conn/me` read with `ticket` returned. Checked and applied under one
-    /// lock, so two answers can never be applied in the wrong order.
-    fn note_profile_channel(&self, ticket: u64, channel: Option<String>) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if ticket <= state.applied {
-            return;
-        }
-        state.applied = ticket;
-        if let Some(follower) = state.follower.upgrade() {
-            follower.set_profile_channel(channel);
-        }
-    }
-
-    /// The follower that later answers go to.
+    /// The follower that later answers go to. `start_realtime` calls it under the realtime
+    /// lock, with the handle it installs.
     fn attach(&self, follower: &Arc<TasksFollower>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.follower = Arc::downgrade(follower);
+        if let Ok(mut current) = self.follower.lock() {
+            *current = Arc::downgrade(follower);
         }
     }
 }
@@ -1873,10 +1861,8 @@ impl OrbitCore {
         let feed = Arc::clone(&self.profile_channels);
         let fleet = self
             .spawn_on_rt(async move {
-                let ticket = feed.ticket();
-                let me = profile.me().await.map_err(FfiError::from)?;
-                // At once: the fleet read below may fail.
-                feed.note_profile_channel(ticket, me.profile_channel);
+                // Its channel reaches the follower at once: the fleet read below may fail.
+                feed.read_me(&profile).await.map_err(FfiError::from)?;
                 client.list_fleet(None).await.map_err(FfiError::from)
             })
             .await;
@@ -2013,11 +1999,8 @@ impl OrbitCore {
         let feed = Arc::clone(&self.profile_channels);
         let node = self
             .spawn_on_rt(async move {
-                let ticket = feed.ticket();
-                let node = client.me().await.map_err(FfiError::from)?;
                 // A read may rotate the key: the live follower moves to it at once.
-                feed.note_profile_channel(ticket, node.profile_channel.clone());
-                Ok(node)
+                feed.read_me(&client).await.map_err(FfiError::from)
             })
             .await?;
         Ok(node.into())
@@ -2166,11 +2149,9 @@ impl OrbitCore {
         let client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
         self.spawn_on_rt(async move {
-            let ticket = feed.ticket();
-            let me = client.me().await.map_err(FfiError::from)?;
-            // At once, before the settings read: a slow settings answer must not hold back,
-            // or later undo, a key another read rotated meanwhile.
-            feed.note_profile_channel(ticket, me.profile_channel);
+            // Its channel applies inside `read_me`, before the settings read: a slow settings
+            // answer can neither hold back nor later undo a key another read rotated meanwhile.
+            let me = feed.read_me(&client).await.map_err(FfiError::from)?;
             let Some(profile) = me.profile else {
                 return Ok(None);
             };
@@ -2598,6 +2579,13 @@ impl OrbitCore {
     /// the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
     /// Replaces any active follower.
     pub fn start_realtime(&self, listener: Arc<dyn OrbitListener>) {
+        // One lifecycle lock across making the follower, attaching it to the profile feed and
+        // installing its handle, so two concurrent starts can never leave the feed pointing
+        // at a follower whose handle the other start replaced. Nothing here awaits.
+        let mut slot = self
+            .realtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tasks_client = self.tasks_client();
         let mut invalidations = tasks_client.subscribe();
         let follower = Arc::new(follow_orbit_tasks(&self.runtime_handle, tasks_client));
@@ -2611,19 +2599,13 @@ impl OrbitCore {
         // the same ordered feed.
         let profile_client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
+        // Attached before the renewal task starts, so its first read reaches this follower.
         feed.attach(&follower);
         let weak_follower = Arc::downgrade(&follower);
         let profile_channel_task = self.runtime_handle.spawn(async move {
             loop {
-                let ticket = feed.ticket();
-                let wait = match profile_client.me().await {
-                    Ok(node) => {
-                        if weak_follower.strong_count() == 0 {
-                            return;
-                        }
-                        feed.note_profile_channel(ticket, node.profile_channel);
-                        PROFILE_CHANNEL_RENEWAL
-                    }
+                let wait = match feed.read_me(&profile_client).await {
+                    Ok(_) => PROFILE_CHANNEL_RENEWAL,
                     Err(_) => PROFILE_CHANNEL_RETRY,
                 };
                 if weak_follower.strong_count() == 0 {
@@ -2671,11 +2653,9 @@ impl OrbitCore {
             forward_task,
             profile_channel_task,
         };
-        let previous = self
-            .realtime
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(handle));
+        let previous = slot.replace(handle);
+        drop(slot);
+        // The replaced follower and its tasks stop outside the lock.
         drop(previous);
     }
 
@@ -4519,5 +4499,179 @@ pub(crate) mod tests {
 
         orbit.stop_realtime();
         server_task.abort();
+    }
+
+    /// A Gateway that hands out profile keys in the order it serves `/conn/me`, and holds the
+    /// `hold`-th `/me` request until `release` fires.
+    struct ServedKeys {
+        ws_url: String,
+        keys: Mutex<std::collections::VecDeque<&'static str>>,
+        last: Mutex<&'static str>,
+        arrivals: AtomicUsize,
+        hold: usize,
+        held: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatewayTransport for ServedKeys {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            Box::pin(async move {
+                let body = match request.path.as_str() {
+                    "/realtime" => json!({ "data": { "url": self.ws_url, "key": "k" } }),
+                    "/me" => {
+                        let arrival = self.arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+                        if arrival == self.hold {
+                            self.held.notify_one();
+                            self.release.notified().await;
+                        }
+                        // The key is decided when the Gateway serves the read.
+                        let mut last = self.last.lock().expect("last");
+                        if let Some(next) = self.keys.lock().expect("keys").pop_front() {
+                            *last = next;
+                        }
+                        json!({ "data": {
+                            "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                            "profile": null, "profile_channel": *last,
+                        } })
+                    }
+                    _ => json!({ "auth": "sig" }),
+                };
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    /// Two `me()` reads overlap, and the Gateway is slow on the first. The reads run one at
+    /// a time, so the second is sent only after the first applied its key, and the follower
+    /// ends on the key the Gateway served last (B), never on the older one (A).
+    #[test]
+    fn overlapping_me_reads_apply_in_gateway_order() {
+        const KEY_0: &str = "private-conn-profile.0000123456789abc";
+        const KEY_A: &str = "private-conn-profile.aaaa0123456789abc";
+        const KEY_B: &str = "private-conn-profile.bbbb0123456789abc";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("order test rt");
+        let (ws_url, server_task, frames) = profile_reverb(&rt, KEY_B);
+        let transport = Arc::new(ServedKeys {
+            ws_url,
+            keys: Mutex::new([KEY_0, KEY_A, KEY_B].into()),
+            last: Mutex::new(KEY_0),
+            arrivals: AtomicUsize::new(0),
+            hold: 2,
+            held: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
+        struct Quiet;
+        impl OrbitListener for Quiet {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {}
+        }
+        orbit.start_realtime(Arc::new(Quiet));
+        let wait_for = |event: &str, channel: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let rem = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or_else(|| panic!("never {event} {channel}"));
+                let frame = frames.recv_timeout(rem).expect("a frame");
+                if frame.0 == event && frame.1 == channel {
+                    return;
+                }
+            }
+        };
+        // The renewal read (the first `/me`) binds key 0.
+        wait_for("pusher:subscribe", KEY_0);
+
+        let first = Arc::clone(&orbit);
+        let second = Arc::clone(&orbit);
+        let read_one = rt.spawn(async move { first.me().await });
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), transport.held.notified())
+                .await
+                .expect("the second /me reached the Gateway");
+        });
+        let read_two = rt.spawn(async move { second.me().await });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            transport.arrivals.load(Ordering::SeqCst),
+            2,
+            "the overlapping read waits for the held one"
+        );
+
+        transport.release.notify_one();
+        rt.block_on(read_one).expect("join").expect("me");
+        rt.block_on(read_two).expect("join").expect("me");
+        wait_for("pusher:subscribe", KEY_B);
+        std::thread::sleep(Duration::from_millis(300));
+        let after: Vec<_> = frames.try_iter().collect();
+        assert!(
+            !after.iter().any(|frame| frame.0 == "pusher:subscribe"),
+            "the follower left key B: {after:?}"
+        );
+
+        orbit.stop_realtime();
+        server_task.abort();
+    }
+
+    /// Concurrent `start_realtime()` calls: whichever handle ends up installed, the profile
+    /// feed points at its follower, never at one a later start replaced.
+    #[test]
+    fn concurrent_starts_attach_the_installed_follower() {
+        let transport = MockGateway::new(|_| {
+            Ok(GatewayResponse {
+                status: 503,
+                body: "{}".to_owned(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+        struct Quiet;
+        impl OrbitListener for Quiet {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {}
+        }
+        for _ in 0..50 {
+            let starters: Vec<_> = (0..4)
+                .map(|_| {
+                    let orbit = Arc::clone(&orbit);
+                    std::thread::spawn(move || orbit.start_realtime(Arc::new(Quiet)))
+                })
+                .collect();
+            for starter in starters {
+                starter.join().expect("start_realtime");
+            }
+            let installed = orbit
+                .realtime
+                .lock()
+                .expect("realtime")
+                .as_ref()
+                .map(|handle| Arc::clone(&handle._follower))
+                .expect("a handle");
+            let attached = orbit
+                .profile_channels
+                .follower
+                .lock()
+                .expect("feed")
+                .upgrade()
+                .expect("the feed's follower is alive");
+            assert!(
+                Arc::ptr_eq(&installed, &attached),
+                "the feed points elsewhere"
+            );
+        }
+        orbit.stop_realtime();
     }
 }

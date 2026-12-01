@@ -5,12 +5,11 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
-    Extension, Form, Json, Router,
+    Extension, Form, Json,
     body::Bytes,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::ConnectInfo,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,20 +20,7 @@ use crate::{
     oauth::{AuthorizationRequest, Decision, McpOAuth, Registration, TokenRequest, Urls},
 };
 
-pub(super) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/oauth/mcp/register", post(register))
-        .route("/oauth/mcp/decision", post(decision))
-        .route("/oauth/mcp/token", post(token))
-}
-
-/// OAuth answers carry credentials: never cached.
-fn no_store(mut response: Response) -> Response {
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
-    response
-}
+use super::{app_state, no_store};
 
 fn urls(headers: &HeaderMap) -> Urls {
     Urls::from_host(
@@ -78,7 +64,11 @@ fn registration_error(error: &str, description: &str) -> Response {
     )
 }
 
-async fn register(State(state): State<AppState>, body: Bytes) -> Response {
+pub async fn register(body: Bytes) -> Response {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
     let Some(oauth) = service(&state).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -110,8 +100,8 @@ async fn register(State(state): State<AppState>, body: Bytes) -> Response {
     }
 }
 
-#[derive(Deserialize)]
-struct DecisionRequest {
+#[derive(Debug, Deserialize)]
+pub struct DecisionRequest {
     authorization: AuthorizationRequest,
     decision: Value,
 }
@@ -124,11 +114,11 @@ fn approval_error(message: &str) -> Response {
         .into_response()
 }
 
-async fn decision(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<DecisionRequest>,
-) -> Response {
+pub async fn decision(headers: HeaderMap, Json(request): Json<DecisionRequest>) -> Response {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
     let Some(oauth) = service(&state).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -146,12 +136,15 @@ async fn decision(
     }
 }
 
-async fn token(
-    State(state): State<AppState>,
+pub async fn token(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Form(request): Form<TokenRequest>,
 ) -> Response {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
     let Some(oauth) = service(&state).await else {
         return StatusCode::NOT_FOUND.into_response();
     };

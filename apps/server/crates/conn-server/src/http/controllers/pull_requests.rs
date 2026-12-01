@@ -1,25 +1,20 @@
-//! The PR code tab uses HTTP for large patches, with the same read scope as the RPC reads.
-use crate::{AppState, http::require_scope, methods::pull_requests, table::Failure};
+//! `POST /api/pull-requests/diff`: large PR patches over HTTP, with the same read scope as RPC.
+
 use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    Json,
+    http::StatusCode,
     response::{IntoResponse, Response},
-    routing::post,
 };
 use conn_contract::PullRequestDiffInput;
 
-pub(super) fn router() -> Router<AppState> {
-    Router::new().route("/api/pull-requests/diff", post(diff))
-}
-async fn diff(State(state): State<AppState>, headers: HeaderMap, request: Request) -> Response {
-    if let Err(response) = require_scope(&state, &headers, "orchestration:read").await {
-        return *response;
-    }
-    use axum::extract::FromRequest;
-    let input = match Json::<PullRequestDiffInput>::from_request(request, &state).await {
-        Ok(Json(input)) => input,
-        Err(rejection) => return rejection.into_response(),
+use crate::{methods::pull_requests, table::Failure};
+
+use super::app_state;
+
+pub async fn diff(Json(input): Json<PullRequestDiffInput>) -> Response {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
     };
     response(pull_requests::diff(&state.deps, input).await)
 }

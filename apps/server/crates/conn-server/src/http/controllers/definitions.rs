@@ -1,36 +1,29 @@
-use crate::{AppState, http::require_scope, methods::files::Layout};
-use axum::{
-    Json, Router,
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
-};
-use conn_contract::source::{DefinitionRequest, PreparePhpNavigation};
+//! File definition and PHP navigation warming endpoints.
+
 use std::sync::Arc;
 
-pub(super) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/files/definition", post(definition))
-        .route("/api/files/prepare-php", post(prepare_php))
-}
+use axum::{
+    Json,
+    extract::Query,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use conn_contract::source::{DefinitionRequest, PreparePhpNavigation};
 
-#[derive(serde::Deserialize)]
-struct Options {
+use crate::{AppState, methods::files::Layout};
+
+use super::app_state;
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Options {
     #[serde(default)]
     mode: conn_files::navigation::DefinitionMode,
 }
 
 async fn navigation_workspace(
     state: &AppState,
-    headers: &HeaderMap,
     thread: &str,
 ) -> Result<(Arc<conn_files::Files>, String), Box<Response>> {
-    // Laravel resolves framework symbols by running the workspace's PHP.
-    let principal = require_scope(state, headers, "filesystem:read").await?;
-    if !principal.has_scope("terminal:operate") {
-        return Err(Box::new(crate::http::scope_required("terminal:operate")));
-    }
     let Some(files) = state.deps.files.clone() else {
         return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
     };
@@ -45,12 +38,12 @@ async fn navigation_workspace(
     Ok((files, root))
 }
 
-async fn prepare_php(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(input): Json<PreparePhpNavigation>,
-) -> Response {
-    let (files, root) = match navigation_workspace(&state, &headers, &input.thread_id).await {
+pub async fn prepare_php(Json(input): Json<PreparePhpNavigation>) -> Response {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
+    let (files, root) = match navigation_workspace(&state, &input.thread_id).await {
         Ok(workspace) => workspace,
         Err(response) => return *response,
     };
@@ -63,13 +56,15 @@ async fn prepare_php(
         .into_response()
 }
 
-async fn definition(
-    State(state): State<AppState>,
+pub async fn definition(
     Query(options): Query<Options>,
-    headers: HeaderMap,
     Json(input): Json<DefinitionRequest>,
 ) -> Response {
-    let (files, root) = match navigation_workspace(&state, &headers, &input.thread_id).await {
+    let state = match app_state().await {
+        Ok(state) => state,
+        Err(response) => return response,
+    };
+    let (files, root) = match navigation_workspace(&state, &input.thread_id).await {
         Ok(workspace) => workspace,
         Err(response) => return *response,
     };

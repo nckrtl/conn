@@ -18,7 +18,10 @@ use laravel::{
         DatabaseManager,
         sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
     },
-    http::middleware::TrustHosts,
+    http::middleware::{
+        ConvertEmptyStringsToNull, HandleCors, SecurityHeaders, SpoofMethods, TrimStrings,
+        TrustHosts,
+    },
     testing::MakesConsoleRequests as _,
 };
 
@@ -60,6 +63,22 @@ impl AuthStoreSlot {
     }
 }
 
+/// Container service holding the process's [`crate::AppState`] once constructed, breaking the
+/// boot-order cycle between [`AppHandle`] (booted early for `app.sqlite`) and [`crate::AppState`]
+/// (constructed after the engine and method table are ready).
+#[derive(Clone, Debug, Default)]
+pub struct LateAppState(Arc<OnceLock<crate::AppState>>);
+
+impl LateAppState {
+    pub fn get(&self) -> Option<&crate::AppState> {
+        self.0.get()
+    }
+
+    pub fn set(&self, state: crate::AppState) {
+        let _ = self.0.set(state);
+    }
+}
+
 /// Clonable handle to the booted `laravel-rust` [`Application`].
 ///
 /// Stored in [`crate::methods::Deps`] so RPC methods and background tasks can enter
@@ -71,6 +90,7 @@ pub struct AppHandle {
     db_path: PathBuf,
     key_path: PathBuf,
     auth_slot: AuthStoreSlot,
+    state_slot: LateAppState,
     /// Test-only: route DB operations through an unpaused helper runtime so `#[tokio::test(start_paused = true)]`
     /// tests do not trip SQLx's `acquire_timeout` or Laravel's connection-parking sweep timer.
     #[cfg(test)]
@@ -145,12 +165,14 @@ impl AppHandle {
         .map_err(|error| LaravelAppError::Join(error.to_string()))??;
 
         let auth_slot = AuthStoreSlot::default();
+        let state_slot = LateAppState::default();
         let app = build_application(
             state_dir,
             &db_path,
             app_key,
             app_previous_keys_override,
             auth_slot.clone(),
+            state_slot.clone(),
             configure_routing,
         )?;
         app.boot()
@@ -176,6 +198,7 @@ impl AppHandle {
             db_path,
             key_path,
             auth_slot,
+            state_slot,
             #[cfg(test)]
             use_test_runtime: false,
         })
@@ -219,6 +242,13 @@ impl AppHandle {
         self.auth_slot.set(store);
     }
 
+    /// Registers [`crate::AppState`] in the Laravel container so REST controllers can resolve it
+    /// via [`LateAppState`]. Also populates [`AuthStoreSlot`] if not already set.
+    pub fn attach_state(&self, state: crate::AppState) {
+        self.auth_slot.set(state.auth.clone());
+        self.state_slot.set(state);
+    }
+
     /// Returns a cloned Axum router for the Laravel application, ready to mount alongside
     /// `conn-server`'s existing routes.
     pub fn router(&self) -> axum::Router {
@@ -255,6 +285,51 @@ impl AppHandle {
     }
 }
 
+/// Builds a lightweight synchronous Laravel router bound to `state` for unit tests that call
+/// [`crate::http::router`] without booting a full [`AppHandle`].
+pub(crate) fn router_for_state(state: crate::AppState) -> axum::Router {
+    let auth_slot = AuthStoreSlot::default();
+    auth_slot.set(state.auth.clone());
+    let state_slot = LateAppState::default();
+    state_slot.set(state);
+
+    let env = Env::from_iter([
+        ("APP_NAME", "conn-server".to_owned()),
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_DEBUG", "false".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+        ("CACHE_STORE", "memory".to_owned()),
+        ("SESSION_DRIVER", "memory".to_owned()),
+        ("QUEUE_CONNECTION", "sync".to_owned()),
+        ("BROADCAST_CONNECTION", "discard".to_owned()),
+        ("MAIL_MAILER", "log".to_owned()),
+        ("SMS_SENDER", "log".to_owned()),
+        ("FEATURE_STORE", "memory".to_owned()),
+        ("WORKFLOW_STORE", "memory".to_owned()),
+    ]);
+
+    Application::configure()
+        .replace_env(env)
+        .with_services(move |registrar| {
+            registrar.instance(auth_slot);
+            registrar.instance(state_slot);
+        })
+        .with_middleware(|middleware, _| {
+            middleware.remove::<TrustHosts>();
+            middleware.remove::<TrimStrings>();
+            middleware.remove::<ConvertEmptyStringsToNull>();
+            middleware.remove::<SpoofMethods>();
+            middleware.remove::<HandleCors>();
+            middleware.remove::<SecurityHeaders>();
+        })
+        .with_routing(|routing, _| {
+            crate::http::controllers::register_routes(routing);
+        })
+        .try_create()
+        .expect("build lightweight Laravel router for state")
+        .into_router()
+}
+
 /// Builds the `laravel::Application` synchronously so the non-`Send` `ApplicationBuilder` is
 /// never held across an `.await` point.
 fn build_application(
@@ -263,6 +338,7 @@ fn build_application(
     app_key: String,
     app_previous_keys: Option<String>,
     auth_slot: AuthStoreSlot,
+    state_slot: LateAppState,
     configure_routing: Option<RouteConfigurator>,
 ) -> Result<Application, LaravelAppError> {
     let sqlite_options = SqliteConnectOptions::new()
@@ -304,7 +380,7 @@ fn build_application(
     }
     let env = Env::from_iter(env_entries);
 
-    let mut builder = Application::configure()
+    let builder = Application::configure()
         .replace_env(env)
         .with_config(move |config, _| {
             config.database.default = "sqlite".to_owned();
@@ -312,6 +388,7 @@ fn build_application(
         })
         .with_services(move |registrar| {
             registrar.instance(auth_slot);
+            registrar.instance(state_slot);
             registrar.discover(env!("CARGO_CRATE_NAME"));
         })
         .with_migrations(app_migrations())
@@ -319,13 +396,18 @@ fn build_application(
             // Conn listens on loopback ephemeral ports, Tailscale IPs, LAN IPs, and Orbit
             // proxy hosts; TrustHosts would reject those Host headers with 400 Bad Request.
             middleware.remove::<TrustHosts>();
+            middleware.remove::<TrimStrings>();
+            middleware.remove::<ConvertEmptyStringsToNull>();
+            middleware.remove::<SpoofMethods>();
+            middleware.remove::<HandleCors>();
+            middleware.remove::<SecurityHeaders>();
+        })
+        .with_routing(move |routing, _| {
+            crate::http::controllers::register_routes(routing);
+            if let Some(routing_fn) = configure_routing {
+                routing_fn(routing);
+            }
         });
-
-    if let Some(routing_fn) = configure_routing {
-        builder = builder.with_routing(move |routing, _| {
-            routing_fn(routing);
-        });
-    }
 
     Ok(builder.try_create()?)
 }

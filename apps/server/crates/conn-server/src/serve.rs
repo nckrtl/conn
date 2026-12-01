@@ -486,6 +486,7 @@ pub async fn serve_with_instances(
         engine: Some(engine.clone()),
         deps,
     };
+    laravel_app.attach_state(state.clone());
 
     // Orbit's task turns read `model-manifest.json` once the server says it is ready.
     if !crate::model_manifest::write(&state_dir).await {

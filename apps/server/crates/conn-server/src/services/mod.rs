@@ -3,6 +3,7 @@
 
 pub mod annotations;
 pub mod clock;
+pub mod http_client;
 pub mod panels;
 pub mod scheduled;
 pub mod secrets;

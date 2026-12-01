@@ -526,7 +526,7 @@ pub async fn serve_with_instances(
         None => {
             crate::thread_push::spawn(
                 sqlite_engine.clone(),
-                Arc::new(crate::thread_push::CurlSender::new(state_dir.clone())),
+                Arc::new(crate::thread_push::HttpSender::new(state_dir.clone())),
                 crate::thread_push::registered_by(environment.auth.clone()),
                 environment.environment_id().to_owned(),
             );

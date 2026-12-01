@@ -4,6 +4,7 @@ pub mod acp_mcp_bridge;
 pub mod attention;
 pub mod auth;
 pub mod cli;
+pub mod console;
 pub mod diagnostics;
 pub mod environment;
 pub mod events;

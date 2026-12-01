@@ -434,61 +434,27 @@ impl conn_engine::Engine for NoEngine {
 }
 
 /// `t3 environment link-orbit`: links from the state folder, whether or not its server runs.
-/// Prints what T3's command prints; returns the exit code.
-pub fn run_cli(
+/// Runs directly inside the booted Laravel console command context.
+pub async fn link_from_state_dir(
     state_dir: &std::path::Path,
     environment_id: &str,
     access: &str,
     gateway_url: &str,
-) -> i32 {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("conn-server: cannot start: {error}");
-            return 1;
-        }
-    };
-    let environment = match crate::environment::Environment::load(
+) -> Result<Value, OrbitLinkError> {
+    let environment = crate::environment::Environment::load(
         state_dir,
         None,
         state_dir.to_owned(),
         crate::restart::Restart::default(),
-    ) {
-        Ok(environment) => Arc::new(environment),
-        Err(error) => {
-            eprintln!("could not read {}: {error}", state_dir.display());
-            return 1;
-        }
-    };
-    let links = PeerLinks::new(environment, Arc::new(NoEngine));
-    let linked = runtime.block_on(link(
-        &links,
-        http_transport(gateway_url),
-        environment_id,
-        access,
-    ));
-    match linked {
-        Ok(link) => {
-            // The thread push follows the Gateway this link proved to work.
-            crate::thread_push::remember_gateway(state_dir, gateway_url);
-            println!(
-                "Linked {} ({}) with {} access, until {}.\n",
-                link["label"].as_str().unwrap_or_default(),
-                link["environmentId"].as_str().unwrap_or_default(),
-                link["access"].as_str().unwrap_or_default(),
-                link["expiresAt"].as_str().unwrap_or_default(),
-            );
-            0
-        }
-        Err(error) => {
-            // Scripts branch on the code, so it leads the message.
-            eprintln!("{}: {}", error.code, error.message);
-            1
-        }
-    }
+    )
+    .map_err(|error| {
+        link_error(
+            "state_unreadable",
+            format!("could not read {}: {error}", state_dir.display()),
+        )
+    })?;
+    let links = PeerLinks::new(Arc::new(environment), Arc::new(NoEngine));
+    link(&links, http_transport(gateway_url), environment_id, access).await
 }
 
 #[cfg(test)]

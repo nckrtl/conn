@@ -314,7 +314,7 @@ fn build_application(
             registrar.instance(auth_slot);
             registrar.discover(env!("CARGO_CRATE_NAME"));
         })
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(app_migrations())
         .with_middleware(|middleware, _| {
             // Conn listens on loopback ephemeral ports, Tailscale IPs, LAN IPs, and Orbit
             // proxy hosts; TrustHosts would reject those Host headers with 400 Bad Request.
@@ -392,6 +392,67 @@ fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = db_path;
     Ok(())
+}
+
+fn app_migrations() -> laravel::db::Migrations {
+    laravel::db::migrations!("database/migrations")
+}
+
+/// Builds the synchronous `laravel::Application` for non-`serve` CLI commands.
+///
+/// Must be called outside any Tokio runtime before invoking [`Application::run`].
+pub fn build_cli_application(state_dir: &Path) -> Result<Application, LaravelAppError> {
+    let app_key_override = std::env::var("APP_KEY").ok();
+    let (app_key, _key_path) = load_or_create_app_key(state_dir, app_key_override.as_deref())?;
+    let db_path = state_dir.join(APP_DB_FILE);
+    ensure_private_sqlite_file(&db_path)?;
+
+    let sqlite_options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("cache_size", "-256")
+        .pragma("mmap_size", "0")
+        .pragma("foreign_keys", "ON");
+    let mut connection = ConnectionConfig::sqlite(sqlite_options);
+    connection.max_connections = 4;
+
+    let env = Env::from_iter([
+        ("APP_NAME", "conn-server".to_owned()),
+        ("APP_ENV", "production".to_owned()),
+        ("APP_DEBUG", "false".to_owned()),
+        ("APP_KEY", app_key),
+        ("APP_BASE_PATH", state_dir.to_string_lossy().into_owned()),
+        ("DB_CONNECTION", "sqlite".to_owned()),
+        ("CACHE_STORE", "memory".to_owned()),
+        ("SESSION_DRIVER", "memory".to_owned()),
+        ("QUEUE_CONNECTION", "sync".to_owned()),
+        ("BROADCAST_CONNECTION", "discard".to_owned()),
+        ("MAIL_MAILER", "log".to_owned()),
+        ("SMS_SENDER", "log".to_owned()),
+        ("FEATURE_STORE", "memory".to_owned()),
+        ("WORKFLOW_STORE", "memory".to_owned()),
+    ]);
+
+    let app = Application::configure()
+        .replace_env(env)
+        .with_config(move |config, _| {
+            config.database.default = "sqlite".to_owned();
+            config.database.add_connection("sqlite", connection);
+        })
+        .with_services(move |registrar| {
+            registrar.instance(AuthStoreSlot::default());
+            registrar.discover(env!("CARGO_CRATE_NAME"));
+        })
+        .with_migrations(app_migrations())
+        .with_commands(|commands, _| {
+            crate::console::register(commands);
+        })
+        .try_create()?;
+
+    Ok(app)
 }
 
 #[cfg(test)]

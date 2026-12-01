@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use conn_provider::Provider;
 use conn_provider_claude::{ClaudeConfig, ClaudeProvider, HelperCommand};
 use conn_server::serve::{ServeOptions, serve_with_instances};
 
-fn main() {
+fn main() -> ExitCode {
     // T3's binMain dispatches the bridge before loading the server CLI.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("acp-mcp-bridge")) {
         std::process::exit(conn_server::acp_mcp_bridge::main());
@@ -26,7 +26,86 @@ fn main() {
             .collect();
         std::process::exit(conn_provider_acp::browser_main(&args));
     }
+
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if should_dispatch_laravel_console(&raw_args) {
+        let state_dir = match prescan_state_dir(&raw_args) {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let app = match conn_server::laravel_app::build_cli_application(&state_dir) {
+            Ok(app) => app,
+            Err(error) => {
+                eprintln!("conn-server: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return app.run();
+    }
+
     run_server();
+    ExitCode::SUCCESS
+}
+
+/// Returns true when the command line targets a migrated Laravel console command or a built-in
+/// Laravel console utility, while keeping `serve`/`start`, `--help`/`-h`/`help`, and `--version`
+/// on the untouched daemon path.
+fn should_dispatch_laravel_console(raw: &[String]) -> bool {
+    let mut iter = raw.iter();
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--state-dir" | "--base-dir" | "--home-dir") {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with("--state-dir=")
+            || arg.starts_with("--base-dir=")
+            || arg.starts_with("--home-dir=")
+        {
+            continue;
+        }
+        if arg.starts_with('-') {
+            return false;
+        }
+        return matches!(
+            arg.as_str(),
+            "pair" | "auth" | "project" | "thread" | "environment" | "list" | "migrate" | "about"
+        ) || arg.contains(':');
+    }
+    false
+}
+
+/// Pre-scans raw CLI arguments for `--state-dir`, `--base-dir`, and `--home-dir` before booting
+/// the Laravel CLI application.
+fn prescan_state_dir(raw: &[String]) -> Result<PathBuf, String> {
+    let mut state_dir = None;
+    let mut base_dir = None;
+    let mut home_dir = None;
+    let mut iter = raw.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--state-dir=") {
+            state_dir = Some(PathBuf::from(value));
+        } else if arg == "--state-dir" {
+            if let Some(value) = iter.next() {
+                state_dir = Some(PathBuf::from(value));
+            }
+        } else if let Some(value) = arg.strip_prefix("--base-dir=") {
+            base_dir = Some(PathBuf::from(value));
+        } else if arg == "--base-dir" {
+            if let Some(value) = iter.next() {
+                base_dir = Some(PathBuf::from(value));
+            }
+        } else if let Some(value) = arg.strip_prefix("--home-dir=") {
+            home_dir = Some(PathBuf::from(value));
+        } else if arg == "--home-dir"
+            && let Some(value) = iter.next()
+        {
+            home_dir = Some(PathBuf::from(value));
+        }
+    }
+    conn_server::home::resolve_state_dir(state_dir, base_dir.or(home_dir))
 }
 
 fn run_server() {

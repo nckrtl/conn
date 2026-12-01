@@ -2248,13 +2248,17 @@ fn upsert_entry(
                 TimelineEntry::QueuedUser { run_id, .. } => run_id.clone(),
                 _ => unreachable!("only queued rows match"),
             };
+            let target_run_id = if !run_id.is_empty() {
+                run_id.as_str()
+            } else {
+                matched_run_id.as_str()
+            };
             let mut changed = removed;
             for i in (0..entries.len()).rev() {
                 let distinct_run = matches!(
                     &entries[i],
-                    TimelineEntry::QueuedUser { run_id, .. }
-                        if !run_id.is_empty() && !matched_run_id.is_empty()
-                            && run_id != &matched_run_id
+                    TimelineEntry::QueuedUser { run_id: er, .. }
+                        if !er.is_empty() && er != target_run_id
                 );
                 if i != idx && !distinct_run && match_rank(&entries[i]).is_some() {
                     entries.remove(i);
@@ -3821,6 +3825,35 @@ mod queued_user_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_run_placeholder_replay_preserves_known_queued_runs_sharing_a_message() {
+        let mut state = ThreadState::new("t");
+        for (id, run, message) in [
+            ("placeholder", "", "m"),
+            ("turn-item:m", "r1", "m"),
+            ("turn-item:m:r2", "r2", "m"),
+        ] {
+            let DomainEvent::TurnItemUpdated(ev) = item(id, run, message, "queued_turn", "pending")
+            else {
+                unreachable!("item creates a turn-item update");
+            };
+            state.entries.extend(map_turn_item(ev.payload));
+        }
+        assert!(
+            !state.apply_domain_event(item("placeholder", "", "m", "queued_turn", "pending")),
+            "replaying the empty-run placeholder must be a no-op"
+        );
+        assert_eq!(
+            queued_rows(&state),
+            vec![
+                ("placeholder", "", "m"),
+                ("turn-item:m", "r1", "m"),
+                ("turn-item:m:r2", "r2", "m"),
+            ],
+            "known queued runs sharing the message must stay intact"
+        );
     }
 
     #[test]

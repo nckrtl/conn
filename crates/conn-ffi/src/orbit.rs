@@ -1669,24 +1669,40 @@ const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
 /// read is inside the gate; what a caller reads after it (settings, the fleet) is not.
 #[derive(Debug, Default)]
 struct ProfileChannelFeed {
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     follower: Mutex<std::sync::Weak<TasksFollower>>,
 }
 
 impl ProfileChannelFeed {
     /// `GET /api/v1/conn/me`, and its channel to the active follower before the next read
     /// may start.
+    ///
+    /// Cancel-safe once sent: waiting for the gate can be cancelled, but the read itself runs
+    /// in its own task that owns the gate. A caller that is dropped or aborted mid-read (a
+    /// replaced follower's renewal, say) leaves the request to finish and apply its channel
+    /// to the follower attached by then, so no later read overtakes a request the Gateway
+    /// may still be serving. The task holds only the client, the feed and the gate, never
+    /// the `OrbitCore`.
     async fn read_me(
-        &self,
+        self: &Arc<Self>,
         client: &OrbitProfileClient,
     ) -> conn_orbit::profile::ProfileResult<OrbitNode> {
-        let _turn = self.gate.lock().await;
-        let node = client.me().await?;
-        let follower = self.follower.lock().ok().and_then(|weak| weak.upgrade());
-        if let Some(follower) = follower {
-            follower.set_profile_channel(node.profile_channel.clone());
-        }
-        Ok(node)
+        let turn = Arc::clone(&self.gate).lock_owned().await;
+        let (feed, client) = (Arc::clone(self), client.clone());
+        let read = tokio::spawn(async move {
+            let _turn = turn;
+            let node = client.me().await?;
+            let follower = feed.follower.lock().ok().and_then(|weak| weak.upgrade());
+            if let Some(follower) = follower {
+                follower.set_profile_channel(node.profile_channel.clone());
+            }
+            Ok(node)
+        });
+        read.await.unwrap_or_else(|error| {
+            Err(conn_orbit::profile::ProfileError::Unreachable(
+                error.to_string(),
+            ))
+        })
     }
 
     /// The follower that later answers go to. `start_realtime` calls it under the realtime
@@ -4336,46 +4352,50 @@ pub(crate) mod tests {
         let (ws_url, server_task) = rt.block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reverb");
             let addr = listener.local_addr().expect("reverb addr");
+            // Every connection: a replaced follower's socket and its successor's.
             let task = tokio::spawn(async move {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let Ok(mut ws) = accept_async(stream).await else {
-                    return;
-                };
-                let frame = |event: &str, data: Value, channel: &str| {
-                    let msg =
-                        json!({ "event": event, "data": data.to_string(), "channel": channel });
-                    Message::Text(msg.to_string().into())
-                };
-                let established = json!({ "event": "pusher:connection_established",
-                    "data": json!({ "socket_id": "12.34" }).to_string() });
-                let _ = ws.send(Message::Text(established.to_string().into())).await;
-                while let Some(Ok(Message::Text(text))) = ws.next().await {
-                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
-                    let event = v["event"].as_str().unwrap_or_default().to_owned();
-                    let channel = v["data"]["channel"].as_str().unwrap_or_default().to_owned();
-                    let _ = subscribes_tx.send((event.clone(), channel.clone()));
-                    if event != "pusher:subscribe" {
-                        continue;
-                    }
-                    let _ = ws
-                        .send(frame(
-                            "pusher_internal:subscription_succeeded",
-                            json!({}),
-                            &channel,
-                        ))
-                        .await;
-                    // Only the rotated key carries the change.
-                    if channel == carrier {
-                        let _ = ws
-                            .send(frame(
-                                "conn.profile.updated",
-                                json!({ "version": 9 }),
-                                carrier,
-                            ))
-                            .await;
-                    }
+                while let Ok((stream, _)) = listener.accept().await {
+                    let tx = subscribes_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut ws) = accept_async(stream).await else {
+                            return;
+                        };
+                        let frame = |event: &str, data: Value, channel: &str| {
+                            let data = data.to_string();
+                            let msg = json!({ "event": event, "data": data, "channel": channel });
+                            Message::Text(msg.to_string().into())
+                        };
+                        let established = json!({ "event": "pusher:connection_established",
+                            "data": json!({ "socket_id": "12.34" }).to_string() });
+                        let _ = ws.send(Message::Text(established.to_string().into())).await;
+                        while let Some(Ok(Message::Text(text))) = ws.next().await {
+                            let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                            let event = v["event"].as_str().unwrap_or_default().to_owned();
+                            let channel =
+                                v["data"]["channel"].as_str().unwrap_or_default().to_owned();
+                            let _ = tx.send((event.clone(), channel.clone()));
+                            if event != "pusher:subscribe" {
+                                continue;
+                            }
+                            let _ = ws
+                                .send(frame(
+                                    "pusher_internal:subscription_succeeded",
+                                    json!({}),
+                                    &channel,
+                                ))
+                                .await;
+                            // Only the rotated key carries the change.
+                            if channel == carrier {
+                                let _ = ws
+                                    .send(frame(
+                                        "conn.profile.updated",
+                                        json!({ "version": 9 }),
+                                        carrier,
+                                    ))
+                                    .await;
+                            }
+                        }
+                    });
                 }
             });
             (format!("ws://{addr}"), task)
@@ -4673,5 +4693,75 @@ pub(crate) mod tests {
             );
         }
         orbit.stop_realtime();
+    }
+
+    /// The first follower's renewal sends `/conn/me` and the Gateway holds it. A second
+    /// `start_realtime()` replaces that follower and aborts its renewal mid-read. The held
+    /// read still finishes under the gate: the new follower's read is not sent before it,
+    /// and the installed follower ends on the key the Gateway served last.
+    #[test]
+    fn an_aborted_renewal_read_finishes_before_the_next_read() {
+        const KEY_B: &str = "private-conn-profile.bbbb0123456789abc";
+        const KEY_C: &str = "private-conn-profile.cccc0123456789abc";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("abort test rt");
+        let (ws_url, server_task, frames) = profile_reverb(&rt, KEY_C);
+        let transport = Arc::new(ServedKeys {
+            ws_url,
+            keys: Mutex::new([KEY_B, KEY_C].into()),
+            last: Mutex::new(KEY_B),
+            arrivals: AtomicUsize::new(0),
+            hold: 1,
+            held: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
+        struct Quiet;
+        impl OrbitListener for Quiet {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {}
+        }
+
+        orbit.start_realtime(Arc::new(Quiet));
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), transport.held.notified())
+                .await
+                .expect("the first renewal's /me reached the Gateway");
+        });
+        // Replace the follower: its renewal task is aborted with the read in flight.
+        orbit.start_realtime(Arc::new(Quiet));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            transport.arrivals.load(Ordering::SeqCst),
+            1,
+            "the new follower's read overtook the held one"
+        );
+
+        transport.release.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("the installed follower never reached key C");
+            let frame = frames.recv_timeout(rem).expect("a frame");
+            if frame == ("pusher:subscribe".to_owned(), KEY_C.to_owned()) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let after: Vec<_> = frames.try_iter().collect();
+        assert!(
+            !after.iter().any(|frame| frame.0 == "pusher:subscribe"),
+            "the follower left key C: {after:?}"
+        );
+        assert_eq!(transport.arrivals.load(Ordering::SeqCst), 2);
+
+        orbit.stop_realtime();
+        server_task.abort();
     }
 }

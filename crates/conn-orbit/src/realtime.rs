@@ -56,13 +56,18 @@ const RELAY_BUFFER: usize = 64;
 /// each failure doubles it, up to [`PROFILE_RETRY_MAX`].
 const PROFILE_RETRY_MIN: Duration = Duration::from_secs(2);
 const PROFILE_RETRY_MAX: Duration = Duration::from_secs(60);
+/// How long a sent profile `pusher:subscribe` may wait for Reverb's
+/// `pusher_internal:subscription_succeeded` before it counts as failed and is retried.
+const PROFILE_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The follower's clock: the poll period and the profile retry backoff. Tests shorten it.
+/// The follower's clock: the poll period, the profile retry backoff and the profile
+/// acknowledgement deadline. Tests shorten it.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     refresh: Duration,
     profile_retry_min: Duration,
     profile_retry_max: Duration,
+    profile_ack_timeout: Duration,
 }
 
 impl Timing {
@@ -70,6 +75,7 @@ impl Timing {
         refresh: ORBIT_TASKS_REFRESH,
         profile_retry_min: PROFILE_RETRY_MIN,
         profile_retry_max: PROFILE_RETRY_MAX,
+        profile_ack_timeout: PROFILE_ACK_TIMEOUT,
     };
 }
 
@@ -528,7 +534,13 @@ struct Follow {
     socket: Option<Socket>,
     socket_id: Option<String>,
     desired_profile_channel: Option<String>,
+    /// The profile channel Reverb acknowledged (`pusher_internal:subscription_succeeded`).
+    /// Profile notices count only on this one.
     subscribed_profile_channel: Option<String>,
+    /// The profile channel a `pusher:subscribe` went out for, still waiting for its
+    /// acknowledgement until `profile_ack_deadline`.
+    pending_profile_channel: Option<String>,
+    profile_ack_deadline: Option<Instant>,
     /// When to try the profile channel again after a failed authorization or subscription.
     profile_retry_at: Option<Instant>,
     /// The wait before the next profile retry; doubles per failure, resets on success.
@@ -589,10 +601,29 @@ impl Follow {
         self.socket = None;
         self.socket_id = None;
         self.subscribed_profile_channel = None;
+        self.pending_profile_channel = None;
+        self.profile_ack_deadline = None;
         self.reverb_ready = false;
         self.handshake = None;
         // A new socket subscribes the profile channel again once it is established.
         self.profile_retry_at = None;
+    }
+
+    /// Reverb never acknowledged the profile `pusher:subscribe` while the socket stayed
+    /// open: drop the attempt and try again after the backoff.
+    async fn profile_ack_expired(&mut self) {
+        self.profile_ack_deadline = None;
+        let Some(pending) = self.pending_profile_channel.take() else {
+            return;
+        };
+        let unsubscribe = json!({
+            "event": "pusher:unsubscribe",
+            "data": { "channel": pending },
+        });
+        self.send(unsubscribe).await;
+        if self.socket.is_some() {
+            self.retry_profile_later();
+        }
     }
 
     /// The profile channel's authorization or subscription failed: try again after the
@@ -638,11 +669,24 @@ impl Follow {
         let Some(socket_id) = self.socket_id.clone() else {
             return;
         };
-        if self.subscribed_profile_channel == self.desired_profile_channel {
-            self.profile_retry_at = None;
+        // The channel this socket is on or waiting for: a pending one has its own deadline.
+        let current = self
+            .subscribed_profile_channel
+            .as_ref()
+            .or(self.pending_profile_channel.as_ref());
+        if current == self.desired_profile_channel.as_ref() {
+            if self.pending_profile_channel.is_none() {
+                self.profile_retry_at = None;
+            }
             return;
         }
-        if let Some(old) = self.subscribed_profile_channel.take() {
+        self.profile_ack_deadline = None;
+        let previous = self
+            .subscribed_profile_channel
+            .take()
+            .into_iter()
+            .chain(self.pending_profile_channel.take());
+        for old in previous.collect::<Vec<_>>() {
             let unsubscribe = json!({
                 "event": "pusher:unsubscribe",
                 "data": { "channel": old },
@@ -663,7 +707,8 @@ impl Follow {
                 "event": "pusher:subscribe",
                 "data": { "channel": next, "auth": signature },
             });
-            self.subscribed_profile_channel = Some(next);
+            self.pending_profile_channel = Some(next);
+            self.profile_ack_deadline = Some(Instant::now() + self.timing.profile_ack_timeout);
             self.send(subscribe).await;
         } else {
             // The Gateway did not sign it (unreachable, or the key is rotating): the socket
@@ -719,6 +764,8 @@ impl Follow {
                     self.socket = Some(socket);
                     self.socket_id = None;
                     self.subscribed_profile_channel = None;
+                    self.pending_profile_channel = None;
+                    self.profile_ack_deadline = None;
                     self.reverb_ready = false;
                     self.handshake = Some(Instant::now() + HANDSHAKE);
                 }
@@ -818,17 +865,25 @@ impl Follow {
                 self.sync_profile_subscription().await;
             }
             "pusher_internal:subscription_succeeded"
-                if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() =>
+                if channel.is_some() && channel == self.pending_profile_channel.as_deref() =>
             {
+                self.subscribed_profile_channel = self.pending_profile_channel.take();
+                self.profile_ack_deadline = None;
                 self.profile_backoff = self.timing.profile_retry_min;
                 self.profile_retry_at = None;
             }
+            "pusher_internal:subscription_succeeded"
+                if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() => {}
             "pusher:subscription_error"
-                if channel.is_some() && channel == self.subscribed_profile_channel.as_deref() =>
+                if channel.is_some()
+                    && (channel == self.pending_profile_channel.as_deref()
+                        || channel == self.subscribed_profile_channel.as_deref()) =>
             {
                 // Profile channel key may have expired or rotated; clear it without dropping
                 // `private-orbit`, and try it again after the backoff.
                 self.subscribed_profile_channel = None;
+                self.pending_profile_channel = None;
+                self.profile_ack_deadline = None;
                 self.retry_profile_later();
             }
             "pusher:error" | "pusher:subscription_error" => self.socket_failed(),
@@ -877,6 +932,8 @@ async fn run(
         socket_id: None,
         desired_profile_channel: initial_profile_channel,
         subscribed_profile_channel: None,
+        pending_profile_channel: None,
+        profile_ack_deadline: None,
         profile_retry_at: None,
         profile_backoff: timing.profile_retry_min,
         live: false,
@@ -910,6 +967,9 @@ async fn run(
                     follow.profile_retry_at = None;
                     follow.sync_profile_subscription().await;
                 }
+            }
+            () = sleep_until_some(follow.profile_ack_deadline) => {
+                follow.profile_ack_expired().await;
             }
             () = sleep_until_some(follow.profile_retry_at) => {
                 follow.profile_retry_at = None;
@@ -1521,6 +1581,19 @@ mod tests {
         mpsc::UnboundedReceiver<Value>,
         ReverbControl,
     ) {
+        reverb_server_with(0).await
+    }
+
+    /// [`reverb_server`] that answers the first `withheld` profile channel subscribes with
+    /// nothing at all: no acknowledgement, no error, the socket stays open.
+    async fn reverb_server_with(
+        withheld: usize,
+    ) -> (
+        std::net::SocketAddr,
+        mpsc::UnboundedReceiver<Value>,
+        ReverbControl,
+    ) {
+        let withheld = Arc::new(AtomicUsize::new(withheld));
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
             panic!("bind");
         };
@@ -1539,6 +1612,7 @@ mod tests {
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let frames_tx = frames_tx.clone();
                 let mut pushed = push.subscribe();
+                let withheld = withheld.clone();
                 tokio::spawn(async move {
                     let Ok(mut socket) = accept_async(stream).await else {
                         return;
@@ -1574,6 +1648,15 @@ mod tests {
                             continue;
                         }
                         let channel = value["data"]["channel"].as_str().unwrap_or("").to_owned();
+                        if channel.starts_with("private-conn-profile.")
+                            && withheld
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                    n.checked_sub(1)
+                                })
+                                .is_ok()
+                        {
+                            continue;
+                        }
                         let _ = socket
                             .send(frame(
                                 "pusher_internal:subscription_succeeded",
@@ -1755,6 +1838,7 @@ mod tests {
         refresh: Duration::from_millis(100),
         profile_retry_min: Duration::from_millis(50),
         profile_retry_max: Duration::from_millis(200),
+        profile_ack_timeout: Duration::from_millis(200),
     };
 
     async fn wait_until(what: &str, check: impl Fn() -> bool) {
@@ -1978,5 +2062,48 @@ mod tests {
         });
         let runaway = reconnects_after_drop(unbounded, &mut lost).await;
         assert!(runaway > 3, "the default keeps reconnecting: {runaway}");
+    }
+
+    /// Reverb never acknowledges the first profile subscribe, and the socket and the relay
+    /// stay up: the acknowledgement deadline ends that attempt, the subscribe goes out again,
+    /// and once acknowledged the profile change arrives.
+    #[tokio::test]
+    async fn retries_a_profile_subscription_that_is_never_acknowledged() {
+        let (address, mut frames, control) = reverb_server_with(1).await;
+        let transport = relay_transport(address, json!("wss://10.44.0.1:4223"));
+        let relay = ScriptedRelay::default();
+        let _events_tx = relay.feed();
+        let client = OrbitTasksClient::new(transport.clone());
+        let follower = follow_with_relay(
+            &tokio::runtime::Handle::current(),
+            client,
+            relay.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        let profile_channel = "private-conn-profile.abcdef0123456789";
+        follower.set_profile_channel(Some(profile_channel.to_owned()));
+        wait_status(&follower, TasksLiveStatus::Live).await;
+        profile_changed(&mut events).await;
+
+        let mut sent = Vec::new();
+        while let Ok(frame) = frames.try_recv() {
+            if frame["data"]["channel"] == profile_channel {
+                sent.push(frame["event"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        assert_eq!(
+            sent,
+            ["pusher:subscribe", "pusher:unsubscribe", "pusher:subscribe"],
+            "the unacknowledged attempt is dropped and retried"
+        );
+        assert_eq!(transport.profile_auths(), 2);
+        assert_eq!(
+            control.accepts.load(Ordering::SeqCst),
+            1,
+            "one Reverb socket"
+        );
+        assert_eq!(*follower.status().borrow(), TasksLiveStatus::Live);
+        drop(follower);
     }
 }

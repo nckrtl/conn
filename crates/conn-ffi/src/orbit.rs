@@ -1641,7 +1641,7 @@ pub fn orbit_derive_instance_name(message: String, suffix: String) -> String {
 // ---------------------------------------------------------------------------
 
 struct RealtimeHandle {
-    _follower: Arc<TasksFollower>,
+    follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
     /// Binds and renews the private profile channel; holds the follower only weakly.
     profile_channel_task: JoinHandle<()>,
@@ -1655,8 +1655,8 @@ impl Drop for RealtimeHandle {
 }
 
 /// How often `start_realtime` reads `GET /api/v1/conn/me` again for a fresh profile channel
-/// key: the Gateway's key lasts 15 minutes (`ConnProfileEvents::RenewalMinutes`); the desktop
-/// app renews every 5 minutes too.
+/// key: the Gateway's key lasts 15 minutes (`ConnProfileEvents::LifetimeMinutes`) and Orbit
+/// renews it every 5 (`ConnProfileEvents::RenewalMinutes`), as the desktop app does.
 const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
 /// The wait before trying `/conn/me` again after it failed.
 const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
@@ -1954,8 +1954,25 @@ impl OrbitCore {
     /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
     pub async fn me(&self) -> Result<FfiOrbitMe, FfiError> {
         let client = self.profile_client();
-        self.spawn_on_rt(async move { client.me().await.map(Into::into).map_err(FfiError::from) })
-            .await
+        let node = self
+            .spawn_on_rt(async move { client.me().await.map_err(FfiError::from) })
+            .await?;
+        self.note_profile_channel(node.profile_channel.clone());
+        Ok(node.into())
+    }
+
+    /// Every successful `GET /api/v1/conn/me` names the caller's current private profile
+    /// channel, and a read may rotate its key. Passes it to the active realtime follower, so
+    /// the follower never stays on a key that a read outside its renewal timer replaced.
+    fn note_profile_channel(&self, channel: Option<String>) {
+        let follower = self
+            .realtime
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|handle| Arc::clone(&handle.follower)));
+        if let Some(follower) = follower {
+            follower.set_profile_channel(channel);
+        }
     }
 
     /// Lists all Orbit Nodes and Instances registered on the Gateway (`GET /api/v1/conn/environments`).
@@ -2099,18 +2116,27 @@ impl OrbitCore {
     /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
     pub async fn bound_profile(&self) -> Result<Option<FfiOrbitBoundProfile>, FfiError> {
         let client = self.profile_client();
-        self.spawn_on_rt(async move {
-            let me = client.me().await.map_err(FfiError::from)?;
-            let Some(profile) = me.profile else {
-                return Ok(None);
-            };
-            let settings = client.settings(profile.id).await.map_err(FfiError::from)?;
-            Ok(Some(FfiOrbitBoundProfile {
-                profile: profile.into(),
-                settings: settings.into(),
-            }))
-        })
-        .await
+        let (channel, bound) = self
+            .spawn_on_rt(async move {
+                let me = client.me().await.map_err(FfiError::from)?;
+                let channel = me.profile_channel.clone();
+                let bound = async {
+                    let Some(profile) = me.profile else {
+                        return Ok(None);
+                    };
+                    let settings = client.settings(profile.id).await.map_err(FfiError::from)?;
+                    Ok(Some(FfiOrbitBoundProfile {
+                        profile: profile.into(),
+                        settings: settings.into(),
+                    }))
+                }
+                .await;
+                Ok((channel, bound))
+            })
+            .await?;
+        // The `/me` read succeeded even if the settings read after it failed.
+        self.note_profile_channel(channel);
+        bound
     }
 
     /// Lists startable Orbit Projects (`GET /api/v1/conn/projects`), matching `OrbitThreadStartScreen`.
@@ -2592,7 +2618,7 @@ impl OrbitCore {
         });
 
         let handle = RealtimeHandle {
-            _follower: follower,
+            follower,
             forward_task,
             profile_channel_task,
         };
@@ -4167,6 +4193,142 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(root, body)| !root && body.contains(PROFILE_CHANNEL)),
             "{auths:?}"
+        );
+
+        orbit.stop_realtime();
+        server_task.abort();
+    }
+
+    /// A `me()` call outside the renewal timer (push registration, say) rotates the profile
+    /// key: the live follower moves to the rotated channel and delivers its profile change.
+    #[test]
+    fn a_profile_key_rotated_by_me_moves_the_live_follower() {
+        const OLD: &str = "private-conn-profile.old0123456789abc";
+        const NEW: &str = "private-conn-profile.new0123456789abc";
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("reverb test rt");
+        let (subscribes_tx, subscribes_rx) = std::sync::mpsc::channel::<(String, String)>();
+        let (ws_url, server_task) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind reverb");
+            let addr = listener.local_addr().expect("reverb addr");
+            let task = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let frame = |event: &str, data: Value, channel: &str| {
+                    let msg =
+                        json!({ "event": event, "data": data.to_string(), "channel": channel });
+                    Message::Text(msg.to_string().into())
+                };
+                let established = json!({ "event": "pusher:connection_established",
+                    "data": json!({ "socket_id": "12.34" }).to_string() });
+                let _ = ws.send(Message::Text(established.to_string().into())).await;
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                    let event = v["event"].as_str().unwrap_or_default().to_owned();
+                    let channel = v["data"]["channel"].as_str().unwrap_or_default().to_owned();
+                    let _ = subscribes_tx.send((event.clone(), channel.clone()));
+                    if event != "pusher:subscribe" {
+                        continue;
+                    }
+                    let _ = ws
+                        .send(frame(
+                            "pusher_internal:subscription_succeeded",
+                            json!({}),
+                            &channel,
+                        ))
+                        .await;
+                    // Only the rotated key carries the change.
+                    if channel == NEW {
+                        let _ = ws
+                            .send(frame("conn.profile.updated", json!({ "version": 9 }), NEW))
+                            .await;
+                    }
+                }
+            });
+            (format!("ws://{addr}"), task)
+        });
+
+        let key = Arc::new(Mutex::new(OLD));
+        let current = Arc::clone(&key);
+        let transport = MockGateway::new(move |req| {
+            let body = match req.path.as_str() {
+                "/realtime" => json!({ "data": { "url": ws_url, "key": "k" } }),
+                "/me" => {
+                    let channel = current.lock().map(|k| *k).unwrap_or(OLD);
+                    json!({ "data": {
+                        "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                        "profile": null, "profile_channel": channel,
+                    } })
+                }
+                _ => json!({ "auth": "sig" }),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: body.to_string(),
+            })
+        });
+
+        #[derive(Default)]
+        struct ProfileListener {
+            profile_changed: Mutex<usize>,
+            notify: Condvar,
+        }
+        impl OrbitListener for ProfileListener {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {
+                if let Ok(mut n) = self.profile_changed.lock() {
+                    *n += 1;
+                    self.notify.notify_all();
+                }
+            }
+        }
+
+        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+        let listener = Arc::new(ProfileListener::default());
+        orbit.start_realtime(listener.clone());
+
+        // The renewal task binds the first key.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while !seen.contains(&("pusher:subscribe".to_owned(), OLD.to_owned())) {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("the first key was never subscribed");
+            seen.push(subscribes_rx.recv_timeout(rem).expect("a frame"));
+        }
+        assert_eq!(*listener.profile_changed.lock().expect("lock"), 0);
+
+        // Another `/me` read rotates the key, long before the next renewal.
+        *key.lock().expect("lock") = NEW;
+        let me = rt.block_on(orbit.me()).expect("me");
+        assert_eq!(me.id, 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut changed = listener.profile_changed.lock().expect("lock");
+        while *changed == 0 {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("no profile change on the rotated key");
+            changed = listener.notify.wait_timeout(changed, rem).expect("wait").0;
+        }
+        drop(changed);
+        let rest: Vec<_> = subscribes_rx.try_iter().collect();
+        assert!(
+            rest.contains(&("pusher:unsubscribe".to_owned(), OLD.to_owned())),
+            "{rest:?}"
+        );
+        assert!(
+            rest.contains(&("pusher:subscribe".to_owned(), NEW.to_owned())),
+            "{rest:?}"
         );
 
         orbit.stop_realtime();

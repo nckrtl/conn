@@ -661,14 +661,16 @@ mod tests {
 
     const RELAY_CA: &[u8] = include_bytes!("testdata/relay-tls/ca.pem");
     const RELAY_CERT: &[u8] = include_bytes!("testdata/relay-tls/server.pem");
-    const RELAY_KEY: &[u8] = include_bytes!("testdata/relay-tls/server.key");
+    const RELAY_KEY: &[u8] = include_bytes!("testdata/relay-tls/server.key.der");
 
     fn relay_tls_acceptor() -> tokio_rustls::TlsAcceptor {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use rustls::pki_types::{
+            CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject,
+        };
         let certs = CertificateDer::pem_slice_iter(RELAY_CERT)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(RELAY_KEY).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(RELAY_KEY));
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

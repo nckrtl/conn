@@ -2030,7 +2030,10 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
         clock: Arc::new(conn_features::clock::SystemClock),
         zone: jiff::tz::TimeZone::UTC,
         runner: Arc::new(conn_features::scheduled::EngineRunner::new(engine.clone())),
-        secret_requests: base.secrets.clone(),
+        secret_requests: base
+            .secrets
+            .clone()
+            .map(|s| Arc::new(s) as Arc<dyn conn_features::scheduled::SecretStore>),
         start_timer: false,
     })
     .await;

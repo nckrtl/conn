@@ -387,7 +387,7 @@ pub(super) struct WebhookSave {
     pub schedule: ScheduledTaskSchedule,
     pub credentials: Credentials,
     /// The secretRef this save read, held until the task write; spend it once that lands.
-    pub claim: Option<crate::secrets::Claim>,
+    pub claim: Option<Box<dyn super::SecretClaim>>,
 }
 
 /// Decodes and checks an upsert's webhook schedule, before anything is read or spent.
@@ -420,7 +420,7 @@ pub(super) async fn prepare_save(
     request: &super::UpsertInput,
     task_id: &str,
     existing: Option<(&ScheduledTask, Option<&Credentials>)>,
-    secrets: Option<&crate::secrets::SecretRequests>,
+    secrets: Option<&dyn super::SecretStore>,
 ) -> Result<WebhookSave, super::Failure> {
     let stored_schedule = existing.and_then(|(task, _)| match &task.schedule {
         ScheduledTaskSchedule::Webhook(webhook) => Some(webhook),
@@ -471,7 +471,7 @@ pub(super) async fn prepare_save(
                 Some(reference) => {
                     let read = match secrets {
                         Some(secrets) => read_held(secrets, reference, &request.project_id).await,
-                        None => Err(crate::secrets::SecretError("ref_unavailable")),
+                        None => Err(crate::secrets::SecretError("ref_unavailable").message()),
                     };
                     match read {
                         Ok((value, held)) => {
@@ -484,8 +484,8 @@ pub(super) async fn prepare_save(
                         {
                             None
                         }
-                        Err(error) => {
-                            return Err(TaskError::new(error.message(), Some(task_id)).into());
+                        Err(message) => {
+                            return Err(TaskError::new(message, Some(task_id)).into());
                         }
                     }
                 }
@@ -509,10 +509,10 @@ pub(super) async fn prepare_save(
 
 /// Claims `reference` and reads its value, leaving it in the store.
 async fn read_held(
-    secrets: &crate::secrets::SecretRequests,
+    secrets: &dyn super::SecretStore,
     reference: &str,
     project: &str,
-) -> Result<(String, crate::secrets::Claim), crate::secrets::SecretError> {
+) -> Result<(String, Box<dyn super::SecretClaim>), String> {
     let claim = secrets.claim(reference).await?;
     let value = claim.read(project).await?;
     Ok((value, claim))

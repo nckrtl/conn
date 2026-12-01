@@ -404,8 +404,15 @@ pub async fn serve_with_instances(
         "cannot open the engine",
     ));
     let engine: Arc<dyn Engine> = sqlite_engine.clone();
-    let features =
-        feature_services(&state_dir, &environment, &engine, inert, mcp_tool_results).await;
+    let features = feature_services(
+        &state_dir,
+        &laravel_app,
+        &environment,
+        &engine,
+        inert,
+        mcp_tool_results,
+    )
+    .await;
     let mut deps = Deps {
         features,
         engine: Some(engine.clone()),
@@ -664,15 +671,17 @@ async fn stop_in_order(parts: StopParts<'_>) {
 /// engine host and `/mcp` hold the one result. An inert copy's scheduled tasks start no timer.
 async fn feature_services(
     state_dir: &Path,
+    laravel_app: &crate::laravel_app::AppHandle,
     environment: &Arc<Environment>,
     engine: &Arc<dyn Engine>,
     inert: bool,
     tool_results: conn_provider::McpToolResults,
 ) -> crate::feature_ports::ServerFeatures {
-    let secrets = conn_features::secrets::SecretRequests::new(
+    let secrets = crate::services::secrets::SecretRequests::new(
+        laravel_app.clone(),
         state_dir,
         engine.clone(),
-        Arc::new(conn_features::clock::SystemClock),
+        Arc::new(crate::services::clock::SystemClock),
     );
     let scheduled_tasks =
         conn_features::scheduled::ScheduledTasks::start(conn_features::scheduled::Config {
@@ -680,21 +689,25 @@ async fn feature_services(
             clock: Arc::new(conn_features::clock::SystemClock),
             zone: jiff::tz::TimeZone::system(),
             runner: Arc::new(conn_features::scheduled::EngineRunner::new(engine.clone())),
-            secret_requests: Some(secrets.clone()),
+            secret_requests: Some(Arc::new(secrets.clone())),
             start_timer: !inert,
         })
         .await;
     // Every field by name: a new service fails to compile until it has its line here.
     crate::feature_ports::ServerFeatures {
         preview: Some(conn_preview::tabs::Preview::new(state_dir.to_owned())),
-        panels: Some(conn_features::panels::PanelBroker::default()),
+        panels: Some(crate::services::panels::PanelBroker::default()),
         secrets: Some(secrets),
-        test_logins: Some(conn_features::test_logins::TestLogins::new(state_dir)),
-        scheduled_tasks: Some(scheduled_tasks),
-        annotations: Some(conn_features::annotations::Annotations::new(
+        test_logins: Some(crate::services::test_logins::TestLogins::new(
+            laravel_app.clone(),
             state_dir,
-            Arc::new(conn_features::clock::SystemClock),
-            Arc::new(conn_features::annotations::EngineProjects(engine.clone())),
+        )),
+        scheduled_tasks: Some(scheduled_tasks),
+        annotations: Some(crate::services::annotations::Annotations::new(
+            laravel_app.clone(),
+            state_dir,
+            Arc::new(crate::services::clock::SystemClock),
+            Arc::new(crate::services::annotations::EngineProjects(engine.clone())),
         )),
         devices: Some(crate::methods::devices::start(environment.clone())),
         tool_results: Some(tool_results),

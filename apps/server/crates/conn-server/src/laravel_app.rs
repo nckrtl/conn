@@ -337,19 +337,26 @@ mod tests {
             dir.0.join(APP_DB_FILE).exists(),
             "app.sqlite should be created in state_dir"
         );
-        let has_table = app
-            .scope(async || {
-                laravel::db::default_connection()?
-                    .schema()
-                    .has_table("pull_request_review_guides")
-                    .await
-            })
-            .await
-            .expect("schema check");
-        assert!(
-            has_table,
-            "pull_request_review_guides table must be created by auto-migration"
-        );
+        for table in [
+            "pull_request_review_guides",
+            "test_logins",
+            "legacy_imports",
+            "annotations",
+            "annotation_project_sequences",
+            "annotation_tombstones",
+            "secret_requests",
+        ] {
+            let has_table = app
+                .scope(async || {
+                    laravel::db::default_connection()?
+                        .schema()
+                        .has_table(table)
+                        .await
+                })
+                .await
+                .expect("schema check");
+            assert!(has_table, "{table} table must be created by auto-migration");
+        }
         app.shutdown().await;
 
         let rebooted = AppHandle::boot_with_options(&dir.0, None, None)
@@ -366,11 +373,17 @@ mod tests {
             })
             .await
             .expect("query migrations table");
-        assert!(
-            ran.iter()
-                .any(|name| name == "2026_12_01_000001_create_pull_request_review_guides_table"),
-            "migrations table must record the review guides migration: {ran:?}"
-        );
+        for expected in [
+            "2026_12_01_000001_create_pull_request_review_guides_table",
+            "2026_12_01_000002_create_test_logins_table",
+            "2026_12_01_000003_create_annotations_table",
+            "2026_12_01_000004_create_secret_requests_table",
+        ] {
+            assert!(
+                ran.iter().any(|name| name == expected),
+                "migrations table must record {expected}: {ran:?}"
+            );
+        }
         rebooted.shutdown().await;
     }
 

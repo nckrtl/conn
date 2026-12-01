@@ -38,6 +38,9 @@ conn-source-control.workspace = true
 axum = { workspace = true, features = ["form"] }
 # Fills tokens from the OS random source (workspace dependency).
 getrandom.workspace = true
+# One-time codes for saved test logins (`services/test_logins/totp.rs`): HMAC with SHA-1.
+# Already in the workspace graph through `conn-features`, sharing `digest` 0.11 with `sha2`.
+sha1 = { version = "0.11", default-features = false }
 # Hashes credentials at rest (workspace dependency).
 sha2.workspace = true
 serde.workspace = true

@@ -278,6 +278,42 @@ pub struct RunOutcome {
     pub thread_id: Option<String>,
 }
 
+/// One held secret reference, claimed until dropped; [`SecretClaim::spend`] deletes it.
+pub trait SecretClaim: Send {
+    fn read(&self, project: &str) -> BoxFuture<'_, Result<String, String>>;
+    fn spend(self: Box<Self>) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// Secret reference store used by webhook schedules to read and spend signing secrets.
+pub trait SecretStore: Send + Sync + std::fmt::Debug {
+    fn claim(&self, reference: &str) -> BoxFuture<'_, Result<Box<dyn SecretClaim>, String>>;
+}
+
+struct LegacySecretClaim(crate::secrets::Claim);
+
+impl SecretClaim for LegacySecretClaim {
+    fn read(&self, project: &str) -> BoxFuture<'_, Result<String, String>> {
+        let project = project.to_owned();
+        Box::pin(async move { self.0.read(&project).await.map_err(|e| e.message()) })
+    }
+
+    fn spend(self: Box<Self>) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async move { self.0.spend().await.map_err(|e| e.message()) })
+    }
+}
+
+impl SecretStore for crate::secrets::SecretRequests {
+    fn claim(&self, reference: &str) -> BoxFuture<'_, Result<Box<dyn SecretClaim>, String>> {
+        let reference = reference.to_owned();
+        Box::pin(async move {
+            self.claim(&reference)
+                .await
+                .map(|claim| Box::new(LegacySecretClaim(claim)) as Box<dyn SecretClaim>)
+                .map_err(|e| e.message())
+        })
+    }
+}
+
 /// The settings a service starts with.
 #[derive(Debug)]
 pub struct Config {
@@ -285,7 +321,7 @@ pub struct Config {
     pub clock: Arc<dyn Clock>,
     pub zone: TimeZone,
     pub runner: Arc<dyn TaskRunner>,
-    pub secret_requests: Option<crate::secrets::SecretRequests>,
+    pub secret_requests: Option<Arc<dyn SecretStore>>,
     /// `false` leaves the timer parked: only `runNow` runs tasks. Tests use it as the T3
     /// server's tests park their scheduler.
     pub start_timer: bool,
@@ -302,7 +338,7 @@ struct Inner {
     clock: Arc<dyn Clock>,
     zone: TimeZone,
     runner: Arc<dyn TaskRunner>,
-    secret_requests: Option<crate::secrets::SecretRequests>,
+    secret_requests: Option<Arc<dyn SecretStore>>,
     /// The store: every task, in no order. Held across a file write so writes land in order.
     tasks: Mutex<Vec<ScheduledTask>>,
     /// Tasks with a run between its start and its record (`activeRuns`).
@@ -725,7 +761,7 @@ impl ScheduledTasks {
                     &input,
                     &id,
                     existing.as_ref().map(|e| (e, stored.as_ref())),
-                    self.inner.secret_requests.as_ref(),
+                    self.inner.secret_requests.as_deref(),
                 )
                 .await?;
                 (save.schedule, Some(save.credentials), save.claim)

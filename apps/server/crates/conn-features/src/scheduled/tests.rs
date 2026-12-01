@@ -134,7 +134,7 @@ impl Env {
             clock: Arc::new(self.clock.clone()),
             zone: TimeZone::get(zone).expect("zone"),
             runner: Arc::new(fake),
-            secret_requests,
+            secret_requests: secret_requests.map(|s| Arc::new(s) as Arc<dyn super::SecretStore>),
             start_timer: timer,
         })
         .await

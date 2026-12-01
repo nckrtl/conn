@@ -693,6 +693,9 @@ impl Follow {
             });
             self.send(unsubscribe).await;
         }
+        if !self.reverb_ready {
+            return;
+        }
         let Some(next) = self.desired_profile_channel.clone() else {
             return;
         };

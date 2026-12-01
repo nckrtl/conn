@@ -57,6 +57,14 @@ exceptions = []
 # Our own crates are `publish = false`.
 ignore = true
 
+# orbit-relay (Orbit Relay notices, `managed/notices.rs`) comes from the Orbit monorepo, whose
+# root LICENSE is MIT; the crate's own manifest names no licence. Read 2026-12-01 at the pinned
+# commit 4e385d0130e9.
+[[licenses.clarify]]
+crate = "orbit-relay"
+expression = "MIT"
+license-files = []
+
 [bans]
 # Two versions of one crate cost binary size; warn, so the list shows in every run.
 multiple-versions = "warn"
@@ -79,4 +87,5 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Orbit's relay contract crate, pinned by commit in Cargo.toml; no crates.io release.
+allow-git = ["https://github.com/hardimpactdev/orbit"]

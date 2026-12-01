@@ -20,7 +20,10 @@
 /// where that is `Option.none()`. `local_offset_ms(t)` is the local zone's offset in
 /// milliseconds at the local time `t` (milliseconds of the local calendar since 1970-01-01),
 /// with a skipped time read before the gap and a repeated one at its first occurrence.
-pub fn effect_date_time_make(text: &str, local_offset_ms: impl Fn(i64) -> i64) -> Option<i64> {
+pub(crate) fn effect_date_time_make(
+    text: &str,
+    local_offset_ms: impl Fn(i64) -> i64,
+) -> Option<i64> {
     if has_zone(text) {
         date_parse(text, local_offset_ms)
     } else {
@@ -57,7 +60,7 @@ fn has_zone(text: &str) -> bool {
 }
 
 /// `Date.parse(text)`: milliseconds since the epoch, or `None` for `NaN`.
-pub fn date_parse(text: &str, local_offset_ms: impl Fn(i64) -> i64) -> Option<i64> {
+fn date_parse(text: &str, local_offset_ms: impl Fn(i64) -> i64) -> Option<i64> {
     let units: Vec<u16> = text.encode_utf16().collect();
     let out = parse(&units)?;
     let day = make_day(out.year, out.month, out.day)?;

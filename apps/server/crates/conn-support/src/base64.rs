@@ -1,90 +1,34 @@
 //! Base64 (RFC 4648): standard with padding, as in `data:` URLs and image blocks, and base64url
 //! without padding, as in signed URL tokens.
 
-const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 
 /// Standard base64 with `=` padding.
 pub fn encode(bytes: &[u8]) -> String {
-    encode_with(bytes, STANDARD, true)
+    STANDARD.encode(bytes)
 }
 
 /// Base64url without padding.
 pub fn url_encode(bytes: &[u8]) -> String {
-    encode_with(bytes, URL_SAFE, false)
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Standard base64 with padding; `None` when the length is not a multiple of 4 or a character
 /// is outside the alphabet.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(4) {
-        return None;
-    }
-    decode_with(text.trim_end_matches('='), |c| match c {
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => alphanumeric(c),
-    })
+    STANDARD.decode(text).ok()
 }
 
 /// Base64url, with or without padding; `None` for a character outside the alphabet or an
 /// impossible length.
 pub fn url_decode(text: &str) -> Option<Vec<u8>> {
-    decode_with(text.trim_end_matches('='), |c| match c {
-        b'-' => Some(62),
-        b'_' => Some(63),
-        _ => alphanumeric(c),
-    })
-}
-
-fn encode_with(bytes: &[u8], table: &[u8; 64], pad: bool) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = byte(0) << 16 | byte(1) << 8 | byte(2);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                let index = (n >> (18 - 6 * i)) & 63;
-                // `index` is below 64: the table always has it.
-                let symbol = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| table.get(index))
-                    .copied()
-                    .unwrap_or(b'A');
-                out.push(char::from(symbol));
-            } else if pad {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-fn alphanumeric(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        _ => None,
-    }
-}
-
-fn decode_with(text: &str, value: impl Fn(u8) -> Option<u8>) -> Option<Vec<u8>> {
-    if text.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut buffer = 0u32;
-    let mut bits = 0;
-    for c in text.bytes() {
-        buffer = (buffer << 6) | u32::from(value(c)?);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits).to_le_bytes()[0]);
-        }
-    }
-    Some(out)
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .or_else(|_| URL_SAFE.decode(text))
+        .ok()
 }
 
 #[cfg(test)]

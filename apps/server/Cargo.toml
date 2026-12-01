@@ -51,6 +51,16 @@ tokio = { version = "1", default-features = false, features = [
 # Third-party crates that more than one crate uses: one version for the workspace.
 # HMAC-SHA256 for signed URLs and tokens, diff hashes; aligned with laravel-rust on digest 0.11.
 sha2 = { version = "0.11", default-features = false }
+# RFC 2104 HMAC over `sha2` (conn-support); aligned with laravel-rust on digest 0.11.
+hmac = { version = "0.13", default-features = false }
+# Constant-time secret equality (conn-support); already in the graph through rustls/ring.
+subtle = { version = "2", default-features = false }
+# Standard and URL-safe Base64 (conn-support); aligned with laravel-rust on 0.23.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+# Lowercase hex encoding (conn-support); already in the graph through laravel-rust.
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+# Crockford base32 ULIDs for attention event IDs (conn-engine); already in the graph.
+ulid = { version = "1", default-features = false }
 # Tokens, keys and random ids from the OS random source; aligned with zip and laravel-rust on 0.4.
 getrandom = "0.4"
 # Process groups, signals and terminal calls through safe wrappers; no `unsafe` in our code.

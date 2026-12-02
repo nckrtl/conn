@@ -3098,6 +3098,14 @@ impl Inner {
         let (result, locked) = self
             .db(|store| crate::store::capture_sqlite_lock(|| store.owns_store()))
             .await;
+        #[cfg(test)]
+        {
+            let pause = lock(&self.worker_hooks).steer_after_owns_read_pause.take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.await;
+            }
+        }
         match result {
             Ok(true) => SteerOwnership::Owned,
             Ok(false) => SteerOwnership::Lost("store lease lost".into()),
@@ -3127,10 +3135,16 @@ impl Inner {
             if self.shutdown_entered.load(Ordering::Acquire) {
                 return Err("shutdown entered".into());
             }
+            if self.engine_dropped.load(Ordering::Acquire) {
+                return Err("engine dropped".into());
+            }
             match self.steer_owns_store().await {
                 SteerOwnership::Owned => {
                     if self.shutdown_entered.load(Ordering::Acquire) {
                         return Err("shutdown entered".into());
+                    }
+                    if self.engine_dropped.load(Ordering::Acquire) {
+                        return Err("engine dropped".into());
                     }
                     return Ok(());
                 }
@@ -3382,10 +3396,8 @@ impl Inner {
                 command[field] = message[field].clone();
             }
         }
-        let commit_gate: Arc<dyn crate::guard::CommitGate> = Arc::new(SteerFallbackCommitGate {
-            shutdown_entered: Arc::clone(&self.shutdown_entered),
-            engine_dropped: Arc::clone(&self.engine_dropped),
-        });
+        let commit_gate: Arc<dyn crate::guard::CommitGate> =
+            Arc::clone(&self.steer_commit_gate) as Arc<dyn crate::guard::CommitGate>;
         let mut dispatch_failures = 0u32;
         loop {
             self.verify_steer_delivery_open().await.map_err(|reason| {
@@ -4253,27 +4265,71 @@ enum SteerOwnership {
     Lost(String),
 }
 
-/// Atomically verifies inside the fallback `message.dispatch` commit transaction that
-/// `shutdown()` has not entered and the engine has not been dropped, so a `shutdown()` racing
-/// while awaiting the thread lock cannot commit a fallback run.
-struct SteerFallbackCommitGate {
+/// Serializes fallback `message.dispatch` commits against `shutdown()` and `SqliteEngine::drop`:
+/// `commit_if_open` holds `state` across the open check and the entire SQLite `tx.commit(...)`,
+/// while `close_for_shutdown` and `close_for_drop` acquire `state` before marking the gate closed
+/// and flipping the corresponding atomic flag.
+pub(crate) struct SteerFallbackCommitGate {
+    state: std::sync::Mutex<bool>,
     shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
     engine_dropped: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) in_commit_pause:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl SteerFallbackCommitGate {
+    pub(crate) fn new(
+        shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+        engine_dropped: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            state: std::sync::Mutex::new(false),
+            shutdown_entered,
+            engine_dropped,
+            #[cfg(test)]
+            in_commit_pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn close_for_shutdown(&self) {
+        let mut closed = lock(&self.state);
+        *closed = true;
+        self.shutdown_entered.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn close_for_drop(&self) {
+        let mut closed = lock(&self.state);
+        *closed = true;
+        self.engine_dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 impl crate::guard::CommitGate for SteerFallbackCommitGate {
     fn commit_if_open(&self, commit: &mut dyn FnMut()) -> crate::guard::CommitDecision {
-        if self.shutdown_entered.load(Ordering::Acquire)
+        let closed = lock(&self.state);
+        if *closed
+            || self.shutdown_entered.load(Ordering::Acquire)
             || self.engine_dropped.load(Ordering::Acquire)
         {
             return crate::guard::CommitDecision::Refused;
+        }
+        #[cfg(test)]
+        {
+            let pause = lock(&self.in_commit_pause).take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.recv();
+            }
         }
         commit();
         crate::guard::CommitDecision::Committed
     }
 
     fn wait_until_open(&self) -> conn_provider::BoxFuture<'static, bool> {
-        let open = !self.shutdown_entered.load(Ordering::Acquire)
+        let closed = *lock(&self.state);
+        let open = !closed
+            && !self.shutdown_entered.load(Ordering::Acquire)
             && !self.engine_dropped.load(Ordering::Acquire);
         Box::pin(async move { open })
     }

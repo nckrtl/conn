@@ -83,6 +83,12 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// Fired right after the blocking `store.owns_store()` read finishes inside `steer_owns_store`,
+    /// before `verify_steer_delivery_open` resumes and rechecks `engine_dropped`/`shutdown_entered`.
+    pub(crate) steer_after_owns_read_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     /// The next `steer_owns_store` check fails with a permanent store error (`runner.rs`).
     pub(crate) steer_owns_fault: bool,
 }

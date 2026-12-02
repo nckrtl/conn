@@ -1871,3 +1871,308 @@ async fn shutdown_during_fallback_commit_is_refused_atomically_by_commit_gate() 
         "shutdown racing fallback commit must not persist a queued follow-up run"
     );
 }
+
+/// Regression test for Race 1: if `Drop` runs after the blocking `store.owns_store()` read
+/// returns `Ok(true)` and before `verify_steer_delivery_open` resumes, rechecking
+/// `engine_dropped` on the `SteerOwnership::Owned` path blocks calling `live.session.steer_turn`.
+#[tokio::test(flavor = "current_thread")]
+async fn drop_after_lease_read_before_steer_resumes_blocks_steer_turn() {
+    let db = TempDb::new("steer-drop-after-lease-read");
+    let (engine, provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "dropped right after lease read",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig",
+            "threadId": "t1",
+            "runId": orig,
+        }),
+    )
+    .await;
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).steer_after_owns_read_pause =
+        Some((paused_tx, release_rx));
+
+    let inner = engine.inner().clone();
+    let steer_task = tokio::spawn(async move {
+        inner
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB7".into()),
+                command_id: Some("steer-drop-after-owns".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    timeout(Duration::from_secs(5), paused_rx)
+        .await
+        .expect("steer paused immediately after blocking owns_store() returned Ok(true)")
+        .unwrap();
+    drop(engine);
+    release_tx.send(()).unwrap();
+
+    let settlement = timeout(Duration::from_secs(5), steer_task)
+        .await
+        .expect("steer completed after drop")
+        .unwrap();
+    assert!(
+        matches!(&settlement, EffectSettlement::Settle(Err(e)) if e.contains("engine dropped")),
+        "expected engine-dropped refusal after lease read"
+    );
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Drop after blocking lease read must not invoke live.session.steer_turn"
+    );
+}
+
+/// Regression test for Race 2: `SteerFallbackCommitGate` serializes `shutdown()` and `Drop`
+/// against an in-flight fallback `tx.commit(...)` across the post-check / in-commit boundary.
+#[tokio::test(flavor = "current_thread")]
+async fn fallback_commit_gate_serializes_in_flight_commit_against_shutdown_and_drop() {
+    use crate::guard::{CommitDecision, CommitGate};
+
+    // Part A: `shutdown()` waits for an in-flight fallback commit that already passed the open
+    // check, never flipping `shutdown_entered` mid-commit, and blocks any subsequent commit.
+    let db1 = TempDb::new("steer-commit-gate-serialize-shutdown");
+    let (engine1, _) = open_with(&db1, FakeProvider::new("claudeAgent").without_steering());
+    dispatch(&engine1, create("t1", "c1")).await;
+    let mut thread1 = engine1
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread1).await;
+    dispatch(&engine1, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread1).await;
+
+    dispatch(
+        &engine1,
+        message_with(
+            "t1",
+            "c3",
+            "in-flight during shutdown",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig1 = wait_for_requeued_run(&mut thread1, "message:c3", &[]).await;
+    dispatch(
+        &engine1,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig1",
+            "threadId": "t1",
+            "runId": orig1,
+        }),
+    )
+    .await;
+
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *crate::lock(&engine1.inner().steer_commit_gate.in_commit_pause) =
+        Some((paused_tx, release_rx));
+
+    let inner1 = engine1.inner().clone();
+    let steer_task1 = tokio::spawn(async move {
+        inner1
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB8".into()),
+                command_id: Some("steer-serialize-shutdown".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("commit_if_open passed open check and paused inside gate mutex");
+
+    let shutdown_fut = engine1.shutdown();
+    tokio::pin!(shutdown_fut);
+    assert!(
+        timeout(Duration::from_millis(50), &mut shutdown_fut)
+            .await
+            .is_err(),
+        "shutdown() must block behind an in-flight fallback commit holding the gate mutex"
+    );
+    assert!(
+        !engine1
+            .inner()
+            .shutdown_entered
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "shutdown_entered must stay false while commit_if_open holds the gate mutex"
+    );
+
+    release_tx.send(()).unwrap();
+    timeout(Duration::from_secs(5), &mut shutdown_fut)
+        .await
+        .expect("shutdown() completed once in-flight commit released the gate mutex");
+    let settlement1 = timeout(Duration::from_secs(5), steer_task1)
+        .await
+        .expect("in-flight steer finished")
+        .unwrap();
+    assert!(matches!(settlement1, EffectSettlement::Settle(Ok(()))));
+    assert!(
+        engine1
+            .inner()
+            .shutdown_entered
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let mut ran_after_close = false;
+    assert_eq!(
+        engine1
+            .inner()
+            .steer_commit_gate
+            .commit_if_open(&mut || ran_after_close = true),
+        CommitDecision::Refused
+    );
+    assert!(!ran_after_close);
+    let p1 = projection(&engine1, "t1").await;
+    assert_eq!(
+        p1["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "queued")
+            .count(),
+        1,
+        "in-flight fallback commit that won the gate mutex must commit cleanly before shutdown closes it"
+    );
+
+    // Part B: `Drop` waits for an in-flight fallback commit holding the gate mutex instead of
+    // flipping `engine_dropped` mid-commit after the transaction's final lease check.
+    let db2 = TempDb::new("steer-commit-gate-serialize-drop");
+    let (engine2, _) = open_with(&db2, FakeProvider::new("claudeAgent").without_steering());
+    dispatch(&engine2, create("t1", "c1")).await;
+    let mut thread2 = engine2
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread2).await;
+    dispatch(&engine2, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread2).await;
+
+    dispatch(
+        &engine2,
+        message_with(
+            "t1",
+            "c3",
+            "in-flight during drop",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig2 = wait_for_requeued_run(&mut thread2, "message:c3", &[]).await;
+    dispatch(
+        &engine2,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig2",
+            "threadId": "t1",
+            "runId": orig2,
+        }),
+    )
+    .await;
+
+    let (paused_tx2, paused_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+    *crate::lock(&engine2.inner().steer_commit_gate.in_commit_pause) =
+        Some((paused_tx2, release_rx2));
+
+    let inner2 = engine2.inner().clone();
+    let gate2 = Arc::clone(&inner2.steer_commit_gate);
+    let dropped_flag2 = Arc::clone(&inner2.engine_dropped);
+    let steer_task2 = tokio::spawn(async move {
+        inner2
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB9".into()),
+                command_id: Some("steer-serialize-drop".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || paused_rx2.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("commit_if_open passed open check and paused inside gate mutex");
+
+    let drop_thread = std::thread::spawn(move || drop(engine2));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !drop_thread.is_finished(),
+        "Drop must block behind an in-flight fallback commit holding the gate mutex"
+    );
+    assert!(
+        !dropped_flag2.load(std::sync::atomic::Ordering::SeqCst),
+        "engine_dropped must stay false while commit_if_open holds the gate mutex"
+    );
+
+    release_tx2.send(()).unwrap();
+    let settlement2 = timeout(Duration::from_secs(5), steer_task2)
+        .await
+        .expect("in-flight steer finished")
+        .unwrap();
+    assert!(matches!(settlement2, EffectSettlement::Settle(Ok(()))));
+    tokio::task::spawn_blocking(move || drop_thread.join().unwrap())
+        .await
+        .unwrap();
+    assert!(dropped_flag2.load(std::sync::atomic::Ordering::SeqCst));
+    let mut ran_after_drop = false;
+    assert_eq!(
+        gate2.commit_if_open(&mut || ran_after_drop = true),
+        CommitDecision::Refused
+    );
+    assert!(!ran_after_drop);
+
+    // Reopen store and confirm the committed fallback run survived cleanly.
+    let store = crate::store::Store::open(&db2.path()).unwrap();
+    let p2 = store.thread_projection("t1").unwrap().unwrap();
+    assert_eq!(
+        p2["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "queued")
+            .count(),
+        1,
+        "fallback commit that won the gate mutex must be durably persisted before Drop completes"
+    );
+}

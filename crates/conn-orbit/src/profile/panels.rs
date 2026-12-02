@@ -198,6 +198,16 @@ impl ProfilePanelsSection {
         self.rows.iter().map(|row| decode_item(row))
     }
 
+    /// Disabled profile rows suppress discovery entries with the same id.
+    pub fn disabled_ids(&self) -> HashSet<String> {
+        self.items()
+            .filter_map(|row| match row {
+                ProfilePanelRow::Known(item) if !item.enabled => Some(item.id),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The existing web-panel UI consumes only usable Orbit descriptors.
     pub fn orbit_descriptors(&self) -> Vec<OrbitPanelDescriptor> {
         let mut seen = HashSet::new();
@@ -220,16 +230,16 @@ impl ProfilePanelsSection {
 
     /// An id must identify a single row before we modify it.
     fn index(&self, id: &str) -> ProfileResult<Option<usize>> {
-        #[derive(Deserialize)]
-        struct Id {
-            id: String,
-        }
         let mut indices = self
             .rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                serde_json::from_str::<Id>(row.get()).is_ok_and(|item| item.id == id)
+                serde_json::from_str::<RawObject>(row.get()).is_ok_and(|item| {
+                    item.get("id").is_some_and(|raw| {
+                        serde_json::from_str::<String>(raw.get()).is_ok_and(|value| value == id)
+                    })
+                })
             })
             .map(|(index, _)| index);
         let first = indices.next();
@@ -260,14 +270,15 @@ impl ProfilePanelsSection {
 }
 
 fn orbit_descriptor(raw: &RawValue, id: &str) -> Option<OrbitPanelDescriptor> {
-    let mut row: Value = serde_json::from_str(raw.get()).ok()?;
-    if row["name"]
-        .as_str()
+    let mut row: Map<String, Value> = serde_json::from_str(raw.get()).ok()?;
+    if row
+        .get("name")
+        .and_then(Value::as_str)
         .is_none_or(|name| name.trim().is_empty())
     {
-        row["name"] = id.into();
+        row.insert("name".into(), id.into());
     }
-    decode_panel(&row)
+    decode_panel(&Value::Object(row))
 }
 
 fn replace_field(row: &mut Box<RawValue>, key: &str, value: Option<Value>) -> ProfileResult<()> {
@@ -343,16 +354,16 @@ impl OrbitProfileClient {
                 let rows = &mut section.rows;
                 if let Some(index) = index {
                     let row = &mut rows[index];
-                    let prior = orbit_descriptor(row, panel.id.trim())
-                        .filter(|_| {
-                            matches!(
-                                decode_item(row),
-                                ProfilePanelRow::Known(PanelItem {
-                                    driver: PanelDriver::Orbit { .. },
-                                    ..
-                                })
-                            )
+                    if !matches!(
+                        decode_item(row),
+                        ProfilePanelRow::Known(PanelItem {
+                            driver: PanelDriver::Orbit { .. },
+                            ..
                         })
+                    ) {
+                        return Err(invalid("panels item driver"));
+                    }
+                    let prior = orbit_descriptor(row, panel.id.trim())
                         .ok_or_else(|| invalid("panels item driver"))?;
                     // Only replace descriptor fields whose projected value actually changed.
                     let before = panel_to_wire(&prior);

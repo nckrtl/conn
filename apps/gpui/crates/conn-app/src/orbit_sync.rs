@@ -4,7 +4,7 @@
 //! (running on [`crate::live::RT`]) with [`crate::app::ConnApp`]'s UI state, active server
 //! switching, workspace rail, custom theme catalog, Command Palette (`⌘K`), and Settings modal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{
@@ -15,7 +15,7 @@ use conn_desktop::orbit::{
     ProfileAppearance, ProfileAppearanceMode, ProfileError, ProfileThemeAppearance,
     ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
     merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
-    to_gateway_form,
+    parse_profile_panels, to_gateway_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -181,7 +181,7 @@ impl OrbitSyncState {
     /// `/api/v1/conn/panels` entries of the same `id`, and mobile-only panels are filtered out.
     #[must_use]
     pub(crate) fn effective_orbit_panels(&self) -> Vec<OrbitPanelDescriptor> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = self.disabled_profile_panel_ids();
         let mut merged = Vec::new();
         for panel in self.profile_panels.iter().chain(self.panels.iter()) {
             if !panel.supports_platform(OrbitPanelPlatform::Desktop) {
@@ -193,6 +193,15 @@ impl OrbitSyncState {
         }
         merged
     }
+    fn disabled_profile_panel_ids(&self) -> HashSet<String> {
+        self.snapshot
+            .panels_base
+            .as_ref()
+            .and_then(|raw| parse_profile_panels(&Value::Object(raw.clone())))
+            .map(|section| section.disabled_ids())
+            .unwrap_or_default()
+    }
+
     /// Builds the summary passed into Settings → Connections.
     #[must_use]
     pub(crate) fn settings_info(&self, connected_server_url: Option<&str>) -> OrbitSettingsInfo {
@@ -348,7 +357,10 @@ impl OrbitSyncState {
             };
             // An unbound node keeps no profile panels, nor the grants they carried.
             let mut effects = OrbitAdoptEffects::default();
-            if !self.profile_panels.is_empty() || !self.snapshot.panels.is_empty() {
+            if !self.profile_panels.is_empty()
+                || !self.snapshot.panels.is_empty()
+                || self.snapshot.panels_base.is_some()
+            {
                 self.profile_panels.clear();
                 self.snapshot.panels.clear();
                 self.snapshot.panels_base = None;
@@ -359,10 +371,14 @@ impl OrbitSyncState {
         };
 
         let mut effects = OrbitAdoptEffects::default();
-        self.snapshot.profile_id = Some(profile.id);
+        let same_profile = self.snapshot.profile_id == Some(profile.id);
 
         if let Some(settings) = result.settings {
-            self.snapshot.profile_version = settings.version;
+            self.snapshot.profile_version = if same_profile {
+                self.snapshot.profile_version.max(settings.version)
+            } else {
+                settings.version
+            };
 
             if self.snapshot.prefs.sync_workspaces {
                 self.workspaces = settings.workspaces.clone();
@@ -424,6 +440,7 @@ impl OrbitSyncState {
             effects.panels_changed = self.adopt_profile_panels(&settings).unwrap_or(false);
         }
 
+        self.snapshot.profile_id = Some(profile.id);
         self.status = OrbitSyncStatus::Synced {
             node_name: result.node.name,
             wireguard_ip: result.node.wireguard_ip,
@@ -442,20 +459,33 @@ impl OrbitSyncState {
         if raw.is_none() && settings.sections.is_none() {
             return Ok(false);
         }
-        let panels = settings
-            .profile_panels()
-            .map_err(|err| err.to_string())?
-            .map(|section| section.orbit_descriptors())
-            .unwrap_or_default();
         let meta = settings
             .sections
             .as_ref()
             .and_then(|s| s.get(PANELS_SECTION))
             .cloned();
-        self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
+        let version = meta.as_ref().map_or(0, |m| m.version);
+        // A refresh can finish after a confirmed write. Versions are comparable only
+        // within the same profile; a newly bound profile may start at a lower version.
+        if self.snapshot.profile_id == Some(settings.profile_id)
+            && version < self.snapshot.panels_version
+        {
+            return Ok(false);
+        }
+        let section = settings.profile_panels().map_err(|err| err.to_string())?;
+        let panels = section
+            .as_ref()
+            .map(|s| s.orbit_descriptors())
+            .unwrap_or_default();
+        let disabled = section
+            .as_ref()
+            .map(|s| s.disabled_ids())
+            .unwrap_or_default();
+        let changed =
+            self.profile_panels != panels || self.disabled_profile_panel_ids() != disabled;
+        self.snapshot.panels_version = version;
         self.snapshot.panels_meta = meta;
         self.snapshot.panels_base = raw;
-        let changed = self.profile_panels != panels;
         self.snapshot.panels.clone_from(&panels);
         self.profile_panels = panels;
         Ok(changed)
@@ -972,6 +1002,127 @@ pub(crate) async fn fetch_orbit_project_instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {
+        let profile = OrbitProfile {
+            id: profile_id,
+            name: "Profile".into(),
+            settings_version: version,
+            updated_at: "now".into(),
+        };
+        OrbitFetchResult {
+            node: OrbitNode {
+                id: 1,
+                name: "node".into(),
+                wireguard_ip: "10.0.0.1".into(),
+                profile: Some(profile),
+                profile_channel: None,
+            },
+            profiles: Vec::new(),
+            fleet: OrbitFleet::default(),
+            settings: Some(OrbitProfileSettings {
+                profile_id,
+                version,
+                workspaces: Vec::new(),
+                updated_at: "now".into(),
+                document: Map::from_iter([("panels".into(), json!({"schema":2,"items":items}))]),
+                panels_json: None,
+                sections: Some(BTreeMap::from([(
+                    "panels".into(),
+                    SectionMeta {
+                        version,
+                        updated_at: None,
+                        updated_by: None,
+                    },
+                )])),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_refresh_started_before_a_route_write_cannot_undo_its_confirmation() {
+        let mut state = OrbitSyncState::default();
+        let items = json!([{"id":"radar","driver":"orbit","url":"https://radar.test"}]);
+        let fetched = panel_fetch(7, 5, items.clone());
+        state.apply_fetch(fetched.clone(), Appearance::Dark, false);
+        let mut edited = items.clone();
+        edited[0]["previewUrl"] = json!("https://new.test");
+        let saved = panel_fetch(7, 6, edited).settings.unwrap();
+        state
+            .apply_saved_panel_edit(state.binding_generation, &saved)
+            .unwrap();
+        let confirmed = state.snapshot.clone();
+
+        let effects = state.apply_fetch(fetched, Appearance::Dark, false);
+        assert!(!effects.panels_changed);
+        assert_eq!(state.profile_panels[0].effective_url(), "https://new.test");
+        assert_eq!(state.snapshot, confirmed);
+
+        // A different profile's lower version is authoritative for that profile.
+        let effects = state.apply_fetch(panel_fetch(8, 1, items), Appearance::Dark, false);
+        assert!(effects.panels_changed);
+        assert_eq!(
+            state.profile_panels[0].effective_url(),
+            "https://radar.test"
+        );
+        assert_eq!(state.snapshot.panels_version, 1);
+        assert_eq!(state.snapshot.profile_version, 1);
+    }
+
+    #[test]
+    fn disabled_profile_panels_suppress_discovery_even_after_snapshot_reload() {
+        let mut state = OrbitSyncState::default();
+        let items = json!([{"id":"radar","driver":"orbit","url":"https://radar.test"}]);
+        state.apply_fetch(panel_fetch(7, 1, items.clone()), Appearance::Dark, false);
+        state.panels = state.profile_panels.clone();
+        let mut other = state.panels[0].clone();
+        other.id = "other".into();
+        state.panels.push(other);
+        let mut disabled = items;
+        disabled[0]["enabled"] = json!(false);
+        assert!(
+            state
+                .apply_fetch(panel_fetch(7, 2, disabled), Appearance::Dark, false)
+                .panels_changed
+        );
+        assert_eq!(
+            state
+                .effective_orbit_panels()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["other"]
+        );
+
+        let mut restored = OrbitSyncState {
+            snapshot: serde_json::from_str(&serde_json::to_string(&state.snapshot).unwrap())
+                .unwrap(),
+            panels: state.panels.clone(),
+            ..OrbitSyncState::default()
+        };
+        assert_eq!(
+            restored.effective_orbit_panels(),
+            state.effective_orbit_panels()
+        );
+        // Removing the disabled row must refresh discovery, even though neither
+        // profile projection contains a usable web descriptor.
+        assert!(
+            restored
+                .apply_fetch(panel_fetch(7, 3, json!([])), Appearance::Dark, false)
+                .panels_changed
+        );
+        assert_eq!(restored.effective_orbit_panels(), state.panels);
+
+        let mut unbound = panel_fetch(7, 3, json!([]));
+        unbound.node.profile = None;
+        unbound.settings = None;
+        assert!(
+            state
+                .apply_fetch(unbound, Appearance::Dark, false)
+                .panels_changed
+        );
+        assert_eq!(state.effective_orbit_panels(), state.panels);
+    }
 
     #[test]
     fn an_unbound_node_drops_its_profile_panels() {

@@ -226,3 +226,59 @@ async fn polling_alone_invalidates_a_changed_profile_after_thirty_seconds() {
             .is_none()
     );
 }
+
+#[test]
+fn disabled_panel_ids_survive_descriptor_projection() {
+    let section = parse_profile_panels(&json!({"schema":2,"items":[
+        {"id":"radar","driver":"orbit","url":"https://radar.test","enabled":false},
+        {"id":"files","driver":"builtin","enabled":false},
+        {"id":"active","driver":"orbit","url":"https://active.test"}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        section.disabled_ids(),
+        HashSet::from(["radar".into(), "files".into()])
+    );
+    assert_eq!(section.orbit_descriptors().len(), 1);
+    assert_eq!(section.orbit_descriptors()[0].id, "active");
+}
+
+#[tokio::test]
+async fn removing_a_panel_preserves_unknown_array_rows() {
+    let store = Gateway::new();
+    let wire = r#"{"schema":2,"items":[["radar"],{"id":"radar","driver":"orbit","url":"https://radar.test"}]}"#;
+    store.0.lock().unwrap().section = wire.into();
+    let client = OrbitProfileClient::new(store.clone());
+    let saved = client.remove_profile_panel(7, "radar").await.unwrap();
+    assert_eq!(saved.document["panels"]["items"], json!([["radar"]]));
+    let again = client.remove_profile_panel(7, "radar").await.unwrap();
+    assert_eq!(saved, again);
+    assert_eq!(store.0.lock().unwrap().version, 6);
+}
+
+#[tokio::test]
+async fn upserting_a_panel_preserves_unknown_array_rows() {
+    let store = Gateway::new();
+    let wire = r#"{"schema":2,"items":[["radar"]]}"#;
+    store.0.lock().unwrap().section = wire.into();
+    let client = OrbitProfileClient::new(store.clone());
+    let panel =
+        decode_panel(&json!({"id":"radar","name":"Radar","url":"https://radar.test"})).unwrap();
+    let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();
+    assert_eq!(saved.document["panels"]["items"][0], json!(["radar"]));
+    assert_eq!(
+        saved.profile_panels().unwrap().unwrap().orbit_descriptors(),
+        std::slice::from_ref(&panel)
+    );
+    let mut renamed = panel;
+    renamed.name = "Weather".into();
+    let saved = client
+        .upsert_profile_panel(7, renamed.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved.document["panels"]["items"][0], json!(["radar"]));
+    assert_eq!(
+        saved.profile_panels().unwrap().unwrap().orbit_descriptors(),
+        [renamed]
+    );
+}

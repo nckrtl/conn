@@ -60,12 +60,13 @@ pub use panels::{
 pub use profile::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, MAX_PROFILE_PANELS, OrbitNode, OrbitProfile,
     OrbitProfileClient, OrbitProfileSettings, OrbitSyncPrefs, OrbitWorkspace, PANELS_SECTION,
-    PROFILE_SCHEMA_VERSION, ProfileAppearance, ProfileAppearanceMode, ProfileCustomTheme,
-    ProfileDeviceSection, ProfileError, ProfilePanelsSection, ProfileResult,
-    ProfileThemeAppearance, ProfileThemeSlot, ProfileThemeSlots, SectionMeta, SectionPatch,
-    ThemeSlotSource, extract_section, merge_appearance, merge_device_section, merge_workspaces,
-    parse_profile_appearance, parse_profile_device_section, parse_profile_panels,
-    profile_panels_to_wire, same_workspaces, to_gateway_form, workspace_matches_project,
+    PROFILE_SCHEMA_VERSION, PanelDriver, PanelItem, ProfileAppearance, ProfileAppearanceMode,
+    ProfileCustomTheme, ProfileDeviceSection, ProfileError, ProfilePanelEdit, ProfilePanelRow,
+    ProfilePanelsSection, ProfileResult, ProfileThemeAppearance, ProfileThemeSlot,
+    ProfileThemeSlots, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
+    merge_appearance, merge_device_section, merge_workspaces, parse_profile_appearance,
+    parse_profile_device_section, parse_profile_panels, profile_panels_to_wire, same_workspaces,
+    to_gateway_form, workspace_matches_project,
 };
 pub use projects::{
     OrbitInstanceRoute, OrbitProject, OrbitProjectsClient, decode_instance_routes, decode_projects,

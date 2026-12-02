@@ -15,7 +15,7 @@ use conn_desktop::orbit::{
     ProfileAppearance, ProfileAppearanceMode, ProfileError, ProfileThemeAppearance,
     ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
     merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
-    parse_profile_panels, to_gateway_form,
+    to_gateway_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -103,6 +103,7 @@ pub(crate) struct OrbitFetchResult {
 /// App-owned Orbit Nodes/Instances + profile sync state.
 #[derive(Clone, Debug)]
 pub(crate) struct OrbitSyncState {
+    pub(crate) binding_generation: u64,
     pub(crate) status: OrbitSyncStatus,
     pub(crate) node: Option<OrbitNode>,
     pub(crate) profiles: Vec<OrbitProfile>,
@@ -163,6 +164,7 @@ impl Default for OrbitSyncState {
             notice: None,
             workspaces,
             custom_themes,
+            binding_generation: 0,
             profile_panels,
             panels: Vec::new(),
             snapshot,
@@ -238,10 +240,10 @@ impl OrbitSyncState {
     /// Active Orbit profile id from the live node or cached snapshot.
     #[must_use]
     pub(crate) fn active_profile_id(&self) -> Option<i64> {
-        self.node
-            .as_ref()
-            .and_then(|n| n.profile.as_ref().map(|p| p.id))
-            .or(self.snapshot.profile_id)
+        match &self.node {
+            Some(node) => node.profile.as_ref().map(|p| p.id),
+            None => self.snapshot.profile_id,
+        }
     }
 
     /// Persists the local profile sync snapshot to disk if a config path is available.
@@ -332,6 +334,9 @@ impl OrbitSyncState {
         current_appearance: Appearance,
         allow_theme_adopt: bool,
     ) -> OrbitAdoptEffects {
+        if self.active_profile_id() != result.node.profile.as_ref().map(|p| p.id) {
+            self.binding_generation += 1;
+        }
         self.node = Some(result.node.clone());
         self.profiles = result.profiles;
         self.fleet = result.fleet;
@@ -416,35 +421,7 @@ impl OrbitSyncState {
                 }
             }
 
-            let prev_profile_panels = self.profile_panels.clone();
-            if let Some(raw_panels) = extract_section(&settings, PANELS_SECTION) {
-                let meta = settings
-                    .sections
-                    .as_ref()
-                    .and_then(|s| s.get(PANELS_SECTION))
-                    .cloned();
-                self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
-                self.snapshot.panels_meta = meta;
-                self.snapshot.panels_base = Some(raw_panels.clone());
-                if let Some(parsed) = parse_profile_panels(&Value::Object(raw_panels)) {
-                    self.profile_panels = parsed.items.clone();
-                    self.snapshot.panels = parsed.items;
-                }
-            } else if settings.sections.is_some() {
-                let meta = settings
-                    .sections
-                    .as_ref()
-                    .and_then(|s| s.get(PANELS_SECTION))
-                    .cloned();
-                self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
-                self.snapshot.panels_meta = meta;
-                self.snapshot.panels_base = None;
-                self.profile_panels.clear();
-                self.snapshot.panels.clear();
-            }
-            if self.profile_panels != prev_profile_panels {
-                effects.panels_changed = true;
-            }
+            effects.panels_changed = self.adopt_profile_panels(&settings).unwrap_or(false);
         }
 
         self.status = OrbitSyncStatus::Synced {
@@ -457,6 +434,54 @@ impl OrbitSyncState {
         };
         self.persist_snapshot();
         effects
+    }
+
+    /// Update the raw section, its version, and the web descriptors as one snapshot.
+    fn adopt_profile_panels(&mut self, settings: &OrbitProfileSettings) -> Result<bool, String> {
+        let raw = extract_section(settings, PANELS_SECTION);
+        if raw.is_none() && settings.sections.is_none() {
+            return Ok(false);
+        }
+        let panels = settings
+            .profile_panels()
+            .map_err(|err| err.to_string())?
+            .map(|section| section.orbit_descriptors())
+            .unwrap_or_default();
+        let meta = settings
+            .sections
+            .as_ref()
+            .and_then(|s| s.get(PANELS_SECTION))
+            .cloned();
+        self.snapshot.panels_version = meta.as_ref().map_or(0, |m| m.version);
+        self.snapshot.panels_meta = meta;
+        self.snapshot.panels_base = raw;
+        let changed = self.profile_panels != panels;
+        self.snapshot.panels.clone_from(&panels);
+        self.profile_panels = panels;
+        Ok(changed)
+    }
+
+    pub(crate) fn apply_saved_panel_edit(
+        &mut self,
+        generation: u64,
+        saved: &OrbitProfileSettings,
+    ) -> Result<(), String> {
+        if self.binding_generation != generation
+            || self.active_profile_id() != Some(saved.profile_id)
+        {
+            return Err("The bound Orbit profile changed.".to_owned());
+        }
+        let meta = saved
+            .sections
+            .as_ref()
+            .and_then(|s| s.get(PANELS_SECTION))
+            .ok_or("Missing saved panels version.")?;
+        if meta.version >= self.snapshot.panels_version {
+            self.adopt_profile_panels(saved)?;
+            self.snapshot.profile_version = self.snapshot.profile_version.max(saved.version);
+            self.persist_snapshot();
+        }
+        Ok(())
     }
 
     /// Builds an `appearance` section JSON document reflecting a user theme switch.

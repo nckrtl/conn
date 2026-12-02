@@ -56,12 +56,6 @@ pub trait Gateway: Send + Sync {
     fn ack(&self, body: Value) -> BoxFuture<'static, Result<Value, GatewayError>>;
     /// `POST /realtime`.
     fn realtime(&self) -> BoxFuture<'static, Result<Value, GatewayError>>;
-    /// `POST /broadcasting/auth`.
-    fn broadcasting_auth(
-        &self,
-        socket_id: String,
-        channel_name: String,
-    ) -> BoxFuture<'static, Result<Value, GatewayError>>;
     /// `POST /attention`: one attention event for iOS push (`crate::attention`). A 2xx
     /// answer, for a new or a repeated event, is success whatever its body.
     fn attention(&self, _body: Value) -> BoxFuture<'static, Result<Value, GatewayError>> {
@@ -164,19 +158,6 @@ impl Gateway for HttpsGateway {
         self.post("/realtime", json!({}))
     }
 
-    fn broadcasting_auth(
-        &self,
-        socket_id: String,
-        channel_name: String,
-    ) -> BoxFuture<'static, Result<Value, GatewayError>> {
-        // This route answers the Pusher shape, `{"auth": …}`, without the `data` envelope.
-        self.post_with(
-            "/broadcasting/auth",
-            json!({ "socket_id": socket_id, "channel_name": channel_name }),
-            Envelope::Bare,
-        )
-    }
-
     fn attention(&self, body: Value) -> BoxFuture<'static, Result<Value, GatewayError>> {
         self.post_with("/attention", body, Envelope::Any)
     }
@@ -203,25 +184,6 @@ pub fn lab_tls(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
-}
-
-/// Opens TLS to `host:port`, verifying `host` against the lab roots.
-pub async fn connect_tls(
-    host: &str,
-    port: u16,
-    tls: Arc<rustls::ClientConfig>,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, GatewayError> {
-    let transport = |e: std::io::Error| GatewayError::Transport(e.kind().to_string());
-    let tcp = tokio::net::TcpStream::connect((host, port))
-        .await
-        .map_err(transport)?;
-    let _ = tcp.set_nodelay(true);
-    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| GatewayError::Transport("invalid host name".into()))?;
-    tokio_rustls::TlsConnector::from(tls)
-        .connect(name, tcp)
-        .await
-        .map_err(transport)
 }
 
 async fn post_json(
@@ -266,8 +228,6 @@ async fn post_json(
 pub enum Envelope {
     /// `{"data": …, "meta": …}`: every target route but one.
     Data,
-    /// The bare object: `/broadcasting/auth` answers `{"auth": …}`, as Pusher expects.
-    Bare,
     /// Only the status counts: `/attention`.
     Any,
 }
@@ -284,8 +244,6 @@ pub fn decode_answer(
                 .get("data")
                 .cloned()
                 .ok_or_else(|| GatewayError::Transport("answer has no data".into())),
-            Envelope::Bare if answer.is_object() => Ok(answer),
-            Envelope::Bare => Err(GatewayError::Transport("answer is not an object".into())),
             Envelope::Any => Ok(answer),
         };
     }
@@ -304,8 +262,6 @@ mod tests {
     /// The merged Gateway's shapes (Orbit `d023758a54f9`, `ConnManagedTargetsController`).
     #[test]
     fn answers_decode_as_the_gateway_sends_them() {
-        let auth = json!({"auth": "key:signature"});
-        assert_eq!(decode_answer(200, auth.clone(), Envelope::Bare), Ok(auth));
         let authority = json!({"data": {"kind": "current"}, "meta": {"request_id": "r"}});
         assert_eq!(
             decode_answer(200, authority, Envelope::Data),
@@ -324,7 +280,7 @@ mod tests {
         );
         let refused = json!({"status": 403, "error": {"code": "conn.managed_target_identity", "message": "m"}});
         assert_eq!(
-            decode_answer(403, refused, Envelope::Bare),
+            decode_answer(403, refused, Envelope::Data),
             Err(GatewayError::Refused {
                 status: 403,
                 code: "conn.managed_target_identity".into()

@@ -6,6 +6,9 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+Managed targets receive revocation notices only over Orbit NATS. When discovery omits
+`nats_url`, managed access stays closed and discovery retries after one second.
+
 Scheduled shutdown cancels provider outcome waits and wakes an idle timer through a retained
 watch signal. Completion writes already under way drain before the application pool closes.
 Laravel's JSON features stay in `conn-server`; shared contract crates use plain `serde_json`

@@ -53,7 +53,7 @@ pub struct AuthorityReply {
 }
 
 /// The data of a `conn.authority.revoked` notice.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub environment_id: String,
     pub generation: u64,

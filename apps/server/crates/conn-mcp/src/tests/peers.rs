@@ -245,11 +245,6 @@ async fn forwards_with_the_callers_limits_and_a_scoped_retry_key() {
         unlinked,
         json!({"environmentId": "env-peer", "removed": true})
     );
-    let (code, _) = swamp.failure("conn_environment_link", json!({})).await;
-    assert_eq!(
-        code, "thread_credential_required",
-        "a card needs a calling thread"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]

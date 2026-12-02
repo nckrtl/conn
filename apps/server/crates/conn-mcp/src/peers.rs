@@ -69,7 +69,7 @@ pub const LINKS_OFF_HERE: &str =
 pub(crate) fn native_scope(tool: &str) -> Option<&'static str> {
     match tool {
         "conn_environment_links" => Some("access:read"),
-        "conn_environment_link" | "conn_environment_unlink" => Some("access:write"),
+        "conn_environment_unlink" => Some("access:write"),
         "conn_environment_preferences_update" => Some("settings:write"),
         _ => None,
     }
@@ -78,7 +78,7 @@ pub(crate) fn native_scope(tool: &str) -> Option<&'static str> {
 /// What `threadNotFound` adds while links are on, for a caller that may use them.
 pub(crate) const THREAD_IDS_HINT: &str = " Thread ids belong to one environment: for a thread on a linked one, find it with `conn_environment_links` and pass its `environmentId` to a tool that takes one.";
 
-const NOT_LISTED: &str = "For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For an unlisted external machine the user explicitly requests, call conn_environment_link with a hint from their words.";
+const NOT_LISTED: &str = "For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session.";
 
 fn full_access(limits: &crate::tools::Limits) -> Result<(), ToolError> {
     if limits.runtime_mode == "full-access" && limits.interaction_mode == "default" {
@@ -466,24 +466,6 @@ pub(crate) async fn unlink(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .await
         .map_err(|message| fail("orchestration_error", message))?;
     Ok(json!({"environmentId": environment, "removed": removed}))
-}
-
-/// `conn_environment_link`: a card in the calling thread; returns at once.
-pub(crate) async fn link(cx: &Cx<'_>, args: &Args) -> ToolResult {
-    cx.environment_writer().await?;
-    let thread = cx.require_thread("conn_environment_link")?.clone();
-    let Some(peers) = cx.peers().filter(|p| p.enabled()) else {
-        return Err(fail("capability_denied", LINKS_OFF_HERE));
-    };
-    peers
-        .request_link(LinkAsk {
-            thread_id: thread.thread_id.clone(),
-            provider_instance_id: thread.provider_instance_id.clone(),
-            namespace: cx.caller.namespace(),
-            arguments: args.clone(),
-        })
-        .await
-        .map_err(peer_failure)
 }
 
 /// T3's `preferences` of default settings (hand-owned).

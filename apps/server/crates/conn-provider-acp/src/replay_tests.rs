@@ -4399,6 +4399,189 @@ async fn antigravity_interrupt_timeout_retains_steer_request_for_late_cancelled_
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn antigravity_original_reply_after_interrupt_keeps_pending_steer_until_reply_or_expiry() {
+    for original_stop in ["end_turn", "cancelled"] {
+        for silent_steer in [false, true] {
+            let mut harness = MockAgyHarness::open("1.5.20").await;
+            harness
+                .session
+                .start_turn(harness.turn_input("first task", Vec::new()))
+                .await
+                .expect("start_turn");
+            let p1 = harness.next_outbound().await;
+            harness.emit_user_echo("first task").await;
+            tokio::task::yield_now().await;
+            let turn_id = harness.current_provider_turn_id();
+            let session = harness.session.clone();
+            let input = harness.steer_input(&turn_id, "s1", "steer task", Vec::new());
+            let receipt = tokio::spawn(async move { session.steer_turn(input).await });
+            let p2 = harness.next_outbound().await;
+
+            let session = harness.session.clone();
+            let input = InterruptInput {
+                provider_thread: harness.provider_thread.clone(),
+                provider_turn_id: turn_id.into(),
+            };
+            let interrupt = tokio::spawn(async move { session.interrupt_turn(input).await });
+            assert_eq!(harness.next_outbound().await["method"], "session/cancel");
+            // P1 replies only after Stop, while P2 still belongs to the peer.
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0", "id": p1["id"],
+                    "result": {"stopReason": original_stop,
+                        "usage": {"inputTokens": 100, "outputTokens": 20}}
+                }))
+                .await;
+            tokio::task::yield_now().await;
+            harness.session.drain().await;
+            assert!(harness.session.has_turn().await, "P2 still owns the turn");
+            assert!(harness.terminals().is_empty());
+            assert!(!receipt.is_finished(), "P1 must not release P2's receipt");
+
+            if silent_steer {
+                tokio::time::advance(Duration::from_secs(11)).await;
+                assert!(matches!(
+                    interrupt.await.unwrap(),
+                    Err(conn_provider::ProviderError::InterruptTimeout { .. })
+                ));
+                tokio::time::advance(Duration::from_secs(15 * 60)).await;
+                assert!(receipt.await.unwrap().is_err());
+                assert!(
+                    !crate::lock(&harness.stops).is_empty(),
+                    "expiry must stop the agent"
+                );
+            } else {
+                harness
+                    .emit(json!({
+                        "jsonrpc": "2.0", "id": p2["id"],
+                        "result": {"stopReason": "cancelled"}
+                    }))
+                    .await;
+                assert!(receipt.await.unwrap().is_err());
+                interrupt.await.unwrap().expect("confirmed interrupt");
+            }
+            tokio::task::yield_now().await;
+            assert!(!harness.session.has_turn().await);
+            let terminals = harness.terminals();
+            assert_eq!(terminals.len(), 1, "{terminals:?}");
+            if !silent_steer {
+                assert_eq!(terminals[0]["status"], "interrupted");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn antigravity_steer_waits_for_native_prompt_settlement() {
+    for outcome in ["completed", "failed", "continue"] {
+        let profile = std::env::temp_dir().join(format!(
+            "conn-agy-settlement-{}",
+            conn_provider_support::ids::Env::uuid(&mut conn_provider_support::ids::SystemEnv)
+        ));
+        let conversations = profile.join("antigravity-acp/conversations");
+        std::fs::create_dir_all(&conversations).expect("create profile");
+        let mut harness = MockAgyHarness::open_with_profile("1.5.20", Some(profile.clone())).await;
+        harness
+            .session
+            .start_turn(harness.turn_input("first task", Vec::new()))
+            .await
+            .expect("start_turn");
+        let p1 = harness.next_outbound().await;
+        harness.emit_user_echo("first task").await;
+        tokio::task::yield_now().await;
+        harness.session.drain().await;
+        let turn_id = harness.current_provider_turn_id();
+        let db =
+            rusqlite::Connection::open(conversations.join(format!("{}.db", harness.session_id)))
+                .expect("open conversation");
+        db.execute_batch(
+            "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);
+            INSERT INTO steps VALUES (1, 15, X'');",
+        )
+        .expect("seed model step");
+        if outcome != "completed" {
+            let error = if outcome == "continue" {
+                "Error 404, Message: model not found, Status: NOT_FOUND"
+            } else {
+                "Error 403, Message: permission denied, Status: PERMISSION_DENIED"
+            };
+            db.execute("INSERT INTO steps VALUES (2, 17, ?1)", [error.as_bytes()])
+                .expect("seed error step");
+        }
+        drop(db);
+        // Stop the actual spawn_blocking read, leaving the state lock available to steer_turn.
+        let (entered, release) = harness.session.pause_prompt_settlement();
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}
+            }))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("settlement starts")
+            .expect("settlement gate");
+        let session = harness.session.clone();
+        let input = harness.steer_input(&turn_id, "s1", "steer task", Vec::new());
+        let receipt = tokio::spawn(async move { session.steer_turn(input).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), harness.outbound.recv())
+                .await
+                .is_err(),
+            "steer must not be sent during {outcome} settlement"
+        );
+        assert!(!receipt.is_finished(), "steer waits for settlement");
+        release.send(()).expect("release native read");
+
+        if outcome == "continue" {
+            let recovery = harness.next_outbound().await;
+            assert_eq!(recovery["params"]["prompt"][0]["text"], "continue");
+            // Settlement must wake the waiter after installing the recovery request.
+            let steer = harness.next_outbound().await;
+            assert_eq!(steer["params"]["prompt"][0]["text"], "steer task");
+            harness.emit_user_echo("steer task").await;
+            tokio::time::timeout(Duration::from_secs(5), receipt)
+                .await
+                .expect("steer waiter wakes")
+                .expect("steer task")
+                .expect("steer accepted");
+            for id in [&recovery["id"], &steer["id"]] {
+                harness
+                    .emit(json!({
+                        "jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}
+                    }))
+                    .await;
+            }
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), receipt)
+                    .await
+                    .expect("steer waiter wakes")
+                    .expect("steer task")
+                    .is_err()
+            );
+            assert!(
+                harness.outbound.try_recv().is_err(),
+                "finished turn gets no steer"
+            );
+        }
+        tokio::task::yield_now().await;
+        harness.session.drain().await;
+        let terminals = harness.terminals();
+        assert_eq!(terminals.len(), 1, "{outcome}: {terminals:?}");
+        assert_eq!(
+            terminals[0]["status"],
+            if outcome == "failed" {
+                "failed"
+            } else {
+                "completed"
+            }
+        );
+        harness.session.close().await;
+        std::fs::remove_dir_all(profile).expect("remove profile");
+    }
+}
+
 #[tokio::test]
 async fn antigravity_native_continue_recovery_commits_original_delivery() {
     let profile = std::env::temp_dir().join(format!(

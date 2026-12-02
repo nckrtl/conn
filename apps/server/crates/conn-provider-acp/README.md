@@ -335,7 +335,10 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   its own 15-minute deadline, including after deferred prompt settlement. Expiry stops
   the agent and fails the turn before releasing the steer receipt for fallback delivery.
   A Stop confirmation timeout preserves the pending steer and its deadline, so a late
-  cancellation reply can still end the turn and a silent agent is still stopped.
+  cancellation reply can still end the turn and a silent agent is still stopped. An original
+  prompt reply after Stop stays with the pending steer until that steer replies or expires.
+  Steers wait while a prompt reply checks native state and settles, including recovery with
+  `continue`; settlement wakes them to recheck whether the turn is still active.
 - **Dropped Conn MCP results** (T3 #41552): agy 1.5.x may complete a Conn MCP call with no
   output or a summary although `/mcp` ran it. `/mcp` keeps each thread call's compact result
   (`conn_provider::McpToolResults`, at most 64 per thread, cleared at turn end and when the

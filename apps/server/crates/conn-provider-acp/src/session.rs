@@ -231,6 +231,8 @@ struct State<E: Env> {
     prompt_seq: u64,
     /// The request id of the running `session/prompt`.
     prompt_request: Option<i64>,
+    /// A reply owns settlement across unlocked native-state reads; steers wait for it.
+    prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
     /// Until attributable peer evidence arrives, the initial request could still fail as busy.
@@ -342,6 +344,12 @@ fn is_echo_sideband_update(kind: &str) -> bool {
 }
 
 impl<E: Env> State<E> {
+    fn clear_prompt_settlement(&mut self) {
+        if let Some(changed) = self.prompt_settling.take() {
+            changed.notify_waiters();
+        }
+    }
+
     fn next_delivery_seq(&mut self) -> u64 {
         self.delivery_seq += 1;
         self.delivery_seq
@@ -699,6 +707,12 @@ impl std::fmt::Debug for AcpSession {
     }
 }
 
+#[cfg(test)]
+type SettlementGate = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 struct Inner {
     config: Config,
     spawner: Spawner,
@@ -706,6 +720,8 @@ struct Inner {
     /// Serializes `steer_turn` calls in FIFO order so concurrent early steers keep order.
     steer_serial: Mutex<()>,
     command_updates: tokio::sync::Notify,
+    #[cfg(test)]
+    settlement_gate: std::sync::Mutex<Option<SettlementGate>>,
     pending_background: std::sync::atomic::AtomicBool,
     state: Mutex<State<DynEnv>>,
     /// The run whose start Stop abandoned (`abandon_turn_start`). Outside `state`, which a
@@ -1143,6 +1159,7 @@ impl AcpSession {
             state.step_boundary = step_boundary;
             state.resumed_outcome = false;
             state.queue_steers = false;
+            state.clear_prompt_settlement();
             state.initial_prompt.clear();
             state.prompt_texts.clear();
             state.echo_state.reset();
@@ -1248,6 +1265,8 @@ impl AcpSession {
             activation: Mutex::new(()),
             steer_serial: Mutex::new(()),
             command_updates: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 mapper,
@@ -1268,6 +1287,7 @@ impl AcpSession {
                 commands: None,
                 previous_mode: None,
                 prompt_request: None,
+                prompt_settling: None,
                 retry_prompt: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
@@ -1434,6 +1454,19 @@ impl AcpSession {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_prompt_settlement(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *self.inner.settlement_gate.lock().expect("settlement gate") = Some((entered, resume));
+        (waiting, release)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn pending_requests(&self) -> usize {
         self.inner.state.lock().await.mapper.pending_len()
     }
@@ -1493,6 +1526,7 @@ impl Inner {
                 EVENT_CAPACITY,
                 self.config.flavor.stdout_signal,
             );
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.prompt_seq = 0;
             state.instruction_state = None;
@@ -1790,6 +1824,7 @@ impl Inner {
             state.deliveries.clear();
             state.superseded_requests.clear();
             state.settled_turn_usage = None;
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.runtime = None;
             state.stopper.clone()
@@ -1811,6 +1846,7 @@ impl Inner {
         if let Some((prev_id, prev_result)) = steer.as_mut().and_then(|s| s.previous_reply.take()) {
             self.finish_superseded_prompt(&mut state, prev_id, &prev_result);
         }
+        state.clear_prompt_settlement();
         state.generation += 1;
         let expired_generation = state.generation;
         state.restart_required = true;
@@ -2702,6 +2738,7 @@ impl Inner {
                 inner.deliver(&mut state, outs).await;
                 state.restart_required = true;
                 state.prompt_watchdog.take();
+                state.clear_prompt_settlement();
                 state.generation += 1;
                 let stopper = state.runtime.take().map(|runtime| runtime.stopper);
                 drop(state);
@@ -2771,7 +2808,14 @@ impl Inner {
             );
             drop(state);
             let refusal = matches!(&outcome, PromptOutcome::Stopped(r) if r == "refusal");
+            #[cfg(test)]
+            let gate = self.settlement_gate.lock().expect("settlement gate").take();
             let (failure, next_boundary, pending, model) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, resume)) = gate {
+                    let _ = entered.send(());
+                    resume.recv().expect("release settlement");
+                }
                 let failure =
                     crate::antigravity_work::terminal_error(&profile, &session, after, refusal);
                 let boundary = if failure.as_ref().is_some_and(|f| f.resume) {
@@ -3081,7 +3125,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     let _ = waiter.send(result);
                     continue;
                 }
-                let (id, result, busy_retry) = {
+                let (id, result, busy_retry, settling) = {
                     let mut state = inner.state.lock().await;
                     if state.generation != generation {
                         continue;
@@ -3151,11 +3195,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             }
                         }
                     } else if state.prompt_request == Some(id) {
-                        if state.mapper.turn_interrupted() {
-                            state.pending_steer.take();
-                            state.mapper.clear_steer_hold();
-                            (id, result)
-                        } else if let Some(steer) = state.pending_steer.as_mut() {
+                        if let Some(steer) = state.pending_steer.as_mut() {
                             // Keep the original prompt's reply until attributable steer evidence
                             // (echo, post-reply turn-owned update, or steer's own non-refusal
                             // reply) proves the steer was accepted.
@@ -3228,7 +3268,11 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     if busy_retry {
                         state.initial_prompt.mark_retrying();
                     }
-                    (id, result, busy_retry)
+                    // Claim settlement before releasing the lock: settle() reads native state
+                    // on spawn_blocking and may fail, finalize, or send a recovery prompt.
+                    let settling = (!busy_retry).then(|| Arc::new(tokio::sync::Notify::new()));
+                    state.prompt_settling = settling.clone();
+                    (id, result, busy_retry, settling)
                 };
                 if busy_retry {
                     // A new turn can be busy while the preceding turn's native work drains.
@@ -3277,6 +3321,15 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     continue;
                 }
                 inner.settle_prompt_reply(generation, id, result).await;
+                let mut state = inner.state.lock().await;
+                if state
+                    .prompt_settling
+                    .as_ref()
+                    .zip(settling.as_ref())
+                    .is_some_and(|(current, finished)| Arc::ptr_eq(current, finished))
+                {
+                    state.clear_prompt_settlement();
+                }
             }
             Incoming::Closed { exit, failure } => {
                 let kind = if exit.is_some() {
@@ -4210,6 +4263,15 @@ impl Session for AcpSession {
                         "An earlier Antigravity message is awaiting delivery",
                     ));
                 }
+                if let Some(changed) = state.prompt_settling.clone() {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    drop(state);
+                    notified.await;
+                    state = inner.state.lock().await;
+                    continue;
+                }
                 match &state.initial_prompt {
                     InitialPrompt::Ready(_) => break,
                     InitialPrompt::Pending { retrying: true, .. } => {
@@ -4365,6 +4427,7 @@ impl Session for AcpSession {
                 return Ok(());
             }
             let runtime = state.runtime.take();
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.restart_required = true;
             state.mapper.interrupt();
@@ -4396,6 +4459,7 @@ impl Session for AcpSession {
                     inner.deliver(&mut state, outs).await;
                     state.active_prompt = None;
                     state.restart_required = true;
+                    state.clear_prompt_settlement();
                     state.generation += 1;
                     let stopper = state.runtime.take().map(|r| r.stopper);
                     drop(state);
@@ -4495,6 +4559,7 @@ impl Session for AcpSession {
                         .is_null()
                         || !state.initialize["capabilities"]["session"].is_null();
                 let runtime = state.runtime.take();
+                state.clear_prompt_settlement();
                 state.generation += 1;
                 let (connection, stop) = match runtime {
                     Some(runtime) => (Some(runtime.connection.clone()), Some(runtime.stopper)),

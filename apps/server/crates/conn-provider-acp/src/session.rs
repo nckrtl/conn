@@ -3461,7 +3461,6 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             && state.initial_prompt.is_awaiting_evidence()
         {
             state.initial_prompt.mark_ready();
-            state.retry_prompt = None;
         }
     }
     let (params, policy, kind, locations) = {

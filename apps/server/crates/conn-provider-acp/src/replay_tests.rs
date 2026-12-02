@@ -6016,3 +6016,236 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
     assert!(s2.await.unwrap().is_ok());
     assert!(s1.await.unwrap().is_ok());
 }
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_permission_admission_keeps_busy_retry_payload() {
+    let mut harness = MockAgyHarness::open("1.5.20").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial work", Vec::new()))
+        .await
+        .expect("start turn");
+    let initial = harness.next_outbound().await;
+    // Permission admission alone does not prove that this prompt executed.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
+            "params": {
+                "sessionId": harness.session_id,
+                "toolCall": {"toolCallId": "read-file", "kind": "read"},
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+            }
+        }))
+        .await;
+    let permission = harness.next_outbound().await;
+    assert_eq!(permission["id"], "permission");
+    assert_eq!(permission["result"]["outcome"]["optionId"], "allow");
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0", "id": initial["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+        }))
+        .await;
+    harness.session.drain().await;
+    assert!(
+        harness.session.has_turn().await,
+        "busy prompt must remain retryable after permission admission"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let retry = harness.next_outbound().await;
+    assert_eq!(retry["method"], "session/prompt");
+    assert_ne!(retry["id"], initial["id"]);
+    assert_eq!(
+        retry["params"], initial["params"],
+        "retry must preserve the entire prompt"
+    );
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    harness.session.drain().await;
+    tokio::task::yield_now().await;
+    assert!(!harness.session.has_turn().await);
+    let terminals = harness.terminals();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["status"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_settled_superseded_replies_never_affect_another_steered_turn() {
+    for first_outcome in ["cancelled", "interrupted", "end_turn"] {
+        for reply_while_idle in [true, false] {
+            let mut harness = MockAgyHarness::open("1.5.20").await;
+            let context = conn_provider::AppContextEntry {
+                key: "a".into(),
+                text: "val-a".into(),
+            };
+            harness
+                .session
+                .start_turn(harness.turn_input("turn one", vec![context.clone()]))
+                .await
+                .expect("start turn one");
+            let p1 = harness.next_outbound().await;
+            harness.emit_user_echo("turn one").await;
+            harness.session.drain().await;
+            let first_id = harness.current_provider_turn_id();
+            let session = harness.session.clone();
+            let input = harness.steer_input(&first_id, "s1", "steer one", Vec::new());
+            let steer = tokio::spawn(async move { session.steer_turn(input).await });
+            let p2 = harness.next_outbound().await;
+            harness.emit_user_echo("steer one").await;
+            steer.await.expect("steer task").expect("accept steer one");
+
+            let interrupt = if first_outcome == "interrupted" {
+                let session = harness.session.clone();
+                let input = conn_provider::InterruptInput {
+                    provider_thread: harness.provider_thread.clone(),
+                    provider_turn_id: first_id.clone().into(),
+                };
+                let task = tokio::spawn(async move { session.interrupt_turn(input).await });
+                assert_eq!(harness.next_outbound().await["method"], "session/cancel");
+                Some(task)
+            } else {
+                None
+            };
+            harness.emit(json!({
+                "jsonrpc": "2.0", "id": p2["id"],
+                "result": {
+                    "stopReason": if first_outcome == "end_turn" { "end_turn" } else { "cancelled" },
+                    "usage": {"inputTokens": 40, "outputTokens": 10}
+                }
+            })).await;
+            harness.session.drain().await;
+            if first_outcome == "end_turn" {
+                // Successful turns wait briefly for superseded usage before settling partial.
+                tokio::time::advance(Duration::from_secs(2)).await;
+                harness.session.drain().await;
+            }
+            if let Some(task) = interrupt {
+                task.await
+                    .expect("interrupt task")
+                    .expect("confirmed interrupt");
+            }
+            tokio::task::yield_now().await;
+            assert!(!harness.session.has_turn().await, "{first_outcome}");
+            let first_updates: Vec<Value> = crate::lock(&harness.events)
+                .iter()
+                .filter(|e| {
+                    e["type"] == "provider_turn.updated" && e["providerTurn"]["id"] == first_id
+                })
+                .cloned()
+                .collect();
+            let first = &first_updates.last().expect("settled turn one")["providerTurn"];
+            assert_eq!(
+                first["status"],
+                if first_outcome == "end_turn" {
+                    "completed"
+                } else {
+                    first_outcome
+                }
+            );
+            assert_eq!(first["turnTokenUsage"]["inputTokens"], 40);
+            assert_eq!(first["turnTokenUsage"]["outputTokens"], 10);
+            assert_eq!(first["turnTokenUsage"]["usageStatus"], "partial");
+            let late_reply = json!({
+                "jsonrpc": "2.0", "id": p1["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 999, "outputTokens": 888}}
+            });
+            if reply_while_idle {
+                harness.emit(late_reply.clone()).await;
+                harness.session.drain().await;
+                assert!(!harness.session.has_turn().await);
+            }
+
+            harness
+                .session
+                .start_turn(harness.turn_input_with_ordinal(2, "turn two", Vec::new()))
+                .await
+                .expect("start turn two");
+            let p3 = harness.next_outbound().await;
+            harness.emit_user_echo("turn two").await;
+            harness.session.drain().await;
+            tokio::task::yield_now().await;
+            let second_id = crate::lock(&harness.events)
+                .iter()
+                .rev()
+                .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+                .expect("turn two id");
+            assert_ne!(second_id, first_id);
+            let session = harness.session.clone();
+            let mut input = harness.steer_input(&second_id, "s2", "steer two", Vec::new());
+            input.run_id = "run-2".into();
+            let steer = tokio::spawn(async move { session.steer_turn(input).await });
+            let p4 = harness.next_outbound().await;
+            harness.emit_user_echo("steer two").await;
+            steer.await.expect("steer task").expect("accept steer two");
+            if !reply_while_idle {
+                // Both turns now have outstanding superseded requests. The old reply must not
+                // charge turn two or change turn one's already published partial usage.
+                harness.emit(late_reply).await;
+                harness.session.drain().await;
+                assert!(harness.session.has_turn().await);
+            }
+            harness.emit(json!({
+                "jsonrpc": "2.0", "id": p4["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 15, "outputTokens": 5}}
+            })).await;
+            harness.session.drain().await;
+            assert!(
+                harness.session.has_turn().await,
+                "turn two must wait for its own superseded request"
+            );
+            harness.emit(json!({
+                "jsonrpc": "2.0", "id": p3["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 20, "outputTokens": 8}}
+            })).await;
+            harness.session.drain().await;
+            tokio::task::yield_now().await;
+            assert!(!harness.session.has_turn().await);
+            let events = crate::lock(&harness.events).clone();
+            let first_after: Vec<Value> = events
+                .iter()
+                .filter(|e| {
+                    e["type"] == "provider_turn.updated" && e["providerTurn"]["id"] == first_id
+                })
+                .cloned()
+                .collect();
+            assert_eq!(
+                first_after, first_updates,
+                "settled usage must not change after turn two settles"
+            );
+            let second = events
+                .iter()
+                .rfind(|e| {
+                    e["type"] == "provider_turn.updated" && e["providerTurn"]["id"] == second_id
+                })
+                .expect("settled turn two");
+            assert_eq!(second["providerTurn"]["status"], "completed");
+            let usage = &second["providerTurn"]["turnTokenUsage"];
+            assert_eq!(usage["inputTokens"], 35);
+            assert_eq!(usage["outputTokens"], 13);
+            assert_eq!(usage["usageStatus"], "complete");
+            assert_eq!(harness.terminals().len(), 2);
+
+            if first_outcome != "end_turn" {
+                // A stale successful p1 reply must not commit cancelled context either.
+                harness
+                    .session
+                    .start_turn(harness.turn_input_with_ordinal(3, "turn three", vec![context]))
+                    .await
+                    .expect("start turn three");
+                let p5 = harness.next_outbound().await;
+                assert!(
+                    p5["params"]["prompt"]
+                        .as_array()
+                        .expect("prompt blocks")
+                        .iter()
+                        .any(|b| b["text"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("<external_a>val-a</external_a>")))
+                );
+            }
+        }
+    }
+}

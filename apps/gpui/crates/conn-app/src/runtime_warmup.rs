@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use conn_web::{WebError, WebRuntime};
+use conn_web::{EarlyZoneStatus, WebError, WebRuntime};
 use gpui_kit::App;
 
 static BEGUN: AtomicBool = AtomicBool::new(false);
@@ -130,9 +130,30 @@ fn prepare_files() -> Result<(), WebError> {
     runtime.prepare()
 }
 
+/// Verifies that early macOS malloc-zone registration succeeded at `malloc_zones[0]` before
+/// allowing background `dlopen("Chromium Embedded Framework")`.
+///
+/// Refusing here avoids falling back to a racy multi-threaded `dlopen` that can trap with
+/// `SIGTRAP` when CEF's Mach-O initializer unregisters `DefaultMallocZone`.
+fn verify_background_dlopen_allowed(status: Option<EarlyZoneStatus>) -> Result<(), WebError> {
+    if status.is_some_and(EarlyZoneStatus::is_verified_at_slot_zero) {
+        return Ok(());
+    }
+    let detail = match status {
+        Some(status) => format!(
+            "refusing background CEF dlopen: early malloc-zone registration was not verified at malloc_zones[0] ({status})"
+        ),
+        None => "refusing background CEF dlopen: register_early_malloc_zone() was never called at startup"
+            .to_owned(),
+    };
+    log::warn!("{detail}");
+    Err(WebError::Runtime(detail))
+}
+
 /// Download (first run), helper apps and framework mapping: all file work, off the main thread.
 fn prepare_off_main_thread() -> Result<(), WebError> {
     prepare_files()?;
+    verify_background_dlopen_allowed(conn_web::early_malloc_zone_status())?;
     WebRuntime::global().preload_framework()
 }
 
@@ -169,5 +190,32 @@ mod tests {
             before,
             "launch prepares files only; Chromium waits for its first use"
         );
+    }
+
+    #[test]
+    fn background_dlopen_requires_verified_slot_zero_registration() {
+        assert!(
+            verify_background_dlopen_allowed(Some(EarlyZoneStatus::Registered)).is_ok(),
+            "Registered at slot 0 must allow background CEF preload"
+        );
+        assert!(
+            verify_background_dlopen_allowed(Some(EarlyZoneStatus::AlreadyRegisteredAtSlotZero))
+                .is_ok(),
+            "AlreadyRegisteredAtSlotZero must allow background CEF preload"
+        );
+
+        for rejected in [
+            None,
+            Some(EarlyZoneStatus::NotSingleThreaded),
+            Some(EarlyZoneStatus::SlotZeroMismatch),
+            Some(EarlyZoneStatus::Failed),
+            Some(EarlyZoneStatus::NotApplicable),
+        ] {
+            let err = verify_background_dlopen_allowed(rejected);
+            assert!(
+                matches!(err, Err(WebError::Runtime(_))),
+                "status {rejected:?} must refuse background CEF dlopen, got {err:?}"
+            );
+        }
     }
 }

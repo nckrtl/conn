@@ -1,7 +1,8 @@
 name: Conn GPUI checks
 
-# Linux only. GitHub-hosted macOS runners queued for hours and blocked every GPUI PR,
-# so the desktop app and the Swift bridge are checked locally (apps/gpui/scripts/check.sh).
+# Shared Rust core runs on GitHub-hosted Linux; the macOS GPUI desktop workspace and
+# `early_malloc_zone` integration test run on the self-hosted macOS runner (`mini-conn`,
+# label `conn-mac-release`) for same-repo PRs and `main` pushes.
 
 on:
   pull_request:
@@ -91,13 +92,64 @@ jobs:
       - name: Test
         run: cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked --workspace
 
+  macos:
+    name: GPUI desktop (macos-arm64)
+    # nckrtl/conn is public and `conn-mac-release` is a self-hosted runner whose login keychain
+    # holds the release signing identity; never execute untrusted fork PR code on it.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, conn-mac-release]
+    timeout-minutes: 45
+    concurrency:
+      group: conn-gpui-macos-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Syntax-check early_malloc_zone.c
+        run: clang -fsyntax-only -Wall -Wextra -Werror apps/gpui/crates/conn-web/native/early_malloc_zone.c
+
+      - name: Run GPUI checks
+        run: |
+          # Persist Cargo's target dir across runs on the self-hosted runner, capped at 30 GiB.
+          target_root="$RUNNER_WORKSPACE/conn-gpui-target"
+          if [ -d "$target_root" ] && [ "$(du -sk "$target_root" | cut -f 1)" -gt $((30 * 1024 * 1024)) ]; then
+            echo "Target folder over 30 GiB; starting it over."
+            rm -rf "$target_root"
+          fi
+          export CARGO_TARGET_DIR="$target_root"
+          apps/gpui/scripts/check.sh
+
+      - name: Run early_malloc_zone integration test
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
+          cargo test --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone
+
   checks:
     name: Conn GPUI checks
     if: always()
-    needs: [core]
+    needs: [core, macos]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every native check
         env:
           CORE: ${{ needs.core.result }}
-        run: test "$CORE" = success
+          MACOS: ${{ needs.macos.result }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          test "$CORE" = success
+          if [ "$IS_FORK_PR" = "true" ]; then
+            test "$MACOS" = skipped || test "$MACOS" = success
+          else
+            test "$MACOS" = success
+          fi

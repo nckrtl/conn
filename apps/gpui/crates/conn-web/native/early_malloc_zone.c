@@ -23,13 +23,27 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
+// Registration status codes mirrored by `src/mac/early_zone.rs`.
+enum {
+  CONN_EARLY_ZONE_UNREGISTERED = 0,
+  CONN_EARLY_ZONE_REGISTERED = 1,
+  CONN_EARLY_ZONE_ALREADY_REGISTERED_AT_SLOT_ZERO = 2,
+  CONN_EARLY_ZONE_NOT_SINGLE_THREADED = 3,
+  CONN_EARLY_ZONE_SLOT_ZERO_MISMATCH = 4,
+  CONN_EARLY_ZONE_FAILED = 5,
+};
+
 static const char kDelegatingZoneName[] = "DelegatingDefaultZoneForPartitionAlloc";
 static const char kPartitionAllocZoneName[] = "PartitionAlloc";
+
+// Verified outcome of `conn_cef_register_early_malloc_zone()`.
+static _Atomic int32_t g_registration_status = CONN_EARLY_ZONE_UNREGISTERED;
 
 // Original `malloc_zones[0]` (the real `DefaultMallocZone`, NOT the virtual
 // wrapper returned by `malloc_default_zone()`, which dispatches back to
@@ -38,7 +52,11 @@ static malloc_zone_t *g_default_zone = NULL;
 
 static size_t delegating_size(malloc_zone_t *zone, const void *ptr) {
   (void)zone;
-  return g_default_zone->size(g_default_zone, ptr);
+  (void)ptr;
+  // Return 0 (matching Chromium's `early_zone_registration_apple.cc`) so
+  // `malloc_zone_from_ptr` skips this delegating wrapper and resolves through
+  // the real `g_default_zone` remaining in `malloc_zones[1..]`.
+  return 0;
 }
 
 static void *delegating_malloc(malloc_zone_t *zone, size_t size) {
@@ -98,12 +116,19 @@ static void delegating_free_definite_size(malloc_zone_t *zone, void *ptr, size_t
 
 static size_t delegating_pressure_relief(malloc_zone_t *zone, size_t goal) {
   (void)zone;
-  return g_default_zone->pressure_relief(g_default_zone, goal);
+  (void)goal;
+  // Return 0 so libmalloc does not run pressure relief twice on `g_default_zone`
+  // (which remains registered in `malloc_zones[1..]`).
+  return 0;
 }
 
 static boolean_t delegating_claimed_address(malloc_zone_t *zone, void *ptr) {
   (void)zone;
-  return g_default_zone->claimed_address(g_default_zone, ptr);
+  (void)ptr;
+  // Return false (matching Chromium's `early_zone_registration_apple.cc`) so
+  // ownership queries resolve through the real `g_default_zone`, while avoiding
+  // a NULL callback pointer on `version >= 10` zones.
+  return false;
 }
 
 static void delegating_try_free_default(malloc_zone_t *zone, void *ptr) {
@@ -237,6 +262,36 @@ static void delegating_reinit_lock(malloc_zone_t *zone) {
 static malloc_introspection_t g_delegating_introspect;
 static malloc_zone_t g_delegating_zone;
 
+static bool query_thread_count(mach_msg_type_number_t *out_count) {
+  thread_act_array_t threads = NULL;
+  mach_msg_type_number_t thread_count = 0;
+  kern_return_t kr = task_threads(mach_task_self(), &threads, &thread_count);
+  if (kr != KERN_SUCCESS) {
+    return false;
+  }
+  if (threads != NULL) {
+    for (mach_msg_type_number_t i = 0; i < thread_count; ++i) {
+      mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                  (vm_size_t)thread_count * sizeof(thread_act_t));
+  }
+  *out_count = thread_count;
+  return true;
+}
+
+static bool is_delegating_zone_at_slot_zero(void) {
+  vm_address_t *zones = NULL;
+  unsigned zone_count = 0;
+  kern_return_t kr = malloc_get_all_zones(mach_task_self(), NULL, &zones, &zone_count);
+  if (kr != KERN_SUCCESS || zones == NULL || zone_count == 0) {
+    return false;
+  }
+  malloc_zone_t *slot0 = (malloc_zone_t *)zones[0];
+  return slot0 != NULL && slot0->zone_name != NULL &&
+         strcmp(slot0->zone_name, kDelegatingZoneName) == 0;
+}
+
 static void register_early_malloc_zone_once(void *context) {
   (void)context;
 
@@ -247,10 +302,23 @@ static void register_early_malloc_zone_once(void *context) {
   unsigned zone_count = 0;
   kern_return_t kr = malloc_get_all_zones(mach_task_self(), NULL, &zones, &zone_count);
   if (kr != KERN_SUCCESS || zones == NULL || zone_count == 0) {
+    atomic_store_explicit(&g_registration_status, CONN_EARLY_ZONE_FAILED, memory_order_release);
     return;
   }
 
-  // Bail out if PartitionAlloc or a delegating zone is already registered.
+  // If the delegating zone is already at slot 0, no mutation is needed.
+  malloc_zone_t *slot0 = (malloc_zone_t *)zones[0];
+  if (slot0 != NULL && slot0->zone_name != NULL &&
+      strcmp(slot0->zone_name, kDelegatingZoneName) == 0) {
+    atomic_store_explicit(&g_registration_status,
+                          CONN_EARLY_ZONE_ALREADY_REGISTERED_AT_SLOT_ZERO,
+                          memory_order_release);
+    return;
+  }
+
+  // Refuse to register if PartitionAlloc is already installed or a delegating
+  // zone sits at a non-zero slot (CEF only takes the safe path when slot 0
+  // itself is named `DelegatingDefaultZoneForPartitionAlloc`).
   for (unsigned i = 0; i < zone_count; ++i) {
     malloc_zone_t *existing = (malloc_zone_t *)zones[i];
     if (existing == NULL || existing->zone_name == NULL) {
@@ -258,14 +326,33 @@ static void register_early_malloc_zone_once(void *context) {
     }
     if (strcmp(existing->zone_name, kPartitionAllocZoneName) == 0 ||
         strcmp(existing->zone_name, kDelegatingZoneName) == 0) {
+      atomic_store_explicit(&g_registration_status,
+                            CONN_EARLY_ZONE_SLOT_ZERO_MISMATCH,
+                            memory_order_release);
       return;
     }
   }
 
-  malloc_zone_t *default_zone = (malloc_zone_t *)zones[0];
+  // Verify single-threaded entry BEFORE mutating `malloc_zones[]`.
+  // Unregistering `default_zone` while another thread is freeing memory would
+  // reproduce the exact SIGTRAP race this handshake exists to prevent.
+  mach_msg_type_number_t thread_count = 0;
+  if (!query_thread_count(&thread_count)) {
+    atomic_store_explicit(&g_registration_status, CONN_EARLY_ZONE_FAILED, memory_order_release);
+    return;
+  }
+  if (thread_count != 1) {
+    atomic_store_explicit(&g_registration_status,
+                          CONN_EARLY_ZONE_NOT_SINGLE_THREADED,
+                          memory_order_release);
+    return;
+  }
+
+  malloc_zone_t *default_zone = slot0;
   if (default_zone == NULL || default_zone->size == NULL || default_zone->malloc == NULL ||
       default_zone->calloc == NULL || default_zone->valloc == NULL ||
       default_zone->free == NULL || default_zone->realloc == NULL) {
+    atomic_store_explicit(&g_registration_status, CONN_EARLY_ZONE_FAILED, memory_order_release);
     return;
   }
 
@@ -339,10 +426,10 @@ static void register_early_malloc_zone_once(void *context) {
   if (version >= 6 && default_zone->free_definite_size != NULL) {
     g_delegating_zone.free_definite_size = delegating_free_definite_size;
   }
-  if (version >= 8 && default_zone->pressure_relief != NULL) {
+  if (version >= 8) {
     g_delegating_zone.pressure_relief = delegating_pressure_relief;
   }
-  if (version >= 10 && default_zone->claimed_address != NULL) {
+  if (version >= 10) {
     g_delegating_zone.claimed_address = delegating_claimed_address;
   }
   if (version >= 13 && default_zone->try_free_default != NULL) {
@@ -366,15 +453,38 @@ static void register_early_malloc_zone_once(void *context) {
 #endif
 
   // Promote `&g_delegating_zone` into `malloc_zones[0]` while single-threaded,
-  // keeping `default_zone` registered at the end of `malloc_zones[]`.
+  // keeping `default_zone` registered in `malloc_zones[1..]`.
   // `malloc_zone_unregister(default_zone)` moves the tail entry (just
   // registered `&g_delegating_zone`) into slot 0.
   malloc_zone_register(&g_delegating_zone);
   malloc_zone_unregister(default_zone);
   malloc_zone_register(default_zone);
+
+  // Match Chromium's `early_zone_registration_apple.cc`: ensure the default
+  // purgeable zone is initialized and ordered cleanly after registration.
+  (void)malloc_default_purgeable_zone();
+
+  // Verify `malloc_zones[0]->zone_name` is specifically the delegating zone
+  // (not merely present elsewhere in `malloc_zones[]`).
+  if (!is_delegating_zone_at_slot_zero()) {
+    atomic_store_explicit(&g_registration_status,
+                          CONN_EARLY_ZONE_SLOT_ZERO_MISMATCH,
+                          memory_order_release);
+    return;
+  }
+
+  atomic_store_explicit(&g_registration_status, CONN_EARLY_ZONE_REGISTERED, memory_order_release);
 }
 
-void conn_cef_register_early_malloc_zone(void) {
+int32_t conn_cef_register_early_malloc_zone(void);
+int32_t conn_cef_early_malloc_zone_status(void);
+
+int32_t conn_cef_register_early_malloc_zone(void) {
   static dispatch_once_t once;
   dispatch_once_f(&once, NULL, register_early_malloc_zone_once);
+  return atomic_load_explicit(&g_registration_status, memory_order_acquire);
+}
+
+int32_t conn_cef_early_malloc_zone_status(void) {
+  return atomic_load_explicit(&g_registration_status, memory_order_acquire);
 }

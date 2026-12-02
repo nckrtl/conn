@@ -1262,10 +1262,23 @@ wrap_jsdialog_handler! {
     }
 }
 
+/// RAII guard for a `cef_string_t` populated by `cef_string_list_value`, ensuring its
+/// heap-allocated UTF-16 buffer is always freed via `cef_string_utf16_clear`.
+struct OwnedCefStringUtf16(cef::sys::cef_string_t);
+
+impl Drop for OwnedCefStringUtf16 {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was populated by `cef_string_list_value`; `cef_string_utf16_clear`
+        // invokes its destructor (if present) and zeroes the struct.
+        unsafe { cef::sys::cef_string_utf16_clear(&raw mut self.0) };
+    }
+}
+
 fn read_cef_string_list(list: &mut CefStringList) -> Vec<String> {
     let raw: *mut cef::sys::_cef_string_list_t = list.into();
-    // SAFETY: `raw` comes from a live borrowed `CefStringList` during `on_file_dialog`;
-    // `cef_string_list_size` and `cef_string_list_value` only read entries without freeing `raw`.
+    // SAFETY: `raw` comes from a live borrowed `CefStringList` during CEF callbacks;
+    // `cef_string_list_size` and `cef_string_list_value` only read entries without freeing `raw`,
+    // and each copied `cef_string_t` is freed by `OwnedCefStringUtf16::drop`.
     unsafe {
         if raw.is_null() {
             return Vec::new();
@@ -1273,9 +1286,10 @@ fn read_cef_string_list(list: &mut CefStringList) -> Vec<String> {
         let count = cef::sys::cef_string_list_size(raw);
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
-            let mut value = std::mem::zeroed();
-            if cef::sys::cef_string_list_value(raw, i, &mut value) > 0 {
-                out.push(CefString::from(std::ptr::from_ref(&value)).to_string());
+            let mut raw_value = std::mem::zeroed();
+            if cef::sys::cef_string_list_value(raw, i, &raw mut raw_value) > 0 {
+                let owned = OwnedCefStringUtf16(raw_value);
+                out.push(CefString::from(std::ptr::from_ref(&owned.0)).to_string());
             }
         }
         out
@@ -2011,9 +2025,7 @@ wrap_display_handler! {
             let Some(host) = browser.and_then(|browser| browser.host()) else {
                 return;
             };
-            let urls: Vec<String> = icon_urls
-                .map(|urls| urls.clone().into_iter().collect())
-                .unwrap_or_default();
+            let urls: Vec<String> = icon_urls.map(read_cef_string_list).unwrap_or_default();
             let Some(url) = urls
                 .into_iter()
                 .find(|url| url.starts_with("https://") || url.starts_with("data:image/"))

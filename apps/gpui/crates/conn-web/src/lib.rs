@@ -180,19 +180,90 @@ pub struct StartOptions {
     pub profile_dir: Option<PathBuf>,
 }
 
+/// Verified outcome of [`register_early_malloc_zone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EarlyZoneStatus {
+    /// Installed `DelegatingDefaultZoneForPartitionAlloc` and confirmed it at `malloc_zones[0]`.
+    Registered,
+    /// `DelegatingDefaultZoneForPartitionAlloc` was already present at `malloc_zones[0]`.
+    AlreadyRegisteredAtSlotZero,
+    /// Refused to mutate `malloc_zones[]` because the process already had multiple live threads.
+    NotSingleThreaded,
+    /// `malloc_zones[0]` was not `DelegatingDefaultZoneForPartitionAlloc` after registration, or
+    /// a conflicting zone (`PartitionAlloc` or a non-slot-0 delegating zone) prevented safe
+    /// slot-0 registration.
+    SlotZeroMismatch,
+    /// macOS `libmalloc` / Mach zone or thread inspection failed, or `DefaultMallocZone` was
+    /// unusable.
+    Failed,
+    /// Early macOS malloc-zone registration does not apply on this platform.
+    NotApplicable,
+}
+
+impl EarlyZoneStatus {
+    /// Returns `true` when `DelegatingDefaultZoneForPartitionAlloc` was verified specifically at
+    /// `malloc_zones[0]`, making background `dlopen` of CEF safe.
+    #[must_use]
+    pub const fn is_verified_at_slot_zero(self) -> bool {
+        matches!(self, Self::Registered | Self::AlreadyRegisteredAtSlotZero)
+    }
+}
+
+impl fmt::Display for EarlyZoneStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Registered => f.write_str("registered at malloc_zones[0]"),
+            Self::AlreadyRegisteredAtSlotZero => {
+                f.write_str("already registered at malloc_zones[0]")
+            }
+            Self::NotSingleThreaded => {
+                f.write_str("refused: process was already multi-threaded at registration")
+            }
+            Self::SlotZeroMismatch => {
+                f.write_str("malloc_zones[0] was not DelegatingDefaultZoneForPartitionAlloc")
+            }
+            Self::Failed => f.write_str("failed to inspect or register macOS malloc zones"),
+            Self::NotApplicable => f.write_str("not applicable on this platform"),
+        }
+    }
+}
+
 /// Registers Chromium's early delegating malloc zone (`DelegatingDefaultZoneForPartitionAlloc`)
-/// at `malloc_zones[0]` on macOS (no-op on other platforms).
+/// at `malloc_zones[0]` on macOS (returns [`EarlyZoneStatus::NotApplicable`] on other platforms).
 ///
 /// Call at the **very top of `main()`**, before spawning any threads (and before
 /// [`maybe_run_subprocess`]), so that when CEF is later `dlopen`ed on a background thread while
 /// Tokio/GPUI workers are actively allocating and freeing, CEF unregisters only the delegating
 /// wrapper and never temporarily removes `DefaultMallocZone` from `malloc_zones[]`.
 ///
+/// Verifies single-threaded entry (`task_threads == 1`) before mutating `malloc_zones[]` and
+/// confirms `malloc_zones[0]->zone_name` after registration. Stores the verified outcome
+/// atomically so [`WebRuntime::preload_framework`] can refuse racy background `dlopen` calls when
+/// slot-0 registration was not verified.
+///
 /// Idempotent: guarded by `dispatch_once` (safe across repeated calls and `dx --hot-patch`).
-pub fn register_early_malloc_zone() {
+pub fn register_early_malloc_zone() -> EarlyZoneStatus {
     #[cfg(target_os = "macos")]
     {
-        mac::early_zone::register_early_malloc_zone();
+        mac::early_zone::register_early_malloc_zone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        EarlyZoneStatus::NotApplicable
+    }
+}
+
+/// Returns the atomically recorded outcome of [`register_early_malloc_zone`], or `None` if it has
+/// not been called yet in this process.
+#[must_use]
+pub fn early_malloc_zone_status() -> Option<EarlyZoneStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::early_zone::status()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(EarlyZoneStatus::NotApplicable)
     }
 }
 
@@ -349,7 +420,8 @@ impl WebRuntime {
     ///
     /// Returns [`WebError::NotInstalled`] if CEF is not installed yet,
     /// [`WebError::Unsupported`] without the `cef` feature on macOS, or
-    /// [`WebError::Runtime`] if framework loading or initialization fails.
+    /// [`WebError::Runtime`] if called off the macOS main thread or if framework
+    /// loading or initialization fails.
     pub fn start(&self) -> Result<(), WebError> {
         self.start_with_options(StartOptions::default())
     }
@@ -361,7 +433,8 @@ impl WebRuntime {
     ///
     /// Returns [`WebError::NotInstalled`] if CEF is not installed yet,
     /// [`WebError::Unsupported`] without the `cef` feature on macOS, or
-    /// [`WebError::Runtime`] if framework loading or initialization fails.
+    /// [`WebError::Runtime`] if called off the macOS main thread or if framework
+    /// loading or initialization fails.
     pub fn start_with_options(&self, options: StartOptions) -> Result<(), WebError> {
         #[cfg(target_os = "macos")]
         {
@@ -397,11 +470,14 @@ impl WebRuntime {
     }
 
     /// Maps the CEF framework into the process ahead of [`WebRuntime::start`], so the main
-    /// thread does not wait for the load. Safe on any thread, and repeatable.
+    /// thread does not wait for the load. Safe on any thread, and repeatable, **only after**
+    /// [`register_early_malloc_zone`] has verified `DelegatingDefaultZoneForPartitionAlloc` at
+    /// `malloc_zones[0]`.
     ///
     /// # Errors
-    /// Returns [`WebError::NotInstalled`] before the download, or [`WebError::Runtime`] when the
-    /// framework cannot be loaded.
+    /// Returns [`WebError::NotInstalled`] before the download, or [`WebError::Runtime`] when
+    /// early malloc-zone registration was not verified at slot 0 or the framework cannot be
+    /// loaded.
     pub fn preload_framework(&self) -> Result<(), WebError> {
         #[cfg(target_os = "macos")]
         {

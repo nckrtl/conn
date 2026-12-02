@@ -6,10 +6,11 @@
 
 #[cfg(target_os = "macos")]
 mod mac_test {
-    use conn_web::WebRuntime;
+    use conn_web::{EarlyZoneStatus, WebError, WebRuntime};
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+    use std::process::Command;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
@@ -17,7 +18,10 @@ mod mac_test {
     const KERN_SUCCESS: c_int = 0;
     const DELEGATING_ZONE_NAME: &str = "DelegatingDefaultZoneForPartitionAlloc";
     const DEFAULT_ZONE_NAME: &str = "DefaultMallocZone";
+    const PURGEABLE_ZONE_NAME: &str = "DefaultPurgeableMallocZone";
     const PARTITION_ALLOC_ZONE_NAME: &str = "PartitionAlloc";
+    const SUBTEST_ENV: &str = "CONN_EARLY_ZONE_SUBTEST";
+    const REQUIRE_CEF_STRESS_ENV: &str = "CONN_REQUIRE_CEF_STRESS";
 
     #[repr(C)]
     struct MallocStatistics {
@@ -28,7 +32,7 @@ mod mac_test {
     }
 
     /// Layout prefix of macOS `malloc_zone_t` (`<malloc/malloc.h>`) up through
-    /// `free_definite_size` (version >= 6).
+    /// `claimed_address` (version >= 10).
     #[repr(C)]
     struct MallocZonePrefix {
         reserved1: *mut c_void,
@@ -48,6 +52,8 @@ mod mac_test {
         version: c_uint,
         memalign: Option<unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut c_void>,
         free_definite_size: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize)>,
+        pressure_relief: Option<unsafe extern "C" fn(*mut c_void, usize) -> usize>,
+        claimed_address: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     }
 
     unsafe extern "C" {
@@ -57,8 +63,12 @@ mod mac_test {
             act_list: *mut *mut c_uint,
             act_list_cnt: *mut c_uint,
         ) -> c_int;
+        fn mach_port_deallocate(task: c_uint, name: c_uint) -> c_int;
         fn vm_deallocate(target_task: c_uint, address: usize, size: usize) -> c_int;
         fn malloc_default_zone() -> *mut c_void;
+        fn malloc_zone_from_ptr(ptr: *const c_void) -> *mut c_void;
+        fn malloc_zone_register(zone: *mut c_void);
+        fn malloc_zone_unregister(zone: *mut c_void);
         fn malloc_get_all_zones(
             task: c_uint,
             reader: *const c_void,
@@ -93,6 +103,10 @@ mod mac_test {
         let kr = unsafe { task_threads(mach_task_self_, &raw mut threads, &raw mut count) };
         assert_eq!(kr, KERN_SUCCESS, "task_threads should succeed");
         if !threads.is_null() {
+            for idx in 0..(count as usize) {
+                // SAFETY: Each element in `threads[0..count]` is a Mach thread port right.
+                let _ = unsafe { mach_port_deallocate(mach_task_self_, *threads.add(idx)) };
+            }
             // SAFETY: `threads` was allocated by `task_threads` with `count * size_of::<c_uint>()` bytes.
             let _ = unsafe {
                 vm_deallocate(
@@ -139,7 +153,7 @@ mod mac_test {
         out
     }
 
-    fn exercise_allocator_callbacks(delegating_zone_addr: usize) {
+    fn exercise_allocator_callbacks(delegating_zone_addr: usize, original_default_zone: usize) {
         let delegating_zone = delegating_zone_addr as *mut c_void;
 
         // Standard libc malloc / realloc / calloc / valloc / posix_memalign / free.
@@ -149,6 +163,11 @@ mod mac_test {
             assert!(!p.is_null(), "malloc(128) should return non-null");
             ptr::write_bytes(p.cast::<u8>(), 0xAB, 128);
             assert!(malloc_size(p) >= 128, "malloc_size should be >= 128");
+            assert_eq!(
+                malloc_zone_from_ptr(p) as usize,
+                original_default_zone,
+                "malloc_zone_from_ptr must resolve to the real DefaultMallocZone in zones[1..]"
+            );
             let p2 = libc::realloc(p, 512);
             assert!(!p2.is_null(), "realloc(512) should return non-null");
             assert_eq!(*p2.cast::<u8>(), 0xAB, "realloc should preserve contents");
@@ -183,8 +202,8 @@ mod mac_test {
             malloc_zone_free(delegating_zone, v);
         }
 
-        // Direct zone callbacks through the delegating zone (including memalign, batch,
-        // free_definite_size, pressure_relief, good_size, check, statistics).
+        // Direct zone callbacks through the delegating zone (including Chromium 156 alignment:
+        // `size() == 0`, `claimed_address() == false`, `pressure_relief() == 0`).
         // SAFETY: `delegating_zone` is registered at `malloc_zones[0]` for the lifetime of the test.
         unsafe {
             let m = malloc_zone_malloc(delegating_zone, 96);
@@ -193,11 +212,46 @@ mod mac_test {
             assert!(actual_size >= 96, "allocated block size should be >= 96");
 
             let prefix = &*delegating_zone.cast::<MallocZonePrefix>();
+            let Some(size_fn) = prefix.size else {
+                panic!("delegating zone must provide a size callback");
+            };
+            assert_eq!(
+                size_fn(delegating_zone, m),
+                0,
+                "delegating zone size() must return 0 so malloc_zone_from_ptr resolves through DefaultMallocZone"
+            );
+            assert_eq!(
+                malloc_zone_from_ptr(m) as usize,
+                original_default_zone,
+                "malloc_zone_from_ptr(m) must return original DefaultMallocZone"
+            );
+
             assert!(
                 prefix.version >= 6,
                 "delegating zone version ({}) should support free_definite_size",
                 prefix.version
             );
+            if prefix.version >= 8 {
+                assert_eq!(
+                    malloc_zone_pressure_relief(delegating_zone, 4096),
+                    0,
+                    "delegating zone pressure_relief() must return 0 to avoid double-relief"
+                );
+            }
+            if prefix.version >= 10 {
+                let Some(claimed_fn) = prefix.claimed_address else {
+                    panic!(
+                        "delegating zone (version={}) must install non-null claimed_address callback",
+                        prefix.version
+                    );
+                };
+                assert_eq!(
+                    claimed_fn(delegating_zone, m),
+                    0,
+                    "delegating zone claimed_address() must return false (0)"
+                );
+            }
+
             if let Some(free_def) = prefix.free_definite_size {
                 free_def(delegating_zone, m, actual_size);
             } else {
@@ -236,7 +290,6 @@ mod mac_test {
                 malloc_good_size(100) >= 100,
                 "malloc_good_size(100) should be >= 100"
             );
-            let _ = malloc_zone_pressure_relief(delegating_zone, 0);
             assert_ne!(
                 malloc_zone_check(ptr::null_mut()),
                 0,
@@ -285,8 +338,15 @@ mod mac_test {
         original_default_zone: usize,
         default_zone_index_before: usize,
     ) {
+        let require_stress = std::env::var(REQUIRE_CEF_STRESS_ENV)
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         let runtime = WebRuntime::global();
         if !runtime.is_installed() {
+            assert!(
+                !require_stress,
+                "{REQUIRE_CEF_STRESS_ENV}=1 is set, but pinned CEF ({}) is not installed locally",
+                conn_web::CEF_VERSION
+            );
             eprintln!(
                 "early_malloc_zone: CEF is not installed locally; skipping live dlopen stress phase"
             );
@@ -391,8 +451,13 @@ mod mac_test {
             );
         }
 
-        // Calling register_early_malloc_zone() again after CEF loaded must remain a no-op.
-        conn_web::register_early_malloc_zone();
+        // Calling register_early_malloc_zone() again after CEF loaded must remain a no-op
+        // and preserve the original verified status.
+        assert_eq!(
+            conn_web::register_early_malloc_zone(),
+            EarlyZoneStatus::Registered,
+            "repeated register_early_malloc_zone() after CEF load must stay idempotent"
+        );
 
         let zones_after = snapshot_zones();
         assert_eq!(
@@ -430,11 +495,271 @@ mod mac_test {
         }
     }
 
+    // Minimal forwarding zone used by isolated subprocess tests to pre-populate
+    // `DelegatingDefaultZoneForPartitionAlloc` at slot 0 or at a non-zero slot.
+    static MOCK_FORWARD_ZONE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+
+    unsafe extern "C" fn mock_size(_zone: *mut c_void, _ptr: *const c_void) -> usize {
+        0
+    }
+    unsafe extern "C" fn mock_malloc(_zone: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: `MOCK_FORWARD_ZONE` points to the real `DefaultMallocZone`.
+        unsafe { malloc_zone_malloc(MOCK_FORWARD_ZONE.load(Ordering::Acquire), size) }
+    }
+    unsafe extern "C" fn mock_calloc(
+        _zone: *mut c_void,
+        num_items: usize,
+        size: usize,
+    ) -> *mut c_void {
+        // SAFETY: `MOCK_FORWARD_ZONE` points to the real `DefaultMallocZone`.
+        unsafe { malloc_zone_calloc(MOCK_FORWARD_ZONE.load(Ordering::Acquire), num_items, size) }
+    }
+    unsafe extern "C" fn mock_valloc(_zone: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: `MOCK_FORWARD_ZONE` points to the real `DefaultMallocZone`.
+        unsafe { malloc_zone_valloc(MOCK_FORWARD_ZONE.load(Ordering::Acquire), size) }
+    }
+    unsafe extern "C" fn mock_free(_zone: *mut c_void, ptr: *mut c_void) {
+        // SAFETY: `MOCK_FORWARD_ZONE` points to the real `DefaultMallocZone`.
+        unsafe { malloc_zone_free(MOCK_FORWARD_ZONE.load(Ordering::Acquire), ptr) }
+    }
+    unsafe extern "C" fn mock_realloc(
+        _zone: *mut c_void,
+        ptr: *mut c_void,
+        size: usize,
+    ) -> *mut c_void {
+        // SAFETY: `MOCK_FORWARD_ZONE` points to the real `DefaultMallocZone`.
+        unsafe { malloc_zone_realloc(MOCK_FORWARD_ZONE.load(Ordering::Acquire), ptr, size) }
+    }
+    unsafe extern "C" fn mock_destroy(_zone: *mut c_void) {}
+
+    fn make_mock_delegating_zone() -> Box<MallocZonePrefix> {
+        Box::new(MallocZonePrefix {
+            reserved1: ptr::null_mut(),
+            reserved2: ptr::null_mut(),
+            size: Some(mock_size),
+            malloc: Some(mock_malloc),
+            calloc: Some(mock_calloc),
+            valloc: Some(mock_valloc),
+            free: Some(mock_free),
+            realloc: Some(mock_realloc),
+            destroy: Some(mock_destroy),
+            zone_name: c"DelegatingDefaultZoneForPartitionAlloc".as_ptr(),
+            batch_malloc: None,
+            batch_free: None,
+            introspect: ptr::null_mut(),
+            version: 0,
+            memalign: None,
+            free_definite_size: None,
+            pressure_relief: None,
+            claimed_address: None,
+        })
+    }
+
+    fn assert_background_preload_refused(reason: &str) {
+        let loader = thread::Builder::new()
+            .name("conn-web-preload-refused".into())
+            .spawn(|| WebRuntime::global().preload_framework());
+        let Ok(loader) = loader else {
+            panic!("failed to spawn preload refusal test thread");
+        };
+        let result = loader.join();
+        assert!(
+            matches!(result, Ok(Err(WebError::Runtime(_)))),
+            "preload_framework() must refuse background dlopen ({reason}), got {result:?}"
+        );
+        let zones = snapshot_zones();
+        assert!(
+            zones
+                .iter()
+                .all(|(_, name)| name.as_deref() != Some(PARTITION_ALLOC_ZONE_NAME)),
+            "PartitionAlloc must not be loaded when preload_framework() was refused ({reason}): {zones:?}"
+        );
+    }
+
+    fn run_subtest(case: &str) {
+        match case {
+            "unregistered_preload_refused" => {
+                assert_eq!(
+                    conn_web::early_malloc_zone_status(),
+                    None,
+                    "status should be None before register_early_malloc_zone() is called"
+                );
+                assert_background_preload_refused("early zone never registered");
+            }
+            "not_single_threaded" => {
+                // SAFETY: Ensure default zone is initialized before inspecting zones.
+                let _ = unsafe { malloc_default_zone() };
+                let ready = Arc::new(Barrier::new(2));
+                let done = Arc::new(Barrier::new(2));
+                let r2 = Arc::clone(&ready);
+                let d2 = Arc::clone(&done);
+                let worker = thread::Builder::new()
+                    .name("early-zone-blocker".into())
+                    .spawn(move || {
+                        r2.wait();
+                        d2.wait();
+                    });
+                let Ok(worker) = worker else {
+                    panic!("failed to spawn thread for not_single_threaded subtest");
+                };
+                ready.wait();
+                assert!(
+                    current_thread_count() >= 2,
+                    "expected >= 2 live threads before registration"
+                );
+
+                let status = conn_web::register_early_malloc_zone();
+                assert_eq!(
+                    status,
+                    EarlyZoneStatus::NotSingleThreaded,
+                    "register_early_malloc_zone() must refuse when multiple threads are live"
+                );
+                assert_eq!(
+                    conn_web::early_malloc_zone_status(),
+                    Some(EarlyZoneStatus::NotSingleThreaded),
+                    "atomic status must persist NotSingleThreaded"
+                );
+                assert!(
+                    !status.is_verified_at_slot_zero(),
+                    "NotSingleThreaded must not be treated as verified at slot 0"
+                );
+
+                let zones = snapshot_zones();
+                assert_eq!(
+                    zones[0].1.as_deref(),
+                    Some(DEFAULT_ZONE_NAME),
+                    "DefaultMallocZone at slot 0 must remain untouched when multi-threaded: {zones:?}"
+                );
+                assert!(
+                    zones
+                        .iter()
+                        .all(|(_, name)| name.as_deref() != Some(DELEGATING_ZONE_NAME)),
+                    "delegating zone must not be registered when multi-threaded: {zones:?}"
+                );
+
+                done.wait();
+                assert!(worker.join().is_ok(), "blocker thread should exit cleanly");
+
+                assert_background_preload_refused("NotSingleThreaded");
+            }
+            "already_registered_at_slot_zero" => {
+                assert_eq!(
+                    current_thread_count(),
+                    1,
+                    "subtest must start single-threaded"
+                );
+                // SAFETY: Query default zone and install mock delegating zone in slot 0 while single-threaded.
+                let _ = unsafe { malloc_default_zone() };
+                let zones_before = snapshot_zones();
+                let default_zone = zones_before[0].0 as *mut c_void;
+                MOCK_FORWARD_ZONE.store(default_zone, Ordering::Release);
+                let mock_zone = Box::into_raw(make_mock_delegating_zone()).cast::<c_void>();
+                // SAFETY: Single-threaded zone rotation mirrors early registration.
+                unsafe {
+                    malloc_zone_register(mock_zone);
+                    malloc_zone_unregister(default_zone);
+                    malloc_zone_register(default_zone);
+                }
+
+                let status = conn_web::register_early_malloc_zone();
+                // Restore original `DefaultMallocZone` at slot 0 before asserting/exiting.
+                // SAFETY: Single-threaded zone restoration.
+                unsafe {
+                    malloc_zone_unregister(mock_zone);
+                }
+                assert_eq!(
+                    status,
+                    EarlyZoneStatus::AlreadyRegisteredAtSlotZero,
+                    "existing delegating zone at slot 0 must report AlreadyRegisteredAtSlotZero"
+                );
+                assert_eq!(
+                    conn_web::early_malloc_zone_status(),
+                    Some(EarlyZoneStatus::AlreadyRegisteredAtSlotZero),
+                    "atomic status must persist AlreadyRegisteredAtSlotZero"
+                );
+                assert!(
+                    status.is_verified_at_slot_zero(),
+                    "AlreadyRegisteredAtSlotZero must be verified at slot 0"
+                );
+            }
+            "slot_zero_mismatch" => {
+                assert_eq!(
+                    current_thread_count(),
+                    1,
+                    "subtest must start single-threaded"
+                );
+                // SAFETY: Ensure default zone is initialized at slot 0, then append a mock delegating zone at tail.
+                let _ = unsafe { malloc_default_zone() };
+                let zones_before = snapshot_zones();
+                let default_zone = zones_before[0].0 as *mut c_void;
+                MOCK_FORWARD_ZONE.store(default_zone, Ordering::Release);
+                let mock_zone = Box::into_raw(make_mock_delegating_zone()).cast::<c_void>();
+                // SAFETY: Registers mock zone at tail (`zones[1..]`), leaving DefaultMallocZone at slot 0.
+                unsafe {
+                    malloc_zone_register(mock_zone);
+                }
+
+                let status = conn_web::register_early_malloc_zone();
+                // SAFETY: Clean up mock zone before asserting/exiting.
+                unsafe {
+                    malloc_zone_unregister(mock_zone);
+                }
+                assert_eq!(
+                    status,
+                    EarlyZoneStatus::SlotZeroMismatch,
+                    "delegating zone at non-zero slot must report SlotZeroMismatch"
+                );
+                assert_eq!(
+                    conn_web::early_malloc_zone_status(),
+                    Some(EarlyZoneStatus::SlotZeroMismatch),
+                    "atomic status must persist SlotZeroMismatch"
+                );
+                assert!(
+                    !status.is_verified_at_slot_zero(),
+                    "SlotZeroMismatch must not be treated as verified at slot 0"
+                );
+                assert_background_preload_refused("SlotZeroMismatch");
+            }
+            other => panic!("unknown {SUBTEST_ENV} case: {other}"),
+        }
+    }
+
+    fn run_isolated_subtests() {
+        let Ok(exe) = std::env::current_exe() else {
+            panic!("failed to resolve current test executable path");
+        };
+        for case in [
+            "unregistered_preload_refused",
+            "not_single_threaded",
+            "already_registered_at_slot_zero",
+            "slot_zero_mismatch",
+        ] {
+            let status = Command::new(&exe).env(SUBTEST_ENV, case).status();
+            let Ok(status) = status else {
+                panic!("failed to launch isolated subtest `{case}`");
+            };
+            assert!(
+                status.success(),
+                "isolated subtest `{case}` failed with status {status}"
+            );
+        }
+    }
+
     pub(super) fn run() {
+        if let Ok(case) = std::env::var(SUBTEST_ENV) {
+            run_subtest(&case);
+            return;
+        }
+
         assert_eq!(
             current_thread_count(),
             1,
             "binary main() should be single-threaded at entry before registering early malloc zone"
+        );
+        assert_eq!(
+            conn_web::early_malloc_zone_status(),
+            None,
+            "early_malloc_zone_status() should be None before registration"
         );
 
         // Ensure default zone is initialized before snapshotting.
@@ -449,15 +774,41 @@ mod mac_test {
         );
         let original_default_zone = *original_default_zone;
 
-        // Register twice to verify idempotency (`dispatch_once`).
-        conn_web::register_early_malloc_zone();
-        conn_web::register_early_malloc_zone();
+        // Register twice to verify status and idempotency (`dispatch_once`).
+        let first = conn_web::register_early_malloc_zone();
+        assert_eq!(
+            first,
+            EarlyZoneStatus::Registered,
+            "first single-threaded registration must report Registered"
+        );
+        assert!(
+            first.is_verified_at_slot_zero(),
+            "Registered must be verified at slot 0"
+        );
+        let second = conn_web::register_early_malloc_zone();
+        assert_eq!(
+            second,
+            EarlyZoneStatus::Registered,
+            "second registration call must stay idempotent and return Registered"
+        );
+        assert_eq!(
+            conn_web::early_malloc_zone_status(),
+            Some(EarlyZoneStatus::Registered),
+            "atomic status must reflect Registered"
+        );
 
         let zones_registered = snapshot_zones();
         assert_eq!(
             zones_registered[0].1.as_deref(),
             Some(DELEGATING_ZONE_NAME),
             "malloc_zones[0] should be {DELEGATING_ZONE_NAME} after registration: {zones_registered:?}"
+        );
+        assert!(
+            zones_registered
+                .iter()
+                .skip(1)
+                .any(|(_, name)| name.as_deref() == Some(PURGEABLE_ZONE_NAME)),
+            "malloc_default_purgeable_zone() should be registered in malloc_zones[1..]: {zones_registered:?}"
         );
         let default_zone_index =
             zones_registered
@@ -474,9 +825,10 @@ mod mac_test {
             );
         };
 
-        exercise_allocator_callbacks(zones_registered[0].0);
+        exercise_allocator_callbacks(zones_registered[0].0, original_default_zone);
         verify_fork_safety();
         stress_concurrent_dlopen_cef(original_default_zone, default_zone_index);
+        run_isolated_subtests();
     }
 }
 
@@ -486,7 +838,15 @@ fn main() {
 
     #[cfg(not(target_os = "macos"))]
     {
-        conn_web::register_early_malloc_zone();
-        conn_web::register_early_malloc_zone();
+        assert_eq!(
+            conn_web::register_early_malloc_zone(),
+            conn_web::EarlyZoneStatus::NotApplicable,
+            "non-macOS platforms should return NotApplicable"
+        );
+        assert_eq!(
+            conn_web::early_malloc_zone_status(),
+            Some(conn_web::EarlyZoneStatus::NotApplicable),
+            "non-macOS platforms should report NotApplicable status"
+        );
     }
 }

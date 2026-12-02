@@ -137,6 +137,29 @@ impl InlineCodeText {
     }
 }
 
+/// Collapses any line break (`\r\n`, `\n`, or `\r`) into a single space so GPUI's single-line
+/// `WindowTextSystem::shape_line` never panics on multiline input.
+fn sanitize_single_line(text: &str) -> SharedString {
+    if !text.contains(['\n', '\r']) {
+        return SharedString::from(text.to_owned());
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                sanitized.push(' ');
+            }
+            '\n' => sanitized.push(' '),
+            _ => sanitized.push(ch),
+        }
+    }
+    SharedString::from(sanitized)
+}
+
 /// `ShapedLine` of `text` in `font` at `size`, one run of `color`.
 pub(super) fn shape(
     window: &Window,
@@ -145,7 +168,7 @@ pub(super) fn shape(
     size: Pixels,
     color: Hsla,
 ) -> ShapedLine {
-    let text = SharedString::from(text.to_owned());
+    let text = sanitize_single_line(text);
     let run = TextRun {
         len: text.len(),
         font,
@@ -646,5 +669,76 @@ mod tests {
         let baseline = |line_height: f32, a: f32, d: f32| (line_height - a - d) / 2.0 + a;
         let code_lh = code_line_height(lh, body_a, body_d, code_a, code_d);
         assert!((baseline(lh, body_a, body_d) - baseline(code_lh, code_a, code_d)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sanitize_single_line_replaces_line_breaks_with_spaces() {
+        assert_eq!(
+            sanitize_single_line("plain text").as_ref(),
+            "plain text",
+            "single-line text stays unchanged"
+        );
+        assert_eq!(
+            sanitize_single_line("a\nb").as_ref(),
+            "a b",
+            "LF becomes a space"
+        );
+        assert_eq!(
+            sanitize_single_line("a\r\nb").as_ref(),
+            "a b",
+            "CRLF collapses to one space"
+        );
+        assert_eq!(
+            sanitize_single_line("a\rb\r\nc\nδ").as_ref(),
+            "a b c δ",
+            "mixed CR/CRLF/LF and UTF-8 sanitize cleanly"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn shape_handles_multiline_text_without_panicking(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render};
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _cx: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                let font = gpui_kit::Font {
+                    family: ".SystemUIFont".into(),
+                    features: gpui_kit::FontFeatures::default(),
+                    fallbacks: None,
+                    weight: gpui_kit::FontWeight::NORMAL,
+                    style: gpui_kit::FontStyle::Normal,
+                };
+                for (input, expected) in [
+                    ("line one\nline two", "line one line two"),
+                    ("win\r\nline\rbreak", "win line break"),
+                    ("café\nnaïve\r\nend", "café naïve end"),
+                ] {
+                    let shaped = shape(window, input, font.clone(), px(14.0), Hsla::default());
+                    assert_eq!(
+                        shaped.text.as_ref(),
+                        expected,
+                        "shaped text should be single-line"
+                    );
+                    assert!(
+                        !shaped.text.contains(['\n', '\r']),
+                        "shaped text must not contain newlines"
+                    );
+                    assert!(
+                        f32::from(shaped.width()) > 0.0,
+                        "sanitized line should have positive width"
+                    );
+                }
+                gpui_kit::div()
+            }
+        }
+
+        let (_, vcx) = cx.add_window_view(|_, _| Probe);
+        vcx.update(|window, cx| window.render_frame(cx));
     }
 }

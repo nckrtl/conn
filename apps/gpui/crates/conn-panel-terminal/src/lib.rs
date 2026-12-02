@@ -1922,7 +1922,9 @@ impl Element for TerminalElement {
             if let Some((_, run)) = runs.last_mut() {
                 run.text.push(ch_char);
                 for extra in cell.zerowidth().into_iter().flatten() {
-                    run.text.push(*extra);
+                    if !extra.is_control() {
+                        run.text.push(*extra);
+                    }
                 }
                 run.cells += cells;
             }

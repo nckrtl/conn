@@ -253,7 +253,7 @@ pub(super) fn text_rows(
         return rows;
     };
     for (offset, ch) in slice.char_indices() {
-        if ch == '\n' {
+        if matches!(ch, '\n' | '\r') {
             continue;
         }
         let start = range.start + offset;
@@ -262,7 +262,7 @@ pub(super) fn text_rows(
             continue;
         };
         match rows.last_mut() {
-            Some((bytes, _, right, top)) if *top == to.y => {
+            Some((bytes, _, right, top)) if bytes.end == start && *top == to.y => {
                 bytes.end = end;
                 *right = to.x;
             }
@@ -480,5 +480,25 @@ mod tests {
                 (2..4, px(0.), px(20.), px(20.)),
             ]
         );
+    }
+
+    #[test]
+    fn text_rows_never_span_across_line_breaks() {
+        // Even if a layout reports the same y around `\n` or `\r\n`, rows must not merge across
+        // the skipped break bytes.
+        let flat_position = |index: usize| Some(point(px(10. * index as f32), px(0.)));
+        for text in ["ab\ncd", "ab\r\ncd", "ab\rcd"] {
+            let rows = text_rows(text, 0..text.len(), px(0.), flat_position);
+            assert_eq!(rows.len(), 2, "expected two rows for {text:?}: {rows:?}");
+            for (bytes, _, _, _) in &rows {
+                let slice = &text[bytes.clone()];
+                assert!(
+                    !slice.contains(['\n', '\r']),
+                    "row slice {slice:?} must not contain line breaks"
+                );
+            }
+            assert_eq!(&text[rows[0].0.clone()], "ab", "first row for {text:?}");
+            assert_eq!(&text[rows[1].0.clone()], "cd", "second row for {text:?}");
+        }
     }
 }

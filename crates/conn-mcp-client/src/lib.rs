@@ -11,6 +11,7 @@
 //! The JSON-RPC client is hand-rolled, so every message in and out can be logged as sent.
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 mod events;
 mod manager;
 pub mod results;

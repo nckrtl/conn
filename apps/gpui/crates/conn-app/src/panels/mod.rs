@@ -319,6 +319,7 @@ pub struct RightPanel {
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,
     linked_environment: Option<String>,
+    confirmed_general: bool,
     /// The browser history's project key, and the host its environment runs on. Every browser tab
     /// reads and feeds the history under them.
     history_project: Option<String>,
@@ -495,6 +496,7 @@ impl RightPanel {
             environment_id: None,
             owner: None,
             linked_environment: None,
+            confirmed_general: false,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -1303,6 +1305,33 @@ impl RightPanel {
         }
     }
 
+    fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
+        let mut context = self.web_panel_context();
+        if id == "mcp-addon" {
+            if self.confirmed_general {
+                context.project_id = None;
+                context.workspace_root = None;
+            } else if self.linked_environment.is_some()
+                && let Some(owner) = self.owner.as_ref()
+            {
+                let env = owner.environment.trim();
+                if !env.is_empty()
+                    && let Some(raw) = context
+                        .project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && !raw
+                        .strip_prefix(env)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                {
+                    context.project_id = Some(format!("{env}:{raw}"));
+                }
+            }
+        }
+        context
+    }
+
     fn sync_web_panel_contexts(&self, cx: &mut Context<'_, Self>) {
         let context = self.web_panel_context();
         #[cfg(feature = "panel-api")]
@@ -1311,10 +1340,16 @@ impl RightPanel {
             web_api.update(cx, |host, cx| host.set_context(ctx_copy, cx));
         }
         for (id, host) in &self.addon_hosts {
-            let ctx_copy = context.clone();
+            let ctx_copy = self.web_panel_context_for_addon(id);
             let serving = self.addon_serving_tab(id);
             host.update(cx, |host, cx| {
                 host.set_context(ctx_copy, cx);
+                #[cfg(feature = "panel-mcp")]
+                host.bind_mcp_editor(
+                    self.linked_environment.is_some(),
+                    self.owner.as_ref().map(|o| o.environment.as_str()),
+                    self.confirmed_general,
+                );
                 host.set_serving_tab(serving, cx);
             });
         }
@@ -1440,13 +1475,19 @@ impl RightPanel {
         }
         let addon = self.addons.iter().find(|a| a.manifest.id == id)?.clone();
         let tokens = self.tokens.clone();
-        let context = self.web_panel_context();
+        let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
         let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
         let visible = self.surface_visible
             && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
         let serving = self.addon_serving_tab(id);
         host.update(cx, |panel, cx| {
+            #[cfg(feature = "panel-mcp")]
+            panel.bind_mcp_editor(
+                self.linked_environment.is_some(),
+                self.owner.as_ref().map(|o| o.environment.as_str()),
+                self.confirmed_general,
+            );
             panel.set_visible(visible, cx);
             panel.set_serving_tab(serving, cx);
         });
@@ -2058,6 +2099,12 @@ impl RightPanel {
                 );
             });
         }
+    }
+
+    /// Records whether the current thread or draft belongs to a confirmed General (scratch)
+    /// project, as classified by the app owner.
+    pub fn set_confirmed_general(&mut self, confirmed_general: bool) {
+        self.confirmed_general = confirmed_general;
     }
 
     /// Updates the active project, workspace root, and thread context.

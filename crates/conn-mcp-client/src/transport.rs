@@ -546,6 +546,23 @@ impl Drop for HttpTransport {
     }
 }
 
+/// Aborts a spawned task if dropped before ownership is transferred to `SseTransport`.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn into_inner(mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Legacy HTTP+SSE: one GET event stream for everything the server sends, and POSTs to the
 /// endpoint its first event names.
 #[derive(Debug)]
@@ -579,27 +596,27 @@ impl SseTransport {
             ));
         }
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
-        let reader = tokio::spawn(async move {
+        let reader = AbortOnDrop(Some(tokio::spawn(async move {
             read_event_stream(response, &inbound, Some(endpoint_tx)).await;
             let _ = inbound.send(Inbound::Closed);
-        });
+        })));
         let Ok(path) = endpoint_rx.await else {
-            reader.abort();
             return Err("SSE error: the stream ended before the server named its endpoint.".into());
         };
         let endpoint = match url.join(&path) {
             Ok(endpoint) if endpoint.origin() == url.origin() => endpoint,
             Ok(endpoint) => {
-                reader.abort();
                 return Err(format!(
                     "Endpoint origin does not match connection origin: {}",
                     endpoint.origin().ascii_serialization()
                 ));
             }
             Err(error) => {
-                reader.abort();
                 return Err(format!("SSE error: bad endpoint {path}: {error}"));
             }
+        };
+        let Some(reader) = reader.into_inner() else {
+            return Err("SSE error: reader task missing.".into());
         };
         Ok(Self {
             client,

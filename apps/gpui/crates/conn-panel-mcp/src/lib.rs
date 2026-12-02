@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_mcp_client::servers::{
-    McpServerDraft, McpTransport, mcp_server_label, new_mcp_server, to_desktop_mcp_server,
+    McpServerDraft, McpServerFingerprint, McpTransport, effective_server_fingerprint,
+    mcp_server_label, new_mcp_server, to_desktop_mcp_server,
 };
 use conn_mcp_client::store::{McpListKind, McpServerStore, McpSession, McpStatus, mcp_session_key};
 use conn_mcp_client::{
@@ -96,12 +97,25 @@ pub struct McpPanel {
     project_key: Option<String>,
     workspace_root: Option<String>,
     store: McpServerStore,
+    persisted_store: McpServerStore,
+    store_revision: u64,
     /// Servers parsed from the project's `.mcp.json`.
     project_mcp_json: Vec<McpServerDraft>,
     /// Live native MCP session manager; all sessions disconnect on drop.
     mcp: McpSessions,
     /// Per-session panel state, keyed by [`mcp_session_key`].
     sessions: HashMap<String, McpSession>,
+    /// Non-reversible fingerprint of the committed transport configuration used to open each
+    /// live session: `session_key -> (project_key, server_id, McpServerFingerprint)`.
+    live_servers: HashMap<String, (String, String, McpServerFingerprint)>,
+    /// Monotonic counter and active attempt serial per session key so stale connect callbacks
+    /// never clobber a newer connection's session state or fingerprint.
+    connect_serial: u64,
+    active_connect_serials: HashMap<String, u64>,
+    /// Last known workspace root per project key so background-project retirement uses that
+    /// project's own root rather than the currently visible project's root.
+    project_roots: HashMap<String, Option<String>>,
+    store_error: Option<String>,
     tab: PanelTab,
     menu: Option<OpenMenu>,
 
@@ -118,6 +132,9 @@ pub struct McpPanel {
     // Server tab env/header key-value row inputs, keyed by `McpRow::id`.
     row_inputs: HashMap<String, (Entity<InputState>, Entity<InputState>)>,
     row_subscriptions: HashMap<String, Vec<Subscription>>,
+    /// Metadata for each cached row editor: `row_id -> (project_key, server_id, is_env, value_fingerprint)`.
+    /// Stores a non-reversible fingerprint instead of literal header/env values.
+    row_editor_meta: HashMap<String, (String, String, bool, u128)>,
 
     // Catalog filter inputs (one per catalog tab so filter text survives tab switches).
     tools_filter_input: Entity<InputState>,
@@ -174,9 +191,16 @@ impl Drop for McpPanel {
     }
 }
 
-fn store_path() -> Option<PathBuf> {
+/// The native saved-server file used by both desktop panels.
+pub fn store_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/conn-gpui/mcp.json"))
+}
+
+/// The saved servers as the native panel stored them, read fresh. The web MCP panel's bridge
+/// reads these so both panels share one store and its Vault references.
+pub fn load_saved_servers() -> McpServerStore {
+    load_store()
 }
 
 fn load_store() -> McpServerStore {
@@ -287,15 +311,24 @@ impl McpPanel {
             }
         });
 
+        let store_revision = McpServerStore::file_revision();
+        let store = load_store();
         Self {
             tokens,
             compact: false,
             project_key: None,
             workspace_root: None,
-            store: load_store(),
+            store_revision,
+            persisted_store: store.clone(),
+            store,
             project_mcp_json: Vec::new(),
             mcp,
             sessions: HashMap::new(),
+            live_servers: HashMap::new(),
+            connect_serial: 0,
+            active_connect_serials: HashMap::new(),
+            project_roots: HashMap::new(),
+            store_error: None,
             tab: PanelTab::Tools,
             menu: None,
             command_input,
@@ -306,6 +339,7 @@ impl McpPanel {
             syncing_inputs: false,
             row_inputs: HashMap::new(),
             row_subscriptions: HashMap::new(),
+            row_editor_meta: HashMap::new(),
             tools_filter_input,
             resources_filter_input,
             prompts_filter_input,
@@ -338,25 +372,34 @@ impl McpPanel {
         workspace_root: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(key) = &project_key {
+            self.project_roots
+                .insert(key.clone(), workspace_root.clone());
+        }
         if self.project_key == project_key && self.workspace_root == workspace_root {
             return;
         }
+        let root_changed = self.workspace_root != workspace_root;
         self.project_key = project_key;
         self.workspace_root = workspace_root;
         self.project_mcp_json = load_project_mcp_json(self.workspace_root.as_deref());
+        if root_changed {
+            let committed = self.persisted_store.clone();
+            self.retire_stale_sessions(&committed, cx);
+        }
         if let Some(key) = self.project_key.clone() {
-            self.ensure_project_server(&key);
+            self.ensure_project_server(&key, cx);
         }
         self.synced_server = None;
         self.menu = None;
         cx.notify();
     }
 
-    fn ensure_project_server(&mut self, project_key: &str) {
+    fn ensure_project_server(&mut self, project_key: &str, cx: &mut Context<'_, Self>) {
         let project = self.store.project_mut(project_key);
         if project.servers.is_empty() {
             project.add(new_mcp_server(None));
-            self.persist();
+            let _ = self.persist(cx);
         } else if project.selected().is_none()
             && let Some(first_id) = project.servers.first().map(|s| s.id.clone())
         {
@@ -364,16 +407,170 @@ impl McpPanel {
         }
     }
 
-    fn persist(&self) {
-        let (Some(path), Ok(json)) = (store_path(), serde_json::to_string_pretty(&self.store))
-        else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    fn retire_stale_sessions(
+        &mut self,
+        committed_store: &McpServerStore,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut retired_sessions = Vec::new();
+        for (sk, (project_key, server_id, live_fingerprint)) in &self.live_servers {
+            let committed_draft = committed_store
+                .project(project_key)
+                .and_then(|p| p.servers.iter().find(|s| s.id == *server_id));
+            let project_root = self
+                .project_roots
+                .get(project_key)
+                .and_then(Option::as_deref)
+                .or_else(|| {
+                    (self.project_key.as_deref() == Some(project_key.as_str()))
+                        .then_some(self.workspace_root.as_deref())
+                        .flatten()
+                });
+            let changed = match committed_draft {
+                None => true,
+                Some(draft) => match to_desktop_mcp_server(draft, project_root) {
+                    Ok(committed_server) => {
+                        *live_fingerprint != effective_server_fingerprint(&committed_server)
+                    }
+                    Err(_) => true,
+                },
+            };
+            if changed {
+                retired_sessions.push(sk.clone());
+            }
         }
-        if let Err(error) = std::fs::write(&path, json) {
-            eprintln!("mcp panel: could not save servers: {error}");
+        for sk in retired_sessions {
+            self.disconnect_session(sk.clone(), cx);
+            self.sessions.remove(&sk);
+        }
+    }
+
+    fn refresh_saved_edits(&mut self, cx: &mut Context<'_, Self>) {
+        let revision = McpServerStore::file_revision();
+        if self.store_revision == revision {
+            return;
+        }
+        if let Some(path) = store_path()
+            && let Ok(store) = McpServerStore::load_from_file(&path)
+        {
+            self.store_revision = revision;
+            if self.store != store {
+                self.retire_stale_sessions(&store, cx);
+
+                let prev_selected = self.selected_server().cloned();
+                let preserved_unsaved_project = self.project_key.as_deref().and_then(|key| {
+                    let disk_was_empty = self
+                        .persisted_store
+                        .project(key)
+                        .is_none_or(|p| p.servers.is_empty());
+                    let disk_is_empty = store.project(key).is_none_or(|p| p.servers.is_empty());
+                    (disk_was_empty && disk_is_empty)
+                        .then(|| self.store.project(key).cloned())
+                        .flatten()
+                });
+
+                self.store = store.clone();
+                self.persisted_store = store;
+
+                if let (Some(key), Some(unsaved)) =
+                    (self.project_key.clone(), preserved_unsaved_project)
+                {
+                    self.store.by_project_key.insert(key, unsaved);
+                } else if let Some(key) = self.project_key.clone()
+                    && self
+                        .store
+                        .project(&key)
+                        .is_none_or(|p| p.servers.is_empty())
+                {
+                    self.store.project_mut(&key).add(new_mcp_server(None));
+                }
+
+                let next_selected = self.selected_server().cloned();
+                if next_selected.as_ref() != prev_selected.as_ref() {
+                    self.synced_server = None;
+                    let same_server = prev_selected
+                        .as_ref()
+                        .zip(next_selected.as_ref())
+                        .is_some_and(|(a, b)| a.id == b.id);
+                    if same_server
+                        && let (Some(prev), Some(next)) =
+                            (prev_selected.as_ref(), next_selected.as_ref())
+                    {
+                        let keep_ids: HashSet<&str> = next
+                            .headers
+                            .iter()
+                            .chain(next.env.iter())
+                            .filter(|nr| {
+                                prev.headers
+                                    .iter()
+                                    .chain(prev.env.iter())
+                                    .any(|pr| pr == *nr)
+                            })
+                            .map(|r| r.id.as_str())
+                            .collect();
+                        self.row_inputs
+                            .retain(|id, _| keep_ids.contains(id.as_str()));
+                        self.row_subscriptions
+                            .retain(|id, _| keep_ids.contains(id.as_str()));
+                    } else {
+                        self.row_inputs.clear();
+                        self.row_subscriptions.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist(&mut self, cx: &mut Context<'_, Self>) -> Result<(), String> {
+        let path = store_path().ok_or("The MCP store is unavailable.")?;
+        let key = self.project_key.as_deref().unwrap_or("default");
+        let before = self.persisted_store.project(key);
+        let was_unsaved_empty = before.is_none_or(|p| p.servers.is_empty());
+        let after = self.store.project(key).cloned();
+        let prev_draft = self.selected_server().cloned();
+        let result = McpServerStore::transact_file(&path, key, |latest, key| {
+            if latest.project(key) != before {
+                return Err("The MCP settings changed in another panel. Retry the edit.".into());
+            }
+            if let Some(after) = after {
+                latest.by_project_key.insert(key.to_owned(), after);
+            }
+            Ok(())
+        });
+        match result {
+            Ok((store, ())) => {
+                self.retire_stale_sessions(&store, cx);
+                self.store_error = None;
+                self.persisted_store = store.clone();
+                self.store = store;
+                Ok(())
+            }
+            Err(error) => {
+                self.store_error = Some(error.clone());
+                let restored = McpServerStore::load_from_file(&path)
+                    .unwrap_or_else(|_| self.persisted_store.clone());
+                self.retire_stale_sessions(&restored, cx);
+                self.store = restored.clone();
+                self.persisted_store = restored;
+                if let Some(active_key) = self.project_key.clone()
+                    && self
+                        .store
+                        .project(&active_key)
+                        .is_none_or(|p| p.servers.is_empty())
+                {
+                    let draft = if was_unsaved_empty {
+                        prev_draft.unwrap_or_else(|| new_mcp_server(None))
+                    } else {
+                        new_mcp_server(None)
+                    };
+                    self.store.project_mut(&active_key).add(draft);
+                }
+                self.synced_server = None;
+                self.row_inputs.clear();
+                self.row_subscriptions.clear();
+                self.row_editor_meta.clear();
+                Err(error)
+            }
         }
     }
 
@@ -403,7 +600,7 @@ impl McpPanel {
         self.store
             .project_mut(&project_key)
             .change(&server_id, edit);
-        self.persist();
+        let _ = self.persist(cx);
         cx.notify();
     }
 
@@ -445,6 +642,21 @@ impl McpPanel {
         .detach();
     }
 
+    pub(crate) fn row_value_fingerprint(name: &str, value: &str) -> u128 {
+        let mut h: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        for part in [name.as_bytes(), value.as_bytes()] {
+            for &b in &(part.len() as u64).to_le_bytes() {
+                h ^= u128::from(b);
+                h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+            }
+            for &b in part {
+                h ^= u128::from(b);
+                h = h.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+            }
+        }
+        h
+    }
+
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(server) = self.selected_server().cloned() else {
             return;
@@ -478,19 +690,64 @@ impl McpPanel {
             s.set_placeholder(cwd_placeholder, window, cx);
             s.set_value(server.cwd.clone(), window, cx);
         });
-        self.row_inputs.clear();
-        self.row_subscriptions.clear();
+        let project_key = self.project_key.clone().unwrap_or_default();
+        let expected_rows: HashMap<&str, (String, String, bool, u128)> = server
+            .headers
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_str(),
+                    (
+                        project_key.clone(),
+                        server.id.clone(),
+                        false,
+                        Self::row_value_fingerprint(&r.name, &r.value),
+                    ),
+                )
+            })
+            .chain(server.env.iter().map(|r| {
+                (
+                    r.id.as_str(),
+                    (
+                        project_key.clone(),
+                        server.id.clone(),
+                        true,
+                        Self::row_value_fingerprint(&r.name, &r.value),
+                    ),
+                )
+            }))
+            .collect();
+        self.row_editor_meta
+            .retain(|id, meta| expected_rows.get(id.as_str()) == Some(meta));
+        self.row_inputs
+            .retain(|id, _| self.row_editor_meta.contains_key(id));
+        self.row_subscriptions
+            .retain(|id, _| self.row_editor_meta.contains_key(id));
         self.syncing_inputs = false;
     }
 
     fn handle_event(&mut self, event: &McpEvent, cx: &mut Context<'_, Self>) {
+        if matches!(event.kind, conn_mcp_client::McpEventKind::Closed)
+            && self.mcp.is_active(&event.session_id)
+        {
+            return;
+        }
         let Some(session) = self.sessions.get_mut(&event.session_id) else {
             return;
         };
+        let was_connecting = session.status == McpStatus::Connecting;
         let max_y = f32::from(self.log_scroll.max_offset().y);
         let current_y = -f32::from(self.log_scroll.offset().y);
         let at_bottom = max_y <= 0.0 || (max_y - current_y) < 24.0;
         let changed = session.receive_event(event);
+        let ended =
+            session.status != McpStatus::Connected && session.status != McpStatus::Connecting;
+        if ended {
+            if !was_connecting {
+                self.active_connect_serials.remove(&event.session_id);
+            }
+            self.live_servers.remove(&event.session_id);
+        }
         if at_bottom {
             self.log_scroll.scroll_to_bottom();
         }
@@ -523,6 +780,20 @@ impl McpPanel {
                 return;
             }
         };
+        self.connect_serial = self.connect_serial.wrapping_add(1);
+        let attempt = self.connect_serial;
+        self.active_connect_serials
+            .insert(session_key.clone(), attempt);
+        if let Some(project_key) = self.project_key.clone() {
+            self.live_servers.insert(
+                session_key.clone(),
+                (
+                    project_key,
+                    server.id.clone(),
+                    effective_server_fingerprint(&desktop_server),
+                ),
+            );
+        }
         let session = self.sessions.entry(session_key.clone()).or_default();
         session.begin_connect();
         cx.notify();
@@ -546,6 +817,9 @@ impl McpPanel {
                 },
             };
             let _ = this.update(cx, |panel, cx| {
+                if panel.active_connect_serials.get(&session_key).copied() != Some(attempt) {
+                    return;
+                }
                 let connected = panel
                     .sessions
                     .entry(session_key.clone())
@@ -553,6 +827,9 @@ impl McpPanel {
                     .finish_connect(response);
                 if connected {
                     panel.load_lists(session_key, McpListKind::ALL.to_vec(), cx);
+                } else {
+                    panel.active_connect_serials.remove(&session_key);
+                    panel.live_servers.remove(&session_key);
                 }
                 cx.notify();
             });
@@ -561,13 +838,12 @@ impl McpPanel {
     }
 
     fn disconnect_session(&mut self, session_key: String, cx: &mut Context<'_, Self>) {
+        self.active_connect_serials.remove(&session_key);
+        self.live_servers.remove(&session_key);
         if let Some(session) = self.sessions.get_mut(&session_key) {
             session.disconnect();
         }
         cx.notify();
-        if !self.mcp.has_sessions() {
-            return;
-        }
         let mcp = self.mcp.clone();
         conn_ui::RT.spawn(async move {
             mcp.disconnect(&session_key).await;
@@ -580,6 +856,7 @@ impl McpPanel {
         kinds: Vec<McpListKind>,
         cx: &mut Context<'_, Self>,
     ) {
+        let attempt = self.active_connect_serials.get(&session_key).copied();
         let to_load = self
             .sessions
             .get(&session_key)
@@ -614,6 +891,9 @@ impl McpPanel {
                         ),
                     };
                     let _ = this.update(cx, |panel, cx| {
+                        if panel.active_connect_serials.get(&sk_done).copied() != attempt {
+                            return;
+                        }
                         panel
                             .sessions
                             .entry(sk_done)
@@ -644,6 +924,9 @@ impl McpPanel {
                         Err(error) => McpResponse::failed(error.to_string(), 0.0),
                     };
                     let _ = this.update(cx, |panel, cx| {
+                        if panel.active_connect_serials.get(&sk_done).copied() != attempt {
+                            return;
+                        }
                         panel
                             .sessions
                             .entry(sk_done)
@@ -664,6 +947,7 @@ impl McpPanel {
         spec: conn_contract::AgentPanelMcpServer,
         cx: &mut Context<'_, Self>,
     ) -> tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpResult, String>> {
+        self.refresh_saved_edits(cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let project_key = self
             .project_key
@@ -698,10 +982,14 @@ impl McpPanel {
         let project = self.store.project_mut(&project_key);
         project.add(draft.clone());
         project.select(&draft.id);
-        self.persist();
+        if let Err(error) = self.persist(cx) {
+            let _ = tx.send(Err(error));
+            return rx;
+        }
         self.synced_server = None;
         self.tab = PanelTab::Tools;
 
+        self.refresh_saved_edits(cx);
         let session_key = mcp_session_key(&project_key, &draft.id);
         let desktop_server = match to_desktop_mcp_server(&draft, self.workspace_root.as_deref()) {
             Ok(server) => server,
@@ -713,6 +1001,18 @@ impl McpPanel {
             }
         };
 
+        self.connect_serial = self.connect_serial.wrapping_add(1);
+        let attempt = self.connect_serial;
+        self.active_connect_serials
+            .insert(session_key.clone(), attempt);
+        self.live_servers.insert(
+            session_key.clone(),
+            (
+                project_key.clone(),
+                draft.id.clone(),
+                effective_server_fingerprint(&desktop_server),
+            ),
+        );
         self.sessions
             .entry(session_key.clone())
             .or_default()
@@ -770,6 +1070,11 @@ impl McpPanel {
                     let connect_err = connect_res.error.clone();
                     let mut result = Err("MCP panel closed.".to_owned());
                     let _ = this.update(cx, |panel, cx| {
+                        if panel.active_connect_serials.get(&session_key).copied() != Some(attempt)
+                        {
+                            result = Err("MCP connection was replaced or disconnected.".to_owned());
+                            return;
+                        }
                         let session = panel.sessions.entry(session_key.clone()).or_default();
                         let ok = session.finish_connect(connect_res);
                         if ok {
@@ -805,6 +1110,8 @@ impl McpPanel {
                                     .map(|n| conn_contract::support::JsNumber(n as f64)),
                             });
                         } else {
+                            panel.active_connect_serials.remove(&session_key);
+                            panel.live_servers.remove(&session_key);
                             result = Err(connect_err
                                 .unwrap_or_else(|| "Could not connect to MCP server.".to_owned()));
                         }
@@ -827,6 +1134,7 @@ impl McpPanel {
         cx: &mut Context<'_, Self>,
     ) -> tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpCallResult, String>>
     {
+        self.refresh_saved_edits(cx);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let project_key = self
             .project_key
@@ -844,10 +1152,14 @@ impl McpPanel {
         };
 
         self.store.project_mut(&project_key).select(&draft.id);
-        self.persist();
+        if let Err(error) = self.persist(cx) {
+            let _ = tx.send(Err(error));
+            return rx;
+        }
         self.synced_server = None;
         self.tab = PanelTab::Tools;
 
+        self.refresh_saved_edits(cx);
         let session_key = mcp_session_key(&project_key, &draft.id);
         let needs_connect = self
             .sessions
@@ -866,6 +1178,28 @@ impl McpPanel {
             None
         };
 
+        let attempt = if let Some(ref server) = desktop_server {
+            self.connect_serial = self.connect_serial.wrapping_add(1);
+            let serial = self.connect_serial;
+            self.active_connect_serials
+                .insert(session_key.clone(), serial);
+            self.live_servers.insert(
+                session_key.clone(),
+                (
+                    project_key.clone(),
+                    draft.id.clone(),
+                    effective_server_fingerprint(server),
+                ),
+            );
+            self.sessions
+                .entry(session_key.clone())
+                .or_default()
+                .begin_connect();
+            Some(serial)
+        } else {
+            self.active_connect_serials.get(&session_key).copied()
+        };
+
         let mcp = self.mcp.clone();
         let sk = session_key;
         let tool_name = call.tool;
@@ -875,14 +1209,17 @@ impl McpPanel {
         cx.spawn(async move |this, cx| {
             // Connect & list tools first if disconnected.
             if let Some(server) = desktop_server {
-                let _ = this.update(cx, |panel, cx| {
-                    panel
-                        .sessions
-                        .entry(sk.clone())
-                        .or_default()
-                        .begin_connect();
-                    cx.notify();
-                });
+                let still_active = this
+                    .update(cx, |panel, _| {
+                        panel.active_connect_serials.get(&sk).copied() == attempt
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    let _ = tx.send(Err(
+                        "MCP connection was replaced or disconnected.".to_owned()
+                    ));
+                    return;
+                }
                 let mcp_c = mcp.clone();
                 let sk_c = sk.clone();
                 let conn_out = conn_ui::RT
@@ -911,10 +1248,18 @@ impl McpPanel {
                         let err = res.error.clone();
                         let mut ok_flag = false;
                         let _ = this.update(cx, |panel, cx| {
+                            if panel.active_connect_serials.get(&sk).copied() != attempt {
+                                return;
+                            }
                             let session = panel.sessions.entry(sk.clone()).or_default();
                             ok_flag = session.finish_connect(res);
-                            if ok_flag && let Some(t) = tools {
-                                session.apply_list(McpListKind::Tools, &t);
+                            if ok_flag {
+                                if let Some(t) = tools {
+                                    session.apply_list(McpListKind::Tools, &t);
+                                }
+                            } else {
+                                panel.active_connect_serials.remove(&sk);
+                                panel.live_servers.remove(&sk);
                             }
                             cx.notify();
                         });
@@ -935,6 +1280,9 @@ impl McpPanel {
             // Prepare the Playground form + validate tool name.
             let args_map: serde_json::Map<String, Value> = arguments.into_iter().collect();
             let prepared = this.update(cx, |panel, cx| {
+                if panel.active_connect_serials.get(&sk).copied() != attempt {
+                    return Err("MCP connection was replaced or disconnected.".to_owned());
+                }
                 let session = panel.sessions.entry(sk.clone()).or_default();
                 let prep = conn_mcp_client::store::prepare_agent_tool_call(
                     &draft, session, &tool_name, &args_map,
@@ -984,6 +1332,9 @@ impl McpPanel {
                 duration_ms: conn_contract::support::JsNumber(duration_ms),
             });
             let _ = this.update(cx, |panel, cx| {
+                if panel.active_connect_serials.get(&sk).copied() != attempt {
+                    return;
+                }
                 panel
                     .sessions
                     .entry(sk)
@@ -1005,6 +1356,18 @@ impl McpPanel {
         params: Value,
         cx: &mut Context<'_, Self>,
     ) {
+        self.refresh_saved_edits(cx);
+        let committed = self.persisted_store.clone();
+        self.retire_stale_sessions(&committed, cx);
+        if self
+            .sessions
+            .get(&session_key)
+            .is_none_or(|s| s.status != McpStatus::Connected)
+        {
+            cx.notify();
+            return;
+        }
+        let attempt = self.active_connect_serials.get(&session_key).copied();
         self.sessions
             .entry(session_key.clone())
             .or_default()
@@ -1027,6 +1390,9 @@ impl McpPanel {
                 Err(error) => McpResponse::failed(error.to_string(), 0.0),
             };
             let _ = this.update(cx, |panel, cx| {
+                if panel.active_connect_serials.get(&session_key).copied() != attempt {
+                    return;
+                }
                 panel
                     .sessions
                     .entry(session_key)
@@ -1239,7 +1605,7 @@ impl McpPanel {
                         entity.update(cx, |panel, cx| {
                             if let Some(key) = panel.project_key.clone() {
                                 panel.store.project_mut(&key).select(&id);
-                                panel.persist();
+                                let _ = panel.persist(cx);
                             }
                             panel.synced_server = None;
                             panel.menu = None;
@@ -1273,7 +1639,7 @@ impl McpPanel {
                         entity.update(cx, |panel, cx| {
                             if let Some(key) = panel.project_key.clone() {
                                 panel.store.project_mut(&key).add(draft);
-                                panel.persist();
+                                let _ = panel.persist(cx);
                             }
                             panel.synced_server = None;
                             panel.menu = None;
@@ -1300,7 +1666,7 @@ impl McpPanel {
                     entity.update(cx, |panel, cx| {
                         if let Some(key) = panel.project_key.clone() {
                             panel.store.project_mut(&key).add(new_mcp_server(None));
-                            panel.persist();
+                            let _ = panel.persist(cx);
                         }
                         panel.synced_server = None;
                         panel.menu = None;
@@ -1327,7 +1693,7 @@ impl McpPanel {
                             panel.selected_server().map(duplicate_server),
                         ) {
                             panel.store.project_mut(&key).add(copy);
-                            panel.persist();
+                            let _ = panel.persist(cx);
                         }
                         panel.synced_server = None;
                         panel.menu = None;
@@ -1352,10 +1718,17 @@ impl McpPanel {
                         panel.selected_server().map(|s| s.id.clone()),
                     ) {
                         let sk = mcp_session_key(&key, &id);
-                        panel.disconnect_session(sk, cx);
                         panel.store.project_mut(&key).remove(&id);
-                        panel.ensure_project_server(&key);
-                        panel.persist();
+                        if panel
+                            .store
+                            .project(&key)
+                            .is_none_or(|p| p.servers.is_empty())
+                        {
+                            panel.store.project_mut(&key).add(new_mcp_server(None));
+                        }
+                        if panel.persist(cx).is_ok() {
+                            panel.disconnect_session(sk, cx);
+                        }
                     }
                     panel.synced_server = None;
                     panel.menu = None;
@@ -1401,6 +1774,7 @@ impl McpPanel {
 
 impl Render for McpPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.refresh_saved_edits(cx);
         self.free_retired_images(cx);
         self.sync_inputs(window, cx);
         let Some(server) = self.selected_server().cloned() else {
@@ -1594,6 +1968,9 @@ impl Render for McpPanel {
             )
             .child(toolbar);
 
+        if let Some(error) = &self.store_error {
+            root = root.child(chrome::warning_notice(&self.tokens, error.clone()));
+        }
         if let Some(error) = &session.error {
             root = root.child(chrome::warning_notice(&self.tokens, error.clone()));
         }

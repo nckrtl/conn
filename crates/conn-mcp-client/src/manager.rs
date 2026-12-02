@@ -89,6 +89,7 @@ impl Session {
 #[derive(Debug)]
 struct Inner {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    opening: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>>,
     events: mpsc::Sender<McpEvent>,
     options: McpOptions,
     next_serial: AtomicU64,
@@ -97,6 +98,56 @@ struct Inner {
 impl Inner {
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn opening(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace_opening(
+        &self,
+        session_id: &str,
+        serial: u64,
+    ) -> (tokio::sync::oneshot::Receiver<()>, Option<Arc<Session>>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut sessions = self.sessions();
+        let mut opening = self.opening();
+        if let Some((_, prev_tx)) = opening.insert(session_id.to_owned(), (serial, tx)) {
+            let _ = prev_tx.send(());
+        }
+        let prev_session = sessions.remove(session_id);
+        (rx, prev_session)
+    }
+
+    fn finish_opening_and_insert(
+        &self,
+        session_id: &str,
+        serial: u64,
+        session: Arc<Session>,
+    ) -> bool {
+        let mut sessions = self.sessions();
+        let mut opening = self.opening();
+        let still_current = opening
+            .get(session_id)
+            .is_some_and(|(active_serial, _)| *active_serial == serial);
+        if !still_current {
+            return false;
+        }
+        opening.remove(session_id);
+        sessions.insert(session_id.to_owned(), session);
+        true
+    }
+
+    fn clear_opening_if(&self, session_id: &str, serial: u64) {
+        let mut opening = self.opening();
+        if opening
+            .get(session_id)
+            .is_some_and(|(active_serial, _)| *active_serial == serial)
+        {
+            opening.remove(session_id);
+        }
     }
 
     /// Removes the session if it is still the one with `serial`.
@@ -144,6 +195,7 @@ impl McpSessions {
         let (events, receiver) = mpsc::channel(options.event_capacity.max(1));
         let inner = Arc::new(Inner {
             sessions: Mutex::new(HashMap::new()),
+            opening: Mutex::new(HashMap::new()),
             events,
             options,
             next_serial: AtomicU64::new(1),
@@ -156,23 +208,43 @@ impl McpSessions {
         self.inner.sessions().contains_key(session_id)
     }
 
-    /// True while any session is live.
+    /// True while `session_id` has a live session or an in-flight opening connection.
+    pub fn is_active(&self, session_id: &str) -> bool {
+        self.inner.sessions().contains_key(session_id)
+            || self.inner.opening().contains_key(session_id)
+    }
+
+    /// True while any session is live or opening.
     pub fn has_sessions(&self) -> bool {
-        !self.inner.sessions().is_empty()
+        !self.inner.sessions().is_empty() || !self.inner.opening().is_empty()
     }
 
     /// Connects `request.server` under `request.session_id`, replacing a session with that id.
     /// Never fails: the response carries `error` or `info`.
     pub async fn connect(&self, request: McpConnectRequest) -> McpConnectResponse {
         let started = Instant::now();
-        self.disconnect(&request.session_id).await;
         let serial = self.inner.next_serial.fetch_add(1, Ordering::SeqCst);
+        let (mut cancel_rx, prev_session) = self.inner.replace_opening(&request.session_id, serial);
+        if let Some(prev) = prev_session {
+            prev.shutdown().await;
+        }
+        if cancel_rx.try_recv().is_ok() {
+            self.inner.clear_opening_if(&request.session_id, serial);
+            return McpConnectResponse {
+                error: Some(CONNECTION_CLOSED.to_owned()),
+                info: None,
+                duration_ms: elapsed_ms(started),
+            };
+        }
         let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let outcome = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            self.open(&request, serial, Arc::clone(&stderr_tail)),
-        )
+        let outcome = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            tokio::select! {
+                Ok(()) = &mut cancel_rx => Err(CONNECTION_CLOSED.to_owned()),
+                res = self.open(&request, serial, Arc::clone(&stderr_tail)) => res,
+            }
+        })
         .await;
+        self.inner.clear_opening_if(&request.session_id, serial);
         let message = match outcome {
             Ok(Ok(info)) => {
                 return McpConnectResponse {
@@ -273,9 +345,13 @@ impl McpSessions {
             rpc: Arc::clone(&rpc),
             stderr_tail,
         });
-        self.inner
-            .sessions()
-            .insert(request.session_id.clone(), session);
+        if !self
+            .inner
+            .finish_opening_and_insert(&request.session_id, serial, Arc::clone(&session))
+        {
+            session.shutdown().await;
+            return Err(CONNECTION_CLOSED.to_owned());
+        }
         let inner: Weak<Inner> = Arc::downgrade(&self.inner);
         let session_id = request.session_id.clone();
         tokio::spawn(dispatch(Arc::downgrade(&rpc), inbound_rx, move || {
@@ -307,7 +383,14 @@ impl McpSessions {
 
     /// Ends the session and stops its server. Unknown ids are ignored.
     pub async fn disconnect(&self, session_id: &str) {
-        let session = self.inner.sessions().remove(session_id);
+        let session = {
+            let mut sessions = self.inner.sessions();
+            let mut opening = self.inner.opening();
+            if let Some((_, tx)) = opening.remove(session_id) {
+                let _ = tx.send(());
+            }
+            sessions.remove(session_id)
+        };
         if let Some(session) = session {
             session.shutdown().await;
         }
@@ -315,7 +398,14 @@ impl McpSessions {
 
     /// Ends every session, as Conn does when its window closes or reloads.
     pub async fn disconnect_all(&self) {
-        let sessions: Vec<Arc<Session>> = self.inner.sessions().drain().map(|(_, s)| s).collect();
+        let sessions: Vec<Arc<Session>> = {
+            let mut sessions = self.inner.sessions();
+            let mut opening = self.inner.opening();
+            for (_, (_, tx)) in opening.drain() {
+                let _ = tx.send(());
+            }
+            sessions.drain().map(|(_, s)| s).collect()
+        };
         for session in sessions {
             session.shutdown().await;
         }
@@ -511,5 +601,27 @@ mod tests {
             .await;
         assert_eq!(response.error.as_deref(), Some(NOT_CONNECTED), "error");
         assert_eq!(response.duration_ms, 0.0, "duration");
+    }
+
+    #[tokio::test]
+    async fn is_active_tracks_opening_and_disconnect() {
+        let (sessions, _events) = McpSessions::new();
+        assert!(!sessions.is_active("row-1"));
+        assert!(!sessions.is_connected("row-1"));
+
+        let (_rx, prev) = sessions.inner.replace_opening("row-1", 1);
+        assert!(prev.is_none());
+        assert!(
+            sessions.is_active("row-1"),
+            "opening replacement is active before transport registration"
+        );
+        assert!(
+            !sessions.is_connected("row-1"),
+            "opening replacement is not yet registered in sessions"
+        );
+
+        sessions.disconnect("row-1").await;
+        assert!(!sessions.is_active("row-1"));
+        assert!(!sessions.is_connected("row-1"));
     }
 }

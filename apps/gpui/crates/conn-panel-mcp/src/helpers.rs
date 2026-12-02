@@ -5,7 +5,7 @@ use std::path::Path;
 
 use conn_mcp_client::McpCapabilities;
 use conn_mcp_client::servers::{
-    McpField, McpFieldType, McpRow, McpServerDraft, McpTransport, new_row_id, servers_from_mcp_json,
+    McpField, McpFieldType, McpServerDraft, McpTransport, project_mcp_servers,
 };
 use conn_mcp_client::store::{
     McpLogEntry, McpPrompt, McpResource, McpResourceTemplate, McpSession, McpStatus, RpcId,
@@ -150,43 +150,14 @@ pub(super) fn field_type_label(field_type: McpFieldType) -> &'static str {
     }
 }
 
-/// Copies a server draft with fresh ids and `" copy"` appended to non-empty names.
-pub(super) fn duplicate_server(server: &McpServerDraft) -> McpServerDraft {
-    let dup_rows = |rows: &[McpRow]| -> Vec<McpRow> {
-        rows.iter()
-            .map(|row| McpRow {
-                id: new_row_id(),
-                name: row.name.clone(),
-                value: row.value.clone(),
-                enabled: row.enabled,
-            })
-            .collect()
-    };
-    McpServerDraft {
-        id: new_row_id(),
-        name: if server.name.is_empty() {
-            String::new()
-        } else {
-            format!("{} copy", server.name)
-        },
-        transport: server.transport,
-        command_line: server.command_line.clone(),
-        url: server.url.clone(),
-        headers: dup_rows(&server.headers),
-        env: dup_rows(&server.env),
-        cwd: server.cwd.clone(),
-    }
-}
+pub(super) use conn_mcp_client::servers::duplicate_server;
 
 /// Reads `<workspace_root>/.mcp.json` when present and parses its server drafts.
 pub(super) fn load_project_mcp_json(workspace_root: Option<&str>) -> Vec<McpServerDraft> {
     let Some(root) = workspace_root.filter(|r| !r.is_empty()) else {
         return Vec::new();
     };
-    let path = Path::new(root).join(".mcp.json");
-    std::fs::read_to_string(path)
-        .map(|contents| servers_from_mcp_json(&contents))
-        .unwrap_or_default()
+    project_mcp_servers(Path::new(root))
 }
 
 /// One row of the catalog item list (`McpCatalogViews.tsx` `ListItem`).
@@ -458,6 +429,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use conn_mcp_client::servers::McpRow;
 
     #[test]
     fn visible_tabs_respect_connection_and_capabilities() {

@@ -778,6 +778,7 @@ async fn start_managed(
         gateway.clone(),
         tls,
         provision.generation,
+        provision.credential.clone(),
     ));
     let listener = match tokio::net::TcpListener::bind(provision.listen).await {
         Ok(listener) => listener,

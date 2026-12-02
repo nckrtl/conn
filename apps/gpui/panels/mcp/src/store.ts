@@ -1694,16 +1694,17 @@ export const createMcpPanelStore = () =>
 
       async assignLegacy(rawArgs) {
         const args = rawArgs ?? {};
-        if (!isRecord(args) || Object.keys(args).some(key => key !== "confirm") ||
-            (args.confirm !== undefined && typeof args.confirm !== "boolean")) {
-          throw new Error("assign_legacy_servers accepts only an optional boolean confirm.");
+        if (!isRecord(args) || Object.keys(args).some(key => key !== "confirm" && key !== "source") ||
+            (args.confirm !== undefined && typeof args.confirm !== "boolean") ||
+            (args.source !== undefined && args.source !== "project" && args.source !== "default")) {
+          throw new Error('assign_legacy_servers accepts an optional boolean confirm and source "project" or "default".');
         }
         const epoch = ownerEpoch;
         const r = await whenReady();
         const owner = get().context?.ownerKey;
         if (epoch !== ownerEpoch || !owner) throw movedOwner("assign_legacy_servers");
         if (!r.host.assignLegacy) throw new Error("Legacy assignment is unavailable on this host.");
-        const reply = await r.host.assignLegacy(r.projectKey, owner, args.confirm === true);
+        const reply = await r.host.assignLegacy(r.projectKey, owner, args.confirm === true, args.source);
         if (args.confirm && epoch === ownerEpoch) await get().loadServers();
         return reply.value;
       },

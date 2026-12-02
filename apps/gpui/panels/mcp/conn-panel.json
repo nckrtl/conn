@@ -51,10 +51,13 @@
     },
     {
       "name": "assign_legacy_servers",
-      "description": "Preview the number of unassigned legacy servers and their destination in this thread. Call again with confirm=true to move them to this environment and project.",
+      "description": "Preview the number of unassigned legacy servers and their destination in this thread. Use source=default to recover scratch/General servers saved before the upgrade; otherwise source=project checks the old project bucket. Call again with the same source and confirm=true to move them to this environment and project. Servers owned by another environment cannot be assigned.",
       "inputSchema": {
         "type": "object",
-        "properties": { "confirm": { "type": "boolean" } },
+        "properties": {
+          "confirm": { "type": "boolean" },
+          "source": { "type": "string", "enum": ["project", "default"] }
+        },
         "additionalProperties": false
       }
     }

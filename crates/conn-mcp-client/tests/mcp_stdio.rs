@@ -2447,6 +2447,302 @@ mod web_bridge {
     }
 
     #[tokio::test]
+    async fn upgrade_recovers_default_servers_only_after_explicit_scoped_assignment() {
+        let mut access = all();
+        access.insert("mcp.configure".into());
+        for env in ["local", "linked"] {
+            let dir = tempfile_dir(&format!("upgrade-default-{env}"));
+            let path = dir.join("mcp.json");
+            let raw = "project:scratch";
+            let scoped = format!("{env}:{raw}");
+            let owner = format!("{env}:general-thread");
+            let mut saved = McpServerStore::default();
+            let mut server = stdio("old-id", "Before upgrade", "old-command");
+            server.env.push(conn_mcp_client::servers::McpRow::new(
+                "TOKEN",
+                "private-value",
+            ));
+            saved.project_mut("default").add(server);
+            let original = saved.project("default").unwrap().clone();
+            saved.write_to_file(&path).unwrap();
+            let original_bytes = std::fs::read(&path).unwrap();
+            let (sessions, _events) = super::sessions();
+            let bridge = McpBridge::new(sessions, Arc::new(McpServerStore::default))
+                .with_config_file(path.clone());
+            bridge.set_config_context(&owner, Some(&scoped), None);
+            let assign = |source: &str, confirm: bool| {
+                serde_json::from_value(json!({
+                    "action": "assignLegacyServers", "ownerKey": owner,
+                    "projectKey": scoped, "source": source, "confirm": confirm
+                }))
+                .unwrap()
+            };
+            let list = || McpBridgeAction::Servers {
+                project_key: scoped.clone(),
+            };
+            assert_eq!(
+                bridge.dispatch(list(), &access).await.result["servers"],
+                json!([])
+            );
+            assert!(
+                bridge
+                    .dispatch(assign("default", true), &access)
+                    .await
+                    .error
+                    .is_some()
+            );
+            assert_eq!(
+                bridge
+                    .dispatch(assign("project", false), &access)
+                    .await
+                    .result["count"],
+                0
+            );
+            let preview = bridge.dispatch(assign("default", false), &access).await;
+            assert_eq!(preview.error, None);
+            assert_eq!(
+                preview.result,
+                json!({
+                    "count": 1, "environment": env, "project": raw,
+                    "source": "default", "assigned": false
+                })
+            );
+            let hint = saved.agent_call_server(&scoped, None).unwrap_err();
+            assert!(hint.contains("source=default"), "{hint}");
+            assert!(!hint.contains("Before upgrade") && !hint.contains("private-value"));
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original_bytes,
+                "preview must not migrate"
+            );
+            assert_eq!(
+                bridge.dispatch(list(), &access).await.result["servers"],
+                json!([])
+            );
+            assert!(
+                bridge
+                    .dispatch(assign("project", true), &access)
+                    .await
+                    .error
+                    .is_some(),
+                "source must match preview"
+            );
+            assert_eq!(
+                bridge
+                    .dispatch(assign("default", false), &access)
+                    .await
+                    .result["count"],
+                1
+            );
+            assert_eq!(
+                bridge
+                    .dispatch(assign("default", true), &access)
+                    .await
+                    .result["assigned"],
+                true
+            );
+            let after = McpServerStore::load_from_file(&path).unwrap();
+            assert!(after.project("default").is_none());
+            assert_eq!(
+                after.project(&scoped),
+                Some(&original),
+                "IDs, selection and secrets survive"
+            );
+            assert_eq!(
+                bridge.dispatch(list(), &access).await.result["servers"][0]["id"],
+                "old-id"
+            );
+            assert_eq!(
+                after
+                    .agent_call_server(&scoped, Some("Before upgrade"))
+                    .unwrap()
+                    .id,
+                "old-id"
+            );
+
+            // A fresh bridge sees the persisted move, but another environment cannot inherit it.
+            let (sessions, _events) = super::sessions();
+            let restarted = McpBridge::new(sessions, Arc::new(McpServerStore::default))
+                .with_config_file(path.clone());
+            restarted.set_config_context(&owner, Some(&scoped), None);
+            assert_eq!(
+                restarted.dispatch(list(), &access).await.result["servers"][0]["id"],
+                "old-id"
+            );
+            let other = format!("other:{raw}");
+            restarted.set_config_context("other:thread", Some(&other), None);
+            assert_eq!(
+                restarted
+                    .dispatch(
+                        McpBridgeAction::Servers {
+                            project_key: other.clone()
+                        },
+                        &access
+                    )
+                    .await
+                    .result["servers"],
+                json!([])
+            );
+            let other_assign = serde_json::from_value(json!({
+                "action": "assignLegacyServers", "ownerKey": "other:thread",
+                "projectKey": other, "source": "default"
+            }))
+            .unwrap();
+            assert_eq!(
+                restarted.dispatch(other_assign, &access).await.result["count"],
+                0
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn default_assignment_rechecks_environment_ownership_and_destination() {
+        let mut access = all();
+        access.insert("mcp.configure".into());
+        let dir = tempfile_dir("default-assignment-guards");
+        let path = dir.join("mcp.json");
+        let mut saved = McpServerStore::default();
+        saved
+            .project_mut("default")
+            .add(stdio("old-id", "Old server", "old"));
+        saved.project_mut("default").owner_environment = Some("local".into());
+        saved
+            .project_mut("scratch")
+            .add(stdio("raw-id", "Project server", "raw"));
+        saved.write_to_file(&path).unwrap();
+        let (sessions, _events) = super::sessions();
+        let bridge = McpBridge::new(sessions, Arc::new(McpServerStore::default))
+            .with_config_file(path.clone());
+        let assign = |env: &str, confirm: bool| {
+            serde_json::from_value(json!({
+                "action": "assignLegacyServers", "ownerKey": format!("{env}:thread"),
+                "projectKey": format!("{env}:scratch"), "source": "default", "confirm": confirm
+            }))
+            .unwrap()
+        };
+        bridge.set_config_context("local:thread", Some("local:scratch"), None);
+        let project_preview = serde_json::from_value(json!({
+            "action": "assignLegacyServers", "ownerKey": "local:thread",
+            "projectKey": "local:scratch", "source": "project"
+        }))
+        .unwrap();
+        assert_eq!(
+            bridge.dispatch(project_preview, &access).await.result["count"],
+            1
+        );
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            bridge
+                .dispatch(assign("local", true), &access)
+                .await
+                .error
+                .unwrap()
+                .contains("same assignment source")
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "project preview cannot authorize default recovery"
+        );
+        bridge.set_config_context("linked:thread", Some("linked:scratch"), None);
+        assert_eq!(
+            bridge
+                .dispatch(assign("linked", false), &access)
+                .await
+                .result["count"],
+            0
+        );
+        assert!(
+            bridge
+                .dispatch(assign("linked", true), &access)
+                .await
+                .error
+                .is_some()
+        );
+        assert!(
+            saved
+                .legacy_assignment_hint("linked:other-scratch")
+                .is_none()
+        );
+        assert!(
+            bridge
+                .dispatch(assign("local", false), &access)
+                .await
+                .error
+                .is_some(),
+            "cannot forge owner"
+        );
+        bridge.set_config_context("local:thread", Some("local:scratch"), None);
+        assert_eq!(
+            bridge
+                .dispatch(assign("local", false), &access)
+                .await
+                .result["count"],
+            1
+        );
+        bridge.set_config_context("linked:thread", Some("linked:scratch"), None);
+        bridge.set_config_context("local:thread", Some("local:scratch"), None);
+        assert!(
+            bridge
+                .dispatch(assign("local", true), &access)
+                .await
+                .error
+                .is_some(),
+            "rebinding revokes preview"
+        );
+        assert_eq!(
+            bridge
+                .dispatch(assign("local", false), &access)
+                .await
+                .result["count"],
+            1
+        );
+        // Another writer assigns ownership after preview; the atomic move must refuse it.
+        saved.project_mut("default").owner_environment = Some("linked".into());
+        saved.write_to_file(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let reply = bridge.dispatch(assign("local", true), &access).await;
+        assert!(reply.error.unwrap().contains("different environment"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        saved.project_mut("default").owner_environment = Some("local".into());
+        saved.write_to_file(&path).unwrap();
+        assert_eq!(
+            bridge
+                .dispatch(assign("local", false), &access)
+                .await
+                .result["count"],
+            1
+        );
+        saved
+            .project_mut("local:scratch")
+            .add(stdio("new-id", "New server", "new"));
+        saved.write_to_file(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            bridge
+                .dispatch(assign("local", true), &access)
+                .await
+                .error
+                .unwrap()
+                .contains("already has")
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "never overwrite destination"
+        );
+        assert_eq!(
+            bridge
+                .dispatch(assign("local", false), &access)
+                .await
+                .result["count"],
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn malformed_store_file_fails_without_tearing_down_live_session() {
         let dir = tempfile_dir("malformed-store");
         let path = dir.join("mcp.json");

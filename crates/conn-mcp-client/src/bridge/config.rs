@@ -1,6 +1,6 @@
 //! Scoped configuration of the native MCP server store by the bundled panel.
 
-use super::{DEFAULT_PROJECT_KEY, McpBridge, McpBridgeReply};
+use super::{DEFAULT_PROJECT_KEY, LegacyAssignmentSource, McpBridge, McpBridgeReply};
 use crate::servers::{
     McpRow, McpServerDraft, McpTransport, duplicate_server, new_mcp_server, project_mcp_servers,
 };
@@ -213,7 +213,7 @@ impl Change {
 
 #[derive(Debug)]
 struct Route {
-    assignment_previewed: bool,
+    assignment_previewed: Option<LegacyAssignmentSource>,
     owner: Arc<str>,
     project: String,
     root: Option<PathBuf>,
@@ -328,7 +328,7 @@ impl McpBridge {
             route.root = root.map(Path::to_owned);
         } else {
             *bound = Some(Route {
-                assignment_previewed: false,
+                assignment_previewed: None,
                 owner: owner.into(),
                 project: project.into(),
                 root: root.map(Path::to_owned),
@@ -336,7 +336,12 @@ impl McpBridge {
         }
     }
 
-    pub(super) fn assign_legacy(&self, scope: ConfigScope, confirm: bool) -> Result<Value, String> {
+    pub(super) fn assign_legacy(
+        &self,
+        scope: ConfigScope,
+        source: LegacyAssignmentSource,
+        confirm: bool,
+    ) -> Result<Value, String> {
         let mut bound = self
             .editor
             .route
@@ -358,28 +363,36 @@ impl McpBridge {
                         .is_some_and(|(owner_env, _)| owner_env == *env)
             })
             .ok_or("No environment-scoped project is bound.")?;
+        // The old General bucket has no reliable project/environment identity. Only an explicit
+        // source selection and confirmation may move it; never use it as a catalog fallback.
+        let legacy_key = match source {
+            LegacyAssignmentSource::Project => raw,
+            LegacyAssignmentSource::Default => DEFAULT_PROJECT_KEY,
+        };
         let path = self
             .editor
             .path
             .as_deref()
             .ok_or("Saved-server store unavailable.")?;
         if confirm {
-            if !std::mem::take(&mut route.assignment_previewed) {
-                return Err("Preview the assignment before confirming.".into());
+            if route.assignment_previewed.take() != Some(source) {
+                return Err("Preview the same assignment source before confirming.".into());
             }
             McpServerStore::transact_file(path, &route.project, |store, key| {
                 store
-                    .assign_legacy_project(env, raw, key)?
+                    .assign_legacy_project(env, legacy_key, key)?
                     .then_some(())
                     .ok_or_else(|| "No legacy servers available.".into())
             })?;
             return Ok(json!({"assigned": true}));
         }
         let count = McpServerStore::load_from_file(path)?
-            .unclaimed_legacy_project(env, raw, &route.project)
+            .unclaimed_legacy_project(env, legacy_key, &route.project)
             .unwrap_or_default();
-        route.assignment_previewed = count > 0;
-        Ok(json!({"count": count, "environment": env, "project": raw, "assigned": false}))
+        route.assignment_previewed = (count > 0).then_some(source);
+        Ok(
+            json!({"count": count, "environment": env, "project": raw, "source": source, "assigned": false}),
+        )
     }
 
     pub(super) async fn configure(

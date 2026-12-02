@@ -67,6 +67,16 @@ pub fn mcp_capability_eligible(
 /// it: MCP servers are the app's, not a project's.
 pub const DEFAULT_PROJECT_KEY: &str = "default";
 
+/// The legacy bucket explicitly selected for recovery into the host-bound project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LegacyAssignmentSource {
+    #[default]
+    Project,
+    /// Scratch/General threads used this shared bucket before environment-scoped storage.
+    Default,
+}
+
 /// Prefix for the bridge's session ids, so they never collide with the native panel's.
 const SESSION_PREFIX: &str = "web:";
 const NOT_CONNECTED: &str = "The server is not connected.";
@@ -92,6 +102,8 @@ pub enum McpBridgeAction {
     AssignLegacyServers {
         #[serde(flatten)]
         scope: config::ConfigScope,
+        #[serde(default)]
+        source: LegacyAssignmentSource,
         #[serde(default)]
         confirm: bool,
     },
@@ -492,8 +504,12 @@ impl McpBridge {
             _ => {}
         }
         match action {
-            McpBridgeAction::AssignLegacyServers { scope, confirm } => {
-                return match self.assign_legacy(scope, confirm) {
+            McpBridgeAction::AssignLegacyServers {
+                scope,
+                source,
+                confirm,
+            } => {
+                return match self.assign_legacy(scope, source, confirm) {
                     Ok(result) => McpBridgeReply::ok(result, 0.0),
                     Err(error) => McpBridgeReply::failed(error, 0.0),
                 };

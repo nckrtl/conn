@@ -237,7 +237,16 @@ impl McpServerStore {
         if environment.is_empty() {
             return None;
         }
-        self.unclaimed_legacy_project(environment, raw_key, scoped_key).map(|_| "Use assign_legacy_servers or the MCP Client legacy saved servers banner to assign the servers to this environment. Then retry.")
+        if self
+            .unclaimed_legacy_project(environment, raw_key, scoped_key)
+            .is_some()
+        {
+            return Some(
+                "Use assign_legacy_servers or the MCP Client legacy saved servers banner to assign the servers to this environment. Then retry.",
+            );
+        }
+        self.unclaimed_legacy_project(environment, crate::bridge::DEFAULT_PROJECT_KEY, scoped_key)
+            .map(|_| "Legacy scratch/General MCP servers are available for explicit recovery. If they belong to this thread, preview assign_legacy_servers with source=default, then confirm the same source. No servers have been assigned yet.")
     }
 
     /// Resolves a named native agent call using its host-selected storage scope.

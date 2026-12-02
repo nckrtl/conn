@@ -5,6 +5,17 @@ transport and no credentials: it asks the panel bridge, which connects through t
 stdio, Streamable HTTP and SSE client the native MCP panel uses, against the native panel's
 saved servers.
 
+## Recover saved servers after an upgrade
+
+If a scratch/General thread no longer shows its saved servers, call `assign_legacy_servers`
+with `{"source":"default"}` in that thread. Check the returned count, environment and
+project, then call it with `{"source":"default","confirm":true}` to move the old servers
+into that thread's environment and project. The preview does not expose server settings or
+change storage. Recovery preserves server IDs, selection and credentials, refuses entries
+owned by another environment, and never overwrites a destination that already has servers.
+The old shared bucket cannot identify its owner when no ownership was recorded; select the
+intended thread before confirming. Omit `source` (or use `"project"`) for old project entries.
+
 ## Bridge contract
 
 `POST {bridge}/mcp` with `Authorization: Bearer {token}` (from `window.__connPanel.setBridge`,

@@ -348,7 +348,7 @@ describe("panel store", () => {
 });
 
 describe("agent tools", () => {
-  test("assign_legacy_servers previews then confirms in the offscreen thread's scope", async () => {
+  test.each([undefined, "project", "default"] as const)("assign_legacy_servers previews then confirms source %s in the offscreen thread's scope", async (source) => {
     const fake = fakeHost({
       servers: () => ok({ servers: [] }),
       assignLegacyServers: (body) => ok({ assigned: body.confirm, count: 2 }),
@@ -360,11 +360,27 @@ describe("agent tools", () => {
     store.getState().setBridge(BRIDGE);
     store.getState().setContext({ ownerKey, projectId: projectKey });
     for (const confirm of [false, true]) {
-      expect(await handleToolCall("assign_legacy_servers", confirm ? { confirm } : {}, store))
+      expect(await handleToolCall("assign_legacy_servers", { confirm, source }, store))
         .toEqual({ assigned: confirm, count: 2 });
       expect(fake.requests.filter(r => r.body.action === "assignLegacyServers").at(-1)?.body)
-        .toEqual({ action: "assignLegacyServers", ownerKey, projectKey, confirm });
+        .toEqual({ action: "assignLegacyServers", ownerKey, projectKey, confirm, ...(source ? { source } : {}) });
     }
+  });
+
+  test.each([
+    { source: "other:project" },
+    { source: null },
+    { source: "default", confirm: "yes" },
+    { source: "default", projectKey: "other:project" },
+    { source: "default", ownerKey: "other:thread" },
+  ])("assign_legacy_servers refuses invalid sources and destination overrides: %j", async (args) => {
+    const fake = fakeHost({ servers: () => ok({ servers: [] }) });
+    using _fetch = withFetch(fake.impl);
+    const store = createMcpPanelStore();
+    store.getState().setBridge(BRIDGE);
+    store.getState().setContext({ ownerKey: "local:thread", projectId: "local:scratch" });
+    await expect(handleToolCall("assign_legacy_servers", args, store)).rejects.toThrow("accepts");
+    expect(fake.requests.filter(r => r.body.action === "assignLegacyServers")).toHaveLength(0);
   });
 
   test("connect_server and call_tool each send one agent action, show it in the panel and return result.agent", async () => {

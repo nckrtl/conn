@@ -224,6 +224,17 @@ impl LinkedEnvironments {
         self.shells.shell(env)
     }
 
+    /// Removes the linked overlay from `shell` so a primary shell update applies to the pure
+    /// primary state before the next re-merge.
+    pub(super) fn strip_from_shell(&mut self, shell: &mut conn_state::ShellState) {
+        self.origins.strip_from(shell);
+        self.origins = Origins::default();
+    }
+
+    pub(super) fn is_linked_thread(&self, thread_id: &str) -> bool {
+        self.origins.is_linked_thread(thread_id)
+    }
+
     /// Lists `environment_id` again from its saved snapshot (it was switched back on).
     fn restore_cached(&mut self, environment_id: &str) {
         let Some(store) = &self.store else {

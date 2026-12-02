@@ -235,8 +235,7 @@ pub(crate) fn panel_menu_items(
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter(super::is_tab_enabled)
-        .filter(|tab| has_project || !tab.needs_project())
-        .map(|tab| {
+        .filter_map(|tab| {
             let shortcut = tab.menu_shortcut();
             // The API add-on takes the native API row's place and shortcut.
             if tab == RightPanelTab::Api
@@ -244,24 +243,28 @@ pub(crate) fn panel_menu_items(
             {
                 let tab = RightPanelTab::Addon(addon.manifest.id.clone());
                 let available = available_tabs.contains(&tab);
-                return PanelMenuItem {
+                return Some(PanelMenuItem {
                     tab,
                     label: addon.manifest.name.clone(),
                     icon: addon.icon_path(),
                     shortcut,
                     available,
-                };
+                });
+            }
+            // A thread without a project leaves Files out of the list.
+            if !has_project && tab.needs_project() {
+                return None;
             }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
             let available = available_tabs.contains(&tab);
-            PanelMenuItem {
+            Some(PanelMenuItem {
                 tab,
                 label,
                 icon,
                 shortcut,
                 available,
-            }
+            })
         })
         .collect();
 

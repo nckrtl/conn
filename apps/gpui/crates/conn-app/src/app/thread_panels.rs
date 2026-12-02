@@ -223,12 +223,15 @@ impl ConnApp {
             .unwrap_or_else(|| UNKNOWN_PRIMARY.to_owned())
     }
 
-    /// The primary server's config snapshot named its environment id. The same id as before
-    /// changes nothing. Another id is another server: its panels start fresh, and the old
+    /// The primary server's config snapshot named its environment id. A reconfirmed id
+    /// restores the shown panel binding. Another id is another server: its panels start fresh, and the old
     /// server's stay saved under its own id.
     pub(super) fn learn_primary_environment(&mut self, id: String, cx: &mut Context<'_, Self>) {
-        self.primary_confirmed = true;
+        let was_confirmed = std::mem::replace(&mut self.primary_confirmed, true);
         if self.primary_environment.as_deref() == Some(id.as_str()) {
+            if !was_confirmed {
+                self.sync_chat(cx);
+            }
             return;
         }
         self.primary_environment = Some(id);

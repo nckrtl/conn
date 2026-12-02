@@ -12,9 +12,9 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use super::McpPanel;
 use super::helpers::capitalize;
 use super::widgets::{McpBadgeVariant, badge, field_box};
+use super::{McpPanel, StaleEditSource};
 use conn_ui::chrome::{
     self, ConnTooltipExt as _, TOOLBAR_PAD_END_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
     XS_LINE_HEIGHT_PX, XS_TEXT_PX,
@@ -24,7 +24,7 @@ use conn_ui::theme::MONO_FONT;
 
 impl McpPanel {
     /// Returns (or creates) the name/value inputs for an env or header row.
-    fn server_row_inputs(
+    pub(super) fn server_row_inputs(
         &mut self,
         row: &McpRow,
         is_env: bool,
@@ -32,18 +32,27 @@ impl McpPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> (Entity<InputState>, Entity<InputState>) {
-        let expected_meta = (
-            self.project_key.clone().unwrap_or_default(),
-            self.selected_server()
-                .map(|s| s.id.clone())
-                .unwrap_or_default(),
+        let next = (
+            Self::row_value_fingerprint(&row.name, ""),
+            Self::row_value_fingerprint("", &row.value),
             is_env,
-            Self::row_value_fingerprint(&row.name, &row.value),
         );
-        if self.row_editor_meta.get(&row.id) == Some(&expected_meta)
-            && let Some(inputs) = self.row_inputs.get(&row.id)
-        {
-            return inputs.clone();
+        if let Some((name, value)) = self.row_inputs.get(&row.id).cloned() {
+            let prev = self.synced_rows.get(&row.id).cloned();
+            let name_changed = prev.as_ref().is_none_or(|(n, _, _)| *n != next.0);
+            let value_changed = prev.as_ref().is_none_or(|(_, v, _)| *v != next.1);
+            if name_changed || value_changed {
+                self.syncing_inputs = true;
+                if name_changed {
+                    name.update(cx, |s, cx| s.set_value(row.name.clone(), window, cx));
+                }
+                if value_changed {
+                    value.update(cx, |s, cx| s.set_value(row.value.clone(), window, cx));
+                }
+                self.syncing_inputs = false;
+                self.synced_rows.insert(row.id.clone(), next);
+            }
+            return (name, value);
         }
         let placeholder = name_placeholder.to_owned();
         let name = cx.new(|cx| {
@@ -59,38 +68,43 @@ impl McpPanel {
         let mut subs = Vec::with_capacity(2);
         for (input, is_name) in [(&name, true), (&value, false)] {
             let row_id = row.id.clone();
-            let sub = cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Change) || this.syncing_inputs {
-                    return;
-                }
-                let text = input.read(cx).value().to_string();
-                let mut updated_fp = None;
-                this.edit_selected_server(cx, |server| {
-                    let rows = if is_env {
-                        &mut server.env
-                    } else {
-                        &mut server.headers
-                    };
-                    if let Some(target) = rows.iter_mut().find(|r| r.id == row_id) {
-                        if is_name {
-                            target.name = text;
-                        } else {
-                            target.value = text;
-                        }
-                        updated_fp = Some(Self::row_value_fingerprint(&target.name, &target.value));
+            let sub = cx.subscribe(
+                input,
+                move |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Blur | InputEvent::Focus => this.stale_edit_locked = None,
+                    InputEvent::Change if !this.syncing_inputs => {
+                        let text = input.read(cx).value().to_string();
+                        this.edit_selected_server_with(
+                            StaleEditSource::Row {
+                                row_id: row_id.clone(),
+                                is_name,
+                            },
+                            cx,
+                            |server| {
+                                let rows = if is_env {
+                                    &mut server.env
+                                } else {
+                                    &mut server.headers
+                                };
+                                if let Some(target) = rows.iter_mut().find(|r| r.id == row_id) {
+                                    if is_name {
+                                        target.name = text;
+                                    } else {
+                                        target.value = text;
+                                    }
+                                }
+                            },
+                        );
                     }
-                });
-                if let (Some(meta), Some(fp)) = (this.row_editor_meta.get_mut(&row_id), updated_fp)
-                {
-                    meta.3 = fp;
-                }
-            });
+                    _ => {}
+                },
+            );
             subs.push(sub);
         }
-        self.row_editor_meta.insert(row.id.clone(), expected_meta);
         self.row_subscriptions.insert(row.id.clone(), subs);
         self.row_inputs
             .insert(row.id.clone(), (name.clone(), value.clone()));
+        self.synced_rows.insert(row.id.clone(), next);
         (name, value)
     }
 
@@ -323,7 +337,7 @@ impl McpPanel {
                                     entity_remove.update(cx, |panel, cx| {
                                         panel.row_inputs.remove(&id);
                                         panel.row_subscriptions.remove(&id);
-                                        panel.row_editor_meta.remove(&id);
+                                        panel.synced_rows.remove(&id);
                                         panel.edit_selected_server(cx, |server| {
                                             let rows = if is_env {
                                                 &mut server.env

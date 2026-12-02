@@ -1534,8 +1534,7 @@ fn find<'a>(
         .ok_or_else(|| format!("No saved MCP server with id \"{server_id}\"."))
 }
 
-/// The legacy lookups (name, saved URL, else the native selection) first, then the stable id,
-/// then the picker's public URL or command, which must name one server.
+/// A legacy name can equal another row's ID. Native callers with an explicit ID use `find`.
 fn resolve_agent_server<'a>(
     project: Option<&'a McpProjectServers>,
     wanted: Option<&str>,
@@ -2157,7 +2156,31 @@ mod tests {
                 .is_ok_and(|draft| draft.id == http.id),
             "full URL lookup must still select the original draft"
         );
-        let bridge = bridge(store);
+        store.project_mut("p").add(McpServerDraft {
+            id: "s3".into(),
+            name: http.id.clone(),
+            ..McpServerDraft::default()
+        });
+        let bridge = bridge(store.clone());
+        assert_eq!(
+            bridge
+                .agent_server(&store, "p", Some(&http.id), None)
+                .unwrap()
+                .id,
+            "s3"
+        );
+        assert_eq!(
+            bridge
+                .agent_server(&store, "p", Some(&http.id), Some(&http.id))
+                .unwrap()
+                .id,
+            http.id
+        );
+        assert!(
+            bridge
+                .agent_server(&store, "p", Some(&http.id), Some("missing"))
+                .is_err()
+        );
         let listed = bridge
             .dispatch(
                 McpBridgeAction::Servers {

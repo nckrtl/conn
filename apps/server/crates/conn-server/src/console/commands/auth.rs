@@ -403,7 +403,7 @@ impl AuthCommand {
         .map_err(|e| laravel::Error::msg(e.to_string()))?
         .map_err(laravel::Error::msg)?;
 
-        console.line(output);
+        console.line(output.trim_end_matches('\n'));
         Ok(())
     }
 }

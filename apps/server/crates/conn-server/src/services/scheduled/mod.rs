@@ -316,8 +316,8 @@ struct Inner {
     active: StdMutex<HashSet<String>>,
     /// One outcome follower per task, the newest run's.
     followers: StdMutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// Set by `stop()` to cancel the timer loop cleanly.
-    stopped: std::sync::atomic::AtomicBool,
+    /// Retains shutdown for both the timer and outcome followers, including late subscribers.
+    stopped: watch::Sender<bool>,
     /// Handle to the background timer task, if started.
     timer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Bumped on every change; subscribers list again.
@@ -704,7 +704,7 @@ impl ScheduledTasks {
                 tasks: Mutex::new(tasks),
                 active: StdMutex::new(HashSet::new()),
                 followers: StdMutex::new(HashMap::new()),
-                stopped: std::sync::atomic::AtomicBool::new(false),
+                stopped: watch::channel(false).0,
                 timer_handle: Mutex::new(None),
                 changes,
                 wake: Notify::new(),
@@ -726,13 +726,10 @@ impl ScheduledTasks {
         Ok(service)
     }
 
-    /// Stops the background timer loop and drains all in-flight run outcome followers so their
-    /// completion writes commit cleanly before `engine` and `laravel_app` shut down.
+    /// Cancels the timer and outcome waits, then drains completion writes already under way
+    /// before `engine` and `laravel_app` shut down.
     pub async fn stop(&self) {
-        self.inner
-            .stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.inner.wake.notify_waiters();
+        self.inner.stopped.send_replace(true);
         if let Some(handle) = self.inner.timer_handle.lock().await.take() {
             let _ = handle.await;
         }
@@ -1696,13 +1693,15 @@ impl ScheduledTasks {
         let (task_id, started_iso) = (task_id.to_owned(), started_iso.to_owned());
         let (thread_id, message_id) = (thread_id.to_owned(), message_id.to_owned());
         let key = task_id.clone();
+        let mut stopped = self.inner.stopped.subscribe();
         let handle = tokio::spawn(async move {
-            match service
-                .inner
-                .runner
-                .run_outcome(thread_id, message_id)
-                .await
-            {
+            let outcome = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => return,
+                outcome = service.inner.runner.run_outcome(thread_id, message_id) => outcome,
+            };
+            // Cancel only the provider wait: once an outcome arrives, its DB write must drain.
+            match outcome {
                 RunEnd::Completed => service.remove_spent(&task_id, &started_iso).await,
                 RunEnd::Failed(error) => {
                     service.record_failure(&task_id, &started_iso, error).await
@@ -1911,9 +1910,10 @@ impl ScheduledTasks {
     /// The timer: sleeps until the earliest next run or a change, then runs what is due. After
     /// a pass that left a due row where it was, it waits at least [`STALLED_RETRY`].
     async fn run_timer(&self) {
+        let mut stopped = self.inner.stopped.subscribe();
         let mut log = TimerLog::default();
         loop {
-            if self.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            if *stopped.borrow() {
                 break;
             }
             let pass = self.run_due().await;
@@ -1937,18 +1937,16 @@ impl ScheduledTasks {
             });
             #[cfg(test)]
             self.inner.timer_pass.send_modify(|pass| *pass += 1);
-            let notified = self.inner.wake.notified();
-            if self.inner.stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            match wait {
-                Some(wait) => {
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => {}
-                        () = notified => {}
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => break,
+                () = self.inner.wake.notified() => {},
+                () = async {
+                    match wait {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending().await,
                     }
-                }
-                None => notified.await,
+                } => {},
             }
         }
     }

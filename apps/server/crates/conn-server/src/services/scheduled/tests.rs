@@ -2580,6 +2580,64 @@ async fn key_rotation_with_app_previous_keys_loads_signed_webhook_and_timer() {
 }
 
 #[tokio::test]
+async fn stop_cancels_an_inflight_outcome_wait() {
+    let env = Env::new("stop-wait", "2026-07-01T09:00:00.000Z");
+    let entered = Arc::new(Notify::new());
+    let waiting = entered.clone();
+    let fake = Fake {
+        launch: Box::new(|_| Box::pin(async { Ok("t-wait".into()) })),
+        outcome: Box::new(move |_, _| {
+            let waiting = waiting.clone();
+            Box::pin(async move {
+                waiting.notify_one();
+                std::future::pending().await
+            })
+        }),
+        ..Fake::default()
+    };
+    let service = env.start(fake, "UTC", true).await;
+    let task = upsert(&service, json!({})).await;
+    service.run_now(&task.id).await.expect("run now");
+    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(1), service.stop())
+        .await
+        .expect("stop must cancel an outcome wait without waiting for the provider");
+    assert!(
+        service
+            .inner
+            .followers
+            .lock()
+            .expect("followers")
+            .is_empty(),
+        "stop must drain every follower handle"
+    );
+
+    // A follower first polled after shutdown must observe the retained stop signal too.
+    service.follow_outcome("late", "", "t-wait", "message");
+    tokio::time::timeout(Duration::from_secs(1), service.stop())
+        .await
+        .expect("a late follower must also stop");
+    env.app().await.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_returns_with_no_enabled_tasks() {
+    for wait_for_timer in [false, true] {
+        let env = Env::new("stop-idle", "2026-07-01T09:00:00.000Z");
+        let service = env.start(Fake::default(), "UTC", true).await;
+        if wait_for_timer {
+            upsert(&service, json!({"enabled": false})).await;
+            clock_jumps::ready(&service).await;
+        }
+        assert_eq!(service.next_due().await, None);
+        tokio::time::timeout(Duration::from_secs(1), service.stop())
+            .await
+            .expect("stop must wake an idle timer, including before its first poll");
+        env.app().await.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn stop_drains_inflight_follower_completion_write_before_shutdown() {
     let dir = std::env::temp_dir().join(format!(
         "conn-scheduled-stop-drain-{}",
@@ -2620,8 +2678,7 @@ async fn stop_drains_inflight_follower_completion_write_before_shutdown() {
     .await
     .expect("start service");
 
-    // Create a one-shot task (`once`) and run it; its follower awaits `rx` and removes the task
-    // from `app.sqlite` once `RunEnd::Completed` arrives.
+    // Run a one-shot task early; its follower awaits the scripted provider outcome.
     let created = service
         .upsert(
             conn_contract::from_json(json!({
@@ -2641,18 +2698,20 @@ async fn stop_drains_inflight_follower_completion_write_before_shutdown() {
         .expect("upsert once");
     service.run_now(&created.id).await.expect("run_now");
 
-    // Start `stop()` concurrently and release the follower outcome shortly after.
-    let stop_service = service.clone();
-    let stop_handle = tokio::spawn(async move {
-        stop_service.stop().await;
-    });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        !stop_handle.is_finished(),
-        "stop() must wait for in-flight follower to finish"
-    );
-    let _ = tx.send(RunEnd::Failed("follower-drain-marker".into()));
-    stop_handle.await.expect("stop completes");
+    // Once the outcome arrives, shutdown must let the completion write finish.
+    let (at_write, release_write) = pause_next_write(&service);
+    tx.send(RunEnd::Failed("follower-drain-marker".into()))
+        .expect("deliver outcome");
+    at_write.await.expect("completion write reached");
+    let stop = service.stop();
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => panic!("stop must drain an already-started completion write"),
+        () = tokio::task::yield_now() => {}
+    }
+    release_write.send(()).expect("release completion write");
+    stop.await;
 
     // Shutdown pool immediately after stop() returns; the follower's failure write must already be committed.
     app.shutdown().await;

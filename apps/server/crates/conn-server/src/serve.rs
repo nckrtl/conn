@@ -665,8 +665,8 @@ async fn stop_in_order(parts: StopParts<'_>) {
         mcp.stop_remote_tasks().await;
     }
     let features = hooks.map(|h| &h.features);
-    // Stop the scheduler timer and drain in-flight run outcome followers before closing the
-    // engine and app.sqlite pool so completion writes commit cleanly.
+    // Cancel scheduler timer/outcome waits and drain completion writes already under way
+    // before closing the engine and app.sqlite pool.
     if let Some(scheduled) = features.and_then(|f| f.scheduled_tasks.as_ref()) {
         scheduled.stop().await;
     }

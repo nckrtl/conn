@@ -54,7 +54,7 @@ impl EnvironmentCommand {
                     Ok(link) => {
                         crate::thread_push::remember_gateway(&state_dir, &gateway_url);
                         console.line(format!(
-                            "Linked {} ({}) with {} access, until {}.\n",
+                            "Linked {} ({}) with {} access, until {}.",
                             link["label"].as_str().unwrap_or_default(),
                             link["environmentId"].as_str().unwrap_or_default(),
                             link["access"].as_str().unwrap_or_default(),

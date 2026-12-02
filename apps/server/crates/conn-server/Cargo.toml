@@ -43,7 +43,8 @@ sha1 = { version = "0.11", default-features = false }
 # Hashes credentials at rest (workspace dependency).
 sha2.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Match Laravel inside the server without imposing its JSON representation on client crates.
+serde_json = { workspace = true, features = ["preserve_order", "arbitrary_precision"] }
 thiserror.workspace = true
 # `signal`: a clean stop on SIGTERM and SIGINT. `fs` streams asset files and uploads
 # (tokio's own spawn_blocking file I/O).

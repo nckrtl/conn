@@ -214,6 +214,10 @@ impl<E: Env> Mapper<E> {
             })
     }
 
+    pub(crate) fn prompt_settled_flag(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.bg.prompt_settled)
+    }
+
     pub(crate) fn resume_deferred_turn(&mut self) {
         if let Some(turn) = self.turn.as_mut() {
             turn.bg.prompt_settled = false;

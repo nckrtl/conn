@@ -35,6 +35,9 @@ const SUBAGENT_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 pub(crate) const FINALIZE_DEBOUNCE: Duration = Duration::from_secs(3);
 /// `ACP_STOP_CONFIRM_TIMEOUT_MS`.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap how long `StopStyle::KillProcessGroup` waits for permission-cancel replies to flush to
+/// child stdin before proceeding to `StopKind::Terminate` so a wedged stdin pipe cannot hang Stop.
+const KILL_REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 /// How long an early Antigravity steer waits for peer admission evidence before declining safely.
 const INITIAL_PROMPT_ADMISSION_WAIT: Duration = Duration::from_millis(100);
 /// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
@@ -4722,10 +4725,15 @@ impl Session for AcpSession {
                     let inner_owned = inner.clone();
                     tokio::spawn(async move {
                         if let Some(runtime) = runtime {
-                            for (id, result) in cancel_replies {
-                                if !runtime.connection.reply_flushed(&id, result).await {
-                                    break;
-                                }
+                            if !cancel_replies.is_empty() {
+                                let _ = tokio::time::timeout(KILL_REPLY_FLUSH_TIMEOUT, async {
+                                    for (id, result) in cancel_replies {
+                                        if !runtime.connection.reply_flushed(&id, result).await {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
                             }
                             runtime.stopper.stop(StopKind::Terminate).await;
                         }
@@ -5097,7 +5105,7 @@ mod spawn_tests {
             }
             // Only the abort releases the spawn, so the open is aborted while it runs.
             let _ = crate::lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            let writer = process.stdin_writer();
+            let writer = process.writer();
             Ok(Spawned {
                 writer,
                 events,

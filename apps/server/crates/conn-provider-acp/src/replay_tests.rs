@@ -10371,3 +10371,244 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
         assert!(cancelled_rr < terminal_idx);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_terminate() {
+    use conn_provider_support::lines::Line;
+    use conn_provider_support::process::{ProcEvent, StdinWrite, StdinWriter};
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinWrite>(64);
+    let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
+    let session_id = "grok-wedged-flush-kill".to_owned();
+    let sid_handshake = session_id.clone();
+    let events_handshake = events_tx.clone();
+
+    let handshake = tokio::spawn(async move {
+        let mut initialized = false;
+        let mut created = false;
+        while !(initialized && created) {
+            let Some(StdinWrite { line, flushed }) = stdin_rx.recv().await else {
+                break;
+            };
+            if let Some(ack) = flushed {
+                let _ = ack.send(true);
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if !initialized && frame["method"] == "initialize" {
+                initialized = true;
+                let reply = json!({
+                    "jsonrpc": "2.0", "id": frame["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": "grok", "version": "1.0.0"},
+                        "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}
+                    }
+                });
+                let _ = events_handshake
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+            } else if !created && frame["method"] == "session/new" {
+                created = true;
+                let reply = json!({
+                    "jsonrpc": "2.0", "id": frame["id"],
+                    "result": {
+                        "sessionId": sid_handshake,
+                        "models": {
+                            "currentModelId": "grok-4",
+                            "availableModels": [{"modelId": "grok-4", "name": "Grok 4"}]
+                        }
+                    }
+                });
+                let _ = events_handshake
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+            }
+        }
+        stdin_rx
+    });
+
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let stop_log = stops.clone();
+    let spawned = Arc::new(Mutex::new(Some((
+        StdinWriter::from_channel(stdin_tx),
+        events_rx,
+    ))));
+    let spawner: session::Spawner = Arc::new(move || {
+        let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
+        let stops = stop_log.clone();
+        Ok(session::Spawned {
+            writer,
+            events,
+            stop: Box::new(move |kind| {
+                Box::pin(async move {
+                    crate::lock(&stops).push(kind);
+                })
+            }),
+        })
+    });
+    let config = Config {
+        flush_interval: None,
+        finalize_debounce: session::FINALIZE_DEBOUNCE,
+        #[cfg(feature = "fixture-replay")]
+        deferred_finalize_gate: None,
+        flavor: &crate::flavor::GROK,
+        instance_id: "grok".into(),
+        provider_session_id: "s-grok-wedged".into(),
+        cwd: "/workspace".into(),
+        policy: json!({"runtimeMode": "approval-required", "interactionMode": "default"}),
+        runtime_mode: "approval-required".into(),
+        effort: None,
+        model: "grok-4".into(),
+        mcp_servers: Vec::new(),
+        client_version: "0.0.0".into(),
+        self_command: "/conn-server".into(),
+        attachments_dir: None,
+        auth_method: None,
+        profile: None,
+        skill_cli: None,
+        default_model: None,
+        observer: None,
+        tool_results: None,
+    };
+    let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            crate::lock(&sink).push(serde_json::to_value(&event).unwrap());
+        }
+    });
+    let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
+        .await
+        .expect("open grok session");
+    let session = Arc::new(session);
+    let mut stdin_rx = handshake.await.unwrap();
+    let provider_thread = session
+        .ensure_thread(EnsureThreadInput {
+            thread_id: "thread-grok-wedged".into(),
+            title: None,
+            model_selection: from_json(json!({
+                "provider": "grok",
+                "model": "grok-4",
+                "instanceId": "grok"
+            }))
+            .unwrap(),
+            runtime_policy: from_json(json!({
+                "runtimeMode": "approval-required",
+                "interactionMode": "default"
+            }))
+            .unwrap(),
+            existing_provider_thread: None,
+        })
+        .await
+        .expect("ensure_thread");
+
+    let fixture = antigravity_turn_with_thinking_level();
+    let mut raw = fixture["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["method"] == "startTurn")
+        .unwrap()["input"]
+        .clone();
+    raw["providerThread"] = conn_contract::to_json(&provider_thread);
+    raw["message"]["text"] = json!("run command");
+    raw["message"]["attachments"] = json!([]);
+    raw["modelSelection"] = json!({
+        "provider": "grok",
+        "model": "grok-4",
+        "instanceId": "grok"
+    });
+    raw["runtimePolicy"] =
+        json!({"runtimeMode": "approval-required", "interactionMode": "default"});
+    session
+        .start_turn(crate::testing::turn_input(&raw))
+        .await
+        .expect("start_turn");
+    let _p1 = stdin_rx.recv().await.unwrap();
+    tokio::task::yield_now().await;
+    let turn_id = crate::lock(&events)
+        .iter()
+        .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+        .expect("turn_id");
+
+    // Emit a pending permission request so `StopStyle::KillProcessGroup` attempts `reply_flushed`.
+    events_tx
+        .send(ProcEvent::Line(Line::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "perm-wedged-1",
+                        "title": "Run shell command",
+                        "kind": "execute",
+                        "status": "pending"
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+    for _ in 0..16 {
+        if crate::lock(&events)
+            .iter()
+            .any(|e| e["type"] == "runtime_request.updated")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let int_session = session.clone();
+    let int_task = tokio::spawn(async move {
+        int_session
+            .interrupt_turn(conn_provider::InterruptInput {
+                provider_thread,
+                provider_turn_id: turn_id.into(),
+            })
+            .await
+    });
+
+    // Receive the permission-cancel write and deliberately keep its flush ack wedged (never acked).
+    let wedged_write = stdin_rx.recv().await.unwrap();
+    let wedged_frame: Value = serde_json::from_str(&wedged_write.line).unwrap();
+    assert_eq!(wedged_frame["id"], 999);
+    let _held_ack = wedged_write
+        .flushed
+        .expect("KillProcessGroup reply must request flush ack");
+
+    // Before the timeout expires, `StopKind::Terminate` has not fired yet.
+    tokio::task::yield_now().await;
+    assert!(crate::lock(&stops).is_empty());
+
+    // Advance past `KILL_REPLY_FLUSH_TIMEOUT` (250ms): Stop must NOT wedge forever — it proceeds
+    // to `StopKind::Terminate` and drains `turn.terminal` (`interrupted`).
+    tokio::time::advance(Duration::from_millis(300)).await;
+    int_task.await.unwrap().expect("interrupt_turn");
+    tokio::task::yield_now().await;
+
+    assert_eq!(*crate::lock(&stops), vec![session::StopKind::Terminate]);
+    let final_events = crate::lock(&events).clone();
+    let terminal_idx = final_events
+        .iter()
+        .position(|e| e["type"] == "turn.terminal")
+        .expect("expected turn.terminal");
+    assert_eq!(final_events[terminal_idx]["status"], "interrupted");
+    let cancelled_rr = final_events
+        .iter()
+        .position(|e| {
+            e["type"] == "runtime_request.updated" && e["runtimeRequest"]["status"] == "cancelled"
+        })
+        .expect("cancelled runtime_request");
+    assert!(cancelled_rr < terminal_idx);
+}

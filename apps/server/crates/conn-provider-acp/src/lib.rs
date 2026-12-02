@@ -381,7 +381,7 @@ fn process_spawner(launch: Launch, cwd: String) -> session::Spawner {
         };
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         let process = Process::spawn(&spec, MAX_LINE_BYTES, events_tx)?;
-        let writer = process.stdin_writer();
+        let writer = process.writer();
         Ok(session::Spawned {
             writer,
             events,

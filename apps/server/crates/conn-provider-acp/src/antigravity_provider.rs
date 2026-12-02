@@ -623,7 +623,7 @@ fn spawner(
                 return Err(error.into());
             }
         };
-        let writer = process.stdin_writer();
+        let writer = process.writer();
         Ok(session::Spawned {
             writer,
             events,

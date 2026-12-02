@@ -273,10 +273,11 @@ impl Connection {
             pending: &self.pending,
             id,
         };
-        if !self
+        if self
             .writer
             .send(protocol::request(id, method, params))
             .await
+            .is_err()
         {
             return Err(crate::lock(&self.pending).closed_error());
         }
@@ -298,10 +299,11 @@ impl Connection {
             pending.ordered.insert(id);
             id
         };
-        if !self
+        if self
             .writer
             .send(protocol::request(id, method, params))
             .await
+            .is_err()
         {
             crate::lock(&self.pending).ordered.remove(&id);
             return None;
@@ -325,7 +327,10 @@ impl Connection {
     }
 
     pub(crate) async fn reply(&self, id: &RequestId, result: J) -> bool {
-        self.writer.send(protocol::response(id, result)).await
+        self.writer
+            .send(protocol::response(id, result))
+            .await
+            .is_ok()
     }
 
     pub(crate) async fn reply_flushed(&self, id: &RequestId, result: J) -> bool {
@@ -338,6 +343,7 @@ impl Connection {
         self.writer
             .send(protocol::error_response(id, code, message))
             .await
+            .is_ok()
     }
 }
 

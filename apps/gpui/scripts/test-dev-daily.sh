@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Checks dev-daily.sh in a scratch tree: it installs a real, verifiable bundle at CONN_APP_DEST,
+# replaces an installed one, and leaves the destination as it was when a build fails, when
+# `__eh_frame` is too large, when the destination is a symlink or another app, or when the
+# install itself fails. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
+# stub bun's `-e` scripts run on the real pinned Bun); codesign is the real one, signing ad hoc.
+# Needs macOS and Bun 1.4.3 (set CONN_BUN).
+set -euo pipefail
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[[ "$(uname -s)" == "Darwin" ]] || { echo "test-dev-daily.sh needs macOS" >&2; exit 1; }
+PINNED_BUN=1.4.3
+REAL_BUN="${CONN_BUN:-$(command -v bun || true)}"
+if [[ -z "$REAL_BUN" || "$("$REAL_BUN" --version 2>/dev/null || true)" != "$PINNED_BUN" ]]; then
+  echo "test-dev-daily.sh needs bun $PINNED_BUN; set CONN_BUN" >&2
+  exit 1
+fi
+export REAL_BUN
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+FAILURES=0
+fail() {
+  echo "FAIL: $*" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+# Scratch layout: <repo>/apps/gpui/scripts/dev-daily.sh, one fixture panel, stubs on PATH.
+setup() {
+  local repo="$WORK/$1"
+  mkdir -p "$repo/apps/gpui/scripts" "$repo/apps/gpui/icons" "$repo/apps/gpui/panels/one" \
+    "$repo/stubs" "$repo/out"
+  cp "$SCRIPTS/dev-daily.sh" "$SCRIPTS/stage-panels.sh" "$repo/apps/gpui/scripts/"
+  : > "$repo/apps/gpui/icons/Conn.icns"
+  printf '{ "name": "one", "packageManager": "bun@%s" }\n' "$PINNED_BUN" \
+    > "$repo/apps/gpui/panels/one/package.json"
+  : > "$repo/apps/gpui/panels/one/bun.lock"
+  printf '{ "id": "panel-one", "entry": "dist/index.html" }\n' \
+    > "$repo/apps/gpui/panels/one/conn-panel.json"
+  printf 'apps/gpui/panels/one\n' > "$repo/apps/gpui/panels/bundled-panels.txt"
+  # Stub cargo: records its args and cwd and writes a real Mach-O where the build would, so the
+  # real codesign can sign it. STUB_CARGO_FAIL names the package whose build fails.
+  cat > "$repo/stubs/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "$PWD|${CONN_GIT_SHA-unset}|$*" >> "$STUB_CARGO_LOG"
+case " $* " in
+  *" -p conn-app "*) package=conn-app; out="$PWD/target/dev-daily/conn-app" ;;
+  *" -p conn-browser-panel-spike "*) package=browser; out="$PWD/target/debug/conn-browser-panel" ;;
+  *) exit 2 ;;
+esac
+[[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
+mkdir -p "$(dirname "$out")"
+cp /usr/bin/true "$out"
+STUB
+  cat > "$repo/stubs/size" <<'STUB'
+#!/usr/bin/env bash
+printf 'Segment __TEXT: 4096\n\tSection __text: 100\n\tSection __eh_frame: %s\n\ttotal 4096\n' "$STUB_EH_FRAME"
+STUB
+  cat > "$repo/stubs/bun" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
+if [[ "$1" == "-e" ]]; then
+  [[ "${STUB_SWAP_FAILS:-0}" == "1" && "$2" == *renameatx_np* && "$*" == *"$STUB_DEST" ]] && exit 1
+  exec "$REAL_BUN" "$@"
+fi
+if [[ "$*" == "run build" ]]; then
+  mkdir -p dist
+  printf '<!doctype html>' > dist/index.html
+fi
+STUB
+  printf '#!/bin/sh\nexit 0\n' > "$repo/stubs/security"
+  chmod +x "$repo/stubs/"*
+  echo "$repo"
+}
+
+# run_daily <repo> <dest> [VAR=value ...] [-- script args]: output lands in <repo>/out.log.
+run_daily() {
+  local repo="$1" dest="$2"
+  shift 2
+  local extra=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    extra+=("$1")
+    shift
+  done
+  [[ $# -eq 0 ]] || shift
+  env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_DEV_ENTITLEMENTS \
+    -u CONN_GPUI_EXTRA_FEATURES PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+    STUB_BUN_VERSION="$PINNED_BUN" STUB_EH_FRAME=1000 STUB_DEST="$dest" \
+    CONN_DEV_SIGNING_IDENTITY=- CONN_APP_DEST="$dest" ${extra[@]+"${extra[@]}"} \
+    "$repo/apps/gpui/scripts/dev-daily.sh" "$@" > "$repo/out.log" 2>&1
+}
+
+leftovers() {
+  find "$1" -maxdepth 1 -name '.conn-dev-daily.*' | head -1
+}
+
+# A first install: a real folder, the expected bundle, a signature that verifies.
+repo="$(setup install)"
+dest="$repo/out/Conn.app"
+if ! run_daily "$repo" "$dest"; then
+  fail "install: dev-daily.sh failed: $(cat "$repo/out.log")"
+else
+  [[ -d "$dest" && ! -L "$dest" ]] || fail "install: $dest is not a real folder"
+  [[ "$(tail -n 1 "$repo/out.log")" == "$dest" ]] || fail "install: last line is not the bundle path"
+  for file in MacOS/conn-app MacOS/conn-browser-panel Resources/icon.icns Info.plist \
+    Resources/panels/panel-one/conn-panel.json Resources/panels/panel-one/dist/index.html; do
+    [[ -f "$dest/Contents/$file" ]] || fail "install: missing Contents/$file"
+  done
+  plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$dest/Contents/Info.plist" 2>/dev/null; }
+  [[ "$(plist CFBundleIdentifier)" == "com.nckrtl.conn.dev" ]] || fail "install: wrong bundle id"
+  [[ "$(plist CFBundleName)" == "Conn" ]] || fail "install: wrong bundle name"
+  [[ "$(plist CFBundleIconFile)" == "icon.icns" ]] || fail "install: wrong icon file"
+  codesign --verify --deep --strict "$dest" 2> "$repo/verify.log" \
+    || fail "install: the bundle does not verify: $(cat "$repo/verify.log")"
+  signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p')"
+  [[ "$signed_id" == "com.nckrtl.conn.dev" ]] || fail "install: signed as '$signed_id'"
+  [[ -z "$(leftovers "$repo/out")" ]] || fail "install: staging folder left behind"
+  # The scratch tree is no git checkout, so there is no commit to pass to the build.
+  want="$repo/apps/gpui|unset|build --profile dev-daily -p conn-app
+$repo|unset|build -p conn-browser-panel-spike"
+  [[ "$(cat "$repo/cargo.log")" == "$want" ]] || fail "install: unexpected cargo calls: $(cat "$repo/cargo.log")"
+
+  # A second install replaces the bundle whole: nothing of the old one stays.
+  : > "$dest/Contents/Resources/stale"
+  if ! run_daily "$repo" "$dest"; then
+    fail "reinstall: dev-daily.sh failed: $(cat "$repo/out.log")"
+  fi
+  [[ ! -e "$dest/Contents/Resources/stale" ]] || fail "reinstall: the old bundle's files remain"
+  codesign --verify --deep --strict "$dest" 2> /dev/null || fail "reinstall: the bundle does not verify"
+  [[ -z "$(leftovers "$repo/out")" ]] || fail "reinstall: staging folder left behind"
+
+  # `--run` ends as the installed binary (here a copy of /usr/bin/true).
+  run_daily "$repo" "$dest" -- --run || fail "--run: the installed binary did not run: $(cat "$repo/out.log")"
+  [[ "$(tail -n 1 "$repo/out.log")" != "$dest" ]] || fail "--run: printed the path instead of running the app"
+
+  # Each failure below must leave this installed bundle exactly as it is.
+  cp -R "$dest" "$repo/before.app"
+  unchanged() {
+    diff -r "$repo/before.app" "$dest" > "$repo/diff.log" 2>&1 \
+      || fail "$1: the installed bundle changed: $(cat "$repo/diff.log")"
+    [[ -z "$(leftovers "$repo/out")" ]] || fail "$1: staging folder left behind"
+  }
+  for package in conn-app browser; do
+    if run_daily "$repo" "$dest" "STUB_CARGO_FAIL=$package"; then
+      fail "failed $package build: dev-daily.sh succeeded"
+    fi
+    unchanged "failed $package build"
+  done
+  if run_daily "$repo" "$dest" STUB_EH_FRAME=16777216; then
+    fail "large __eh_frame: dev-daily.sh succeeded"
+  elif ! grep -q "__eh_frame is 16777216 bytes" "$repo/out.log"; then
+    fail "large __eh_frame: no clear message: $(cat "$repo/out.log")"
+  fi
+  unchanged "large __eh_frame"
+  if run_daily "$repo" "$dest" STUB_BUN_VERSION=0.0.1; then
+    fail "unpinned bun: dev-daily.sh succeeded"
+  fi
+  unchanged "unpinned bun"
+  if run_daily "$repo" "$dest" STUB_SWAP_FAILS=1; then
+    fail "failed install: dev-daily.sh succeeded"
+  elif ! grep -q "could not install $dest; it is unchanged" "$repo/out.log"; then
+    fail "failed install: no clear message: $(cat "$repo/out.log")"
+  fi
+  unchanged "failed install"
+  if run_daily "$repo" "$dest" CONN_BUNDLE_ID=com.example.other; then
+    fail "other app: dev-daily.sh replaced an app with another bundle id"
+  elif ! grep -q "is com.nckrtl.conn.dev, not com.example.other" "$repo/out.log"; then
+    fail "other app: no clear message: $(cat "$repo/out.log")"
+  fi
+  unchanged "other app"
+
+  # A symlink at the destination is refused before anything builds, and the link stays.
+  ln -s "$dest" "$repo/out/Link.app"
+  calls="$(wc -l < "$repo/cargo.log")"
+  if run_daily "$repo" "$repo/out/Link.app"; then
+    fail "symlink: dev-daily.sh installed through a symlink"
+  elif ! grep -q "is a symlink" "$repo/out.log"; then
+    fail "symlink: no clear message: $(cat "$repo/out.log")"
+  fi
+  [[ -L "$repo/out/Link.app" ]] || fail "symlink: the link was replaced"
+  [[ "$(wc -l < "$repo/cargo.log")" == "$calls" ]] || fail "symlink: built before refusing"
+  unchanged "symlink"
+
+  # A folder that is not an app bundle is never replaced.
+  mkdir "$repo/out/Data.app"
+  : > "$repo/out/Data.app/keep"
+  if run_daily "$repo" "$repo/out/Data.app"; then
+    fail "not a bundle: dev-daily.sh replaced a plain folder"
+  fi
+  [[ -f "$repo/out/Data.app/keep" ]] || fail "not a bundle: the folder's file is gone"
+fi
+
+if [[ "$FAILURES" -gt 0 ]]; then
+  echo "$FAILURES dev-daily.sh check(s) failed" >&2
+  exit 1
+fi
+echo "dev-daily.sh checks passed"

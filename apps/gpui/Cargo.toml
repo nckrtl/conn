@@ -121,6 +121,21 @@ opt-level = 2
 [profile.dev.package.conn-state]
 opt-level = 2
 
+# Nick's daily `/Applications/Conn.app` (`scripts/dev-daily.sh`). It inherits `dev`, including
+# the per-package settings above, and changes only what a long-running app needs.
+[profile.dev-daily]
+inherits = "dev"
+# At opt-level 0 conn-app's `__eh_frame` is about 34 MiB. Apple's arm64 compact unwind stores a
+# 24-bit offset into that section, so frames past 16 MiB cannot unwind and `catch_unwind` fails.
+# Level 1 brings it to about 13.6 MiB (2026-12-03) and keeps the UI fast. `scripts/dev-daily.sh`
+# stops when the section reaches the limit; raise this level if it does.
+opt-level = 1
+# File and line in backtraces and `.ips` reports, without full debuginfo in `target`.
+debug = "line-tables-only"
+# A `debug_assert!` in `gpui-pre` must not abort the daily app; `dev`, tests and CI keep them on.
+debug-assertions = false
+overflow-checks = true
+
 [profile.release]
 opt-level = 3
 codegen-units = 1

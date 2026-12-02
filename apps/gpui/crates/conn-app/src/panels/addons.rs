@@ -946,20 +946,51 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
     bundled_panels_dir_for_exe(&exe)
 }
 
+/// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.
+#[must_use]
+pub(crate) fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app")
+        .then(|| contents.join("Resources").join("panels"))
+}
+
 /// [`bundled_panels_dir`] for the executable at `exe`, when that folder exists.
 #[must_use]
 pub(crate) fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
-    let dir = exe.parent()?.parent()?.join("Resources").join("panels");
-    dir.is_dir().then_some(dir)
+    bundled_panels_dir_for(exe).filter(|dir| dir.is_dir())
 }
 
 /// Adds bundled add-ons whose id no user-local, `CONN_PANELS_DIR` or Orbit profile panel already
-/// claims, so those overrides always win over what ships in the app.
+/// claims, so those overrides always win over what ships in the app — except for the privileged
+/// official `mcp-addon` panel, where the app bundle's copy always wins so a user or profile copy
+/// never shadows it.
 #[must_use]
 pub(crate) fn merge_bundled_addons(
     mut merged: Vec<PanelAddon>,
     bundled: Vec<PanelAddon>,
 ) -> Vec<PanelAddon> {
+    let privileged_ids: HashSet<String> = bundled
+        .iter()
+        .filter(|addon| addon.manifest.id == "mcp-addon")
+        .map(|addon| addon.manifest.id.clone())
+        .collect();
+    if !privileged_ids.is_empty() {
+        merged.retain(|addon| {
+            if privileged_ids.contains(&addon.manifest.id) {
+                log::warn!(
+                    "skipping panel add-on `{}`: the app bundles a privileged panel with that id",
+                    addon.manifest.id
+                );
+                false
+            } else {
+                true
+            }
+        });
+    }
     let mut seen: HashSet<String> = merged.iter().map(|a| a.manifest.id.clone()).collect();
     let before = merged.len();
     merged.extend(
@@ -967,7 +998,7 @@ pub(crate) fn merge_bundled_addons(
             .into_iter()
             .filter(|addon| seen.insert(addon.manifest.id.clone())),
     );
-    if merged.len() != before {
+    if merged.len() != before || !privileged_ids.is_empty() {
         merged.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     }
     merged
@@ -1383,6 +1414,60 @@ mod tests {
                 "addon icon `{name:?}` mapped to `{path}` which is missing from embedded assets"
             );
         }
+    }
+
+    #[test]
+    fn bundled_panels_live_inside_an_app_bundle() {
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/Applications/Conn.app/Contents/MacOS/conn")),
+            Some(PathBuf::from(
+                "/Applications/Conn.app/Contents/Resources/panels"
+            ))
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/tmp/Conn Dev.app/Contents/MacOS/conn")),
+            Some(PathBuf::from("/tmp/Conn Dev.app/Contents/Resources/panels")),
+            "a signed dev bundle"
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/repo/target/debug/conn")),
+            None
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/home/u/.conn/panels/MacOS/conn")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_user_copy_never_shadows_a_bundled_panel() {
+        let temp = TempDir::new().expect("temp dir");
+        let write = |dir: &Path, name: &str| {
+            let addon = dir.join("mcp");
+            fs::create_dir_all(addon.join("dist")).expect("dist");
+            fs::write(addon.join("dist/index.html"), "<html></html>").expect("entry");
+            fs::write(
+                addon.join(MANIFEST_FILENAME),
+                serde_json::json!({
+                    "id": "mcp-addon", "name": name, "entry": "dist/index.html",
+                    "capabilities": ["mcp.call"], "tools": []
+                })
+                .to_string(),
+            )
+            .expect("manifest");
+        };
+        let bundled = temp.path().join("Conn.app/Contents/Resources/panels");
+        let user = temp.path().join("user-panels");
+        write(&bundled, "Official");
+        write(&user, "Shadow");
+        let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
+        let _user = set_test_panels_dir(user);
+        let addons = load_addons();
+        assert_eq!(addons.len(), 1, "{addons:?}");
+        assert_eq!(addons[0].manifest.name, "Official");
+        assert!(addons[0].bundled);
+        let root = addons[0].root_dir.clone().expect("root");
+        assert_eq!(root.parent(), bundled.canonicalize().ok().as_deref());
     }
 
     #[test]

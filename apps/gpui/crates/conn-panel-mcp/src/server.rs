@@ -32,7 +32,17 @@ impl McpPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> (Entity<InputState>, Entity<InputState>) {
-        if let Some(inputs) = self.row_inputs.get(&row.id) {
+        let expected_meta = (
+            self.project_key.clone().unwrap_or_default(),
+            self.selected_server()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+            is_env,
+            Self::row_value_fingerprint(&row.name, &row.value),
+        );
+        if self.row_editor_meta.get(&row.id) == Some(&expected_meta)
+            && let Some(inputs) = self.row_inputs.get(&row.id)
+        {
             return inputs.clone();
         }
         let placeholder = name_placeholder.to_owned();
@@ -54,6 +64,7 @@ impl McpPanel {
                     return;
                 }
                 let text = input.read(cx).value().to_string();
+                let mut updated_fp = None;
                 this.edit_selected_server(cx, |server| {
                     let rows = if is_env {
                         &mut server.env
@@ -66,11 +77,17 @@ impl McpPanel {
                         } else {
                             target.value = text;
                         }
+                        updated_fp = Some(Self::row_value_fingerprint(&target.name, &target.value));
                     }
                 });
+                if let (Some(meta), Some(fp)) = (this.row_editor_meta.get_mut(&row_id), updated_fp)
+                {
+                    meta.3 = fp;
+                }
             });
             subs.push(sub);
         }
+        self.row_editor_meta.insert(row.id.clone(), expected_meta);
         self.row_subscriptions.insert(row.id.clone(), subs);
         self.row_inputs
             .insert(row.id.clone(), (name.clone(), value.clone()));
@@ -306,6 +323,7 @@ impl McpPanel {
                                     entity_remove.update(cx, |panel, cx| {
                                         panel.row_inputs.remove(&id);
                                         panel.row_subscriptions.remove(&id);
+                                        panel.row_editor_meta.remove(&id);
                                         panel.edit_selected_server(cx, |server| {
                                             let rows = if is_env {
                                                 &mut server.env

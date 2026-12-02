@@ -95,6 +95,9 @@ struct BridgeState {
     #[cfg(feature = "panel-api")]
     nodes: Option<(super::nodes_relay::Relay, String)>,
     expected_token: Arc<str>,
+    /// The web MCP panel's host, present when the panel holds an `mcp.*` capability.
+    #[cfg(feature = "panel-mcp")]
+    mcp: Option<conn_mcp_client::bridge::McpBridge>,
     static_roots: HashMap<String, StaticAddonRoot>,
     capabilities: HashSet<String>,
     allowed_origins: HashSet<String>,
@@ -112,6 +115,8 @@ pub(crate) struct WebBridge {
     port: u16,
     token: String,
     shutdown: Option<watch::Sender<bool>>,
+    #[cfg(feature = "panel-mcp")]
+    mcp: Option<conn_mcp_client::bridge::McpBridge>,
     requests_scope: Option<Arc<Mutex<RequestsScope>>>,
 }
 
@@ -152,6 +157,10 @@ impl WebBridge {
             let _guard = crate::live::RT.enter();
             TcpListener::from_std(std_listener)?
         };
+        #[cfg(feature = "panel-mcp")]
+        let mcp = start_mcp_bridge(&config.capabilities);
+        #[cfg(feature = "panel-mcp")]
+        let mcp_for_drop = mcp.clone();
         #[cfg(feature = "panel-api")]
         let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_ORBIT_GATEWAY))
             .then(super::nodes_relay::Relay::default);
@@ -168,6 +177,8 @@ impl WebBridge {
                 .clone()
                 .map(|relay| (relay, format!("http://127.0.0.1:{port}"))),
             expected_token: Arc::from(token.as_str()),
+            #[cfg(feature = "panel-mcp")]
+            mcp,
             static_roots: config.static_roots,
             capabilities: config.capabilities,
             allowed_origins: config.allowed_origins,
@@ -199,8 +210,74 @@ impl WebBridge {
             port,
             token,
             shutdown: Some(shutdown_tx),
+            #[cfg(feature = "panel-mcp")]
+            mcp: mcp_for_drop,
             requests_scope,
         })
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn set_mcp_context(
+        &self,
+        context: &super::web_panel::WebPanelContext,
+        linked: bool,
+        owner_environment: Option<&str>,
+        confirmed_general: bool,
+    ) {
+        let Some(mcp) = &self.mcp else {
+            return;
+        };
+        let Some(env) = owner_environment.map(str::trim).filter(|s| !s.is_empty()) else {
+            // Unresolved ownership must never fall back to app-wide `default`.
+            mcp.clear_config_context();
+            return;
+        };
+        let raw_project = context
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let qualified_project: Option<String> = if confirmed_general {
+            // Confirmed General (primary or linked) maps to app-wide `default`, even when the
+            // shell carries a nonempty scratch project ID.
+            None
+        } else {
+            match (linked, raw_project) {
+                // Unresolved selected thread (before shell lookup confirms its project).
+                (_, None) => {
+                    mcp.clear_config_context();
+                    return;
+                }
+                // Linked project: accept already-qualified `<env>:<id>` or qualify a raw project ID.
+                (true, Some(key)) => {
+                    if key
+                        .strip_prefix(env)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                    {
+                        Some(key.to_owned())
+                    } else {
+                        Some(format!("{env}:{key}"))
+                    }
+                }
+                // Primary owned project.
+                (false, Some(key)) => Some(key.to_owned()),
+            }
+        };
+        // Only a primary owned project gets a local workspace import root; confirmed General and
+        // linked threads never bind one.
+        let root = context
+            .workspace_root
+            .as_deref()
+            .filter(|_| !linked && qualified_project.is_some())
+            .map(Path::new);
+        mcp.set_config_context(&context.owner_key, qualified_project.as_deref(), root);
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn set_mcp_editor_visible(&self, visible: bool) {
+        if let Some(mcp) = &self.mcp {
+            mcp.set_config_visible(visible);
+        }
     }
 
     /// Points `/api/requests` at `project_id`'s saved requests; `None` (projectless) has none.
@@ -238,7 +315,51 @@ impl Drop for WebBridge {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(true);
         }
+        #[cfg(feature = "panel-mcp")]
+        if let Some(mcp) = self.mcp.take() {
+            crate::live::RT.spawn(async move { mcp.disconnect_all().await });
+        }
     }
+}
+
+/// A host for the panel's MCP actions when it declares any `mcp.*` capability. Its sessions
+/// are its own; the saved servers are the native panel's, read on every action.
+#[cfg(feature = "panel-mcp")]
+fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::bridge::McpBridge> {
+    use conn_mcp_client::bridge::{
+        CAPABILITY_MCP_CALL, CAPABILITY_MCP_CONFIGURE, CAPABILITY_MCP_CONNECT,
+        CAPABILITY_MCP_SERVERS, McpBridge,
+    };
+    if ![
+        CAPABILITY_MCP_SERVERS,
+        CAPABILITY_MCP_CONFIGURE,
+        CAPABILITY_MCP_CONNECT,
+        CAPABILITY_MCP_CALL,
+    ]
+    .iter()
+    .any(|cap| capabilities.contains(*cap))
+    {
+        return None;
+    }
+    let (sessions, mut events) = conn_mcp_client::McpSessions::new();
+    let path = conn_panel_mcp::store_path()?;
+    let read_path = path.clone();
+    let bridge = McpBridge::new(
+        sessions,
+        Arc::new(move || {
+            conn_mcp_client::store::McpServerStore::load_from_file(&read_path).unwrap_or_default()
+        }),
+    )
+    .with_config_file(path);
+    // The channel is bounded, so it is always drained; tool-list changes and closes reach the
+    // bridge's state. The observer holds no session, so the loop ends with the bridge.
+    let observe = bridge.event_observer();
+    crate::live::RT.spawn(async move {
+        while let Some(event) = events.recv().await {
+            observe(&event);
+        }
+    });
+    Some(bridge)
 }
 
 /// 32 random bytes from the OS CSPRNG (`/dev/urandom`), formatted as 64 lowercase hex characters.
@@ -679,7 +800,7 @@ async fn read_request_head(stream: &mut TcpStream) -> Option<ParsedHead> {
     })
 }
 
-#[cfg(feature = "panel-api")]
+#[cfg(any(feature = "panel-api", feature = "panel-mcp"))]
 async fn read_exact_body(
     stream: &mut TcpStream,
     prefix: Vec<u8>,
@@ -708,6 +829,73 @@ async fn read_exact_body(
         body.extend_from_slice(&chunk[..read]);
     }
     Some(body)
+}
+
+/// `POST /mcp`: one [`conn_mcp_client::bridge::McpBridgeAction`], answered with its
+/// [`conn_mcp_client::bridge::McpBridgeReply`]. 403 when the panel lacks the action's capability.
+#[cfg(feature = "panel-mcp")]
+async fn handle_mcp_action(
+    stream: &mut TcpStream,
+    body_prefix: Vec<u8>,
+    content_length: usize,
+    state: &BridgeState,
+    cors: &str,
+) -> Vec<u8> {
+    let json = Some("application/json; charset=utf-8");
+    let Some(mcp) = &state.mcp else {
+        return build_http_response(
+            403,
+            "Forbidden",
+            json,
+            cors,
+            &json_error_body("Missing capability: mcp.servers"),
+        );
+    };
+    if content_length > MAX_BODY_BYTES {
+        return build_http_response(
+            413,
+            "Payload Too Large",
+            json,
+            cors,
+            &json_error_body("Request payload too large"),
+        );
+    }
+    let Some(raw_body) = read_exact_body(stream, body_prefix, content_length).await else {
+        return build_http_response(
+            400,
+            "Bad Request",
+            json,
+            cors,
+            &json_error_body("Incomplete request body"),
+        );
+    };
+    let action = match serde_json::from_slice::<conn_mcp_client::bridge::McpBridgeAction>(&raw_body)
+    {
+        Ok(action) => action,
+        Err(_) => {
+            return build_http_response(
+                400,
+                "Bad Request",
+                json,
+                cors,
+                &json_error_body("Invalid MCP action"),
+            );
+        }
+    };
+    let capability = action.capability();
+    if !state.capabilities.contains(capability) {
+        return build_http_response(
+            403,
+            "Forbidden",
+            json,
+            cors,
+            &json_error_body(&format!("Missing capability: {capability}")),
+        );
+    }
+    let reply = mcp.dispatch(action, &state.capabilities).await;
+    let body = serde_json::to_vec(&reply)
+        .unwrap_or_else(|_| json_error_body("Failed to serialize response"));
+    build_http_response(200, "OK", json, cors, &body)
 }
 
 async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
@@ -935,6 +1123,30 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                 }
             }
         }
+        ("POST", "/mcp") => {
+            #[cfg(feature = "panel-mcp")]
+            {
+                handle_mcp_action(
+                    &mut stream,
+                    head.body_prefix,
+                    head.content_length,
+                    &state,
+                    &cors,
+                )
+                .await
+            }
+            #[cfg(not(feature = "panel-mcp"))]
+            {
+                let _ = head.body_prefix;
+                build_http_response(
+                    501,
+                    "Not Implemented",
+                    Some("application/json; charset=utf-8"),
+                    &cors,
+                    &json_error_body("MCP is not enabled in this build"),
+                )
+            }
+        }
         #[cfg(feature = "panel-api")]
         ("GET" | "POST", "/api/requests") if state.requests.is_some() => {
             let is_get = head.method == "GET";
@@ -1084,6 +1296,123 @@ async fn handle_requests(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(feature = "panel-mcp")]
+    #[test]
+    fn mcp_settings_endpoint_requires_a_visible_owner_and_a_write_grant() {
+        use conn_mcp_client::{
+            McpSessions,
+            bridge::{CAPABILITY_MCP_CONFIGURE, McpBridge},
+            store::McpServerStore,
+        };
+        use serde_json::json;
+        let dir = tempfile::tempdir().expect("isolated native store");
+        let path = dir.path().join("mcp.json");
+        let read_path = path.clone();
+        let (sessions, _events) = McpSessions::new();
+        let mcp = McpBridge::new(
+            sessions,
+            Arc::new(move || McpServerStore::load_from_file(&read_path).unwrap_or_default()),
+        )
+        .with_config_file(path.clone());
+        mcp.set_config_context("local:A", Some("p"), Some(dir.path()));
+        let host = WebBridge {
+            #[cfg(feature = "panel-api")]
+            nodes: None,
+            port: 0,
+            token: String::new(),
+            shutdown: None,
+            requests_scope: None,
+            mcp: Some(mcp.clone()),
+        };
+        let mut state = BridgeState {
+            #[cfg(feature = "panel-api")]
+            nodes: None,
+            expected_token: random_token_hex().expect("test token").into(),
+            mcp: Some(mcp.clone()),
+            static_roots: HashMap::new(),
+            allowed_origins: HashSet::new(),
+            capabilities: HashSet::new(),
+            requests: None,
+        };
+        async fn post(state: &BridgeState, body: serde_json::Value) -> (u16, serde_json::Value) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("test listener");
+            let addr = listener.local_addr().expect("listen address");
+            let server = async {
+                let (stream, _) = listener.accept().await.expect("test connection");
+                handle_connection(
+                    stream,
+                    Arc::new(BridgeState {
+                        #[cfg(feature = "panel-api")]
+                        nodes: None,
+                        expected_token: state.expected_token.clone(),
+                        mcp: state.mcp.clone(),
+                        static_roots: state.static_roots.clone(),
+                        capabilities: state.capabilities.clone(),
+                        allowed_origins: state.allowed_origins.clone(),
+                        requests: None,
+                    }),
+                )
+                .await;
+            };
+            let client = async {
+                let res = reqwest::Client::new()
+                    .post(format!("http://{addr}/mcp"))
+                    .bearer_auth(state.expected_token.as_ref())
+                    .json(&body)
+                    .send()
+                    .await
+                    .expect("bridge response");
+                (res.status().as_u16(), res.json().await.expect("JSON reply"))
+            };
+            tokio::join!(server, client).1
+        }
+        let change = json!({"action":"configureServer","ownerKey":"local:A","projectKey":"p","change":{"op":"create"}});
+        crate::live::RT.block_on(async {
+            assert_eq!(post(&state, change.clone()).await.0, 403);
+            state.capabilities.insert(CAPABILITY_MCP_CONFIGURE.into());
+            assert!(
+                post(&state, change.clone()).await.1["error"].is_string(),
+                "hidden editor denied"
+            );
+            assert!(!path.exists(), "refused updates leave the store absent");
+            mcp.set_config_visible(true);
+            let (status, response) = post(&state, change.clone()).await;
+            assert_eq!(status, 200);
+            assert!(
+                response["error"].is_null() && response["result"]["servers"][0]["selected"] == true
+            );
+            let context = super::super::web_panel::WebPanelContext {
+                owner_key: "linked:B".into(),
+                thread_id: Some("B".into()),
+                project_id: Some("linked:p".into()),
+                workspace_root: Some(dir.path().to_str().expect("test path").into()),
+            };
+            fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{"local-only":{"command":"fixture"}}}"#).expect("local fixture");
+            let config = |owner: &str, project: &str| json!({"action":"serverConfig","ownerKey":owner,"projectKey":project});
+            let local = post(&state, config("local:A","p")).await.1;
+            let source_id = local["result"]["imports"][0]["id"].as_str().expect("local import");
+            host.set_mcp_context(&context, true, Some("linked"), false);
+            let linked = post(&state, config("linked:B","linked:p")).await.1;
+            assert_eq!(linked["result"]["imports"], json!([]));
+            let import = json!({"action":"configureServer","ownerKey":"linked:B","projectKey":"linked:p","change":{"op":"import","serverId":source_id}});
+            assert!(post(&state, import).await.1["error"].is_string());
+            host.set_mcp_context(&context, true, Some("unrelated"), false);
+            assert!(post(&state, config("linked:B","linked:p")).await.1["error"].is_string());
+            assert!(
+                post(&state, change).await.1["error"].is_string(),
+                "old owner denied"
+            );
+        });
+        let store = McpServerStore::load_from_file(&path).expect("native store");
+        assert_eq!(store.project("p").expect("saved project").servers.len(), 1);
+        assert!(
+            store.project("linked:p").is_none(),
+            "no cross-environment writes"
+        );
+    }
 
     #[test]
     fn allowed_origin_matches_only_local_loopback_hosts() {

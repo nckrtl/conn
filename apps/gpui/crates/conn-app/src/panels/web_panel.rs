@@ -144,10 +144,16 @@ impl WebPanelConfig {
     /// - Orbit-hosted HTTPS URLs (`https://*.orbit`, `https://*.test`) may ONLY use the strictly
     ///   scoped `orbit.gateway` capability (never arbitrary `api.send`).
     /// - Arbitrary public HTTPS URLs receive zero bridge capabilities.
+    /// - `mcp.*` grants hold only for the bundled MCP Client panel ([`Self::grant_allowed`]).
     #[must_use]
     pub(crate) fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
         if super::addons::is_loopback_url(base_url) {
-            return self.capabilities.iter().cloned().collect();
+            return self
+                .capabilities
+                .iter()
+                .filter(|cap| self.grant_allowed(cap))
+                .cloned()
+                .collect();
         }
         if super::addons::is_orbit_hosted_panel_url(base_url)
             && self
@@ -160,6 +166,33 @@ impl WebPanelConfig {
             return caps;
         }
         HashSet::new()
+    }
+
+    /// A declared capability this panel may hold. `mcp.*` grants reach local MCP servers and
+    /// saved credentials, so only the MCP Client panel the app bundle carries, served from its
+    /// own files, keeps them; a user or profile copy with the same id, another add-on, or this
+    /// one at a loopback, dev or remote URL does not.
+    fn grant_allowed(&self, capability: &str) -> bool {
+        if !capability.starts_with("mcp.") {
+            return true;
+        }
+        #[cfg(feature = "panel-mcp")]
+        {
+            let served_root = self
+                .static_root
+                .as_ref()
+                .filter(|_| self.external_url.is_none())
+                .map(|root| root.root_dir.as_path());
+            conn_mcp_client::bridge::mcp_capability_eligible(
+                &self.id,
+                served_root,
+                super::addons::bundled_panels_dir().as_deref(),
+            )
+        }
+        #[cfg(not(feature = "panel-mcp"))]
+        {
+            false
+        }
     }
 
     /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
@@ -214,7 +247,12 @@ impl WebPanelConfig {
             static_roots.insert(self.id.clone(), root);
         }
         let capabilities = match &self.external_url {
-            None => self.capabilities.iter().cloned().collect(),
+            None => self
+                .capabilities
+                .iter()
+                .filter(|cap| self.grant_allowed(cap))
+                .cloned()
+                .collect(),
             Some(external) => self.effective_capabilities(external),
         };
         // Saved requests never reach a remote origin.
@@ -881,6 +919,18 @@ impl WebPanelHost {
         }
     }
 
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn bind_mcp_editor(
+        &self,
+        linked: bool,
+        owner_environment: Option<&str>,
+        confirmed_general: bool,
+    ) {
+        if let Some(bridge) = &self.bridge {
+            bridge.set_mcp_context(&self.context, linked, owner_environment, confirmed_general);
+        }
+    }
+
     pub(super) fn tab_closed(&self) {
         #[cfg(feature = "panel-api")]
         if let Some(nodes) = self
@@ -893,6 +943,10 @@ impl WebPanelHost {
     }
 
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+        #[cfg(feature = "panel-mcp")]
+        if let Some(bridge) = &self.bridge {
+            bridge.set_mcp_editor_visible(visible);
+        }
         self.surface
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
     }
@@ -1376,6 +1430,56 @@ mod tests {
         let bundled = config(None).bridge_config();
         assert!(bundled.static_roots.contains_key("orbit"));
         assert!(bundled.allowed_origins.is_empty());
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    #[test]
+    fn only_the_bundled_mcp_entry_keeps_mcp_grants() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let bundled_dir = temp.path().join("Conn.app/Contents/Resources/panels");
+        let official = bundled_dir.join("mcp-addon");
+        let user_copy = temp.path().join("home/.conn/panels/mcp-addon");
+        for dir in [&official, &user_copy] {
+            std::fs::create_dir_all(dir).expect("panel dir");
+        }
+        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
+        let config = |id: &str, root: &std::path::Path, external: Option<&str>| WebPanelConfig {
+            id: id.to_owned(),
+            label: "MCP Client".to_owned(),
+            external_url: external.map(str::to_owned),
+            static_root: Some(StaticAddonRoot {
+                root_dir: root.to_path_buf(),
+                entry_rel_path: "dist/index.html".to_owned(),
+            }),
+            capabilities: vec!["mcp.call".to_owned(), "api.send".to_owned()],
+            requests_store: None,
+        };
+        let bundled = config("mcp-addon", &official, None);
+        assert!(bundled.bridge_config().capabilities.contains("mcp.call"));
+        assert!(
+            bundled
+                .effective_capabilities("http://127.0.0.1:1/panels/mcp-addon/dist/index.html")
+                .contains("mcp.call")
+        );
+        for (why, denied) in [
+            (
+                "a user copy with the official id",
+                config("mcp-addon", &user_copy, None),
+            ),
+            (
+                "the bundled copy at a loopback dev URL",
+                config("mcp-addon", &official, Some("http://127.0.0.1:5173")),
+            ),
+            ("another add-on", config("other-addon", &user_copy, None)),
+            (
+                "another add-on at a loopback",
+                config("other-addon", &user_copy, Some("http://localhost:5173")),
+            ),
+        ] {
+            let caps = denied.bridge_config().capabilities;
+            assert!(!caps.contains("mcp.call"), "{why}: {caps:?}");
+            assert!(caps.contains("api.send"), "{why}: other grants stay");
+        }
     }
 
     #[test]

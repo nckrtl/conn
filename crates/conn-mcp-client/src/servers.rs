@@ -104,6 +104,34 @@ pub fn new_mcp_server(base_url: Option<&str>) -> McpServerDraft {
     }
 }
 
+/// Copies a server draft with fresh ids and `" copy"` appended to non-empty names.
+pub fn duplicate_server(server: &McpServerDraft) -> McpServerDraft {
+    let dup_rows = |rows: &[McpRow]| -> Vec<McpRow> {
+        rows.iter()
+            .map(|row| McpRow {
+                id: new_row_id(),
+                name: row.name.clone(),
+                value: row.value.clone(),
+                enabled: row.enabled,
+            })
+            .collect()
+    };
+    McpServerDraft {
+        id: new_row_id(),
+        name: if server.name.is_empty() {
+            String::new()
+        } else {
+            format!("{} copy", server.name)
+        },
+        transport: server.transport,
+        command_line: server.command_line.clone(),
+        url: server.url.clone(),
+        headers: dup_rows(&server.headers),
+        env: dup_rows(&server.env),
+        cwd: server.cwd.clone(),
+    }
+}
+
 /// The server's name, or what it runs or reaches.
 pub fn mcp_server_label(server: &McpServerDraft) -> String {
     let name = server.name.trim();
@@ -287,6 +315,109 @@ fn enabled_rows(rows: &[McpRow]) -> impl Iterator<Item = &McpRow> {
         .filter(|row| row.enabled && !row.name.trim().is_empty())
 }
 
+/// Non-reversible fingerprint of an [`McpServer`]'s effective transport configuration.
+///
+/// Compares parsed HTTP/SSE URLs (normalizing host casing and explicit default ports) and
+/// preserves each header's ordered values while ignoring name casing and ordering between
+/// distinct header names, without retaining literal header or environment values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct McpServerFingerprint(u128, u128);
+
+/// Computes a non-reversible fingerprint of `server`'s effective transport configuration.
+pub fn effective_server_fingerprint(server: &McpServer) -> McpServerFingerprint {
+    struct Hasher {
+        h1: u128,
+        h2: u128,
+    }
+    impl Hasher {
+        fn new() -> Self {
+            Self {
+                h1: 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d,
+                h2: 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834,
+            }
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.h1 ^= u128::from(b);
+                self.h1 = self
+                    .h1
+                    .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+                self.h2 = self
+                    .h2
+                    .wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+                    ^ u128::from(b.wrapping_add(0x5a));
+            }
+        }
+        fn write_len(&mut self, len: usize) {
+            self.write(&(len as u64).to_le_bytes());
+        }
+        fn write_str(&mut self, s: &str) {
+            self.write_len(s.len());
+            self.write(s.as_bytes());
+        }
+        fn finish(self) -> McpServerFingerprint {
+            McpServerFingerprint(self.h1, self.h2)
+        }
+    }
+
+    let mut h = Hasher::new();
+    match server {
+        McpServer::Stdio {
+            command,
+            args,
+            cwd,
+            env,
+        } => {
+            h.write_str("stdio");
+            h.write_str(command);
+            h.write_len(args.len());
+            for arg in args {
+                h.write_str(arg);
+            }
+            h.write_str(cwd.as_deref().unwrap_or(""));
+            h.write_len(env.len());
+            for (k, v) in env {
+                h.write_str(k);
+                h.write_str(v);
+            }
+        }
+        McpServer::Http { url, headers } | McpServer::Sse { url, headers } => {
+            h.write_str(if matches!(server, McpServer::Http { .. }) {
+                "http"
+            } else {
+                "sse"
+            });
+            let normalized_url = crate::transport::parse_server_url(url)
+                .map(|mut parsed| {
+                    parsed.set_fragment(None);
+                    parsed.to_string()
+                })
+                .unwrap_or_else(|_| url.clone());
+            h.write_str(&normalized_url);
+            let mut normalized_headers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+            for header in headers {
+                let name = header.name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                normalized_headers
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(header.value.as_str());
+            }
+            h.write_len(normalized_headers.len());
+            for (name, values) in normalized_headers {
+                h.write_str(&name);
+                h.write_len(values.len());
+                for value in values {
+                    h.write_str(value);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// The draft as the desktop connects to it; `project_cwd` stands in for an empty folder.
 pub fn to_desktop_mcp_server(
     server: &McpServerDraft,
@@ -346,6 +477,17 @@ fn rows_from(record: Option<&Value>) -> Vec<McpRow> {
 }
 
 /// The servers in a project's `.mcp.json` (Claude Code's `mcpServers` or VS Code's `servers`).
+/// Native import candidates from a workspace's regular `.mcp.json` file.
+pub fn project_mcp_servers(root: &std::path::Path) -> Vec<McpServerDraft> {
+    let path = root.join(".mcp.json");
+    if !path.is_file() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .map(|text| servers_from_mcp_json(&text))
+        .unwrap_or_default()
+}
+
 /// Ids are stable per name, so the panel can tell an imported server from a new one.
 pub fn servers_from_mcp_json(contents: &str) -> Vec<McpServerDraft> {
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(contents) else {
@@ -1104,6 +1246,87 @@ mod tests {
             expand_template("users://{id}/posts", &values(&[("id", "a/b")])),
             "users://a%2Fb/posts",
             "simple"
+        );
+    }
+
+    #[test]
+    fn effective_server_fingerprint_normalizes_urls_and_preserves_repeated_headers() {
+        let h = |name: &str, value: &str| McpHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        let a = McpServer::Http {
+            url: "https://Example.COM:443/mcp".to_owned(),
+            headers: vec![
+                h("X-Multi", "one"),
+                h("Authorization", "Bearer a"),
+                h("x-multi", "two"),
+                h("   ", "ignored"),
+            ],
+        };
+        let b = McpServer::Http {
+            url: "https://example.com/mcp".to_owned(),
+            headers: vec![
+                h("authorization", "Bearer a"),
+                h("X-MULTI", "one"),
+                h("x-multi", "two"),
+            ],
+        };
+        assert_eq!(
+            effective_server_fingerprint(&a),
+            effective_server_fingerprint(&b),
+            "host case, explicit default port, distinct header order, and header name case normalize"
+        );
+
+        let changed_earlier_repeat = McpServer::Http {
+            url: "https://example.com/mcp".to_owned(),
+            headers: vec![
+                h("authorization", "Bearer a"),
+                h("x-multi", "CHANGED"),
+                h("x-multi", "two"),
+            ],
+        };
+        assert_ne!(
+            effective_server_fingerprint(&a),
+            effective_server_fingerprint(&changed_earlier_repeat),
+            "changing an earlier repeated header value changes the fingerprint"
+        );
+
+        let reordered_repeat = McpServer::Http {
+            url: "https://example.com/mcp".to_owned(),
+            headers: vec![
+                h("authorization", "Bearer a"),
+                h("x-multi", "two"),
+                h("x-multi", "one"),
+            ],
+        };
+        assert_ne!(
+            effective_server_fingerprint(&a),
+            effective_server_fingerprint(&reordered_repeat),
+            "reordering repeated values for the same header changes the fingerprint"
+        );
+
+        let with_fragment = McpServer::Http {
+            url: "https://example.com/mcp?mode=1#section-a".to_owned(),
+            headers: vec![],
+        };
+        let with_other_fragment = McpServer::Http {
+            url: "https://example.com/mcp?mode=1#section-b".to_owned(),
+            headers: vec![],
+        };
+        let with_different_query = McpServer::Http {
+            url: "https://example.com/mcp?mode=2#section-a".to_owned(),
+            headers: vec![],
+        };
+        assert_eq!(
+            effective_server_fingerprint(&with_fragment),
+            effective_server_fingerprint(&with_other_fragment),
+            "URL fragment changes do not change the transport fingerprint"
+        );
+        assert_ne!(
+            effective_server_fingerprint(&with_fragment),
+            effective_server_fingerprint(&with_different_query),
+            "URL query changes do change the transport fingerprint"
         );
     }
 }

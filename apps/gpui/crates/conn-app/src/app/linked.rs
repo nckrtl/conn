@@ -708,6 +708,43 @@ impl ConnApp {
         self.linked.opened_scratch = Some((project_id, environment));
     }
 
+    /// Classifies whether `project_id` is a General (scratch) project in linked `environment`,
+    /// using that environment's own shell and canonical project root.
+    pub(super) fn is_linked_scratch_project(
+        &self,
+        environment: &str,
+        project_id: &str,
+        fallback_root: Option<&str>,
+    ) -> bool {
+        if self
+            .linked
+            .opened_scratch
+            .as_ref()
+            .is_some_and(|(pid, env)| pid == project_id && env == environment)
+        {
+            return true;
+        }
+        let canonical_root = self
+            .linked
+            .shells
+            .shell(environment)
+            .and_then(|shell| shell.project(project_id))
+            .map(|project| project.workspace_root.as_str())
+            .or(fallback_root);
+        match (
+            self.linked
+                .scratch_roots
+                .get(environment)
+                .map(String::as_str),
+            canonical_root,
+        ) {
+            (Some(scratch), Some(root)) => {
+                scratch.trim_end_matches('/') == root.trim_end_matches('/')
+            }
+            _ => false,
+        }
+    }
+
     /// The label of the environment a thread lives on, for its hover card and details
     /// (`environmentLabelById.get(thread.environmentId)`): a linked environment's own label, else
     /// the primary connection's.

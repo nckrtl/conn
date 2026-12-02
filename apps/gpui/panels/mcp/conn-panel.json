@@ -14,7 +14,7 @@
         "properties": {
           "server": {
             "type": "string",
-            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server selected in the panel."
+            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server this panel connected last, else the selected one."
           },
           "serverId": {
             "type": "string",
@@ -39,7 +39,7 @@
           },
           "server": {
             "type": "string",
-            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server selected in the panel."
+            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server this panel connected last, else the selected one."
           },
           "serverId": {
             "type": "string",

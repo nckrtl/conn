@@ -112,6 +112,14 @@ impl ConnApp {
             None => self.connection.clone().map(Some),
         };
         let (history_key, history_hostname) = self.browser_history_context(project_id.as_deref());
+        let confirmed_general = project_id.as_deref().is_some_and(|pid| {
+            pid.trim().is_empty()
+                || self.is_scratch_project_in_environment(
+                    linked_environment.as_deref(),
+                    pid,
+                    panel_root.as_deref(),
+                )
+        });
         self.right_panel.update(cx, |panel, cx| {
             if let Some(connection) = files_connection {
                 panel.set_files_connection(connection, cx);
@@ -121,6 +129,7 @@ impl ConnApp {
             panel.set_browser_history_context(history_key, history_hostname, cx);
             panel.set_owner(panel_owner, cx);
             panel.set_linked_environment(linked_environment, cx);
+            panel.set_confirmed_general(confirmed_general);
             panel.set_context(project_id.clone(), panel_root, thread_id, shell_thread, cx);
             panel.show_surface(&surface, surface_visible, cx);
         });

@@ -4,6 +4,9 @@
 //! reducers here as [`McpSessions`](super::McpSessions) answers and its events arrive.
 
 use std::collections::HashMap;
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -129,6 +132,10 @@ pub fn list_of<T: serde::de::DeserializeOwned>(response: &McpResponse, name: &st
 pub struct McpProjectServers {
     pub servers: Vec<McpServerDraft>,
     pub selected_id: Option<String>,
+    /// Durable environment ownership marker for legacy raw-key entries; prevents a linked
+    /// environment from claiming an unproven primary raw entry if primary is temporarily absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_environment: Option<String>,
 }
 
 impl McpProjectServers {
@@ -188,6 +195,166 @@ impl McpServerStore {
             .entry(project_key.to_owned())
             .or_default()
     }
+
+    /// Changes after a committed in-process edit, so mounted native editors can reload.
+    pub fn file_revision() -> u64 {
+        STORE_REVISION.load(Ordering::Acquire)
+    }
+
+    /// Serializes concurrent in-process writers, loads the latest store from `path` (failing on
+    /// unreadable/malformed files), applies `change`, and atomically writes the result.
+    pub fn transact_file<T>(
+        path: &Path,
+        project_key: &str,
+        change: impl FnOnce(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
+        let _guard = STORE_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = Self::load_from_file(path)?;
+        let value = store.commit_to_file(path, project_key, change)?;
+        STORE_REVISION.fetch_add(1, Ordering::Release);
+        Ok((store, value))
+    }
+
+    /// Reads the store from `path`. Only a genuinely absent file (`NotFound`) returns an empty
+    /// store; unreadable files (e.g. mode `0200`), malformed JSON, and dangling or unreadable
+    /// symlinks return an error so a caller never overwrites existing projects with an empty store.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let target = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::canonicalize(path).map_err(|e| format!("could not read servers: {e}"))?
+            }
+            Ok(_) => path.to_path_buf(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(format!("could not read servers: {err}")),
+        };
+        let text =
+            std::fs::read_to_string(&target).map_err(|e| format!("could not read servers: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("could not read servers: {e}"))
+    }
+
+    /// Writes the store to `path` whole or not at all: a private file beside it, then a rename
+    /// over it. On any failure the file keeps its old bytes and no temporary file is left.
+    pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
+        self.write_to_file_with(path, |file, json| file.write_all(json))
+    }
+
+    /// Applies `change` to the project's servers and writes the store. When the write fails the
+    /// change is undone, so nothing acts on servers that were not saved.
+    pub fn commit_to_file<T>(
+        &mut self,
+        path: &Path,
+        project_key: &str,
+        change: impl FnOnce(&mut Self, &str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.commit_to_file_with(path, project_key, change, |file, json| file.write_all(json))
+    }
+
+    fn commit_to_file_with<T>(
+        &mut self,
+        path: &Path,
+        project_key: &str,
+        change: impl FnOnce(&mut Self, &str) -> Result<T, String>,
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+    ) -> Result<T, String> {
+        let before = self.clone();
+        let value = change(self, project_key)?;
+        if let Err(error) = self.write_to_file_with(path, write) {
+            *self = before;
+            return Err(error);
+        }
+        Ok(value)
+    }
+
+    fn write_to_file_with(
+        &self,
+        path: &Path,
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let json =
+            serde_json::to_vec_pretty(self).map_err(|e| format!("could not save servers: {e}"))?;
+        replace_file(path, &json, write).map_err(|e| format!("could not save servers: {e}"))
+    }
+}
+
+static STORE_REVISION: AtomicU64 = AtomicU64::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static STORE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Replaces `path` with `bytes` through a same-folder temporary file created owner-only (saved
+/// servers carry headers and env). An existing file's permissions carry over.
+///
+/// Respects real write permissions on an existing file (refusing to overwrite a read-only file via
+/// directory-level `rename`) and preserves an existing symlink by atomically replacing its
+/// resolved target (failing cleanly on dangling or unwritable symlink targets).
+fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let resolved = std::fs::canonicalize(path)?;
+            std::fs::OpenOptions::new().write(true).open(&resolved)?;
+            resolved
+        }
+        Ok(_) => {
+            std::fs::OpenOptions::new().write(true).open(path)?;
+            path.to_path_buf()
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(err) => return Err(err),
+    };
+    let dir = target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = target.file_name().map_or_else(
+        || "store".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let existing = std::fs::metadata(&target)
+        .ok()
+        .map(|meta| meta.permissions());
+    let result = (|| {
+        let mut file = create_private(&tmp)?;
+        write(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(permissions) = existing {
+            std::fs::set_permissions(&tmp, permissions)?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 // ─── Sessions ───────────────────────────────────────────────────────────────
@@ -513,8 +680,12 @@ pub struct AgentMcpResult {
 
 /// The connected session's summary for the agent that asked for it.
 pub fn agent_connect_result(draft: &McpServerDraft, session: &McpSession) -> AgentMcpResult {
+    agent_connect_summary(mcp_server_label(draft), session)
+}
+
+pub(crate) fn agent_connect_summary(server: String, session: &McpSession) -> AgentMcpResult {
     AgentMcpResult {
-        server: mcp_server_label(draft),
+        server,
         server_info: session.info.as_ref().map(|info| {
             format!(
                 "{} {}",
@@ -545,20 +716,8 @@ pub fn agent_call_server<'a>(
     project: Option<&'a McpProjectServers>,
     wanted: Option<&str>,
 ) -> Result<&'a McpServerDraft, String> {
-    let servers = project.map_or(&[][..], |project| project.servers.as_slice());
-    let wanted_lower = wanted
-        .map(|name| name.trim().to_lowercase())
-        .filter(|name| !name.is_empty());
-    let draft = match &wanted_lower {
-        Some(wanted) => servers.iter().find(|server| {
-            server.name.trim().to_lowercase() == *wanted
-                || server.url.trim().to_lowercase() == *wanted
-        }),
-        None => project
-            .and_then(McpProjectServers::selected)
-            .or_else(|| servers.first()),
-    };
-    draft.ok_or_else(|| {
+    find_agent_server(project, wanted).ok_or_else(|| {
+        let servers = project.map_or(&[][..], |project| project.servers.as_slice());
         let names = servers.iter().map(mcp_server_label).collect::<Vec<_>>();
         let names = if names.is_empty() {
             "none".to_owned()
@@ -571,6 +730,25 @@ pub fn agent_call_server<'a>(
             .unwrap_or_default();
         format!("No saved MCP server{named}. Servers: {names}. Add one with mcp_connect.")
     })
+}
+
+pub(crate) fn find_agent_server<'a>(
+    project: Option<&'a McpProjectServers>,
+    wanted: Option<&str>,
+) -> Option<&'a McpServerDraft> {
+    let servers = project.map_or(&[][..], |project| project.servers.as_slice());
+    let wanted_lower = wanted
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty());
+    match &wanted_lower {
+        Some(wanted) => servers.iter().find(|server| {
+            server.name.trim().to_lowercase() == *wanted
+                || server.url.trim().to_lowercase() == *wanted
+        }),
+        None => project
+            .and_then(McpProjectServers::selected)
+            .or_else(|| servers.first()),
+    }
 }
 
 /// Prepares an agent's tool call the way a user makes one: selects the tool, fills its form,

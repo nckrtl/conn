@@ -1109,7 +1109,7 @@ impl McpPanel {
                 session_key.clone(),
                 (
                     project_key,
-                    server.id.clone(),
+                    server.id,
                     effective_server_fingerprint(&desktop_server),
                 ),
             );

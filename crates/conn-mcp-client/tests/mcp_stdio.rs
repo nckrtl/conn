@@ -2381,6 +2381,66 @@ mod web_bridge {
         bridge.disconnect_all().await;
     }
 
+    // A Tokio timeout around dispatch cannot interrupt a recursive std::sync::Mutex lock.
+    // Run the fixture on its own OS thread so the deadline still fails the test on deadlock.
+    #[expect(
+        clippy::expect_used,
+        reason = "test fixture failures must fail the regression"
+    )]
+    fn connected_file_backed_read(action: &'static str) {
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("fixture runtime");
+            runtime.block_on(async {
+                let dir = tempfile_dir(action);
+                let path = dir.join("mcp.json");
+                let mut store = McpServerStore::default();
+                store.project_mut("p").add(stdio("a", "A", ""));
+                store.write_to_file(&path).expect("save store");
+                let (bridge, _) = bridge(Vec::new());
+                let bridge = bridge.with_config_file(path);
+                bridge.set_config_context("local:thread", Some("p"), Some(&dir));
+                bridge.set_config_visible(true);
+                let mut granted = all();
+                granted.insert(conn_mcp_client::bridge::CAPABILITY_MCP_CONFIGURE.into());
+                let connected = bridge.dispatch(page_connect("a", None), &granted).await;
+                assert_eq!(connected.error, None, "{connected:?}");
+                let generation = connected.generation.expect("connected generation");
+                let read = serde_json::from_value(json!({
+                    "action": action, "projectKey": "p", "ownerKey": "local:thread"
+                }))
+                .expect("read action");
+                let reply = bridge.dispatch(read, &granted).await;
+                assert_eq!(reply.error, None, "{reply:?}");
+                let server = &reply.result["servers"][0];
+                assert_eq!(server["id"], "a", "saved server returned");
+                assert_eq!(server["connected"], true, "live connection remains usable");
+                assert_eq!(server["generation"], generation, "same live generation");
+                assert_eq!(server["logGeneration"], generation, "owner retains its log");
+                bridge.disconnect_all().await;
+                std::fs::remove_dir_all(dir).expect("remove fixture");
+            });
+            done.send(()).expect("test waiting");
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("connected file-backed read must finish without deadlocking");
+        worker.join().expect("fixture finished");
+    }
+
+    #[test]
+    fn file_backed_servers_read_after_connection_does_not_deadlock() {
+        connected_file_backed_read("servers");
+    }
+
+    #[test]
+    fn file_backed_settings_read_after_connection_does_not_deadlock() {
+        connected_file_backed_read("serverConfig");
+    }
+
     #[tokio::test]
     async fn malformed_store_file_fails_without_tearing_down_live_session() {
         let dir = tempfile_dir("malformed-store");

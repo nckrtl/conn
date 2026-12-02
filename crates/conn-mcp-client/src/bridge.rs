@@ -522,9 +522,17 @@ impl McpBridge {
                     .await
             }
             McpBridgeAction::Servers { project_key } => {
-                let servers = self.editor.with_owner(&project_key, |owner, root| {
-                    self.servers(&store, &project_key, owner.map(AsRef::as_ref), root)
+                // Snapshot the route before computing liveness; never run it under the
+                // editor lock, where a route read would deadlock.
+                let (owner, root) = self.editor.with_owner(&project_key, |owner, root| {
+                    (owner.cloned(), root.map(|root| root.map(str::to_owned)))
                 });
+                let servers = self.servers(
+                    &store,
+                    &project_key,
+                    owner.as_deref(),
+                    root.as_ref().map(|root| root.as_deref()),
+                );
                 McpBridgeReply::ok(json!({ "servers": servers }), 0.0)
             }
             McpBridgeAction::Connect {

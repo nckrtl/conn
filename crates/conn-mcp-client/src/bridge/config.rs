@@ -355,12 +355,12 @@ impl McpBridge {
         scope: ConfigScope,
         change: Option<Change>,
     ) -> Result<(Value, Option<String>), String> {
-        let route = self
+        let route_guard = self
             .editor
             .route
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let route = route
+        let route = route_guard
             .as_ref()
             .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
             .ok_or("The panel context changed. Reload the server settings.")?;
@@ -421,15 +421,21 @@ impl McpBridge {
                 None,
             )
         };
+        // Keep ownership stable through the store transaction, then release the route
+        // before `servers` checks liveness using the captured runtime root.
+        let owner = Arc::clone(&route.owner);
+        let project = route.project.clone();
+        let root = route.root.clone();
+        drop(route_guard);
         let drafts = store
-            .project(&route.project)
+            .project(&project)
             .map_or(&[][..], |p| p.servers.as_slice());
         let servers: Vec<_> = self
             .servers(
                 &store,
-                &route.project,
-                Some(&route.owner),
-                Some(route.root.as_deref().and_then(Path::to_str)),
+                &project,
+                Some(&owner),
+                Some(root.as_deref().and_then(Path::to_str)),
             )
             .into_iter()
             .zip(drafts)

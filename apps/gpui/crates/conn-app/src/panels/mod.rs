@@ -1369,7 +1369,7 @@ impl RightPanel {
         let context = self.web_panel_context();
         #[cfg(feature = "panel-api")]
         if let Some(web_api) = &self.web_api {
-            let ctx_copy = context.clone();
+            let ctx_copy = context;
             web_api.update(cx, |host, cx| host.set_context(ctx_copy, cx));
         }
         for (id, host) in &self.addon_hosts {
@@ -1860,11 +1860,11 @@ impl RightPanel {
         }
         let tokens = self.tokens.clone();
         let mcp = cx.new(|cx| McpPanel::new(tokens, window, cx));
-        let project = self.mcp_project_key.clone();
+        let project = self.mcp_editor_scope.native_project_key();
         let root = self
             .workspace_root
             .clone()
-            .filter(|_| self.linked_environment.is_none() && project.is_some());
+            .filter(|_| self.linked_environment.is_none() && self.mcp_project_key.is_some());
         mcp.update(cx, |p, cx| p.set_project(project, root, cx));
         self.mcp = Some(mcp.clone());
         mcp
@@ -2441,10 +2441,10 @@ impl RightPanel {
         }
         #[cfg(feature = "panel-mcp")]
         if let Some(mcp) = &self.mcp {
-            let key = self.mcp_project_key.clone();
+            let key = self.mcp_editor_scope.native_project_key();
             let root = workspace_root
                 .clone()
-                .filter(|_| self.linked_environment.is_none() && key.is_some());
+                .filter(|_| self.linked_environment.is_none() && self.mcp_project_key.is_some());
             mcp.update(cx, |p, cx| p.set_project(key, root, cx));
         }
         self.project_id = project_id;
@@ -3080,7 +3080,7 @@ impl RightPanel {
                 &raw_pid,
                 &scoped_key,
             )?;
-            let target = (owner.clone(), raw_pid.clone(), scoped_key.clone());
+            let target = (owner.clone(), raw_pid.clone(), scoped_key);
             let confirming = self.mcp_legacy_confirm.as_ref() == Some(&target);
             let label = format!(
                 "{count} legacy saved MCP server{} found for {raw_pid} — assign to {}?",
@@ -3094,7 +3094,7 @@ impl RightPanel {
 
             let mut actions = h_flex().items_center().gap_2();
             if confirming {
-                let target_confirm = target.clone();
+                let target_confirm = target;
                 actions = actions
                     .child(
                         div()

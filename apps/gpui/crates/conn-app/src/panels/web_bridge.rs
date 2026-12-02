@@ -123,6 +123,18 @@ pub(crate) enum McpEditorScope {
     Project(String),
 }
 
+#[cfg(feature = "panel-mcp")]
+impl McpEditorScope {
+    /// Native controls need a storage key even for General; unresolved ownership stays disabled.
+    pub(super) fn native_project_key(&self) -> Option<String> {
+        match self {
+            Self::Unresolved => None,
+            Self::General => Some(conn_mcp_client::bridge::DEFAULT_PROJECT_KEY.to_owned()),
+            Self::Project(key) => Some(key.clone()),
+        }
+    }
+}
+
 /// Loopback HTTP bridge bound to `127.0.0.1:0`. Dropping it signals clean shutdown.
 pub(crate) struct WebBridge {
     #[cfg(feature = "panel-api")]

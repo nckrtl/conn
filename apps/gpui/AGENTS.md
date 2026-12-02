@@ -66,6 +66,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 - No continuously repainting animations that peg the GPU on high-refresh displays.
 - Every new interactive element, card, row or section gets an AX element through `crates/conn-app/src/a11y.rs` (`.id(...)` + `a11y_button` / `a11y_group` / `a11y_tab` / …): a stable dotted id (`thread-details.pr.0`, `chat.approval.<id>`) and a human label. Nick's annotator selects UI only through the AX tree. Nest separately selectable controls inside their row's group.
 - GPUI has no Tokio runtime on its main thread: run `conn-client` on a dedicated Tokio runtime and bridge events into GPUI entities over bounded channels (see `.refs/threadbear/desktop/gpui/src/main.rs`).
+- MCP ownership: confirmed General threads use `DEFAULT_PROJECT_KEY` in the native panel and no `project_id` in web context; unresolved owners stay unbound. Snapshot the MCP editor owner/root under the route lock, then release it before computing server liveness.
 
 ## Verification and git
 

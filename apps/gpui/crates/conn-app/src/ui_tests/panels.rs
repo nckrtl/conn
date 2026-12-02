@@ -947,6 +947,62 @@ async fn a_chat_file_link_opens_where_its_server_finds_the_file(cx: &mut TestApp
     );
 }
 
+/// Without the bundled add-on, confirmed General owners retain native MCP controls on first
+/// mount and after rebinding; an unresolved owner must not inherit those controls.
+#[cfg(feature = "panel-mcp")]
+#[gpui_kit::test]
+fn native_mcp_general_controls_survive_mount_and_rebinding(cx: &mut TestAppContext) {
+    let temp = tempfile::TempDir::new().expect("isolated MCP state");
+    let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("panels"));
+    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(None);
+    let _store = conn_panel_mcp::set_test_store_path(temp.path().join("mcp.json"));
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_scratch_project_for_test(Some("proj-other"));
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-other", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::Mcp, cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let panel = app.read(cx).right_panel_for_test().read(cx);
+        let native = panel.mcp_for_test().expect("native fallback mounted");
+        assert!(
+            native.read(cx).agent_state_for_test().0.is_some(),
+            "General opens the default bucket"
+        );
+        assert!(
+            window.try_find("mcp-main-tabs-scroll").is_some(),
+            "native editor is shown instead of the project-only empty state"
+        );
+    })
+    .expect("native MCP window");
+
+    for (scope, controls) in [
+        (crate::panels::McpEditorScope::Unresolved, false),
+        (crate::panels::McpEditorScope::General, true),
+    ] {
+        cx.update(|cx| {
+            let panel = app.read(cx).right_panel_for_test().clone();
+            panel.update(cx, |panel, cx| {
+                panel.set_mcp_editor_scope(scope);
+                panel.set_context(None, None, Some("thread-other".into()), None, cx);
+            });
+        });
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(
+                window.try_find("mcp-main-tabs-scroll").is_some(),
+                controls,
+                "native owner binding"
+            );
+        })
+        .expect("rebound MCP window");
+    }
+}
+
 #[gpui_kit::test]
 fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;

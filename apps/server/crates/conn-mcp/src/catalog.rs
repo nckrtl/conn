@@ -83,6 +83,31 @@ pub(crate) fn offered_with_links(tool: &str, outside: bool, links: bool) -> bool
 /// The tools a delegated child is not offered (`hiddenFromSubagents`).
 const SUBAGENT_HIDDEN: &str = include_str!("subagent-hidden.txt");
 
+/// Tools that open, read or control a Desktop surface, including its interactive requests.
+pub(crate) fn desktop_tool(tool: &str) -> bool {
+    tool.starts_with("panel_")
+        || tool.starts_with("preview_")
+        || tool.starts_with("conn_preview_")
+        || tool.starts_with("device_")
+        || matches!(
+            tool,
+            "files_definition"
+                | "files_selection"
+                | "files_reveal"
+                | "html_render"
+                | "database_query"
+                | "mcp_connect"
+                | "mcp_call"
+                | "request_secret"
+                | "request_credentials"
+                | "fill_credential"
+        )
+}
+
+pub(crate) fn offered_to_agent(tool: &str, caller: &crate::ThreadCaller) -> bool {
+    !caller.subagent || !(desktop_tool(tool) || SUBAGENT_HIDDEN.lines().any(|name| name == tool))
+}
+
 /// The forge tools (`hiddenWithoutForge`): hidden from an
 /// agent whose thread's project is on no forge the server reads.
 const FORGE_HIDDEN: &str = include_str!("forge-hidden.txt");
@@ -94,9 +119,7 @@ pub(crate) fn offered_to(tool: &str, caller: &crate::Caller, links: bool, forge:
         && (links || !crate::peers::hidden_while_links_off(tool))
         && match caller {
             crate::Caller::Client(_) => offered(tool, true),
-            crate::Caller::Thread(thread) => {
-                !thread.subagent || !SUBAGENT_HIDDEN.lines().any(|name| name == tool)
-            }
+            crate::Caller::Thread(thread) => offered_to_agent(tool, thread),
         }
 }
 

@@ -257,6 +257,13 @@ async fn call(
     let found = catalog::tool(name)
         .filter(|_| catalog::offered_to(name, caller, service.links_enabled(), forge));
     let Some((tool, order)) = found else {
+        if matches!(caller, Caller::Thread(thread) if thread.subagent)
+            && catalog::desktop_tool(name)
+        {
+            return invalid(
+                "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
+            );
+        }
         return invalid(&format!("Tool '{name}' not found"));
     };
     let capture = ResultCapture::start(service, caller, name, &arguments);

@@ -12,7 +12,7 @@ use super::*;
 
 /// Issues and revokes real `/mcp` credentials, as the server's host does.
 #[derive(Default)]
-struct CredentialHost(OnceLock<Arc<McpService>>);
+pub(super) struct CredentialHost(pub(super) OnceLock<Arc<McpService>>);
 
 fn request(session: &AgentSession) -> ThreadCredentialRequest {
     ThreadCredentialRequest {

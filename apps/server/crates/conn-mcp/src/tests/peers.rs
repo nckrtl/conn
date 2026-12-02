@@ -426,6 +426,122 @@ async fn a_peer_links_work_stays_within_its_link() {
     .await;
 }
 
+/// Use the credentials the engine actually handed each provider session on this server.
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full(
+        "peers-desktop-access",
+        Some(host.clone()),
+        fake,
+        Some(Arc::new(StandIn {
+            enabled: true,
+            ..Default::default()
+        })),
+    );
+    host.0.set(f.service.clone()).ok().unwrap();
+    let provider_caller = |id: &str| {
+        let servers = crate::lock(&servers);
+        let auth = &servers[0].headers[0].1;
+        let caller = f
+            .service
+            .resolve_thread_token(auth.strip_prefix("Bearer ").unwrap())
+            .unwrap();
+        assert_eq!(caller.thread_id, id);
+        Caller::Thread(caller)
+    };
+    let mut link = Client::open(&f.service, linked("full-access")).await;
+    let main_id = launch_as_swamp(&mut link, "Main", "hang", "full-access", "default").await;
+    until_provider_turn(&f, &main_id).await;
+    let mut main = Client::open(&f.service, provider_caller(&main_id)).await;
+    let desktop_tools = [
+        "panel_open",
+        "panel_list_tools",
+        "panel_call_tool",
+        "panel_set_route",
+        "preview_run",
+        "preview_act",
+        "conn_preview_list",
+        "conn_preview_close",
+        "files_selection",
+        "files_reveal",
+        "files_definition",
+        "database_query",
+        "mcp_connect",
+        "mcp_call",
+        "device_list",
+        "device_open",
+        "device_screenshot",
+        "device_close",
+        "html_render",
+        "request_secret",
+        "request_credentials",
+        "fill_credential",
+    ];
+    let listed = main.request("tools/list", json!({})).await;
+    for name in desktop_tools {
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name),
+            "{name}"
+        );
+    }
+    let broker = f.panels.as_ref().unwrap();
+    let mut desktop = broker.subscribe().unwrap();
+    let (result, ()) = tokio::join!(main.ok("panel_open", json!({"panel":"files"})), async {
+        let request = desktop.recv().await.unwrap();
+        assert_eq!(request.thread_id, main_id);
+        broker.respond(
+            from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"Mac"}))
+                .unwrap(),
+        );
+    });
+    assert_eq!(result["shownOn"], "Mac");
+
+    let local = main.ok("delegate_task", json!({"task":"hang"})).await;
+    let local_id = local["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, local_id).await;
+    let local = provider_caller(local_id);
+    let remote = link.ok("conn_thread_launch", json!({
+        "projectId":project_id(), "title":"From peer", "message":"hang",
+        "delegatedFrom":{"environmentId":"env-peer", "threadId":"parent-there", "title":"Parent"},
+        "modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},
+    })).await;
+    let remote_id = remote["threadId"].as_str().unwrap();
+    until_provider_turn(&f, remote_id).await;
+
+    for caller in [local, provider_caller(remote_id)] {
+        let mut child = Client::open(&f.service, caller).await;
+        let listed = child.request("tools/list", json!({})).await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for name in desktop_tools {
+            assert!(!tools.iter().any(|t| t["name"] == name), "{name}");
+            let (_, message) = rpc_error(&mut child, name, json!({})).await;
+            assert_eq!(
+                message,
+                "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
+                "{name}"
+            );
+        }
+        let search = child
+            .ok("tool_search", json!({"query":"device_screenshot"}))
+            .await;
+        assert_eq!(search["tools"], json!([]));
+        assert!(tools.iter().any(|t| t["name"] == "conn_environment_read"));
+        // html_preview captures with server-side headless Chrome; html_render displays in Conn.
+        assert!(tools.iter().any(|t| t["name"] == "html_preview"));
+        assert!(tools.iter().any(|t| t["name"] == "save_test_login"));
+        child.ok("conn_environment_read", json!({})).await;
+    }
+    assert!(desktop.try_recv().is_err());
+    f.service.config.engine.shutdown().await;
+}
+
 /// Only a remote `delegate_task` names a parent there: a launch an agent forwards loses the
 /// `delegatedFrom` it passed, so its thread is a top-level one; the task's launch keeps it.
 /// Here an agent's launch keeps it only when it names the agent's own thread.

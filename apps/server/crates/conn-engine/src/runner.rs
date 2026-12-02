@@ -656,7 +656,8 @@ impl Inner {
         runtime_policy: &RuntimePolicy,
         thread: &Value,
     ) -> Result<Option<Arc<LiveThread>>, String> {
-        let subagent = thread["lineage"]["relationshipToParent"] == "subagent";
+        let subagent = thread["lineage"]["relationshipToParent"] == "subagent"
+            || thread["delegatedFrom"].is_object();
         // Only a run that names no instance may go to the one configured provider.
         let provider = self.providers.resolve(instance).ok_or_else(|| {
             format!("No provider instance `{instance}` is configured on this server.")

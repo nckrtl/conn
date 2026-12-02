@@ -189,11 +189,14 @@ pub fn nats_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, NatsUrl
 }
 
 /// Whether `raw` starts with an explicit `wss://` authority: the prefix (any ASCII case)
-/// followed by a host, not `/` or `\`. URL parsing normalizes `wss:///host`, `wss://\host` and
-/// `wss:host` to `wss://host/`, so the parsed URL alone cannot tell them apart.
+/// followed by a host, not `/` or `\`, and no ASCII control character anywhere. URL parsing
+/// normalizes `wss:///host`, `wss://\host` and `wss:host` to `wss://host/`, and strips tabs and
+/// newlines before it reads the authority, so the parsed URL alone cannot tell them apart.
 fn explicit_wss_authority(raw: &str) -> bool {
-    raw.get(..6)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
+    !raw.bytes().any(|byte| byte.is_ascii_control())
+        && raw
+            .get(..6)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
         && raw
             .as_bytes()
             .get(6)
@@ -1530,6 +1533,11 @@ mod tests {
             json!("wss:///broker.example"),
             json!("wss://\\broker.example"),
             json!("wss:broker.example"),
+            // URL parsing strips tabs and newlines anywhere, so these too would normalize to
+            // a host that is not the one the Gateway wrote.
+            json!("wss://\t/broker.example"),
+            json!("wss://\r\n/broker.example"),
+            json!("wss://broker\t.example"),
             // async-nats logs the server address with its query: a token there would leak.
             json!("wss://nats.example.test/?token=secret-sentinel"),
             json!("wss://nats.example.test/?"),

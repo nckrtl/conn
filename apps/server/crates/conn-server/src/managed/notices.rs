@@ -92,9 +92,13 @@ pub fn nats_url(realtime: &Value) -> Result<Option<url::Url>, String> {
         Some(Value::String(raw)) => raw,
         Some(_) => return Err("nats_url is not text".into()),
     };
-    let url = url::Url::parse(raw.trim()).map_err(|_| "nats_url is not a URL".to_owned())?;
+    let raw = raw.trim();
+    let url = url::Url::parse(raw).map_err(|_| "nats_url is not a URL".to_owned())?;
     if url.scheme() != "wss" {
         return Err("nats_url must be wss".into());
+    }
+    if !explicit_wss_authority(raw) {
+        return Err("nats_url must name its host right after wss://".into());
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err("nats_url has no host".into());
@@ -106,6 +110,18 @@ pub fn nats_url(realtime: &Value) -> Result<Option<url::Url>, String> {
         return Err("nats_url must not carry a query or fragment".into());
     }
     Ok(Some(url))
+}
+
+/// Whether `raw` starts with an explicit `wss://` authority: the prefix (any ASCII case)
+/// followed by a host, not `/` or `\`. URL parsing normalizes `wss:///host`, `wss://\host` and
+/// `wss:host` to `wss://host/`, so the parsed URL alone cannot tell them apart.
+fn explicit_wss_authority(raw: &str) -> bool {
+    raw.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
+        && raw
+            .as_bytes()
+            .get(6)
+            .is_some_and(|next| *next != b'/' && *next != b'\\')
 }
 
 /// How often async-nats may reconnect on its own after a disconnect. The link drops the
@@ -452,6 +468,11 @@ mod tests {
             json!("not a url"),
             json!("wss://user:secret@10.44.0.2:4223"),
             json!("wss://user@10.44.0.2:4223"),
+            // URL parsing would quietly normalize these to `wss://broker.example/`: the Gateway
+            // must name an explicit authority.
+            json!("wss:///broker.example"),
+            json!("wss://\\broker.example"),
+            json!("wss:broker.example"),
             // async-nats logs the server address with its query: a token there would leak.
             json!("wss://nats.example.test/?token=secret-sentinel"),
             json!("wss://nats.example.test/?"),

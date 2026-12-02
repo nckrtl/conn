@@ -173,8 +173,10 @@ pub fn nats_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, NatsUrl
         Some(Value::String(raw)) => raw,
         Some(_) => return Err(NatsUrlError),
     };
-    let url = Url::parse(raw.trim()).map_err(|_| NatsUrlError)?;
+    let raw = raw.trim();
+    let url = Url::parse(raw).map_err(|_| NatsUrlError)?;
     if url.scheme() != "wss"
+        || !explicit_wss_authority(raw)
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -184,6 +186,18 @@ pub fn nats_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, NatsUrl
         return Err(NatsUrlError);
     }
     Ok(Some(url))
+}
+
+/// Whether `raw` starts with an explicit `wss://` authority: the prefix (any ASCII case)
+/// followed by a host, not `/` or `\`. URL parsing normalizes `wss:///host`, `wss://\host` and
+/// `wss:host` to `wss://host/`, so the parsed URL alone cannot tell them apart.
+fn explicit_wss_authority(raw: &str) -> bool {
+    raw.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"))
+        && raw
+            .as_bytes()
+            .get(6)
+            .is_some_and(|next| *next != b'/' && *next != b'\\')
 }
 
 /// A `nats_url` that is present but not a usable `wss://` URL.
@@ -1511,6 +1525,11 @@ mod tests {
             json!(""),
             json!("wss://"),
             json!("wss://conn-client:x@10.44.0.1:4223"),
+            // URL parsing would quietly normalize these to `wss://broker.example/`: the Gateway
+            // must name an explicit authority.
+            json!("wss:///broker.example"),
+            json!("wss://\\broker.example"),
+            json!("wss:broker.example"),
             // async-nats logs the server address with its query: a token there would leak.
             json!("wss://nats.example.test/?token=secret-sentinel"),
             json!("wss://nats.example.test/?"),

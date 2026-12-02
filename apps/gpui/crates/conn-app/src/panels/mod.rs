@@ -2246,7 +2246,7 @@ impl RightPanel {
         self.device.is_some()
     }
 
-    /// Subscribes to app-wide Orbit Gateway Reverb events from the shared Tasks WebSocket.
+    /// Subscribes to app-wide Orbit Gateway NATS events from the shared realtime follower.
     pub fn subscribe_orbit_events(
         &self,
         cx: &App,
@@ -2255,7 +2255,7 @@ impl RightPanel {
     }
 
     /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
-    /// shared Tasks Reverb WebSocket so `conn.profile.updated` pushes arrive live.
+    /// shared Orbit NATS follower so `PROFILE_NOTICES` pushes arrive live.
     pub fn set_orbit_profile_channel(&self, channel: Option<String>, cx: &App) {
         self.tasks.read(cx).set_orbit_profile_channel(channel);
     }

@@ -2,8 +2,8 @@
 //! logic shared by `conn-gpui` (macOS) and the SwiftUI iOS app (via UniFFI).
 //!
 //! Clients reach `https://gateway.orbit` over WireGuard with plain HTTPS and no credentials (the
-//! Gateway identifies callers by their WireGuard address). Both HTTPS (`OrbitGateway`) and Reverb
-//! WebSockets (`realtime`) verify TLS via `rustls-platform-verifier`, which calls Apple's
+//! Gateway identifies callers by their WireGuard address). Both HTTPS (`OrbitGateway`) and Orbit
+//! NATS WebSockets (`realtime`) verify TLS via `rustls-platform-verifier`, which calls Apple's
 //! `Security.framework` (`SecTrustEvaluateWithError`) on both macOS and iOS so the Orbit root CA
 //! installed in the macOS Keychain or iOS device trust store is trusted without duplicating roots.
 //!
@@ -241,28 +241,5 @@ mod live {
             Ok(environments) => println!("environments: {}", environments.len()),
             Err(error) => println!("environments: {:?}", error.reason),
         }
-    }
-
-    /// Opens the Reverb socket (GET discovery plus the wss handshake, no channel auth) and waits
-    /// for `pusher:connection_established`, proving the socket trusts the platform root store too.
-    #[tokio::test]
-    #[ignore = "needs the live Orbit Gateway"]
-    async fn opens_the_realtime_socket() {
-        use futures::StreamExt;
-        let client = client();
-        let socket = realtime::open_socket(&*client.transport()).await;
-        let Some(mut socket) = socket else {
-            panic!("no realtime socket");
-        };
-        let first = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next()).await;
-        let text = match first {
-            Ok(Some(Ok(message))) => message
-                .into_text()
-                .map(|t| t.to_string())
-                .unwrap_or_default(),
-            other => panic!("no first frame: {other:?}"),
-        };
-        assert!(text.contains("pusher:connection_established"), "{text}");
-        println!("realtime: connection established");
     }
 }

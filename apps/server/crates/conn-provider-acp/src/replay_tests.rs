@@ -7547,7 +7547,14 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
     use conn_provider_support::lines::Line;
     use conn_provider_support::process::ProcEvent;
 
-    for close_writer in [false, true] {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Stalled,
+        Closed,
+        StalledThenClose,
+    }
+
+    for mode in [Mode::Stalled, Mode::Closed, Mode::StalledThenClose] {
         // Tiny 1-slot writer channel so we can either stall or close the writer before Stop.
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>(1);
         let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
@@ -7753,69 +7760,125 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
         tokio::task::yield_now().await;
         assert!(session.has_turn().await);
 
-        if close_writer {
-            drop(stdin_rx);
-            let res = session
-                .interrupt_turn(conn_provider::InterruptInput {
-                    provider_thread,
-                    provider_turn_id: turn_id.into(),
-                })
-                .await;
-            assert!(
-                matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
-                "closed writer during grace interrupt must return SessionStopped, got {res:?}"
-            );
-            tokio::task::yield_now().await;
-            assert!(!session.has_turn().await);
-            let terminals: Vec<Value> = crate::lock(&events)
-                .iter()
-                .filter(|e| e["type"] == "turn.terminal")
-                .cloned()
-                .collect();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            assert_eq!(terminals[0]["status"], "interrupted");
-        } else {
-            // Fill the 1-slot writer queue so `session/cancel` blocks on `writer.send().await`.
-            writer_clone.send("blocker".to_owned()).await.unwrap();
-            let int_session = session.clone();
-            let int_task = tokio::spawn(async move {
-                int_session
+        match mode {
+            Mode::Closed => {
+                drop(stdin_rx);
+                let res = session
                     .interrupt_turn(conn_provider::InterruptInput {
                         provider_thread,
                         provider_turn_id: turn_id.into(),
                     })
-                    .await
-            });
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-
-            // Advance PAST the 2s grace timer while `session/cancel` is stalled on the full writer.
-            // Because `interrupt_turn` claimed and aborted the grace timer before dropping the lock,
-            // the grace timer MUST NOT race ahead and settle the turn as `completed`!
-            tokio::time::advance(Duration::from_secs(3)).await;
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            assert!(
-                crate::lock(&events)
+                    .await;
+                assert!(
+                    matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
+                    "closed writer during grace interrupt must return SessionStopped, got {res:?}"
+                );
+                tokio::task::yield_now().await;
+                assert!(!session.has_turn().await);
+                let terminals: Vec<Value> = crate::lock(&events)
                     .iter()
-                    .all(|e| e["type"] != "turn.terminal"),
-                "grace timer must not race ahead while session/cancel is blocked on writer"
-            );
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(terminals.len(), 1, "{terminals:?}");
+                assert_eq!(terminals[0]["status"], "interrupted");
+            }
+            Mode::Stalled => {
+                // Fill the 1-slot writer queue so `session/cancel` blocks on `writer.send().await`.
+                writer_clone.send("blocker".to_owned()).await.unwrap();
+                let int_session = session.clone();
+                let int_task = tokio::spawn(async move {
+                    int_session
+                        .interrupt_turn(conn_provider::InterruptInput {
+                            provider_thread,
+                            provider_turn_id: turn_id.into(),
+                        })
+                        .await
+                });
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
 
-            // Unblock the writer: drain blocker then verify `session/cancel` arrives and turn settles `interrupted`.
-            assert_eq!(stdin_rx.recv().await.as_deref(), Some("blocker"));
-            let cancel: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
-            assert_eq!(cancel["method"], "session/cancel");
-            int_task.await.unwrap().expect("interrupt_turn");
-            tokio::task::yield_now().await;
-            assert!(!session.has_turn().await);
-            let terminals: Vec<Value> = crate::lock(&events)
-                .iter()
-                .filter(|e| e["type"] == "turn.terminal")
-                .cloned()
-                .collect();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            assert_eq!(terminals[0]["status"], "interrupted");
+                // Advance PAST the 2s grace timer while `session/cancel` is stalled on the full writer.
+                // Because `interrupt_turn` aborted the grace timer and marked it cancelling before
+                // dropping the lock, the grace timer MUST NOT race ahead and settle `completed`!
+                tokio::time::advance(Duration::from_secs(3)).await;
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert!(
+                    crate::lock(&events)
+                        .iter()
+                        .all(|e| e["type"] != "turn.terminal"),
+                    "grace timer must not race ahead while session/cancel is blocked on writer"
+                );
+
+                // Unblock the writer: drain blocker then verify `session/cancel` arrives and turn settles `interrupted`.
+                assert_eq!(stdin_rx.recv().await.as_deref(), Some("blocker"));
+                let cancel: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+                assert_eq!(cancel["method"], "session/cancel");
+                int_task.await.unwrap().expect("interrupt_turn");
+                tokio::task::yield_now().await;
+                assert!(!session.has_turn().await);
+                let terminals: Vec<Value> = crate::lock(&events)
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(terminals.len(), 1, "{terminals:?}");
+                assert_eq!(terminals[0]["status"], "interrupted");
+            }
+            Mode::StalledThenClose => {
+                // Fill the 1-slot writer queue so `session/cancel` blocks on `writer.send().await`.
+                writer_clone.send("blocker".to_owned()).await.unwrap();
+                let int_session = session.clone();
+                let int_task = tokio::spawn(async move {
+                    int_session
+                        .interrupt_turn(conn_provider::InterruptInput {
+                            provider_thread,
+                            provider_turn_id: turn_id.into(),
+                        })
+                        .await
+                });
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+
+                // Concurrent `close()` runs while `interrupt_turn` is still awaiting the stalled
+                // writer: because the cancelling hold remains in `state`, `close()` flushes
+                // `interrupted` synchronously instead of dropping the terminal event.
+                session.close().await;
+                tokio::task::yield_now().await;
+                assert!(!session.has_turn().await);
+                let terminals_after_close: Vec<Value> = crate::lock(&events)
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    terminals_after_close.len(),
+                    1,
+                    "close() during stalled grace interrupt must emit interrupted once: {terminals_after_close:?}"
+                );
+                assert_eq!(terminals_after_close[0]["status"], "interrupted");
+
+                // Unblock `interrupt_turn` by dropping the writer receiver: no duplicate terminal.
+                drop(stdin_rx);
+                let res = int_task.await.unwrap();
+                assert!(
+                    matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
+                    "stalled interrupt after close must return SessionStopped, got {res:?}"
+                );
+                tokio::task::yield_now().await;
+                let terminals_final: Vec<Value> = crate::lock(&events)
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    terminals_final.len(),
+                    1,
+                    "resumed interrupt must not emit a duplicate terminal: {terminals_final:?}"
+                );
+                assert_eq!(terminals_final[0]["status"], "interrupted");
+            }
         }
     }
 }
@@ -7935,4 +7998,296 @@ async fn antigravity_eof_and_close_during_grace_with_native_reply_pending_emit_c
 
         let _ = std::fs::remove_dir_all(&profile);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_teardown_during_grace_with_permission_request_emits_completed_synchronously() {
+    for via_close in [false, true] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("initial", Vec::new()))
+            .await
+            .expect("start_turn");
+        let _p1 = harness.next_outbound().await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "thinking"}
+                    }
+                }
+            }))
+            .await;
+        tokio::task::yield_now().await;
+
+        let s_session = harness.session.clone();
+        let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+        let p2 = harness.next_outbound().await;
+
+        // Steer finishes before p1 -> enters 2s grace hold.
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 40, "outputTokens": 10}
+                }
+            }))
+            .await;
+        assert!(s_task.await.unwrap().is_ok());
+        harness.session.drain().await;
+        assert!(harness.session.has_turn().await);
+        assert!(harness.terminals().is_empty());
+
+        // A permission request arrives during the 2s grace hold (which would normally defer
+        // `prompt_settled`).
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": 999,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "toolCall": {
+                        "toolCallId": "perm-grace-1",
+                        "title": "Run shell command",
+                        "kind": "execute",
+                        "status": "pending"
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            }))
+            .await;
+        harness.session.drain().await;
+        assert!(harness.session.has_turn().await);
+        assert!(harness.terminals().is_empty());
+
+        if via_close {
+            harness.session.close().await;
+        } else {
+            harness
+                .inbound
+                .send(conn_provider_support::process::ProcEvent::Exited(
+                    conn_provider_support::process::ExitInfo {
+                        code: Some(0),
+                        signal: None,
+                        stderr_tail: String::new(),
+                    },
+                ))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            harness.session.drain().await;
+        }
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        assert!(!harness.session.has_turn().await);
+        let terminals = harness.terminals();
+        assert_eq!(
+            terminals.len(),
+            1,
+            "teardown (via_close={via_close}) with pending permission during grace must emit completed synchronously: {terminals:?}"
+        );
+        assert_eq!(terminals[0]["status"], "completed");
+        let usage = crate::lock(&harness.events)
+            .iter()
+            .rfind(|e| {
+                e["type"] == "provider_turn.updated" && e["providerTurn"]["status"] == "completed"
+            })
+            .and_then(|e| e["providerTurn"].get("turnTokenUsage"))
+            .cloned()
+            .expect("expected completed usage on teardown");
+        assert_eq!(usage["inputTokens"], 40);
+        assert_eq!(usage["outputTokens"], 10);
+        assert_eq!(usage["usageStatus"], "partial");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() {
+    let mut harness = MockAgyHarness::open("1.5.20").await;
+
+    // Turn 1 starts an outliving command tool and releases it via `await_background_tasks(..., false)`.
+    harness
+        .session
+        .start_turn(harness.turn_input("start background command", Vec::new()))
+        .await
+        .expect("start turn 1");
+    let p1 = harness.next_outbound().await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-bg-1",
+                    "kind": "execute",
+                    "title": "npm run dev",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "npm run dev", "WaitMsBeforeAsync": 10000}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 100,
+                    "size": 1048576
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p1["id"],
+            "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.session.drain().await;
+    assert!(
+        harness.session.has_turn().await,
+        "outliving command holds turn 1 open until released"
+    );
+
+    let matched = harness
+        .session
+        .await_background_tasks(conn_provider::AwaitBackgroundTasksInput {
+            provider_thread: harness.provider_thread.clone(),
+            task_ids: vec!["task-1".into()],
+            awaited: false,
+        })
+        .await
+        .expect("release background task");
+    assert_eq!(matched, vec!["task-1"]);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(session::FINALIZE_DEBOUNCE + Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.session.drain().await;
+    assert!(
+        !harness.session.has_turn().await,
+        "turn 1 should settle after releasing the outliving command"
+    );
+    assert_eq!(harness.terminals().len(), 1);
+    assert_eq!(harness.terminals()[0]["status"], "completed");
+
+    // Turn 2 hits busy rejection and enters the 1s retry backoff.
+    let mut turn2 = harness.turn_input("follow up", Vec::new());
+    turn2.run_id = "run-2".into();
+    turn2.run_ordinal = 2;
+    turn2.message.message_id = "m-2".into();
+    harness
+        .session
+        .start_turn(turn2)
+        .await
+        .expect("start turn 2");
+    let p2 = harness.next_outbound().await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+        }))
+        .await;
+    harness.session.drain().await;
+
+    // During Turn 2's busy retry backoff:
+    // 1) A completion for Turn 1's detached tool arrives — MUST be routed so its row completes.
+    // 2) A stray draining assistant chunk arrives — MUST be dropped and NOT emitted on Turn 2.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "cmd-bg-1",
+                    "status": "completed",
+                    "rawOutput": {"stdout": "server exited 0"}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "stray chunk during retry"}
+                }
+            }
+        }))
+        .await;
+    harness.session.drain().await;
+    tokio::task::yield_now().await;
+
+    let events_snapshot = crate::lock(&harness.events).clone();
+    let detached_completed = events_snapshot.iter().any(|e| {
+        e["type"] == "turn_item.updated"
+            && e["turnItem"]["status"] == "completed"
+            && e["turnItem"]["nativeItemRef"]["nativeId"] == "cmd-bg-1"
+            && e["turnItem"]["output"] == "server exited 0"
+    });
+    assert!(
+        detached_completed,
+        "detached tool from turn 1 must complete during turn 2 busy retry backoff: {events_snapshot:?}"
+    );
+    assert!(
+        !events_snapshot
+            .iter()
+            .any(|e| e.to_string().contains("stray chunk during retry")),
+        "stray draining chunk during retry backoff must still be dropped: {events_snapshot:?}"
+    );
+
+    // Advance past 1s backoff: Turn 2 retries and settles cleanly.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let p2_retry = harness.next_outbound().await;
+    assert_eq!(p2_retry["method"], "session/prompt");
+    assert_ne!(p2_retry["id"], p2["id"]);
+    harness.emit_user_echo("follow up").await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2_retry["id"],
+            "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    harness.session.drain().await;
+    tokio::task::yield_now().await;
+    assert!(!harness.session.has_turn().await);
+    let terminals = harness.terminals();
+    assert_eq!(terminals.len(), 2, "{terminals:?}");
+    assert_eq!(terminals[1]["status"], "completed");
 }

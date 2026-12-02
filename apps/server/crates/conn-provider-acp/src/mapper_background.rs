@@ -364,13 +364,6 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    pub(crate) fn clear_native_reply_pending(&mut self) {
-        if let Some(turn) = self.turn.as_mut() {
-            turn.bg.native_reply_pending = false;
-            turn.bg.reply_open = false;
-        }
-    }
-
     pub(crate) fn recheck_reply(&self, timer: &Timer) -> bool {
         matches!(timer,Timer::Finalize {turn,generation,open_reply:false}
             if self.turn.as_ref().is_some_and(|t| t.seq==*turn && t.bg.finalize_generation==*generation && !t.interrupted) && !self.has_deferred_work())

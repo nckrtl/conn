@@ -362,8 +362,10 @@ impl<E: Env> State<E> {
     }
 
     fn abort_pending_superseded_settle(&mut self) {
-        if let Some(pending) = self.pending_superseded_settle.take() {
-            pending.timer.abort();
+        if let Some(pending) = self.pending_superseded_settle.take()
+            && let Some(timer) = pending.timer
+        {
+            timer.abort();
         }
     }
 
@@ -450,7 +452,11 @@ impl<E: Env> State<E> {
 struct PendingSupersededSettle {
     generation: u64,
     outcome: PromptOutcome,
-    timer: tokio::task::JoinHandle<()>,
+    timer: Option<tokio::task::JoinHandle<()>>,
+    /// Set once `interrupt_turn` has claimed this grace hold for cancellation so the grace timer
+    /// cannot race ahead while `session/cancel` is being sent, while still keeping the hold
+    /// visible to `close()` / EOF teardown.
+    cancelling: bool,
 }
 
 enum InitialPrompt {
@@ -2070,6 +2076,10 @@ impl Inner {
                     .mapper
                     .mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
             }
+            if let Some(outs) = state.mapper.detached_tool_update(params) {
+                self.deliver(state, outs).await;
+                return;
+            }
             if matches!(kind, "usage_update" | "session_info_update") {
                 let (outs, _) = state.mapper.session_update_with_activity(params);
                 self.deliver(state, outs).await;
@@ -2957,7 +2967,7 @@ impl Inner {
                 if state
                     .pending_superseded_settle
                     .as_ref()
-                    .is_some_and(|pending| pending.generation == generation)
+                    .is_some_and(|pending| pending.generation == generation && !pending.cancelling)
                 {
                     inner
                         .flush_pending_superseded_settle(&mut state, true, false)
@@ -2967,7 +2977,8 @@ impl Inner {
             state.pending_superseded_settle = Some(PendingSupersededSettle {
                 generation,
                 outcome,
-                timer,
+                timer: Some(timer),
+                cancelling: false,
             });
             return;
         }
@@ -2984,8 +2995,8 @@ impl Inner {
         let Some(pending) = state.pending_superseded_settle.take() else {
             return;
         };
-        if !from_timer {
-            pending.timer.abort();
+        if !from_timer && let Some(timer) = pending.timer {
+            timer.abort();
         }
         self.finish_settled_turn(state, pending.generation, pending.outcome, teardown)
             .await;
@@ -3003,10 +3014,15 @@ impl Inner {
         }
         let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
         state.mapper.set_incomplete_usage(incomplete_usage);
+        let mut outs = if teardown {
+            state.mapper.prompt_settled_immediate(outcome)
+        } else {
+            state.mapper.prompt_settled(outcome)
+        };
         if teardown {
-            state.mapper.clear_native_reply_pending();
+            // Do not await wire replies or schedule new timers during EOF/close teardown.
+            outs.retain(|out| matches!(out, Out::Event(_)));
         }
-        let outs = state.mapper.prompt_settled(outcome);
         self.deliver(state, outs).await;
         if teardown {
             return;
@@ -4531,13 +4547,21 @@ impl Session for AcpSession {
                     Ok(())
                 }
                 StopStyle::Cancel => {
-                    // Claim any active grace hold (and stop its timer) before releasing the lock
-                    // to send `session/cancel` so backpressure on the writer cannot let the grace
-                    // timer race ahead and settle the turn as `completed`.
-                    let claimed_grace = state.pending_superseded_settle.take().map(|pending| {
-                        pending.timer.abort();
-                        (pending.generation, pending.outcome)
-                    });
+                    // Stop the grace timer and mark the hold as cancelling before releasing the
+                    // lock to send `session/cancel`: backpressure on the writer cannot let the
+                    // grace timer race ahead and settle `completed`, while keeping the hold in
+                    // `state` ensures concurrent `close()` / EOF teardown still flushes
+                    // `interrupted` synchronously.
+                    let in_grace = if let Some(pending) = state.pending_superseded_settle.as_mut() {
+                        if let Some(timer) = pending.timer.take() {
+                            timer.abort();
+                        }
+                        pending.cancelling = true;
+                        pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
+                        true
+                    } else {
+                        false
+                    };
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
                     drop(state);
@@ -4549,13 +4573,13 @@ impl Session for AcpSession {
                     } else {
                         false
                     };
-                    if let Some((generation, outcome)) = claimed_grace {
+                    if in_grace {
                         let mut state = inner.state.lock().await;
                         if state.mapper.current_provider_turn_id()
                             == Some(input.provider_turn_id.as_str())
                         {
                             inner
-                                .finish_settled_turn(&mut state, generation, outcome, false)
+                                .flush_pending_superseded_settle(&mut state, false, false)
                                 .await;
                         }
                         return if notified {

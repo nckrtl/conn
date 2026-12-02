@@ -954,6 +954,23 @@ impl<E: Env> Mapper<E> {
         self.session_update_with_activity(params).0
     }
 
+    /// Routes updates belonging to an already-detached background command or released tool from
+    /// an earlier turn, without touching the live turn. Returns `None` if `params` does not match
+    /// any known detached tool.
+    pub(crate) fn detached_tool_update(&mut self, params: &Value) -> Option<Vec<Out>> {
+        let session_id = params["sessionId"].as_str().unwrap_or("");
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        let mut out = Vec::new();
+        if self.project_detached_command(session_id, kind, update, &mut out)
+            || (self.turn.is_some()
+                && self.project_detached_unawaited_tool(session_id, kind, update, &mut out))
+        {
+            return Some(out);
+        }
+        None
+    }
+
     /// One `session/update` notification, also reporting whether it carried root-turn execution
     /// activity attributable to the active (non-settled) prompt after detached/wake filtering.
     pub(crate) fn session_update_with_activity(&mut self, params: &Value) -> (Vec<Out>, bool) {
@@ -2074,6 +2091,27 @@ impl<E: Env> Mapper<E> {
 
     /// The prompt settled: finalize with the status its outcome gives.
     pub(crate) fn prompt_settled(&mut self, outcome: PromptOutcome) -> Vec<Out> {
+        self.prompt_settled_inner(outcome, false)
+    }
+
+    /// Teardown settlement for a held pre-terminal outcome: cancel any pending runtime requests,
+    /// skip deferred finalization regardless of pending permissions/tools/native replies, and emit
+    /// `turn.terminal` synchronously.
+    pub(crate) fn prompt_settled_immediate(&mut self, outcome: PromptOutcome) -> Vec<Out> {
+        self.prompt_settled_inner(outcome, true)
+    }
+
+    fn prompt_settled_inner(&mut self, outcome: PromptOutcome, force_immediate: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        if force_immediate {
+            if let Some(turn) = self.turn.as_mut() {
+                turn.bg.finalize_generation += 1;
+                turn.bg.native_reply_pending = false;
+                turn.bg.reply_open = false;
+                turn.bg.steer_in_flight = false;
+            }
+            self.cancel_pending(&mut out);
+        }
         let interrupted = self.turn_interrupted();
         match outcome {
             PromptOutcome::Stopped(reason) => {
@@ -2099,7 +2137,8 @@ impl<E: Env> Mapper<E> {
                     _ => None,
                 };
                 if let Some(failure) = failure {
-                    return self.finalize("failed", Some(failure));
+                    out.extend(self.finalize("failed", Some(failure)));
+                    return out;
                 }
                 let status = if reason == "cancelled" {
                     if interrupted {
@@ -2110,20 +2149,25 @@ impl<E: Env> Mapper<E> {
                 } else {
                     "completed"
                 };
-                let mut out = Vec::new();
-                if self.settle_with_background(status, &mut out) {
+                if !force_immediate && self.settle_with_background(status, &mut out) {
                     return out;
                 }
                 out.extend(self.finalize(status, None));
                 out
             }
             PromptOutcome::Native(failure) => {
-                self.finalize_with_disposition("failed", Some(failure.detail), failure.disposition)
+                out.extend(self.finalize_with_disposition(
+                    "failed",
+                    Some(failure.detail),
+                    failure.disposition,
+                ));
+                out
             }
             PromptOutcome::Failed { message, code } => {
                 let status = if interrupted { "interrupted" } else { "failed" };
                 let failure = (self.flavor.prompt_failure)(&message, code);
-                self.finalize(status, Some(failure))
+                out.extend(self.finalize(status, Some(failure)));
+                out
             }
         }
     }

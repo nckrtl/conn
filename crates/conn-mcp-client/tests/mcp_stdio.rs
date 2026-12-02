@@ -2382,6 +2382,46 @@ mod web_bridge {
     }
 
     #[tokio::test]
+    async fn remote_thread_resolves_existing_servers_after_local_assignment() {
+        let dir = tempfile_dir("remote-legacy-assignment");
+        let path = dir.join("mcp.json");
+        let raw = "project:2841f20a820e72ff";
+        let env = "19d47977-2bb3-4e67-acf4-53db77c16ec4";
+        let scoped = format!("{env}:{raw}");
+        let mut saved = McpServerStore::default();
+        saved
+            .project_mut(raw)
+            .add(stdio("saved-id", "Existing server", "existing"));
+        saved.write_to_file(&path).unwrap();
+        let (sessions, _events) = super::sessions();
+        let bridge = McpBridge::new(sessions, Arc::new(McpServerStore::default))
+            .with_config_file(path.clone());
+        bridge.set_config_context(&format!("{env}:thread-1"), Some(&scoped), None);
+        let probe = || McpBridgeAction::AgentConnect {
+            project_key: scoped.clone(),
+            server: Some("__probe_list_servers__".into()),
+            server_id: None,
+            workspace_root: None,
+        };
+        let before = bridge.dispatch(probe(), &all()).await.error.unwrap();
+        assert!(before.contains("assign"), "{before}");
+        assert!(!before.contains("Existing server"));
+        McpServerStore::transact_file(&path, &scoped, |store, key| {
+            store.assign_legacy_project(env, raw, key)
+        })
+        .unwrap();
+        let after = bridge.dispatch(probe(), &all()).await.error.unwrap();
+        assert!(after.contains("Existing server (saved-id)"), "{after}");
+        let other = format!("other:{raw}");
+        bridge.set_config_context("other:thread-2", Some(&other), None);
+        let reply = bridge
+            .dispatch(McpBridgeAction::Servers { project_key: other }, &all())
+            .await;
+        assert_eq!(reply.result["servers"], json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn malformed_store_file_fails_without_tearing_down_live_session() {
         let dir = tempfile_dir("malformed-store");
         let path = dir.join("mcp.json");

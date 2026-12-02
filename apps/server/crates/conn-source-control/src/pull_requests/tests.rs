@@ -1630,3 +1630,120 @@ async fn create_pull_request_matches_t3s_recorded_runs() {
         let _ = std::fs::remove_dir_all(&stubs.dir);
     }
 }
+
+#[tokio::test]
+async fn create_pull_request_prefers_origin_over_upstream_by_default() {
+    let stubs = StubDir::new("pr-create-prefer-origin");
+    stubs.executable("gh", &[], "printf '%s\\n' fake-pr-token");
+    let checkout = stubs.dir.join("checkout");
+    std::fs::create_dir_all(&checkout).expect("checkout");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&checkout)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_DATE", "2026-11-20T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-11-20T00:00:00Z")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.com"]);
+    git(&["config", "protocol.allow", "never"]);
+    std::fs::write(checkout.join("a.txt"), "one\n").expect("write");
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    git(&["checkout", "-q", "-b", "feature"]);
+    std::fs::write(checkout.join("a.txt"), "two\n").expect("write");
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "feature"]);
+    git(&["remote", "add", "origin", "https://github.com/me/web.git"]);
+    git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/acme/web.git",
+    ]);
+    git(&["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+    git(&["config", "branch.feature.remote", "origin"]);
+    git(&["config", "branch.feature.merge", "refs/heads/feature"]);
+
+    let graphql_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = crate::http::fake::serve(move |request| {
+        if request.path.ends_with("/graphql") {
+            let turn = graphql_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let nodes = if turn == 0 {
+                json!([])
+            } else {
+                json!([{
+                    "number": 12,
+                    "title": "Feature",
+                    "url": "https://github.com/me/web/pull/12",
+                    "baseRefName": "main",
+                    "headRefName": "feature",
+                    "updatedAt": "2026-11-20T00:00:00Z",
+                    "isCrossRepository": false,
+                    "headRepository": {"nameWithOwner": "me/web"},
+                    "headRepositoryOwner": {"login": "me"}
+                }])
+            };
+            return (
+                200,
+                json!({"data": {"_0_repository": {"pullRequests": {"nodes": nodes}}}}).to_string(),
+            );
+        }
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/repos/me/web") => (200, json!({"default_branch": "main"}).to_string()),
+            ("POST", "/repos/me/web/pulls") => (201, json!({"number": 12}).to_string()),
+            _ => (404, json!({"message": "Not Found"}).to_string()),
+        }
+    })
+    .await;
+
+    let child_env = stubs.path_env();
+    let settings = Settings::default();
+    let env = Environment::fixed([]);
+    let endpoints = Endpoints {
+        github_rest: Some(server.base.clone()),
+    };
+    let ctx = DiscoveryContext {
+        cwd: &checkout,
+        home: Some(&stubs.dir),
+        settings: &settings,
+        env: &env,
+        endpoints: &endpoints,
+        child_env: &child_env,
+    };
+    let request = create::CreateRequest {
+        title: "Feature",
+        body: "Body",
+        base: None,
+        draft: false,
+    };
+    let drafts = RecordedDrafts {
+        is_draft: false,
+        fails: None,
+        calls: std::sync::Mutex::default(),
+    };
+
+    let result = create::create_pull_request(ctx, &request, &drafts)
+        .await
+        .expect("create PR on origin");
+    assert_eq!(result["status"], "created");
+    assert_eq!(result["url"], "https://github.com/me/web/pull/12");
+
+    let requests = server.requests.lock().expect("requests");
+    let create_req = requests
+        .iter()
+        .find(|r| r.method == "POST" && r.path.ends_with("/pulls"))
+        .expect("POST /pulls request");
+    assert_eq!(create_req.path, "/repos/me/web/pulls");
+    let create_body: Value = serde_json::from_str(&create_req.body).expect("JSON");
+    assert_eq!(create_body["head"], "feature");
+    assert_eq!(create_body["base"], "main");
+    let _ = std::fs::remove_dir_all(&stubs.dir);
+}

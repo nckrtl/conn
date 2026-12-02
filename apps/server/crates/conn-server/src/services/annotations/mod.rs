@@ -967,7 +967,7 @@ impl Annotations {
             .inner
             .app
             .scope(
-                async || -> Result<(Annotation, i64, Option<String>), AnnotationError> {
+                async || -> Result<(i64, Option<String>), AnnotationError> {
                     let mut domain_error: Option<AnnotationError> = None;
                     let tx_outcome = laravel::db::transaction(async |tx| {
                         // Acquire SQLite's RESERVED write lock BEFORE any decision-making reads.
@@ -1095,23 +1095,13 @@ impl Annotations {
                     if let Some(err) = domain_error {
                         return Err(err);
                     }
-                    let (next_revision, old_screenshot_file) = tx_outcome
-                        .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
-                    let saved = Annotation::query()
-                        .filter(
-                            Annotation::project_id.eq(project.clone())
-                                & Annotation::annotation_id.eq(id.clone()),
-                        )
-                        .first()
-                        .await
-                        .map_err(|_| AnnotationError::store("Could not save the annotation."))?
-                        .ok_or_else(|| AnnotationError::store("Could not save the annotation."))?;
-                    Ok((saved, next_revision, old_screenshot_file))
+                    tx_outcome
+                        .map_err(|_| AnnotationError::store("Could not save the annotation."))
                 },
             )
             .await;
 
-        let (saved, next_revision, old_screenshot_file) = match tx_result {
+        let (next_revision, old_screenshot_file) = match tx_result {
             Ok(result) => result,
             Err(error) => {
                 if let Some((rel, _)) = published_image {
@@ -1141,6 +1131,22 @@ impl Annotations {
         }
 
         self.notify(project_id, next_revision);
+        // A reload failure cannot roll back the committed row or its screenshot.
+        let saved = self
+            .inner
+            .app
+            .scope(async || {
+                Annotation::query()
+                    .filter(
+                        Annotation::project_id.eq(project.clone())
+                            & Annotation::annotation_id.eq(id.clone()),
+                    )
+                    .first()
+                    .await
+                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?
+                    .ok_or_else(|| AnnotationError::store("Could not save the annotation."))
+            })
+            .await?;
         Ok(row_to_json(&saved))
     }
 

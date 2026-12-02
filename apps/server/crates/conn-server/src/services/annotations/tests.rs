@@ -1215,6 +1215,58 @@ async fn failed_annotation_screenshot_update_never_clobbers_existing_screenshot(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn committed_screenshot_survives_annotation_reload_failure() {
+    let (app, store, _dir) = store("screenshot-reload-failure").await;
+    store.list(PROJECT).await.expect("finish legacy import");
+    // SQLite accepts this timestamp, but the model cannot decode it after commit.
+    app.scope(async || {
+        laravel::db::query!(
+            "CREATE TRIGGER break_annotation_reload AFTER INSERT ON annotations \
+             BEGIN UPDATE annotations SET created_at = 'invalid' WHERE id = NEW.id; END"
+        )
+        .statement()
+        .await
+    })
+    .await
+    .expect("create trigger");
+    let screenshot = format!(
+        "data:image/png;base64,{}",
+        conn_support::base64::encode(b"committed-png-bytes")
+    );
+    let result = store
+        .create(
+            PROJECT,
+            rich_capture("reload-failure", "note", Some(&screenshot)),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(AnnotationError::Store { .. })),
+        "{result:?}"
+    );
+
+    let file = app
+        .scope(async || {
+            let rows = laravel::db::query!(
+                "SELECT screenshot_file FROM annotations WHERE annotation_id = 'reload-failure'"
+            )
+            .select()
+            .await
+            .expect("read committed row");
+            rows.first()
+                .expect("transaction committed")
+                .try_get::<String>("screenshot_file")
+                .expect("committed screenshot reference")
+        })
+        .await;
+    let (_, dir) = store.directory(PROJECT).expect("project directory");
+    assert_eq!(
+        std::fs::read(dir.join(file)).expect("committed screenshot survives"),
+        b"committed-png-bytes"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn partial_legacy_annotation_import_never_resurrects_deleted_annotation() {
     let dir = Dir::new("partial-legacy-delete");
     let folder = dir.0.join("annotations").join("proj_partial-del");

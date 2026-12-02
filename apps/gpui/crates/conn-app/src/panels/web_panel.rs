@@ -109,7 +109,7 @@ impl WebPanelConfig {
     pub(crate) fn for_web_api(url: String) -> Self {
         Self {
             id: "api".to_owned(),
-            label: "API Panel".to_owned(),
+            label: "API".to_owned(),
             external_url: Some(url),
             static_root: None,
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
@@ -1482,7 +1482,7 @@ mod tests {
         let local_static = PanelAddon {
             manifest: super::super::addons::PanelAddonManifest {
                 id: "api-addon".to_owned(),
-                name: "API Client".to_owned(),
+                name: "API".to_owned(),
                 icon: Some("plug".to_owned()),
                 needs_project: false,
                 entry: Some("dist/index.html".to_owned()),
@@ -1510,7 +1510,7 @@ mod tests {
         // 2. Local loopback devUrl with `api.send` receives bridge + token.
         let loopback_dev = WebPanelConfig {
             id: "api".to_owned(),
-            label: "API Panel".to_owned(),
+            label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
@@ -1542,7 +1542,7 @@ mod tests {
     fn bridge_credentials_reach_only_the_configured_origin() {
         let dev = WebPanelConfig {
             id: "api-addon".to_owned(),
-            label: "API Client".to_owned(),
+            label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181/".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],

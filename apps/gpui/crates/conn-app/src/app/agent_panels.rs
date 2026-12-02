@@ -548,7 +548,7 @@ impl ConnApp {
             #[cfg(feature = "panel-api")]
             if addon_id == crate::panels::addons::LEGACY_API_PANEL_ID {
                 return Err(
-                    "The API Client panel is not installed in this build (set CONN_WEB_PANEL_API_URL to use a web API panel)."
+                    "The API panel is not installed in this build (set CONN_WEB_PANEL_API_URL to use a web API panel)."
                         .to_owned(),
                 );
             }

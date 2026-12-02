@@ -180,6 +180,45 @@ impl PanelMenuItem {
             _ => self.label.to_ascii_lowercase().replace(' ', "-"),
         }
     }
+
+    /// Stable GPUI element id and hover group for the `+` menu row.
+    /// Built-in rows keep `right-panel-add-{label}` (unique by variant); add-on rows use
+    /// their canonical `slug()` (`addon.<id>`) so panels sharing a display label never collide.
+    #[must_use]
+    pub(crate) fn add_menu_element_id(&self) -> String {
+        match &self.tab {
+            RightPanelTab::Addon(_) => format!("right-panel-add-{}", self.slug()),
+            _ => format!("right-panel-add-{}", self.label),
+        }
+    }
+}
+
+/// Builds the `+` menu row click callback for an enabled `item` (or `None` when disabled).
+fn add_menu_row_on_click<W: 'static, A: 'static>(
+    item: &PanelMenuItem,
+    on_add_tab: Rc<dyn Fn(RightPanelTab, &mut W, &mut A)>,
+) -> Option<impl Fn(&mut W, &mut A) + 'static> {
+    if !item.available {
+        return None;
+    }
+    let tab = item.tab.clone();
+    Some(move |window: &mut W, cx: &mut A| {
+        on_add_tab(tab.clone(), window, cx);
+    })
+}
+
+/// Builds the launcher row click callback for an enabled `item` (or `None` when disabled).
+fn launcher_row_on_click<W: 'static, A: 'static>(
+    item: &PanelMenuItem,
+    on_add_tab: Rc<dyn Fn(RightPanelTab, &mut W, &mut A)>,
+) -> Option<impl Fn(&mut W, &mut A) + 'static> {
+    if !item.available {
+        return None;
+    }
+    let tab = item.tab.clone();
+    Some(move |window: &mut W, cx: &mut A| {
+        on_add_tab(tab.clone(), window, cx);
+    })
 }
 
 /// The surface list in Conn's order (`RightPanelTab::MENU_ORDER`), followed by discovered
@@ -199,7 +238,7 @@ pub(crate) fn panel_menu_items(
         .filter(|tab| has_project || !tab.needs_project())
         .map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // The API Client add-on takes the native API row's place and shortcut.
+            // The API add-on takes the native API row's place and shortcut.
             if tab == RightPanelTab::Api
                 && let Some(addon) = api_client
             {
@@ -1024,15 +1063,15 @@ pub(crate) fn render_add_panel_menu(
 
     for item in panel_menu_items(available_tabs, addons, has_project) {
         let slug = item.slug();
+        let group = SharedString::from(item.add_menu_element_id());
+        let on_click = add_menu_row_on_click(&item, on_add_tab.clone());
         let PanelMenuItem {
-            tab,
+            tab: _,
             label,
             icon,
             shortcut,
-            available,
+            available: _,
         } = item;
-        let on_add = on_add_tab.clone();
-        let group = SharedString::from(format!("right-panel-add-{label}"));
         let mut row = h_flex()
             .id(group.clone())
             .test_support()
@@ -1068,12 +1107,12 @@ pub(crate) fn render_add_panel_menu(
                     .child(shortcut),
             );
         // Browser profiles submenu is out of scope (`docs/scope.md` #17/#31): no chevron.
-        row = if available {
+        row = if let Some(on_click) = on_click {
             row.cursor_pointer()
                 .hover(move |s| highlight.hover_style(s))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    on_add(tab.clone(), window, cx);
+                    on_click(window, cx);
                 })
         } else {
             row.opacity(MENU_DISABLED_OPACITY)
@@ -1112,8 +1151,7 @@ pub(crate) fn render_panel_launcher(
     let mut rows = div().flex().flex_col().gap(px(2.0));
     for item in panel_menu_items(available_tabs, addons, has_project) {
         let slug = item.slug();
-        let on_add = on_add_tab.clone();
-        let tab = item.tab;
+        let on_click = launcher_row_on_click(&item, on_add_tab.clone());
         let label = item.label;
         let mut row = h_flex()
             .id(SharedString::from(format!("right-panel-launcher-{slug}")))
@@ -1137,12 +1175,12 @@ pub(crate) fn render_panel_launcher(
                     .text_color(muted)
                     .child(item.shortcut),
             );
-        row = if item.available {
+        row = if let Some(on_click) = on_click {
             row.cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    on_add(tab.clone(), window, cx);
+                    on_click(window, cx);
                 })
         } else {
             // `opacity-50`.
@@ -1299,23 +1337,155 @@ mod tests {
     fn the_api_dev_url_keeps_one_api_client_row_in_and_out_of_a_project() {
         let _api_url =
             super::super::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
-        let addons = vec![sample_addon("api-addon", "API Client", Some("plug"), false)];
+        let addons = vec![sample_addon("api-addon", "API", Some("plug"), false)];
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("api-addon".into()));
         for has_project in [true, false] {
-            let items = panel_menu_items(&RightPanelTab::MENU_ORDER, &addons, has_project);
+            let items = panel_menu_items(&available, &addons, has_project);
             let api_rows: Vec<_> = items
                 .iter()
                 .filter(|item| item.tab == RightPanelTab::Api || item.label.starts_with("API"))
                 .collect();
             assert_eq!(api_rows.len(), 1, "has_project={has_project}");
+            assert!(api_rows[0].available, "has_project={has_project}");
             assert_eq!(api_rows[0].tab, RightPanelTab::Addon("api-addon".into()));
+            assert_eq!(api_rows[0].label, "API");
+            assert_eq!(
+                api_rows[0].add_menu_element_id(),
+                "right-panel-add-addon.api-addon"
+            );
+            assert_eq!(panel_tab_label(&api_rows[0].tab, &addons), "API");
             assert_eq!(api_rows[0].shortcut, RightPanelTab::Api.menu_shortcut());
         }
     }
 
     #[test]
+    fn shipped_api_manifest_picker_selection_r_dispatch_and_duplicate_labels_use_canonical_ids() {
+        let manifest: super::super::addons::PanelAddonManifest =
+            serde_json::from_str(include_str!("../../../../panels/api/conn-panel.json"))
+                .expect("shipped api conn-panel.json should parse");
+        assert_eq!(manifest.id, "api-addon");
+        assert_eq!(manifest.name, "API");
+        assert!(
+            manifest
+                .tools
+                .iter()
+                .any(|t| t.name == "api_request" && t.description.contains("API panel")),
+            "shipped manifest must preserve api_request with API panel description"
+        );
+
+        let shipped_api = PanelAddon {
+            manifest,
+            root_dir: None,
+            entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
+            bundled: true,
+        };
+        let duplicate_local = sample_addon("api", "API", Some("plug"), false);
+        let duplicate_orbit = sample_addon("company-api", "API", Some("plug"), true);
+        let addons = vec![shipped_api, duplicate_local, duplicate_orbit];
+
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("api-addon".to_owned()));
+        available.push(RightPanelTab::Addon("api".to_owned()));
+        available.push(RightPanelTab::Addon("company-api".to_owned()));
+
+        // R shortcut dispatch selects canonical api-addon and labels its tab API.
+        let r_tab = crate::app::resolve_menu_shortcut_tab("r", &addons);
+        assert_eq!(r_tab, Some(RightPanelTab::Addon("api-addon".to_owned())));
+        assert_eq!(
+            panel_tab_label(r_tab.as_ref().expect("r tab"), &addons),
+            "API"
+        );
+
+        for has_project in [true, false] {
+            let items = panel_menu_items(&available, &addons, has_project);
+            let api_rows: Vec<_> = items.iter().filter(|item| item.label == "API").collect();
+            let expected_ids: Vec<&str> = if has_project {
+                vec![
+                    "right-panel-add-addon.api-addon",
+                    "right-panel-add-addon.api",
+                    "right-panel-add-addon.company-api",
+                ]
+            } else {
+                vec![
+                    "right-panel-add-addon.api-addon",
+                    "right-panel-add-addon.api",
+                ]
+            };
+            let actual_ids: Vec<String> = api_rows
+                .iter()
+                .map(|row| row.add_menu_element_id())
+                .collect();
+            assert_eq!(actual_ids, expected_ids, "has_project={has_project}");
+
+            for (row, expected_tab_id) in api_rows.iter().zip(if has_project {
+                vec!["api-addon", "api", "company-api"]
+            } else {
+                vec!["api-addon", "api"]
+            }) {
+                assert!(row.available, "row {expected_tab_id} must be enabled");
+                assert_eq!(row.tab, RightPanelTab::Addon(expected_tab_id.to_owned()));
+                assert_eq!(panel_tab_label(&row.tab, &addons), "API");
+
+                // Exercise the real `+` menu click callback.
+                let opened_add = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let opened_add_capture = std::rc::Rc::clone(&opened_add);
+                let on_add_menu: Rc<dyn Fn(RightPanelTab, &mut (), &mut ())> =
+                    Rc::new(move |tab, _, _| {
+                        *opened_add_capture.borrow_mut() = Some(tab);
+                    });
+                let click_add = add_menu_row_on_click(row, on_add_menu)
+                    .expect("enabled + menu row must register a click handler");
+                click_add(&mut (), &mut ());
+                let opened_add_tab = opened_add
+                    .borrow()
+                    .clone()
+                    .expect("+ menu click must open a tab");
+                assert_eq!(
+                    opened_add_tab,
+                    RightPanelTab::Addon(expected_tab_id.to_owned())
+                );
+                assert_eq!(panel_tab_label(&opened_add_tab, &addons), "API");
+
+                // Exercise the real launcher click callback.
+                let opened_launcher = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let opened_launcher_capture = std::rc::Rc::clone(&opened_launcher);
+                let on_launcher: Rc<dyn Fn(RightPanelTab, &mut (), &mut ())> =
+                    Rc::new(move |tab, _, _| {
+                        *opened_launcher_capture.borrow_mut() = Some(tab);
+                    });
+                let click_launcher = launcher_row_on_click(row, on_launcher)
+                    .expect("enabled launcher row must register a click handler");
+                click_launcher(&mut (), &mut ());
+                let opened_launcher_tab = opened_launcher
+                    .borrow()
+                    .clone()
+                    .expect("launcher click must open a tab");
+                assert_eq!(
+                    opened_launcher_tab,
+                    RightPanelTab::Addon(expected_tab_id.to_owned())
+                );
+                assert_eq!(panel_tab_label(&opened_launcher_tab, &addons), "API");
+            }
+        }
+
+        // Disabled row registers neither click callback.
+        let disabled_items = panel_menu_items(&RightPanelTab::MENU_ORDER, &addons, true);
+        let disabled_api = disabled_items
+            .iter()
+            .find(|item| item.tab == RightPanelTab::Addon("api-addon".to_owned()))
+            .expect("api-addon row present when disabled");
+        assert!(!disabled_api.available);
+        let noop: Rc<dyn Fn(RightPanelTab, &mut (), &mut ())> = Rc::new(|_, _, _| {});
+        assert!(add_menu_row_on_click(disabled_api, noop.clone()).is_none());
+        assert!(launcher_row_on_click(disabled_api, noop).is_none());
+    }
+
+    #[test]
     fn menu_includes_addons_and_filters_needs_project_addons() {
         let addons = vec![
-            sample_addon("api-addon", "API Client", Some("plug"), false),
+            sample_addon("api-addon", "API", Some("plug"), false),
             sample_addon("repo-tools", "Repo Tools", Some("code"), true),
         ];
         let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
@@ -1327,13 +1497,13 @@ mod tests {
             .iter()
             .find(|item| item.tab == RightPanelTab::Addon("api-addon".to_owned()))
             .expect("api-addon should appear when project is open");
-        assert_eq!(api_row.label, "API Client");
+        assert_eq!(api_row.label, "API");
         assert_eq!(api_row.icon, "superhero/plug.svg");
         assert_eq!(api_row.slug(), "addon.api-addon");
         assert!(api_row.available);
         #[cfg(feature = "panel-api")]
         {
-            // The API Client takes the native API row's slot and shortcut: one API row.
+            // The API add-on takes the native API row's slot and shortcut: one API row.
             assert_eq!(api_row.shortcut, "R");
             assert!(!with_project.iter().any(|i| i.tab == RightPanelTab::Api));
             let api_rows = with_project.iter().filter(|i| i.label.starts_with("API"));

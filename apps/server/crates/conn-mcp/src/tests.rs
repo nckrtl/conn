@@ -3180,7 +3180,7 @@ async fn panel_addon_proxy_lists_and_calls_tools_and_reports_errors() {
         "panels": [
             {
                 "id": "api",
-                "name": "API Client",
+                "name": "API",
                 "needsProject": false,
                 "tools": [
                     {

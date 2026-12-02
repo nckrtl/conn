@@ -46,6 +46,8 @@ mod reconnect_tests;
 mod regions;
 mod render;
 mod right_panel;
+#[cfg(test)]
+pub(crate) use right_panel::resolve_menu_shortcut_tab;
 mod send_pending;
 #[cfg(test)]
 mod send_pending_tests;

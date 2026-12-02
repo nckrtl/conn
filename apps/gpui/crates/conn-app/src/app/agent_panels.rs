@@ -843,11 +843,15 @@ impl ConnApp {
         };
         #[cfg(not(feature = "panel-mcp"))]
         let _ = addon_id;
-        let workspace_root = thread
-            .worktree_path
-            .clone()
-            .or(project_root)
-            .filter(|_| has_project && linked_env.is_none());
+        // Match the foreground panel context: remote roots are valid metadata for web
+        // panels. Only MCP's local editor must omit a linked or non-project workspace.
+        let workspace_root = thread.worktree_path.clone().or(project_root);
+        #[cfg(feature = "panel-mcp")]
+        let workspace_root = if addon_id == crate::panels::addons::MCP_ADDON_ID {
+            workspace_root.filter(|_| has_project && linked_env.is_none())
+        } else {
+            workspace_root
+        };
         Ok(OwnerPanelTarget {
             context: crate::panels::web_panel::WebPanelContext {
                 owner_key: format!("{}:{}", owner.environment, owner.thread),

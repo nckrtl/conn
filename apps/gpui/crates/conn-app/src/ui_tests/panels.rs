@@ -1393,6 +1393,126 @@ fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut Tes
     assert_eq!(panels3[0]["id"], "custom-tool", "filtered id matches");
 }
 
+/// Selecting a linked owner while its background page loads must keep the bound call alive.
+#[gpui_kit::test]
+async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestAppContext) {
+    use crate::panels::web_panel::TestPanelPages;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    cx.executor().allow_parking();
+    let temp = tempfile::TempDir::new().expect("panels directory");
+    let addon = temp.path().join("cold-tool");
+    std::fs::create_dir_all(addon.join("dist")).expect("create panel");
+    std::fs::write(addon.join("dist/index.html"), "<!doctype html>").expect("entry");
+    std::fs::write(
+        addon.join("conn-panel.json"),
+        r#"{
+        "id": "cold-tool", "name": "Cold Tool", "icon": "plug",
+        "entry": "dist/index.html", "needsProject": true,
+        "tools": [{"name": "ping", "inputSchema": {"type": "object"}}]
+    }"#,
+    )
+    .expect("manifest");
+    let _guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
+
+    struct Page {
+        calls: AtomicUsize,
+    }
+    impl conn_preview_driver::Cdp for Page {
+        fn send(&self, method: &str, params: serde_json::Value) -> conn_preview_driver::CdpFuture {
+            assert_eq!(method, "Runtime.evaluate");
+            assert!(
+                params["expression"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(r#")("ping", {})"#)
+            );
+            let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move { Ok(json!({"result": {"value": {"calls": calls}}})) })
+        }
+        fn on_event(
+            &self,
+            _: conn_preview_driver::EventListener,
+        ) -> conn_preview_driver::Subscription {
+            conn_preview_driver::Subscription::new(|| {})
+        }
+    }
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| {
+                Arc::new(Page {
+                    calls: AtomicUsize::new(0),
+                })
+            },
+            loaded: false,
+        });
+        app.update(cx, |app, cx| {
+            let mut linked = linked_mini_shell("/work/mini", "Linked project");
+            linked.projects[0].title = "Mini project".into();
+            linked.threads[0].worktree_path = Some("/work/mini-feature".into());
+            app.add_linked_shell_for_test("mini", "mini", linked, cx);
+            app.learn_primary_environment_for_test("nick", cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    render_frames(cx, window);
+    let owner = conn_state::PanelOwner::new("mini", "thread-mini");
+    let mut reply = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_agent_panel_request_for_test(
+                panel_request(json!({
+                    "requestId": "cold-ping", "threadId": "thread-mini", "panel": "addon",
+                    "addonId": "cold-tool", "addonAction": "call_tool", "addonTool": "ping",
+                    "focusWindow": false,
+                })),
+                Some("mini"),
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+    let host = cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.layout().selected_thread_id.as_deref(),
+            Some("thread-selected")
+        );
+        app.right_panel_for_test()
+            .read(cx)
+            .owner_addon_host_for_test(&owner, "cold-tool")
+            .expect("background page mounted")
+    });
+    assert_eq!(cx.read(|cx| host.read(cx).pending_tool_calls_for_test()), 1);
+    assert!(matches!(
+        reply.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    // The real selection path restores the parked host and refreshes its foreground context.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-mini", cx)));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let selected = app
+            .read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .owner_addon_host_for_test(&owner, "cold-tool")
+            .expect("same page restored");
+        assert_eq!(selected.entity_id(), host.entity_id());
+        assert_eq!(host.read(cx).pending_tool_calls_for_test(), 1);
+    });
+    cx.update(|cx| host.update(cx, |host, cx| host.page_loaded_for_test(cx)));
+    cx.run_until_parked();
+    let response = reply.await.expect("panel response").panel;
+    assert!(response.ok, "{:?}", response.error);
+    assert_eq!(response.addon_result, Some(json!({"calls": 1})));
+    assert_eq!(cx.read(|cx| host.read(cx).pending_tool_calls_for_test()), 0);
+}
+
 #[gpui_kit::test]
 fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppContext) {
     cx.executor().allow_parking(); // CDP evaluations return on the Conn client runtime.
@@ -1463,12 +1583,15 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
         }
     }
     cx.update(|cx| {
-        cx.set_global(crate::panels::web_panel::TestPanelPages(|context| {
-            std::sync::Arc::new(Page {
-                thread: context.thread_id.clone().unwrap(),
-                count: Default::default(),
-            })
-        }))
+        cx.set_global(crate::panels::web_panel::TestPanelPages {
+            make_page: |context| {
+                std::sync::Arc::new(Page {
+                    thread: context.thread_id.clone().unwrap(),
+                    count: Default::default(),
+                })
+            },
+            loaded: true,
+        })
     });
     let ping = |cx: &mut TestAppContext, thread: &str| {
         let mut reply = cx.update(|cx| {

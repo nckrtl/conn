@@ -1310,6 +1310,22 @@ impl RightPanel {
         self.addon_hosts.contains_key(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn owner_addon_host_for_test(
+        &self,
+        owner: &conn_state::PanelOwner,
+        id: &str,
+    ) -> Option<Entity<web_panel::WebPanelHost>> {
+        if self.owner.as_ref() == Some(owner) {
+            self.addon_hosts.get(id).cloned()
+        } else {
+            self.parked_web_panels
+                .get(owner)?
+                .get(&RightPanelTab::Addon(id.to_owned()))
+                .cloned()
+        }
+    }
+
     /// Reloads a mounted web-panel add-on in place if open.
     pub(crate) fn reload_addon(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         if let Some(host) = self.addon_hosts.get(id) {

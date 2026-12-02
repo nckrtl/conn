@@ -658,7 +658,10 @@ struct PendingNotice {
 
 /// Supplies a separate scripted CDP page for each host in headless routing tests.
 #[cfg(test)]
-pub(crate) struct TestPanelPages(pub fn(&WebPanelContext) -> Arc<dyn Cdp>);
+pub(crate) struct TestPanelPages {
+    pub make_page: fn(&WebPanelContext) -> Arc<dyn Cdp>,
+    pub loaded: bool,
+}
 #[cfg(test)]
 impl gpui_kit::Global for TestPanelPages {}
 
@@ -807,10 +810,12 @@ impl WebPanelHost {
         #[cfg(test)]
         let test_page = cx
             .try_global::<TestPanelPages>()
-            .map(|pages| (pages.0)(&context));
+            .map(|pages| (pages.make_page)(&context));
         Self {
             #[cfg(test)]
-            page_loaded: test_page.is_some(),
+            page_loaded: cx
+                .try_global::<TestPanelPages>()
+                .is_some_and(|pages| pages.loaded),
             #[cfg(test)]
             test_page,
             surface,
@@ -951,6 +956,18 @@ impl WebPanelHost {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_tool_calls_for_test(&self) -> usize {
+        self.pending_tool_calls.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
+        let url = self.target_url.clone();
+        self.surface
+            .update(cx, |_, cx| cx.emit(SurfaceEvent::PageLoaded { url }));
+    }
+
     /// The address the panel was made with, without bridge credentials: what a thread's tab
     /// shows before the shared page serves it.
     pub(crate) fn resting_url(&self) -> String {
@@ -1059,7 +1076,7 @@ impl WebPanelHost {
             let _ = tx.send(Err("Web panel surface is not ready yet.".to_owned()));
             return rx;
         }
-        if let Some(reason) = self.surface.read(cx).unavailable_reason() {
+        if let Some(reason) = self.page_unavailable_reason(cx) {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err(format!("Web panel surface is unavailable: {reason}")));
             return rx;
@@ -1145,6 +1162,14 @@ impl WebPanelHost {
         ) {
             self.surface.read(cx).run_js(&code);
         }
+    }
+
+    fn page_unavailable_reason(&self, cx: &gpui_kit::App) -> Option<String> {
+        #[cfg(test)]
+        if self.test_page.is_some() {
+            return None;
+        }
+        self.surface.read(cx).unavailable_reason()
     }
 
     fn tool_cdp(&self, cx: &gpui_kit::App) -> Option<Arc<dyn Cdp>> {

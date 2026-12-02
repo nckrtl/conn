@@ -78,9 +78,9 @@ Each is the fail-closed reading.
   monotonic too. The reported offset interval is widened by a millisecond each side for
   truncation. Close times are the fence's wall time plus elapsed
   monotonic time, so a wall clock step never puts a close before its fence.
-- A target refusal on any route (`/ack` included) fails
-  closed at once. An authority reply without a
-  readable `server_time` or without its `owed` list is incomplete: it fails closed.
+- Managed access closes immediately if the Gateway refuses the target on an access-control
+  route, including `/ack`. It also closes if an authority reply omits a readable
+  `server_time` or its `owed` list.
 - An introspected revision pauses everything until a probe applies it; notices never end
   that pause. It stays known even when a notice names it: no probe may disprove
   that notice, and a later head below it fails closed. A snapshot below the applied

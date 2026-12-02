@@ -76,22 +76,30 @@ fn prepare_helpers() -> Result<(Layout, (std::path::PathBuf, std::path::PathBuf)
     Ok((layout, helpers))
 }
 
+/// Refuses the first `dlopen("Chromium Embedded Framework")` unless
+/// [`crate::register_early_malloc_zone`] verified `DelegatingDefaultZoneForPartitionAlloc`
+/// at `malloc_zones[0]`.
+fn ensure_early_zone_verified_for_dlopen() -> Result<(), WebError> {
+    if super::loader_support::is_loaded() || super::early_zone::is_verified_at_slot_zero() {
+        return Ok(());
+    }
+    let status = super::early_zone::status();
+    let why = format!(
+        "refusing CEF dlopen: early malloc-zone registration was not verified at malloc_zones[0] (status={status:?})"
+    );
+    tracing::warn!(status = ?status, "{why}");
+    eprintln!("[conn-web] {why}");
+    super::view::trace(&why);
+    Err(WebError::Runtime(why))
+}
+
 /// Maps the CEF framework into the process (`dlopen`). Idempotent and thread-safe, so it can run
 /// on a background thread ahead of [`start`], whose own load then finds the library mapped.
 ///
-/// Refuses to perform background `dlopen` unless [`crate::register_early_malloc_zone`] verified
+/// Refuses to perform `dlopen` unless [`crate::register_early_malloc_zone`] verified
 /// `DelegatingDefaultZoneForPartitionAlloc` at `malloc_zones[0]`.
 pub(crate) fn preload_framework() -> Result<(), WebError> {
-    if !super::early_zone::is_verified_at_slot_zero() {
-        let status = super::early_zone::status();
-        let why = format!(
-            "refusing background CEF dlopen: early malloc-zone registration was not verified at malloc_zones[0] (status={status:?})"
-        );
-        tracing::warn!(status = ?status, "{why}");
-        eprintln!("[conn-web] {why}");
-        super::view::trace(&why);
-        return Err(WebError::Runtime(why));
-    }
+    ensure_early_zone_verified_for_dlopen()?;
     let archive = archive::current_archive().ok_or(WebError::Unsupported(
         "CEF is not supported on this platform",
     ))?;
@@ -103,6 +111,7 @@ pub(crate) fn preload_framework() -> Result<(), WebError> {
 }
 
 fn load_framework(layout: &Layout) -> Result<(), WebError> {
+    ensure_early_zone_verified_for_dlopen()?;
     let framework_binary = layout.framework_binary();
     let binary_cstr =
         CString::new(framework_binary.to_string_lossy().into_owned()).map_err(|_| {
@@ -192,6 +201,8 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         | WebRuntimeState::Downloading { .. }
         | WebRuntimeState::Failed(_) => {}
     }
+
+    ensure_early_zone_verified_for_dlopen()?;
 
     let began = std::time::Instant::now();
     let (layout, (runtime_bundle, helper_exe)) = timed("start: helpers current?", prepare_helpers)?;

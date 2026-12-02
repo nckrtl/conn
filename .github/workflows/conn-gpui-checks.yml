@@ -99,13 +99,14 @@ jobs:
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, conn-mac-release]
+    runs-on: [conn-mac-release]
     timeout-minutes: 45
     concurrency:
       group: conn-gpui-macos-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CONN_REQUIRE_CEF_STRESS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -119,7 +120,7 @@ jobs:
       - name: Syntax-check early_malloc_zone.c
         run: clang -fsyntax-only -Wall -Wextra -Werror apps/gpui/crates/conn-web/native/early_malloc_zone.c
 
-      - name: Run GPUI checks
+      - name: Provision pinned CEF runtime
         run: |
           # Persist Cargo's target dir across runs on the self-hosted runner, capped at 30 GiB.
           target_root="$RUNNER_WORKSPACE/conn-gpui-target"
@@ -128,11 +129,19 @@ jobs:
             rm -rf "$target_root"
           fi
           export CARGO_TARGET_DIR="$target_root"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
+          cargo run --manifest-path apps/gpui/Cargo.toml -p conn-web --example ensure_cef
+
+      - name: Run GPUI checks
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
           apps/gpui/scripts/check.sh
 
       - name: Run early_malloc_zone integration test
         run: |
           export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
+          export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
           cargo test --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone
 
   checks:

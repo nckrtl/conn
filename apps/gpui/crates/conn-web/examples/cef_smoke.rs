@@ -196,8 +196,9 @@ mod mac_smoke {
         }
         if !early_zone_status.is_verified_at_slot_zero() {
             eprintln!(
-                "cef_smoke: warning: early malloc-zone registration status={early_zone_status:?}"
+                "cef_smoke: cannot start CEF without verified slot-0 early malloc zone (status={early_zone_status:?})"
             );
+            return 1;
         }
 
         let Some(url) = std::env::args().nth(1) else {

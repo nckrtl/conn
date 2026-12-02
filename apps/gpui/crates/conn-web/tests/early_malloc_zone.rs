@@ -6,7 +6,7 @@
 
 #[cfg(target_os = "macos")]
 mod mac_test {
-    use conn_web::{EarlyZoneStatus, WebError, WebRuntime};
+    use conn_web::{EarlyZoneStatus, WebError, WebRuntime, WebRuntimeState};
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::process::Command;
     use std::ptr;
@@ -66,6 +66,7 @@ mod mac_test {
         fn mach_port_deallocate(task: c_uint, name: c_uint) -> c_int;
         fn vm_deallocate(target_task: c_uint, address: usize, size: usize) -> c_int;
         fn malloc_default_zone() -> *mut c_void;
+        fn malloc_default_purgeable_zone() -> *mut c_void;
         fn malloc_zone_from_ptr(ptr: *const c_void) -> *mut c_void;
         fn malloc_zone_register(zone: *mut c_void);
         fn malloc_zone_unregister(zone: *mut c_void);
@@ -555,7 +556,8 @@ mod mac_test {
         })
     }
 
-    fn assert_background_preload_refused(reason: &str) {
+    fn assert_dlopen_refused(reason: &str) {
+        // 1. Background `preload_framework()` must be refused.
         let loader = thread::Builder::new()
             .name("conn-web-preload-refused".into())
             .spawn(|| WebRuntime::global().preload_framework());
@@ -567,12 +569,32 @@ mod mac_test {
             matches!(result, Ok(Err(WebError::Runtime(_)))),
             "preload_framework() must refuse background dlopen ({reason}), got {result:?}"
         );
+
+        // 2. Direct main-thread `start()` must also refuse the first `load_framework()`
+        //    without stranding runtime state in `Starting`.
+        let state_before = WebRuntime::global().state();
+        let start_result = WebRuntime::global().start();
+        assert!(
+            matches!(start_result, Err(WebError::Runtime(_))),
+            "direct main-thread start() must refuse dlopen ({reason}), got {start_result:?}"
+        );
+        assert_ne!(
+            WebRuntime::global().state(),
+            WebRuntimeState::Starting,
+            "refused start() must not strand state in Starting ({reason})"
+        );
+        assert_eq!(
+            WebRuntime::global().state(),
+            state_before,
+            "refused start() must preserve prior runtime state ({reason})"
+        );
+
         let zones = snapshot_zones();
         assert!(
             zones
                 .iter()
                 .all(|(_, name)| name.as_deref() != Some(PARTITION_ALLOC_ZONE_NAME)),
-            "PartitionAlloc must not be loaded when preload_framework() was refused ({reason}): {zones:?}"
+            "PartitionAlloc must not be loaded when dlopen was refused ({reason}): {zones:?}"
         );
     }
 
@@ -584,7 +606,7 @@ mod mac_test {
                     None,
                     "status should be None before register_early_malloc_zone() is called"
                 );
-                assert_background_preload_refused("early zone never registered");
+                assert_dlopen_refused("early zone never registered");
             }
             "not_single_threaded" => {
                 // SAFETY: Ensure default zone is initialized before inspecting zones.
@@ -640,7 +662,7 @@ mod mac_test {
                 done.wait();
                 assert!(worker.join().is_ok(), "blocker thread should exit cleanly");
 
-                assert_background_preload_refused("NotSingleThreaded");
+                assert_dlopen_refused("NotSingleThreaded");
             }
             "already_registered_at_slot_zero" => {
                 assert_eq!(
@@ -718,7 +740,60 @@ mod mac_test {
                     !status.is_verified_at_slot_zero(),
                     "SlotZeroMismatch must not be treated as verified at slot 0"
                 );
-                assert_background_preload_refused("SlotZeroMismatch");
+                assert_dlopen_refused("SlotZeroMismatch");
+            }
+            "preexisting_purgeable_zone_rotated_behind_default" => {
+                assert_eq!(
+                    current_thread_count(),
+                    1,
+                    "subtest must start single-threaded"
+                );
+                // Force creation of `DefaultPurgeableMallocZone` BEFORE early zone registration.
+                // SAFETY: Always safe to query the default zone.
+                let _ = unsafe { malloc_default_zone() };
+                // SAFETY: Always safe to create/query the default purgeable zone.
+                let purgeable = unsafe { malloc_default_purgeable_zone() };
+                assert!(
+                    !purgeable.is_null(),
+                    "malloc_default_purgeable_zone() should return a non-null zone"
+                );
+                let zones_before = snapshot_zones();
+                let original_default_zone = zones_before[0].0;
+                assert!(
+                    zones_before
+                        .iter()
+                        .any(|(_, name)| name.as_deref() == Some(PURGEABLE_ZONE_NAME)),
+                    "DefaultPurgeableMallocZone must exist before registration: {zones_before:?}"
+                );
+
+                let status = conn_web::register_early_malloc_zone();
+                assert_eq!(
+                    status,
+                    EarlyZoneStatus::Registered,
+                    "registration with pre-existing purgeable zone must report Registered"
+                );
+
+                let zones_after = snapshot_zones();
+                assert_eq!(
+                    zones_after[0].1.as_deref(),
+                    Some(DELEGATING_ZONE_NAME),
+                    "slot 0 must be {DELEGATING_ZONE_NAME}: {zones_after:?}"
+                );
+                let default_idx = zones_after.iter().position(|(addr, name)| {
+                    *addr == original_default_zone && name.as_deref() == Some(DEFAULT_ZONE_NAME)
+                });
+                let purgeable_idx = zones_after
+                    .iter()
+                    .position(|(_, name)| name.as_deref() == Some(PURGEABLE_ZONE_NAME));
+                let (Some(default_idx), Some(purgeable_idx)) = (default_idx, purgeable_idx) else {
+                    panic!(
+                        "expected both DefaultMallocZone and DefaultPurgeableMallocZone in {zones_after:?}"
+                    );
+                };
+                assert!(
+                    default_idx > 0 && purgeable_idx > default_idx,
+                    "pre-existing purgeable zone must be rotated behind DefaultMallocZone (0 < default={default_idx} < purgeable={purgeable_idx}): {zones_after:?}"
+                );
             }
             other => panic!("unknown {SUBTEST_ENV} case: {other}"),
         }
@@ -733,6 +808,7 @@ mod mac_test {
             "not_single_threaded",
             "already_registered_at_slot_zero",
             "slot_zero_mismatch",
+            "preexisting_purgeable_zone_rotated_behind_default",
         ] {
             let status = Command::new(&exe).env(SUBTEST_ENV, case).status();
             let Ok(status) = status else {
@@ -803,13 +879,6 @@ mod mac_test {
             Some(DELEGATING_ZONE_NAME),
             "malloc_zones[0] should be {DELEGATING_ZONE_NAME} after registration: {zones_registered:?}"
         );
-        assert!(
-            zones_registered
-                .iter()
-                .skip(1)
-                .any(|(_, name)| name.as_deref() == Some(PURGEABLE_ZONE_NAME)),
-            "malloc_default_purgeable_zone() should be registered in malloc_zones[1..]: {zones_registered:?}"
-        );
         let default_zone_index =
             zones_registered
                 .iter()
@@ -824,6 +893,18 @@ mod mac_test {
                 "original DefaultMallocZone (0x{original_default_zone:x}) should stay in malloc_zones[1..]: {zones_registered:?}"
             );
         };
+        let purgeable_zone_index = zones_registered
+            .iter()
+            .position(|(_, name)| name.as_deref() == Some(PURGEABLE_ZONE_NAME));
+        let Some(purgeable_zone_index) = purgeable_zone_index else {
+            panic!(
+                "malloc_default_purgeable_zone() should be registered in malloc_zones[1..]: {zones_registered:?}"
+            );
+        };
+        assert!(
+            default_zone_index > 0 && purgeable_zone_index > default_zone_index,
+            "expected delegating (0) < DefaultMallocZone ({default_zone_index}) < DefaultPurgeableMallocZone ({purgeable_zone_index}): {zones_registered:?}"
+        );
 
         exercise_allocator_callbacks(zones_registered[0].0, original_default_zone);
         verify_fork_safety();

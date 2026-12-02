@@ -460,9 +460,17 @@ static void register_early_malloc_zone_once(void *context) {
   malloc_zone_unregister(default_zone);
   malloc_zone_register(default_zone);
 
-  // Match Chromium's `early_zone_registration_apple.cc`: ensure the default
-  // purgeable zone is initialized and ordered cleanly after registration.
-  (void)malloc_default_purgeable_zone();
+  // Match Chromium 156 `early_zone_registration_apple.cc`: ensure the default
+  // purgeable zone exists and is ordered strictly AFTER `default_zone`
+  // (`delegating (0) < default_zone < purgeable_zone`). If a purgeable zone was
+  // already created before registration, unregistering and re-registering it
+  // rotates it behind `default_zone` without disturbing slot 0.
+  malloc_zone_t *purgeable_zone = malloc_default_purgeable_zone();
+  if (purgeable_zone != NULL && purgeable_zone != default_zone &&
+      purgeable_zone != &g_delegating_zone) {
+    malloc_zone_unregister(purgeable_zone);
+    malloc_zone_register(purgeable_zone);
+  }
 
   // Verify `malloc_zones[0]->zone_name` is specifically the delegating zone
   // (not merely present elsewhere in `malloc_zones[]`).

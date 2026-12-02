@@ -420,8 +420,9 @@ impl WebRuntime {
     ///
     /// Returns [`WebError::NotInstalled`] if CEF is not installed yet,
     /// [`WebError::Unsupported`] without the `cef` feature on macOS, or
-    /// [`WebError::Runtime`] if called off the macOS main thread or if framework
-    /// loading or initialization fails.
+    /// [`WebError::Runtime`] if called off the macOS main thread, if early
+    /// malloc-zone registration was not verified at `malloc_zones[0]`, or if
+    /// framework loading or initialization fails.
     pub fn start(&self) -> Result<(), WebError> {
         self.start_with_options(StartOptions::default())
     }
@@ -433,8 +434,9 @@ impl WebRuntime {
     ///
     /// Returns [`WebError::NotInstalled`] if CEF is not installed yet,
     /// [`WebError::Unsupported`] without the `cef` feature on macOS, or
-    /// [`WebError::Runtime`] if called off the macOS main thread or if framework
-    /// loading or initialization fails.
+    /// [`WebError::Runtime`] if called off the macOS main thread, if early
+    /// malloc-zone registration was not verified at `malloc_zones[0]`, or if
+    /// framework loading or initialization fails.
     pub fn start_with_options(&self, options: StartOptions) -> Result<(), WebError> {
         #[cfg(target_os = "macos")]
         {

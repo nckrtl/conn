@@ -252,6 +252,10 @@ struct State<E: Env> {
     /// Short pre-terminal hold when a steer finishes while an earlier superseded prompt has not
     /// replied yet, so late usage can settle before `turn.terminal` without post-terminal updates.
     pending_superseded_settle: Option<PendingSupersededSettle>,
+    /// Non-wire cancellation events stashed by `interrupt_turn` (non-grace path) so `state` is
+    /// released before awaiting wire writes or a potentially full event channel, while ensuring
+    /// these events still flush strictly ahead of any later turn events / `turn.terminal`.
+    pending_interrupt_outs: Vec<Out>,
     /// Once a steer is queued, subsequent steers for this turn must wait behind it.
     queue_steers: bool,
     /// Duplicate text has no unique wire echo. Its request id still proves acceptance.
@@ -457,6 +461,10 @@ struct PendingSupersededSettle {
     /// cannot race ahead while `session/cancel` is being sent, while still keeping the hold
     /// visible to `close()` / EOF teardown.
     cancelling: bool,
+    /// Non-wire cancellation events stashed by `interrupt_turn` without blocking on the event
+    /// channel so wire cancels go out first and teardown cannot deadlock; prepended ahead of
+    /// `turn.terminal` when this hold flushes.
+    pre_terminal_outs: Vec<Out>,
 }
 
 enum InitialPrompt {
@@ -1327,6 +1335,7 @@ impl AcpSession {
                 superseded_requests: Vec::new(),
                 incomplete_turn_usage: false,
                 pending_superseded_settle: None,
+                pending_interrupt_outs: Vec::new(),
                 queue_steers: false,
                 prompt_texts: Default::default(),
                 echo_state: EchoAccumulator::Fresh,
@@ -2584,6 +2593,13 @@ impl Inner {
     /// Applies outs: events to the engine, replies to the agent, a flush timer. Runs under
     /// the state lock, so order holds.
     async fn deliver(self: &Arc<Self>, state: &mut State<DynEnv>, outs: Vec<Out>) {
+        let outs = if state.pending_interrupt_outs.is_empty() {
+            outs
+        } else {
+            let mut combined = std::mem::take(&mut state.pending_interrupt_outs);
+            combined.extend(outs);
+            combined
+        };
         if !state.mapper.has_turn() {
             state.pending_steer.take();
             state.retry_prompt = None;
@@ -2979,10 +2995,11 @@ impl Inner {
                 outcome,
                 timer: Some(timer),
                 cancelling: false,
+                pre_terminal_outs: Vec::new(),
             });
             return;
         }
-        self.finish_settled_turn(&mut state, generation, outcome, false)
+        self.finish_settled_turn(&mut state, generation, outcome, Vec::new(), false)
             .await;
     }
 
@@ -2998,8 +3015,14 @@ impl Inner {
         if !from_timer && let Some(timer) = pending.timer {
             timer.abort();
         }
-        self.finish_settled_turn(state, pending.generation, pending.outcome, teardown)
-            .await;
+        self.finish_settled_turn(
+            state,
+            pending.generation,
+            pending.outcome,
+            pending.pre_terminal_outs,
+            teardown,
+        )
+        .await;
     }
 
     async fn finish_settled_turn(
@@ -3007,6 +3030,7 @@ impl Inner {
         state: &mut State<DynEnv>,
         generation: u64,
         outcome: PromptOutcome,
+        pre_terminal_outs: Vec<Out>,
         teardown: bool,
     ) {
         if state.generation != generation {
@@ -3014,11 +3038,13 @@ impl Inner {
         }
         let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
         state.mapper.set_incomplete_usage(incomplete_usage);
-        let mut outs = if teardown {
+        let settled_outs = if teardown {
             state.mapper.prompt_settled_immediate(outcome)
         } else {
             state.mapper.prompt_settled(outcome)
         };
+        let mut outs = pre_terminal_outs;
+        outs.extend(settled_outs);
         if teardown {
             // Do not await wire replies or schedule new timers during EOF/close teardown.
             outs.retain(|out| matches!(out, Out::Event(_)));
@@ -4559,11 +4585,10 @@ impl Session for AcpSession {
                     Ok(())
                 }
                 StopStyle::Cancel => {
-                    // Stop the grace timer and mark the hold as cancelling before releasing the
-                    // lock to await any wire writes (permission-cancel replies or `session/cancel`):
-                    // backpressure on the writer cannot let the grace timer race ahead and settle
-                    // `completed`, and concurrent `close()` / EOF can still acquire the lock and
-                    // flush `interrupted` synchronously without deadlocking.
+                    // Stop the grace timer, mark the hold as cancelling, and stash any non-wire
+                    // cancellation events without awaiting event delivery while holding `state`:
+                    // a full bounded provider-event channel must not block wire cancels
+                    // (permission-cancel replies / `session/cancel`) or starve `close()` / EOF.
                     let grace_generation =
                         if let Some(pending) = state.pending_superseded_settle.as_mut() {
                             if let Some(timer) = pending.timer.take() {
@@ -4571,11 +4596,16 @@ impl Session for AcpSession {
                             }
                             pending.cancelling = true;
                             pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
+                            pending.pre_terminal_outs.extend(non_reply_outs);
                             Some(pending.generation)
                         } else {
+                            state.pending_interrupt_outs.extend(non_reply_outs);
                             None
                         };
-                    inner.deliver(&mut state, non_reply_outs).await;
+                    inner.pending_background.store(
+                        state.mapper.pending_background_work(),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
                     drop(state);
@@ -4613,6 +4643,12 @@ impl Session for AcpSession {
                         } else {
                             Err(ProviderError::SessionStopped)
                         };
+                    }
+                    {
+                        let mut state = inner.state.lock().await;
+                        if !state.pending_interrupt_outs.is_empty() {
+                            inner.deliver(&mut state, Vec::new()).await;
+                        }
                     }
                     let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
                     loop {

@@ -222,6 +222,9 @@ impl Stopper {
 struct State<E: Env> {
     mapper: Mapper<E>,
     events: Option<mpsc::Sender<ProviderEvent>>,
+    /// FIFO queue of emitted provider events drained by [`Inner::drain_events`] without holding
+    /// `state` across `events.send().await`.
+    pending_events: std::collections::VecDeque<ProviderEvent>,
     runtime: Option<Runtime>,
     /// The latest agent's [`Stopper`]; it stays after the drive task took `runtime`.
     stopper: Option<Arc<Stopper>>,
@@ -759,6 +762,13 @@ struct Inner {
     activation: Mutex<()>,
     /// Serializes `steer_turn` calls in FIFO order so concurrent early steers keep order.
     steer_serial: Mutex<()>,
+    /// Serializes draining `state.pending_events` into `state.events` in strict FIFO order.
+    /// Strict one-way lock order: ALWAYS `event_drain_lock -> state`, NEVER `state -> event_drain_lock`.
+    event_drain_lock: Mutex<()>,
+    /// Count of `interrupt_turn` calls currently awaiting wire writes (`cancel_replies` +
+    /// `session/cancel`). While > 0, non-teardown `queue_outs` calls must not publish
+    /// `pending_interrupt_outs` ahead of `session/cancel`.
+    interrupt_sending: std::sync::atomic::AtomicUsize,
     command_updates: tokio::sync::Notify,
     #[cfg(test)]
     settlement_gate: std::sync::Mutex<Option<SettlementGate>>,
@@ -1086,9 +1096,10 @@ impl AcpSession {
                 let outs = state
                     .mapper
                     .begin_turn(&input, &session_id, &input.message.text);
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 let requests = std::mem::take(&mut state.detached_requests);
                 drop(state);
+                inner.drain_events().await;
                 for (id, params) in requests {
                     handle_permission(inner, generation, id, &params).await;
                 }
@@ -1253,7 +1264,7 @@ impl AcpSession {
                 state.set_delivery(request_id, pending_delivery);
             }
             let outs = state.mapper.begin_turn(&input, &session_id, &user_text);
-            inner.deliver(&mut state, outs).await;
+            let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
             if state.prompt_request.is_none() {
                 state.active_prompt = None;
                 state.deliveries.clear();
@@ -1264,11 +1275,12 @@ impl AcpSession {
                     message: "The ACP agent closed before accepting this prompt.".to_owned(),
                     code: None,
                 });
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
                 return Err(ProviderError::SessionStopped);
             }
             inner.arm_inactivity(&mut state);
         }
+        inner.drain_events().await;
         Ok(())
     }
 
@@ -1305,6 +1317,8 @@ impl AcpSession {
             spawner,
             activation: Mutex::new(()),
             steer_serial: Mutex::new(()),
+            event_drain_lock: Mutex::new(()),
+            interrupt_sending: std::sync::atomic::AtomicUsize::new(0),
             command_updates: tokio::sync::Notify::new(),
             #[cfg(test)]
             settlement_gate: std::sync::Mutex::new(None),
@@ -1312,6 +1326,7 @@ impl AcpSession {
             state: Mutex::new(State {
                 mapper,
                 events: Some(events),
+                pending_events: std::collections::VecDeque::new(),
                 runtime: None,
                 stopper: None,
                 generation: 0,
@@ -1635,9 +1650,10 @@ impl Inner {
                 .iter()
                 .filter(|p| p["sessionId"] == session_id.as_str())
             {
-                self.root_update(&mut state, params).await;
+                self.root_update(&mut state, params);
             }
         }
+        self.drain_events().await;
         step(conn_provider::CheckStep::Verifying);
         let model = self.config.model.clone();
         let effort = self.config.effort.clone();
@@ -1847,9 +1863,11 @@ impl Inner {
         state.mapper.model_window = grok_window(&setup, initialize, &self.config.model);
         state.setup = setup;
         for params in buffered.iter().filter(|p| p["sessionId"] == session_id) {
-            self.root_update(&mut state, params).await;
+            self.root_update(&mut state, params);
         }
         state.active_model = None;
+        drop(state);
+        self.drain_events().await;
         Ok(uncached)
     }
 
@@ -1920,11 +1938,14 @@ impl Inner {
             stopper.stop(StopKind::Kill).await;
         }
         let detail = "The Antigravity agent did not acknowledge the steer within 15 minutes.";
-        let mut state = self.state.lock().await;
-        if state.generation == expired_generation {
-            let outs = state.mapper.agent_exited(detail);
-            self.deliver(&mut state, outs).await;
+        {
+            let mut state = self.state.lock().await;
+            if state.generation == expired_generation {
+                let outs = state.mapper.agent_exited(detail);
+                let _ = self.queue_outs(&mut state, outs, true);
+            }
         }
+        self.drain_events().await;
         if let Some(accepted) = steer.as_mut().and_then(|s| s.accepted.take()) {
             let _ = accepted.send(Err(protocol_error(detail)));
         }
@@ -1988,8 +2009,8 @@ impl Inner {
     }
 
     /// One `session/update` of the root session: its config options and commands, then the
-    /// mapper.
-    async fn root_update(self: &Arc<Self>, state: &mut State<DynEnv>, params: &Value) {
+    /// mapper. Purely synchronous under `state`; callers drain events after dropping `state`.
+    fn root_update(self: &Arc<Self>, state: &mut State<DynEnv>, params: &Value) {
         // `ConfigOptionsUpdated` and `AvailableCommandsUpdated`: the session's options follow
         // the agent, and the observer hears both.
         let update = &params["update"];
@@ -2086,12 +2107,12 @@ impl Inner {
                     .mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
             }
             if let Some(outs) = state.mapper.detached_tool_update(params) {
-                self.deliver(state, outs).await;
+                let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
                 return;
             }
             if matches!(kind, "usage_update" | "session_info_update") {
                 let (outs, _) = state.mapper.session_update_with_activity(params);
-                self.deliver(state, outs).await;
+                let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
             }
             return;
         }
@@ -2111,7 +2132,7 @@ impl Inner {
                 self.accept_steer(state, steer);
             }
         }
-        self.deliver(state, outs).await;
+        let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
     }
 
     async fn configure_mode(&self, connection: &Connection, policy: &Value) -> ProviderResult<()> {
@@ -2590,15 +2611,29 @@ impl Inner {
         self.config.mcp_servers.iter().any(|s| s.name == "conn")
     }
 
-    /// Applies outs: events to the engine, replies to the agent, a flush timer. Runs under
-    /// the state lock, so order holds.
-    async fn deliver(self: &Arc<Self>, state: &mut State<DynEnv>, outs: Vec<Out>) {
-        let outs = if state.pending_interrupt_outs.is_empty() {
-            outs
-        } else {
+    fn can_flush_interrupt_outs(&self) -> bool {
+        self.interrupt_sending
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    }
+
+    /// Synchronously queues `Out::Event`s onto `state.pending_events` in exact FIFO order, updates
+    /// turn/background state, arms timers/flushes, and returns any `Out::Reply` wire replies to
+    /// send after releasing `state`. Never awaits while holding `state`.
+    fn queue_outs(
+        self: &Arc<Self>,
+        state: &mut State<DynEnv>,
+        outs: Vec<Out>,
+        flush_interrupt_outs: bool,
+    ) -> Vec<(RequestId, J)> {
+        let outs = if (flush_interrupt_outs || !state.mapper.has_turn())
+            && !state.pending_interrupt_outs.is_empty()
+        {
             let mut combined = std::mem::take(&mut state.pending_interrupt_outs);
             combined.extend(outs);
             combined
+        } else {
+            outs
         };
         if !state.mapper.has_turn() {
             state.pending_steer.take();
@@ -2618,19 +2653,30 @@ impl Inner {
             state.mapper.pending_background_work(),
             std::sync::atomic::Ordering::Release,
         );
+        let mut replies = Vec::new();
         let mut arm = false;
         let mut arm_subagent = false;
         for out in outs {
             match out {
+                Out::Event(event) => {
+                    if state.snapshot_enabled
+                        && let ProviderEvent::MessageUpdated { message } = &event
+                    {
+                        state.snapshot.remember(message);
+                    }
+                    if state.events.is_some() {
+                        state.pending_events.push_back(event);
+                    }
+                }
+                Out::Reply { id, result } => replies.push((id, result)),
                 Out::ScheduleFlush => arm = true,
                 Out::ScheduleSubagentFlush => arm_subagent = true,
                 Out::Timer(timer) => self.run_timer(timer),
-                other => deliver_one(state, other).await,
             }
         }
         // `None` (replays) holds both flushes, as T3's paused test clock does.
         let Some(interval) = self.config.flush_interval else {
-            return;
+            return replies;
         };
         if arm_subagent && !state.subagent_flush_armed {
             state.subagent_flush_armed = true;
@@ -2638,11 +2684,13 @@ impl Inner {
             tokio::spawn(async move {
                 tokio::time::sleep(SUBAGENT_FLUSH_INTERVAL).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut state = inner.state.lock().await;
-                state.subagent_flush_armed = false;
-                for out in state.mapper.flush_subagent_text() {
-                    deliver_one(&mut state, out).await;
+                {
+                    let mut state = inner.state.lock().await;
+                    state.subagent_flush_armed = false;
+                    let outs = state.mapper.flush_subagent_text();
+                    let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
+                inner.drain_events().await;
             });
         }
         if arm && !state.flush_armed {
@@ -2651,14 +2699,66 @@ impl Inner {
             tokio::spawn(async move {
                 tokio::time::sleep(interval).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut state = inner.state.lock().await;
-                state.flush_armed = false;
-                // A flush emits text only; it schedules nothing.
-                for out in state.mapper.flush_text() {
-                    deliver_one(&mut state, out).await;
+                {
+                    let mut state = inner.state.lock().await;
+                    state.flush_armed = false;
+                    // A flush emits text only; it schedules nothing.
+                    let outs = state.mapper.flush_text();
+                    let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
+                inner.drain_events().await;
             });
         }
+        replies
+    }
+
+    /// Drains `state.pending_events` into `state.events` in strict FIFO order without ever
+    /// holding `state` across `events.send(event).await`.
+    /// Strict one-way lock order: ALWAYS `event_drain_lock -> state`.
+    async fn drain_events(&self) {
+        let _drain_guard = self.event_drain_lock.lock().await;
+        loop {
+            let next = {
+                let mut state = self.state.lock().await;
+                match (state.events.clone(), state.pending_events.pop_front()) {
+                    (Some(tx), Some(event)) => Some((tx, event)),
+                    (None, _) => {
+                        state.pending_events.clear();
+                        None
+                    }
+                    (_, None) => None,
+                }
+            };
+            let Some((tx, event)) = next else {
+                return;
+            };
+            if tx.send(event).await.is_err() {
+                let mut state = self.state.lock().await;
+                state.events = None;
+                state.pending_events.clear();
+                return;
+            }
+        }
+    }
+
+    /// Queues `outs` under `state`, drops `state`, sends any wire replies, and drains queued
+    /// events without holding `state` across wire or event-channel awaits.
+    async fn deliver_and_unlock(
+        self: &Arc<Self>,
+        mut state: tokio::sync::MutexGuard<'_, State<DynEnv>>,
+        outs: Vec<Out>,
+    ) {
+        let replies = self.queue_outs(&mut state, outs, self.can_flush_interrupt_outs());
+        let connection = (!replies.is_empty())
+            .then(|| state.runtime.as_ref().map(|r| r.connection.clone()))
+            .flatten();
+        drop(state);
+        if let Some(connection) = connection {
+            for (id, result) in replies {
+                connection.reply(&id, result).await;
+            }
+        }
+        self.drain_events().await;
     }
 
     /// Runs a mapper timer; when it fires, the mapper decides under the state lock.
@@ -2718,12 +2818,12 @@ impl Inner {
                 state = inner.state.lock().await;
                 if pending && state.mapper.recheck_reply(&timer) {
                     let out = state.mapper.wait_for_native_reply();
-                    Box::pin(inner.deliver(&mut state, out)).await;
+                    inner.deliver_and_unlock(state, out).await;
                     return;
                 }
             }
             let outs = state.mapper.timer_fired(timer);
-            Box::pin(inner.deliver(&mut state, outs)).await;
+            inner.deliver_and_unlock(state, outs).await;
         });
     }
 
@@ -2776,7 +2876,7 @@ impl Inner {
                     message: "The Antigravity agent stopped responding for 15 minutes.".into(),
                     code: None,
                 });
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, true);
                 state.restart_required = true;
                 state.prompt_watchdog.take();
                 state.clear_prompt_settlement();
@@ -2786,6 +2886,7 @@ impl Inner {
                 if let Some(stopper) = stopper {
                     stopper.stop(StopKind::Kill).await;
                 }
+                inner.drain_events().await;
                 return;
             }
         }));
@@ -2819,7 +2920,7 @@ impl Inner {
             return;
         }
         let out = state.mapper.idle_recorded_children(&active);
-        self.deliver(&mut state, out).await;
+        self.deliver_and_unlock(state, out).await;
     }
 
     /// Settles the running prompt once (reply, or Grok's completion notification).
@@ -2979,15 +3080,23 @@ impl Inner {
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(SUPERSEDED_USAGE_WAIT).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut state = inner.state.lock().await;
-                if state
-                    .pending_superseded_settle
-                    .as_ref()
-                    .is_some_and(|pending| pending.generation == generation && !pending.cancelling)
-                {
-                    inner
-                        .flush_pending_superseded_settle(&mut state, true, false)
-                        .await;
+                let should_drain = {
+                    let mut state = inner.state.lock().await;
+                    if state
+                        .pending_superseded_settle
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.generation == generation && !pending.cancelling
+                        })
+                    {
+                        inner.flush_pending_superseded_settle_queued(&mut state, true, false);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_drain {
+                    inner.drain_events().await;
                 }
             });
             state.pending_superseded_settle = Some(PendingSupersededSettle {
@@ -2999,11 +3108,12 @@ impl Inner {
             });
             return;
         }
-        self.finish_settled_turn(&mut state, generation, outcome, Vec::new(), false)
-            .await;
+        self.finish_settled_turn_queued(&mut state, generation, outcome, Vec::new(), false);
+        drop(state);
+        self.drain_events().await;
     }
 
-    async fn flush_pending_superseded_settle(
+    fn flush_pending_superseded_settle_queued(
         self: &Arc<Self>,
         state: &mut State<DynEnv>,
         from_timer: bool,
@@ -3015,17 +3125,16 @@ impl Inner {
         if !from_timer && let Some(timer) = pending.timer {
             timer.abort();
         }
-        self.finish_settled_turn(
+        self.finish_settled_turn_queued(
             state,
             pending.generation,
             pending.outcome,
             pending.pre_terminal_outs,
             teardown,
-        )
-        .await;
+        );
     }
 
-    async fn finish_settled_turn(
+    fn finish_settled_turn_queued(
         self: &Arc<Self>,
         state: &mut State<DynEnv>,
         generation: u64,
@@ -3049,7 +3158,7 @@ impl Inner {
             // Do not await wire replies or schedule new timers during EOF/close teardown.
             outs.retain(|out| matches!(out, Out::Event(_)));
         }
-        self.deliver(state, outs).await;
+        let _ = self.queue_outs(state, outs, teardown || self.can_flush_interrupt_outs());
         if teardown {
             return;
         }
@@ -3064,21 +3173,27 @@ impl Inner {
                 loop {
                     tokio::time::sleep(delay).await;
                     let Some(inner) = weak.upgrade() else { return };
-                    let mut state = inner.state.lock().await;
-                    if state.generation != generation
-                        || state.mapper.current_provider_turn_id() != Some(&turn)
-                        || state.active_prompt.is_some()
-                        || state.closed
-                    {
-                        return;
+                    let (finished, should_drain) = {
+                        let mut state = inner.state.lock().await;
+                        if state.generation != generation
+                            || state.mapper.current_provider_turn_id() != Some(&turn)
+                            || state.active_prompt.is_some()
+                            || state.closed
+                        {
+                            return;
+                        }
+                        delay = limit.saturating_sub(state.last_progress.elapsed());
+                        if !delay.is_zero() {
+                            continue;
+                        }
+                        let out = state.mapper.expire_command_hold();
+                        let _ = inner.queue_outs(&mut state, out, inner.can_flush_interrupt_outs());
+                        (!state.mapper.has_turn(), true)
+                    };
+                    if should_drain {
+                        inner.drain_events().await;
                     }
-                    delay = limit.saturating_sub(state.last_progress.elapsed());
-                    if !delay.is_zero() {
-                        continue;
-                    }
-                    let out = state.mapper.expire_command_hold();
-                    inner.deliver(&mut state, out).await;
-                    if !state.mapper.has_turn() {
+                    if finished {
                         return;
                     }
                     delay = limit;
@@ -3119,26 +3234,18 @@ impl Inner {
     }
 }
 
-async fn deliver_one(state: &mut State<DynEnv>, out: Out) {
-    match out {
-        Out::Event(event) => {
-            if state.snapshot_enabled
-                && let ProviderEvent::MessageUpdated { message } = &event
-            {
-                state.snapshot.remember(message);
-            }
-            if let Some(events) = &state.events
-                && events.send(event).await.is_err()
-            {
-                state.events = None;
-            }
-        }
-        Out::Reply { id, result } => {
-            if let Some(runtime) = &state.runtime {
-                runtime.connection.reply(&id, result).await;
-            }
-        }
-        Out::ScheduleFlush | Out::ScheduleSubagentFlush | Out::Timer(_) => {}
+struct SendingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> SendingGuard<'a> {
+    fn acquire(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for SendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3163,7 +3270,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     }
                     let mut outs = state.mapper.capture_exit_plan(&params);
                     outs.push(Out::Reply{id,result:obj().with("outcome","abandoned").with("feedback","The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.")});
-                    inner.deliver(&mut state, outs).await;
+                    inner.deliver_and_unlock(state, outs).await;
                     continue;
                 }
                 if method == "elicitation/create" {
@@ -3196,7 +3303,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             result: obj().with("action", "decline"),
                         }]
                     };
-                    inner.deliver(&mut state, out).await;
+                    inner.deliver_and_unlock(state, out).await;
                     continue;
                 }
                 if method == "session/request_permission" {
@@ -3242,7 +3349,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         Vec::new()
                     }
                 };
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
             }
             Incoming::Barrier(done) => {
                 let _ = done.send(());
@@ -3280,7 +3387,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                     previous
                                 } else {
                                     let outs = state.mapper.release_steer_hold();
-                                    inner.deliver(&mut state, outs).await;
+                                    inner.deliver_and_unlock(state, outs).await;
                                     continue;
                                 }
                             }
@@ -3296,7 +3403,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                     previous
                                 } else {
                                     let outs = state.mapper.release_steer_hold();
-                                    inner.deliver(&mut state, outs).await;
+                                    inner.deliver_and_unlock(state, outs).await;
                                     continue;
                                 }
                             }
@@ -3344,12 +3451,23 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         let incomplete_usage =
                             state.incomplete_turn_usage || !state.superseded_requests.is_empty();
                         state.mapper.set_incomplete_usage(incomplete_usage);
-                        if state.superseded_requests.is_empty()
-                            && state.pending_superseded_settle.is_some()
+                        // While `interrupt_turn` is awaiting wire cancels (`pending.cancelling`),
+                        // record late usage/delivery only and let `interrupt_turn` or teardown
+                        // flush the cancelling hold after `session/cancel` goes out.
+                        let should_drain = if state.superseded_requests.is_empty()
+                            && state
+                                .pending_superseded_settle
+                                .as_ref()
+                                .is_some_and(|pending| !pending.cancelling)
                         {
-                            inner
-                                .flush_pending_superseded_settle(&mut state, false, false)
-                                .await;
+                            inner.flush_pending_superseded_settle_queued(&mut state, false, false);
+                            true
+                        } else {
+                            false
+                        };
+                        drop(state);
+                        if should_drain {
+                            inner.drain_events().await;
                         }
                         continue;
                     } else {
@@ -3437,9 +3555,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     }
                     let stopper = state.runtime.take().map(|runtime| runtime.stopper);
                     if state.pending_superseded_settle.is_some() {
-                        inner
-                            .flush_pending_superseded_settle(&mut state, false, true)
-                            .await;
+                        inner.flush_pending_superseded_settle_queued(&mut state, false, true);
                     }
                     state.active_prompt = None;
                     state.prompt_request = None;
@@ -3467,13 +3583,14 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         (None, None) => "the agent closed its output".to_owned(),
                     };
                     let outs = state.mapper.agent_exited(&detail);
-                    inner.deliver(&mut state, outs).await;
+                    let _ = inner.queue_outs(&mut state, outs, true);
                     stopper
                 };
                 // The agent's own folder goes; the process tree too while it still runs.
                 if let Some(stopper) = stopper {
                     stopper.stop(kind).await;
                 }
+                inner.drain_events().await;
                 return;
             }
         }
@@ -3544,7 +3661,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                         result: obj().with("outcome", obj().with("outcome", "cancelled")),
                     });
                 }
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
                 return;
             }
         } else if state.mapper.has_turn()
@@ -3597,7 +3714,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                 result: obj().with("outcome", obj().with("outcome", "cancelled")),
             }]
         };
-        inner.deliver(&mut state, out).await;
+        inner.deliver_and_unlock(state, out).await;
         return;
     }
     let flavor = inner.config.flavor;
@@ -3623,7 +3740,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             result: mapper::immediate_reply(&mapper::permission_options(&params), immediate),
         }],
     };
-    inner.deliver(&mut state, outs).await;
+    inner.deliver_and_unlock(state, outs).await;
 }
 
 async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, params: &Value) {
@@ -3741,11 +3858,13 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
             // child session's updates, through its mapper, never into the root's metadata.
             if inner.config.flavor.background.is_some() {
                 let outs = state.mapper.session_update(params);
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
             }
             return;
         }
-        inner.root_update(&mut state, params).await;
+        inner.root_update(&mut state, params);
+        drop(state);
+        inner.drain_events().await;
         return;
     }
     if let Some(hooks) = inner.config.flavor.background
@@ -3756,7 +3875,7 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
             return;
         }
         let outs = state.mapper.apply_background_task_mutation(life);
-        inner.deliver(&mut state, outs).await;
+        inner.deliver_and_unlock(state, outs).await;
         return;
     }
     if inner.config.flavor.background.is_some()
@@ -3770,7 +3889,7 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
         let outs = state
             .mapper
             .finish_subagent(session_id, &child, status, result);
-        inner.deliver(&mut state, outs).await;
+        inner.deliver_and_unlock(state, outs).await;
         return;
     }
     if inner.config.flavor.completion == Completion::XAiPromptComplete
@@ -4241,7 +4360,7 @@ impl Session for AcpSession {
                 state
                     .mapper
                     .await_background_tasks(native, &input.task_ids, input.awaited);
-            inner.deliver(&mut state, outs).await;
+            inner.deliver_and_unlock(state, outs).await;
             Ok(matched)
         })
     }
@@ -4564,10 +4683,10 @@ impl Session for AcpSession {
             match inner.config.flavor.stop {
                 StopStyle::KillProcessGroup => {
                     state.abort_pending_superseded_settle();
-                    inner.deliver(&mut state, non_reply_outs).await;
+                    let _ = inner.queue_outs(&mut state, non_reply_outs, true);
                     // Finalize before the kill, as T3 does for a hard restart.
                     let outs = state.mapper.finalize("interrupted", None);
-                    inner.deliver(&mut state, outs).await;
+                    let _ = inner.queue_outs(&mut state, outs, true);
                     state.active_prompt = None;
                     state.restart_required = true;
                     state.clear_prompt_settlement();
@@ -4582,6 +4701,7 @@ impl Session for AcpSession {
                         }
                         runtime.stopper.stop(StopKind::Terminate).await;
                     }
+                    inner.drain_events().await;
                     Ok(())
                 }
                 StopStyle::Cancel => {
@@ -4589,7 +4709,7 @@ impl Session for AcpSession {
                     // cancellation events without awaiting event delivery while holding `state`:
                     // a full bounded provider-event channel must not block wire cancels
                     // (permission-cancel replies / `session/cancel`) or starve `close()` / EOF.
-                    let grace_generation =
+                    let (grace_generation, sending_guard) =
                         if let Some(pending) = state.pending_superseded_settle.as_mut() {
                             if let Some(timer) = pending.timer.take() {
                                 timer.abort();
@@ -4597,10 +4717,10 @@ impl Session for AcpSession {
                             pending.cancelling = true;
                             pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
                             pending.pre_terminal_outs.extend(non_reply_outs);
-                            Some(pending.generation)
+                            (Some(pending.generation), None)
                         } else {
                             state.pending_interrupt_outs.extend(non_reply_outs);
-                            None
+                            (None, Some(SendingGuard::acquire(&inner.interrupt_sending)))
                         };
                     inner.pending_background.store(
                         state.mapper.pending_background_work(),
@@ -4628,16 +4748,20 @@ impl Session for AcpSession {
                     } else {
                         false
                     };
+                    drop(sending_guard);
                     if let Some(generation) = grace_generation {
-                        let mut state = inner.state.lock().await;
-                        if state.generation == generation
-                            && state.mapper.current_provider_turn_id()
-                                == Some(input.provider_turn_id.as_str())
                         {
-                            inner
-                                .flush_pending_superseded_settle(&mut state, false, false)
-                                .await;
+                            let mut state = inner.state.lock().await;
+                            if state.generation == generation
+                                && state.mapper.current_provider_turn_id()
+                                    == Some(input.provider_turn_id.as_str())
+                            {
+                                inner.flush_pending_superseded_settle_queued(
+                                    &mut state, false, false,
+                                );
+                            }
                         }
+                        inner.drain_events().await;
                         return if notified {
                             Ok(())
                         } else {
@@ -4646,10 +4770,13 @@ impl Session for AcpSession {
                     }
                     {
                         let mut state = inner.state.lock().await;
-                        if !state.pending_interrupt_outs.is_empty() {
-                            inner.deliver(&mut state, Vec::new()).await;
+                        if inner.can_flush_interrupt_outs()
+                            && !state.pending_interrupt_outs.is_empty()
+                        {
+                            let _ = inner.queue_outs(&mut state, Vec::new(), true);
                         }
                     }
+                    inner.drain_events().await;
                     let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
                     loop {
                         if !inner.state.lock().await.mapper.has_turn() {
@@ -4697,7 +4824,7 @@ impl Session for AcpSession {
                         input.request_id.as_str()
                     ))
                 })?;
-            inner.deliver(&mut state, outs).await;
+            inner.deliver_and_unlock(state, outs).await;
             Ok(())
         })
     }
@@ -4712,9 +4839,7 @@ impl Session for AcpSession {
                 }
                 state.closed = true;
                 if state.pending_superseded_settle.is_some() {
-                    inner
-                        .flush_pending_superseded_settle(&mut state, false, true)
-                        .await;
+                    inner.flush_pending_superseded_settle_queued(&mut state, false, true);
                 }
                 state.pending_steer.take();
                 state.abort_pending_superseded_settle();
@@ -4731,7 +4856,7 @@ impl Session for AcpSession {
                 }
                 state.detached_requests.clear();
                 let outs = state.mapper.close_background();
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, true);
                 let can_close =
                     !state.initialize["agentCapabilities"]["sessionCapabilities"]["close"]
                         .is_null()
@@ -4757,8 +4882,10 @@ impl Session for AcpSession {
             if let Some(stop) = stop {
                 stop.stop(StopKind::Kill).await;
             }
+            inner.drain_events().await;
             let mut state = inner.state.lock().await;
             state.events = None;
+            state.pending_events.clear();
             // One agent process per session.
             Closed::RuntimeStopped
         })

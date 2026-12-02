@@ -131,12 +131,26 @@ fn raw_git(cwd: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// Matches Git's canonical C-locale diagnostic for `git hook list` on Git < 2.54.
+fn is_unknown_hook_list_subcommand(stderr: &str) -> bool {
+    matches!(
+        stderr.lines().next().map(str::trim),
+        Some("error: unknown subcommand: `list'" | "error: unknown subcommand: 'list'")
+    )
+}
+
 /// Returns `true` when the installed `git` supports config-based hooks (`hook.*`, Git 2.54+)
 /// and reports the planted `evil` hook for `reference-transaction`. Returns `false` only when
 /// `git hook list` is an unknown subcommand; panics on any other probe failure or if `evil` is
 /// missing or disabled.
 fn supports_config_hook(repo: &Path) -> bool {
-    let output = raw_git(repo, &["hook", "list", "reference-transaction"]);
+    let output = Command::new("git")
+        .args(["hook", "list", "reference-transaction"])
+        .current_dir(repo)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
@@ -147,11 +161,27 @@ fn supports_config_hook(repo: &Path) -> bool {
         return true;
     }
     assert!(
-        stderr.contains("unknown subcommand") && stderr.contains("list"),
+        is_unknown_hook_list_subcommand(&stderr),
         "unexpected `git hook list` failure (status={}): stdout={stdout:?} stderr={stderr:?}",
         output.status
     );
     false
+}
+
+#[test]
+fn unknown_hook_list_diagnostic_matches_only_list_subcommand() {
+    assert!(is_unknown_hook_list_subcommand(
+        "error: unknown subcommand: `list'\nusage: git hook run [--ignore-missing] <hook-name>\n"
+    ));
+    assert!(is_unknown_hook_list_subcommand(
+        "error: unknown subcommand: 'list'\nusage: git hook run [--ignore-missing] <hook-name>\n"
+    ));
+    assert!(!is_unknown_hook_list_subcommand(
+        "error: unknown subcommand: `typo'\nusage: git hook list <hook-name>\n"
+    ));
+    assert!(!is_unknown_hook_list_subcommand(
+        "fatal: bad config line 1 in file /tmp/unknown subcommand/list/config\n"
+    ));
 }
 
 #[tokio::test]

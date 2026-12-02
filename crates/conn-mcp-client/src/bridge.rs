@@ -1036,6 +1036,17 @@ impl McpBridge {
         server_id: Option<&str>,
     ) -> Result<&'a McpServerDraft, String> {
         let project = store.project(project_key);
+        if let Some(hint) = store.legacy_assignment_hint(project_key)
+            && self.editor.with_owner(project_key, |owner, _| {
+                project_key.split_once(':').is_some_and(|(env, _)| {
+                    owner
+                        .and_then(|owner| owner.split_once(':'))
+                        .is_some_and(|(bound_env, _)| bound_env == env)
+                })
+            })
+        {
+            return Err(hint.into());
+        }
         if let Some(server_id) = server_id.filter(|id| !id.trim().is_empty()) {
             return find(store, project_key, server_id.trim());
         }

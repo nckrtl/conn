@@ -389,13 +389,12 @@ pub fn prepare_agent_call_server_on_disk(
     if selection == AgentSelectionPolicy::Preserve {
         let store = McpServerStore::load_from_file(&path)
             .map_err(|error| format!("Conn {error}, so it did not run this."))?;
-        return conn_mcp_client::store::agent_call_server(store.project(project_key), server)
+        return store
+            .agent_call_server(project_key, server)
             .map(|draft| draft.id.clone());
     }
     let (_, id) = McpServerStore::transact_file(&path, project_key, |store, key| {
-        let id = conn_mcp_client::store::agent_call_server(store.project(key), server)?
-            .id
-            .clone();
+        let id = store.agent_call_server(key, server)?.id.clone();
         store.project_mut(key).select(&id);
         Ok(id)
     })
@@ -1326,18 +1325,14 @@ impl McpPanel {
                 .ok_or("Conn could not save servers: no home folder, so it did not run this.")?;
             let store = McpServerStore::load_from_file(&path)
                 .map_err(|error| format!("Conn {error}, so it did not run this."))?;
-            let id = conn_mcp_client::store::agent_call_server(store.project(&key), server)?
-                .id
-                .clone();
+            let id = store.agent_call_server(&key, server)?.id.clone();
             self.retire_stale_sessions(&store, cx);
             self.store = store;
             cx.notify();
             return Ok(id);
         }
         self.commit_agent_change(project_key, selection, cx, |store, project_key| {
-            let id = conn_mcp_client::store::agent_call_server(store.project(project_key), server)?
-                .id
-                .clone();
+            let id = store.agent_call_server(project_key, server)?.id.clone();
             store.project_mut(project_key).select(&id);
             Ok(id)
         })
@@ -1527,11 +1522,9 @@ impl McpPanel {
             AgentSelectionPolicy::Select,
             cx,
             |store, key| {
-                let server = conn_mcp_client::store::agent_call_server(
-                    store.project(key),
-                    call.server.as_deref(),
-                )?
-                .clone();
+                let server = store
+                    .agent_call_server(key, call.server.as_deref())?
+                    .clone();
                 store.project_mut(key).select(&server.id);
                 Ok(server)
             },

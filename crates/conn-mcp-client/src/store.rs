@@ -232,6 +232,26 @@ impl McpServerStore {
         draft
     }
 
+    pub fn legacy_assignment_hint(&self, scoped_key: &str) -> Option<&'static str> {
+        let (environment, raw_key) = scoped_key.split_once(':')?;
+        if environment.is_empty() {
+            return None;
+        }
+        self.unclaimed_legacy_project(environment, raw_key, scoped_key).map(|_| "Open MCP Client in this thread and use the legacy saved servers banner to assign the servers to this environment. Then retry.")
+    }
+
+    /// Resolves a named native agent call using its host-selected storage scope.
+    pub fn agent_call_server(
+        &self,
+        project_key: &str,
+        wanted: Option<&str>,
+    ) -> Result<&McpServerDraft, String> {
+        if let Some(hint) = self.legacy_assignment_hint(project_key) {
+            return Err(hint.into());
+        }
+        agent_call_server(self.project(project_key), wanted)
+    }
+
     /// Returns the number of saved servers in an unassigned legacy raw-key entry (`raw_key`)
     /// when `scoped_key` does not yet hold any servers and `raw_key` is not marked for a different
     /// environment. Never exposes URLs, headers, or env.

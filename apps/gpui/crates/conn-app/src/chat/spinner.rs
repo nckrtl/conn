@@ -208,10 +208,8 @@ impl ShimmerText {
                 a: self.highlight.a * level / SHIMMER_ALPHA_LEVELS,
                 ..self.highlight
             };
-            let run = glyph_style.to_run(glyph.len());
-            let line = window
-                .text_system()
-                .shape_line(glyph, font_size, &[run], None);
+            let run = glyph_style.to_run(0);
+            let line = conn_ui::text::shape_single_line(window, glyph, font_size, run, None);
             if let Err(err) = line.paint(origin, line_height, TextAlign::Left, None, window, cx) {
                 log::debug!("shimmer glyph paint failed: {err}");
             }

@@ -11,6 +11,7 @@ pub mod empty_state;
 pub mod file_icons;
 pub mod icons;
 pub mod prefs;
+pub mod text;
 pub mod theme;
 
 /// Whether the current binary is running under test (either a unit test or an app test that

@@ -99,10 +99,12 @@ async fn prune(
     };
     let task_id = task_id.to_owned();
     let bucket = bucket.to_owned();
+    // Unstarted deliveries must survive until settlement can release their replay keys.
     laravel::db::query!(
         tx,
         "DELETE FROM scheduled_task_webhook_deliveries
          WHERE task_id = {task_id}
+           AND NOT (outcome = 'accepted' AND dispatch_state = 'pending')
            AND (CASE WHEN outcome = 'filtered' THEN 'filtered'
                      WHEN outcome IN ('duplicate', 'coalesced', 'rate_limited')
                        OR error = 'The filled-in prompt is too long.' THEN 'dedupe'
@@ -440,7 +442,7 @@ fn read_any_row(row: &laravel::db::AnyRow) -> laravel::Result<DeliveryRow> {
     })
 }
 
-/// A task's deliveries, newest first (at most 90 rows by the retention rules).
+/// A task's retained deliveries, newest first, including unstarted deliveries awaiting settlement.
 pub async fn list(app: &AppHandle, task_id: &str) -> Result<Vec<DeliveryRow>> {
     let task_id = task_id.to_owned();
     app.scope(async || -> laravel::Result<Vec<DeliveryRow>> {
@@ -930,6 +932,11 @@ mod tests {
             )
             .await
             .expect("record");
+            assert!(
+                mark_dispatched(&app, &format!("m{i}"))
+                    .await
+                    .expect("mark started")
+            );
         }
         for i in 0..30 {
             record(

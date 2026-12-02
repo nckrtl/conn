@@ -7552,6 +7552,8 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
         Stalled,
         Closed,
         StalledThenClose { close_writer: bool },
+        StalledWithPermissionThenClose,
+        StalledWithPermissionThenEof,
     }
 
     for mode in [
@@ -7561,6 +7563,8 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
         Mode::StalledThenClose {
             close_writer: false,
         },
+        Mode::StalledWithPermissionThenClose,
+        Mode::StalledWithPermissionThenEof,
     ] {
         // Tiny 1-slot writer channel so we can either stall or close the writer before Stop.
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>(1);
@@ -7887,6 +7891,113 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                     assert_eq!(cancel["method"], "session/cancel");
                     int_task.await.unwrap().expect("interrupt_turn after close");
                 }
+                tokio::task::yield_now().await;
+                let terminals_final: Vec<Value> = crate::lock(&events)
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    terminals_final.len(),
+                    1,
+                    "resumed interrupt must not emit a duplicate terminal: {terminals_final:?}"
+                );
+                assert_eq!(terminals_final[0]["status"], "interrupted");
+            }
+            Mode::StalledWithPermissionThenClose | Mode::StalledWithPermissionThenEof => {
+                // A permission request arrives during the 2s grace hold so `interrupt_turn` has
+                // both a permission-cancellation wire reply AND `session/cancel` to write.
+                events_tx
+                    .send(ProcEvent::Line(Line::Text(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 999,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": session_id,
+                                "toolCall": {
+                                    "toolCallId": "perm-stalled-1",
+                                    "title": "Run shell command",
+                                    "kind": "execute",
+                                    "status": "pending"
+                                },
+                                "options": [
+                                    {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    )))
+                    .await
+                    .unwrap();
+                session.drain().await;
+                assert!(session.has_turn().await);
+
+                // Fill the 1-slot writer queue so `interrupt_turn` blocks immediately on the
+                // permission-cancellation wire reply. Because `interrupt_turn` releases the state
+                // lock BEFORE awaiting wire writes, concurrent `close()` / EOF must NOT deadlock.
+                writer_clone.send("blocker".to_owned()).await.unwrap();
+                let int_session = session.clone();
+                let interrupted_turn_id = turn_id.clone();
+                let int_task = tokio::spawn(async move {
+                    int_session
+                        .interrupt_turn(conn_provider::InterruptInput {
+                            provider_thread,
+                            provider_turn_id: interrupted_turn_id.into(),
+                        })
+                        .await
+                });
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                assert!(
+                    !int_task.is_finished(),
+                    "Stop must be blocked on stalled permission-cancel reply"
+                );
+
+                if matches!(mode, Mode::StalledWithPermissionThenClose) {
+                    session.close().await;
+                } else {
+                    events_tx
+                        .send(ProcEvent::Exited(
+                            conn_provider_support::process::ExitInfo {
+                                code: Some(0),
+                                signal: None,
+                                stderr_tail: String::new(),
+                            },
+                        ))
+                        .await
+                        .unwrap();
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                    session.drain().await;
+                }
+                tokio::task::yield_now().await;
+                assert!(!session.has_turn().await);
+                assert!(
+                    !int_task.is_finished(),
+                    "teardown must not await the writer"
+                );
+                let terminals_after_teardown: Vec<Value> = crate::lock(&events)
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    terminals_after_teardown.len(),
+                    1,
+                    "teardown while interrupt awaits stalled permission-cancel reply must emit interrupted once: {terminals_after_teardown:?}"
+                );
+                assert_eq!(terminals_after_teardown[0]["status"], "interrupted");
+                assert_eq!(terminals_after_teardown[0]["providerTurnId"], turn_id);
+
+                // Unblock `interrupt_turn` by dropping the writer receiver: no duplicate terminal.
+                drop(stdin_rx);
+                let res = int_task.await.unwrap();
+                assert!(
+                    matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
+                    "stalled permission-cancel interrupt after teardown must return SessionStopped, got {res:?}"
+                );
                 tokio::task::yield_now().await;
                 let terminals_final: Vec<Value> = crate::lock(&events)
                     .iter()

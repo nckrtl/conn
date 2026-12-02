@@ -4526,12 +4526,19 @@ impl Session for AcpSession {
             if state.mapper.current_provider_turn_id() != Some(input.provider_turn_id.as_str()) {
                 return Ok(());
             }
-            let outs = state.mapper.interrupt();
+            let mut cancel_replies = Vec::new();
+            let mut non_reply_outs = Vec::new();
+            for out in state.mapper.interrupt() {
+                match out {
+                    Out::Reply { id, result } => cancel_replies.push((id, result)),
+                    other => non_reply_outs.push(other),
+                }
+            }
             state.initial_prompt.clear();
-            inner.deliver(&mut state, outs).await;
             match inner.config.flavor.stop {
                 StopStyle::KillProcessGroup => {
                     state.abort_pending_superseded_settle();
+                    inner.deliver(&mut state, non_reply_outs).await;
                     // Finalize before the kill, as T3 does for a hard restart.
                     let outs = state.mapper.finalize("interrupted", None);
                     inner.deliver(&mut state, outs).await;
@@ -4539,19 +4546,24 @@ impl Session for AcpSession {
                     state.restart_required = true;
                     state.clear_prompt_settlement();
                     state.generation += 1;
-                    let stopper = state.runtime.take().map(|r| r.stopper);
+                    let runtime = state.runtime.take();
                     drop(state);
-                    if let Some(stopper) = stopper {
-                        stopper.stop(StopKind::Terminate).await;
+                    if let Some(runtime) = runtime {
+                        for (id, result) in cancel_replies {
+                            if !runtime.connection.reply(&id, result).await {
+                                break;
+                            }
+                        }
+                        runtime.stopper.stop(StopKind::Terminate).await;
                     }
                     Ok(())
                 }
                 StopStyle::Cancel => {
                     // Stop the grace timer and mark the hold as cancelling before releasing the
-                    // lock to send `session/cancel`: backpressure on the writer cannot let the
-                    // grace timer race ahead and settle `completed`, while keeping the hold in
-                    // `state` ensures concurrent `close()` / EOF teardown still flushes
-                    // `interrupted` synchronously.
+                    // lock to await any wire writes (permission-cancel replies or `session/cancel`):
+                    // backpressure on the writer cannot let the grace timer race ahead and settle
+                    // `completed`, and concurrent `close()` / EOF can still acquire the lock and
+                    // flush `interrupted` synchronously without deadlocking.
                     let grace_generation =
                         if let Some(pending) = state.pending_superseded_settle.as_mut() {
                             if let Some(timer) = pending.timer.take() {
@@ -4563,14 +4575,26 @@ impl Session for AcpSession {
                         } else {
                             None
                         };
+                    inner.deliver(&mut state, non_reply_outs).await;
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
                     drop(state);
                     let notified = if let Some(connection) = connection {
-                        let params = obj()
-                            .with("sessionId", session_id)
-                            .with_opt("_meta", inner.config.flavor.cancel_meta.map(|m| m()));
-                        connection.notify("session/cancel", params).await
+                        let mut ok = true;
+                        for (id, result) in cancel_replies {
+                            if !connection.reply(&id, result).await {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let params = obj()
+                                .with("sessionId", session_id)
+                                .with_opt("_meta", inner.config.flavor.cancel_meta.map(|m| m()));
+                            connection.notify("session/cancel", params).await
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };

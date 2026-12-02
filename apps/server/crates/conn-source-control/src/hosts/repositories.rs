@@ -347,7 +347,7 @@ fn api_host_for_hint(host: &str, remotes: &[(String, String)]) -> String {
 
 /// `selectGitHubBaseRepository`: pick the base repository on `host`: the remote
 /// `gh repo set-default` marked, else `origin`, `github`, `upstream`, else the only remote.
-/// `None` when a remote is on another host or the pick is ambiguous.
+/// Ignore remotes outside `host` or without an owner/name; `None` when the pick is ambiguous.
 fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(String, String)> {
     let host = host.to_lowercase();
     let mut repositories: Vec<(String, (String, String))> = Vec::new();
@@ -365,7 +365,7 @@ fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(
             normalized_host.to_owned()
         };
         if remote_host != host || owner.is_empty() || name.is_empty() || parts.next().is_some() {
-            return None;
+            continue;
         }
         let value = (owner.to_owned(), name.to_owned());
         match repositories.iter_mut().find(|(n, _)| *n == remote) {

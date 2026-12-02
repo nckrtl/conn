@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "conn-contract"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "conn-ws"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",

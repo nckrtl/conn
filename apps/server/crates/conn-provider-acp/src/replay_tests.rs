@@ -2433,7 +2433,10 @@ impl MockAgyHarness {
                             "sessionId": sid_for_task,
                             "modes": {
                                 "currentModeId": "default",
-                                "availableModes": [{"id": "default", "name": "Default"}]
+                                "availableModes": [
+                                    {"id": "default", "name": "Default"},
+                                    {"id": "plan", "name": "Plan"}
+                                ]
                             },
                             "configOptions": [{
                                 "id": "model",
@@ -2441,7 +2444,10 @@ impl MockAgyHarness {
                                 "category": "model",
                                 "type": "select",
                                 "currentValue": "gemini-4-neon",
-                                "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                                "options": [
+                                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                                    {"value": "gemini-other", "name": "Gemini Other"}
+                                ]
                             }]
                         }
                     });
@@ -6179,6 +6185,601 @@ async fn antigravity_permission_admission_keeps_busy_retry_payload() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_full() {
+    use conn_provider_support::lines::Line;
+    use conn_provider_support::process::ProcEvent;
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(64);
+    let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Value>(64);
+    let agent_inbound = events_tx.clone();
+    let session_id = "agy-full-chan-session".to_owned();
+    let sid_for_task = session_id.clone();
+
+    tokio::spawn(async move {
+        let mut initialized = false;
+        let mut created = false;
+        while let Some(raw) = stdin_rx.recv().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if !initialized && frame["method"] == "initialize" {
+                initialized = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.20"},
+                        "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}
+                    }
+                });
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            if frame["method"] == "authenticate" {
+                let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}});
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            if !created && frame["method"] == "session/new" {
+                created = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {
+                        "sessionId": sid_for_task,
+                        "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                        "configOptions": [{
+                            "id": "model", "name": "Model", "category": "model", "type": "select",
+                            "currentValue": "gemini-4-neon",
+                            "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                        }]
+                    }
+                });
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            let _ = outbound_tx.send(frame).await;
+        }
+    });
+
+    let spawned = Arc::new(Mutex::new(Some((stdin_tx, events_rx))));
+    let spawner: session::Spawner = Arc::new(move || {
+        let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
+        Ok(session::Spawned {
+            writer,
+            events,
+            stop: Box::new(|_| Box::pin(async {})),
+        })
+    });
+    let config = Config {
+        flush_interval: None,
+        finalize_debounce: session::FINALIZE_DEBOUNCE,
+        #[cfg(feature = "fixture-replay")]
+        deferred_finalize_gate: None,
+        flavor: &crate::antigravity::ANTIGRAVITY,
+        instance_id: "antigravity".into(),
+        provider_session_id: "s-full".into(),
+        cwd: "/workspace".into(),
+        policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+        runtime_mode: "full-access".into(),
+        effort: None,
+        model: "gemini-4-neon".into(),
+        mcp_servers: Vec::new(),
+        client_version: "0.0.0".into(),
+        self_command: "/conn-server".into(),
+        attachments_dir: None,
+        auth_method: None,
+        profile: None,
+        skill_cli: None,
+        default_model: None,
+        observer: None,
+        tool_results: None,
+    };
+    // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
+    let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
+    let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
+        .await
+        .expect("open session");
+    let session = Arc::new(session);
+    let provider_thread = session
+        .ensure_thread(EnsureThreadInput {
+            thread_id: "thread-full".into(),
+            title: None,
+            model_selection: from_json(json!({
+                "provider": "antigravity",
+                "model": "gemini-4-neon",
+                "instanceId": "antigravity"
+            }))
+            .unwrap(),
+            runtime_policy: from_json(json!({
+                "runtimeMode": "full-access",
+                "interactionMode": "default"
+            }))
+            .unwrap(),
+            existing_provider_thread: None,
+        })
+        .await
+        .expect("ensure_thread");
+
+    let fixture = antigravity_turn_with_thinking_level();
+    let mut raw = fixture["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["method"] == "startTurn")
+        .unwrap()["input"]
+        .clone();
+    raw["providerThread"] = conn_contract::to_json(&provider_thread);
+    raw["message"]["text"] = json!("initial");
+    raw["message"]["attachments"] = json!([]);
+    raw["modelSelection"] =
+        json!({"provider": "antigravity", "model": "gemini-4-neon", "instanceId": "antigravity"});
+
+    let start_session = session.clone();
+    let start_task = tokio::spawn(async move {
+        start_session
+            .start_turn(crate::testing::turn_input(&raw))
+            .await
+    });
+    let mut turn_id = None;
+    let mut initial_events = Vec::new();
+    while !start_task.is_finished() {
+        tokio::select! {
+            Some(ev) = rx.recv() => {
+                let v = serde_json::to_value(&ev).unwrap();
+                if turn_id.is_none() {
+                    turn_id = v["providerTurn"]["id"].as_str().map(str::to_owned);
+                }
+                initial_events.push(v);
+            }
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    start_task.await.unwrap().expect("start_turn");
+    while let Ok(ev) = rx.try_recv() {
+        let v = serde_json::to_value(&ev).unwrap();
+        if turn_id.is_none() {
+            turn_id = v["providerTurn"]["id"].as_str().map(str::to_owned);
+        }
+        initial_events.push(v);
+    }
+    let _p1 = outbound_rx.recv().await.expect("p1");
+    let turn_id = turn_id.expect("turn_id");
+
+    // Admit p1 and drain its events so channel is empty.
+    agent_inbound
+        .send(ProcEvent::Line(Line::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "thinking"}
+                    }
+                }
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    while rx.try_recv().is_ok() {}
+
+    let s_session = session.clone();
+    let s_input = conn_provider::SteerInput {
+        thread_id: "thread-full".into(),
+        run_id: "run-1".into(),
+        provider_thread: provider_thread.clone(),
+        provider_turn_id: turn_id.into(),
+        message: conn_provider::TurnMessage {
+            created_by: conn_contract::OrchestrationV2Actor::User,
+            creation_source: conn_contract::OrchestrationV2CreationSource::Web,
+            scheduled_task_id: None,
+            sender_thread_id: None,
+            message_id: "s1".into(),
+            text: "steer".into(),
+            attachments: Vec::new(),
+        },
+        model_selection: None,
+        app_context: Vec::new(),
+    };
+    let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+    let p2 = outbound_rx.recv().await.expect("p2");
+
+    // Steer completes while p1 is still outstanding -> enters 2s grace hold.
+    agent_inbound
+        .send(ProcEvent::Line(Line::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 40, "outputTokens": 10}
+                }
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+    assert!(s_task.await.unwrap().is_ok());
+    tokio::task::yield_now().await;
+    while rx.try_recv().is_ok() {}
+
+    // Fill the 1-slot bounded event channel completely before the grace timer fires!
+    agent_inbound
+        .send(ProcEvent::Line(Line::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "filling channel"}
+                    }
+                }
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Advance past the 2s grace timer while channel is FULL; the timer task yields on
+    // `events.send().await` and MUST NOT self-abort!
+    tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(50)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Now drain the channel and confirm `turn.terminal` is delivered cleanly.
+    let mut drained = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+            Ok(Some(ev)) => {
+                let v = serde_json::to_value(&ev).unwrap();
+                let is_terminal = v["type"] == "turn.terminal";
+                drained.push(v);
+                if is_terminal {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let terminal = drained
+        .iter()
+        .find(|e| e["type"] == "turn.terminal")
+        .expect("turn.terminal must be delivered even after backpressure during grace expiry");
+    assert_eq!(terminal["status"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_stray_updates_during_busy_retry_backoff_do_not_drop_retry() {
+    let mut harness = MockAgyHarness::open("1.5.20").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial work", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+
+    // Peer rejects p1 as busy -> arms 1s retry backoff (`retrying == true`).
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p1["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+        }))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Stray root assistant chunk AND compaction_update during 1s backoff must NOT clear `retry_prompt`.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "stray chunk from prior turn"}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "cmp-stray",
+                    "status": "completed"
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Advance past 1s backoff: retry MUST still fire and complete cleanly.
+    tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(50)).await;
+    let p1_retry = harness.next_outbound().await;
+    assert_eq!(p1_retry["method"], "session/prompt");
+    assert_ne!(p1_retry["id"], p1["id"]);
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p1_retry["id"],
+            "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    assert!(!harness.session.has_turn().await);
+    let terminals = harness.terminals();
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0]["status"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_interrupt_during_grace_sends_session_cancel_before_flushing() {
+    let mut harness = MockAgyHarness::open("1.5.20").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial", Vec::new()))
+        .await
+        .expect("start_turn");
+    let _p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "thinking"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    let s_session = harness.session.clone();
+    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+    let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+    let p2 = harness.next_outbound().await;
+
+    // Steer completes before p1 -> enters 2s grace hold.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    assert!(s_task.await.unwrap().is_ok());
+    tokio::task::yield_now().await;
+    assert!(harness.session.has_turn().await);
+    assert!(harness.terminals().is_empty());
+
+    // A tool_call arrives during the 2s grace hold.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-grace",
+                    "title": "running during grace",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": "sleep 60", "WaitMsBeforeAsync": 5000}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    // Stop during grace MUST send `session/cancel` on the wire before flushing as `interrupted`.
+    let int_session = harness.session.clone();
+    let int_thread = harness.provider_thread.clone();
+    let int_task = tokio::spawn(async move {
+        int_session
+            .interrupt_turn(conn_provider::InterruptInput {
+                provider_thread: int_thread,
+                provider_turn_id: turn_id.into(),
+            })
+            .await
+    });
+    let cancel = harness.next_outbound().await;
+    assert_eq!(cancel["method"], "session/cancel");
+    int_task
+        .await
+        .unwrap()
+        .expect("interrupt_turn during grace");
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    assert!(!harness.session.has_turn().await);
+    let terminals = harness.terminals();
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0]["status"], "interrupted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_eof_and_close_during_grace_flush_held_end_turn_outcome() {
+    // Subcase A: transport EOF during grace flushes held `completed` (`partial` usage), not `failed`.
+    {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("initial", Vec::new()))
+            .await
+            .expect("start_turn");
+        let _p1 = harness.next_outbound().await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "thinking"}
+                    }
+                }
+            }))
+            .await;
+        tokio::task::yield_now().await;
+
+        let s_session = harness.session.clone();
+        let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+        let p2 = harness.next_outbound().await;
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 40, "outputTokens": 10}
+                }
+            }))
+            .await;
+        assert!(s_task.await.unwrap().is_ok());
+        tokio::task::yield_now().await;
+        assert!(harness.terminals().is_empty());
+
+        // Simulate transport EOF / agent exit during grace.
+        harness
+            .inbound
+            .send(conn_provider_support::process::ProcEvent::Exited(
+                conn_provider_support::process::ExitInfo {
+                    code: Some(0),
+                    signal: None,
+                    stderr_tail: String::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        assert!(!harness.session.has_turn().await);
+        let terminals = harness.terminals();
+        assert_eq!(terminals.len(), 1, "{terminals:?}");
+        assert_eq!(terminals[0]["status"], "completed");
+        let usage = crate::lock(&harness.events)
+            .iter()
+            .rfind(|e| {
+                e["type"] == "provider_turn.updated" && e["providerTurn"]["status"] == "completed"
+            })
+            .and_then(|e| e["providerTurn"].get("turnTokenUsage"))
+            .cloned()
+            .expect("expected completed usage on EOF during grace");
+        assert_eq!(usage["inputTokens"], 40);
+        assert_eq!(usage["outputTokens"], 10);
+        assert_eq!(usage["usageStatus"], "partial");
+    }
+
+    // Subcase B: explicit `close()` during grace flushes held `completed` outcome before closing.
+    {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("initial", Vec::new()))
+            .await
+            .expect("start_turn");
+        let _p1 = harness.next_outbound().await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "thinking"}
+                    }
+                }
+            }))
+            .await;
+        tokio::task::yield_now().await;
+
+        let s_session = harness.session.clone();
+        let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+        let p2 = harness.next_outbound().await;
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 40, "outputTokens": 10}
+                }
+            }))
+            .await;
+        assert!(s_task.await.unwrap().is_ok());
+        tokio::task::yield_now().await;
+        assert!(harness.terminals().is_empty());
+
+        harness.session.close().await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let terminals = harness.terminals();
+        assert_eq!(terminals.len(), 1, "{terminals:?}");
+        assert_eq!(terminals[0]["status"], "completed");
+        let usage = crate::lock(&harness.events)
+            .iter()
+            .rfind(|e| {
+                e["type"] == "provider_turn.updated" && e["providerTurn"]["status"] == "completed"
+            })
+            .and_then(|e| e["providerTurn"].get("turnTokenUsage"))
+            .cloned()
+            .expect("expected completed usage on close during grace");
+        assert_eq!(usage["inputTokens"], 40);
+        assert_eq!(usage["outputTokens"], 10);
+        assert_eq!(usage["usageStatus"], "partial");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn antigravity_settled_superseded_replies_never_affect_another_steered_turn() {
     for first_outcome in ["cancelled", "interrupted", "end_turn"] {
         for reply_while_idle in [true, false] {
@@ -6353,5 +6954,552 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                 );
             }
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_steer_success_does_not_commit_unreplied_superseded_delivery() {
+    for original_errors in [true, false] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        let ctx_x = conn_provider::AppContextEntry {
+            key: "x".into(),
+            text: "val-x".into(),
+        };
+        let ctx_y = conn_provider::AppContextEntry {
+            key: "y".into(),
+            text: "val-y".into(),
+        };
+        harness
+            .session
+            .start_turn(harness.turn_input("initial with x", vec![ctx_x.clone()]))
+            .await
+            .expect("start_turn 1");
+        let p1 = harness.next_outbound().await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "thinking"}
+                    }
+                }
+            }))
+            .await;
+        tokio::task::yield_now().await;
+
+        let s_session = harness.session.clone();
+        let s_input = harness.steer_input(&turn_id, "s1", "steer with y", vec![ctx_y.clone()]);
+        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+        let p2 = harness.next_outbound().await;
+
+        // Steer succeeds first -> must commit `y`, NOT `x`.
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": p2["id"],
+                "result": {"stopReason": "end_turn"}
+            }))
+            .await;
+        assert!(s_task.await.unwrap().is_ok());
+
+        if original_errors {
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": p1["id"],
+                    "error": {"code": -32603, "message": "superseded prompt failed"}
+                }))
+                .await;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!harness.session.has_turn().await);
+
+        // Turn 2 requesting `x` and `y`: `x` MUST still be sent, while committed `y` is omitted.
+        harness
+            .session
+            .start_turn(harness.turn_input_with_ordinal(2, "turn two", vec![ctx_x, ctx_y]))
+            .await
+            .expect("start_turn 2");
+        let t2 = harness.next_outbound().await;
+        let t2_texts: Vec<&str> = t2["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect();
+        assert!(
+            t2_texts
+                .iter()
+                .any(|t| t.contains("<external_x>val-x</external_x>")),
+            "uncommitted superseded context `x` must be resent (original_errors={original_errors}): {t2_texts:?}"
+        );
+        assert!(
+            !t2_texts.iter().any(|t| t.contains("<external_y>")),
+            "committed steer context `y` should not be resent: {t2_texts:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
+    use conn_provider_support::lines::Line;
+    use conn_provider_support::process::ProcEvent;
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(64);
+    let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Value>(64);
+    let agent_inbound = events_tx.clone();
+    let sid = "grok-dedup-sess".to_owned();
+    tokio::spawn(async move {
+        let mut init = false;
+        let mut created = false;
+        while let Some(raw) = stdin_rx.recv().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if !init && frame["method"] == "initialize" {
+                init = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": "Grok", "version": "1.0.0"},
+                        "agentCapabilities": {"loadSession": true}
+                    }
+                });
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            if !created && frame["method"] == "session/new" {
+                created = true;
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {"sessionId": sid}
+                });
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            if frame["method"] == "session/set_model" {
+                let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}});
+                let _ = events_tx
+                    .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                    .await;
+                continue;
+            }
+            let _ = outbound_tx.send(frame).await;
+        }
+    });
+
+    let spawned = Arc::new(Mutex::new(Some((stdin_tx, events_rx))));
+    let spawner: session::Spawner = Arc::new(move || {
+        let (writer, events) = crate::lock(&spawned).take().expect("mock grok spawns once");
+        Ok(session::Spawned {
+            writer,
+            events,
+            stop: Box::new(|_| Box::pin(async {})),
+        })
+    });
+    let config = Config {
+        flush_interval: None,
+        finalize_debounce: session::FINALIZE_DEBOUNCE,
+        #[cfg(feature = "fixture-replay")]
+        deferred_finalize_gate: None,
+        flavor: &crate::flavor::GROK,
+        instance_id: "grok".into(),
+        provider_session_id: "s-grok-dedup".into(),
+        cwd: "/workspace".into(),
+        policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+        runtime_mode: "full-access".into(),
+        effort: None,
+        model: "grok-4".into(),
+        mcp_servers: Vec::new(),
+        client_version: "0.0.0".into(),
+        self_command: "/conn-server".into(),
+        attachments_dir: None,
+        auth_method: None,
+        profile: None,
+        skill_cli: None,
+        default_model: None,
+        observer: None,
+        tool_results: None,
+    };
+    let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            crate::lock(&sink).push(serde_json::to_value(&event).unwrap());
+        }
+    });
+    let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
+        .await
+        .expect("open mock grok session");
+    let session = Arc::new(session);
+    let provider_thread = session
+        .ensure_thread(EnsureThreadInput {
+            thread_id: "thread-gd".into(),
+            title: None,
+            model_selection: from_json(json!({
+                "provider": "grok",
+                "model": "grok-4",
+                "instanceId": "grok"
+            }))
+            .unwrap(),
+            runtime_policy: from_json(json!({
+                "runtimeMode": "full-access",
+                "interactionMode": "default"
+            }))
+            .unwrap(),
+            existing_provider_thread: None,
+        })
+        .await
+        .expect("ensure_thread");
+
+    let fixture = read_golden("grok", "simple");
+    let base_raw = fixture["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["method"] == "startTurn")
+        .unwrap()["input"]
+        .clone();
+    let make_turn = |ordinal: u32, text: &str, app_context: Vec<conn_provider::AppContextEntry>| {
+        let mut raw = base_raw.clone();
+        raw["runId"] = json!(format!("run-g-{ordinal}"));
+        raw["runOrdinal"] = json!(ordinal);
+        raw["attemptId"] = json!(format!("attempt-g-{ordinal}"));
+        raw["providerTurnOrdinal"] = json!(ordinal);
+        raw["providerThread"] = conn_contract::to_json(&provider_thread);
+        raw["message"]["messageId"] = json!(format!("msg-g-{ordinal}"));
+        raw["message"]["text"] = json!(text);
+        raw["modelSelection"] =
+            json!({"provider": "grok", "model": "grok-4", "instanceId": "grok"});
+        let mut input = crate::testing::turn_input(&raw);
+        input.app_context = app_context;
+        input
+    };
+    let ctx_a = conn_provider::AppContextEntry {
+        key: "k".into(),
+        text: "A".into(),
+    };
+    let ctx_b = conn_provider::AppContextEntry {
+        key: "k".into(),
+        text: "B".into(),
+    };
+
+    // Turn 1 commits `k = A`.
+    session
+        .start_turn(make_turn(1, "turn one", vec![ctx_a.clone()]))
+        .await
+        .expect("start_turn 1");
+    let p1 = outbound_rx.recv().await.expect("p1");
+    let p1_prompt_id = p1["params"]["_meta"]["promptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    agent_inbound
+        .send(ProcEvent::Line(Line::Text(
+            json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}})
+                .to_string(),
+        )))
+        .await
+        .unwrap();
+    agent_inbound
+        .send(ProcEvent::Line(Line::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_x.ai/prompt_complete",
+                "params": {
+                    "sessionId": "grok-dedup-sess",
+                    "promptId": p1_prompt_id,
+                    "stopReason": "end_turn"
+                }
+            })
+            .to_string(),
+        )))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(!session.has_turn().await);
+
+    // Turn 2 starts without changing `k`.
+    session
+        .start_turn(make_turn(2, "turn two", Vec::new()))
+        .await
+        .expect("start_turn 2");
+    let _p2 = outbound_rx.recv().await.expect("p2");
+    tokio::task::yield_now().await;
+    let turn2_id = crate::lock(&events)
+        .iter()
+        .rev()
+        .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+        .expect("turn 2 id");
+
+    let make_steer =
+        |msg_id: &str, text: &str, app_context: Vec<conn_provider::AppContextEntry>| {
+            conn_provider::SteerInput {
+                thread_id: "thread-gd".into(),
+                run_id: "run-g-2".into(),
+                provider_thread: provider_thread.clone(),
+                provider_turn_id: turn2_id.as_str().into(),
+                message: conn_provider::TurnMessage {
+                    created_by: conn_contract::OrchestrationV2Actor::User,
+                    creation_source: conn_contract::OrchestrationV2CreationSource::Web,
+                    scheduled_task_id: None,
+                    sender_thread_id: None,
+                    message_id: msg_id.into(),
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                model_selection: None,
+                app_context,
+            }
+        };
+
+    // Interjection 1 sends `k = B` and stays in flight on the wire.
+    let s1 = {
+        let session = session.clone();
+        let input = make_steer("g1", "switch to B", vec![ctx_b]);
+        tokio::spawn(async move { session.steer_turn(input).await })
+    };
+    let i1 = outbound_rx.recv().await.expect("interject 1");
+    assert_eq!(i1["method"], "_x.ai/interject");
+    assert!(
+        i1["params"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<external_k>B</external_k>"),
+        "interjection 1 must send B: {i1}"
+    );
+
+    // Concurrent interjection 2 switches `k` back to `A` while interjection 1 (`B`) is still in flight.
+    // Because `effective_context_matches` tracks in-flight Grok interjections, `A` MUST be sent!
+    let s2 = {
+        let session = session.clone();
+        let input = make_steer("g2", "revert to A", vec![ctx_a]);
+        tokio::spawn(async move { session.steer_turn(input).await })
+    };
+    let i2 = outbound_rx.recv().await.expect("interject 2");
+    assert_eq!(i2["method"], "_x.ai/interject");
+    assert!(
+        i2["params"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<external_k>A</external_k>"),
+        "interjection 2 reverting from in-flight B back to committed A must send A: {i2}"
+    );
+
+    for req in [i1, i2] {
+        agent_inbound
+            .send(ProcEvent::Line(Line::Text(
+                json!({"jsonrpc": "2.0", "id": req["id"], "result": {"result": {"status": "queued"}}})
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+    }
+    assert!(s1.await.unwrap().is_ok());
+    assert!(s2.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn antigravity_usage_update_during_grace_clears_native_reply_pending_without_120s_delay() {
+    let profile = std::env::temp_dir().join(format!(
+        "conn-agy-grace-usage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut harness = MockAgyHarness::open_with_profile("1.5.20", Some(profile.clone())).await;
+    let log_dir = profile
+        .join("antigravity-acp/brain")
+        .join(&harness.session_id)
+        .join(".system_generated/logs");
+    std::fs::create_dir_all(&log_dir).expect("create transcript dir");
+
+    harness
+        .session
+        .start_turn(harness.turn_input("initial", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "thinking"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    let s_session = harness.session.clone();
+    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+    let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+    let p2 = harness.next_outbound().await;
+
+    // Seed an unread high-priority system message so `antigravity_work::pending_reply` returns
+    // `true` when `p2` settles into the 2s grace hold.
+    std::fs::write(
+        log_dir.join("transcript.jsonl"),
+        "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"priority=MESSAGE_PRIORITY_HIGH\"}\n",
+    )
+    .expect("write transcript");
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 40, "outputTokens": 10}
+            }
+        }))
+        .await;
+    assert!(s_task.await.unwrap().is_ok());
+
+    // Wait briefly for `settle()`'s blocking `pending_reply` read to enter the 2s grace hold.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(harness.session.has_turn().await);
+    assert!(harness.terminals().is_empty());
+
+    // `usage_update` arrives during grace and clears `native_reply_pending` on the live mapper.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 140, "size": 1048576}
+            }
+        }))
+        .await;
+    // Superseded p1 completes -> flushes grace immediately without restoring stale `native_reply_pending`
+    // (must finalize right away instead of hanging on a 120s open-reply deferred timer!).
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p1["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 100, "outputTokens": 20}
+            }
+        }))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while harness.session.has_turn().await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !harness.session.has_turn().await,
+        "turn must finalize immediately once usage_update cleared native_reply_pending during grace"
+    );
+    let terminals = harness.terminals();
+    assert_eq!(terminals.len(), 1, "{terminals:?}");
+    assert_eq!(terminals[0]["status"], "completed");
+
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_rejected_start_turn_does_not_mutate_session_mode_or_model() {
+    for during_grace in [false, true] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("active turn", Vec::new()))
+            .await
+            .expect("start_turn 1");
+        let _p1 = harness.next_outbound().await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+
+        if during_grace {
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": harness.session_id,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "thinking"}
+                        }
+                    }
+                }))
+                .await;
+            tokio::task::yield_now().await;
+            let s_session = harness.session.clone();
+            let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+            let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+            let p2 = harness.next_outbound().await;
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": p2["id"],
+                    "result": {"stopReason": "end_turn"}
+                }))
+                .await;
+            assert!(s_task.await.unwrap().is_ok());
+            tokio::task::yield_now().await;
+            assert!(harness.session.has_turn().await);
+        }
+
+        // Build a Turn 2 request with a DIFFERENT mode (`plan`) and DIFFERENT model (`gemini-other`).
+        let mut next = harness.turn_input_with_ordinal(2, "conflicting turn", Vec::new());
+        next.runtime_policy = from_json(json!({
+            "runtimeMode": "full-access",
+            "interactionMode": "plan"
+        }))
+        .unwrap();
+        next.model_selection = from_json(json!({
+            "provider": "antigravity",
+            "model": "gemini-other",
+            "instanceId": "antigravity"
+        }))
+        .unwrap();
+
+        let err = harness
+            .session
+            .start_turn(next)
+            .await
+            .expect_err("start_turn while turn is active must fail");
+        assert!(
+            err.to_string().contains("still active"),
+            "unexpected error (during_grace={during_grace}): {err}"
+        );
+        assert!(
+            harness.outbound.try_recv().is_err(),
+            "rejected start_turn must not send mode/model config RPCs (during_grace={during_grace})"
+        );
     }
 }

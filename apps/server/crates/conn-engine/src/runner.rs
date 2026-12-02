@@ -4297,18 +4297,20 @@ struct SteerGateState {
     in_flight: usize,
 }
 
-/// Non-blocking admission and drain gate for steer delivery and fallback commits:
+/// Admission and drain gate for steer delivery and fallback commits:
 /// - `state` is a tiny leaf mutex held only to inspect/update `{ closed, in_flight }` (never held
 ///   across SQLite I/O or any `.await`).
 /// - `close_for_shutdown()` publishes `closed = true` and `shutdown_entered = true` synchronously
 ///   on the very first poll of `shutdown()`, refusing any subsequent `commit_if_open` or
 ///   `admit_steer_turn`, while `wait_drained().await` asynchronously waits for any already-admitted
 ///   in-flight commit without blocking the Tokio executor thread.
-/// - `close_for_drop()` publishes `closed = true` and `engine_dropped = true` non-blockingly and
-///   invokes SQLite's lock-free `InterruptHandle::interrupt()` if a commit was already in flight,
-///   so `Drop` never stalls a `current_thread` Tokio runtime.
+/// - `execution` serializes the synchronous commit callback against `close_for_drop()`. Drop
+///   closes admission, interrupts any running SQLite statement, then joins this critical section.
+///   Interrupt alone cannot fence a COMMIT that has not started yet. The callback runs on the
+///   blocking store worker and must not await the Tokio executor or acquire provider state.
 pub(crate) struct SteerFallbackCommitGate {
     state: std::sync::Mutex<SteerGateState>,
+    execution: std::sync::Mutex<()>,
     drained: tokio::sync::Notify,
     shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
     engine_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -4329,6 +4331,7 @@ impl SteerFallbackCommitGate {
                 closed: false,
                 in_flight: 0,
             }),
+            execution: std::sync::Mutex::new(()),
             drained: tokio::sync::Notify::new(),
             shutdown_entered,
             engine_dropped,
@@ -4360,9 +4363,9 @@ impl SteerFallbackCommitGate {
         }
     }
 
-    /// Synchronously closes admission on `SqliteEngine::drop` without blocking on SQLite I/O.
-    /// If a fallback commit was already admitted, interrupts this engine's SQLite writer
-    /// connection lock-freely so it cannot complete a late commit after drop.
+    /// Closes admission and waits for any executing commit before returning. An admitted
+    /// worker that has not acquired `execution` yet sees `engine_dropped` and refuses to commit.
+    /// Never hold `state` while joining: the worker's drain guard needs it on exit.
     pub(crate) fn close_for_drop(&self) {
         let in_flight = {
             let mut state = lock(&self.state);
@@ -4373,6 +4376,9 @@ impl SteerFallbackCommitGate {
         if in_flight > 0 {
             self.interrupt_handle.interrupt();
         }
+        // SQLite interrupt has no effect between statements. Join even if its final ownership
+        // check already passed, so no worker can execute COMMIT after this method returns.
+        let _execution = lock(&self.execution);
     }
 
     /// Atomically checks that admission is still open, constructs the provider `steer_turn`
@@ -4450,6 +4456,9 @@ impl crate::guard::CommitGate for SteerFallbackCommitGate {
                 let _ = release.recv();
             }
         }
+        // Keep the drop check and the entire synchronous commit in one critical section.
+        // `state` stays free, so shutdown can close admission and drain asynchronously.
+        let _execution = lock(&self.execution);
         if self.engine_dropped.load(Ordering::Acquire) {
             return crate::guard::CommitDecision::Refused;
         }

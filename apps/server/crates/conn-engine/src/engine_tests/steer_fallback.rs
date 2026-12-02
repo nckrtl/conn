@@ -2285,3 +2285,139 @@ async fn drop_on_current_thread_runtime_does_not_stall_and_prevents_post_drop_co
         "fallback paused across Drop must not persist a queued follow-up run"
     );
 }
+
+/// Drop must join a commit that already passed the last ownership check: interrupting an idle
+/// SQLite connection cannot prevent its next COMMIT. The worker needs no Tokio progress to exit.
+#[tokio::test(flavor = "current_thread")]
+async fn drop_waits_for_steer_fallback_after_final_ownership_check() {
+    use crate::guard::{CommitDecision, CommitGate};
+
+    let db = TempDb::new("steer-commit-gate-final-ownership-drop");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent").without_steering());
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "in-flight during current_thread drop",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig",
+            "threadId": "t1",
+            "runId": orig,
+        }),
+    )
+    .await;
+
+    let attempt_id = "01ARZ3NDEKTSV4RRFFQ69G5FBA";
+    let fallback_cid = format!("command:steer-follow-up-attempt:{attempt_id}");
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    engine
+        .inner()
+        .db(move |store| {
+            store.before_sqlite_commit = Some(crate::engine::CommitPause {
+                command_id: fallback_cid,
+                paused: paused_tx,
+                release: release_rx,
+            });
+        })
+        .await;
+
+    let inner = engine.inner().clone();
+    let gate = Arc::clone(&inner.steer_commit_gate);
+    let steer_task = tokio::spawn(async move {
+        inner
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some(attempt_id.into()),
+                command_id: Some("steer-final-ownership-drop".into()),
+                model_selection: None,
+            })
+            .await
+    });
+    tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("fallback passed its final ownership check before SQLite COMMIT");
+
+    let (closing_tx, closing_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    let closing_gate = Arc::clone(&gate);
+    let drop_thread = std::thread::spawn(move || {
+        closing_tx.send(()).unwrap();
+        closing_gate.close_for_drop();
+        closed_tx.send(()).unwrap();
+    });
+    closing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // This timeout only detects an early return; all worker progress uses explicit barriers.
+    let returned_early = closed_rx.recv_timeout(Duration::from_millis(100));
+    // Always release and join before asserting, so a failed regression cannot hang the runtime.
+    release_tx.send(()).unwrap();
+    drop_thread.join().unwrap();
+    assert!(
+        matches!(
+            returned_early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "close_for_drop returned while the fallback could still execute SQLite COMMIT"
+    );
+    closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // close_for_drop has returned while the sole Tokio executor has made no progress. The
+    // admitted fallback must already have committed or rolled back, with no later changes.
+    let store = crate::store::Store::open(&db.path()).unwrap();
+    let before = store.thread_projection("t1").unwrap().unwrap();
+    let queued = before["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["status"] == "queued")
+        .count();
+    let mut ran = false;
+    assert_eq!(
+        gate.commit_if_open(&mut || ran = true),
+        CommitDecision::Refused
+    );
+    assert!(!ran);
+    drop(engine);
+    let settlement = timeout(Duration::from_secs(5), steer_task)
+        .await
+        .unwrap()
+        .unwrap();
+    match settlement {
+        EffectSettlement::Settle(Ok(())) => assert_eq!(queued, 1),
+        EffectSettlement::Settle(Err(error)) => {
+            assert!(
+                error.contains("interrupt"),
+                "unexpected fallback error: {error}"
+            );
+            assert_eq!(queued, 0, "an interrupted commit must roll back");
+        }
+        _ => panic!("fallback did not settle"),
+    }
+    assert_eq!(
+        store.thread_projection("t1").unwrap().unwrap(),
+        before,
+        "the fallback cannot change the projection after close_for_drop returned"
+    );
+}

@@ -588,6 +588,16 @@ impl Tx<'_> {
         if !owns(&self.tx, self.owner.as_ref())? {
             return Err(NOT_OWNER.into());
         }
+        #[cfg(test)]
+        if self
+            .before_sqlite_commit
+            .as_ref()
+            .is_some_and(|pause| receipt.is_some_and(|key| key.command_id == pause.command_id))
+            && let Some(pause) = self.before_sqlite_commit.take()
+        {
+            let _ = pause.paused.send(());
+            let _ = pause.release.recv();
+        }
         self.tx.commit().map_err(err)?;
         if limited_thread_changed {
             self.limit_recovery_wake.notify_one();

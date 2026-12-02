@@ -486,31 +486,7 @@ fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// `^[0-9]{1,20}\.[0-9]{1,20}$`
-fn is_socket_id(value: &str) -> bool {
-    let digits =
-        |part: &str| (1..=20).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit());
-    value
-        .split_once('.')
-        .is_some_and(|(left, right)| digits(left) && digits(right))
-}
-
-/// Only `{ socket_id, channel_name: "private-orbit" }` may be signed.
-fn is_channel_auth_body(body: Option<&str>) -> bool {
-    let Some(Ok(serde_json::Value::Object(data))) =
-        body.map(serde_json::from_str::<serde_json::Value>)
-    else {
-        return false;
-    };
-    data.len() == 2
-        && data.get("channel_name").and_then(serde_json::Value::as_str) == Some("private-orbit")
-        && data
-            .get("socket_id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(is_socket_id)
-}
-
-/// The exact calls below `/api/v1`: projects, lifecycle reads and wake, the private Tasks channel,
+/// The exact calls below `/api/v1`: projects, lifecycle reads and wake, realtime discovery,
 /// and insights.
 fn is_root_call(method: GatewayMethod, path: &str) -> bool {
     let Some(parts) = segments(path) else {
@@ -521,7 +497,6 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         (GatewayMethod::Post, ["instances", id, "wake"]) => is_orbit_id(id),
         (GatewayMethod::Get, ["operations", id]) => is_orbit_id(id),
         (GatewayMethod::Get, ["realtime"]) => true,
-        (GatewayMethod::Post, ["broadcasting", "auth"]) => true,
         _ => false,
     }
 }
@@ -542,9 +517,6 @@ pub fn resolve_root_url_with_base(base: &Url, request: &GatewayRequest) -> Optio
         };
     }
     if !request.query.is_empty() {
-        return None;
-    }
-    if request.path == "/broadcasting/auth" && !is_channel_auth_body(request.body.as_deref()) {
         return None;
     }
     if !is_root_call(request.method, &request.path) {
@@ -836,7 +808,6 @@ mod tests {
 
     #[test]
     fn allows_the_exact_root_routes() {
-        let auth = serde_json::json!({ "socket_id": "123.456", "channel_name": "private-orbit" });
         assert_eq!(
             resolve_root_url(&root(GatewayMethod::Get, "/projects", None))
                 .map(|url| url.to_string())
@@ -861,12 +832,6 @@ mod tests {
                 .as_deref(),
             Some("/api/v1/realtime")
         );
-        assert_eq!(
-            resolve_root_url(&root(GatewayMethod::Post, "/broadcasting/auth", Some(auth)))
-                .map(|url| url.path().to_owned())
-                .as_deref(),
-            Some("/api/v1/broadcasting/auth")
-        );
     }
 
     #[test]
@@ -882,19 +847,7 @@ mod tests {
             root(
                 Post,
                 "/broadcasting/auth",
-                body(serde_json::json!({ "socket_id": "1.2", "channel_name": "private-admin" })),
-            ),
-            root(
-                Post,
-                "/broadcasting/auth",
-                body(serde_json::json!({ "socket_id": "bad", "channel_name": "private-orbit" })),
-            ),
-            root(
-                Post,
-                "/broadcasting/auth",
-                body(serde_json::json!({
-                    "socket_id": "1.2", "channel_name": "private-orbit", "extra": true
-                })),
+                body(serde_json::json!({ "socket_id": "1.2", "channel_name": "private-orbit" })),
             ),
             root(Post, "/instances/41/sleep", None),
             root(Post, "/instances/41/destroy", None),

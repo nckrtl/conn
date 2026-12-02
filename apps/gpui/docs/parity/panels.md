@@ -320,7 +320,7 @@ Matching already: Pierre tree metrics (28 px rows, 5 px radius, 2 px row margin,
 **Rust Sources:** `crates/conn-app/src/panels/tasks/{mod.rs,board.rs,insights.rs,charts.rs,detail.rs,format.rs}`
 
 ### Exact Parity (`[x]`)
-- `[x]` **Live Orbit Gateway client (`OrbitTasksClient`) + Reverb WebSocket follower (`private-orbit`) + 5-min insights poll + 1-min clock tick** (`TasksPanel.tsx` -> `panels/tasks/mod.rs:217-410`).
+- `[x]` **Live Orbit Gateway client (`OrbitTasksClient`) + Orbit NATS follower (`EVENTS` + `PROFILE_NOTICES`) + 5-min insights poll + 1-min clock tick** (`TasksPanel.tsx` -> `panels/tasks/mod.rs:217-410`).
 - `[x]` **Search tasks input with clear button** (`TasksBoard.tsx` -> `panels/tasks/mod.rs:218-227`, `board.rs`).
 - `[x]` **Board settings popover (toggle visible lanes, toggle visible insight metrics, period selector) persisted to `tasks-board-settings.json`** (`TasksBoard.tsx` -> `panels/tasks/mod.rs:58-158,606-635`, `board.rs`).
 - `[x]` **2-row insight metric tiles with GPUI sparklines and expandable interactive hover trend charts** (`TasksInsights.tsx` -> `panels/tasks/insights.rs`, `charts.rs`).

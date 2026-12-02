@@ -265,7 +265,7 @@ impl OrbitTasksClient {
         .await
     }
 
-    /// Tells subscribers to read again: a Reverb notice, a reconnect, or a poll tick.
+    /// Tells subscribers to read again: a NATS notice, a reconnect, or a poll tick.
     pub fn invalidate(&self, target: TasksInvalidation) {
         // No subscriber is fine: nothing is shown that could go stale.
         let _ = self.invalidations.send(target);

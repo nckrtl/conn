@@ -3578,110 +3578,6 @@
         ]
       }
     },
-    "/api/v1/conn/broadcasting/auth": {
-      "post": {
-        "operationId": "conn-realtime-auth",
-        "summary": "Authorize the profile event channel",
-        "tags": [
-          "Conn"
-        ],
-        "x-orbit-extension": "conn",
-        "description": "A Pusher-protocol channel authorization for Conn profile events. It signs only the caller's current, unended `profile_channel` and answers the bare `{\"auth\"}` body; any other channel gets `broadcast.channel_forbidden` (403). It never signs `orbit`, an operation or a presence channel. See /reference/conn#profile-events.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "socket_id": {
-                    "type": "string",
-                    "pattern": "^\\d+\\.\\d+$(?![\\s\\S])"
-                  },
-                  "channel_name": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "socket_id",
-                  "channel_name"
-                ],
-                "additionalProperties": false
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "The Pusher channel signature, without a `data` wrapper.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "auth": {
-                      "type": "string",
-                      "description": "The Reverb app key and the HMAC-SHA256 of `socket_id:channel_name`."
-                    }
-                  },
-                  "required": [
-                    "auth"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Realtime is not configured (`realtime.not_configured`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "The caller is not an active WireGuard peer (`peer.identity_unknown`), has no node access (`node_access.required`), or named a channel other than its current profile channel (`broadcast.channel_forbidden`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "A guard refused the change and the Gateway changed nothing; `error.code` names the guard. A disabled extension returns HTTP 409 (`extension.disabled`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "The JSON body is not an object, has duplicate or unknown members, or fails validation (`validation.failed`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "x-codeSamples": [
-          {
-            "lang": "bash",
-            "label": "curl",
-            "source": "curl -sS -X POST \"https://gateway.orbit/api/v1/conn/broadcasting/auth\" \\\n  --cacert /path/to/orbit-root-ca.pem \\\n  -H 'Accept: application/json' \\\n  -H 'X-Orbit-Request-Id: 9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"socket_id\": \"example\", \"channel_name\": \"example\"}'\n"
-          }
-        ]
-      }
-    },
     "/api/v1/conn/environments": {
       "get": {
         "operationId": "conn-environment-list",
@@ -10125,12 +10021,12 @@
     "/api/v1/conn/realtime": {
       "get": {
         "operationId": "conn-realtime-show",
-        "summary": "Show the Reverb connection for profile events",
+        "summary": "Show the NATS WebSocket endpoint for profile events",
         "tags": [
           "Conn"
         ],
         "x-orbit-extension": "conn",
-        "description": "Returns the Reverb WebSocket URL and app key for Conn profile events, both `null` without a resolved Reverb connection. The channel comes from `GET /me`. Requires node access to at least one Node. See /reference/conn#profile-events.",
+        "description": "Returns the NATS WebSocket URL (`nats_url`) for Conn profile events on `PROFILE_NOTICES`, or `null` when NATS WebSockets are not configured. The profile event key comes from `GET /me` (`profile_channel`). Requires node access to at least one Node. See /reference/conn#profile-events.",
         "responses": {
           "200": {
             "description": "The request succeeded.",
@@ -10142,24 +10038,16 @@
                     "data": {
                       "type": "object",
                       "properties": {
-                        "url": {
+                        "nats_url": {
                           "type": [
                             "string",
                             "null"
                           ],
-                          "description": "The Reverb WebSocket URL, or null without a resolved Reverb connection."
-                        },
-                        "key": {
-                          "type": [
-                            "string",
-                            "null"
-                          ],
-                          "description": "The public Reverb app key, or null without a resolved Reverb connection."
+                          "description": "The NATS WebSocket URL for PROFILE_NOTICES, or null when NATS WebSockets are not configured."
                         }
                       },
                       "required": [
-                        "url",
-                        "key"
+                        "nats_url"
                       ]
                     },
                     "meta": {

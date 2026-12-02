@@ -32,7 +32,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 | Crate | Owns | Must NOT depend on |
 | --- | --- | --- |
 | `crates/conn-client` | WebSocket `/ws` connection to `conn-server`, Effect RPC framing (`conn-ws`), typed calls (`conn-contract`), auth/pairing, reconnect, stream acks | `gpui` / `gpui-kit` / UI |
-| `crates/conn-orbit` | GPUI-free, UniFFI-ready Orbit Gateway client (HTTPS + Reverb WSS via `rustls-platform-verifier` for macOS & iOS), Fleet/Nodes/Instances, primary `agent`-role node selection, Projects, Profile/Workspace/Theme 3-way sync, Tasks models/board/detail/insights/formatting, fixtures | `gpui` / `gpui-kit` / `sqlx` / process spawning / desktop UI |
+| `crates/conn-orbit` | GPUI-free, UniFFI-ready Orbit Gateway client (HTTPS + Orbit NATS WSS via `rustls-platform-verifier` for macOS & iOS), Fleet/Nodes/Instances, primary `agent`-role node selection, Projects, Profile/Workspace/Theme 3-way sync, Tasks models/board/detail/insights/formatting, fixtures | `gpui` / `gpui-kit` / `sqlx` / process spawning / desktop UI |
 | `crates/conn-state` | Pure Rust client state, shell & thread reducers, workspace/tab/panel layout state, settings model, unit tests | `gpui` / `gpui-kit` / I/O |
 | `crates/conn-theme` | Conn theme definitions (Dark Ocean, T3 Light/Dark, Grove, Ocean, Ember, Iris), `color-mix` shell token derivation, GPUI `Hsla` conversion | networking / app views |
 | `apps/gpui/crates/conn-web` | Embedded browser runtime (CEF-on-demand via `cef-rs`, DevTools/CDP, offscreen/host surfaces) | `conn-state` / app views |

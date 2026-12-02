@@ -3,7 +3,7 @@
 //! One struct per Gateway operation in `operations.txt`.
 
 /// sha256 of `openapi.json`, the document this code comes from.
-pub const OPENAPI_SHA256: &str = "1419c0a8a7e365100bb48d1d6c02469cced0803df79a7dd30518671cc3e33b6f";
+pub const OPENAPI_SHA256: &str = "cfb7b3e7cb3f68e375f7539d4954a0112b2deef2434d7e5f50bf84d06ab1ae43";
 /// The `operationId` of every generated operation.
 pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-cleanup",
@@ -45,7 +45,6 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-profile-settings-update",
     "conn-project-branches",
     "conn-project-list",
-    "conn-realtime-auth",
     "conn-realtime-show",
     "conn-reservation-create",
     "conn-reservation-finalize",
@@ -1678,44 +1677,7 @@ impl crate::GatewayOperation for ConnProjectList {
         }
     }
 }
-///`POST /api/v1/conn/broadcasting/auth`: Authorize the profile event channel
-#[derive(Debug, Clone)]
-pub struct ConnRealtimeAuth {
-    pub body: crate::types::ConnRealtimeAuthRequest,
-}
-impl crate::GatewayOperation for ConnRealtimeAuth {
-    const ID: &'static str = "conn-realtime-auth";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/broadcasting/auth";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422];
-    type Body = crate::types::ConnRealtimeAuthRequest;
-    type Success = crate::types::ConnRealtimeAuthResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        "/api/v1/conn/broadcasting/auth".to_owned()
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        Some(&self.body)
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/realtime`: Show the Reverb connection for profile events
+///`GET /api/v1/conn/realtime`: Show the NATS WebSocket endpoint for profile events
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConnRealtimeShow;
 impl crate::GatewayOperation for ConnRealtimeShow {

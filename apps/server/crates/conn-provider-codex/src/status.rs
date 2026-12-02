@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use conn_provider_support::instance::{InstanceEnvelope, trimmed};
 use conn_provider_support::lines::Line;
 use conn_provider_support::probe::{CommandError, spawn_and_collect};
-use conn_provider_support::process::{ExitInfo, LaunchSpec, ProcEvent, Process};
+use conn_provider_support::process::{ExitInfo, LaunchSpec, ProcEvent, Process, StdinWriter};
 use conn_provider_support::stderr;
 
 use crate::protocol::{self, Inbound};
@@ -234,7 +234,7 @@ struct ClientState {
 /// The probe's own app-server: one process, requests by id, no routing.
 struct Client {
     process: Option<Process>,
-    writer: mpsc::Sender<String>,
+    writer: StdinWriter,
     state: Arc<Mutex<ClientState>>,
 }
 

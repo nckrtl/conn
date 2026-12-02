@@ -484,7 +484,7 @@ mod tests {
             });
             let stop = stop.clone();
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {
                     Box::pin(async move {

@@ -973,7 +973,7 @@ mod tests {
             let (writer, events) = replay_agent::spawn(script);
             let ended = Ended(counter.clone());
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |_| {
                     drop(ended);
@@ -1489,7 +1489,7 @@ mod tests {
             let (writer, events) = replay_agent::spawn(script);
             let counter = counter.clone();
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {
                     lock(&counter).push(kind);
@@ -1687,7 +1687,7 @@ mod tests {
                 .ok_or_else(|| std::io::Error::other("no script"))?;
             let (writer, events) = replay_agent::spawn(script);
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
             })

@@ -105,6 +105,9 @@ struct Turn {
     /// Unnamed assistant segments are dropped when a tool update closes them.
     closed_assistant_warning: bool,
     prompt_usage: Option<Value>,
+    /// True when any request belonging to this turn failed, was cancelled/refused, timed out
+    /// before replying, or succeeded without usage counters, so usage is `partial` not `complete`.
+    incomplete_usage: bool,
     reasoning: TextStream,
     tools: HashMap<String, ToolState>,
     tool_started_at: HashMap<String, String>,
@@ -201,6 +204,55 @@ pub(crate) struct Mapper<E: Env> {
     pub(crate) tool_results: Option<conn_provider::McpToolResults>,
 }
 
+fn merge_prompt_usage(previous: Option<&Value>, usage: &Value) -> Option<Value> {
+    let (Some(input), Some(output)) = (
+        usage["inputTokens"].as_u64(),
+        usage["outputTokens"].as_u64(),
+    ) else {
+        return None;
+    };
+    let read = usage["cachedReadTokens"].as_u64();
+    let input = input.saturating_add(read.unwrap_or_default());
+    let mut counters = json!({"inputTokens": input, "outputTokens": output});
+    for (key, value) in [
+        ("cachedInputTokens", read),
+        (
+            "cacheCreationTokens",
+            usage["cachedWriteTokens"]
+                .as_u64()
+                .map(|v| v.min(input.saturating_sub(read.unwrap_or_default()))),
+        ),
+        (
+            "reasoningTokens",
+            usage["thoughtTokens"].as_u64().map(|v| v.min(output)),
+        ),
+    ] {
+        if let Some(count) = value {
+            counters[key] = json!(count);
+        }
+    }
+    if let Some(previous) = previous {
+        for key in [
+            "inputTokens",
+            "outputTokens",
+            "cachedInputTokens",
+            "cacheCreationTokens",
+            "reasoningTokens",
+        ] {
+            let total = match (previous[key].as_u64(), counters[key].as_u64()) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(total) = total {
+                counters[key] = json!(total);
+            }
+        }
+    }
+    Some(counters)
+}
+
 impl<E: Env> std::fmt::Debug for Mapper<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mapper")
@@ -261,6 +313,11 @@ impl<E: Env> Mapper<E> {
     /// The current compaction marker, read when a prompt is built.
     pub(crate) fn compaction_marker(&self) -> Option<u64> {
         self.compaction_marker
+    }
+
+    /// Monotonic compaction epoch, incremented only when a new compaction completes.
+    pub(crate) fn compaction_epoch(&self) -> u64 {
+        self.marker_seq
     }
 
     /// A prompt that carried T3's instructions succeeded: the compaction it saw is handled,
@@ -471,6 +528,7 @@ impl<E: Env> Mapper<E> {
             assistant: TextStream::default(),
             closed_assistant_warning: false,
             prompt_usage: None,
+            incomplete_usage: false,
             reasoning: TextStream::default(),
             tools: HashMap::new(),
             tool_started_at: HashMap::new(),
@@ -550,11 +608,12 @@ impl<E: Env> Mapper<E> {
             let mut usage = turn.prompt_usage.clone().unwrap_or_else(|| json!({}));
             usage["usageScope"] = json!("main_agent");
             usage["hasSubagents"] = json!(!turn.subagents.list.is_empty());
-            usage["usageStatus"] = json!(match (&turn.prompt_usage, status) {
-                (None, _) => "unavailable",
-                (Some(_), "completed") => "complete",
-                _ => "partial",
-            });
+            usage["usageStatus"] =
+                json!(match (&turn.prompt_usage, status, turn.incomplete_usage) {
+                    (None, _, _) => "unavailable",
+                    (Some(_), "completed", false) => "complete",
+                    _ => "partial",
+                });
             set(&mut payload, "turnTokenUsage", usage);
             if let Some(model) = &turn.executed_model {
                 set(&mut payload, "model", json!(model));
@@ -892,6 +951,29 @@ impl<E: Env> Mapper<E> {
 
     /// One `session/update` notification (or a flavor's mirror of one).
     pub(crate) fn session_update(&mut self, params: &Value) -> Vec<Out> {
+        self.session_update_with_activity(params).0
+    }
+
+    /// Routes updates belonging to an already-detached background command or released tool from
+    /// an earlier turn, without touching the live turn. Returns `None` if `params` does not match
+    /// any known detached tool.
+    pub(crate) fn detached_tool_update(&mut self, params: &Value) -> Option<Vec<Out>> {
+        let session_id = params["sessionId"].as_str().unwrap_or("");
+        let update = &params["update"];
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        let mut out = Vec::new();
+        if self.project_detached_command(session_id, kind, update, &mut out)
+            || (self.turn.is_some()
+                && self.project_detached_unawaited_tool(session_id, kind, update, &mut out))
+        {
+            return Some(out);
+        }
+        None
+    }
+
+    /// One `session/update` notification, also reporting whether it carried root-turn execution
+    /// activity attributable to the active (non-settled) prompt after detached/wake filtering.
+    pub(crate) fn session_update_with_activity(&mut self, params: &Value) -> (Vec<Out>, bool) {
         let mut out = Vec::new();
         let session_id = params["sessionId"].as_str().unwrap_or("").to_owned();
         let update = &params["update"];
@@ -925,12 +1007,12 @@ impl<E: Env> Mapper<E> {
             self.mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
         }
         if self.project_detached_command(&session_id, kind, update, &mut out) {
-            return out;
+            return (out, false);
         }
         if self.turn.is_some()
             && self.project_detached_unawaited_tool(&session_id, kind, update, &mut out)
         {
-            return out;
+            return (out, false);
         }
         if self.driver() == "antigravity" && self.is_root(&session_id) {
             if let Some(turn) = self.turn.as_mut() {
@@ -945,13 +1027,15 @@ impl<E: Env> Mapper<E> {
                 self.buffer_usage_after_wake(params);
             }
         }
+        let active_root_turn =
+            self.is_root(&session_id) && self.turn.as_ref().is_some_and(|t| !t.bg.prompt_settled);
         if kind == "usage_update" || kind == "session_info_update" {
             self.session_state_update(&session_id, kind, update, &mut out);
-            return out;
+            return (out, false);
         }
         if self.turn.is_none() {
             self.idle_update(params, &mut out);
-            return out;
+            return (out, false);
         }
         // A child session's updates belong to its subagent.
         if self.flavor.background.is_some()
@@ -962,17 +1046,32 @@ impl<E: Env> Mapper<E> {
                 .is_some_and(|root| root != session_id)
         {
             self.child_session_update(params, &mut out);
-            return out;
+            return (out, false);
         }
         if self.settled_wake(params, &mut out) {
-            return out;
+            return (out, false);
         }
         if self.suppressed_chatter(kind) {
-            return out;
+            return (out, false);
         }
         self.turn_update(kind, update, &mut out);
         self.rearm_deferred_finalize(&mut out);
-        out
+        let execution = active_root_turn
+            && matches!(
+                kind,
+                "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "agent_message"
+                    | "agent_thought"
+                    | "tool_call"
+                    | "tool_call_update"
+                    | "plan"
+                    | "plan_update"
+                    | "plan_removed"
+                    | "compaction_update"
+                    | "compaction_summary_chunk"
+            );
+        (out, execution)
     }
 
     /// The in-turn part of `handleSessionUpdate`.
@@ -1975,39 +2074,44 @@ impl<E: Env> Mapper<E> {
         }
     }
 
+    pub(crate) fn set_incomplete_usage(&mut self, incomplete: bool) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.incomplete_usage = incomplete;
+        }
+    }
+
     pub(crate) fn record_prompt_usage(&mut self, usage: &Value) {
-        let (Some(turn), Some(input), Some(output)) = (
-            self.turn.as_mut(),
-            usage["inputTokens"].as_u64(),
-            usage["outputTokens"].as_u64(),
-        ) else {
+        let Some(turn) = self.turn.as_mut() else {
             return;
         };
-        let read = usage["cachedReadTokens"].as_u64();
-        let input = input.saturating_add(read.unwrap_or_default());
-        let mut counters = json!({"inputTokens": input, "outputTokens": output});
-        for (key, value) in [
-            ("cachedInputTokens", read),
-            (
-                "cacheCreationTokens",
-                usage["cachedWriteTokens"]
-                    .as_u64()
-                    .map(|v| v.min(input.saturating_sub(read.unwrap_or_default()))),
-            ),
-            (
-                "reasoningTokens",
-                usage["thoughtTokens"].as_u64().map(|v| v.min(output)),
-            ),
-        ] {
-            if let Some(count) = value {
-                counters[key] = json!(count);
-            }
+        if let Some(counters) = merge_prompt_usage(turn.prompt_usage.as_ref(), usage) {
+            turn.prompt_usage = Some(counters);
         }
-        turn.prompt_usage = Some(counters);
     }
 
     /// The prompt settled: finalize with the status its outcome gives.
     pub(crate) fn prompt_settled(&mut self, outcome: PromptOutcome) -> Vec<Out> {
+        self.prompt_settled_inner(outcome, false)
+    }
+
+    /// Teardown settlement for a held pre-terminal outcome: cancel any pending runtime requests,
+    /// skip deferred finalization regardless of pending permissions/tools/native replies, and emit
+    /// `turn.terminal` synchronously.
+    pub(crate) fn prompt_settled_immediate(&mut self, outcome: PromptOutcome) -> Vec<Out> {
+        self.prompt_settled_inner(outcome, true)
+    }
+
+    fn prompt_settled_inner(&mut self, outcome: PromptOutcome, force_immediate: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        if force_immediate {
+            if let Some(turn) = self.turn.as_mut() {
+                turn.bg.finalize_generation += 1;
+                turn.bg.native_reply_pending = false;
+                turn.bg.reply_open = false;
+                turn.bg.steer_in_flight = false;
+            }
+            self.cancel_pending(&mut out);
+        }
         let interrupted = self.turn_interrupted();
         match outcome {
             PromptOutcome::Stopped(reason) => {
@@ -2033,7 +2137,8 @@ impl<E: Env> Mapper<E> {
                     _ => None,
                 };
                 if let Some(failure) = failure {
-                    return self.finalize("failed", Some(failure));
+                    out.extend(self.finalize("failed", Some(failure)));
+                    return out;
                 }
                 let status = if reason == "cancelled" {
                     if interrupted {
@@ -2044,20 +2149,25 @@ impl<E: Env> Mapper<E> {
                 } else {
                     "completed"
                 };
-                let mut out = Vec::new();
-                if self.settle_with_background(status, &mut out) {
+                if !force_immediate && self.settle_with_background(status, &mut out) {
                     return out;
                 }
                 out.extend(self.finalize(status, None));
                 out
             }
             PromptOutcome::Native(failure) => {
-                self.finalize_with_disposition("failed", Some(failure.detail), failure.disposition)
+                out.extend(self.finalize_with_disposition(
+                    "failed",
+                    Some(failure.detail),
+                    failure.disposition,
+                ));
+                out
             }
             PromptOutcome::Failed { message, code } => {
                 let status = if interrupted { "interrupted" } else { "failed" };
                 let failure = (self.flavor.prompt_failure)(&message, code);
-                self.finalize(status, Some(failure))
+                out.extend(self.finalize(status, Some(failure)));
+                out
             }
         }
     }
@@ -2216,6 +2326,7 @@ impl<E: Env> Mapper<E> {
             turn.bg.finalize_generation += 1;
             turn.bg.reply_open = false;
             turn.bg.native_reply_pending = false;
+            turn.bg.steer_in_flight = false;
         }
         self.fail_released_tools(&mut out);
         self.bg.clear_exit_state();

@@ -4764,4 +4764,140 @@ pub(crate) mod tests {
         orbit.stop_realtime();
         server_task.abort();
     }
+
+    /// Mirrors `TasksListener.onProfileChanged()` in `apps/ios/Conn/TasksTab.swift`: when
+    /// `on_profile_changed` fires, calling `OrbitCore::bound_profile` reads `/me` through the
+    /// ordered `ProfileChannelFeed` (applying any rotated `profile_channel` back to the follower)
+    /// and pulls the bound profile's latest settings.
+    #[test]
+    fn on_profile_changed_refreshes_me_and_bound_profile_settings() {
+        const KEY_1: &str = "private-conn-profile.0123456789abcdef0123456789abcdef";
+        const KEY_2: &str = "private-conn-profile.fedcba9876543210fedcba9876543210";
+
+        struct ProfileRefreshTransport {
+            ws_url: String,
+            me_calls: AtomicUsize,
+            settings_calls: AtomicUsize,
+        }
+
+        impl GatewayTransport for ProfileRefreshTransport {
+            fn send(
+                &self,
+                request: GatewayRequest,
+            ) -> std::pin::Pin<
+                Box<dyn Future<Output = Result<GatewayResponse, GatewayError>> + Send + '_>,
+            > {
+                let response = if request.path == "/realtime" {
+                    json!({ "data": { "url": self.ws_url, "key": "test" } })
+                } else if request.path == "/broadcasting/auth" {
+                    json!({ "auth": "test:sig" })
+                } else if request.path == "/me" {
+                    let call = self.me_calls.fetch_add(1, Ordering::SeqCst);
+                    let channel = if call == 0 { KEY_1 } else { KEY_2 };
+                    json!({
+                        "data": {
+                            "id": 1,
+                            "name": "iphone",
+                            "wireguard_ip": "10.44.0.9",
+                            "profile": {
+                                "id": 42,
+                                "name": "Nick",
+                                "settings_version": 7,
+                                "updated_at": "2026-12-02T10:00:00Z"
+                            },
+                            "profile_channel": channel
+                        }
+                    })
+                } else if request.path == "/profiles/42/settings" {
+                    self.settings_calls.fetch_add(1, Ordering::SeqCst);
+                    json!({
+                        "data": {
+                            "profile_id": 42,
+                            "version": 7,
+                            "updated_at": "2026-12-02T10:00:00Z",
+                            "settings": { "workspaces": [] }
+                        }
+                    })
+                } else {
+                    json!({ "data": [] })
+                };
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: response.to_string(),
+                    })
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("profile refresh test rt");
+        let (ws_url, server_task, frames) = profile_reverb(&rt, KEY_1);
+        let transport = Arc::new(ProfileRefreshTransport {
+            ws_url,
+            me_calls: AtomicUsize::new(0),
+            settings_calls: AtomicUsize::new(0),
+        });
+        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
+        let (tx, rx) = std::sync::mpsc::channel();
+        struct RefreshListener {
+            orbit: Arc<OrbitCore>,
+            rt: tokio::runtime::Handle,
+            tx: Mutex<
+                Option<std::sync::mpsc::Sender<Result<Option<FfiOrbitBoundProfile>, FfiError>>>,
+            >,
+        }
+        impl OrbitListener for RefreshListener {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {
+                let orbit = Arc::clone(&self.orbit);
+                let tx = self.tx.lock().ok().and_then(|mut slot| slot.take());
+                self.rt.spawn(async move {
+                    let profile = orbit.bound_profile().await;
+                    if let Some(tx) = tx {
+                        let _ = tx.send(profile);
+                    }
+                });
+            }
+        }
+
+        orbit.start_realtime(Arc::new(RefreshListener {
+            orbit: Arc::clone(&orbit),
+            rt: rt.handle().clone(),
+            tx: Mutex::new(Some(tx)),
+        }));
+
+        let bound = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_profile_changed should trigger bound_profile refresh")
+            .expect("bound_profile succeeded")
+            .expect("bound profile returned");
+        assert_eq!(bound.profile.id, 42);
+        assert_eq!(bound.settings.version, 7);
+        assert!(
+            transport.me_calls.load(Ordering::SeqCst) >= 2,
+            "initial /me + on_profile_changed /me"
+        );
+        assert_eq!(transport.settings_calls.load(Ordering::SeqCst), 1);
+
+        // The renewed key from bound_profile()'s /me was applied to the active follower.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("follower never subscribed to rotated KEY_2");
+            let frame = frames.recv_timeout(rem).expect("a frame");
+            if frame == ("pusher:subscribe".to_owned(), KEY_2.to_owned()) {
+                break;
+            }
+        }
+
+        orbit.stop_realtime();
+        server_task.abort();
+    }
 }

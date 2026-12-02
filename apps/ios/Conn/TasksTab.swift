@@ -17,6 +17,7 @@ final class TasksModel {
 
     private(set) var state: State = .loading
     private(set) var now = Date()
+    private(set) var boundProfile: FfiOrbitBoundProfile?
     /// The lane survives leaving the tab, like the other lists' filters.
     var lane: FfiTaskLane = .inProgress
 
@@ -25,6 +26,7 @@ final class TasksModel {
     @ObservationIgnored private var hasList = false
     @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
+    @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
 
     private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:])
 
@@ -72,6 +74,8 @@ final class TasksModel {
         listener = nil
         clock?.cancel()
         clock = nil
+        profileRefreshTask?.cancel()
+        profileRefreshTask = nil
     }
 
     func refresh() async {
@@ -80,6 +84,18 @@ final class TasksModel {
 
     fileprivate func read() {
         Task { await load() }
+    }
+
+    /// Refreshes `/api/v1/conn/me` (applying any renewed `profile_channel` back to the active
+    /// follower in order) and pulls the bound profile's latest settings.
+    fileprivate func refreshProfile() {
+        profileRefreshTask?.cancel()
+        profileRefreshTask = Task { [weak self] in
+            guard let self, let orbit = self.orbitCore() else { return }
+            if let profile = try? await orbit.boundProfile(), !Task.isCancelled {
+                self.boundProfile = profile
+            }
+        }
     }
 
     private func load() async {
@@ -150,7 +166,11 @@ private final class TasksListener: OrbitListener, @unchecked Sendable {
 
     func onFleetChanged() {}
 
-    func onProfileChanged() {}
+    func onProfileChanged() {
+        Task { @MainActor [weak model] in
+            model?.refreshProfile()
+        }
+    }
 }
 
 // MARK: - TasksTabView (1:1 port of TasksScreen.tsx)

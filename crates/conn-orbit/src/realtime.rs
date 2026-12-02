@@ -226,10 +226,20 @@ pub trait NatsEvents: Send {
 pub type NatsOpener =
     Arc<dyn Fn(Url) -> BoxFuture<'static, Result<Box<dyn NatsEvents>, String>> + Send + Sync>;
 
+/// One delivery from a NATS `PROFILE_NOTICES` subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileNoticeDelivery {
+    /// A decoded [`ProfileUpdatedNotice`].
+    Updated(ProfileUpdatedNotice),
+    /// A malformed payload (e.g. JSON decode error) that still invalidates profile state without
+    /// reconnecting, since `PROFILE_NOTICES` uses `ack_policy: none`.
+    Malformed,
+}
+
 /// The profile update notices of one NATS subscription.
 pub trait NatsProfileNotices: Send {
     /// The next notice; `Ok(None)` or `Err` end the subscription.
-    fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileUpdatedNotice>, String>>;
+    fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileNoticeDelivery>, String>>;
 }
 
 /// Opens a NATS profile notice subscription at a `wss://` URL for one [`ProfileEventKey`].
@@ -333,18 +343,21 @@ struct LiveNatsProfileNotices {
 }
 
 impl NatsProfileNotices for LiveNatsProfileNotices {
-    fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileUpdatedNotice>, String>> {
+    fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileNoticeDelivery>, String>> {
         Box::pin(async move {
-            loop {
-                tokio::select! {
-                    _ = self.lost.wait_for(|lost| *lost) => return Err("NATS disconnected".into()),
-                    next = self.subscription.next() => match next {
-                        Ok(Some((notice, _))) => return Ok(Some(notice)),
-                        Ok(None) => return Ok(None),
-                        Err(error) if error.is::<serde_json::Error>() => {}
-                        Err(error) => return Err(error.to_string()),
-                    },
-                }
+            tokio::select! {
+                _ = self.lost.wait_for(|lost| *lost) => Err("NATS disconnected".into()),
+                next = self.subscription.next() => match next {
+                    Ok(Some((notice, _))) => Ok(Some(ProfileNoticeDelivery::Updated(notice))),
+                    Ok(None) => Ok(None),
+                    // `PROFILE_NOTICES` uses `ack_policy: none`: a malformed notice payload must
+                    // still invalidate so the client re-reads authoritative settings over HTTP,
+                    // without dropping the subscription.
+                    Err(error) if error.is::<serde_json::Error>() => {
+                        Ok(Some(ProfileNoticeDelivery::Malformed))
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
             }
         })
     }
@@ -392,7 +405,7 @@ fn open_profile_nats(
 #[derive(Debug)]
 enum ProfileNatsItem {
     Open,
-    Notice(ProfileUpdatedNotice),
+    Notice(ProfileNoticeDelivery),
 }
 
 /// A running NATS `PROFILE_NOTICES` subscription. Dropping it aborts its pull task and closes
@@ -970,15 +983,17 @@ impl Follow {
         }
     }
 
-    /// Whether [`Follow::connect`] has anything to open: in NATS mode, an `EVENTS` link that is
-    /// neither live nor opening (or a missing `nats_url` when a profile key is set); in Reverb
-    /// mode, a missing Reverb socket.
+    /// Whether [`Follow::connect`] has anything to check or open:
+    /// - In NATS mode: an `EVENTS` link that is neither live nor opening, or a missing `nats_url`
+    ///   when a profile key is set.
+    /// - In legacy Reverb mode: always `true` so periodic ticks still probe discovery for a
+    ///   Gateway upgrade to `nats_url` while keeping a healthy Reverb socket uninterrupted.
     fn needs_connect(&self) -> bool {
         if self.nats_mode {
             (!self.live && self.nats.is_none())
                 || (self.nats_url.is_none() && self.desired_profile_event_key().is_some())
         } else {
-            self.socket.is_none()
+            true
         }
     }
 
@@ -1364,7 +1379,7 @@ mod tests {
     struct Reverb {
         url: String,
         seen: Mutex<Vec<GatewayRequest>>,
-        nats_url: Option<Value>,
+        nats_url: Mutex<Option<Value>>,
         /// `GET /realtime` answers 503 while set.
         fail_realtime: AtomicBool,
         /// Root `GET /api/v1/realtime` answers 403 while set (Collection-only peer).
@@ -1379,11 +1394,17 @@ mod tests {
             Self {
                 url,
                 seen: Mutex::new(Vec::new()),
-                nats_url,
+                nats_url: Mutex::new(nats_url),
                 fail_realtime: AtomicBool::new(false),
                 fail_root_realtime: AtomicBool::new(false),
                 realtime_calls: AtomicUsize::new(0),
                 profile_auth_failures: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_nats_url(&self, nats_url: Option<Value>) {
+            if let Ok(mut guard) = self.nats_url.lock() {
+                *guard = nats_url;
             }
         }
 
@@ -1428,8 +1449,8 @@ mod tests {
             }
             let body = if request.path == "/realtime" {
                 let mut data = json!({ "url": self.url, "key": "test", "channel": "orbit" });
-                if let Some(nats_url) = &self.nats_url {
-                    data["nats_url"] = nats_url.clone();
+                if let Some(nats_url) = self.nats_url.lock().ok().and_then(|g| g.clone()) {
+                    data["nats_url"] = nats_url;
                 }
                 json!({ "data": data })
             } else {
@@ -2011,11 +2032,11 @@ mod tests {
     }
 
     struct ScriptedProfileNotices {
-        items: mpsc::UnboundedReceiver<Result<Option<ProfileUpdatedNotice>, String>>,
+        items: mpsc::UnboundedReceiver<Result<Option<ProfileNoticeDelivery>, String>>,
     }
 
     impl NatsProfileNotices for ScriptedProfileNotices {
-        fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileUpdatedNotice>, String>> {
+        fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileNoticeDelivery>, String>> {
             Box::pin(async move {
                 self.items
                     .recv()
@@ -2032,7 +2053,7 @@ mod tests {
             Mutex<
                 std::collections::VecDeque<
                     Result<
-                        mpsc::UnboundedReceiver<Result<Option<ProfileUpdatedNotice>, String>>,
+                        mpsc::UnboundedReceiver<Result<Option<ProfileNoticeDelivery>, String>>,
                         String,
                     >,
                 >,
@@ -2041,7 +2062,7 @@ mod tests {
     }
 
     impl ScriptedProfileNats {
-        fn feed(&self) -> mpsc::UnboundedSender<Result<Option<ProfileUpdatedNotice>, String>> {
+        fn feed(&self) -> mpsc::UnboundedSender<Result<Option<ProfileNoticeDelivery>, String>> {
             let (tx, rx) = mpsc::unbounded_channel();
             if let Ok(mut feeds) = self.feeds.lock() {
                 feeds.push_back(Ok(rx));
@@ -2152,10 +2173,12 @@ mod tests {
         );
 
         // Incoming ProfileUpdatedNotice emits OrbitRealtimeEvent::ProfileChanged.
-        let _ = profile_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 1,
-            version: 2,
-        })));
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 2,
+            },
+        ))));
         profile_changed(&mut events).await;
 
         for event in [
@@ -2183,10 +2206,12 @@ mod tests {
         // The NATS `EVENTS` link ends: record events wait for the next attempt; profile NATS stays.
         let _ = events_tx.send(Err("NATS pull refused".to_owned()));
         wait_status(&follower, TasksLiveStatus::Polling).await;
-        let _ = profile_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 1,
-            version: 3,
-        })));
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 3,
+            },
+        ))));
         profile_changed(&mut events).await;
         drop(follower);
     }
@@ -2324,10 +2349,12 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let _ = profile_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 1,
-            version: 4,
-        })));
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 4,
+            },
+        ))));
         profile_changed(&mut events).await;
         assert_eq!(
             control.accepts.load(Ordering::SeqCst),
@@ -2385,10 +2412,12 @@ mod tests {
         );
 
         // Notices on the new key arrive normally.
-        let _ = new_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 1,
-            version: 5,
-        })));
+        let _ = new_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 5,
+            },
+        ))));
         profile_changed(&mut events).await;
         assert_eq!(control.accepts.load(Ordering::SeqCst), 0);
         drop(follower);
@@ -2422,10 +2451,12 @@ mod tests {
         wait_until("profile NATS retried", || profile_nats.opened().len() == 2).await;
 
         // Recovered feed delivers live notices.
-        let _ = recovered_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 1,
-            version: 6,
-        })));
+        let _ = recovered_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 6,
+            },
+        ))));
         profile_changed(&mut events).await;
         assert_eq!(control.accepts.load(Ordering::SeqCst), 0);
         drop(follower);
@@ -2467,10 +2498,12 @@ mod tests {
             "no Reverb socket"
         );
 
-        let _ = profile_tx.send(Ok(Some(ProfileUpdatedNotice {
-            profile_id: 2,
-            version: 1,
-        })));
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 2,
+                version: 1,
+            },
+        ))));
         profile_changed(&mut events).await;
         drop(follower);
     }
@@ -2754,5 +2787,113 @@ mod tests {
             payload["auth_token"].is_null(),
             "expected auth_token to be null: {payload}"
         );
+    }
+
+    /// When a follower starts on a healthy legacy Reverb socket (no `nats_url`) and the Gateway
+    /// later upgrades to advertise `nats_url`, periodic discovery transitions cleanly to NATS
+    /// mode: the legacy Reverb socket closes and NATS `EVENTS` + `PROFILE_NOTICES` take over.
+    #[tokio::test]
+    async fn upgrades_from_healthy_legacy_reverb_to_nats_on_periodic_discovery() {
+        let (address, _frames, control) = reverb_server().await;
+        let transport = Arc::new(Reverb::new(format!("ws://{address}"), None));
+        let nats = ScriptedNats::default();
+        let events_tx = nats.feed();
+        let profile_nats = ScriptedProfileNats::default();
+        let profile_tx = profile_nats.feed();
+        let client = OrbitTasksClient::new(transport.clone());
+        let follower = follow_with_openers(
+            &tokio::runtime::Handle::current(),
+            client,
+            nats.opener(),
+            profile_nats.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_A}")));
+
+        // Starts healthy on legacy Reverb.
+        wait_status(&follower, TasksLiveStatus::Live).await;
+        assert_eq!(control.accepts.load(Ordering::SeqCst), 1);
+        assert!(nats.opened().is_empty());
+        assert!(profile_nats.opened().is_empty());
+        // Drain the initial Reverb profile push.
+        profile_changed(&mut events).await;
+
+        // Gateway upgrades to advertise `nats_url` while the Reverb socket stays healthy.
+        transport.set_nats_url(Some(json!("wss://10.44.0.1:4223")));
+
+        // Periodic discovery upgrades to NATS without opening any additional Reverb sockets.
+        wait_until("upgraded to NATS EVENTS", || nats.opened().len() == 1).await;
+        wait_until("upgraded to NATS PROFILE_NOTICES", || {
+            profile_nats.opened().len() == 1
+        })
+        .await;
+        assert_eq!(
+            control.accepts.load(Ordering::SeqCst),
+            1,
+            "no new Reverb socket opened"
+        );
+
+        // Both NATS feeds now deliver live events.
+        let _ = events_tx.send(Ok(Some(envelope("node.updated", json!(1), json!({})))));
+        let fleet = timeout(Duration::from_secs(2), events.recv()).await;
+        assert_eq!(
+            fleet.ok().and_then(Result::ok),
+            Some(OrbitRealtimeEvent::FleetChanged)
+        );
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 9,
+            },
+        ))));
+        profile_changed(&mut events).await;
+        drop(follower);
+    }
+
+    /// Because `PROFILE_NOTICES` uses `ack_policy: none`, a malformed payload must emit
+    /// `OrbitRealtimeEvent::ProfileChanged` and keep the existing subscription alive so
+    /// subsequent notices still arrive without reconnecting.
+    #[tokio::test]
+    async fn malformed_profile_notice_invalidates_without_dropping_subscription() {
+        let (address, _frames, control) = reverb_server().await;
+        let transport = nats_transport(address, json!("wss://10.44.0.1:4223"));
+        let nats = ScriptedNats::default();
+        let _events_tx = nats.feed();
+        let profile_nats = ScriptedProfileNats::default();
+        let profile_tx = profile_nats.feed();
+        let client = OrbitTasksClient::new(transport);
+        let follower = follow_with_openers(
+            &tokio::runtime::Handle::current(),
+            client,
+            nats.opener(),
+            profile_nats.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_A}")));
+        wait_status(&follower, TasksLiveStatus::Live).await;
+        wait_until("profile NATS opened", || profile_nats.opened().len() == 1).await;
+
+        // Malformed payload emits ProfileChanged and keeps the subscription open.
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Malformed)));
+        profile_changed(&mut events).await;
+        assert_eq!(
+            profile_nats.opened().len(),
+            1,
+            "must not reconnect on malformed payload"
+        );
+
+        // Subsequent valid notice arrives on the same subscription.
+        let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
+            ProfileUpdatedNotice {
+                profile_id: 1,
+                version: 10,
+            },
+        ))));
+        profile_changed(&mut events).await;
+        assert_eq!(profile_nats.opened().len(), 1);
+        assert_eq!(control.accepts.load(Ordering::SeqCst), 0);
+        drop(follower);
     }
 }

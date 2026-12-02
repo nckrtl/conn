@@ -7551,10 +7551,17 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
     enum Mode {
         Stalled,
         Closed,
-        StalledThenClose,
+        StalledThenClose { close_writer: bool },
     }
 
-    for mode in [Mode::Stalled, Mode::Closed, Mode::StalledThenClose] {
+    for mode in [
+        Mode::Stalled,
+        Mode::Closed,
+        Mode::StalledThenClose { close_writer: true },
+        Mode::StalledThenClose {
+            close_writer: false,
+        },
+    ] {
         // Tiny 1-slot writer channel so we can either stall or close the writer before Stop.
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>(1);
         let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
@@ -7826,20 +7833,23 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                 assert_eq!(terminals.len(), 1, "{terminals:?}");
                 assert_eq!(terminals[0]["status"], "interrupted");
             }
-            Mode::StalledThenClose => {
+            Mode::StalledThenClose { close_writer } => {
                 // Fill the 1-slot writer queue so `session/cancel` blocks on `writer.send().await`.
                 writer_clone.send("blocker".to_owned()).await.unwrap();
                 let int_session = session.clone();
+                let interrupted_turn_id = turn_id.clone();
                 let int_task = tokio::spawn(async move {
                     int_session
                         .interrupt_turn(conn_provider::InterruptInput {
                             provider_thread,
-                            provider_turn_id: turn_id.into(),
+                            provider_turn_id: interrupted_turn_id.into(),
                         })
                         .await
                 });
                 tokio::task::yield_now().await;
                 tokio::task::yield_now().await;
+
+                assert!(!int_task.is_finished(), "Stop must be blocked on cancel");
 
                 // Concurrent `close()` runs while `interrupt_turn` is still awaiting the stalled
                 // writer: because the cancelling hold remains in `state`, `close()` flushes
@@ -7847,6 +7857,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                 session.close().await;
                 tokio::task::yield_now().await;
                 assert!(!session.has_turn().await);
+                assert!(!int_task.is_finished(), "close must not await the writer");
                 let terminals_after_close: Vec<Value> = crate::lock(&events)
                     .iter()
                     .filter(|e| e["type"] == "turn.terminal")
@@ -7858,14 +7869,24 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                     "close() during stalled grace interrupt must emit interrupted once: {terminals_after_close:?}"
                 );
                 assert_eq!(terminals_after_close[0]["status"], "interrupted");
+                assert_eq!(terminals_after_close[0]["providerTurnId"], turn_id);
 
-                // Unblock `interrupt_turn` by dropping the writer receiver: no duplicate terminal.
-                drop(stdin_rx);
-                let res = int_task.await.unwrap();
-                assert!(
-                    matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
-                    "stalled interrupt after close must return SessionStopped, got {res:?}"
-                );
+                // Resume Stop after teardown with either a failed or successful cancel write.
+                // Neither path may consume the settlement again.
+                if close_writer {
+                    drop(stdin_rx);
+                    let res = int_task.await.unwrap();
+                    assert!(
+                        matches!(res, Err(conn_provider::ProviderError::SessionStopped)),
+                        "stalled interrupt after close must return SessionStopped, got {res:?}"
+                    );
+                } else {
+                    assert_eq!(stdin_rx.recv().await.as_deref(), Some("blocker"));
+                    let cancel: Value =
+                        serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+                    assert_eq!(cancel["method"], "session/cancel");
+                    int_task.await.unwrap().expect("interrupt_turn after close");
+                }
                 tokio::task::yield_now().await;
                 let terminals_final: Vec<Value> = crate::lock(&events)
                     .iter()

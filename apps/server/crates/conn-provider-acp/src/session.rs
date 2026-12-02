@@ -4552,16 +4552,17 @@ impl Session for AcpSession {
                     // grace timer race ahead and settle `completed`, while keeping the hold in
                     // `state` ensures concurrent `close()` / EOF teardown still flushes
                     // `interrupted` synchronously.
-                    let in_grace = if let Some(pending) = state.pending_superseded_settle.as_mut() {
-                        if let Some(timer) = pending.timer.take() {
-                            timer.abort();
-                        }
-                        pending.cancelling = true;
-                        pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
-                        true
-                    } else {
-                        false
-                    };
+                    let grace_generation =
+                        if let Some(pending) = state.pending_superseded_settle.as_mut() {
+                            if let Some(timer) = pending.timer.take() {
+                                timer.abort();
+                            }
+                            pending.cancelling = true;
+                            pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
+                            Some(pending.generation)
+                        } else {
+                            None
+                        };
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
                     drop(state);
@@ -4573,10 +4574,11 @@ impl Session for AcpSession {
                     } else {
                         false
                     };
-                    if in_grace {
+                    if let Some(generation) = grace_generation {
                         let mut state = inner.state.lock().await;
-                        if state.mapper.current_provider_turn_id()
-                            == Some(input.provider_turn_id.as_str())
+                        if state.generation == generation
+                            && state.mapper.current_provider_turn_id()
+                                == Some(input.provider_turn_id.as_str())
                         {
                             inner
                                 .flush_pending_superseded_settle(&mut state, false, false)

@@ -1321,41 +1321,41 @@ mod tests {
             gpui_kit::init(cx);
             crate::theme::apply_kit_theme(&tokens, cx);
         });
-        let (panel, _) = cx.add_window_view(|window, cx| {
-            let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-            let context = panel.web_panel_context();
-            let host = cx.new(|cx| {
-                WebPanelHost::new(
-                    WebPanelConfig {
-                        id: "orbit".into(),
-                        label: "Orbit".into(),
-                        external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
-                        static_root: None,
-                        capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
-                        requests_store: None,
-                    },
-                    tokens.clone(),
-                    context,
-                    window,
-                    cx,
-                )
-            });
-            panel.addon_hosts.insert("orbit".into(), host);
-            panel
-        });
-        let relay = panel.read_with(cx, |panel, cx| {
-            panel.addon_hosts["orbit"]
-                .read(cx)
-                .bridge
-                .as_ref()
-                .unwrap()
-                .nodes
-                .as_ref()
-                .unwrap()
-                .clone()
-        });
-        let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
         for shell_close in [false, true] {
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context();
+                let host = cx.new(|cx| {
+                    WebPanelHost::new(
+                        WebPanelConfig {
+                            id: "orbit".into(),
+                            label: "Orbit".into(),
+                            external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
+                            static_root: None,
+                            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
+                            requests_store: None,
+                        },
+                        tokens.clone(),
+                        context,
+                        window,
+                        cx,
+                    )
+                });
+                panel.addon_hosts.insert("orbit".into(), host);
+                panel
+            });
+            let relay = panel.read_with(cx, |panel, cx| {
+                panel.addon_hosts["orbit"]
+                    .read(cx)
+                    .bridge
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .as_ref()
+                    .unwrap()
+                    .clone()
+            });
+            let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
             panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
             relay.user_input();
             let selected = relay
@@ -1376,7 +1376,7 @@ mod tests {
                 } else {
                     panel.close_tab(&orbit, cx);
                 }
-                assert!(panel.addon_hosts.contains_key("orbit"));
+                assert!(!panel.addon_hosts.contains_key("orbit"));
             });
             let status = serde_json::to_value(relay.status()).unwrap();
             assert_eq!(status["state"], "detached");

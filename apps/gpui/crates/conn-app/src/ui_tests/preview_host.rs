@@ -357,14 +357,11 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     });
     assert!(!server.reported(&a_record, route));
 
-    // Back on A, the page is A's: A's tab takes the route the page shows, with no load, and the
-    // host reports it. B's keeps its own last address.
+    // Returning to A restores its own page and address. B keeps its route.
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
     frames(cx);
-    assert_eq!(url_of(cx, id), route);
-    wait_for("A's report after the switch", || {
-        server.reported(&a_record, route)
-    });
+    assert_eq!(url_of(cx, id), "https://gateway-demo.example/");
+    assert_eq!(url_of(cx, other_id), route);
     let a_route = "https://gateway-demo.example/a-route";
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();

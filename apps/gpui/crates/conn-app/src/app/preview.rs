@@ -43,7 +43,8 @@ impl ConnApp {
             let Some(addon) = addons.iter().find(|addon| addon.manifest.id == addon_id) else {
                 continue;
             };
-            let Some((url, origin, title)) = panel.addon_preview_facts(&addon_id, cx) else {
+            let Some((url, origin, title)) = panel.addon_preview_facts(&owner, &addon_id, cx)
+            else {
                 continue;
             };
             let id = panel_tab_id(&owner, &addon_id);
@@ -174,13 +175,23 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         if is_panel_tab(id) {
-            let addon = self
+            let target = self
                 .preview_panel_tabs()
                 .into_iter()
-                .find_map(|(owner, addon)| (panel_tab_id(&owner, &addon) == id).then_some(addon));
-            if let Some(addon) = addon {
+                .find(|(owner, addon)| panel_tab_id(owner, addon) == id);
+            if let Some((owner, addon)) = target
+                && let Ok(target) = self.owner_panel_target(&owner, &addon)
+            {
                 self.right_panel.update(cx, |panel, cx| {
-                    panel.host_addon_preview(&addon, window, cx);
+                    if let Ok(host) = panel.ensure_owner_web_panel(
+                        &owner,
+                        &conn_state::RightPanelTab::Addon(addon),
+                        target.context,
+                        window,
+                        cx,
+                    ) {
+                        host.update(cx, |page, cx| page.make_page_for_agent(cx));
+                    }
                 });
                 self.sync_preview_host(cx);
             }

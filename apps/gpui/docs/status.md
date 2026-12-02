@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Thread-owned web panels
+
+Each thread keeps its own add-on pages, including the web API panel. Background tool calls and preview operations use the requesting thread’s page. Switching threads restores the same page. Headless GPUI tests cover tool replies, independent page state, and the visible thread and panel selection.
+
 ## Orbit Panel development relay on panel-dev
 
 The mounted Orbit Panel can select project 89 / instance 4197 through its authenticated desktop bridge. The selection binds one browser to a fixed Nodes read and expires after 120 seconds if no browser pairs. Explicitly closing the Orbit tab revokes its Nodes session even while the shared web host stays mounted; switching tabs keeps the session alive. Native input, the panel origin and its existing device grant authorize the operation. On nick, an HTTPS probe in the mounted panel selected and paired in one gesture. The 4197 browser rendered 16 rows with a matching receipt, then refused a new read after detach. Suspending the native process with a read pending expired the lease and cleared the screen. The [standalone Nodes Relay add-on](../panels/nodes-relay/) is a test fixture. The embedded target picker belongs to the Orbit Panel project.

@@ -88,9 +88,88 @@ struct HeldRequest {
     done: oneshot::Sender<()>,
 }
 
+/// One line sent to a child's stdin, with an optional flush acknowledgment resolved strictly
+/// after `write_all` + `flush` completes (`true`) or fails (`false`).
+#[derive(Debug)]
+pub struct StdinWrite {
+    pub line: String,
+    pub flushed: Option<oneshot::Sender<bool>>,
+}
+
+/// Handle for writing lines to a child's stdin, supporting both enqueued writes and writes that
+/// await `write_all` + `flush` on the child's stdin pipe.
+#[derive(Clone, Debug)]
+pub struct StdinWriter {
+    inner: StdinWriterInner,
+}
+
+#[derive(Clone, Debug)]
+enum StdinWriterInner {
+    Direct(mpsc::Sender<StdinWrite>),
+    /// Adapter for unit tests that drive an `mpsc::Sender<String>` directly.
+    Lines(mpsc::Sender<String>),
+}
+
+impl StdinWriter {
+    pub fn from_channel(tx: mpsc::Sender<StdinWrite>) -> Self {
+        Self {
+            inner: StdinWriterInner::Direct(tx),
+        }
+    }
+
+    pub fn from_lines(tx: mpsc::Sender<String>) -> Self {
+        Self {
+            inner: StdinWriterInner::Lines(tx),
+        }
+    }
+
+    /// Enqueues `line` onto the stdin writer channel without waiting for flush.
+    pub async fn send(&self, line: String) -> bool {
+        match &self.inner {
+            StdinWriterInner::Direct(tx) => tx
+                .send(StdinWrite {
+                    line,
+                    flushed: None,
+                })
+                .await
+                .is_ok(),
+            StdinWriterInner::Lines(tx) => tx.send(line).await.is_ok(),
+        }
+    }
+
+    /// Sends `line` and waits until the writer task finishes `write_all` + `flush` on child stdin.
+    /// Returns `false` if the writer channel closed or the write/flush failed.
+    pub async fn send_flushed(&self, line: String) -> bool {
+        match &self.inner {
+            StdinWriterInner::Direct(tx) => {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                if tx
+                    .send(StdinWrite {
+                        line,
+                        flushed: Some(ack_tx),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+                ack_rx.await.unwrap_or(false)
+            }
+            StdinWriterInner::Lines(tx) => tx.send(line).await.is_ok(),
+        }
+    }
+}
+
+impl From<mpsc::Sender<String>> for StdinWriter {
+    fn from(tx: mpsc::Sender<String>) -> Self {
+        Self::from_lines(tx)
+    }
+}
+
 pub struct Process {
     pub pid: u32,
-    writer: mpsc::Sender<String>,
+    stdin: mpsc::Sender<StdinWrite>,
+    legacy_writer: Mutex<Option<mpsc::Sender<String>>>,
     kill: Arc<Notify>,
     held: mpsc::Sender<HeldRequest>,
     exited: watch::Receiver<bool>,
@@ -167,17 +246,21 @@ impl Process {
             return Err(io::Error::other("the child's stdio pipes are missing"));
         };
 
-        let (writer, mut lines) = mpsc::channel::<String>(64);
+        let (stdin_tx, mut writes) = mpsc::channel::<StdinWrite>(64);
         let (stdin_closed_tx, stdin_closed) = oneshot::channel();
         tokio::spawn(async move {
             let mut stdin = stdin;
-            while let Some(line) = lines.recv().await {
+            while let Some(StdinWrite { line, flushed }) = writes.recv().await {
                 let write = async {
                     stdin.write_all(line.as_bytes()).await?;
                     stdin.write_all(b"\n").await?;
                     stdin.flush().await
                 };
-                if write.await.is_err() {
+                let ok = write.await.is_ok();
+                if let Some(ack) = flushed {
+                    let _ = ack.send(ok);
+                }
+                if !ok {
                     break;
                 }
             }
@@ -220,7 +303,8 @@ impl Process {
         }));
         Ok(Process {
             pid,
-            writer,
+            stdin: stdin_tx,
+            legacy_writer: Mutex::new(None),
             kill,
             held,
             exited,
@@ -228,8 +312,47 @@ impl Process {
         })
     }
 
+    pub fn stdin_writer(&self) -> StdinWriter {
+        StdinWriter::from_channel(self.stdin.clone())
+    }
+
     pub fn writer(&self) -> mpsc::Sender<String> {
-        self.writer.clone()
+        let mut slot = self
+            .legacy_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = slot.as_ref() {
+            return tx.clone();
+        }
+        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let stdin = self.stdin.clone();
+        tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if stdin
+                    .send(StdinWrite {
+                        line,
+                        flushed: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        *slot = Some(tx.clone());
+        tx
+    }
+
+    fn close_writers(&mut self) {
+        let (closed, _) = mpsc::channel(1);
+        drop(std::mem::replace(&mut self.stdin, closed));
+        let legacy = self
+            .legacy_writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(legacy);
     }
 
     pub fn has_exited(&self) -> bool {
@@ -265,9 +388,8 @@ impl Process {
     /// Ends input, waits [`CLOSE_GRACE`], then kills. Returns once the child is reaped.
     pub async fn shutdown(mut self) {
         // Replacing our sender with a closed one drops it: the writer task ends stdin once no
-        // clone from `writer()` is left.
-        let (closed, _) = mpsc::channel(1);
-        drop(std::mem::replace(&mut self.writer, closed));
+        // clone from `writer()` / `stdin_writer()` is left.
+        self.close_writers();
         let mut exited = self.exited.clone();
         let wait = exited.wait_for(|done| *done);
         if tokio::time::timeout(CLOSE_GRACE, wait).await.is_err() {
@@ -279,11 +401,10 @@ impl Process {
 
 impl Process {
     /// Ends input and waits up to `wait` until the writer task closed stdin (once no clone
-    /// from `writer()` is left). T3's ACP runtime ends an agent's stdin as its writer stream
-    /// completes, just before the scope's SIGKILL to the group.
+    /// from `writer()` / `stdin_writer()` is left). T3's ACP runtime ends an agent's stdin as its
+    /// writer stream completes, just before the scope's SIGKILL to the group.
     pub async fn end_input(&mut self, wait: Duration) {
-        let (closed, _) = mpsc::channel(1);
-        drop(std::mem::replace(&mut self.writer, closed));
+        self.close_writers();
         let (_, never) = oneshot::channel();
         let stdin_closed = std::mem::replace(&mut self.stdin_closed, never);
         let _ = tokio::time::timeout(wait, stdin_closed).await;
@@ -295,8 +416,7 @@ impl Process {
     pub async fn terminate(mut self, grace: Duration) {
         // As in `shutdown`: dropping our sender lets the writer task end stdin. `self` stays
         // whole, because `Process` has a `Drop`.
-        let (closed, _) = mpsc::channel(1);
-        drop(std::mem::replace(&mut self.writer, closed));
+        self.close_writers();
         let (_, never) = oneshot::channel();
         let stdin_closed = std::mem::replace(&mut self.stdin_closed, never);
         // The end of input goes first, as in TS; a writer stuck on a full pipe does not hold
@@ -795,5 +915,32 @@ mod tests {
         assert_eq!(envs.get("CONN_LARAVEL_APP_KEY"), Some(&None));
         assert_eq!(envs.get("CONN_LARAVEL_APP_PREVIOUS_KEYS"), Some(&None));
         assert_eq!(envs.get("SAFE_VAR"), Some(&Some("ok".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn stdin_writer_send_flushed_acknowledges_write_and_fails_after_exit() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let process = Process::spawn(&sh("read line; echo got:$line; exit 0"), 1024, tx).unwrap();
+        let writer = process.stdin_writer();
+        assert!(writer.send_flushed("hello".into()).await);
+        let mut got = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                ProcEvent::Line(Line::Text(line)) => got = Some(line),
+                ProcEvent::Exited(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(got.as_deref(), Some("got:hello"));
+        assert!(process.wait_exit(Duration::from_secs(5)).await);
+        // Once the child exited and closed its read end, a subsequent flushed write fails.
+        let mut failed = false;
+        for _ in 0..8 {
+            if !writer.send_flushed("after-exit".into()).await {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "flushed write to an exited child must return false");
     }
 }

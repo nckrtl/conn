@@ -157,7 +157,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = replay_agent::spawn(spawn_script.clone());
         Ok(session::Spawned {
-            writer,
+            writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
         })
@@ -2466,7 +2466,7 @@ impl MockAgyHarness {
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("mock agy spawns once");
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: {
                     let stops = stop_log.clone();
@@ -5940,7 +5940,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("mock grok spawns once");
         Ok(session::Spawned {
-            writer,
+            writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
         })
@@ -6259,7 +6259,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
         Ok(session::Spawned {
-            writer,
+            writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
         })
@@ -7123,7 +7123,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("mock grok spawns once");
         Ok(session::Spawned {
-            writer,
+            writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
         })
@@ -7630,7 +7630,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
             })
@@ -8507,7 +8507,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             let stops = stop_log.clone();
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {
                     Box::pin(async move {
@@ -8973,7 +8973,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
         let stops = stop_log.clone();
         Ok(session::Spawned {
-            writer,
+            writer: writer.into(),
             events,
             stop: Box::new(move |kind| {
                 Box::pin(async move {
@@ -9286,7 +9286,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
             })
@@ -9654,5 +9654,720 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 .expect("cancelled runtime_request");
             assert!(cancelled_rr < terminal_idx);
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settlement() {
+    use conn_provider_support::lines::Line;
+    use conn_provider_support::process::ProcEvent;
+
+    for grace_mode in [true, false] {
+        // 1-slot writer channel so the owner task stalls on wire writes while the caller drops
+        // the `interrupt_turn` future.
+        let (stdin_tx, stdin_rx) = mpsc::channel::<String>(1);
+        let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
+        let session_id = "agy-drop-interrupt-future".to_owned();
+        let sid_handshake = session_id.clone();
+        let events_handshake = events_tx.clone();
+        let stdin_rx_holder = Arc::new(tokio::sync::Mutex::new(Some(stdin_rx)));
+        let handshake_rx = stdin_rx_holder.clone();
+
+        let handshake = tokio::spawn(async move {
+            let mut rx = handshake_rx.lock().await.take().unwrap();
+            let mut initialized = false;
+            let mut created = false;
+            while !(initialized && created) {
+                let Some(raw) = rx.recv().await else { break };
+                let Ok(frame) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if !initialized && frame["method"] == "initialize" {
+                    initialized = true;
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.20"},
+                            "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}
+                        }
+                    });
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                } else if frame["method"] == "authenticate" {
+                    let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}});
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                } else if !created && frame["method"] == "session/new" {
+                    created = true;
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "result": {
+                            "sessionId": sid_handshake,
+                            "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                            "configOptions": [{
+                                "id": "model", "name": "Model", "category": "model", "type": "select",
+                                "currentValue": "gemini-4-neon",
+                                "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                            }]
+                        }
+                    });
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                }
+            }
+            rx
+        });
+
+        let writer_clone = stdin_tx.clone();
+        let spawned = Arc::new(Mutex::new(Some((stdin_tx, events_rx))));
+        let spawner: session::Spawner = Arc::new(move || {
+            let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
+            Ok(session::Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let config = Config {
+            flush_interval: None,
+            finalize_debounce: session::FINALIZE_DEBOUNCE,
+            #[cfg(feature = "fixture-replay")]
+            deferred_finalize_gate: None,
+            flavor: &crate::antigravity::ANTIGRAVITY,
+            instance_id: "antigravity".into(),
+            provider_session_id: "s-drop-int".into(),
+            cwd: "/workspace".into(),
+            policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+            runtime_mode: "full-access".into(),
+            effort: None,
+            model: "gemini-4-neon".into(),
+            mcp_servers: Vec::new(),
+            client_version: "0.0.0".into(),
+            self_command: "/conn-server".into(),
+            attachments_dir: None,
+            auth_method: None,
+            profile: None,
+            skill_cli: None,
+            default_model: None,
+            observer: None,
+            tool_results: None,
+        };
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                crate::lock(&sink).push(serde_json::to_value(&event).unwrap());
+            }
+        });
+        let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
+            .await
+            .expect("open session");
+        let session = Arc::new(session);
+        let mut stdin_rx = handshake.await.unwrap();
+        let provider_thread = session
+            .ensure_thread(EnsureThreadInput {
+                thread_id: "thread-drop-int".into(),
+                title: None,
+                model_selection: from_json(json!({
+                    "provider": "antigravity",
+                    "model": "gemini-4-neon",
+                    "instanceId": "antigravity"
+                }))
+                .unwrap(),
+                runtime_policy: from_json(json!({
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default"
+                }))
+                .unwrap(),
+                existing_provider_thread: None,
+            })
+            .await
+            .expect("ensure_thread");
+
+        let fixture = antigravity_turn_with_thinking_level();
+        let mut raw = fixture["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["method"] == "startTurn")
+            .unwrap()["input"]
+            .clone();
+        raw["providerThread"] = conn_contract::to_json(&provider_thread);
+        raw["message"]["text"] = json!("initial");
+        raw["message"]["attachments"] = json!([]);
+        raw["modelSelection"] = json!({
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "instanceId": "antigravity"
+        });
+        session
+            .start_turn(crate::testing::turn_input(&raw))
+            .await
+            .expect("start_turn");
+        let p1: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+        tokio::task::yield_now().await;
+        let turn_id = crate::lock(&events)
+            .iter()
+            .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+            .expect("turn_id");
+
+        events_tx
+            .send(ProcEvent::Line(Line::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "thinking"}
+                        }
+                    }
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+        session.drain().await;
+
+        if grace_mode {
+            let s_session = session.clone();
+            let s_input = conn_provider::SteerInput {
+                thread_id: "thread-drop-int".into(),
+                run_id: "run-1".into(),
+                provider_thread: provider_thread.clone(),
+                provider_turn_id: turn_id.clone().into(),
+                message: conn_provider::TurnMessage {
+                    created_by: conn_contract::OrchestrationV2Actor::User,
+                    creation_source: conn_contract::OrchestrationV2CreationSource::Web,
+                    scheduled_task_id: None,
+                    sender_thread_id: None,
+                    message_id: "s1".into(),
+                    text: "steer".into(),
+                    attachments: Vec::new(),
+                },
+                model_selection: None,
+                app_context: Vec::new(),
+            };
+            let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+            let p2: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}})
+                        .to_string(),
+                )))
+                .await
+                .unwrap();
+            assert!(s_task.await.unwrap().is_ok());
+            session.drain().await;
+        }
+
+        events_tx
+            .send(ProcEvent::Line(Line::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": "perm-drop-1",
+                            "title": "Run shell command",
+                            "kind": "execute",
+                            "status": "pending"
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            if crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Fill the 1-slot writer, spawn `interrupt_turn`, then ABORT the caller's future!
+        writer_clone.send("blocker".to_owned()).await.unwrap();
+        let int_session = session.clone();
+        let int_task = tokio::spawn(async move {
+            int_session
+                .interrupt_turn(conn_provider::InterruptInput {
+                    provider_thread,
+                    provider_turn_id: turn_id.into(),
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!int_task.is_finished());
+        int_task.abort();
+        let _ = int_task.await;
+
+        // While the writer is still stalled, a concurrent update (non-grace) or late superseded
+        // reply (grace) must NOT prematurely publish cancellation events even though the caller
+        // dropped its `interrupt_turn` future!
+        if grace_mode {
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}})
+                        .to_string(),
+                )))
+                .await
+                .unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        } else {
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "session_info_update",
+                                "title": "after-caller-drop"
+                            }
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                if crate::lock(&events)
+                    .iter()
+                    .any(|e| e.to_string().contains("after-caller-drop"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        assert!(
+            crate::lock(&events)
+                .iter()
+                .all(|e| e["runtimeRequest"]["status"] != "cancelled"),
+            "dropping interrupt_turn caller must not release SendingGuard or emit cancellations before session/cancel: grace_mode={grace_mode}"
+        );
+
+        // Unblock the writer: the detached owner task still writes BOTH wire frames and completes
+        // settlement cleanly!
+        assert_eq!(stdin_rx.recv().await.as_deref(), Some("blocker"));
+        let reply: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(reply["id"], 999);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+        let cancel: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(cancel["method"], "session/cancel");
+
+        if !grace_mode {
+            for _ in 0..16 {
+                if crate::lock(&events)
+                    .iter()
+                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "cancelled"}})
+                        .to_string(),
+                )))
+                .await
+                .unwrap();
+        }
+        for _ in 0..32 {
+            if !session.has_turn().await
+                && crate::lock(&events)
+                    .iter()
+                    .any(|e| e["type"] == "turn.terminal")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !session.has_turn().await,
+            "detached cancel owner must settle turn even after caller dropped future (grace_mode={grace_mode})"
+        );
+        let final_events = crate::lock(&events).clone();
+        let terminal_idx = final_events
+            .iter()
+            .position(|e| e["type"] == "turn.terminal")
+            .expect("expected turn.terminal");
+        assert_eq!(final_events[terminal_idx]["status"], "interrupted");
+        let cancelled_rr = final_events
+            .iter()
+            .position(|e| {
+                e["type"] == "runtime_request.updated"
+                    && e["runtimeRequest"]["status"] == "cancelled"
+            })
+            .expect("cancelled runtime_request");
+        assert!(cancelled_rr < terminal_idx);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enqueue() {
+    use conn_provider_support::lines::Line;
+    use conn_provider_support::process::{ProcEvent, StdinWrite, StdinWriter};
+
+    for grace_mode in [true, false] {
+        // Direct `StdinWrite` channel so the test controls exactly when `write_all + flush` acks!
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinWrite>(64);
+        let (events_tx, events_rx) = mpsc::channel::<ProcEvent>(64);
+        let session_id = "agy-flush-ack-cancel".to_owned();
+        let sid_handshake = session_id.clone();
+        let events_handshake = events_tx.clone();
+
+        let handshake = tokio::spawn(async move {
+            let mut initialized = false;
+            let mut created = false;
+            while !(initialized && created) {
+                let Some(StdinWrite { line, flushed }) = stdin_rx.recv().await else {
+                    break;
+                };
+                if let Some(ack) = flushed {
+                    let _ = ack.send(true);
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if !initialized && frame["method"] == "initialize" {
+                    initialized = true;
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.20"},
+                            "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}}
+                        }
+                    });
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                } else if frame["method"] == "authenticate" {
+                    let reply = json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}});
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                } else if !created && frame["method"] == "session/new" {
+                    created = true;
+                    let reply = json!({
+                        "jsonrpc": "2.0", "id": frame["id"],
+                        "result": {
+                            "sessionId": sid_handshake,
+                            "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]},
+                            "configOptions": [{
+                                "id": "model", "name": "Model", "category": "model", "type": "select",
+                                "currentValue": "gemini-4-neon",
+                                "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                            }]
+                        }
+                    });
+                    let _ = events_handshake
+                        .send(ProcEvent::Line(Line::Text(reply.to_string())))
+                        .await;
+                }
+            }
+            stdin_rx
+        });
+
+        let spawned = Arc::new(Mutex::new(Some((
+            StdinWriter::from_channel(stdin_tx),
+            events_rx,
+        ))));
+        let spawner: session::Spawner = Arc::new(move || {
+            let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
+            Ok(session::Spawned {
+                writer,
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let config = Config {
+            flush_interval: None,
+            finalize_debounce: session::FINALIZE_DEBOUNCE,
+            #[cfg(feature = "fixture-replay")]
+            deferred_finalize_gate: None,
+            flavor: &crate::antigravity::ANTIGRAVITY,
+            instance_id: "antigravity".into(),
+            provider_session_id: "s-flush-ack".into(),
+            cwd: "/workspace".into(),
+            policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+            runtime_mode: "full-access".into(),
+            effort: None,
+            model: "gemini-4-neon".into(),
+            mcp_servers: Vec::new(),
+            client_version: "0.0.0".into(),
+            self_command: "/conn-server".into(),
+            attachments_dir: None,
+            auth_method: None,
+            profile: None,
+            skill_cli: None,
+            default_model: None,
+            observer: None,
+            tool_results: None,
+        };
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                crate::lock(&sink).push(serde_json::to_value(&event).unwrap());
+            }
+        });
+        let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
+            .await
+            .expect("open session");
+        let session = Arc::new(session);
+        let mut stdin_rx = handshake.await.unwrap();
+        let provider_thread = session
+            .ensure_thread(EnsureThreadInput {
+                thread_id: "thread-flush-ack".into(),
+                title: None,
+                model_selection: from_json(json!({
+                    "provider": "antigravity",
+                    "model": "gemini-4-neon",
+                    "instanceId": "antigravity"
+                }))
+                .unwrap(),
+                runtime_policy: from_json(json!({
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default"
+                }))
+                .unwrap(),
+                existing_provider_thread: None,
+            })
+            .await
+            .expect("ensure_thread");
+
+        let fixture = antigravity_turn_with_thinking_level();
+        let mut raw = fixture["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["method"] == "startTurn")
+            .unwrap()["input"]
+            .clone();
+        raw["providerThread"] = conn_contract::to_json(&provider_thread);
+        raw["message"]["text"] = json!("initial");
+        raw["message"]["attachments"] = json!([]);
+        raw["modelSelection"] = json!({
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "instanceId": "antigravity"
+        });
+        session
+            .start_turn(crate::testing::turn_input(&raw))
+            .await
+            .expect("start_turn");
+        let p1_write = stdin_rx.recv().await.unwrap();
+        if let Some(ack) = p1_write.flushed {
+            let _ = ack.send(true);
+        }
+        let p1: Value = serde_json::from_str(&p1_write.line).unwrap();
+        tokio::task::yield_now().await;
+        let turn_id = crate::lock(&events)
+            .iter()
+            .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+            .expect("turn_id");
+
+        events_tx
+            .send(ProcEvent::Line(Line::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "thinking"}
+                        }
+                    }
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+        session.drain().await;
+
+        if grace_mode {
+            let s_session = session.clone();
+            let s_input = conn_provider::SteerInput {
+                thread_id: "thread-flush-ack".into(),
+                run_id: "run-1".into(),
+                provider_thread: provider_thread.clone(),
+                provider_turn_id: turn_id.clone().into(),
+                message: conn_provider::TurnMessage {
+                    created_by: conn_contract::OrchestrationV2Actor::User,
+                    creation_source: conn_contract::OrchestrationV2CreationSource::Web,
+                    scheduled_task_id: None,
+                    sender_thread_id: None,
+                    message_id: "s1".into(),
+                    text: "steer".into(),
+                    attachments: Vec::new(),
+                },
+                model_selection: None,
+                app_context: Vec::new(),
+            };
+            let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+            let p2_write = stdin_rx.recv().await.unwrap();
+            if let Some(ack) = p2_write.flushed {
+                let _ = ack.send(true);
+            }
+            let p2: Value = serde_json::from_str(&p2_write.line).unwrap();
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}})
+                        .to_string(),
+                )))
+                .await
+                .unwrap();
+            assert!(s_task.await.unwrap().is_ok());
+            session.drain().await;
+        }
+
+        events_tx
+            .send(ProcEvent::Line(Line::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": session_id,
+                        "toolCall": {
+                            "toolCallId": "perm-flush-1",
+                            "title": "Run shell command",
+                            "kind": "execute",
+                            "status": "pending"
+                        },
+                        "options": [
+                            {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }
+                })
+                .to_string(),
+            )))
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            if crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let int_session = session.clone();
+        let int_task = tokio::spawn(async move {
+            int_session
+                .interrupt_turn(conn_provider::InterruptInput {
+                    provider_thread,
+                    provider_turn_id: turn_id.into(),
+                })
+                .await
+        });
+
+        // Receive permission-cancel reply and ack its flush -> `session/cancel` is sent next.
+        let reply_write = stdin_rx.recv().await.unwrap();
+        let reply_frame: Value = serde_json::from_str(&reply_write.line).unwrap();
+        assert_eq!(reply_frame["id"], 999);
+        let reply_ack = reply_write
+            .flushed
+            .expect("permission-cancel reply must request flush ack");
+        reply_ack.send(true).unwrap();
+
+        // Receive `session/cancel` from the writer channel, but DO NOT ack its flush yet!
+        let cancel_write = stdin_rx.recv().await.unwrap();
+        let cancel_frame: Value = serde_json::from_str(&cancel_write.line).unwrap();
+        assert_eq!(cancel_frame["method"], "session/cancel");
+        let cancel_ack = cancel_write
+            .flushed
+            .expect("session/cancel must request flush ack");
+
+        // Even though `session/cancel` has already been enqueued and dequeued from the writer
+        // channel, `write_all + flush` has NOT completed yet, so cancellation events MUST NOT be
+        // published yet!
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            crate::lock(&events)
+                .iter()
+                .all(|e| e["runtimeRequest"]["status"] != "cancelled"),
+            "cancellation events must wait for session/cancel stdin flush ack (grace_mode={grace_mode})"
+        );
+        assert!(
+            crate::lock(&events)
+                .iter()
+                .all(|e| e["type"] != "turn.terminal"),
+            "turn.terminal must wait for session/cancel stdin flush ack (grace_mode={grace_mode})"
+        );
+
+        // Now resolve the flush ack (simulating `stdin.write_all + flush` completing).
+        cancel_ack.send(true).unwrap();
+        if !grace_mode {
+            for _ in 0..16 {
+                if crate::lock(&events)
+                    .iter()
+                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                crate::lock(&events)
+                    .iter()
+                    .any(|e| e["runtimeRequest"]["status"] == "cancelled"),
+                "cancellation events must publish immediately once session/cancel flush acks"
+            );
+            events_tx
+                .send(ProcEvent::Line(Line::Text(
+                    json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "cancelled"}})
+                        .to_string(),
+                )))
+                .await
+                .unwrap();
+        }
+        int_task.await.unwrap().expect("interrupt_turn");
+        tokio::task::yield_now().await;
+
+        let final_events = crate::lock(&events).clone();
+        let terminal_idx = final_events
+            .iter()
+            .position(|e| e["type"] == "turn.terminal")
+            .expect("expected turn.terminal");
+        assert_eq!(final_events[terminal_idx]["status"], "interrupted");
+        let cancelled_rr = final_events
+            .iter()
+            .position(|e| {
+                e["type"] == "runtime_request.updated"
+                    && e["runtimeRequest"]["status"] == "cancelled"
+            })
+            .expect("cancelled runtime_request");
+        assert!(cancelled_rr < terminal_idx);
     }
 }

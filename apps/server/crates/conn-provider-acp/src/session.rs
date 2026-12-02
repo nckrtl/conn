@@ -14,9 +14,9 @@ use conn_provider::{
     ProviderResult, ResumeThreadInput, RuntimeRequestResponse, Session, TurnInput,
 };
 use conn_provider_support::ids::{Env, SystemEnv};
-use conn_provider_support::process::ProcEvent;
+use conn_provider_support::process::{ProcEvent, StdinWriter};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::connection::{CallError, Connection, Incoming};
 use crate::flavor::{Completion, Flavor, ModelSwitch, StopStyle};
@@ -50,7 +50,7 @@ const ECHO_SEPARATORS: [&str; 3] = ["", "\n", "\n\n"];
 
 /// A started agent: its stdin, its stdout events, and what stops it.
 pub(crate) struct Spawned {
-    pub writer: mpsc::Sender<String>,
+    pub writer: StdinWriter,
     pub events: mpsc::Receiver<ProcEvent>,
     /// Ends the agent. `Kill` at session close, `Terminate` for Stop's hard restart.
     pub stop: Box<dyn FnOnce(StopKind) -> BoxFuture<'static, ()> + Send>,
@@ -300,8 +300,8 @@ struct State<E: Env> {
     )>,
     /// What each in-flight prompt request delivers once that request succeeds, keyed by request id.
     deliveries: Vec<(i64, Delivery)>,
-    flush_armed: bool,
-    subagent_flush_armed: bool,
+    flush_timer: Option<tokio::task::JoinHandle<()>>,
+    subagent_flush_timer: Option<tokio::task::JoinHandle<()>>,
     restart_required: bool,
     closed: bool,
     runtime_mode: String,
@@ -1099,7 +1099,7 @@ impl AcpSession {
                 let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 let requests = std::mem::take(&mut state.detached_requests);
                 drop(state);
-                inner.drain_events().await;
+                inner.drain_events(false).await;
                 for (id, params) in requests {
                     handle_permission(inner, generation, id, &params).await;
                 }
@@ -1280,7 +1280,7 @@ impl AcpSession {
             }
             inner.arm_inactivity(&mut state);
         }
-        inner.drain_events().await;
+        inner.drain_events(false).await;
         Ok(())
     }
 
@@ -1369,8 +1369,8 @@ impl AcpSession {
                 activation_epoch: 0,
                 replay_activity: None,
                 deliveries: Vec::new(),
-                flush_armed: false,
-                subagent_flush_armed: false,
+                flush_timer: None,
+                subagent_flush_timer: None,
                 restart_required: false,
                 closed: false,
                 runtime_mode,
@@ -1653,7 +1653,7 @@ impl Inner {
                 self.root_update(&mut state, params);
             }
         }
-        self.drain_events().await;
+        self.drain_events(false).await;
         step(conn_provider::CheckStep::Verifying);
         let model = self.config.model.clone();
         let effort = self.config.effort.clone();
@@ -1867,7 +1867,7 @@ impl Inner {
         }
         state.active_model = None;
         drop(state);
-        self.drain_events().await;
+        self.drain_events(false).await;
         Ok(uncached)
     }
 
@@ -1945,7 +1945,7 @@ impl Inner {
                 let _ = self.queue_outs(&mut state, outs, true);
             }
         }
-        self.drain_events().await;
+        self.drain_events(false).await;
         if let Some(accepted) = steer.as_mut().and_then(|s| s.accepted.take()) {
             let _ = accepted.send(Err(protocol_error(detail)));
         }
@@ -2678,65 +2678,87 @@ impl Inner {
         let Some(interval) = self.config.flush_interval else {
             return replies;
         };
-        if arm_subagent && !state.subagent_flush_armed {
-            state.subagent_flush_armed = true;
+        if arm_subagent && state.subagent_flush_timer.is_none() && !state.closed {
             let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
+            state.subagent_flush_timer = Some(tokio::spawn(async move {
                 tokio::time::sleep(SUBAGENT_FLUSH_INTERVAL).await;
                 let Some(inner) = weak.upgrade() else { return };
                 {
                     let mut state = inner.state.lock().await;
-                    state.subagent_flush_armed = false;
+                    state.subagent_flush_timer = None;
+                    if state.closed {
+                        return;
+                    }
                     let outs = state.mapper.flush_subagent_text();
                     let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
-                inner.drain_events().await;
-            });
+                inner.drain_events(false).await;
+            }));
         }
-        if arm && !state.flush_armed {
-            state.flush_armed = true;
+        if arm && state.flush_timer.is_none() && !state.closed {
             let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
+            state.flush_timer = Some(tokio::spawn(async move {
                 tokio::time::sleep(interval).await;
                 let Some(inner) = weak.upgrade() else { return };
                 {
                     let mut state = inner.state.lock().await;
-                    state.flush_armed = false;
+                    state.flush_timer = None;
+                    if state.closed {
+                        return;
+                    }
                     // A flush emits text only; it schedules nothing.
                     let outs = state.mapper.flush_text();
                     let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
-                inner.drain_events().await;
-            });
+                inner.drain_events(false).await;
+            }));
         }
         replies
     }
 
     /// Drains `state.pending_events` into `state.events` in strict FIFO order without ever
-    /// holding `state` across `events.send(event).await`.
+    /// holding `state` across `tx.reserve().await`.
+    ///
+    /// Cancel-safe: an event is popped from `state.pending_events` only *after* a channel permit
+    /// has been reserved, and `permit.send(event)` is synchronous, so aborting/dropping a caller
+    /// mid-drain can never lose an event.
+    ///
+    /// When `clear_sender_when_empty` is `true` (used by `close()`), `state.events` is cleared
+    /// atomically in the same `state` critical section that observes `pending_events.is_empty()`.
+    ///
     /// Strict one-way lock order: ALWAYS `event_drain_lock -> state`.
-    async fn drain_events(&self) {
+    async fn drain_events(&self, clear_sender_when_empty: bool) {
         let _drain_guard = self.event_drain_lock.lock().await;
         loop {
-            let next = {
+            let tx = {
                 let mut state = self.state.lock().await;
-                match (state.events.clone(), state.pending_events.pop_front()) {
-                    (Some(tx), Some(event)) => Some((tx, event)),
-                    (None, _) => {
-                        state.pending_events.clear();
-                        None
+                if state.pending_events.is_empty() {
+                    if clear_sender_when_empty {
+                        state.events = None;
                     }
-                    (_, None) => None,
+                    return;
+                }
+                match state.events.clone() {
+                    Some(tx) => tx,
+                    None => {
+                        state.pending_events.clear();
+                        return;
+                    }
                 }
             };
-            let Some((tx, event)) = next else {
-                return;
-            };
-            if tx.send(event).await.is_err() {
+            let Ok(permit) = tx.reserve().await else {
                 let mut state = self.state.lock().await;
                 state.events = None;
                 state.pending_events.clear();
                 return;
+            };
+            let mut state = self.state.lock().await;
+            if state.events.is_none() {
+                state.pending_events.clear();
+                return;
+            }
+            if let Some(event) = state.pending_events.pop_front() {
+                permit.send(event);
             }
         }
     }
@@ -2758,7 +2780,7 @@ impl Inner {
                 connection.reply(&id, result).await;
             }
         }
-        self.drain_events().await;
+        self.drain_events(false).await;
     }
 
     /// Runs a mapper timer; when it fires, the mapper decides under the state lock.
@@ -2886,7 +2908,7 @@ impl Inner {
                 if let Some(stopper) = stopper {
                     stopper.stop(StopKind::Kill).await;
                 }
-                inner.drain_events().await;
+                inner.drain_events(false).await;
                 return;
             }
         }));
@@ -3096,7 +3118,7 @@ impl Inner {
                     }
                 };
                 if should_drain {
-                    inner.drain_events().await;
+                    inner.drain_events(false).await;
                 }
             });
             state.pending_superseded_settle = Some(PendingSupersededSettle {
@@ -3110,7 +3132,7 @@ impl Inner {
         }
         self.finish_settled_turn_queued(&mut state, generation, outcome, Vec::new(), false);
         drop(state);
-        self.drain_events().await;
+        self.drain_events(false).await;
     }
 
     fn flush_pending_superseded_settle_queued(
@@ -3191,7 +3213,7 @@ impl Inner {
                         (!state.mapper.has_turn(), true)
                     };
                     if should_drain {
-                        inner.drain_events().await;
+                        inner.drain_events(false).await;
                     }
                     if finished {
                         return;
@@ -3234,18 +3256,22 @@ impl Inner {
     }
 }
 
-struct SendingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+struct OwnedSendingGuard(Arc<Inner>);
 
-impl<'a> SendingGuard<'a> {
-    fn acquire(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
-        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(counter)
+impl OwnedSendingGuard {
+    fn acquire(inner: Arc<Inner>) -> Self {
+        inner
+            .interrupt_sending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(inner)
     }
 }
 
-impl Drop for SendingGuard<'_> {
+impl Drop for OwnedSendingGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.0
+            .interrupt_sending
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3467,7 +3493,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         };
                         drop(state);
                         if should_drain {
-                            inner.drain_events().await;
+                            inner.drain_events(false).await;
                         }
                         continue;
                     } else {
@@ -3590,7 +3616,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                 if let Some(stopper) = stopper {
                     stopper.stop(kind).await;
                 }
-                inner.drain_events().await;
+                inner.drain_events(false).await;
                 return;
             }
         }
@@ -3864,7 +3890,7 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
         }
         inner.root_update(&mut state, params);
         drop(state);
-        inner.drain_events().await;
+        inner.drain_events(false).await;
         return;
     }
     if let Some(hooks) = inner.config.flavor.background
@@ -4692,23 +4718,31 @@ impl Session for AcpSession {
                     state.clear_prompt_settlement();
                     state.generation += 1;
                     let runtime = state.runtime.take();
-                    drop(state);
-                    if let Some(runtime) = runtime {
-                        for (id, result) in cancel_replies {
-                            if !runtime.connection.reply(&id, result).await {
-                                break;
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let inner_owned = inner.clone();
+                    tokio::spawn(async move {
+                        if let Some(runtime) = runtime {
+                            for (id, result) in cancel_replies {
+                                if !runtime.connection.reply_flushed(&id, result).await {
+                                    break;
+                                }
                             }
+                            runtime.stopper.stop(StopKind::Terminate).await;
                         }
-                        runtime.stopper.stop(StopKind::Terminate).await;
-                    }
-                    inner.drain_events().await;
-                    Ok(())
+                        inner_owned.drain_events(false).await;
+                        let _ = done_tx.send(Ok(()));
+                    });
+                    drop(state);
+                    done_rx.await.unwrap_or(Ok(()))
                 }
                 StopStyle::Cancel => {
                     // Stop the grace timer, mark the hold as cancelling, and stash any non-wire
                     // cancellation events without awaiting event delivery while holding `state`:
                     // a full bounded provider-event channel must not block wire cancels
                     // (permission-cancel replies / `session/cancel`) or starve `close()` / EOF.
+                    // The wire-write + settlement tail runs in a spawned owner task so dropping
+                    // the caller's `interrupt_turn` future never strands `cancelling = true` or
+                    // drops `OwnedSendingGuard` before `session/cancel` flushes to child stdin.
                     let (grace_generation, sending_guard) =
                         if let Some(pending) = state.pending_superseded_settle.as_mut() {
                             if let Some(timer) = pending.timer.take() {
@@ -4720,7 +4754,7 @@ impl Session for AcpSession {
                             (Some(pending.generation), None)
                         } else {
                             state.pending_interrupt_outs.extend(non_reply_outs);
-                            (None, Some(SendingGuard::acquire(&inner.interrupt_sending)))
+                            (None, Some(OwnedSendingGuard::acquire(inner.clone())))
                         };
                     inner.pending_background.store(
                         state.mapper.pending_background_work(),
@@ -4728,72 +4762,86 @@ impl Session for AcpSession {
                     );
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
-                    drop(state);
-                    let notified = if let Some(connection) = connection {
-                        let mut ok = true;
-                        for (id, result) in cancel_replies {
-                            if !connection.reply(&id, result).await {
-                                ok = false;
-                                break;
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let inner_owned = inner.clone();
+                    let turn_id = input.provider_turn_id;
+                    tokio::spawn(async move {
+                        let notified = if let Some(connection) = connection {
+                            let mut ok = true;
+                            for (id, result) in cancel_replies {
+                                if !connection.reply_flushed(&id, result).await {
+                                    ok = false;
+                                    break;
+                                }
                             }
-                        }
-                        if ok {
-                            let params = obj()
-                                .with("sessionId", session_id)
-                                .with_opt("_meta", inner.config.flavor.cancel_meta.map(|m| m()));
-                            connection.notify("session/cancel", params).await
+                            if ok {
+                                let params = obj().with("sessionId", session_id).with_opt(
+                                    "_meta",
+                                    inner_owned.config.flavor.cancel_meta.map(|m| m()),
+                                );
+                                connection.notify_flushed("session/cancel", params).await
+                            } else {
+                                false
+                            }
                         } else {
                             false
-                        }
-                    } else {
-                        false
-                    };
-                    drop(sending_guard);
-                    if let Some(generation) = grace_generation {
-                        {
-                            let mut state = inner.state.lock().await;
-                            if state.generation == generation
-                                && state.mapper.current_provider_turn_id()
-                                    == Some(input.provider_turn_id.as_str())
+                        };
+                        drop(sending_guard);
+                        if let Some(generation) = grace_generation {
                             {
-                                inner.flush_pending_superseded_settle_queued(
-                                    &mut state, false, false,
-                                );
+                                let mut state = inner_owned.state.lock().await;
+                                if state.generation == generation
+                                    && state.mapper.current_provider_turn_id()
+                                        == Some(turn_id.as_str())
+                                {
+                                    inner_owned.flush_pending_superseded_settle_queued(
+                                        &mut state, false, false,
+                                    );
+                                }
+                            }
+                            inner_owned.drain_events(false).await;
+                            let res = if notified {
+                                Ok(())
+                            } else {
+                                Err(ProviderError::SessionStopped)
+                            };
+                            let _ = done_tx.send(res);
+                            return;
+                        }
+                        {
+                            let mut state = inner_owned.state.lock().await;
+                            if inner_owned.can_flush_interrupt_outs()
+                                && !state.pending_interrupt_outs.is_empty()
+                            {
+                                let _ = inner_owned.queue_outs(&mut state, Vec::new(), true);
                             }
                         }
-                        inner.drain_events().await;
-                        return if notified {
-                            Ok(())
-                        } else {
-                            Err(ProviderError::SessionStopped)
-                        };
-                    }
-                    {
-                        let mut state = inner.state.lock().await;
-                        if inner.can_flush_interrupt_outs()
-                            && !state.pending_interrupt_outs.is_empty()
-                        {
-                            let _ = inner.queue_outs(&mut state, Vec::new(), true);
+                        inner_owned.drain_events(false).await;
+                        let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
+                        loop {
+                            if done_tx.is_closed() {
+                                return;
+                            }
+                            if !inner_owned.state.lock().await.mapper.has_turn() {
+                                let _ = done_tx.send(Ok(()));
+                                return;
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                // The agent still owns the requests. Keep a pending steer's
+                                // reply tracking and watchdog until it replies or stops.
+                                let _ = done_tx.send(Err(ProviderError::InterruptTimeout {
+                                    timeout_ms: STOP_CONFIRM_TIMEOUT
+                                        .as_millis()
+                                        .try_into()
+                                        .unwrap_or(u64::MAX),
+                                }));
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                    }
-                    inner.drain_events().await;
-                    let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
-                    loop {
-                        if !inner.state.lock().await.mapper.has_turn() {
-                            return Ok(());
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            // The agent still owns the requests. Keep a pending steer's
-                            // reply tracking and watchdog until it replies or stops.
-                            return Err(ProviderError::InterruptTimeout {
-                                timeout_ms: STOP_CONFIRM_TIMEOUT
-                                    .as_millis()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                            });
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    });
+                    drop(state);
+                    done_rx.await.unwrap_or(Err(ProviderError::SessionStopped))
                 }
             }
         })
@@ -4854,6 +4902,12 @@ impl Session for AcpSession {
                 if let Some(timer) = state.prompt_watchdog.take() {
                     timer.abort();
                 }
+                if let Some(timer) = state.flush_timer.take() {
+                    timer.abort();
+                }
+                if let Some(timer) = state.subagent_flush_timer.take() {
+                    timer.abort();
+                }
                 state.detached_requests.clear();
                 let outs = state.mapper.close_background();
                 let _ = inner.queue_outs(&mut state, outs, true);
@@ -4882,10 +4936,9 @@ impl Session for AcpSession {
             if let Some(stop) = stop {
                 stop.stop(StopKind::Kill).await;
             }
-            inner.drain_events().await;
-            let mut state = inner.state.lock().await;
-            state.events = None;
-            state.pending_events.clear();
+            // Atomically clears `state.events = None` in the same critical section that observes
+            // `pending_events.is_empty()` so no late event can be lost between drain and close.
+            inner.drain_events(true).await;
             // One agent process per session.
             Closed::RuntimeStopped
         })
@@ -4988,7 +5041,7 @@ mod spawn_tests {
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |_| Box::pin(async move { stop_flag.store(true, SeqCst) })),
             })
@@ -5044,7 +5097,7 @@ mod spawn_tests {
             }
             // Only the abort releases the spawn, so the open is aborted while it runs.
             let _ = crate::lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            let writer = process.writer();
+            let writer = process.stdin_writer();
             Ok(Spawned {
                 writer,
                 events,
@@ -5098,7 +5151,7 @@ mod spawn_tests {
                 // The first start: the agent that opens the session.
                 let (writer, events) = crate::replay_agent::spawn(script.clone());
                 return Ok(Spawned {
-                    writer,
+                    writer: writer.into(),
                     events,
                     stop: Box::new(|_| Box::pin(async {})),
                 });
@@ -5107,11 +5160,11 @@ mod spawn_tests {
                 let _ = started.send(());
             }
             let _ = crate::lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            let (writer, _) = mpsc::channel(1);
+            let (writer, _) = mpsc::channel::<String>(1);
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |_| {
                     Box::pin(async move {
@@ -5286,5 +5339,174 @@ mod echo_tests {
         }
         assert_eq!(acc, EchoAccumulator::Rejected);
         assert!(!acc.advance(&candidates, "hello"));
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use conn_provider_support::ids::FixedEnv;
+
+    fn terminal_event(turn_id: &str) -> ProviderEvent {
+        from_json(json!({
+            "type": "turn.terminal",
+            "providerThreadId": "pt-1",
+            "providerTurnId": turn_id,
+            "runOrdinal": 1,
+            "status": "interrupted",
+            "failure": null,
+            "threadDisposition": "reusable"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_events_is_cancel_safe_when_task_aborted_on_full_channel() {
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
+        let config = Config {
+            flush_interval: None,
+            finalize_debounce: FINALIZE_DEBOUNCE,
+            #[cfg(feature = "fixture-replay")]
+            deferred_finalize_gate: None,
+            flavor: &crate::antigravity::ANTIGRAVITY,
+            instance_id: "antigravity".into(),
+            provider_session_id: "s-drain".into(),
+            cwd: "/workspace".into(),
+            policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+            runtime_mode: "full-access".into(),
+            effort: None,
+            model: "gemini-4-neon".into(),
+            mcp_servers: Vec::new(),
+            client_version: "0.0.0".into(),
+            self_command: "/conn-server".into(),
+            attachments_dir: None,
+            auth_method: None,
+            profile: None,
+            skill_cli: None,
+            default_model: None,
+            observer: None,
+            tool_results: None,
+        };
+        let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
+        let mapper = Mapper::new(
+            DynEnv(Box::new(FixedEnv::default())),
+            config.flavor,
+            &config.instance_id,
+            &config.provider_session_id,
+        );
+        // Fill the 1-slot channel before draining so `tx.reserve().await` blocks immediately.
+        tx.send(terminal_event("filler")).await.unwrap();
+        let inner = Arc::new(Inner {
+            spawner,
+            activation: Mutex::new(()),
+            steer_serial: Mutex::new(()),
+            event_drain_lock: Mutex::new(()),
+            interrupt_sending: std::sync::atomic::AtomicUsize::new(0),
+            command_updates: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            settlement_gate: std::sync::Mutex::new(None),
+            pending_background: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(State {
+                mapper,
+                events: Some(tx),
+                pending_events: std::collections::VecDeque::from(vec![
+                    terminal_event("turn-1"),
+                    terminal_event("turn-2"),
+                ]),
+                runtime: None,
+                stopper: None,
+                generation: 0,
+                session_id: None,
+                initialize: Value::Null,
+                setup: Value::Null,
+                prompt_seq: 0,
+                active_prompt: None,
+                detached_requests: Vec::new(),
+                step_boundary: -1,
+                resumed_outcome: false,
+                last_progress: tokio::time::Instant::now(),
+                prompt_watchdog: None,
+                commands: None,
+                previous_mode: None,
+                prompt_request: None,
+                prompt_settling: None,
+                retry_prompt: None,
+                initial_prompt: InitialPrompt::default(),
+                pending_steer: None,
+                superseded_requests: Vec::new(),
+                incomplete_turn_usage: false,
+                pending_superseded_settle: None,
+                pending_interrupt_outs: Vec::new(),
+                queue_steers: false,
+                prompt_texts: Default::default(),
+                echo_state: EchoAccumulator::Fresh,
+                echo_message_id: None,
+                trailing_echo_blocks: Vec::new(),
+                instruction_state: None,
+                delivered_notes: None,
+                delivered_context: Default::default(),
+                delivery_seq: 0,
+                cleared_compaction_epoch: 0,
+                snapshot: Default::default(),
+                loading_snapshot: None,
+                snapshot_enabled: false,
+                snapshot_needs_load: false,
+                app_thread: None,
+                activation_epoch: 0,
+                replay_activity: None,
+                deliveries: Vec::new(),
+                flush_timer: None,
+                subagent_flush_timer: None,
+                restart_required: false,
+                closed: false,
+                runtime_mode: "full-access".into(),
+                policy: config.policy.clone(),
+                active_model: None,
+                ordered_calls: Vec::new(),
+                config_updates: 0,
+                startup_updates: Vec::new(),
+                update_steps: std::collections::HashSet::new(),
+                held_updates: None,
+            }),
+            config,
+            abandoned_run: std::sync::Mutex::new(None),
+            spawning: Mutex::new(None),
+        });
+
+        // Spawn a drain task that blocks on `tx.reserve().await`, then abort it mid-drain.
+        let drain_task = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                inner.drain_events(false).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!drain_task.is_finished());
+        drain_task.abort();
+        let _ = drain_task.await;
+
+        // Neither event may be lost when the draining task was aborted before reserving a permit.
+        assert_eq!(inner.state.lock().await.pending_events.len(), 2);
+
+        // Drain again with `clear_sender_when_empty = true` while reading `rx`.
+        let drain_final = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                inner.drain_events(true).await;
+            })
+        };
+        let mut received = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let v = serde_json::to_value(&ev).unwrap();
+            received.push(v["providerTurnId"].as_str().unwrap().to_owned());
+        }
+        drain_final.await.unwrap();
+
+        assert_eq!(received, vec!["filler", "turn-1", "turn-2"]);
+        assert!(
+            inner.state.lock().await.events.is_none(),
+            "drain_events(true) must clear state.events atomically when empty"
+        );
     }
 }

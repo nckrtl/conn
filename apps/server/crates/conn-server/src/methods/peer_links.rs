@@ -16,7 +16,7 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         let peers = list.clone();
         async move {
             peers
-                .list()
+                .list_links()
                 .await
                 .map(|links| json!({"links": links}))
                 .map_err(|e| Failure::Fail(e.to_contract()))

@@ -252,6 +252,17 @@ impl ClientCaller {
     pub fn access(&self) -> &'static str {
         self.max_runtime_mode.unwrap_or("read-only")
     }
+
+    /// Whether this caller may name its own thread in another environment
+    /// (`T3-Sender-Thread`, a launch's `delegatedFrom`): a peer link, or a native session that
+    /// may operate here, such as another environment's Orbit held session.
+    pub fn names_remote_thread(&self) -> bool {
+        self.linked
+            || self
+                .scopes
+                .as_ref()
+                .is_some_and(|scopes| scopes.iter().any(|s| s == "orchestration:operate"))
+    }
 }
 
 impl Caller {

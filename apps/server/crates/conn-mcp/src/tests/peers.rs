@@ -540,6 +540,32 @@ async fn only_a_remote_task_names_its_parent_there() {
             .is_null(),
         "an unlinked client cannot name a parent"
     );
+    // Another environment's Orbit held session is a native session that may operate: its
+    // remote task names the parent there, as a link's client does.
+    let mut held = Client::open(
+        &f.service,
+        Caller::Client(ClientCaller {
+            session_id: "held-session".into(),
+            max_runtime_mode: Some("full-access"),
+            scopes: Some(vec![
+                "orchestration:read".into(),
+                "orchestration:operate".into(),
+            ]),
+            ..ClientCaller::default()
+        }),
+    )
+    .await;
+    let task = held
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "held task", "delegatedFrom": from,
+                "modelSelection": model}),
+        )
+        .await;
+    assert_eq!(
+        delegated_from(&f, task["threadId"].as_str().unwrap()).await["threadId"],
+        "parent-there"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

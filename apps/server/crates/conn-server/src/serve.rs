@@ -427,6 +427,21 @@ pub async fn serve_with_instances(
         .await,
         "cannot start feature services",
     );
+    // Peer links reach every environment the Orbit Gateway lists for this Node. Reading the
+    // Gateway's address reads a state file: off the runtime thread.
+    let orbit = if inert {
+        None
+    } else {
+        let dir = state_dir.clone();
+        let managed = provision
+            .as_ref()
+            .map(|p| (p.gateway_url.clone(), p.ca_pem.clone()));
+        tokio::task::spawn_blocking(move || {
+            crate::orbit_link::OrbitAccess::for_server(&dir, managed)
+        })
+        .await
+        .ok()
+    };
     let mut deps = Deps {
         features,
         engine: Some(engine.clone()),
@@ -442,7 +457,9 @@ pub async fn serve_with_instances(
             &state_dir.join("secrets"),
         ))),
         // An inert copy holds the original's peer links: it must not use them.
-        peers: (!inert).then(|| crate::peers::PeerLinks::new(environment.clone(), engine.clone())),
+        peers: (!inert).then(|| {
+            crate::peers::PeerLinks::with_orbit(environment.clone(), engine.clone(), orbit)
+        }),
         provider_status: crate::methods::provider::ProviderStatus::with_notifier(status_notifier),
         laravel_app: Some(laravel_app.clone()),
         ..Deps::default()

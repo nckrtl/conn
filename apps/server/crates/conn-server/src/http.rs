@@ -668,6 +668,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another environment's Orbit held session is a native bearer session with the standard
+    /// scopes. On `/mcp` it still keeps to the `T3-Mode-Limit` its caller sends: below
+    /// full-access/default it may not change environment settings, and with no limit it may.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_native_held_session_keeps_the_mode_limit() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-http-mcp-held-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (addr, auth) = serve_on_disk(&dir).await;
+        let token = auth
+            .issue_session(auth::SessionRequest {
+                scopes: auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some("Orbit held session".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap()
+            .token;
+        let update = |limit: Option<&str>| {
+            let limit = limit.map_or(String::new(), |l| format!("\r\nt3-mode-limit: {l}"));
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream{limit}"
+            );
+            async move {
+                let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"peer","version":"1"}}}"#;
+                let (status, response_head, _) = call_full(addr, &head, init).await;
+                assert_eq!(status, 200, "{response_head}");
+                let session = response_head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("mcp-session-id:"))
+                    .unwrap()
+                    .trim()
+                    .to_owned();
+                let head = format!(
+                    "{head}\r\nmcp-session-id: {session}\r\nmcp-protocol-version: 2025-06-18"
+                );
+                let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"conn_environment_preferences_update","arguments":{"newWorktreesStartFromOrigin":true}}}"#;
+                let (status, reply) = call(addr, &head, body).await;
+                assert_eq!(status, 200, "{reply}");
+                let text: String = reply
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .map(str::trim)
+                    .collect();
+                let text = if text.is_empty() { reply } else { text };
+                serde_json::from_str::<Value>(&text).unwrap()["result"].clone()
+            }
+        };
+        let limited = update(Some("auto/default")).await;
+        assert_eq!(limited["isError"], true, "{limited}");
+        assert!(limited.to_string().contains("full-access"), "{limited}");
+        let unlimited = update(None).await;
+        assert_ne!(unlimited["isError"], true, "{unlimited}");
+        let (status, _) = call(
+            addr,
+            &format!("POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\nt3-mode-limit: everything"),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, 400, "a malformed limit is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One HTTP/1.1 request; returns the status and the body.
     async fn call(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String) {
         let (status, _, body) = call_full(addr, head, body).await;

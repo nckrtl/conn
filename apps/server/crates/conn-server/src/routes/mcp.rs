@@ -159,9 +159,14 @@ fn sender_thread(headers: &HeaderMap) -> Option<PeerSender> {
     })
 }
 
-/// Only a peer link's session names a thread there; any other caller's header is ignored.
+/// Only a peer link's session, or a native session that may operate here (another
+/// environment's Orbit held session), names a thread there; any other caller's header is
+/// ignored.
 fn sender_thread_of(client: &ClientCaller, headers: &HeaderMap) -> Option<PeerSender> {
-    client.linked.then(|| sender_thread(headers)).flatten()
+    client
+        .names_remote_thread()
+        .then(|| sender_thread(headers))
+        .flatten()
 }
 
 fn json_refusal(status: StatusCode, error: &str, message: &str) -> Response {
@@ -370,6 +375,46 @@ mod tests {
                 sender_thread_of(&client, &headers).map(|s| s.thread_id),
                 peer_link.then(|| "thread-1".to_owned()),
                 "peer_link {peer_link}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another environment's Orbit held session is a native session that may operate: it names
+    /// its sender like a peer link. A native session that may only read does not.
+    #[test]
+    fn an_operating_native_session_names_a_sender() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-server-mcp-native-sender-{}",
+            crate::auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = crate::auth::AuthStore::open(dir.join("auth.json")).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "t3-sender-thread",
+            HeaderValue::from_static("env-a/thread-1/Planner"),
+        );
+        for (scopes, names) in [
+            (vec!["orchestration:read", "orchestration:operate"], true),
+            (vec!["orchestration:read"], false),
+        ] {
+            let issued = auth
+                .issue_session(crate::auth::SessionRequest {
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    label: None,
+                    subject: None,
+                    ttl_ms: 60_000,
+                })
+                .unwrap();
+            let Ok(Some(Caller::Client(client))) = client_caller(&auth, &issued.token) else {
+                panic!("a native client")
+            };
+            assert!(!client.linked);
+            assert_eq!(
+                sender_thread_of(&client, &headers).map(|s| s.thread_id),
+                names.then(|| "thread-1".to_owned()),
+                "{scopes:?}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

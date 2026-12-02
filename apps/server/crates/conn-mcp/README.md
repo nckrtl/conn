@@ -60,7 +60,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 | ----------------- | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
 | MCP OAuth client  | A session from `/oauth/mcp/*` (another environment's peer link)                                  | Its approved access, narrowed by `T3-Mode-Limit`; a peer link is fenced below full access |
-| Outside client    | An environment bearer session (paired device, `t3 auth session issue`) with `orchestration:read` | `orchestration:operate`: any runtime mode; else read-only        |
+| Outside client    | An environment bearer session (paired device, `t3 auth session issue`, another environment's Orbit held session) with `orchestration:read` | `orchestration:operate`: any runtime mode, narrowed by `T3-Mode-Limit`, and it may name its sender thread and a launch's `delegatedFrom`; else read-only |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used
   at least once in 24 h (`touch_thread` renews); revoked per thread or provider session; at

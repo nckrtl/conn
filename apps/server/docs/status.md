@@ -18,6 +18,20 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
+Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.
+`conn_environment_links` merges `GET /environments` (5 s bound; stored links alone when the
+Gateway is silent) with `peer-links.json`. A call reads this Node's held session
+(`GET /environments/{id}/session`, following a 202 Operation), checks the address's descriptor,
+and keeps the bearer in memory only. A stored link still comes first while it works; an expired,
+silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session, never more.
+Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
+`orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
+settings turn it off. An operating native session (a held session) names its sender thread and a
+launch's `delegatedFrom`, and still keeps to `T3-Mode-Limit`. `peerLinks.list` keeps to stored
+links. Proven against a fake Gateway and loopback peers; host held sessions wait on the Orbit
+Gateway (`conn.environment_not_instance` until it serves them). Not yet proven on a lab fleet.
+
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The
 provider comparisons against the T3 server moved to the audit kit, `tools/audit.sh`, which the

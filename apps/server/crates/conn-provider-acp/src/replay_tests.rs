@@ -3309,6 +3309,90 @@ async fn antigravity_deferred_finalize_holds_for_steer_until_reply_or_timeout() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn antigravity_interrupt_timeout_preserves_pending_steer_until_cancelled_or_expired() {
+    for late_cancellation in [true, false] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("start work", Vec::new()))
+            .await
+            .expect("start_turn");
+        let original = harness.next_outbound().await;
+        harness.emit_user_echo("start work").await;
+        tokio::task::yield_now().await;
+        let turn_id = harness.current_provider_turn_id();
+        let session = harness.session.clone();
+        let input = harness.steer_input(&turn_id, "pending-steer", "keep going", Vec::new());
+        let receipt = tokio::spawn(async move { session.steer_turn(input).await });
+        let steer = harness.next_outbound().await;
+        assert_eq!(steer["method"], "session/prompt");
+
+        // P1 completes before Stop, leaving its reply held until P2 is acknowledged.
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": original["id"],
+                "result": {"stopReason": "end_turn"}
+            }))
+            .await;
+        tokio::task::yield_now().await;
+        assert!(harness.terminals().is_empty());
+        assert!(!receipt.is_finished());
+
+        let error = harness
+            .session
+            .interrupt_turn(InterruptInput {
+                provider_thread: harness.provider_thread.clone(),
+                provider_turn_id: turn_id.into(),
+            })
+            .await
+            .expect_err("Stop must time out while P2 has not replied");
+        assert!(matches!(
+            error,
+            conn_provider::ProviderError::InterruptTimeout { .. }
+        ));
+        assert_eq!(harness.next_outbound().await["method"], "session/cancel");
+        tokio::task::yield_now().await;
+        assert!(harness.session.has_turn().await);
+        assert!(
+            !receipt.is_finished(),
+            "Stop timeout must retain the receipt"
+        );
+        assert!(crate::lock(&harness.stops).is_empty());
+
+        if late_cancellation {
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": steer["id"],
+                    "result": {"stopReason": "cancelled"}
+                }))
+                .await;
+        } else {
+            tokio::time::advance(Duration::from_secs(15 * 60)).await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), receipt)
+            .await
+            .expect("cancellation or the watchdog must release the receipt")
+            .expect("steer task");
+        assert!(
+            result.is_err(),
+            "an unacknowledged steer cannot be accepted"
+        );
+        tokio::task::yield_now().await;
+        assert!(!harness.session.has_turn().await);
+        assert_eq!(harness.terminals().len(), 1);
+        assert_eq!(harness.terminals()[0]["status"], "interrupted");
+        if late_cancellation {
+            assert!(crate::lock(&harness.stops).is_empty());
+        } else {
+            assert_eq!(*crate::lock(&harness.stops), vec![session::StopKind::Kill]);
+        }
+        harness.session.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn antigravity_steer_timeout_survives_original_reply_and_caller_cancellation() {
     for (reply_to_original, cancel_caller) in [(false, false), (true, false), (true, true)] {
         let mut harness = MockAgyHarness::open("1.5.20").await;

@@ -4146,14 +4146,8 @@ impl Session for AcpSession {
                             return Ok(());
                         }
                         if tokio::time::Instant::now() >= deadline {
-                            let mut state = inner.state.lock().await;
-                            if state.mapper.current_provider_turn_id()
-                                == Some(input.provider_turn_id.as_str())
-                            {
-                                state.pending_steer.take();
-                                state.mapper.clear_steer_hold();
-                                state.initial_prompt.mark_ready();
-                            }
+                            // The agent still owns the requests. Keep a pending steer's
+                            // reply tracking and watchdog until it replies or stops.
                             return Err(ProviderError::InterruptTimeout {
                                 timeout_ms: STOP_CONFIRM_TIMEOUT
                                     .as_millis()

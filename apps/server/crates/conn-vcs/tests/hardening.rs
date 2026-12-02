@@ -131,6 +131,29 @@ fn raw_git(cwd: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+/// Returns `true` when the installed `git` supports config-based hooks (`hook.*`, Git 2.54+)
+/// and reports the planted `evil` hook for `reference-transaction`. Returns `false` only when
+/// `git hook list` is an unknown subcommand; panics on any other probe failure or if `evil` is
+/// missing or disabled.
+fn supports_config_hook(repo: &Path) -> bool {
+    let output = raw_git(repo, &["hook", "list", "reference-transaction"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        assert!(
+            stdout.lines().any(|line| line.trim() == "evil"),
+            "git hook list succeeded without enabled `evil` entry: stdout={stdout:?} stderr={stderr:?}"
+        );
+        return true;
+    }
+    assert!(
+        stderr.contains("unknown subcommand") && stderr.contains("list"),
+        "unexpected `git hook list` failure (status={}): stdout={stdout:?} stderr={stderr:?}",
+        output.status
+    );
+    false
+}
+
 #[tokio::test]
 async fn background_reads_run_no_program_the_repository_names() {
     let (fx, marks) = hostile("hostile-reads");
@@ -156,15 +179,24 @@ async fn background_reads_run_no_program_the_repository_names() {
     assert_eq!(marks_left(&marks), Vec::<String>::new());
 
     // The plants are live: plain git runs them.
-    let _ = raw_git(&fx.work, &["diff"]);
-    let _ = raw_git(&fx.work, &["update-ref", "refs/heads/plain", "HEAD"]);
+    let diff = raw_git(&fx.work, &["diff"]);
+    assert!(
+        diff.status.success(),
+        "plain git diff failed: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let update_ref = raw_git(&fx.work, &["update-ref", "refs/heads/plain", "HEAD"]);
+    assert!(
+        update_ref.status.success(),
+        "plain git update-ref failed: {}",
+        String::from_utf8_lossy(&update_ref.stderr)
+    );
     let ran = marks_left(&marks);
-    for name in [
-        "clean",
-        "config-hook",
-        "diff-command",
-        "hook-reference-transaction",
-    ] {
+    let mut expected = vec!["clean", "diff-command", "hook-reference-transaction"];
+    if supports_config_hook(&fx.work) {
+        expected.push("config-hook");
+    }
+    for name in expected {
         assert!(ran.iter().any(|m| m == name), "{name} did not run: {ran:?}");
     }
 }

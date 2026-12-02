@@ -1,12 +1,11 @@
 //! Integration test spawning `conn-database-helper` over stdio against a temp SQLite database.
 #![cfg(feature = "runner")]
 
-use std::process::Command;
-
 use conn_database::api::{
     CallOptions, describe_database_table, list_database_tables, run_read_only_query,
 };
 use conn_database::{DatabaseConnection, DatabaseDriver, DatabaseHelperClient};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 #[tokio::test]
 #[expect(
@@ -17,14 +16,21 @@ async fn helper_binary_executes_sqlite_queries_over_stdio() -> Result<(), Box<dy
 {
     let dir = tempfile::tempdir()?;
     let db_path = dir.path().join("test.sqlite");
-    let status = Command::new("sqlite3")
-        .arg(&db_path)
-        .arg(
-            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\
-             INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta');",
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true),
         )
-        .status()?;
-    assert!(status.success(), "sqlite3 created test database");
+        .await?;
+    sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
 
     let helper_bin = env!("CARGO_BIN_EXE_conn-database-helper");
     let client = DatabaseHelperClient::with_binary(helper_bin);

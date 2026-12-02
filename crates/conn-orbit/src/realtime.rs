@@ -371,13 +371,20 @@ fn profile_nats_connect_options(
     lost: watch::Sender<bool>,
     key: &ProfileEventKey,
 ) -> async_nats::ConnectOptions {
+    profile_nats_policy(lost, key).tls_client_config(tls)
+}
+
+fn profile_nats_policy(
+    lost: watch::Sender<bool>,
+    key: &ProfileEventKey,
+) -> async_nats::ConnectOptions {
     let user = format!("conn-profile:{key}");
     let options = async_nats::ConnectOptions::with_auth_callback(move |_| {
         let mut auth = async_nats::Auth::new();
         auth.username = Some(user.clone());
         std::future::ready(Ok::<_, async_nats::AuthError>(auth))
     });
-    apply_nats_policy(options, lost).tls_client_config(tls)
+    apply_nats_policy(options, lost)
 }
 
 /// Connects to Orbit NATS with the platform TLS verifier and `user = "conn-profile:<key>"`
@@ -732,6 +739,7 @@ struct Follow {
     profile_nats: Option<ProfileNatsFeed>,
     profile_nats_key: Option<ProfileEventKey>,
     profile_nats_open: bool,
+    profile_nats_recovering: bool,
     socket: Option<Socket>,
     socket_id: Option<String>,
     desired_profile_channel: Option<String>,
@@ -882,6 +890,7 @@ impl Follow {
     /// [`OrbitRealtimeEvent::ProfileChanged`] so the owning client refreshes `GET /api/v1/conn/me`
     /// (renewing an expired key) and pulls missed profile settings.
     fn profile_nats_failed(&mut self) {
+        self.profile_nats_recovering = true;
         self.drop_profile_nats();
         if self.nats_mode && self.desired_profile_event_key().is_some() {
             self.retry_profile_later();
@@ -896,6 +905,9 @@ impl Follow {
                 self.profile_nats_open = true;
                 self.profile_backoff = self.timing.profile_retry_min;
                 self.profile_retry_at = None;
+                if std::mem::take(&mut self.profile_nats_recovering) {
+                    self.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
+                }
             }
             ProfileNatsItem::Notice(_notice) => {
                 self.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
@@ -906,6 +918,9 @@ impl Follow {
     async fn sync_profile_subscription(&mut self) {
         if self.nats_mode {
             let desired = self.desired_profile_event_key();
+            if desired.is_none() {
+                self.profile_nats_recovering = false;
+            }
             if self.profile_nats_key == desired
                 && (desired.is_none() || self.profile_nats.is_some())
             {
@@ -1030,10 +1045,14 @@ impl Follow {
         match nats {
             Ok(Some(url)) => {
                 // Never keep a Reverb socket open in NATS mode.
-                self.drop_socket();
+                if self.socket.is_some() {
+                    self.drop_socket();
+                }
                 if self.nats_url.as_ref() != Some(&url) {
                     self.nats_url = Some(url.clone());
                     self.drop_profile_nats();
+                    self.profile_retry_at = None;
+                    self.profile_backoff = self.timing.profile_retry_min;
                 }
                 if root_realtime && !self.live && self.nats.is_none() {
                     self.nats = Some(NatsFeed::spawn(&self.nats_opener, url));
@@ -1229,6 +1248,7 @@ async fn run(
         profile_nats: None,
         profile_nats_key: None,
         profile_nats_open: false,
+        profile_nats_recovering: false,
         socket: None,
         socket_id: None,
         desired_profile_channel: initial_profile_channel,
@@ -1267,6 +1287,7 @@ async fn run(
             changed = profile_channel_rx.changed() => {
                 if changed.is_ok() {
                     follow.desired_profile_channel = profile_channel_rx.borrow().clone();
+                    follow.profile_nats_recovering = false;
                     // A new key starts a fresh backoff.
                     follow.profile_backoff = follow.timing.profile_retry_min;
                     follow.profile_retry_at = None;
@@ -2423,8 +2444,60 @@ mod tests {
         drop(follower);
     }
 
-    /// When the `PROFILE_NOTICES` NATS feed fails, the follower backs off, emits
-    /// `ProfileChanged` so the client refreshes `/me` + settings, and reconnects after backoff.
+    /// Rediscovery during an outage preserves profile backoff unless the endpoint changes.
+    #[tokio::test]
+    async fn unchanged_nats_rediscovery_preserves_profile_backoff() {
+        let (address, _frames, _control) = reverb_server().await;
+        let transport = nats_transport(address, json!("wss://10.44.0.1:4223"));
+        // Collection-only discovery keeps periodic rediscovery active without an EVENTS feed.
+        transport.fail_root_realtime.store(true, Ordering::SeqCst);
+        let nats = ScriptedNats::default();
+        let profile_nats = ScriptedProfileNats::default();
+        profile_nats.refuse_next();
+        let _recovered_tx = profile_nats.feed();
+        let retry = Duration::from_secs(30);
+        let follower = follow_with_openers(
+            &tokio::runtime::Handle::current(),
+            OrbitTasksClient::new(transport.clone()),
+            nats.opener(),
+            profile_nats.opener(),
+            Timing {
+                profile_retry_min: retry,
+                profile_retry_max: retry,
+                ..FAST
+            },
+        );
+        let mut events = follower.subscribe_events();
+        follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_A}")));
+        profile_changed(&mut events).await;
+        let failed_at = Instant::now();
+        let calls = transport.realtime_calls.load(Ordering::SeqCst);
+        wait_until("rediscovery ticks during profile backoff", || {
+            transport.realtime_calls.load(Ordering::SeqCst) >= calls + 4
+        })
+        .await;
+        // Let the rediscovery finish and any incorrectly spawned opener run.
+        tokio::time::sleep(FAST.refresh).await;
+        assert!(failed_at.elapsed() < retry);
+        assert_eq!(
+            profile_nats.opened().len(),
+            1,
+            "unchanged discovery must not reopen the profile feed before its retry deadline"
+        );
+
+        // A genuine endpoint change must clear the old deadline and reconnect immediately.
+        transport.set_nats_url(Some(json!("wss://10.44.0.2:4223")));
+        wait_until("new endpoint opens during old backoff", || {
+            profile_nats.opened().len() == 2
+        })
+        .await;
+        assert!(failed_at.elapsed() < retry);
+        assert_eq!(profile_nats.opened()[1].0, "wss://10.44.0.2:4223/");
+        drop(follower);
+    }
+
+    /// Failure and recovery both invalidate profile settings, but initial open and key rotation
+    /// do not cause a refresh loop.
     #[tokio::test]
     async fn profile_nats_error_backs_off_and_emits_profile_changed_recovery() {
         let (address, _frames, control) = reverb_server().await;
@@ -2432,25 +2505,51 @@ mod tests {
         let nats = ScriptedNats::default();
         let _events_tx = nats.feed();
         let profile_nats = ScriptedProfileNats::default();
-        profile_nats.refuse_next();
+        let initial_tx = profile_nats.feed();
         let recovered_tx = profile_nats.feed();
+        let _rotated_tx = profile_nats.feed();
         let client = OrbitTasksClient::new(transport);
         let follower = follow_with_openers(
             &tokio::runtime::Handle::current(),
             client,
             nats.opener(),
             profile_nats.opener(),
-            FAST,
+            Timing {
+                // Keep failure and recovery in separate event batches.
+                profile_retry_min: Duration::from_secs(1),
+                profile_retry_max: Duration::from_secs(1),
+                ..FAST
+            },
         );
         let mut events = follower.subscribe_events();
         follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_A}")));
         wait_status(&follower, TasksLiveStatus::Live).await;
+        wait_until("initial profile NATS opened", || {
+            profile_nats.opened().len() == 1
+        })
+        .await;
+        assert!(
+            timeout(BATCH * 2, events.recv()).await.is_err(),
+            "initial Open must not invalidate"
+        );
 
-        // First open failed -> emits ProfileChanged recovery and retries after backoff.
+        // Failure invalidates immediately, before the retry deadline.
+        assert!(
+            initial_tx
+                .send(Err("profile NATS disconnected".into()))
+                .is_ok()
+        );
         profile_changed(&mut events).await;
+        assert_eq!(
+            profile_nats.opened().len(),
+            1,
+            "profile retry must back off"
+        );
         wait_until("profile NATS retried", || profile_nats.opened().len() == 2).await;
+        // Open itself must invalidate settings missed during the outage, without a notice.
+        profile_changed(&mut events).await;
 
-        // Recovered feed delivers live notices.
+        // Recovered feed also delivers live notices.
         let _ = recovered_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
             ProfileUpdatedNotice {
                 profile_id: 1,
@@ -2458,6 +2557,24 @@ mod tests {
             },
         ))));
         profile_changed(&mut events).await;
+
+        // Rotating after another failure cancels recovery state for the old key.
+        assert!(
+            recovered_tx
+                .send(Err("profile NATS disconnected again".into()))
+                .is_ok()
+        );
+        profile_changed(&mut events).await;
+        follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_B}")));
+        wait_until("rotated profile NATS opened", || {
+            profile_nats.opened().len() == 3
+        })
+        .await;
+        assert_eq!(profile_nats.opened()[2].1.to_string(), KEY_B);
+        assert!(
+            timeout(BATCH * 2, events.recv()).await.is_err(),
+            "key-rotation Open must not invalidate"
+        );
         assert_eq!(control.accepts.load(Ordering::SeqCst), 0);
         drop(follower);
     }
@@ -2708,7 +2825,7 @@ mod tests {
         drop(follower);
     }
 
-    /// Verifies that `with_auth_callback` (used by `profile_nats_connect_options`) emits
+    /// Verifies that the production `profile_nats_policy` emits
     /// `user = "conn-profile:<key>"` with `pass = null` (never `pass = ""`) in the NATS
     /// `CONNECT` JSON.
     #[tokio::test]
@@ -2750,16 +2867,8 @@ mod tests {
             Ok(key) => key,
             Err(err) => panic!("key: {err}"),
         };
-        let user = format!("conn-profile:{key}");
         let (lost_tx, _lost) = watch::channel(false);
-        let options = apply_nats_policy(
-            async_nats::ConnectOptions::with_auth_callback(move |_| {
-                let mut auth = async_nats::Auth::new();
-                auth.username = Some(user.clone());
-                std::future::ready(Ok::<_, async_nats::AuthError>(auth))
-            }),
-            lost_tx,
-        );
+        let options = profile_nats_policy(lost_tx, &key);
         let client = timeout(
             Duration::from_secs(5),
             options.connect(format!("nats://127.0.0.1:{port}")),

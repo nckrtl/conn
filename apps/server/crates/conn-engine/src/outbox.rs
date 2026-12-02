@@ -190,7 +190,7 @@ impl Settled {
 }
 
 fn err(e: rusqlite::Error) -> String {
-    format!("store: {e}")
+    crate::store::err(e)
 }
 
 /// `EffectOutbox.enqueue`: writes the rows in `conn`'s open transaction. The commit wakes the
@@ -447,11 +447,28 @@ impl Store {
             let mut unreadable = false;
             for (id, effect_type, payload, progress) in rows {
                 match serde_json::from_str::<Effect>(&payload) {
-                    Ok(effect) => claimed.push(Claimed {
-                        id,
-                        effect,
-                        progress: progress.and_then(|p| serde_json::from_str(&p).ok()),
-                    }),
+                    Ok(mut effect) => {
+                        // Backfill a durable, collision-free `attempt_id` onto any legacy
+                        // `provider-turn.steer` outbox row so retries never depend on SQLite
+                        // rowids (which can be reused after pruning).
+                        if let Effect::Steer { attempt_id, .. } = &mut effect
+                            && attempt_id.as_deref().is_none_or(str::is_empty)
+                        {
+                            *attempt_id = Some(crate::attention::ulid(self.now_millis()));
+                            let updated = serde_json::to_string(&effect)
+                                .map_err(|e| format!("store: an effect does not serialize: {e}"))?;
+                            conn.execute(
+                                "UPDATE effect_outbox SET payload = ?1 WHERE id = ?2",
+                                params![updated, id],
+                            )
+                            .map_err(err)?;
+                        }
+                        claimed.push(Claimed {
+                            id,
+                            effect,
+                            progress: progress.and_then(|p| serde_json::from_str(&p).ok()),
+                        });
+                    }
                     Err(e) => {
                         eprintln!("conn-engine: failing effect {id} ({effect_type}): {e}");
                         self.settle_effect(

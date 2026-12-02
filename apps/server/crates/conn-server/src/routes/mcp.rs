@@ -8,7 +8,9 @@
 //! - an environment bearer session (a paired device, `t3 auth session issue`) with
 //!   `orchestration:read`. With `orchestration:operate` it may start threads in any runtime
 //!   mode, as it already may over `/ws`; without, it is read-only. The T3 server takes only
-//!   MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth".
+//!   MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the Orbit
+//!   Gateway holds for another environment's Node (`auth::SUBJECT_ORBIT_HELD`) is one too, and
+//!   like a peer link it names its sender thread and waits while Linked environments is off.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -159,9 +161,13 @@ fn sender_thread(headers: &HeaderMap) -> Option<PeerSender> {
     })
 }
 
-/// Only a peer link's session names a thread there; any other caller's header is ignored.
+/// Only a peer link's session, or another environment's Orbit held session, names a thread
+/// there; any other caller's header is ignored, however broad its scopes.
 fn sender_thread_of(client: &ClientCaller, headers: &HeaderMap) -> Option<PeerSender> {
-    client.linked.then(|| sender_thread(headers)).flatten()
+    client
+        .names_remote_thread()
+        .then(|| sender_thread(headers))
+        .flatten()
 }
 
 fn json_refusal(status: StatusCode, error: &str, message: &str) -> Response {
@@ -239,8 +245,11 @@ async fn mcp(
             };
             client.narrowed = limit;
             client.sender_thread = sender_thread_of(&client, &headers);
-            // A link waits while Linked environments is off here.
-            if client.linked && state.deps.peers.as_ref().is_none_or(|p| !p.enabled()) {
+            // A link, or Orbit's held session for another environment, waits while Linked
+            // environments is off here.
+            if client.names_remote_thread()
+                && state.deps.peers.as_ref().is_none_or(|p| !p.enabled())
+            {
                 return json_refusal(
                     StatusCode::FORBIDDEN,
                     "linked_environments_off",
@@ -282,6 +291,7 @@ fn client_caller(
             narrowed: None,
             sender_thread: None,
             scopes: None,
+            orbit_held: false,
         })));
     }
     let Some(principal) = auth.authenticate_bearer(token)? else {
@@ -294,6 +304,7 @@ fn client_caller(
                 .has_scope("orchestration:operate")
                 .then_some("full-access"),
             scopes: Some(principal.scopes.clone()),
+            orbit_held: principal.subject == crate::auth::SUBJECT_ORBIT_HELD,
             ..ClientCaller::default()
         })
     }))
@@ -370,6 +381,62 @@ mod tests {
                 sender_thread_of(&client, &headers).map(|s| s.thread_id),
                 peer_link.then(|| "thread-1".to_owned()),
                 "peer_link {peer_link}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another environment's Orbit held session (its pairing minted with `orbitHeld`) names
+    /// its sender like a peer link. An ordinary device session that may operate does not.
+    #[test]
+    fn only_an_orbit_held_native_session_names_a_sender() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-server-mcp-native-sender-{}",
+            crate::auth::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = crate::auth::AuthStore::open(dir.join("auth.json")).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "t3-sender-thread",
+            HeaderValue::from_static("env-a/thread-1/Planner"),
+        );
+        let scopes: Vec<String> = ["orchestration:read", "orchestration:operate"]
+            .map(str::to_owned)
+            .to_vec();
+        let pairing = || crate::auth::PairingRequest {
+            scopes: scopes.clone(),
+            label: None,
+            ttl_ms: 60_000,
+            session_ttl_ms: None,
+        };
+        let held = auth.issue_orbit_held_pairing(pairing()).unwrap();
+        let device = auth.issue_pairing(pairing()).unwrap();
+        let cli = auth
+            .issue_session(crate::auth::SessionRequest {
+                scopes: scopes.clone(),
+                label: None,
+                subject: None,
+                ttl_ms: 60_000,
+            })
+            .unwrap()
+            .token;
+        let exchange = |code: &str| auth.exchange(code, None, Default::default()).unwrap().token;
+        for (token, names) in [
+            (exchange(&held.code), true),
+            (exchange(&device.code), false),
+            (cli, false),
+        ] {
+            let Ok(Some(Caller::Client(client))) = client_caller(&auth, &token) else {
+                panic!("a native client")
+            };
+            assert!(!client.linked);
+            assert_eq!(client.orbit_held, names);
+            assert_eq!(client.max_runtime_mode, Some("full-access"));
+            assert_eq!(
+                sender_thread_of(&client, &headers).map(|s| s.thread_id),
+                names.then(|| "thread-1".to_owned()),
+                "orbit held {names}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

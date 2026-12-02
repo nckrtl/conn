@@ -17,6 +17,7 @@ final class TasksModel {
 
     private(set) var state: State = .loading
     private(set) var now = Date()
+    private(set) var boundProfile: FfiOrbitBoundProfile?
     /// The lane survives leaving the tab, like the other lists' filters.
     var lane: FfiTaskLane = .inProgress
 
@@ -25,6 +26,12 @@ final class TasksModel {
     @ObservationIgnored private var hasList = false
     @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
+    @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private let boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)?
+
+    init(boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil) {
+        self.boundProfileLoader = boundProfileLoader
+    }
 
     private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:])
 
@@ -72,6 +79,8 @@ final class TasksModel {
         listener = nil
         clock?.cancel()
         clock = nil
+        profileRefreshTask?.cancel()
+        profileRefreshTask = nil
     }
 
     func refresh() async {
@@ -80,6 +89,34 @@ final class TasksModel {
 
     fileprivate func read() {
         Task { await load() }
+    }
+
+    /// Refreshes `/api/v1/conn/me` (applying any renewed `profile_channel` back to the active
+    /// follower in order) and pulls the bound profile's latest settings. Clears `boundProfile`
+    /// when the device is no longer bound, and preserves it on error or cancellation.
+    func refreshProfile() {
+        profileRefreshTask?.cancel()
+        profileRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadBoundProfile()
+        }
+    }
+
+    func loadBoundProfile() async {
+        do {
+            let profile: FfiOrbitBoundProfile?
+            if let loader = boundProfileLoader {
+                profile = try await loader()
+            } else {
+                guard let orbit = orbitCore() else { return }
+                profile = try await orbit.boundProfile()
+            }
+            if !Task.isCancelled {
+                self.boundProfile = profile
+            }
+        } catch {
+            // Preserve the last known bound profile on transient errors or cancellation.
+        }
     }
 
     private func load() async {
@@ -150,7 +187,11 @@ private final class TasksListener: OrbitListener, @unchecked Sendable {
 
     func onFleetChanged() {}
 
-    func onProfileChanged() {}
+    func onProfileChanged() {
+        Task { @MainActor [weak model] in
+            model?.refreshProfile()
+        }
+    }
 }
 
 // MARK: - TasksTabView (1:1 port of TasksScreen.tsx)

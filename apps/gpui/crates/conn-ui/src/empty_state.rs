@@ -116,7 +116,29 @@ fn font_for(window: &Window, mono: bool) -> Font {
     font
 }
 
+fn sanitize_single_line(text: &str) -> SharedString {
+    if !text.contains(['\n', '\r']) {
+        return SharedString::from(text.to_owned());
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                sanitized.push(' ');
+            }
+            '\n' => sanitized.push(' '),
+            _ => sanitized.push(ch),
+        }
+    }
+    SharedString::from(sanitized)
+}
+
 fn text_width(window: &Window, text: &str, size_px: f32, mono: bool) -> Pixels {
+    let text = sanitize_single_line(text);
     let run = TextRun {
         len: text.len(),
         font: font_for(window, mono),
@@ -127,12 +149,7 @@ fn text_width(window: &Window, text: &str, size_px: f32, mono: bool) -> Pixels {
     };
     window
         .text_system()
-        .shape_line(
-            SharedString::from(text.to_owned()),
-            px(size_px),
-            &[run],
-            None,
-        )
+        .shape_line(text, px(size_px), &[run], None)
         .width
 }
 
@@ -323,4 +340,23 @@ pub fn render_empty_state(window: &Window, tokens: &Tokens, state: EmptyState) -
     }
 
     block.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_single_line;
+
+    #[test]
+    fn sanitize_single_line_removes_line_breaks() {
+        assert_eq!(
+            sanitize_single_line("hello").as_ref(),
+            "hello",
+            "single-line text stays unchanged"
+        );
+        assert_eq!(
+            sanitize_single_line("a\nb\r\nc\rd").as_ref(),
+            "a b c d",
+            "LF, CRLF, and CR become spaces"
+        );
+    }
 }

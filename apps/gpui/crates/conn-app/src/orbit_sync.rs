@@ -895,7 +895,7 @@ pub(crate) async fn mint_orbit_pairing(
     client.mint_pairing(&server_id).await
 }
 
-/// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Reverb
+/// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Orbit NATS
 /// `FleetChanged` notices so waking/stopping Instances updates live without polling).
 pub(crate) async fn fetch_orbit_fleet(
     local_node_name: Option<String>,

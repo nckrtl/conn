@@ -5,7 +5,7 @@ use gpui_kit::Context;
 use super::ConnApp;
 
 impl ConnApp {
-    /// Listens to app-wide Orbit Gateway Reverb notices (`FleetChanged`, `ProfileChanged`) on
+    /// Listens to app-wide Orbit Gateway NATS notices (`FleetChanged`, `ProfileChanged`) on
     /// the shared `private-orbit` WebSocket so Nodes, Instances, and profiles refresh live.
     pub(super) fn pump_orbit_realtime(
         mut events: tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>,
@@ -66,7 +66,7 @@ impl ConnApp {
         .detach();
     }
 
-    /// Background refresh of the Orbit Nodes & Instances fleet triggered by Reverb notices.
+    /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh_orbit_panels(cx);
         let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());

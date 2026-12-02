@@ -941,15 +941,9 @@ impl ConnApp {
         tabs
     }
 
-    /// The surface a menu letter opens; `R` opens the API Client add-on where it replaces API.
+    /// The surface a menu letter opens; `R` opens the API add-on where it replaces API.
     fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
-        let tab = RightPanelTab::from_menu_shortcut(key)?;
-        if tab == RightPanelTab::Api
-            && let Some(addon) = crate::panels::api_client_addon(&self.panel_addons)
-        {
-            return Some(RightPanelTab::Addon(addon.manifest.id.clone()));
-        }
-        Some(tab)
+        resolve_menu_shortcut_tab(key, &self.panel_addons)
     }
 
     /// Handles a surface's letter while the launcher shows and nothing has the keyboard, as
@@ -1011,4 +1005,19 @@ impl ConnApp {
         }
         false
     }
+}
+
+/// Resolves a menu letter to the surface it opens; `R` opens the API add-on where it replaces API.
+#[must_use]
+pub(crate) fn resolve_menu_shortcut_tab(
+    key: &str,
+    addons: &[crate::panels::addons::PanelAddon],
+) -> Option<RightPanelTab> {
+    let tab = RightPanelTab::from_menu_shortcut(key)?;
+    if tab == RightPanelTab::Api
+        && let Some(addon) = crate::panels::api_client_addon(addons)
+    {
+        return Some(RightPanelTab::Addon(addon.manifest.id.clone()));
+    }
+    Some(tab)
 }

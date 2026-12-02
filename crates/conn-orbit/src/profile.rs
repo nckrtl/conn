@@ -98,7 +98,7 @@ pub struct OrbitNode {
     pub name: String,
     pub wireguard_ip: String,
     pub profile: Option<OrbitProfile>,
-    /// Private Reverb channel (`private-conn-profile.<key>`) for live `conn.profile.updated` notices.
+    /// Profile event channel (`private-conn-profile.<key>`) carrying the NATS `PROFILE_NOTICES` key.
     #[serde(default)]
     pub profile_channel: Option<String>,
 }

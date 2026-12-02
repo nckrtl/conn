@@ -107,6 +107,11 @@ pub const UNTIL_REVOKED: &str = "until-revoked";
 pub const SUBJECT_ONE_TIME_TOKEN: &str = "one-time-token";
 pub const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 pub const SUBJECT_DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap";
+/// Sessions the Orbit Gateway holds for another environment's Node (`orbitHeld` on
+/// `POST /api/auth/pairing-token`). Such a session acts for that environment's agents: it may
+/// name its sender thread, and it waits while Linked environments is off here, as a peer link
+/// does.
+pub const SUBJECT_ORBIT_HELD: &str = "orbit-held-session";
 /// Sessions MCP OAuth issues to outside agents and peer links (`MCP_CLIENT_SUBJECT`).
 pub const SUBJECT_MCP_CLIENT: &str = "mcp-client";
 /// Pairing links bound to one purpose (`AuthPairingLinks.ts`): only the MCP sign-in they were
@@ -833,13 +838,30 @@ impl AuthStore {
 
     /// A one-time pairing link. The caller has checked the scopes.
     pub fn issue_pairing(&self, request: PairingRequest) -> io::Result<IssuedPairingCode> {
+        self.issue_pairing_as(request, SUBJECT_ONE_TIME_TOKEN)
+    }
+
+    /// A one-time pairing link whose session the Orbit Gateway holds for another
+    /// environment's Node ([`SUBJECT_ORBIT_HELD`]). The caller has checked the scopes.
+    pub fn issue_orbit_held_pairing(
+        &self,
+        request: PairingRequest,
+    ) -> io::Result<IssuedPairingCode> {
+        self.issue_pairing_as(request, SUBJECT_ORBIT_HELD)
+    }
+
+    fn issue_pairing_as(
+        &self,
+        request: PairingRequest,
+        subject: &str,
+    ) -> io::Result<IssuedPairingCode> {
         let code = pairing_code();
         let now = now_ms();
         let link = StoredPairing {
             id: uuid_v4(),
             code_hash: hex(&hash(&code)),
             scopes: request.scopes,
-            subject: SUBJECT_ONE_TIME_TOKEN.into(),
+            subject: subject.into(),
             label: request.label,
             created_at_ms: now,
             expires_at_ms: expires_at(now, request.ttl_ms),
@@ -1456,6 +1478,20 @@ impl AuthStore {
             .sessions
             .values()
             .any(|s| s.expires_at_ms > now && s.client.label.as_deref() == Some(label)))
+    }
+
+    /// Whether `session_id` is a live session `t3-orbit-register` (or a container's
+    /// `clone-register`) issued for the Orbit Gateway: a CLI-issued session labeled
+    /// "Orbit Gateway". Only it may mint codes for Orbit held sessions ([`SUBJECT_ORBIT_HELD`]).
+    /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
+    pub fn is_orbit_gateway_session(&self, session_id: &str) -> Result<bool, AuthError> {
+        let now = now_ms();
+        let state = self.try_refresh_read()?;
+        Ok(state.session_by_id(session_id).is_some_and(|(_, s)| {
+            s.expires_at_ms > now
+                && s.subject == SUBJECT_CLI_SESSION
+                && s.client.label.as_deref() == Some(crate::thread_push::REGISTRATION_LABEL)
+        }))
     }
 
     /// Unspent, unexpired pairing links, oldest first. Purpose-bound codes are not listed

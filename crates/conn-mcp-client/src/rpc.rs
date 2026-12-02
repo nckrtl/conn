@@ -179,6 +179,8 @@ pub(crate) async fn dispatch(
         rpc.receive(message).await;
     }
     if let Some(rpc) = rpc.upgrade() {
+        // Capture the child's final diagnostic before waking the connect caller.
+        rpc.transport.settle_stderr().await;
         rpc.fail_pending();
         on_close();
     }

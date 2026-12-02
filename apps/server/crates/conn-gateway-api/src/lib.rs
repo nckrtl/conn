@@ -180,4 +180,21 @@ mod tests {
             "pairs join with &"
         );
     }
+
+    #[test]
+    fn decodes_conn_realtime_show_nats_url_string_and_null() {
+        let with_url =
+            br#"{"data":{"nats_url":"wss://10.44.0.1:4223"},"meta":{"request_id":"req-1"}}"#;
+        let decoded =
+            ops::ConnRealtimeShow::decode_success(200, with_url).expect("decode string nats_url");
+        assert_eq!(
+            decoded.data.nats_url.as_deref(),
+            Some("wss://10.44.0.1:4223")
+        );
+
+        let with_null = br#"{"data":{"nats_url":null},"meta":{"request_id":"req-2"}}"#;
+        let decoded =
+            ops::ConnRealtimeShow::decode_success(200, with_null).expect("decode null nats_url");
+        assert_eq!(decoded.data.nats_url, None);
+    }
 }

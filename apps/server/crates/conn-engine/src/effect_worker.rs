@@ -70,11 +70,40 @@ pub(crate) struct TestHooks {
     pub(crate) settled: Arc<tokio::sync::Notify>,
     /// The next rollback failure writes fail (`rollback.rs`).
     pub(crate) rollback_result_faults: u32,
+    /// The next `steer` message store read fails with a permanent error (`runner.rs`).
+    pub(crate) steer_read_fault: bool,
+    /// The next N `steer` message store reads fail with a transient SQLite `BUSY` (`runner.rs`).
+    pub(crate) steer_read_busy_faults: u32,
+    /// A steer read or fallback dispatch met a transient SQLite lock and will retry (`runner.rs`).
+    pub(crate) steer_busy: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired immediately before `wait_steer_retry` parks in `tokio::select!` (`runner.rs`).
+    pub(crate) steer_backoff_entered: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired right after `app_context` resolves, before the final gate ahead of `steer_turn`.
+    pub(crate) steer_before_turn_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    /// Fired right after the blocking `store.owns_store()` read finishes inside `steer_owns_store`,
+    /// before `verify_steer_delivery_open` resumes and rechecks `engine_dropped`/`shutdown_entered`.
+    pub(crate) steer_after_owns_read_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    /// Fired after `verify_steer_delivery_open` returns `Ok(())`, right before acquiring
+    /// `live.state` in `runner.rs::steer`.
+    pub(crate) steer_before_live_state_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    /// Fired immediately before blocking on `lock(&live.state)` in `runner.rs::steer`.
+    pub(crate) steer_entering_live_state: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The next `steer_owns_store` check fails with a permanent store error (`runner.rs`).
+    pub(crate) steer_owns_fault: bool,
 }
 
-/// The wait before settlement try `failures + 1`: 100 ms, doubling, at most 30 s (the
-/// backoff of T3's `retry`).
-fn settle_backoff(failures: u32) -> Duration {
+/// The wait before settlement or transient-lock try `failures + 1`: 100 ms, doubling, at most
+/// 30 s (the backoff of T3's `retry`).
+pub(crate) fn settle_backoff(failures: u32) -> Duration {
     let factor = 2u32.saturating_pow(failures.saturating_sub(1));
     LOCK_RETRY
         .saturating_mul(factor)

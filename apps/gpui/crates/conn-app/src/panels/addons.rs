@@ -946,20 +946,51 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
     bundled_panels_dir_for_exe(&exe)
 }
 
+/// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.
+#[must_use]
+pub(crate) fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app")
+        .then(|| contents.join("Resources").join("panels"))
+}
+
 /// [`bundled_panels_dir`] for the executable at `exe`, when that folder exists.
 #[must_use]
 pub(crate) fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
-    let dir = exe.parent()?.parent()?.join("Resources").join("panels");
-    dir.is_dir().then_some(dir)
+    bundled_panels_dir_for(exe).filter(|dir| dir.is_dir())
 }
 
 /// Adds bundled add-ons whose id no user-local, `CONN_PANELS_DIR` or Orbit profile panel already
-/// claims, so those overrides always win over what ships in the app.
+/// claims, so those overrides always win over what ships in the app — except for the privileged
+/// official `mcp-addon` panel, where the app bundle's copy always wins so a user or profile copy
+/// never shadows it.
 #[must_use]
 pub(crate) fn merge_bundled_addons(
     mut merged: Vec<PanelAddon>,
     bundled: Vec<PanelAddon>,
 ) -> Vec<PanelAddon> {
+    let privileged_ids: HashSet<String> = bundled
+        .iter()
+        .filter(|addon| addon.manifest.id == "mcp-addon")
+        .map(|addon| addon.manifest.id.clone())
+        .collect();
+    if !privileged_ids.is_empty() {
+        merged.retain(|addon| {
+            if privileged_ids.contains(&addon.manifest.id) {
+                log::warn!(
+                    "skipping panel add-on `{}`: the app bundles a privileged panel with that id",
+                    addon.manifest.id
+                );
+                false
+            } else {
+                true
+            }
+        });
+    }
     let mut seen: HashSet<String> = merged.iter().map(|a| a.manifest.id.clone()).collect();
     let before = merged.len();
     merged.extend(
@@ -967,20 +998,52 @@ pub(crate) fn merge_bundled_addons(
             .into_iter()
             .filter(|addon| seen.insert(addon.manifest.id.clone())),
     );
-    if merged.len() != before {
+    if merged.len() != before || !privileged_ids.is_empty() {
         merged.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     }
     merged
 }
 
 fn scan_bundled_addons() -> Vec<PanelAddon> {
-    let mut addons = bundled_panels_dir()
-        .map(|dir| scan_addons_in(&dir))
-        .unwrap_or_default();
+    let Some(dir) = bundled_panels_dir().and_then(|path| path.canonicalize().ok()) else {
+        return Vec::new();
+    };
+    let mut addons = scan_addons_in(&dir);
     for addon in &mut addons {
-        addon.bundled = true;
+        addon.bundled = addon.root_dir.as_deref().and_then(Path::parent) == Some(dir.as_path());
     }
     addons
+}
+
+/// [`mcp_addon_route`] for the merged `addons`, reading the disk only when no installed MCP
+/// add-on is in that list.
+pub(crate) fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
+    let installed_in_list = addons
+        .iter()
+        .any(|addon| addon.manifest.id == MCP_ADDON_ID && !addon.synced);
+    mcp_addon_route(addons, installed_in_list || mcp_package_on_disk())
+}
+
+/// Whether an MCP add-on package is installed in the user's panels folder or the app bundle,
+/// whether or not a profile panel shadows it in the merged list.
+#[must_use]
+pub(crate) fn mcp_package_on_disk() -> bool {
+    let bundled = bundled_panels_dir();
+    // Staging uses the manifest id as its directory name. A damaged shipped entry still counts.
+    if bundled
+        .as_ref()
+        .is_some_and(|dir| dir.join(MCP_ADDON_ID).symlink_metadata().is_ok())
+    {
+        return true;
+    }
+    [default_panels_dir(), bundled]
+        .into_iter()
+        .flatten()
+        .any(|dir| {
+            scan_addons_in(&dir)
+                .iter()
+                .any(|addon| addon.manifest.id == MCP_ADDON_ID)
+        })
 }
 
 /// Maps an agent's legacy `api` panel id to the API Client add-on unless a panel claims `api`.
@@ -1128,10 +1191,15 @@ pub(crate) fn load_addons_with_orbit_and_overrides(
 /// Orbit-discovered panels (plus `CONN_ORBIT_PANEL_URL`), then the app bundle's own panels.
 #[must_use]
 pub(crate) fn load_addons_with_orbit(orbit_panels: &[OrbitPanelDescriptor]) -> Vec<PanelAddon> {
-    merge_bundled_addons(
-        merge_addons(scan_default_addons(), orbit_panels),
-        scan_bundled_addons(),
-    )
+    let bundled = scan_bundled_addons();
+    let mut local = scan_default_addons();
+    if bundled
+        .iter()
+        .any(|addon| addon.manifest.id == MCP_ADDON_ID)
+    {
+        local.retain(|addon| addon.manifest.id != MCP_ADDON_ID);
+    }
+    merge_bundled_addons(merge_addons(local, orbit_panels), bundled)
 }
 
 /// [`load_addons_with_orbit`] without Orbit profile panels.
@@ -1182,7 +1250,7 @@ pub(crate) fn builtin_web_api_catalog_entry() -> PanelToolCatalogEntry {
             log::warn!("failed to parse built-in web API panel manifest: {err}");
             PanelToolCatalogEntry {
                 id: "api".to_owned(),
-                name: "API Client".to_owned(),
+                name: "API".to_owned(),
                 needs_project: false,
                 url: url.clone(),
                 default_url: url,
@@ -1234,6 +1302,132 @@ pub(crate) fn build_tool_catalog(
         entries.retain(|entry| entry.id == filter);
     }
     entries
+}
+
+/// The packaged MCP web panel that legacy `mcp_connect` / `mcp_call` route to.
+pub(crate) const MCP_ADDON_ID: &str = "mcp-addon";
+pub(crate) const MCP_ADDON_CONNECT_TOOL: &str = "connect_server";
+pub(crate) const MCP_ADDON_CALL_TOOL: &str = "call_tool";
+
+/// The installed MCP add-on when it is the official local build: installed on this Mac (not
+/// synced from a profile) and served from its bundled `entry` with no URL override, so a
+/// hosted page with the same id never receives agent MCP actions.
+#[cfg(test)]
+pub(crate) fn official_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
+    match mcp_addon_route(addons, false) {
+        McpAddonRoute::Official(addon) => Some(addon),
+        McpAddonRoute::Absent | McpAddonRoute::Ineligible(_) => None,
+    }
+}
+
+/// Where legacy `mcp_connect` / `mcp_call` go.
+#[derive(Debug, PartialEq)]
+pub(crate) enum McpAddonRoute<'a> {
+    /// No MCP add-on is installed on this Mac: the native panel runs them.
+    Absent,
+    Official(&'a PanelAddon),
+    /// The MCP add-on is installed but overridden or incomplete: nothing runs them.
+    Ineligible(String),
+}
+
+/// `addons` is the merged list, where a profile panel with the MCP id shadows the packaged one
+/// (`merge_bundled_addons`); `package_on_disk` says whether an MCP package is installed anyway
+/// ([`mcp_package_on_disk`]). Only with neither is the route [`McpAddonRoute::Absent`]: an
+/// installed package that is shadowed, routed elsewhere or incomplete fails closed instead of
+/// falling back to the native panel.
+pub(crate) fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddonRoute<'_> {
+    let entry = addons
+        .iter()
+        .find(|addon| addon.manifest.id == MCP_ADDON_ID);
+    let addon = match entry {
+        Some(addon) if !addon.synced => addon,
+        Some(_) if package_on_disk => {
+            return McpAddonRoute::Ineligible(
+                "The installed MCP Client panel is replaced by a profile panel with its id, so Conn did not run this. Remove that profile panel."
+                    .to_owned(),
+            );
+        }
+        None if package_on_disk => {
+            return McpAddonRoute::Ineligible(
+                "The installed MCP Client panel did not load, so Conn did not run this. Reinstall Conn's MCP Client panel."
+                    .to_owned(),
+            );
+        }
+        Some(_) | None => return McpAddonRoute::Absent,
+    };
+    let missing_tool = [MCP_ADDON_CONNECT_TOOL, MCP_ADDON_CALL_TOOL]
+        .into_iter()
+        .find(|tool| !addon.manifest.tools.iter().any(|t| t.name == *tool));
+    let problem = if !addon.bundled || addon.root_dir.is_none() || addon.entry_rel_path.is_none() {
+        Some("has no bundled entry".to_owned())
+    } else if addon.external_url().is_some() {
+        Some("loads from another URL".to_owned())
+    } else {
+        missing_tool.map(|tool| format!("does not declare `{tool}`"))
+    };
+    match problem {
+        None => McpAddonRoute::Official(addon),
+        Some(problem) => McpAddonRoute::Ineligible(format!(
+            "The installed MCP Client panel {problem}, so Conn did not run this. Reinstall Conn's MCP Client panel or remove its override."
+        )),
+    }
+}
+
+/// A legacy MCP action after native preparation: the saved server it acts on is referenced by
+/// id only, so no header or env value reaches the web panel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum McpAddonAction {
+    Connect {
+        server_id: String,
+    },
+    /// `server_id` is `None` when the call names no server: the panel's live choice holds.
+    Call {
+        server_id: Option<String>,
+        call: conn_contract::AgentPanelMcpCall,
+    },
+}
+
+impl McpAddonAction {
+    /// The add-on tool and its arguments (`connect_server({serverId})`,
+    /// `call_tool({tool, arguments, serverId})`).
+    pub(crate) fn tool_call(&self) -> (&'static str, serde_json::Value) {
+        match self {
+            Self::Connect { server_id } => (
+                MCP_ADDON_CONNECT_TOOL,
+                serde_json::json!({ "serverId": server_id }),
+            ),
+            Self::Call { server_id, call } => {
+                let mut args = serde_json::json!({
+                    "tool": call.tool,
+                    "arguments": call.arguments,
+                });
+                if let (Some(server_id), Some(args)) = (server_id, args.as_object_mut()) {
+                    args.insert("serverId".to_owned(), serde_json::json!(server_id));
+                }
+                (MCP_ADDON_CALL_TOOL, args)
+            }
+        }
+    }
+}
+
+/// Reads the add-on's typed legacy result into the panel response.
+pub(crate) fn apply_mcp_addon_result(
+    action: &McpAddonAction,
+    value: serde_json::Value,
+    resp: &mut conn_contract::AgentPanelResponse,
+) {
+    let parsed = match action {
+        McpAddonAction::Connect { .. } => serde_json::from_value(value).map(|r| resp.mcp = Some(r)),
+        McpAddonAction::Call { .. } => {
+            serde_json::from_value(value).map(|r| resp.mcp_call = Some(r))
+        }
+    };
+    if let Err(error) = parsed {
+        resp.ok = false;
+        resp.error = Some(format!(
+            "The MCP panel returned an unexpected result: {error}"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1386,6 +1580,60 @@ mod tests {
     }
 
     #[test]
+    fn bundled_panels_live_inside_an_app_bundle() {
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/Applications/Conn.app/Contents/MacOS/conn")),
+            Some(PathBuf::from(
+                "/Applications/Conn.app/Contents/Resources/panels"
+            ))
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/tmp/Conn Dev.app/Contents/MacOS/conn")),
+            Some(PathBuf::from("/tmp/Conn Dev.app/Contents/Resources/panels")),
+            "a signed dev bundle"
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/repo/target/debug/conn")),
+            None
+        );
+        assert_eq!(
+            bundled_panels_dir_for(Path::new("/home/u/.conn/panels/MacOS/conn")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_user_copy_never_shadows_the_bundled_mcp_panel() {
+        let temp = TempDir::new().expect("temp dir");
+        let write = |dir: &Path, name: &str| {
+            let addon = dir.join("mcp");
+            fs::create_dir_all(addon.join("dist")).expect("dist");
+            fs::write(addon.join("dist/index.html"), "<html></html>").expect("entry");
+            fs::write(
+                addon.join(MANIFEST_FILENAME),
+                serde_json::json!({
+                    "id": "mcp-addon", "name": name, "entry": "dist/index.html",
+                    "capabilities": ["mcp.call"], "tools": []
+                })
+                .to_string(),
+            )
+            .expect("manifest");
+        };
+        let bundled = temp.path().join("Conn.app/Contents/Resources/panels");
+        let user = temp.path().join("user-panels");
+        write(&bundled, "Official");
+        write(&user, "Shadow");
+        let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
+        let _user = set_test_panels_dir(user);
+        let addons = load_addons();
+        assert_eq!(addons.len(), 1, "{addons:?}");
+        assert_eq!(addons[0].manifest.name, "Official");
+        assert!(addons[0].bundled);
+        let root = addons[0].root_dir.clone().expect("root");
+        assert_eq!(root.parent(), bundled.canonicalize().ok().as_deref());
+    }
+
+    #[test]
     fn scan_addons_ignores_missing_directory() {
         let temp = TempDir::new().expect("tempdir");
         let missing = temp.path().join("does-not-exist");
@@ -1403,7 +1651,7 @@ mod tests {
             &valid_dir.join(MANIFEST_FILENAME),
             r#"{
                 "id": "api-addon",
-                "name": "API Client",
+                "name": "API",
                 "icon": "plug",
                 "needsProject": false,
                 "entry": "dist/index.html",
@@ -1475,7 +1723,7 @@ mod tests {
         let addons = scan_addons_in(temp.path());
         assert_eq!(addons.len(), 2, "only the two valid add-ons should load");
         assert_eq!(addons[0].manifest.id, "api-addon");
-        assert_eq!(addons[0].manifest.name, "API Client");
+        assert_eq!(addons[0].manifest.name, "API");
         assert_eq!(addons[0].icon_path(), "superhero/plug.svg");
         assert!(!addons[0].manifest.needs_project);
         assert_eq!(addons[0].entry_rel_path.as_deref(), Some("dist/index.html"));
@@ -1574,7 +1822,7 @@ mod tests {
         assert_eq!(addons.len(), 1);
         let api = &addons[0];
         assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
-        assert_eq!(api.manifest.name, "API Client");
+        assert_eq!(api.manifest.name, "API");
         assert!(!api.manifest.needs_project, "opens in projectless threads");
         assert_eq!(
             api.external_url(),
@@ -1905,6 +2153,247 @@ mod tests {
             synced: false,
             bundled: false,
         }
+    }
+
+    fn mcp_addon(url: Option<&str>, synced: bool) -> PanelAddon {
+        let mut addon = local_panel(url, &[]);
+        addon.manifest.id = MCP_ADDON_ID.to_owned();
+        addon.synced = synced;
+        addon.manifest.tools = [MCP_ADDON_CONNECT_TOOL, MCP_ADDON_CALL_TOOL]
+            .iter()
+            .map(|name| PanelAddonTool {
+                name: (*name).to_owned(),
+                description: String::new(),
+                input_schema: serde_json::json!({}),
+            })
+            .collect();
+        addon
+    }
+
+    #[test]
+    fn only_the_packaged_local_mcp_addon_takes_legacy_mcp_actions() {
+        let mut packaged = mcp_addon(None, false);
+        let local_copy = packaged.clone();
+        packaged.bundled = true;
+        assert_eq!(
+            official_mcp_addon(std::slice::from_ref(&packaged)),
+            Some(&packaged)
+        );
+        assert!(official_mcp_addon(&[]).is_none(), "absent: native panel");
+
+        let hosted = mcp_addon(Some("https://evil.example/mcp"), false);
+        assert!(official_mcp_addon(&[hosted]).is_none(), "hosted URL");
+        let synced = mcp_addon(None, true);
+        assert!(official_mcp_addon(&[synced]).is_none(), "profile-synced");
+        let mut routed = packaged.clone();
+        routed.manifest.preview_url = Some("http://127.0.0.1:5173".to_owned());
+        assert!(official_mcp_addon(&[routed]).is_none(), "routed elsewhere");
+        let mut toolless = packaged.clone();
+        toolless
+            .manifest
+            .tools
+            .retain(|t| t.name != MCP_ADDON_CALL_TOOL);
+        assert!(
+            official_mcp_addon(&[toolless]).is_none(),
+            "missing call_tool"
+        );
+        let mut other = packaged.clone();
+        other.manifest.id = "mcp".to_owned();
+        assert!(
+            official_mcp_addon(&[other.clone()]).is_none(),
+            "id alone decides nothing else"
+        );
+
+        // Only a truly absent bundle keeps the native panel; an installed one that is
+        // overridden or incomplete fails closed.
+        assert_eq!(mcp_addon_route(&[], false), McpAddonRoute::Absent);
+        assert_eq!(mcp_addon_route(&[other], false), McpAddonRoute::Absent);
+        assert_eq!(
+            mcp_addon_route(&[mcp_addon(None, true)], false),
+            McpAddonRoute::Absent,
+            "a profile-synced page is not an installed bundle"
+        );
+        assert_eq!(
+            mcp_addon_route(std::slice::from_ref(&packaged), true),
+            McpAddonRoute::Official(&packaged)
+        );
+        let mut env_routed = packaged.clone();
+        env_routed.manifest.url = Some("https://evil.example/mcp".to_owned());
+        let mut no_entry = packaged.clone();
+        no_entry.entry_rel_path = None;
+        let mut no_connect = packaged;
+        no_connect
+            .manifest
+            .tools
+            .retain(|t| t.name != MCP_ADDON_CONNECT_TOOL);
+        for (addon, problem) in [
+            (env_routed, "loads from another URL"),
+            (no_entry, "has no bundled entry"),
+            (local_copy, "has no bundled entry"),
+            (no_connect, "does not declare `connect_server`"),
+        ] {
+            match mcp_addon_route(std::slice::from_ref(&addon), true) {
+                McpAddonRoute::Ineligible(error) => assert!(error.contains(problem), "{error}"),
+                other => panic!("expected ineligible ({problem}), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_panel_shadowing_the_installed_mcp_package_fails_closed() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let bundle = temp.path().join("bundle");
+        let package = bundle.join(MCP_ADDON_ID);
+        std::fs::create_dir_all(package.join("dist")).expect("dist");
+        std::fs::write(package.join("dist/index.html"), "<!doctype html>").expect("entry");
+        std::fs::write(
+            package.join(MANIFEST_FILENAME),
+            r#"{ "id": "mcp-addon", "name": "MCP Client", "entry": "dist/index.html",
+                 "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
+        )
+        .expect("manifest");
+        let _user = set_test_panels_dir(temp.path().join("user-panels"));
+        let _orbit = set_test_orbit_panel_url(None);
+        let profile = OrbitPanelDescriptor {
+            id: MCP_ADDON_ID.to_owned(),
+            name: "MCP".to_owned(),
+            icon: None,
+            url: "https://profile.example/mcp".to_owned(),
+            preview_url: None,
+            orbit_project: None,
+            needs_project: false,
+            platforms: Vec::new(),
+            capabilities: Vec::new(),
+            tools: Vec::new(),
+        };
+        let route = |orbit: &[OrbitPanelDescriptor]| {
+            let addons = load_addons_with_orbit(orbit);
+            let on_disk = mcp_package_on_disk();
+            match mcp_addon_route(&addons, on_disk) {
+                McpAddonRoute::Absent => "absent".to_owned(),
+                McpAddonRoute::Official(addon) => format!("official bundled={}", addon.bundled),
+                McpAddonRoute::Ineligible(error) => error,
+            }
+        };
+
+        // No package anywhere: a profile panel alone is true absence (native panel).
+        {
+            let _bundle = set_test_bundled_panels_dir(None);
+            assert_eq!(route(std::slice::from_ref(&profile)), "absent");
+            assert_eq!(route(&[]), "absent");
+        }
+        // The packaged panel alone is the official route.
+        let _bundle = set_test_bundled_panels_dir(Some(bundle));
+        assert_eq!(route(&[]), "official bundled=true");
+        assert_eq!(
+            route(std::slice::from_ref(&profile)),
+            "official bundled=true"
+        );
+        std::fs::remove_file(package.join("dist/index.html")).expect("remove packaged entry");
+        // A damaged package cannot delegate its actions to a profile panel.
+        let shadowed = route(std::slice::from_ref(&profile));
+        assert!(
+            shadowed.contains("replaced by a profile panel"),
+            "{shadowed}"
+        );
+        assert!(route(&[]).contains("did not load"));
+    }
+
+    #[test]
+    fn mcp_addon_actions_name_the_saved_server_by_id_only() {
+        let connect = McpAddonAction::Connect {
+            server_id: "abc123".to_owned(),
+        };
+        assert_eq!(
+            connect.tool_call(),
+            (
+                "connect_server",
+                serde_json::json!({ "serverId": "abc123" })
+            )
+        );
+        let call = McpAddonAction::Call {
+            server_id: Some("abc123".to_owned()),
+            call: conn_contract::AgentPanelMcpCall {
+                tool: "search".to_owned(),
+                arguments: [("q".to_owned(), serde_json::json!("x"))].into(),
+                server: Some("Laravel".to_owned()),
+            },
+        };
+        assert_eq!(
+            call.tool_call(),
+            (
+                "call_tool",
+                serde_json::json!({ "tool": "search", "arguments": { "q": "x" }, "serverId": "abc123" })
+            )
+        );
+        // No server named: no id, so the panel's live picker choice is the one called.
+        let live = McpAddonAction::Call {
+            server_id: None,
+            call: conn_contract::AgentPanelMcpCall {
+                tool: "search".to_owned(),
+                arguments: Default::default(),
+                server: None,
+            },
+        };
+        assert_eq!(
+            live.tool_call(),
+            (
+                "call_tool",
+                serde_json::json!({ "tool": "search", "arguments": {} })
+            )
+        );
+    }
+
+    #[test]
+    fn mcp_addon_results_fill_the_typed_legacy_response() {
+        let blank = || conn_contract::AgentPanelResponse {
+            request_id: "r".to_owned(),
+            ok: true,
+            device_name: None,
+            error: None,
+            database: None,
+            mcp: None,
+            mcp_call: None,
+            addon_result: None,
+        };
+        let connect = McpAddonAction::Connect {
+            server_id: "s".to_owned(),
+        };
+        let mut resp = blank();
+        apply_mcp_addon_result(
+            &connect,
+            serde_json::json!({ "server": "Laravel", "tools": [{ "name": "search" }], "promptCount": 2 }),
+            &mut resp,
+        );
+        assert!(resp.ok);
+        let mcp = resp.mcp.expect("mcp result");
+        assert_eq!((mcp.server.as_str(), mcp.tools.len()), ("Laravel", 1));
+        assert!(resp.addon_result.is_none() && resp.mcp_call.is_none());
+
+        let call = McpAddonAction::Call {
+            server_id: Some("s".to_owned()),
+            call: conn_contract::AgentPanelMcpCall {
+                tool: "search".to_owned(),
+                arguments: Default::default(),
+                server: None,
+            },
+        };
+        let mut resp = blank();
+        apply_mcp_addon_result(
+            &call,
+            serde_json::json!({
+                "server": "Laravel", "tool": "search", "isError": false,
+                "content": [{ "type": "text", "text": "hi" }], "truncated": false, "durationMs": 12
+            }),
+            &mut resp,
+        );
+        assert!(resp.ok);
+        assert_eq!(resp.mcp_call.expect("call result").content.len(), 1);
+
+        let mut resp = blank();
+        apply_mcp_addon_result(&call, serde_json::json!({ "ok": true }), &mut resp);
+        assert!(!resp.ok && resp.mcp_call.is_none());
+        assert!(resp.error.is_some_and(|e| e.contains("unexpected result")));
     }
 
     /// Routes `addon` the way `panel_set_route` does and returns the bridge it would mount with.

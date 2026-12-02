@@ -108,24 +108,15 @@ impl ChatView {
     fn widest_line_px(window: &Window, text: &str, size_px: f32, font: &gpui_kit::Font) -> f32 {
         text.lines()
             .map(|line| {
-                let run = gpui_kit::TextRun {
-                    len: line.len(),
-                    font: font.clone(),
-                    color: gpui_kit::black(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
                 f32::from(
-                    window
-                        .text_system()
-                        .shape_line(
-                            SharedString::from(line.to_owned()),
-                            px(size_px),
-                            &[run],
-                            None,
-                        )
-                        .width,
+                    super::inline_code::shape(
+                        window,
+                        line,
+                        font.clone(),
+                        px(size_px),
+                        gpui_kit::black(),
+                    )
+                    .width,
                 )
             })
             .fold(0.0, f32::max)

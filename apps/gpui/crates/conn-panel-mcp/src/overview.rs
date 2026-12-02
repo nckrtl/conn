@@ -370,7 +370,7 @@ mod native_tests {
                     // Configure the loaded session in memory. No project/server settings are persisted.
                     panel.project_key = Some("fixture".to_owned());
                     let server = new_mcp_server(None);
-                    panel.synced_server = Some(server.id.clone());
+                    panel.synced_target = Some(("fixture".to_owned(), server.id.clone()));
                     panel.store = Default::default();
                     panel.store.project_mut("fixture").add(server);
                     let key = panel.current_session_key().expect("selected server");

@@ -228,6 +228,30 @@ impl Tx<'_> {
         receipt_of(&self.tx, command_id)
     }
 
+    /// Whether `command_id` created `run_id` on `thread_id`, via `created_runs_by_command`.
+    /// Scopes legacy `command:steer-follow-up:{message}` receipts to the exact thread and run
+    /// they created rather than leaking across threads or reused message IDs.
+    pub(crate) fn command_created_run(
+        &self,
+        command_id: &str,
+        thread_id: &str,
+        run_id: &str,
+    ) -> StoreResult<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS(
+                   SELECT 1 FROM events
+                   WHERE command_id = ?1
+                     AND type = 'run.created'
+                     AND thread_id = ?2
+                     AND json_extract(event, '$.payload.id') = ?3
+                 )",
+            )
+            .map_err(err)?
+            .query_row(params![command_id, thread_id, run_id], |row| row.get(0))
+            .map_err(err)
+    }
+
     /// Takes the command's id for this write, as T3's `insertIfAbsent`: `false` when another
     /// command holds it. The commit then fills in the sequence.
     pub(crate) fn reserve(&mut self, key: &ReceiptKey<'_>) -> StoreResult<bool> {

@@ -517,6 +517,36 @@ impl ConnApp {
         }
     }
 
+    /// Classifies whether `project_id` is a General (scratch) project in `environment` (`None` for
+    /// primary, `Some(env)` for a linked environment), using that environment's own project and
+    /// canonical project root rather than merged IDs or a thread worktree path.
+    pub(super) fn is_scratch_project_in_environment(
+        &self,
+        environment: Option<&str>,
+        project_id: &str,
+        fallback_root: Option<&str>,
+    ) -> bool {
+        match environment {
+            Some(env) => self.is_linked_scratch_project(env, project_id, fallback_root),
+            None => {
+                if self.scratch_project_id.as_deref() == Some(project_id) {
+                    return true;
+                }
+                let canonical_root = self
+                    .shell
+                    .project(project_id)
+                    .map(|project| project.workspace_root.as_str())
+                    .or(fallback_root);
+                match (self.scratch_workspace_root.as_deref(), canonical_root) {
+                    (Some(scratch), Some(root)) => {
+                        scratch.trim_end_matches('/') == root.trim_end_matches('/')
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
     /// Toggles whether the active new-thread draft launches in a fresh git worktree or local root.
     pub(crate) fn set_draft_workspace_strategy(
         &mut self,

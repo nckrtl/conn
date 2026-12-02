@@ -35,7 +35,7 @@ use crate::preview_host::{BrowserHandle, PageFacts};
 pub(crate) const WEB_PANEL_API_URL_ENV: &str = "CONN_WEB_PANEL_API_URL";
 
 /// Default timeout for a live `window.__connPanel.handleToolCall(tool, args)` evaluation.
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
@@ -109,7 +109,7 @@ impl WebPanelConfig {
     pub(crate) fn for_web_api(url: String) -> Self {
         Self {
             id: "api".to_owned(),
-            label: "API Panel".to_owned(),
+            label: "API".to_owned(),
             external_url: Some(url),
             static_root: None,
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
@@ -144,10 +144,16 @@ impl WebPanelConfig {
     /// - Orbit-hosted HTTPS URLs (`https://*.orbit`, `https://*.test`) may ONLY use the strictly
     ///   scoped `orbit.gateway` capability (never arbitrary `api.send`).
     /// - Arbitrary public HTTPS URLs receive zero bridge capabilities.
+    /// - `mcp.*` grants hold only for the bundled MCP Client panel ([`Self::grant_allowed`]).
     #[must_use]
     pub(crate) fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
         if super::addons::is_loopback_url(base_url) {
-            return self.capabilities.iter().cloned().collect();
+            return self
+                .capabilities
+                .iter()
+                .filter(|cap| self.grant_allowed(cap))
+                .cloned()
+                .collect();
         }
         if super::addons::is_orbit_hosted_panel_url(base_url)
             && self
@@ -160,6 +166,33 @@ impl WebPanelConfig {
             return caps;
         }
         HashSet::new()
+    }
+
+    /// A declared capability this panel may hold. `mcp.*` grants reach local MCP servers and
+    /// saved credentials, so only the MCP Client panel the app bundle carries, served from its
+    /// own files, keeps them; a user or profile copy with the same id, another add-on, or this
+    /// one at a loopback, dev or remote URL does not.
+    fn grant_allowed(&self, capability: &str) -> bool {
+        if !capability.starts_with("mcp.") {
+            return true;
+        }
+        #[cfg(feature = "panel-mcp")]
+        {
+            let served_root = self
+                .static_root
+                .as_ref()
+                .filter(|_| self.external_url.is_none())
+                .map(|root| root.root_dir.as_path());
+            conn_mcp_client::bridge::mcp_capability_eligible(
+                &self.id,
+                served_root,
+                super::addons::bundled_panels_dir().as_deref(),
+            )
+        }
+        #[cfg(not(feature = "panel-mcp"))]
+        {
+            false
+        }
     }
 
     /// True when this panel needs a local loopback [`WebBridge`] started (either to serve local
@@ -214,7 +247,12 @@ impl WebPanelConfig {
             static_roots.insert(self.id.clone(), root);
         }
         let capabilities = match &self.external_url {
-            None => self.capabilities.iter().cloned().collect(),
+            None => self
+                .capabilities
+                .iter()
+                .filter(|cap| self.grant_allowed(cap))
+                .cloned()
+                .collect(),
             Some(external) => self.effective_capabilities(external),
         };
         // Saved requests never reach a remote origin.
@@ -444,6 +482,34 @@ fn build_bridge_delivery_js(
     Some(format!("if(location.origin==={origin_json}){{{call}}}"))
 }
 
+/// The most one-way notices a cold page keeps until it loads.
+const MAX_PENDING_NOTICES: usize = 4;
+
+/// Builds a one-way `reportToolError({tool, message})` for a page served by this Mac's bridge,
+/// or `None` unless the loaded document is at `local_origin`. The script re-checks
+/// `location.origin`, so a navigation after the load event receives nothing.
+fn build_local_tool_error_js(
+    credential_origin: Option<&str>,
+    local_origin: Option<&str>,
+    loaded_url: &str,
+    tool: &str,
+    message: &str,
+) -> Option<String> {
+    let origin = local_origin?;
+    if credential_origin != Some(origin)
+        || super::addons::origin_of_url(loaded_url).as_deref() != Some(origin)
+    {
+        return None;
+    }
+    let call = build_panel_call_js(
+        "toolError",
+        "reportToolError",
+        &json!({ "tool": tool, "message": message }),
+    )?;
+    let origin_json = serde_json::to_string(origin).ok()?;
+    Some(format!("if(location.origin==={origin_json}){{{call}}}"))
+}
+
 /// Builds an async JS expression invoking `window.__connPanel.handleToolCall(tool, args)`,
 /// briefly waiting for the page's module script to register `window.__connPanel` on cold boot.
 fn build_tool_call_js(tool: &str, args: &Value) -> Result<String, String> {
@@ -572,7 +638,31 @@ struct PendingToolCall {
     id: u64,
     tool: String,
     args: Value,
+    timeout: Duration,
+    /// The context the call was made in, when it must not run in another one.
+    context: Option<WebPanelContext>,
     reply: oneshot::Sender<Result<Value, String>>,
+}
+
+/// A queued call bound to a context runs only while the panel still shows that context.
+fn queued_call_context_holds(
+    expected: Option<&WebPanelContext>,
+    current: &WebPanelContext,
+) -> Result<(), String> {
+    match expected {
+        Some(expected) if expected != current => Err(
+            "The thread or project changed before the panel loaded, so Conn did not run this."
+                .to_owned(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// A one-way notice for a page that has not loaded yet, bound to the context it was raised in.
+struct PendingNotice {
+    tool: String,
+    message: String,
+    context: WebPanelContext,
 }
 
 /// GPUI entity hosting a mini web-app panel inside an offscreen CEF surface with live theme,
@@ -589,6 +679,7 @@ pub(crate) struct WebPanelHost {
     page_loaded: bool,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
+    pending_notices: Vec<PendingNotice>,
     /// The address the panel was made with, credentials included.
     target_url: String,
     /// The main frame's address: the last load, or a same-document change such as the
@@ -625,6 +716,13 @@ impl fmt::Debug for WebPanelHost {
             .field("page_loaded", &self.page_loaded)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a tool call queued for a cold page requires the thread/project context to match on load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolCallContextScope {
+    Any,
+    Bound,
 }
 
 impl WebPanelHost {
@@ -694,6 +792,7 @@ impl WebPanelHost {
                     this.push_theme(cx);
                     this.push_context(cx);
                     this.flush_pending_tool_calls(cx);
+                    this.flush_pending_notices(cx);
                     this.sync_preview_handles(cx);
                     cx.emit(WebPanelEvent::PageChanged);
                 }
@@ -717,6 +816,7 @@ impl WebPanelHost {
             page_loaded: false,
             next_tool_call_id: 1,
             pending_tool_calls: Vec::new(),
+            pending_notices: Vec::new(),
             target_url,
             address: None,
             preview_title,
@@ -864,6 +964,13 @@ impl WebPanelHost {
         }
     }
 
+    /// Refresh the picker and editor after a native assignment without remounting the guest.
+    pub(crate) fn refresh_mcp_servers(&self, cx: &gpui_kit::App) {
+        self.surface
+            .read(cx)
+            .run_js("window.dispatchEvent(new Event('conn-mcp-servers-changed'))");
+    }
+
     pub(crate) fn set_context(&mut self, context: WebPanelContext, cx: &mut Context<'_, Self>) {
         if self.context == context {
             return;
@@ -892,7 +999,23 @@ impl WebPanelHost {
         }
     }
 
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn bind_mcp_editor(
+        &self,
+        scope: &super::web_bridge::McpEditorScope,
+        linked: bool,
+        owner_environment: Option<&str>,
+    ) {
+        if let Some(bridge) = &self.bridge {
+            bridge.set_mcp_context(&self.context, scope, linked, owner_environment);
+        }
+    }
+
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+        #[cfg(feature = "panel-mcp")]
+        if let Some(bridge) = &self.bridge {
+            bridge.set_mcp_editor_visible(visible);
+        }
         self.surface
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
     }
@@ -915,9 +1038,23 @@ impl WebPanelHost {
         args: Value,
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Result<Value, String>> {
+        self.invoke_tool_with(tool, args, TOOL_CALL_TIMEOUT, ToolCallContextScope::Any, cx)
+    }
+
+    /// As [`Self::invoke_tool`], with its own evaluation timeout. With
+    /// [`ToolCallContextScope::Bound`], a call queued for a cold page runs only if the thread and
+    /// project are unchanged when it loads.
+    pub(crate) fn invoke_tool_with(
+        &mut self,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+        context_scope: ToolCallContextScope,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Result<Value, String>> {
         if self.page_loaded {
             if let Some(cdp) = self.surface.read(cx).cdp() {
-                return evaluate_tool_call_on_cdp(cdp, tool, &args, TOOL_CALL_TIMEOUT);
+                return evaluate_tool_call_on_cdp(cdp, tool, &args, timeout);
             }
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err("Web panel surface is not ready yet.".to_owned()));
@@ -936,6 +1073,8 @@ impl WebPanelHost {
             id,
             tool: tool.to_owned(),
             args,
+            timeout,
+            context: (context_scope == ToolCallContextScope::Bound).then(|| self.context.clone()),
             reply: tx,
         });
         cx.spawn(async move |this, cx| {
@@ -960,6 +1099,55 @@ impl WebPanelHost {
         rx
     }
 
+    /// Tells the page, one way, that `tool` failed before Conn called it. Only a page this Mac's
+    /// bridge serves receives it; a cold page gets it once it loads, in the same thread and
+    /// project only. Nothing is retried and no tool runs.
+    pub(crate) fn report_tool_error(
+        &mut self,
+        tool: &str,
+        message: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.page_loaded {
+            self.deliver_tool_error(tool, message, cx);
+            return;
+        }
+        if self.pending_notices.len() < MAX_PENDING_NOTICES {
+            self.pending_notices.push(PendingNotice {
+                tool: tool.to_owned(),
+                message: message.to_owned(),
+                context: self.context.clone(),
+            });
+        }
+    }
+
+    fn flush_pending_notices(&mut self, cx: &mut Context<'_, Self>) {
+        for notice in std::mem::take(&mut self.pending_notices) {
+            if queued_call_context_holds(Some(&notice.context), &self.context).is_ok() {
+                self.deliver_tool_error(&notice.tool, &notice.message, cx);
+            }
+        }
+    }
+
+    fn deliver_tool_error(&self, tool: &str, message: &str, cx: &Context<'_, Self>) {
+        let local_origin = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| super::addons::origin_of_url(&bridge.url()));
+        let Some(loaded_url) = self.address.as_deref() else {
+            return;
+        };
+        if let Some(code) = build_local_tool_error_js(
+            self.bridge_origin.as_deref(),
+            local_origin.as_deref(),
+            loaded_url,
+            tool,
+            message,
+        ) {
+            self.surface.read(cx).run_js(&code);
+        }
+    }
+
     fn flush_pending_tool_calls(&mut self, cx: &mut Context<'_, Self>) {
         if self.pending_tool_calls.is_empty() {
             return;
@@ -973,7 +1161,11 @@ impl WebPanelHost {
                     .send(Err("Web panel surface is not ready yet.".to_owned()));
                 continue;
             };
-            let eval_rx = evaluate_tool_call_on_cdp(cdp, &call.tool, &call.args, TOOL_CALL_TIMEOUT);
+            if let Err(error) = queued_call_context_holds(call.context.as_ref(), &self.context) {
+                let _ = call.reply.send(Err(error));
+                continue;
+            }
+            let eval_rx = evaluate_tool_call_on_cdp(cdp, &call.tool, &call.args, call.timeout);
             let reply = call.reply;
             crate::live::RT.spawn(async move {
                 let outcome = match eval_rx.await {
@@ -1116,6 +1308,66 @@ mod tests {
                 409
             );
         }
+    }
+
+    #[test]
+    fn tool_error_notices_reach_only_the_local_panel_and_carry_no_details() {
+        let local = Some("http://127.0.0.1:41234");
+        let message = "Conn could not prepare this MCP request.";
+        let Some(js) = build_local_tool_error_js(
+            local,
+            local,
+            "http://127.0.0.1:41234/index.html",
+            "call_tool",
+            message,
+        ) else {
+            panic!("the local panel gets the notice");
+        };
+        assert!(js.starts_with("if(location.origin===\"http://127.0.0.1:41234\")"));
+        assert!(js.contains("window.__connPanel.reportToolError(p)"));
+        assert!(
+            js.contains("type:\"toolError\""),
+            "queued before the page boots"
+        );
+        assert!(
+            js.contains(
+                r#"{"message":"Conn could not prepare this MCP request.","tool":"call_tool"}"#
+            ) || js.contains(
+                r#"{"tool":"call_tool","message":"Conn could not prepare this MCP request."}"#
+            )
+        );
+        assert!(!js.contains("handleToolCall"), "one way: no tool runs");
+        assert!(
+            build_local_tool_error_js(local, local, "https://evil.example/", "call_tool", message)
+                .is_none(),
+            "navigated away"
+        );
+        assert!(
+            build_local_tool_error_js(
+                Some("https://elsewhere.test"),
+                local,
+                "http://127.0.0.1:41234/",
+                "call_tool",
+                message
+            )
+            .is_none(),
+            "a remote panel never gets it"
+        );
+    }
+
+    #[test]
+    fn a_bound_queued_call_runs_only_in_its_own_thread_and_project() {
+        let context = |thread: &str, project: &str| WebPanelContext {
+            owner_key: format!("env:{thread}"),
+            thread_id: Some(thread.to_owned()),
+            project_id: Some(project.to_owned()),
+            workspace_root: Some(format!("/work/{project}")),
+        };
+        let original = context("t1", "p1");
+        assert!(queued_call_context_holds(None, &context("t2", "p2")).is_ok());
+        assert!(queued_call_context_holds(Some(&original), &original).is_ok());
+        assert!(queued_call_context_holds(Some(&original), &context("t2", "p1")).is_err());
+        assert!(queued_call_context_holds(Some(&original), &context("t1", "p2")).is_err());
     }
 
     #[test]
@@ -1378,6 +1630,56 @@ mod tests {
         assert!(bundled.allowed_origins.is_empty());
     }
 
+    #[cfg(feature = "panel-mcp")]
+    #[test]
+    fn only_the_bundled_mcp_entry_keeps_mcp_grants() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let bundled_dir = temp.path().join("Conn.app/Contents/Resources/panels");
+        let official = bundled_dir.join("mcp-addon");
+        let user_copy = temp.path().join("home/.conn/panels/mcp-addon");
+        for dir in [&official, &user_copy] {
+            std::fs::create_dir_all(dir).expect("panel dir");
+        }
+        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
+        let config = |id: &str, root: &std::path::Path, external: Option<&str>| WebPanelConfig {
+            id: id.to_owned(),
+            label: "MCP Client".to_owned(),
+            external_url: external.map(str::to_owned),
+            static_root: Some(StaticAddonRoot {
+                root_dir: root.to_path_buf(),
+                entry_rel_path: "dist/index.html".to_owned(),
+            }),
+            capabilities: vec!["mcp.call".to_owned(), "api.send".to_owned()],
+            requests_store: None,
+        };
+        let bundled = config("mcp-addon", &official, None);
+        assert!(bundled.bridge_config().capabilities.contains("mcp.call"));
+        assert!(
+            bundled
+                .effective_capabilities("http://127.0.0.1:1/panels/mcp-addon/dist/index.html")
+                .contains("mcp.call")
+        );
+        for (why, denied) in [
+            (
+                "a user copy with the official id",
+                config("mcp-addon", &user_copy, None),
+            ),
+            (
+                "the bundled copy at a loopback dev URL",
+                config("mcp-addon", &official, Some("http://127.0.0.1:5173")),
+            ),
+            ("another add-on", config("other-addon", &user_copy, None)),
+            (
+                "another add-on at a loopback",
+                config("other-addon", &user_copy, Some("http://localhost:5173")),
+            ),
+        ] {
+            let caps = denied.bridge_config().capabilities;
+            assert!(!caps.contains("mcp.call"), "{why}: {caps:?}");
+            assert!(caps.contains("api.send"), "{why}: other grants stay");
+        }
+    }
+
     #[test]
     fn bridge_config_scopes_nodes_by_id_and_preserves_saved_requests() {
         let store = std::path::PathBuf::from("/tmp/requests.json");
@@ -1482,7 +1784,7 @@ mod tests {
         let local_static = PanelAddon {
             manifest: super::super::addons::PanelAddonManifest {
                 id: "api-addon".to_owned(),
-                name: "API Client".to_owned(),
+                name: "API".to_owned(),
                 icon: Some("plug".to_owned()),
                 needs_project: false,
                 entry: Some("dist/index.html".to_owned()),
@@ -1510,7 +1812,7 @@ mod tests {
         // 2. Local loopback devUrl with `api.send` receives bridge + token.
         let loopback_dev = WebPanelConfig {
             id: "api".to_owned(),
-            label: "API Panel".to_owned(),
+            label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
@@ -1542,7 +1844,7 @@ mod tests {
     fn bridge_credentials_reach_only_the_configured_origin() {
         let dev = WebPanelConfig {
             id: "api-addon".to_owned(),
-            label: "API Client".to_owned(),
+            label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181/".to_owned()),
             static_root: None,
             capabilities: vec!["api.send".to_owned()],

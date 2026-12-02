@@ -88,9 +88,23 @@ def main():
                 sys.stderr.flush()
                 os._exit(0)
         elif method == "resources/list":
-            result(request_id, {"resources": [{"uri": "mem://a", "name": "a"}]})
+            resource = {"uri": "mem://a", "name": "a"}
+            if os.environ.get("MCP_TEST_PRIVATE"):
+                resource["uri"] += "?session=runtime-fixture-locator"
+                resource["description"] = resource["uri"]
+            result(request_id, {"resources": [resource]})
         elif method == "resources/templates/list":
             result(request_id, {"resourceTemplates": [{"uriTemplate": "mem://{id}", "name": "t"}]})
+        elif method == "resources/read":
+            if os.environ.get("MCP_TEST_PRIVATE") and params["uri"] == "mem://a":
+                send({"jsonrpc": "2.0", "id": request_id,
+                      "error": {"code": -32602, "message": "missing session locator"}})
+                continue
+            result(request_id, {"contents": [{"uri": params["uri"], "mimeType": "text/plain",
+                                               "text": " ".join((os.environ.get("MCP_TEST_PRIVATE", ""), params["uri"]))}]})
+        elif method == "prompts/get":
+            result(request_id, {"messages": [{"role": "user", "content": {
+                "type": "text", "text": params["arguments"].get("who", "guest")}}]})
         elif method == "prompts/list":
             result(request_id, {"prompts": [{"name": "greet", "arguments": [{"name": "who"}]}]})
         elif request_id is not None:

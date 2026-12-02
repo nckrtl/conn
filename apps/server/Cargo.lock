@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "conn-contract"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "conn-devices"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-support",
  "http-body-util",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "conn-engine"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "conn-files"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "conn-gateway-api"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "prettyplease",
  "schemars",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "conn-mcp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-devices",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "conn-preview"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "command-fds",
  "conn-files",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-acp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-claude"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-mcp",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-codex"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-support"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-provider",
  "conn-support",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "conn-server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-nats",
  "axum",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "conn-source-control"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-source-control-core",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "conn-source-control-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-support",
  "serde_json",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "conn-support"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "conn-terminal"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "conn-vcs"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "conn-ws"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3265,7 +3265,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "orbit-nats"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit?rev=f9f06d2cb1917ed750371897a5805e0af5b797fe#f9f06d2cb1917ed750371897a5805e0af5b797fe"
+source = "git+https://github.com/hardimpactdev/orbit?rev=47c0ccc0be4969cc8be485233dc0933660fa0cec#47c0ccc0be4969cc8be485233dc0933660fa0cec"
 dependencies = [
  "async-nats",
  "futures-util",
@@ -4396,7 +4396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

@@ -42,7 +42,6 @@ conn-profile-settings-show
 conn-profile-settings-update
 conn-project-branches
 conn-project-list
-conn-realtime-auth
 conn-realtime-show
 conn-reservation-create
 conn-reservation-finalize

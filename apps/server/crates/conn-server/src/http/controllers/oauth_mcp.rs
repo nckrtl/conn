@@ -55,9 +55,14 @@ async fn service(state: &AppState) -> Option<Arc<McpOAuth>> {
 fn links_enabled(state: &AppState) -> bool {
     state
         .deps
-        .environment
+        .peers
         .as_ref()
-        .is_some_and(|e| e.settings.raw().get("linkedEnvironmentsEnabled") == Some(&json!(true)))
+        .map(|peers| peers.enabled())
+        .unwrap_or_else(|| {
+            state.deps.environment.as_ref().is_some_and(|e| {
+                e.settings.raw().get("linkedEnvironmentsEnabled") == Some(&json!(true))
+            })
+        })
 }
 
 fn registration_error(error: &str, description: &str) -> Response {

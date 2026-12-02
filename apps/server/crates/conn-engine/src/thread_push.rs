@@ -37,7 +37,7 @@ pub struct ThreadPushRow {
 }
 
 fn err(e: rusqlite::Error) -> String {
-    format!("store: {e}")
+    crate::store::err(e)
 }
 
 fn shell_title(shell: &Value) -> Option<&str> {

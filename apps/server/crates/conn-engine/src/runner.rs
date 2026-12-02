@@ -68,6 +68,13 @@ pub(crate) struct LiveThread {
     loaded_key: Mutex<Option<String>>,
 }
 
+#[cfg(test)]
+impl LiveThread {
+    pub(crate) fn hold_state_for_test(&self) -> impl Drop + '_ {
+        lock(&self.state)
+    }
+}
+
 /// At most this many closed sessions' tools are kept for a shared process; past it the
 /// oldest-found entry is revoked. Far above the threads one container runs.
 pub(crate) const MAX_KEPT_TOOLS: usize = 1024;
@@ -3084,6 +3091,104 @@ impl Inner {
         }
     }
 
+    /// Fail-closed ownership check for steer delivery: only `Ok(true)` counts as owned.
+    /// Transient SQLite `BUSY`/`LOCKED` returns [`SteerOwnership::Busy`] so callers can retry
+    /// with backoff; permanent read errors and lost leases return [`SteerOwnership::Lost`].
+    async fn steer_owns_store(&self) -> SteerOwnership {
+        if self.engine_dropped.load(Ordering::SeqCst) {
+            return SteerOwnership::Lost("engine dropped".into());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut lock(&self.worker_hooks).steer_owns_fault) {
+            return SteerOwnership::Lost("store: injected ownership read fault".into());
+        }
+        let (result, locked) = self
+            .db(|store| crate::store::capture_sqlite_lock(|| store.owns_store()))
+            .await;
+        #[cfg(test)]
+        {
+            let pause = lock(&self.worker_hooks).steer_after_owns_read_pause.take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.await;
+            }
+        }
+        match result {
+            Ok(true) => SteerOwnership::Owned,
+            Ok(false) => SteerOwnership::Lost("store lease lost".into()),
+            Err(e) if locked => SteerOwnership::Busy(e),
+            Err(e) => SteerOwnership::Lost(e),
+        }
+    }
+
+    /// Whether a steer retry loop may continue retrying after a transient SQLite lock: stops
+    /// immediately once shutdown has begun (`begin_shutdown` or `shutdown`) or ownership is lost.
+    async fn can_retry_steer(&self) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.steer_owns_store().await {
+            SteerOwnership::Owned | SteerOwnership::Busy(_) => true,
+            SteerOwnership::Lost(_) => false,
+        }
+    }
+
+    /// Verifies right before calling `steer_turn` or dispatching fallback that `shutdown()` has
+    /// not entered and this engine still holds the durable store lease (fail-closed; retries
+    /// transient SQLite `BUSY`/`LOCKED` on the epoch read until shutdown or ownership loss).
+    async fn verify_steer_delivery_open(&self) -> Result<(), String> {
+        let mut failures = 0u32;
+        loop {
+            if self.shutdown_entered.load(Ordering::Acquire) {
+                return Err("shutdown entered".into());
+            }
+            if self.engine_dropped.load(Ordering::Acquire) {
+                return Err("engine dropped".into());
+            }
+            match self.steer_owns_store().await {
+                SteerOwnership::Owned => {
+                    if self.shutdown_entered.load(Ordering::Acquire) {
+                        return Err("shutdown entered".into());
+                    }
+                    if self.engine_dropped.load(Ordering::Acquire) {
+                        return Err("engine dropped".into());
+                    }
+                    return Ok(());
+                }
+                SteerOwnership::Lost(reason) => return Err(reason),
+                SteerOwnership::Busy(error) => {
+                    failures += 1;
+                    if !self.wait_steer_retry(failures).await {
+                        return Err(format!(
+                            "shutdown or ownership loss while verifying lease: {error}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for `settle_backoff(failures)`, waking immediately on `begin_shutdown()`,
+    /// `shutdown()`, or `Drop`, and verifies [`Self::can_retry_steer`] both before sleeping and
+    /// after waking.
+    async fn wait_steer_retry(&self, failures: u32) -> bool {
+        let shutdown_notified = self.shutdown_wake.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        if !self.can_retry_steer().await {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(entered) = lock(&self.worker_hooks).steer_backoff_entered.take() {
+            let _ = entered.send(());
+        }
+        tokio::select! {
+            () = tokio::time::sleep(crate::effect_worker::settle_backoff(failures)) => {}
+            () = &mut shutdown_notified => {}
+        }
+        self.can_retry_steer().await
+    }
+
     /// Delivers a steer to the running provider turn. When the provider declines or the turn
     /// already ended, the message goes to the queue instead (`EffectWorker.ts` follow-up).
     pub(crate) async fn steer(
@@ -3091,21 +3196,147 @@ impl Inner {
         thread_id: String,
         run_id: String,
         message_id: String,
+        attempt_id: Option<String>,
+        command_id: Option<String>,
         model_selection: Option<Value>,
-    ) {
-        let (tid, mid) = (thread_id.clone(), message_id.clone());
-        let message = self
-            .db(move |store| -> Result<Option<Value>, String> {
-                let tx = store.tx()?;
-                let message = tx.entity(&tid, "messages", &mid);
-                tx.rollback();
-                message
-            })
+    ) -> Result<(), String> {
+        let attempt_id = attempt_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| crate::attention::ulid(self.clock.now_millis()));
+        let fallback_command_id = format!("command:steer-follow-up-attempt:{attempt_id}");
+        let origin_command = command_id.as_deref().unwrap_or("");
+
+        let mut read_failures = 0u32;
+        let (message, fallback_receipt) = loop {
+            #[cfg(test)]
+            let (inject_read_fault, inject_read_busy) = {
+                let mut hooks = lock(&self.worker_hooks);
+                let fault = std::mem::take(&mut hooks.steer_read_fault);
+                let busy = if hooks.steer_read_busy_faults > 0 {
+                    hooks.steer_read_busy_faults -= 1;
+                    true
+                } else {
+                    false
+                };
+                (fault, busy)
+            };
+            let (tid, mid, fcid) = (
+                thread_id.clone(),
+                message_id.clone(),
+                fallback_command_id.clone(),
+            );
+            let state = self
+                .db(move |store| {
+                    #[cfg(test)]
+                    if inject_read_fault {
+                        return Err(("store: injected steer message read fault".into(), false));
+                    }
+                    #[cfg(test)]
+                    if inject_read_busy {
+                        let busy = rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                            Some("injected transient steer read busy".into()),
+                        );
+                        let (res, locked) = crate::store::capture_sqlite_lock(|| {
+                            Err::<(Option<Value>, Option<crate::store::Receipt>), String>(
+                                crate::store::err(busy),
+                            )
+                        });
+                        return res.map_err(|e| (e, locked));
+                    }
+                    store.read_steer_state(&tid, &mid, &fcid)
+                })
+                .await;
+            match state {
+                Ok(state) => break state,
+                Err((e, true)) => {
+                    if !self.can_retry_steer().await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss while reading message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                        ));
+                    }
+                    #[cfg(test)]
+                    if let Some(busy) = lock(&self.worker_hooks).steer_busy.take() {
+                        let _ = busy.send(());
+                    }
+                    read_failures += 1;
+                    eprintln!(
+                        "conn-engine: transient store lock reading steer message, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                    );
+                    if !self.wait_steer_retry(read_failures).await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss after read backoff (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                        ));
+                    }
+                }
+                Err((e, false)) => {
+                    let detail = format!(
+                        "could not read steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    return Err(detail);
+                }
+            }
+        };
+
+        // Replay guard: if this attempt's fallback receipt is already committed (or permanently
+        // refused), never re-call `steer_turn`, or a provider that now accepts steers would
+        // double-deliver alongside the already-queued follow-up run.
+        if let Some(receipt) = fallback_receipt {
+            return match receipt.refusal {
+                None => Ok(()),
+                Some(refusal) => {
+                    let detail = format!(
+                        "declined steer fallback was previously refused (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {refusal}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    Err(detail)
+                }
+            };
+        }
+
+        let Some(message) = message else {
+            let detail = format!(
+                "steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command})"
+            );
+            eprintln!("conn-engine: {detail}");
+            return Err(detail);
+        };
+        // Resolve `app_context` before the final shutdown/ownership gate so shutdown, drop, or
+        // ownership takeover while reading app context cannot invoke a retained live session.
+        let app_context = self
+            .app_context(thread_id.clone())
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_default();
+        #[cfg(test)]
+        {
+            let pause = lock(&self.worker_hooks).steer_before_turn_pause.take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.await;
+            }
+        }
+        self.verify_steer_delivery_open().await.map_err(|reason| {
+            format!(
+                "steer aborted before steer_turn (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {reason}"
+            )
+        })?;
+        #[cfg(test)]
+        {
+            let pause = lock(&self.worker_hooks)
+                .steer_before_live_state_pause
+                .take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.await;
+            }
+        }
         let live = self.live_thread(&thread_id);
         let target = live.as_ref().and_then(|live| {
+            #[cfg(test)]
+            if let Some(entering) = lock(&self.worker_hooks).steer_entering_live_state.take() {
+                let _ = entering.send(());
+            }
             let state = lock(&live.state);
             let active = state.active.as_ref().filter(|a| a.run_id == run_id)?;
             Some((
@@ -3113,10 +3344,9 @@ impl Inner {
                 active.provider_turn_id.clone()?,
             ))
         });
-        let delivered = match (live, target, &message) {
-            (Some(live), Some((provider_thread, provider_turn_id)), Some(message)) => live
-                .session
-                .steer_turn(SteerInput {
+        let delivered = match (live, target) {
+            (Some(live), Some((provider_thread, provider_turn_id))) => {
+                let input = SteerInput {
                     thread_id: thread_id.as_str().into(),
                     run_id: run_id.as_str().into(),
                     provider_thread,
@@ -3129,28 +3359,44 @@ impl Inner {
                         scheduled_task_id: message["scheduledTaskId"].as_str().map(str::to_owned),
                         sender_thread_id: message["senderThreadId"].as_str().map(str::to_owned),
                         message_id: message_id.as_str().into(),
-                        text: provider_text(message),
+                        text: provider_text(&message),
                         attachments: from_json(message["attachments"].clone()).unwrap_or_default(),
                     },
                     model_selection: model_selection
                         .as_ref()
                         .and_then(|s| from_json(s.clone()).ok()),
-                    app_context: self
-                        .app_context(thread_id.clone())
-                        .await
-                        .unwrap_or_default(),
-                })
-                .await
-                .is_ok(),
+                    app_context,
+                };
+                // Atomically verify under the short gate lock after releasing `live.state` that
+                // neither `shutdown()` nor `Drop` closed admission while we waited on `live.state`,
+                // and run `steer_turn`'s first poll before releasing the lock.
+                let outcome = self
+                    .steer_commit_gate
+                    .admit_and_start_steer_turn(|| live.session.steer_turn(input))
+                    .await
+                    .map_err(|reason| {
+                        format!(
+                            "steer aborted before steer_turn (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {reason}"
+                        )
+                    })?;
+                match outcome {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "conn-engine: steer_turn failed (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {error}"
+                        );
+                        false
+                    }
+                }
+            }
             _ => false,
         };
         if delivered {
-            return;
+            return Ok(());
         }
-        let Some(message) = message else { return };
         let mut command = json!({
             "type": "message.dispatch",
-            "commandId": format!("command:steer-follow-up:{message_id}"),
+            "commandId": fallback_command_id,
             "threadId": thread_id,
             "messageId": message_id,
             "text": message["text"],
@@ -3177,8 +3423,48 @@ impl Inner {
                 command[field] = message[field].clone();
             }
         }
-        if let Err(e) = self.dispatch_value(command).await {
-            eprintln!("conn-engine: could not queue a declined steer: {e}");
+        let commit_gate: Arc<dyn crate::guard::CommitGate> =
+            Arc::clone(&self.steer_commit_gate) as Arc<dyn crate::guard::CommitGate>;
+        let mut dispatch_failures = 0u32;
+        loop {
+            self.verify_steer_delivery_open().await.map_err(|reason| {
+                format!(
+                    "steer aborted before fallback dispatch (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {reason}"
+                )
+            })?;
+            match self
+                .dispatch_value_guarded(command.clone(), None, Some(Arc::clone(&commit_gate)))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(crate::engine::DispatchError::StoreBusy(e)) => {
+                    if !self.can_retry_steer().await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss while queuing declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                        ));
+                    }
+                    #[cfg(test)]
+                    if let Some(busy) = lock(&self.worker_hooks).steer_busy.take() {
+                        let _ = busy.send(());
+                    }
+                    dispatch_failures += 1;
+                    eprintln!(
+                        "conn-engine: transient store lock queuing declined steer, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                    );
+                    if !self.wait_steer_retry(dispatch_failures).await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss after fallback backoff (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let detail = format!(
+                        "could not queue a declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    return Err(detail);
+                }
+            }
         }
     }
 
@@ -3997,4 +4283,194 @@ fn native_thread_id(provider_thread: &Value) -> Option<String> {
     provider_thread["nativeThreadRef"]["nativeId"]
         .as_str()
         .map(str::to_owned)
+}
+
+/// Outcome of a fail-closed store-ownership check for steer delivery.
+enum SteerOwnership {
+    Owned,
+    Busy(String),
+    Lost(String),
+}
+
+struct SteerGateState {
+    closed: bool,
+    in_flight: usize,
+}
+
+/// Admission and drain gate for steer delivery and fallback commits:
+/// - `state` is a tiny leaf mutex held only to inspect/update `{ closed, in_flight }` (never held
+///   across SQLite I/O or any `.await`).
+/// - `close_for_shutdown()` publishes `closed = true` and `shutdown_entered = true` synchronously
+///   on the very first poll of `shutdown()`, refusing any subsequent `commit_if_open` or
+///   `admit_steer_turn`, while `wait_drained().await` asynchronously waits for any already-admitted
+///   in-flight commit without blocking the Tokio executor thread.
+/// - `execution` serializes the synchronous commit callback against `close_for_drop()`. Drop
+///   closes admission, interrupts any running SQLite statement, then joins this critical section.
+///   Interrupt alone cannot fence a COMMIT that has not started yet. The callback runs on the
+///   blocking store worker and must not await the Tokio executor or acquire provider state.
+pub(crate) struct SteerFallbackCommitGate {
+    state: std::sync::Mutex<SteerGateState>,
+    execution: std::sync::Mutex<()>,
+    drained: tokio::sync::Notify,
+    shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+    engine_dropped: Arc<std::sync::atomic::AtomicBool>,
+    interrupt_handle: rusqlite::InterruptHandle,
+    #[cfg(test)]
+    pub(crate) in_commit_pause:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl SteerFallbackCommitGate {
+    pub(crate) fn new(
+        shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+        engine_dropped: Arc<std::sync::atomic::AtomicBool>,
+        interrupt_handle: rusqlite::InterruptHandle,
+    ) -> Self {
+        Self {
+            state: std::sync::Mutex::new(SteerGateState {
+                closed: false,
+                in_flight: 0,
+            }),
+            execution: std::sync::Mutex::new(()),
+            drained: tokio::sync::Notify::new(),
+            shutdown_entered,
+            engine_dropped,
+            interrupt_handle,
+            #[cfg(test)]
+            in_commit_pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Synchronously closes admission on the first poll of `shutdown()`. Returns `true` when an
+    /// already-admitted fallback commit is in flight and should be awaited via [`Self::wait_drained`].
+    pub(crate) fn close_for_shutdown(&self) -> bool {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        self.shutdown_entered.store(true, Ordering::SeqCst);
+        state.in_flight > 0
+    }
+
+    /// Asynchronously waits until every already-admitted in-flight fallback commit finishes.
+    pub(crate) async fn wait_drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.state).in_flight == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Closes admission and waits for any executing commit before returning. An admitted
+    /// worker that has not acquired `execution` yet sees `engine_dropped` and refuses to commit.
+    /// Never hold `state` while joining: the worker's drain guard needs it on exit.
+    pub(crate) fn close_for_drop(&self) {
+        let in_flight = {
+            let mut state = lock(&self.state);
+            state.closed = true;
+            self.engine_dropped.store(true, Ordering::SeqCst);
+            state.in_flight
+        };
+        if in_flight > 0 {
+            self.interrupt_handle.interrupt();
+        }
+        // SQLite interrupt has no effect between statements. Join even if its final ownership
+        // check already passed, so no worker can execute COMMIT after this method returns.
+        let _execution = lock(&self.execution);
+    }
+
+    /// Atomically checks that admission is still open, constructs the provider `steer_turn`
+    /// future, and executes its first poll before releasing the tiny leaf mutex so neither
+    /// `Drop` nor `shutdown()` can finish between the final gate check and `steer_turn` starting.
+    pub(crate) async fn admit_and_start_steer_turn<'a, R>(
+        &self,
+        start: impl FnOnce() -> conn_provider::BoxFuture<'a, R>,
+    ) -> Result<R, &'static str> {
+        let mut start = Some(start);
+        let mut fut: Option<conn_provider::BoxFuture<'a, R>> = None;
+        std::future::poll_fn(|cx| {
+            if let Some(start) = start.take() {
+                let state = lock(&self.state);
+                if self.engine_dropped.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(Err("engine dropped"));
+                }
+                if state.closed || self.shutdown_entered.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(Err("shutdown entered"));
+                }
+                let mut f = start();
+                return match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(out) => std::task::Poll::Ready(Ok(out)),
+                    std::task::Poll::Pending => {
+                        fut = Some(f);
+                        std::task::Poll::Pending
+                    }
+                };
+            }
+            match fut
+                .as_mut()
+                .expect("steer future initialized on first poll")
+                .as_mut()
+                .poll(cx)
+            {
+                std::task::Poll::Ready(out) => std::task::Poll::Ready(Ok(out)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
+impl crate::guard::CommitGate for SteerFallbackCommitGate {
+    fn commit_if_open(&self, commit: &mut dyn FnMut()) -> crate::guard::CommitDecision {
+        {
+            let mut state = lock(&self.state);
+            if state.closed
+                || self.shutdown_entered.load(Ordering::Acquire)
+                || self.engine_dropped.load(Ordering::Acquire)
+            {
+                return crate::guard::CommitDecision::Refused;
+            }
+            state.in_flight += 1;
+        }
+        struct InFlightGuard<'a>(&'a SteerFallbackCommitGate);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let done = {
+                    let mut state = lock(&self.0.state);
+                    state.in_flight -= 1;
+                    state.closed && state.in_flight == 0
+                };
+                if done {
+                    self.0.drained.notify_waiters();
+                }
+            }
+        }
+        let _guard = InFlightGuard(self);
+        #[cfg(test)]
+        {
+            let pause = lock(&self.in_commit_pause).take();
+            if let Some((paused, release)) = pause {
+                let _ = paused.send(());
+                let _ = release.recv();
+            }
+        }
+        // Keep the drop check and the entire synchronous commit in one critical section.
+        // `state` stays free, so shutdown can close admission and drain asynchronously.
+        let _execution = lock(&self.execution);
+        if self.engine_dropped.load(Ordering::Acquire) {
+            return crate::guard::CommitDecision::Refused;
+        }
+        commit();
+        crate::guard::CommitDecision::Committed
+    }
+
+    fn wait_until_open(&self) -> conn_provider::BoxFuture<'static, bool> {
+        let closed = lock(&self.state).closed;
+        let open = !closed
+            && !self.shutdown_entered.load(Ordering::Acquire)
+            && !self.engine_dropped.load(Ordering::Acquire);
+        Box::pin(async move { open })
+    }
 }

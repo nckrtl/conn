@@ -32,5 +32,9 @@ cc.workspace = true
 [[example]]
 name = "cef_smoke"
 
+[[test]]
+name = "early_malloc_zone"
+harness = false
+
 [lints]
 workspace = true

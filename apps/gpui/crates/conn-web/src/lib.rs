@@ -180,11 +180,29 @@ pub struct StartOptions {
     pub profile_dir: Option<PathBuf>,
 }
 
+/// Registers Chromium's early delegating malloc zone (`DelegatingDefaultZoneForPartitionAlloc`)
+/// at `malloc_zones[0]` on macOS (no-op on other platforms).
+///
+/// Call at the **very top of `main()`**, before spawning any threads (and before
+/// [`maybe_run_subprocess`]), so that when CEF is later `dlopen`ed on a background thread while
+/// Tokio/GPUI workers are actively allocating and freeing, CEF unregisters only the delegating
+/// wrapper and never temporarily removes `DefaultMallocZone` from `malloc_zones[]`.
+///
+/// Idempotent: guarded by `dispatch_once` (safe across repeated calls and `dx --hot-patch`).
+pub fn register_early_malloc_zone() {
+    #[cfg(target_os = "macos")]
+    {
+        mac::early_zone::register_early_malloc_zone();
+    }
+}
+
 /// Intercepts CEF helper subprocess invocations (`--type=...`).
 ///
-/// Must be the **first** call in `main()` of any binary that hosts `conn-web`:
+/// Must be called at the top of `main()` of any binary that hosts `conn-web`, right after
+/// [`register_early_malloc_zone`]:
 ///
 /// ```no_run
+/// conn_web::register_early_malloc_zone();
 /// if let Some(code) = conn_web::maybe_run_subprocess() {
 ///     std::process::exit(code);
 /// }

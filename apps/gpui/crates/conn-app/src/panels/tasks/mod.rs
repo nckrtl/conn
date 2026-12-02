@@ -314,7 +314,7 @@ impl TasksPanel {
         panel
     }
 
-    /// Subscribes to app-wide Orbit Gateway Reverb events (`FleetChanged`, `ProfileChanged`)
+    /// Subscribes to app-wide Orbit Gateway NATS events (`FleetChanged`, `ProfileChanged`)
     /// from this panel's shared `private-orbit` WebSocket follower.
     pub(crate) fn subscribe_orbit_events(
         &self,
@@ -323,7 +323,7 @@ impl TasksPanel {
     }
 
     /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
-    /// shared Reverb WebSocket so `conn.profile.updated` broadcasts arrive live.
+    /// shared Orbit NATS follower so `PROFILE_NOTICES` broadcasts arrive live.
     pub(crate) fn set_orbit_profile_channel(&self, channel: Option<String>) {
         if let Some(follower) = &self._follower {
             follower.set_profile_channel(channel);

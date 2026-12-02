@@ -106,7 +106,9 @@ pub struct FakeProvider {
     fail_fork: bool,
     /// Stop and rollback take this long after their work, as a slow provider.
     control_delay: std::time::Duration,
-    steering: bool,
+    steering: Arc<AtomicBool>,
+    /// Number of times `steer_turn` was invoked on any session of this provider.
+    pub steer_calls: Arc<AtomicUsize>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
     background_wait: bool,
     close_delay: std::time::Duration,
@@ -200,7 +202,8 @@ impl FakeProvider {
             fail_rollbacks: Arc::new(AtomicUsize::new(0)),
             fail_fork: false,
             control_delay: std::time::Duration::ZERO,
-            steering: true,
+            steering: Arc::new(AtomicBool::new(true)),
+            steer_calls: Arc::new(AtomicUsize::new(0)),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
             close_interrupts: false,
@@ -325,9 +328,14 @@ impl FakeProvider {
         self
     }
 
-    pub fn without_steering(mut self) -> Self {
-        self.steering = false;
+    pub fn without_steering(self) -> Self {
+        self.steering.store(false, Ordering::SeqCst);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_steering(&self, enabled: bool) {
+        self.steering.store(enabled, Ordering::SeqCst);
     }
 
     /// A provider whose sessions have no background roster to mark (`awaitBackgroundTasks`
@@ -378,7 +386,9 @@ struct FakeSession {
     /// Gone after `close`.
     events: Mutex<Option<mpsc::Sender<ProviderEvent>>>,
     turn: Arc<Mutex<Option<Turn>>>,
-    steering: bool,
+    steering: Arc<AtomicBool>,
+    /// Number of times `steer_turn` was invoked on any session of this provider.
+    pub steer_calls: Arc<AtomicUsize>,
     background: Arc<AtomicBool>,
     background_wait: bool,
     /// The background roster of the `background-task` script: task id and whether it is
@@ -505,7 +515,7 @@ impl Provider for FakeProvider {
             if let Some(native) = self.capabilities["turns"].get("supportsNativeResume") {
                 capabilities["turns"]["supportsNativeResume"] = native.clone();
             }
-            if !self.steering {
+            if !self.steering.load(Ordering::SeqCst) {
                 capabilities["turns"]["supportsActiveSteering"] = json!(false);
             }
             Ok(OpenedSession {
@@ -546,7 +556,8 @@ impl Provider for FakeProvider {
                     driver: self.driver().to_owned(),
                     events: Mutex::new(Some(tx)),
                     turn: Arc::new(Mutex::new(None)),
-                    steering: self.steering,
+                    steering: self.steering.clone(),
+                    steer_calls: self.steer_calls.clone(),
                     background: Arc::new(AtomicBool::new(false)),
                     background_wait: self.background_wait,
                     roster: Arc::default(),
@@ -1375,6 +1386,7 @@ impl Session for FakeSession {
 
     fn steer_turn(&self, input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
+            self.steer_calls.fetch_add(1, Ordering::SeqCst);
             #[cfg(test)]
             let held = crate::lock(&self.steer_receipt).take();
             #[cfg(test)]
@@ -1383,7 +1395,7 @@ impl Session for FakeSession {
                 let _ = release.await;
                 return Ok(());
             }
-            if !self.steering {
+            if !self.steering.load(Ordering::SeqCst) {
                 return Err(ProviderError::Unsupported {
                     operation: "steer_turn",
                 });

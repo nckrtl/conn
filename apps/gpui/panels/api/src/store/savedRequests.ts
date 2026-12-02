@@ -383,7 +383,7 @@ function saveBinding(key: string, keepalive = false): void {
     } catch (error) {
       // Kept in memory and in this session's storage; retried on the next edit or load.
       if (lastSent.get(key) === body) lastSent.delete(key);
-      console.warn("API Client: could not save requests", error);
+      console.warn("API: could not save requests", error);
     }
   });
   chains.set(scope, next);

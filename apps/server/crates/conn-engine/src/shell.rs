@@ -27,7 +27,7 @@ fn one(tx: &Tx<'_>, sql: &str, args: &[&dyn rusqlite::ToSql]) -> StoreResult<Opt
         .query_row(sql, args, |row| row.get::<_, String>(0))
         .optional()
         .map(|body| body.and_then(|text| serde_json::from_str(&text).ok()))
-        .map_err(|e| format!("store: {e}"))
+        .map_err(crate::store::err)
 }
 
 /// The shell's `pendingBackgroundTasks` (`derivePendingBackgroundWork`). Only background
@@ -104,13 +104,13 @@ fn background_items(
     let mut item_stmt = tx
         .conn()
         .prepare(ACTIVE_BACKGROUND_ITEMS_SQL)
-        .map_err(|e| format!("store: {e}"))?;
+        .map_err(crate::store::err)?;
     let item_rows = item_stmt
         .query_map(params![thread_id], |row| row.get::<_, String>(0))
-        .map_err(|e| format!("store: {e}"))?;
+        .map_err(crate::store::err)?;
     let mut items = Vec::new();
     for row in item_rows {
-        let text = row.map_err(|e| format!("store: {e}"))?;
+        let text = row.map_err(crate::store::err)?;
         if let Ok(value) = serde_json::from_str(&text) {
             items.push(value);
         }
@@ -118,12 +118,12 @@ fn background_items(
     let mut rolled_stmt = tx
         .conn()
         .prepare(ROLLED_BACK_RUN_IDS_SQL)
-        .map_err(|e| format!("store: {e}"))?;
+        .map_err(crate::store::err)?;
     let rolled_back: std::collections::HashSet<String> = rolled_stmt
         .query_map(params![thread_id], |row| row.get::<_, String>(0))
-        .map_err(|e| format!("store: {e}"))?
+        .map_err(crate::store::err)?
         .collect::<rusqlite::Result<_>>()
-        .map_err(|e| format!("store: {e}"))?;
+        .map_err(crate::store::err)?;
     Ok((items, rolled_back))
 }
 
@@ -208,7 +208,35 @@ pub(crate) fn silent_run_sql() -> String {
     )
 }
 
+#[cfg(test)]
+static SHELL_BUSY_FAULT_THREADS: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Test hook: inject a single SQLite `BUSY` error during [`thread_shell`] for `thread_id`.
+#[cfg(test)]
+pub(crate) fn inject_busy_once(thread_id: &str) {
+    crate::lock(&SHELL_BUSY_FAULT_THREADS).push(thread_id.to_owned());
+}
+
+#[cfg(test)]
+fn take_busy_fault(thread_id: &str) -> bool {
+    let mut pending = crate::lock(&SHELL_BUSY_FAULT_THREADS);
+    if let Some(pos) = pending.iter().position(|id| id == thread_id) {
+        pending.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
+    #[cfg(test)]
+    if take_busy_fault(thread_id) {
+        return Err(crate::store::err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("injected thread_shell commit busy".into()),
+        )));
+    }
     let thread = tx
         .thread(thread_id)?
         .ok_or_else(|| format!("thread {thread_id} has no row"))?;
@@ -219,7 +247,7 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
             [thread_id],
             |row| row.get(0),
         )
-        .map_err(|e| format!("store: {e}"))?;
+        .map_err(crate::store::err)?;
 
     // `latestUnheldRun`: the newest run, a queued one too (the thread shows `queued` while a
     // message waits behind a running turn), but not a run held in the queue, nor a run

@@ -3,3 +3,4 @@
 # `build` script, and conn-panel.json. apps/gpui/scripts/stage-panels.sh builds them and
 # stages each at Contents/Resources/panels/<manifest id>.
 apps/gpui/panels/api
+apps/gpui/panels/mcp

@@ -281,9 +281,8 @@ impl Drop for SqliteEngine {
     /// nothing more, and an effect still running (only a test outlives its engine) fails its
     /// next write (`Store::take_ownership`).
     fn drop(&mut self) {
-        self.inner
-            .engine_dropped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.steer_commit_gate.close_for_drop();
+        self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
 }
@@ -345,8 +344,14 @@ pub(crate) struct Inner {
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.
     pub(crate) command_output: crate::output::CommandOutputHub,
-    /// Set when shutdown begins; no provider session opens after it.
+    /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
+    /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
+    pub(crate) shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes steer fallback `tx.commit` against `shutdown()` and `Drop`.
+    pub(crate) steer_commit_gate: Arc<crate::runner::SteerFallbackCommitGate>,
+    /// Woken when `shutdown()` or `Drop` runs so retry backoffs exit immediately.
+    pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
     pub(crate) checkpoints: Option<Arc<crate::checkpoint::Checkpoints>>,
     /// [`EngineConfig::runtime_policy_override`].
@@ -587,6 +592,12 @@ impl SqliteEngine {
         let shell_notify = store.shell_published.clone();
         let thread_wakes = store.thread_wakes.clone();
         let limit_recovery_wake = store.limit_recovery_wake.clone();
+        let shutdown_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let steer_commit_gate = Arc::new(crate::runner::SteerFallbackCommitGate::new(
+            Arc::clone(&shutdown_entered),
+            Arc::clone(&engine_dropped),
+            store.interrupt_handle(),
+        ));
         let engine = Self {
             inner: Arc::new(Inner {
                 store: Arc::new(Mutex::new(store)),
@@ -603,6 +614,9 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                shutdown_entered,
+                steer_commit_gate,
+                shutdown_wake: Arc::new(tokio::sync::Notify::new()),
                 home,
                 scratch,
                 titles: config.title_generator.clone(),
@@ -1014,13 +1028,17 @@ pub(crate) enum DispatchError {
     Rejected(String),
     /// [`CommandError::ThreadArchived`]: the public dispatch names T3's error as the cause.
     ThreadArchived(String),
+    /// Transient SQLite `BUSY`/`LOCKED` contention; retryable by callers such as steer fallback.
+    StoreBusy(String),
     Internal(String),
 }
 
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Rejected(message) | Self::ThreadArchived(message) | Self::Internal(message)) =
-            self;
+        let (Self::Rejected(message)
+        | Self::ThreadArchived(message)
+        | Self::StoreBusy(message)
+        | Self::Internal(message)) = self;
         f.write_str(message)
     }
 }
@@ -1028,6 +1046,24 @@ impl std::fmt::Display for DispatchError {
 impl Inner {
     pub(crate) async fn lock_thread(&self, thread_id: &str) -> crate::thread_locks::Guard<'_> {
         self.thread_gates.lock(thread_id).await
+    }
+
+    /// Runs `f` on the writer connection and classifies a failed `StoreResult` as
+    /// [`DispatchError::StoreBusy`] when SQLite reported `BUSY` or `LOCKED`.
+    async fn db_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, DispatchError> {
+        let (result, locked) = self
+            .db(move |store| crate::store::capture_sqlite_lock(|| f(store)))
+            .await;
+        result.map_err(|message| {
+            if locked {
+                DispatchError::StoreBusy(message)
+            } else {
+                DispatchError::Internal(message)
+            }
+        })
     }
 
     /// Runs `f` on the blocking pool against the single writer connection, so SQLite never
@@ -1174,7 +1210,7 @@ impl Inner {
             .to_owned();
         let id = command_id.clone();
         let (seen, found) = self
-            .db(
+            .db_store(
                 move |store| -> Result<(bool, Option<ChildCheckout>), String> {
                     let seen = store.receipt(&id)?.is_some();
                     let tx = store.tx()?;
@@ -1183,8 +1219,7 @@ impl Inner {
                     Ok((seen, found?))
                 },
             )
-            .await
-            .map_err(DispatchError::Internal)?;
+            .await?;
         if seen {
             return Ok((command, None));
         }
@@ -1281,7 +1316,7 @@ impl Inner {
         let tid = thread_id.clone();
         let inst = instance.clone();
         let (current, capabilities) = self
-            .db(move |store| -> Result<(Value, Option<Value>), String> {
+            .db_store(move |store| -> Result<(Value, Option<Value>), String> {
                 let tx = store.tx()?;
                 let current = tx
                     .thread(&tid)?
@@ -1295,8 +1330,7 @@ impl Inner {
                 tx.rollback();
                 Ok((current, capabilities))
             })
-            .await
-            .map_err(DispatchError::Internal)?;
+            .await?;
         let current = commands::normalize_model_selection(&current);
         let same_instance = current["instanceId"] == target["instanceId"];
         let plan = match (same_instance && current != target, capabilities) {
@@ -1341,7 +1375,7 @@ impl Inner {
         }
         let tid = command["threadId"].as_str().unwrap_or_default().to_owned();
         let instance = self
-            .db(move |store| -> Result<Option<String>, String> {
+            .db_store(move |store| -> Result<Option<String>, String> {
                 let tx = store.tx()?;
                 let thread = tx.thread(&tid)?;
                 tx.rollback();
@@ -1352,8 +1386,7 @@ impl Inner {
                         .to_owned()
                 }))
             })
-            .await
-            .map_err(DispatchError::Internal)?;
+            .await?;
         // No thread: the handler refuses the command.
         let Some(instance) = instance else {
             return Ok(command);
@@ -1385,7 +1418,7 @@ impl Inner {
             None => {
                 let tid = command["threadId"].as_str().unwrap_or_default().to_owned();
                 let instance = self
-                    .db(move |store| -> Result<Option<String>, String> {
+                    .db_store(move |store| -> Result<Option<String>, String> {
                         let tx = store.tx()?;
                         let thread = tx.thread(&tid)?;
                         tx.rollback();
@@ -1395,8 +1428,7 @@ impl Inner {
                                 .map(str::to_owned)
                         }))
                     })
-                    .await
-                    .map_err(DispatchError::Internal)?;
+                    .await?;
                 // No thread: the handler refuses the command.
                 let Some(instance) = instance else {
                     return Ok(command);
@@ -1440,9 +1472,8 @@ impl Inner {
         }
         let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
         let seen = self
-            .db(move |store| store.receipt(&command_id))
-            .await
-            .map_err(DispatchError::Internal)?;
+            .db_store(move |store| store.receipt(&command_id))
+            .await?;
         if seen.is_some() {
             return Ok((command, None));
         }
@@ -1548,118 +1579,123 @@ impl Inner {
         #[cfg(test)]
         let inner = self.clone();
         let receipt_thread = receipt_thread_id(&command);
-        let outcome = self
+        let (outcome, locked) = self
             .db(move |store| {
-                let key = ReceiptKey {
-                    command_id: &command_id,
-                    command_type: &command_type,
-                    owner: ReceiptOwner::Thread(&receipt_thread),
-                };
-                if let Some(receipt) = store.outcome(&command_id).map_err(CommandError::Store)? {
-                    let seq = replay(&key, receipt, guard.is_some())?;
-                    // T3's `replayCommandReceipt` checks the queue again for these two.
-                    let only = command["runId"].as_str();
-                    match command_type.as_str() {
-                        "queue.resume" | "queued-run.start" => {
-                            let mut tx = store.tx().map_err(CommandError::Store)?;
-                            let started =
-                                commands::start_next_queued(&mut tx, &receipt_thread, only)
-                                    .map_err(CommandError::Store)?;
-                            if let Err(e) = tx.enqueue(Some(&command_id), started.as_slice()) {
+                crate::store::capture_sqlite_lock(|| {
+                    let key = ReceiptKey {
+                        command_id: &command_id,
+                        command_type: &command_type,
+                        owner: ReceiptOwner::Thread(&receipt_thread),
+                    };
+                    if let Some(receipt) =
+                        store.outcome(&command_id).map_err(CommandError::Store)?
+                    {
+                        let seq = replay(&key, receipt, guard.is_some())?;
+                        // T3's `replayCommandReceipt` checks the queue again for these two.
+                        let only = command["runId"].as_str();
+                        match command_type.as_str() {
+                            "queue.resume" | "queued-run.start" => {
+                                let mut tx = store.tx().map_err(CommandError::Store)?;
+                                let started =
+                                    commands::start_next_queued(&mut tx, &receipt_thread, only)
+                                        .map_err(CommandError::Store)?;
+                                if let Err(e) = tx.enqueue(Some(&command_id), started.as_slice()) {
+                                    tx.rollback();
+                                    return Err(CommandError::Store(e));
+                                }
+                                tx.commit(None).map_err(CommandError::Store)?;
+                            }
+                            _ => {}
+                        }
+                        return Ok((seq, true));
+                    }
+                    let mut tx = store.tx().map_err(CommandError::Store)?;
+                    if let Some(guard) = &guard
+                        && let Err(error) = crate::guard::check(&tx, guard, &command)
+                    {
+                        tx.rollback();
+                        return Err(error);
+                    }
+                    // A launch's admission, under the thread lock and before the decision: its
+                    // refusal is not recorded, so the launch id stays usable.
+                    if let Err(error) = commands::admit_launch(&tx, &command) {
+                        tx.rollback();
+                        return Err(error);
+                    }
+                    if let Some(host) = &host
+                        && let Some((project, instance)) =
+                            dispatch_target(&tx, &command).map_err(CommandError::Store)?
+                        && !host.provider_instance_enabled(project.as_deref(), &instance)
+                    {
+                        tx.rollback();
+                        return Err(CommandError::Rejected(format!(
+                            "Provider instance \"{instance}\" is disabled for project {}.",
+                            project.unwrap_or_default()
+                        )));
+                    }
+                    match handler(&mut tx, command) {
+                        Ok(effects) => {
+                            // The effects commit with the command (T3's `EventSink`), so a caller
+                            // that goes away now cannot lose them.
+                            #[cfg(test)]
+                            inner.test_commit_pause(&command_id);
+                            if let Err(e) = tx.enqueue(Some(&command_id), &effects) {
                                 tx.rollback();
                                 return Err(CommandError::Store(e));
                             }
-                            tx.commit(None).map_err(CommandError::Store)?;
-                        }
-                        _ => {}
-                    }
-                    return Ok((seq, true));
-                }
-                let mut tx = store.tx().map_err(CommandError::Store)?;
-                if let Some(guard) = &guard
-                    && let Err(error) = crate::guard::check(&tx, guard, &command)
-                {
-                    tx.rollback();
-                    return Err(error);
-                }
-                // A launch's admission, under the thread lock and before the decision: its
-                // refusal is not recorded, so the launch id stays usable.
-                if let Err(error) = commands::admit_launch(&tx, &command) {
-                    tx.rollback();
-                    return Err(error);
-                }
-                if let Some(host) = &host
-                    && let Some((project, instance)) =
-                        dispatch_target(&tx, &command).map_err(CommandError::Store)?
-                    && !host.provider_instance_enabled(project.as_deref(), &instance)
-                {
-                    tx.rollback();
-                    return Err(CommandError::Rejected(format!(
-                        "Provider instance \"{instance}\" is disabled for project {}.",
-                        project.unwrap_or_default()
-                    )));
-                }
-                match handler(&mut tx, command) {
-                    Ok(effects) => {
-                        // The effects commit with the command (T3's `EventSink`), so a caller
-                        // that goes away now cannot lose them.
-                        #[cfg(test)]
-                        inner.test_commit_pause(&command_id);
-                        if let Err(e) = tx.enqueue(Some(&command_id), &effects) {
-                            tx.rollback();
-                            return Err(CommandError::Store(e));
-                        }
-                        let seq = match &commit_gate {
-                            None => tx.commit(Some(&key)).map_err(CommandError::Store)?,
-                            Some(commit_gate) => {
-                                // The access decision and the commit are one step.
-                                let mut pending = Some(tx);
-                                let mut committed = None;
-                                let decision = commit_gate.commit_if_open(&mut || {
+                            let seq = match &commit_gate {
+                                None => tx.commit(Some(&key)).map_err(CommandError::Store)?,
+                                Some(commit_gate) => {
+                                    // The access decision and the commit are one step.
+                                    let mut pending = Some(tx);
+                                    let mut committed = None;
+                                    let decision = commit_gate.commit_if_open(&mut || {
+                                        if let Some(tx) = pending.take() {
+                                            committed = Some(tx.commit(Some(&key)));
+                                        }
+                                    });
                                     if let Some(tx) = pending.take() {
-                                        committed = Some(tx.commit(Some(&key)));
+                                        tx.rollback();
                                     }
-                                });
-                                if let Some(tx) = pending.take() {
-                                    tx.rollback();
-                                }
-                                match (decision, committed) {
-                                    (crate::guard::CommitDecision::Committed, Some(result)) => {
-                                        result.map_err(CommandError::Store)?
-                                    }
-                                    (crate::guard::CommitDecision::Paused, _) => {
-                                        return Err(CommandError::Rejected(
-                                            crate::guard::COMMIT_PAUSED.into(),
-                                        ));
-                                    }
-                                    _ => {
-                                        return Err(CommandError::Rejected(
-                                            "The caller's access was revoked.".into(),
-                                        ));
+                                    match (decision, committed) {
+                                        (crate::guard::CommitDecision::Committed, Some(result)) => {
+                                            result.map_err(CommandError::Store)?
+                                        }
+                                        (crate::guard::CommitDecision::Paused, _) => {
+                                            return Err(CommandError::Rejected(
+                                                crate::guard::COMMIT_PAUSED.into(),
+                                            ));
+                                        }
+                                        _ => {
+                                            return Err(CommandError::Rejected(
+                                                "The caller's access was revoked.".into(),
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                        };
-                        Ok((seq, false))
-                    }
-                    Err(e) => {
-                        tx.rollback();
-                        // T3 records the refusal, so a retry gets it again instead of a second
-                        // try. Refusals made before the decision (access, a disabled provider)
-                        // stay open, as T3's mode-limit refusals do.
-                        if let CommandError::Rejected(refusal) = &e {
-                            store
-                                .record_refusal(&key, refusal)
-                                .map_err(CommandError::Store)?;
+                            };
+                            Ok((seq, false))
                         }
-                        Err(e)
+                        Err(e) => {
+                            tx.rollback();
+                            // T3 records the refusal, so a retry gets it again instead of a second
+                            // try. Refusals made before the decision (access, a disabled provider)
+                            // stay open, as T3's mode-limit refusals do.
+                            if let CommandError::Rejected(refusal) = &e {
+                                store
+                                    .record_refusal(&key, refusal)
+                                    .map_err(CommandError::Store)?;
+                            }
+                            Err(e)
+                        }
                     }
-                }
+                })
             })
             .await;
         outcome.map_err(|e| match e {
             CommandError::Rejected(message) => DispatchError::Rejected(message),
             CommandError::ThreadArchived(message) => DispatchError::ThreadArchived(message),
+            CommandError::Store(message) if locked => DispatchError::StoreBusy(message),
             CommandError::Store(message) => DispatchError::Internal(message),
         })
     }
@@ -1746,10 +1782,21 @@ impl Inner {
                 thread_id,
                 run_id,
                 message_id,
+                attempt_id,
+                command_id,
                 model_selection,
             } => {
-                self.steer(thread_id, run_id, message_id, model_selection)
-                    .await
+                return EffectSettlement::Settle(
+                    self.steer(
+                        thread_id,
+                        run_id,
+                        message_id,
+                        attempt_id,
+                        command_id,
+                        model_selection,
+                    )
+                    .await,
+                );
             }
             Effect::Interrupt { thread_id, run_id } => self.interrupt(thread_id, run_id).await,
             Effect::AbandonStart { thread_id, run_id } => {
@@ -2046,7 +2093,7 @@ impl Inner {
                     .find_map(|code| message.strip_prefix(code)?.strip_prefix(": "));
                 (text.map_or(message.clone(), str::to_owned), false)
             }
-            DispatchError::Internal(message) => (message, true),
+            DispatchError::Internal(message) | DispatchError::StoreBusy(message) => (message, true),
         };
         let first_message = input
             .get("initialMessage")
@@ -2420,7 +2467,9 @@ fn dispatch_refusal(command: &Value, error: DispatchError) -> EngineError<Dispat
             });
             rejected(contract_error(body))
         }
-        DispatchError::Internal(message) => EngineError::Internal(message),
+        DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
+            EngineError::Internal(message)
+        }
     }
 }
 
@@ -2607,7 +2656,9 @@ impl Engine for SqliteEngine {
                             refusal.unwrap_or_else(|| json!({"code": null, "message": message})),
                         )
                     }
-                    DispatchError::Internal(message) => EngineError::Internal(message),
+                    DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
+                        EngineError::Internal(message)
+                    }
                 })
         })
     }
@@ -2698,7 +2749,9 @@ impl Engine for SqliteEngine {
                         || json!({"code": null, "message": message}),
                     )))
                 }
-                Err(DispatchError::Internal(message)) => Err(EngineError::Internal(message)),
+                Err(DispatchError::Internal(message) | DispatchError::StoreBusy(message)) => {
+                    Err(EngineError::Internal(message))
+                }
             }
         })
     }
@@ -2847,7 +2900,15 @@ impl Engine for SqliteEngine {
             self.inner
                 .shutting_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Synchronously close the steer gate on the very first poll of `shutdown()`, before
+            // any `.await`, so no new fallback commit or `steer_turn` can be admitted after
+            // `shutdown()` begins; then asynchronously await any already-admitted commit.
+            let has_in_flight = self.inner.steer_commit_gate.close_for_shutdown();
+            self.inner.shutdown_wake.notify_waiters();
             self.inner.effects_wake.notify_one();
+            if has_in_flight {
+                self.inner.steer_commit_gate.wait_drained().await;
+            }
             // No launch starts after the flag. Admitted ones get their worktree setup
             // cancelled (conn-vcs removes what it made) and a grace to commit or clean up, as
             // T3 closes its preparation scope. A worktree a crash leaves stays on disk, as
@@ -2889,6 +2950,7 @@ impl Engine for SqliteEngine {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
 

@@ -1,6 +1,6 @@
 {
   "id": "api-addon",
-  "name": "API Client",
+  "name": "API",
   "icon": "plug",
   "needsProject": false,
   "entry": "dist/index.html",
@@ -8,7 +8,7 @@
   "tools": [
     {
       "name": "api_request",
-      "description": "Populate and optionally send an HTTP request in the API Client panel.",
+      "description": "Populate and optionally send an HTTP request in the API panel.",
       "inputSchema": {
         "type": "object",
         "properties": {

@@ -99,10 +99,8 @@ impl Transport {
     /// Lets a stdio server's last stderr arrive before a failed connect reports it.
     pub(crate) async fn settle_stderr(&self) {
         if let Self::Stdio(transport) = self {
-            let handle = lock(&transport.stderr_reader).take();
-            if let Some(handle) = handle {
-                let _ = tokio::time::timeout(STDERR_SETTLE, handle).await;
-            }
+            let mut reader_done = transport.stderr_done.clone();
+            let _ = tokio::time::timeout(STDERR_SETTLE, reader_done.wait_for(|done| *done)).await;
         }
     }
 }
@@ -125,6 +123,7 @@ pub(crate) struct StdioTransport {
     stopped: AtomicBool,
     stdout_reader: JoinHandle<()>,
     stderr_reader: Mutex<Option<JoinHandle<()>>>,
+    stderr_done: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a stdio server runs.
@@ -183,6 +182,7 @@ impl StdioTransport {
             }
             let _ = inbound.send(Inbound::Closed);
         });
+        let (done_tx, stderr_done) = tokio::sync::watch::channel(false);
         let stderr_reader = stderr.map(|mut stderr| {
             tokio::spawn(async move {
                 let mut buffer = vec![0_u8; 8_192];
@@ -204,6 +204,7 @@ impl StdioTransport {
                     push_tail(&stderr_tail, &text);
                     emitter.emit(McpEventKind::Stderr { text }).await;
                 }
+                done_tx.send_replace(true);
             })
         });
         Ok(Self {
@@ -213,6 +214,7 @@ impl StdioTransport {
             stopped: AtomicBool::new(false),
             stdout_reader,
             stderr_reader: Mutex::new(stderr_reader),
+            stderr_done,
         })
     }
 
@@ -546,6 +548,23 @@ impl Drop for HttpTransport {
     }
 }
 
+/// Aborts a spawned task if dropped before ownership is transferred to `SseTransport`.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn into_inner(mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Legacy HTTP+SSE: one GET event stream for everything the server sends, and POSTs to the
 /// endpoint its first event names.
 #[derive(Debug)]
@@ -579,27 +598,27 @@ impl SseTransport {
             ));
         }
         let (endpoint_tx, endpoint_rx) = oneshot::channel();
-        let reader = tokio::spawn(async move {
+        let reader = AbortOnDrop(Some(tokio::spawn(async move {
             read_event_stream(response, &inbound, Some(endpoint_tx)).await;
             let _ = inbound.send(Inbound::Closed);
-        });
+        })));
         let Ok(path) = endpoint_rx.await else {
-            reader.abort();
             return Err("SSE error: the stream ended before the server named its endpoint.".into());
         };
         let endpoint = match url.join(&path) {
             Ok(endpoint) if endpoint.origin() == url.origin() => endpoint,
             Ok(endpoint) => {
-                reader.abort();
                 return Err(format!(
                     "Endpoint origin does not match connection origin: {}",
                     endpoint.origin().ascii_serialization()
                 ));
             }
             Err(error) => {
-                reader.abort();
                 return Err(format!("SSE error: bad endpoint {path}: {error}"));
             }
+        };
+        let Some(reader) = reader.into_inner() else {
+            return Err("SSE error: reader task missing.".into());
         };
         Ok(Self {
             client,

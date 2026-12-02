@@ -1182,7 +1182,7 @@ pub(crate) fn builtin_web_api_catalog_entry() -> PanelToolCatalogEntry {
             log::warn!("failed to parse built-in web API panel manifest: {err}");
             PanelToolCatalogEntry {
                 id: "api".to_owned(),
-                name: "API Client".to_owned(),
+                name: "API".to_owned(),
                 needs_project: false,
                 url: url.clone(),
                 default_url: url,
@@ -1403,7 +1403,7 @@ mod tests {
             &valid_dir.join(MANIFEST_FILENAME),
             r#"{
                 "id": "api-addon",
-                "name": "API Client",
+                "name": "API",
                 "icon": "plug",
                 "needsProject": false,
                 "entry": "dist/index.html",
@@ -1475,7 +1475,7 @@ mod tests {
         let addons = scan_addons_in(temp.path());
         assert_eq!(addons.len(), 2, "only the two valid add-ons should load");
         assert_eq!(addons[0].manifest.id, "api-addon");
-        assert_eq!(addons[0].manifest.name, "API Client");
+        assert_eq!(addons[0].manifest.name, "API");
         assert_eq!(addons[0].icon_path(), "superhero/plug.svg");
         assert!(!addons[0].manifest.needs_project);
         assert_eq!(addons[0].entry_rel_path.as_deref(), Some("dist/index.html"));
@@ -1574,7 +1574,7 @@ mod tests {
         assert_eq!(addons.len(), 1);
         let api = &addons[0];
         assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
-        assert_eq!(api.manifest.name, "API Client");
+        assert_eq!(api.manifest.name, "API");
         assert!(!api.manifest.needs_project, "opens in projectless threads");
         assert_eq!(
             api.external_url(),

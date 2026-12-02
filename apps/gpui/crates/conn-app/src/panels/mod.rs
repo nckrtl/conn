@@ -181,7 +181,7 @@ pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
     true
 }
 
-/// The API Client add-on that stands in for the native API surface (menu row, `R` shortcut and
+/// The API add-on that stands in for the native API surface (menu row, `R` shortcut and
 /// agents' `api` id). `CONN_WEB_PANEL_API_URL` points it at a dev server rather than replacing it.
 #[must_use]
 pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {

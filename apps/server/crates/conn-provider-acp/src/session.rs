@@ -456,11 +456,9 @@ struct PendingSupersededSettle {
     timer: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Default)]
 enum InitialPrompt {
-    /// No initial prompt is awaiting admission.
-    #[default]
-    Ready,
+    /// Admission was observed, but a busy reply can still require another attempt.
+    Ready { echoes: Vec<String> },
     /// Initial prompt was sent; waiting for genuine peer execution/echo or busy retry.
     Pending {
         sent_at: tokio::time::Instant,
@@ -473,20 +471,46 @@ enum InitialPrompt {
     },
 }
 
+impl Default for InitialPrompt {
+    fn default() -> Self {
+        Self::Ready { echoes: Vec::new() }
+    }
+}
+
 impl InitialPrompt {
     fn mark_ready(&mut self) {
-        if let Self::Pending { changed, .. } = std::mem::take(self) {
+        if let Self::Pending {
+            echoes, changed, ..
+        } = self
+        {
             changed.notify_waiters();
+            *self = Self::Ready {
+                echoes: std::mem::take(echoes),
+            };
         }
     }
 
+    fn clear(&mut self) {
+        self.mark_ready();
+        *self = Self::default();
+    }
+
     fn mark_retrying(&mut self) {
-        if let Self::Pending {
-            retrying, changed, ..
-        } = self
-        {
-            *retrying = true;
-            changed.notify_waiters();
+        match self {
+            Self::Ready { echoes } => {
+                *self = Self::Pending {
+                    sent_at: tokio::time::Instant::now(),
+                    retrying: true,
+                    echoes: std::mem::take(echoes),
+                    changed: Arc::new(tokio::sync::Notify::new()),
+                };
+            }
+            Self::Pending {
+                retrying, changed, ..
+            } => {
+                *retrying = true;
+                changed.notify_waiters();
+            }
         }
     }
 
@@ -1161,7 +1185,7 @@ impl AcpSession {
             state.resumed_outcome = false;
             state.queue_steers = false;
             state.clear_prompt_settlement();
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.prompt_texts.clear();
             state.echo_state.reset();
             state.echo_message_id = None;
@@ -1213,7 +1237,7 @@ impl AcpSession {
                 state.active_prompt = None;
                 state.deliveries.clear();
                 state.retry_prompt = None;
-                state.initial_prompt.mark_ready();
+                state.initial_prompt.clear();
                 state.restart_required = true;
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The ACP agent closed before accepting this prompt.".to_owned(),
@@ -1285,7 +1309,7 @@ impl AcpSession {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
-                initial_prompt: InitialPrompt::Ready,
+                initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),
                 incomplete_turn_usage: false,
@@ -1815,7 +1839,7 @@ impl Inner {
             let mut state = self.state.lock().await;
             state.pending_steer.take();
             state.mapper.clear_steer_hold();
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.echo_state.reset();
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
@@ -1857,7 +1881,7 @@ impl Inner {
         state.deliveries.clear();
         state.superseded_requests.clear();
         state.incomplete_turn_usage = false;
-        state.initial_prompt.mark_ready();
+        state.initial_prompt.clear();
         state.echo_state.reset();
         state.echo_message_id = None;
         state.trailing_echo_blocks.clear();
@@ -1929,7 +1953,7 @@ impl Inner {
         state.mapper.set_incomplete_usage(incomplete_usage);
         state.prompt_request = Some(steer.request);
         state.retry_prompt = None;
-        state.initial_prompt.mark_ready();
+        state.initial_prompt.clear();
         state.echo_state.reset();
         state.echo_message_id = None;
         state.mapper.resume_deferred_turn();
@@ -2028,13 +2052,17 @@ impl Inner {
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
         let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
-        if kind == "compaction_update" {
+        // During backoff, execution and compaction updates belong to draining work,
+        // not to the rejected prompt. Keep its payload until the retry is sent.
+        if (kind == "compaction_update" || turn_execution)
+            && !matches!(
+                state.initial_prompt,
+                InitialPrompt::Pending { retrying: true, .. }
+            )
+        {
             state.retry_prompt = None;
         }
         if turn_execution {
-            // Genuine execution proves the prompt is running: clear `retry_prompt` so a later
-            // busy/error cannot resend an already-executed prompt.
-            state.retry_prompt = None;
             if state.initial_prompt.is_awaiting_evidence() {
                 state.initial_prompt.mark_ready();
             } else if state
@@ -2539,7 +2567,7 @@ impl Inner {
             state.deliveries.clear();
             state.superseded_requests.clear();
             state.incomplete_turn_usage = false;
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.queue_steers = false;
         }
         self.pending_background.store(
@@ -2699,7 +2727,7 @@ impl Inner {
                 state.incomplete_turn_usage = false;
                 state.pending_steer.take();
                 state.mapper.clear_steer_hold();
-                state.initial_prompt.mark_ready();
+                state.initial_prompt.clear();
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The Antigravity agent stopped responding for 15 minutes.".into(),
                     code: None,
@@ -2831,6 +2859,10 @@ impl Inner {
                             state.rekey_delivery(prev, id);
                         }
                         state.retry_prompt = Some(retry);
+                        state.initial_prompt.clear();
+                        state.initial_prompt = InitialPrompt::Ready {
+                            echoes: vec!["continue".into()],
+                        };
                         state.resumed_outcome = true;
                         state.prompt_request = Some(id);
                         state.step_boundary = boundary;
@@ -2855,7 +2887,7 @@ impl Inner {
             return;
         }
         state.retry_prompt = None;
-        state.initial_prompt.mark_ready();
+        state.initial_prompt.clear();
         if self.config.flavor.driver == "antigravity" {
             if let Some(usage) = usage
                 && usage["inputTokens"].as_u64().is_some()
@@ -3228,7 +3260,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 }
                                 state.prompt_request = Some(steer.request);
                                 state.retry_prompt = None;
-                                state.initial_prompt.mark_ready();
+                                state.initial_prompt.clear();
                                 state.echo_state.reset();
                                 state.echo_message_id = None;
                                 state.mapper.clear_steer_hold();
@@ -3358,7 +3390,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     state.incomplete_turn_usage = false;
                     state.pending_steer.take();
                     state.mapper.clear_steer_hold();
-                    state.initial_prompt.mark_ready();
+                    state.initial_prompt.clear();
                     state.echo_state.reset();
                     state.echo_message_id = None;
                     state.trailing_echo_blocks.clear();
@@ -4280,7 +4312,7 @@ impl Session for AcpSession {
                     continue;
                 }
                 match &state.initial_prompt {
-                    InitialPrompt::Ready => break,
+                    InitialPrompt::Ready { .. } => break,
                     InitialPrompt::Pending { retrying: true, .. } => {
                         state.queue_steers = true;
                         return Err(protocol_error(
@@ -4456,7 +4488,7 @@ impl Session for AcpSession {
                 return Ok(());
             }
             let outs = state.mapper.interrupt();
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             inner.deliver(&mut state, outs).await;
             if state.pending_superseded_settle.is_some() {
                 inner.flush_pending_superseded_settle(&mut state).await;
@@ -4554,7 +4586,7 @@ impl Session for AcpSession {
                 state.superseded_requests.clear();
                 state.incomplete_turn_usage = false;
                 state.mapper.clear_steer_hold();
-                state.initial_prompt.mark_ready();
+                state.initial_prompt.clear();
                 state.echo_state.reset();
                 state.echo_message_id = None;
                 state.trailing_echo_blocks.clear();

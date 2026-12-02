@@ -4137,6 +4137,54 @@ async fn antigravity_delayed_echo_during_busy_retry_backoff_does_not_drop_retry(
 }
 
 #[tokio::test(start_paused = true)]
+async fn antigravity_draining_execution_during_busy_retry_backoff_keeps_retry() {
+    for update in [
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "draining"}}),
+        json!({"sessionUpdate": "compaction_update", "compactionId": "old", "status": "completed"}),
+    ] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("initial work", Vec::new()))
+            .await
+            .expect("start turn");
+        let initial = harness.next_outbound().await;
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "id": initial["id"],
+                "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+            }))
+            .await;
+        harness.session.drain().await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": harness.session_id, "update": update}
+            }))
+            .await;
+        harness.session.drain().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let retry = harness.next_outbound().await;
+        assert_eq!(retry["method"], "session/prompt", "{update:?}");
+        assert_ne!(retry["id"], initial["id"]);
+        assert_eq!(retry["params"], initial["params"], "{update:?}");
+        harness.emit_user_echo("initial work").await;
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}
+            }))
+            .await;
+        harness.session.drain().await;
+        tokio::task::yield_now().await;
+        assert!(!harness.session.has_turn().await, "{update:?}");
+        let terminals = harness.terminals();
+        assert_eq!(terminals.len(), 1, "{update:?}: {terminals:?}");
+        assert_eq!(terminals[0]["status"], "completed");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn antigravity_session_info_update_before_busy_error_keeps_retry_payload() {
     let mut harness = MockAgyHarness::open("1.5.20").await;
     harness
@@ -6019,57 +6067,115 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
 
 #[tokio::test(start_paused = true)]
 async fn antigravity_permission_admission_keeps_busy_retry_payload() {
-    let mut harness = MockAgyHarness::open("1.5.20").await;
-    harness
-        .session
-        .start_turn(harness.turn_input("initial work", Vec::new()))
-        .await
-        .expect("start turn");
-    let initial = harness.next_outbound().await;
-    // Permission admission alone does not prove that this prompt executed.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
-            "params": {
-                "sessionId": harness.session_id,
-                "toolCall": {"toolCallId": "read-file", "kind": "read"},
-                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
-            }
-        }))
-        .await;
-    let permission = harness.next_outbound().await;
-    assert_eq!(permission["id"], "permission");
-    assert_eq!(permission["result"]["outcome"]["optionId"], "allow");
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0", "id": initial["id"],
-            "error": {"code": -32603, "message": "Agent is already processing another prompt"}
-        }))
-        .await;
-    harness.session.drain().await;
-    assert!(
-        harness.session.has_turn().await,
-        "busy prompt must remain retryable after permission admission"
-    );
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let retry = harness.next_outbound().await;
-    assert_eq!(retry["method"], "session/prompt");
-    assert_ne!(retry["id"], initial["id"]);
-    assert_eq!(
-        retry["params"], initial["params"],
-        "retry must preserve the entire prompt"
-    );
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}
-        }))
-        .await;
-    harness.session.drain().await;
-    tokio::task::yield_now().await;
-    assert!(!harness.session.has_turn().await);
-    let terminals = harness.terminals();
-    assert_eq!(terminals.len(), 1);
-    assert_eq!(terminals[0]["status"], "completed");
+    for steer_during_backoff in [true, false] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("initial work", Vec::new()))
+            .await
+            .expect("start turn");
+        let initial = harness.next_outbound().await;
+        // Permission admission alone does not prove that this prompt executed.
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "id": "permission", "method": "session/request_permission",
+                "params": {
+                    "sessionId": harness.session_id,
+                    "toolCall": {"toolCallId": "read-file", "kind": "read"},
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+                }
+            }))
+            .await;
+        let permission = harness.next_outbound().await;
+        assert_eq!(permission["id"], "permission");
+        assert_eq!(permission["result"]["outcome"]["optionId"], "allow");
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0", "id": initial["id"],
+                "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+            }))
+            .await;
+        harness.session.drain().await;
+        assert!(
+            harness.session.has_turn().await,
+            "busy prompt must remain retryable after permission admission"
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+        if steer_during_backoff {
+            let input = harness.steer_input(
+                &harness.current_provider_turn_id(),
+                "early",
+                "steer during backoff",
+                Vec::new(),
+            );
+            let session = harness.session.clone();
+            let steer = tokio::spawn(async move { session.steer_turn(input).await });
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(
+                steer.is_finished(),
+                "steer during backoff must decline immediately"
+            );
+            let error = steer
+                .await
+                .expect("steer task")
+                .expect_err("busy retry must keep steer queued");
+            assert!(error.to_string().contains("awaiting delivery"), "{error}");
+            assert!(
+                harness.outbound.try_recv().is_err(),
+                "steer must not reach the peer during backoff"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let retry = harness.next_outbound().await;
+        assert_eq!(retry["method"], "session/prompt");
+        assert_ne!(retry["id"], initial["id"]);
+        assert_eq!(
+            retry["params"], initial["params"],
+            "retry must preserve the entire prompt"
+        );
+        let accepted_steer = if steer_during_backoff {
+            None
+        } else {
+            let session = harness.session.clone();
+            let input = harness.steer_input(
+                &harness.current_provider_turn_id(),
+                "after-retry",
+                "steer after retry",
+                Vec::new(),
+            );
+            let steer = tokio::spawn(async move { session.steer_turn(input).await });
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(!steer.is_finished(), "retry must await fresh admission");
+            assert!(
+                harness.outbound.try_recv().is_err(),
+                "steer must wait for the retry echo"
+            );
+            harness.emit_user_echo("initial work").await;
+            let request = harness.next_outbound().await;
+            assert_eq!(request["method"], "session/prompt");
+            harness.emit_user_echo("steer after retry").await;
+            steer
+                .await
+                .expect("steer task")
+                .expect("retry echo admits steer");
+            Some(request)
+        };
+        for request in [Some(retry), accepted_steer].into_iter().flatten() {
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "end_turn"}
+                }))
+                .await;
+        }
+        harness.session.drain().await;
+        tokio::task::yield_now().await;
+        assert!(!harness.session.has_turn().await);
+        let terminals = harness.terminals();
+        assert_eq!(terminals.len(), 1);
+        assert_eq!(terminals[0]["status"], "completed");
+    }
 }
 
 #[tokio::test(start_paused = true)]

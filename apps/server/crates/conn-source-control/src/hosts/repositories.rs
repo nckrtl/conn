@@ -345,9 +345,9 @@ fn api_host_for_hint(host: &str, remotes: &[(String, String)]) -> String {
         .unwrap_or(normalized)
 }
 
-/// `selectGitHubBaseRepository`: `gh`'s pick of the base repository on `host`: the remote
-/// `gh repo set-default` marked, else `upstream`, `github`, `origin`, else the only remote.
-/// `None` when a remote is on another host or the pick is ambiguous.
+/// `selectGitHubBaseRepository`: pick the base repository on `host`: the remote
+/// `gh repo set-default` marked, else `origin`, `github`, `upstream`, else the only remote.
+/// Ignore remotes outside `host` or without an owner/name; `None` when the pick is ambiguous.
 fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(String, String)> {
     let host = host.to_lowercase();
     let mut repositories: Vec<(String, (String, String))> = Vec::new();
@@ -365,7 +365,7 @@ fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(
             normalized_host.to_owned()
         };
         if remote_host != host || owner.is_empty() || name.is_empty() || parts.next().is_some() {
-            return None;
+            continue;
         }
         let value = (owner.to_owned(), name.to_owned());
         match repositories.iter_mut().find(|(n, _)| *n == remote) {
@@ -409,9 +409,9 @@ fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(
         };
     }
     let score = |name: &str| match name.to_lowercase().as_str() {
-        "origin" => 1,
+        "origin" => 3,
         "github" => 2,
-        "upstream" => 3,
+        "upstream" => 1,
         _ => 0,
     };
     repositories.sort_by_key(|(name, _)| std::cmp::Reverse(score(name)));
@@ -424,8 +424,9 @@ fn select_base_repository(remotes: &str, resolved: &str, host: &str) -> Option<(
     }
 }
 
-/// `resolveGitHubRepository`: the API host and the repository `gh` would target, from
-/// `git remote -v` and the `gh-resolved` marks.
+/// `resolveGitHubRepository`: the API host and target repository from `git remote -v` and
+/// `gh-resolved` marks, preferring `origin`, then `github`, then `upstream` when no explicit
+/// `gh-resolved` mark is set.
 pub(crate) fn resolve_github_repository(
     remotes: &str,
     resolved: &str,
@@ -457,9 +458,9 @@ pub(crate) fn resolve_github_repository(
         return (host, Some(locator));
     }
     let rank = |name: &str| match name.to_lowercase().as_str() {
-        "upstream" => 0,
+        "origin" => 0,
         "github" => 1,
-        "origin" => 2,
+        "upstream" => 2,
         _ => 99,
     };
     let mut candidates: Vec<&(String, String)> = fetch

@@ -1,5 +1,6 @@
 //! macOS CEF runtime loader, helper subprocess entry, host lifecycle, and native view.
 
+pub(crate) mod early_zone;
 pub(crate) mod helper;
 pub(crate) mod host;
 

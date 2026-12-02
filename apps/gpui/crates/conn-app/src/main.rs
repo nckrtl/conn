@@ -189,6 +189,11 @@ mod chat;
 mod panels;
 
 fn main() {
+    // Must run before spawning any threads (and before CEF subprocess dispatch) so lazy
+    // `dlopen("Chromium Embedded Framework")` on a worker thread never temporarily unregisters
+    // `DefaultMallocZone` from `malloc_zones[]`.
+    conn_web::register_early_malloc_zone();
+
     if let Some(code) = conn_web::maybe_run_subprocess() {
         std::process::exit(code);
     }

@@ -188,7 +188,9 @@ mod mac_smoke {
     }
 
     pub(super) fn run() -> i32 {
-        // Subprocess hook MUST run first before any AppKit or app state initializes.
+        // Register the delegating malloc zone while single-threaded, then check for CEF
+        // helper subprocess invocations before any AppKit or app state initializes.
+        conn_web::register_early_malloc_zone();
         if let Some(code) = conn_web::maybe_run_subprocess() {
             return code;
         }

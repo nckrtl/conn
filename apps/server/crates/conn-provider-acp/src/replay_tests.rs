@@ -2361,6 +2361,18 @@ async fn antigravity_agent_exit_fails_post_settle_reply_and_cancels_pending_requ
     }
 }
 
+/// Drain the mock transport before the session barrier, which otherwise can overtake frames
+/// still waiting for `Connection`'s reader task. Then wait for `drive()` to process them.
+async fn drain_inbound(
+    inbound: &mpsc::Sender<conn_provider_support::process::ProcEvent>,
+    session: &AcpSession,
+) {
+    while !inbound.is_closed() && inbound.capacity() < inbound.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    session.drain().await;
+}
+
 struct MockAgyHarness {
     session: Arc<AcpSession>,
     outbound: mpsc::Receiver<Value>,
@@ -2549,13 +2561,8 @@ impl MockAgyHarness {
             .expect("send inbound frame");
     }
 
-    /// Waits until `Connection`'s reader task has consumed every frame sent to `self.inbound`
-    /// (or exited on EOF) and `drive()` has finished processing them.
     async fn drain(&self) {
-        while !self.inbound.is_closed() && self.inbound.capacity() < self.inbound.max_capacity() {
-            tokio::task::yield_now().await;
-        }
-        self.session.drain().await;
+        drain_inbound(&self.inbound, &self.session).await;
     }
 
     async fn emit_user_echo(&self, text: &str) {
@@ -7939,7 +7946,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                     )))
                     .await
                     .unwrap();
-                session.drain().await;
+                drain_inbound(&events_tx, &session).await;
                 assert!(session.has_turn().await);
 
                 // Fill the 1-slot writer queue so `interrupt_turn` blocks immediately on the
@@ -7978,7 +7985,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                         .unwrap();
                     tokio::task::yield_now().await;
                     tokio::task::yield_now().await;
-                    session.drain().await;
+                    drain_inbound(&events_tx, &session).await;
                 }
                 tokio::task::yield_now().await;
                 assert!(!session.has_turn().await);
@@ -9400,7 +9407,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             )))
             .await
             .unwrap();
-        session.drain().await;
+        drain_inbound(&events_tx, &session).await;
 
         if grace_mode {
             // Steer and settle steer before p1 -> enters 2s grace hold with p1 still in flight.
@@ -9439,7 +9446,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            session.drain().await;
+            drain_inbound(&events_tx, &session).await;
         }
 
         // Send a permission request so `interrupt_turn` has both a permission-cancel reply and
@@ -9468,15 +9475,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             )))
             .await
             .unwrap();
-        for _ in 0..16 {
-            if crate::lock(&events)
-                .iter()
-                .any(|e| e["type"] == "runtime_request.updated")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        drain_inbound(&events_tx, &session).await;
         assert!(
             crate::lock(&events)
                 .iter()
@@ -9522,7 +9521,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             for _ in 0..8 {
                 tokio::task::yield_now().await;
             }
-            session.drain().await;
+            drain_inbound(&events_tx, &session).await;
             tokio::task::yield_now().await;
 
             let mid_events = crate::lock(&events).clone();
@@ -9602,7 +9601,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 }
                 tokio::task::yield_now().await;
             }
-            session.drain().await;
+            drain_inbound(&events_tx, &session).await;
             tokio::task::yield_now().await;
 
             let mid_events = crate::lock(&events).clone();
@@ -9841,7 +9840,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             )))
             .await
             .unwrap();
-        session.drain().await;
+        drain_inbound(&events_tx, &session).await;
 
         if grace_mode {
             let s_session = session.clone();
@@ -9872,7 +9871,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            session.drain().await;
+            drain_inbound(&events_tx, &session).await;
         }
 
         events_tx
@@ -9899,15 +9898,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             )))
             .await
             .unwrap();
-        for _ in 0..16 {
-            if crate::lock(&events)
-                .iter()
-                .any(|e| e["type"] == "runtime_request.updated")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        drain_inbound(&events_tx, &session).await;
 
         // Fill the 1-slot writer, spawn `interrupt_turn`, then ABORT the caller's future!
         writer_clone.send("blocker".to_owned()).await.unwrap();
@@ -10216,7 +10207,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             )))
             .await
             .unwrap();
-        session.drain().await;
+        drain_inbound(&events_tx, &session).await;
 
         if grace_mode {
             let s_session = session.clone();
@@ -10251,7 +10242,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            session.drain().await;
+            drain_inbound(&events_tx, &session).await;
         }
 
         events_tx
@@ -10278,15 +10269,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             )))
             .await
             .unwrap();
-        for _ in 0..16 {
-            if crate::lock(&events)
-                .iter()
-                .any(|e| e["type"] == "runtime_request.updated")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        drain_inbound(&events_tx, &session).await;
 
         let int_session = session.clone();
         let int_task = tokio::spawn(async move {

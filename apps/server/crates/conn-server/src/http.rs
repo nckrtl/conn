@@ -809,6 +809,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Only the Orbit Gateway's own admin session (CLI-issued, labeled "Orbit Gateway") may
+    /// mint a code for an Orbit held session. A paired device or another CLI session with
+    /// `access:write` is refused, and may still mint an ordinary code.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_orbit_gateway_session_mints_held_sessions() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-http-held-mint-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (addr, auth) = serve_on_disk(&dir).await;
+        let standard: Vec<String> = auth::STANDARD_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let cli = |label: &str| {
+            auth.issue_session(auth::SessionRequest {
+                scopes: standard.clone(),
+                label: Some(label.into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap()
+            .token
+        };
+        let gateway = cli("Orbit Gateway");
+        let other_cli = cli("Orbit Swamp");
+        let device = auth
+            .exchange(
+                &auth.issue_pairing_code(None, 60_000).unwrap().code,
+                None,
+                ClientInfo {
+                    label: Some("Orbit Gateway".into()),
+                    ..ClientInfo::default()
+                },
+            )
+            .unwrap()
+            .token;
+        let mint = |token: String, body: &'static str| async move {
+            let head = format!(
+                "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json"
+            );
+            call(addr, &head, body).await
+        };
+        let (status, reply) = mint(gateway, r#"{"orbitHeld":true}"#).await;
+        assert_eq!(status, 200, "{reply}");
+        let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let held = auth.exchange(&code, None, ClientInfo::default()).unwrap();
+        assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
+        for token in [other_cli, device] {
+            let (status, reply) = mint(token.clone(), r#"{"orbitHeld":true}"#).await;
+            assert_eq!(status, 403, "{reply}");
+            assert!(reply.contains("operation_forbidden"), "{reply}");
+            let (status, reply) = mint(token, "{}").await;
+            assert_eq!(status, 200, "an ordinary code: {reply}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One HTTP/1.1 request; returns the status and the body.
     async fn call(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String) {
         let (status, _, body) = call_full(addr, head, body).await;

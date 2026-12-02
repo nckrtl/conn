@@ -353,6 +353,24 @@ fn pairing_token_blocking(
     if let Some(missing) = scopes.iter().find(|s| !principal.has_scope(s)) {
         return scope_required(missing);
     }
+    // Only the Orbit Gateway's own admin session may mint a code for a session it holds.
+    if request.orbit_held {
+        match state.auth.is_orbit_gateway_session(&principal.session_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "EnvironmentOperationForbiddenError",
+                    "operation_forbidden",
+                    "orbit_gateway_session_required",
+                );
+            }
+            Err(e) => {
+                eprintln!("conn-server: pairing_credential_issuance_failed: {e}");
+                return internal_reason("pairing_credential_issuance_failed");
+            }
+        }
+    }
     let label = request.label.filter(|l| !l.trim().is_empty());
     let pairing = PairingRequest {
         scopes,

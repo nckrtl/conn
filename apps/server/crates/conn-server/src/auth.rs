@@ -1480,6 +1480,20 @@ impl AuthStore {
             .any(|s| s.expires_at_ms > now && s.client.label.as_deref() == Some(label)))
     }
 
+    /// Whether `session_id` is a live session `t3-orbit-register` (or a container's
+    /// `clone-register`) issued for the Orbit Gateway: a CLI-issued session labeled
+    /// "Orbit Gateway". Only it may mint codes for Orbit held sessions ([`SUBJECT_ORBIT_HELD`]).
+    /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
+    pub fn is_orbit_gateway_session(&self, session_id: &str) -> Result<bool, AuthError> {
+        let now = now_ms();
+        let state = self.try_refresh_read()?;
+        Ok(state.session_by_id(session_id).is_some_and(|(_, s)| {
+            s.expires_at_ms > now
+                && s.subject == SUBJECT_CLI_SESSION
+                && s.client.label.as_deref() == Some(crate::thread_push::REGISTRATION_LABEL)
+        }))
+    }
+
     /// Unspent, unexpired pairing links, oldest first. Purpose-bound codes are not listed
     /// (`EnvironmentAuth.listPairingLinks`).
     pub fn pairing_links(&self) -> Vec<AuthPairingLink> {

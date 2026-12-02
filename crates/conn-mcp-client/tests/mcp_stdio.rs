@@ -1165,6 +1165,27 @@ mod web_bridge {
             connected.error.is_none(),
             "imported stdio fixture connects through the original settings"
         );
+        let list = bridge
+            .dispatch(
+                McpBridgeAction::Servers {
+                    project_key: "p".into(),
+                },
+                &all(),
+            )
+            .await;
+        assert!(list.error.is_none());
+        assert!(
+            config("local:thread", "p", None, granted.clone())
+                .await
+                .error
+                .is_none()
+        );
+        assert!(
+            edit(json!({"op":"select", "serverId":active_id}))
+                .await
+                .error
+                .is_none()
+        );
         let catalog: McpBridgeAction=serde_json::from_value(json!({"action":"resources","projectKey":"p","ownerKey":"local:thread","serverId":active_id,"generation":connected.generation})).expect("catalog");
         assert!(
             !bridge.dispatch(catalog.clone(), &all()).await.result["resources"]

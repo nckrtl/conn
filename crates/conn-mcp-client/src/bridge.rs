@@ -522,8 +522,8 @@ impl McpBridge {
                     .await
             }
             McpBridgeAction::Servers { project_key } => {
-                let servers = self.editor.with_owner(&project_key, |owner| {
-                    self.servers(&store, &project_key, owner.map(AsRef::as_ref))
+                let servers = self.editor.with_owner(&project_key, |owner, root| {
+                    self.servers(&store, &project_key, owner.map(AsRef::as_ref), root)
                 });
                 McpBridgeReply::ok(json!({ "servers": servers }), 0.0)
             }
@@ -898,6 +898,7 @@ impl McpBridge {
         store: &McpServerStore,
         project_key: &str,
         owner: Option<&str>,
+        bound_root: Option<Option<&str>>,
     ) -> Vec<McpPublicServer> {
         let Some(project) = store.project(project_key) else {
             return Vec::new();
@@ -907,7 +908,7 @@ impl McpBridge {
             .iter()
             .map(|draft| {
                 let current = matches!(
-                    self.liveness(project_key, draft, None),
+                    self.liveness_for_root(project_key, draft, bound_root),
                     Ok(Liveness::Current)
                 );
                 let mut public = public_server(
@@ -939,21 +940,34 @@ impl McpBridge {
         draft: &McpServerDraft,
         workspace_root: Option<&str>,
     ) -> Result<Liveness, String> {
+        let bound = self.editor.runtime_root(project_key)?;
+        self.liveness_for_root(
+            project_key,
+            draft,
+            bound
+                .as_ref()
+                .map(|root| root.as_deref())
+                .or(workspace_root.map(Some)),
+        )
+    }
+
+    fn liveness_for_root(
+        &self,
+        project_key: &str,
+        draft: &McpServerDraft,
+        root: Option<Option<&str>>,
+    ) -> Result<Liveness, String> {
         let Some(connection) = self.connection(&session_id(project_key, &draft.id)) else {
             return Ok(Liveness::Disconnected);
         };
         if !self.sessions.is_connected(&connection.live_id) {
             return Ok(Liveness::Disconnected);
         }
-        let bound = self.editor.runtime_root(project_key)?;
-        let root = bound
-            .as_ref()
-            .map(|root| root.as_deref())
-            .unwrap_or_else(|| workspace_root.or(connection.workspace_root.as_deref()));
+        let root = root.unwrap_or(connection.workspace_root.as_deref());
         Ok(match settings(draft, root) {
             Ok((_, fingerprint)) if fingerprint == connection.fingerprint => Liveness::Current,
             Ok(_) => Liveness::Stale,
-            Err(error) if workspace_root.is_some() => return Err(error),
+            Err(error) if root.is_some() => return Err(error),
             Err(_) => Liveness::Stale,
         })
     }
@@ -1059,7 +1073,7 @@ impl McpBridge {
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let opener_done = OpenerDone(Some(done_tx));
         let (generation, live_id, previous, previous_pending) =
-            self.editor.with_owner(project_key, |owner| {
+            self.editor.with_owner(project_key, |owner, _| {
                 let mut state = self.state();
                 state.generation += 1;
                 let generation = state.generation;

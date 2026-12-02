@@ -248,12 +248,18 @@ impl Editor {
         self.path.as_deref().map(McpServerStore::load_from_file)
     }
 
-    pub(super) fn with_owner<T>(&self, project: &str, f: impl FnOnce(Option<&Arc<str>>) -> T) -> T {
+    pub(super) fn with_owner<T>(
+        &self,
+        project: &str,
+        f: impl FnOnce(Option<&Arc<str>>, Option<Option<&str>>) -> T,
+    ) -> T {
         let route = self.route.lock().unwrap_or_else(PoisonError::into_inner);
-        f(route
+        let route = route.as_ref().filter(|r| r.project == project);
+        let root = self
+            .path
             .as_ref()
-            .filter(|r| r.project == project)
-            .map(|r| &r.owner))
+            .map(|_| route.and_then(|r| r.root.as_deref()).and_then(Path::to_str));
+        f(route.map(|r| &r.owner), root)
     }
 
     pub(super) fn with_visible_owner<T>(
@@ -419,7 +425,12 @@ impl McpBridge {
             .project(&route.project)
             .map_or(&[][..], |p| p.servers.as_slice());
         let servers: Vec<_> = self
-            .servers(&store, &route.project, Some(&route.owner))
+            .servers(
+                &store,
+                &route.project,
+                Some(&route.owner),
+                Some(route.root.as_deref().and_then(Path::to_str)),
+            )
             .into_iter()
             .zip(drafts)
             .map(|(public, d)| {

@@ -364,6 +364,8 @@ impl OrbitSyncState {
                 self.profile_panels.clear();
                 self.snapshot.panels.clear();
                 self.snapshot.panels_base = None;
+                self.snapshot.panels_meta = None;
+                self.snapshot.panels_version = 0;
                 self.persist_snapshot();
                 effects.panels_changed = true;
             }
@@ -374,12 +376,6 @@ impl OrbitSyncState {
         let same_profile = self.snapshot.profile_id == Some(profile.id);
 
         if let Some(settings) = result.settings {
-            self.snapshot.profile_version = if same_profile {
-                self.snapshot.profile_version.max(settings.version)
-            } else {
-                settings.version
-            };
-
             if self.snapshot.prefs.sync_workspaces {
                 self.workspaces = settings.workspaces.clone();
                 self.snapshot.workspaces = settings.workspaces.clone();
@@ -438,6 +434,11 @@ impl OrbitSyncState {
             }
 
             effects.panels_changed = self.adopt_profile_panels(&settings).unwrap_or(false);
+            self.snapshot.profile_version = if same_profile {
+                self.snapshot.profile_version.max(settings.version)
+            } else {
+                settings.version
+            };
         }
 
         self.snapshot.profile_id = Some(profile.id);
@@ -467,10 +468,15 @@ impl OrbitSyncState {
         let version = meta.as_ref().map_or(0, |m| m.version);
         // A refresh can finish after a confirmed write. Versions are comparable only
         // within the same profile; a newly bound profile may start at a lower version.
-        if self.snapshot.profile_id == Some(settings.profile_id)
-            && version < self.snapshot.panels_version
-        {
-            return Ok(false);
+        if self.snapshot.profile_id == Some(settings.profile_id) {
+            let fresh = match (&meta, &self.snapshot.panels_meta) {
+                (Some(next), Some(current)) => next.version > current.version,
+                // Missing sections and legacy responses only carry a profile version.
+                _ => settings.version >= self.snapshot.profile_version,
+            };
+            if !fresh {
+                return Ok(false);
+            }
         }
         let section = settings.profile_panels().map_err(|err| err.to_string())?;
         let panels = section
@@ -501,16 +507,14 @@ impl OrbitSyncState {
         {
             return Err("The bound Orbit profile changed.".to_owned());
         }
-        let meta = saved
+        saved
             .sections
             .as_ref()
             .and_then(|s| s.get(PANELS_SECTION))
             .ok_or("Missing saved panels version.")?;
-        if meta.version >= self.snapshot.panels_version {
-            self.adopt_profile_panels(saved)?;
-            self.snapshot.profile_version = self.snapshot.profile_version.max(saved.version);
-            self.persist_snapshot();
-        }
+        self.adopt_profile_panels(saved)?;
+        self.snapshot.profile_version = self.snapshot.profile_version.max(saved.version);
+        self.persist_snapshot();
         Ok(())
     }
 
@@ -1057,6 +1061,14 @@ mod tests {
         assert!(!effects.panels_changed);
         assert_eq!(state.profile_panels[0].effective_url(), "https://new.test");
         assert_eq!(state.snapshot, confirmed);
+
+        // Another section can advance the profile version while panels stays at v6.
+        let mut same_section = panel_fetch(7, 6, items.clone());
+        same_section.settings.as_mut().unwrap().version += 1;
+        let effects = state.apply_fetch(same_section, Appearance::Dark, false);
+        assert!(!effects.panels_changed);
+        assert_eq!(state.profile_panels[0].effective_url(), "https://new.test");
+        assert_eq!(state.snapshot.panels, confirmed.panels);
 
         // A different profile's lower version is authoritative for that profile.
         let effects = state.apply_fetch(panel_fetch(8, 1, items), Appearance::Dark, false);

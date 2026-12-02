@@ -2745,7 +2745,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.apply_orbit_profile_fetch_for_test(
-                make_fetch(3, Some("https://other-feat.orbit-panel.test")),
+                make_fetch(6, Some("https://other-feat.orbit-panel.test")),
                 cx,
             );
         });

@@ -174,6 +174,35 @@ async fn concurrent_writers_reapply_one_field_on_the_new_section_version() {
 }
 
 #[tokio::test]
+async fn reselecting_a_cached_route_writes_it_over_a_concurrent_change() {
+    use GatewayMethod::{Get, Patch};
+    let store = Gateway::new();
+    let client = OrbitProfileClient::new(store.clone());
+    let cached = client.settings(7).await.unwrap();
+    let other = OrbitProfileClient::new(store.clone());
+    other
+        .set_panel_preview_url(7, "radar", Some("https://other.test".into()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let saved = client
+        .edit_profile_panel(
+            cached,
+            "radar",
+            &ProfilePanelEdit::PreviewUrl(Some("https://old.test".into())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let store = store.0.lock().unwrap();
+    assert_eq!(store.calls, [Get, Get, Patch, Patch, Get, Patch]);
+    assert_eq!(store.version, 7);
+    assert_eq!(store.section, WIRE.trim_end());
+    assert_eq!(profile_panels_to_wire(&saved).unwrap().get(), store.section);
+}
+
+#[tokio::test]
 async fn stops_after_three_conflicting_writes() {
     use GatewayMethod::{Get, Patch};
     let store = Gateway::new();

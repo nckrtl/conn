@@ -132,7 +132,7 @@ pub(super) struct State {
     pub(super) replay_import_failed: bool,
     /// Tracked in-flight webhook dispatch tasks drained on `ScheduledTasks::stop()`.
     pub(super) dispatch_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
-    /// Accepted webhook deliveries that have not yet started executing a run
+    /// Accepted webhook deliveries that have not yet called the runner's launch or send
     /// (`delivery_id -> task_id`). Drained on shutdown if any task is aborted before finishing
     /// cleanup so no never-started delivery stays `accepted` holding a 7-day replay key.
     pending_deliveries: StdMutex<HashMap<String, String>>,
@@ -1140,7 +1140,6 @@ impl ScheduledTasks {
                 .await;
             return;
         }
-        self.hooks().untrack_pending_delivery(delivery_id);
         let run = super::WebhookRun {
             delivery_id: delivery_id.to_owned(),
             prompt,
@@ -1148,9 +1147,8 @@ impl ScheduledTasks {
         match self.run_task(task, Trigger::Webhook, Some(&run)).await {
             Ok(outcome) if outcome.thread_id.is_some() => {}
             Ok(_) | Err(_) => {
-                self.mark_delivery_failed(delivery_id, "The run failed to start.")
+                self.cancel_unstarted_webhook_delivery(delivery_id, "The run failed to start.")
                     .await;
-                self.release_replay(delivery_id).await;
             }
         }
     }

@@ -119,6 +119,77 @@ fn signature(secret: &str, body: &[u8]) -> String {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn stop_during_workspace_preparation_fails_delivery_and_releases_replay_key() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = Env::new("hook-stop-preparation", NOW);
+    let (mut fake, mut launches) = launching();
+    let block_preparation = Arc::new(AtomicBool::new(false));
+    let preparing = Arc::new(tokio::sync::Notify::new());
+    fake.non_git = Box::new({
+        let block_preparation = Arc::clone(&block_preparation);
+        let preparing = Arc::clone(&preparing);
+        move |_| {
+            let block = block_preparation.load(Ordering::SeqCst);
+            let preparing = Arc::clone(&preparing);
+            Box::pin(async move {
+                if block {
+                    preparing.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                false
+            })
+        }
+    });
+    let service = env.start(fake, "UTC", false).await;
+    let task = save(
+        &service,
+        json!({
+            "workspaceStrategy": {"type": "worktree", "baseRef": "main"},
+            "schedule": {"type": "webhook", "dedupe": {"replayKey": "{{body.pull_request.url}}"}},
+        }),
+    )
+    .await;
+    block_preparation.store(true, Ordering::SeqCst);
+    let result = trigger(&service, request(&task)).await;
+    let TriggerResult::Accepted {
+        delivery_id,
+        outcome: "accepted",
+    } = result
+    else {
+        panic!("expected accepted delivery, got {result:?}");
+    };
+    preparing.notified().await;
+    let app = env.app().await;
+    let replay_key = conn_support::hex::hex(&conn_support::hmac::sha256(
+        b"https://github.com/org/repo/pull/45",
+    ));
+    assert!(
+        super::store::has_replay_key(&app, &task.id, &replay_key, service.now())
+            .await
+            .expect("replay key before stop")
+    );
+
+    service.stop().await;
+
+    assert!(
+        launches.try_recv().is_err(),
+        "preparation never launched a run"
+    );
+    let delivery = super::store::get(&app, &task.id, &delivery_id)
+        .await
+        .expect("load delivery")
+        .expect("delivery exists");
+    assert_eq!(delivery.outcome, "dispatch_failed");
+    assert!(
+        !super::store::has_replay_key(&app, &task.id, &replay_key, service.now())
+            .await
+            .expect("replay key after stop")
+    );
+    app.shutdown().await;
+}
+
 /// `dispatches exactly the rendered prompt and logs the delivery`.
 #[tokio::test(start_paused = true)]
 async fn dispatches_exactly_the_rendered_prompt_and_logs_the_delivery() {

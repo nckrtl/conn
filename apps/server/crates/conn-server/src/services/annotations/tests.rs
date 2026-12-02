@@ -2224,7 +2224,65 @@ async fn annotation_item_marker_does_not_collide_with_whole_project_marker_or_co
 }
 
 #[test]
-fn screenshot_publish_syncs_newly_created_directory_chain_up_to_state_dir() {
+fn screenshot_retry_syncs_full_parent_chain_after_parent_sync_failure() {
+    for failed_parent in 0..3 {
+        let dir = Dir::new("screenshot-sync-retry");
+        let annotations_root = dir.0.join("annotations");
+        let project_dir = annotations_root.join("proj_retry");
+        let screenshots_root = project_dir.join(super::SCREENSHOTS_SUBDIR);
+        let parents = [project_dir.clone(), annotations_root, dir.0.clone()];
+        let failed_path = parents.get(failed_parent).expect("parent under test");
+        let failed = super::write_versioned_screenshot_with_sync(
+            &project_dir,
+            "a1",
+            "png",
+            b"failed-bytes",
+            |path| {
+                if path == failed_path {
+                    return Err(std::io::Error::other("injected parent sync failure"));
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            failed.is_err(),
+            "parent sync failure must abort publication"
+        );
+        assert!(screenshots_root.is_dir(), "ancestors remain for the retry");
+        assert_eq!(
+            std::fs::read_dir(&screenshots_root)
+                .expect("screenshots")
+                .count(),
+            0
+        );
+
+        let mut synced = Vec::new();
+        let (_, target) = super::write_versioned_screenshot_with_sync(
+            &project_dir,
+            "a1",
+            "png",
+            b"retry-bytes",
+            |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .expect("retry succeeds");
+        let mut expected = vec![
+            target.parent().expect("nonce dir").to_path_buf(),
+            screenshots_root,
+        ];
+        expected.extend(parents);
+        assert_eq!(synced, expected, "retry must sync every ancestor");
+        assert_eq!(
+            std::fs::read(target).expect("published screenshot"),
+            b"retry-bytes"
+        );
+    }
+}
+
+#[test]
+fn screenshot_publish_syncs_full_directory_chain_up_to_state_dir() {
     let dir = Dir::new("screenshot-sync-chain");
     let state_dir = dir.0.clone();
     let annotations_root = state_dir.join("annotations");
@@ -2253,12 +2311,12 @@ fn screenshot_publish_syncs_newly_created_directory_chain_up_to_state_dir() {
             screenshots_root.clone(),
             project_dir.clone(),
             annotations_root.clone(),
-            state_dir,
+            state_dir.clone(),
         ],
         "creating annotations/ must sync every newly created parent all the way up to state_dir"
     );
 
-    // 2. Subsequent publish in the same project: only nonce_dir and screenshots_root are synced.
+    // 2. Subsequent publications sync the same full chain, even with existing ancestors.
     let mut synced_warm = Vec::new();
     let (_, target2) = super::write_versioned_screenshot_with_sync(
         &project_dir,
@@ -2272,9 +2330,18 @@ fn screenshot_publish_syncs_newly_created_directory_chain_up_to_state_dir() {
     )
     .expect("warm write");
     let nonce_dir2 = target2.parent().expect("nonce dir").to_path_buf();
-    assert_eq!(synced_warm, vec![nonce_dir2, screenshots_root]);
+    assert_eq!(
+        synced_warm,
+        vec![
+            nonce_dir2,
+            screenshots_root,
+            project_dir,
+            annotations_root.clone(),
+            state_dir.clone(),
+        ]
+    );
 
-    // 3. First publish in a second project (annotations/ already exists): syncs up to annotations_root.
+    // 3. A second project also syncs up to state_dir, even though annotations/ exists.
     let project_dir2 = annotations_root.join("proj_second");
     let screenshots_root2 = project_dir2.join(super::SCREENSHOTS_SUBDIR);
     let mut synced_second_proj = Vec::new();
@@ -2296,7 +2363,8 @@ fn screenshot_publish_syncs_newly_created_directory_chain_up_to_state_dir() {
             nonce_dir3,
             screenshots_root2,
             project_dir2,
-            annotations_root
+            annotations_root,
+            state_dir,
         ]
     );
 }

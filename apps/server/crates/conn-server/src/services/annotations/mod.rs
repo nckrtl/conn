@@ -243,12 +243,6 @@ fn write_versioned_screenshot_with_sync(
     let annotations_root = dir.parent();
     let state_dir = annotations_root.and_then(Path::parent);
     let screenshots_root = dir.join(SCREENSHOTS_SUBDIR);
-    let created_annotations_root = match annotations_root {
-        Some(path) => !path.try_exists()?,
-        None => false,
-    };
-    let created_project_dir = !dir.try_exists()?;
-    let created_screenshots_root = !screenshots_root.try_exists()?;
     let version_dir = screenshots_root.join(&nonce);
     std::fs::create_dir_all(&version_dir)?;
     let target = version_dir.join(format!("{id}.{extension}"));
@@ -267,13 +261,12 @@ fn write_versioned_screenshot_with_sync(
         drop(file);
         sync_dir(&version_dir)?;
         sync_dir(&screenshots_root)?;
-        if created_screenshots_root {
-            sync_dir(dir)?;
-        }
-        if created_project_dir && let Some(annotations_root) = annotations_root {
+        // Existing ancestors may remain after a failed sync, so retries must sync them too.
+        sync_dir(dir)?;
+        if let Some(annotations_root) = annotations_root {
             sync_dir(annotations_root)?;
         }
-        if created_annotations_root && let Some(state_dir) = state_dir {
+        if let Some(state_dir) = state_dir {
             sync_dir(state_dir)?;
         }
         Ok(())

@@ -1811,6 +1811,11 @@ impl ScheduledTasks {
                 let strategy = self
                     .workspace_strategy(&active.project_id, &active.workspace_strategy)
                     .await;
+                // Keep deliveries tracked through preparation, but never release replay keys
+                // on shutdown after the runner may have accepted the dispatch.
+                if let Some(run) = webhook {
+                    self.inner.hooks.untrack_pending_delivery(&run.delivery_id);
+                }
                 let launched = self
                     .inner
                     .runner
@@ -1836,11 +1841,15 @@ impl ScheduledTasks {
                 }
                 launched
             }
-            Some(thread) => self
-                .send_bound(&active, thread, &command_id, &message_id, &prompt)
-                .await
-                .map(|()| thread.clone())
-                .map_err(|e| e.to_string()),
+            Some(thread) => {
+                if let Some(run) = webhook {
+                    self.inner.hooks.untrack_pending_delivery(&run.delivery_id);
+                }
+                self.send_bound(&active, thread, &command_id, &message_id, &prompt)
+                    .await
+                    .map(|()| thread.clone())
+                    .map_err(|e| e.to_string())
+            }
         };
         let completed = self.now();
         let (status, error, thread_id) = match dispatched {

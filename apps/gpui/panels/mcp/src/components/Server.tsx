@@ -45,7 +45,6 @@ export function useConfiguration() {
   useEffect(() => {
     mounted.current = true;
     // Synchronize this mounted owner with the native saved-server store.
-    // oxlint-disable-next-line react/set-state-in-effect -- refresh publishes the asynchronous host response.
     void refresh();
     return () => {
       mounted.current = false;
@@ -123,6 +122,10 @@ export function Edit({
       return;
     }
     if (draft === null || saving.current) return;
+    if (value === "" && draft === "") {
+      setDraft(null);
+      return;
+    }
     saving.current = true;
     try {
       if (await onSave(draft)) setDraft(null);

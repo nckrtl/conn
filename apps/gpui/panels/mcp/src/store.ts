@@ -1251,12 +1251,12 @@ export const createMcpPanelStore = () =>
         const entry = serverEntry(serverId);
         set({ selectedServerId: serverId, connectionNote: null });
         const adopt = entry?.connected === true && serverId !== null && usableHere(serverId);
+        if (adopt && entry) adoptGeneration(entry);
         setConnection(
           adopt && entry
             ? { status: "connected", serverId: entry.id, info: null, durationMs: null }
             : empty.connection,
         );
-        if (adopt && entry) adoptGeneration(entry);
         if (adopt) void get().loadTools();
       },
 
@@ -1328,6 +1328,7 @@ export const createMcpPanelStore = () =>
         if (connection.status === "connecting") {
           if (!cancelOpening || cancelled.has(connection)) return;
           const owner = ownerEpoch;
+          const root = rootOf(get().context);
           cancelled.add(connection);
           try {
             await r.host.disconnect(r.projectKey, connection.serverId);
@@ -1335,6 +1336,15 @@ export const createMcpPanelStore = () =>
             forget(connection.serverId);
             setConnection(empty.connection);
           } catch (error) {
+            if (!inScope(r.scope)) return;
+            // Neither the cancel nor the delayed connect reply can confirm this session.
+            markUncertain(
+              connection.serverId,
+              root,
+              true,
+              `${connection.serverId}'s connect cancellation failed; connect it again first.`,
+            );
+            dropUnusable();
             if (get().connection !== connection) return;
             setConnection(
               owner === ownerEpoch

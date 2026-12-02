@@ -64,7 +64,6 @@ export function useProtocolLog(visible: boolean) {
       )
         void request();
     });
-    // oxlint-disable-next-line react/set-state-in-effect -- the asynchronous native snapshot supplies the rows.
     void request();
     return () => {
       sequence.current++;

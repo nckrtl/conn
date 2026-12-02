@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { Window } from "happy-dom";
+import { Edit } from "../src/components/Server";
 
 import { bootstrapConnPanel, handleToolCall } from "../src/bridge";
 import { createBridgeHost, MCP_BRIDGE_ROUTE } from "../src/host";
@@ -4777,6 +4780,152 @@ describe("native MCP catalog and server controls", () => {
     expect(store.getState().catalogGeneration()).toBeUndefined();
     expect(store.getState().connection.status).toBe("disconnected");
     expect(live.calls).toEqual([]);
+  });
+
+  test.each([
+    ["success on a modern host", "success", true],
+    ["failure on a modern host", "failure", true],
+    ["success on a legacy host", "success", false],
+    ["failure on a legacy host", "failure", false],
+  ] as const)(
+    "a failed cancellation keeps a reconnect uncertain after its delayed %s",
+    async (_label, outcome, generations) => {
+      const live = liveHost(["connect", "disconnect"], { generations });
+      using _fetch = withFetch(live.fake.impl);
+      const store = await openPanel(live);
+      const first = store.getState().connect();
+      const initial = await live.fake.next("connect");
+      initial.reply(live.handlers.connect!(initial.body));
+      await first;
+      expect(store.getState().catalogGeneration()).toBe(generations ? 1 : undefined);
+
+      const opening = store.getState().connect();
+      const request = await live.fake.next("connect");
+      // The host may have opened a replacement even if its answer is lost.
+      const reply = live.handlers.connect!(request.body);
+      const cancelling = store.getState().disconnect(true);
+      (await live.fake.next("disconnect")).reply({ status: 500, body: "cancel failed" });
+      await cancelling;
+      request.reply(outcome === "success" ? reply : { status: 500, body: "connect reply lost" });
+      await opening;
+      await store.getState().loadServers();
+      store.getState().selectServer("a");
+      store.getState().selectServer("b");
+
+      expect(store.getState().connection.status).toBe("disconnected");
+      expect(store.getState().catalogGeneration()).toBeUndefined();
+      await expect(
+        handleToolCall("call_tool", { serverId: "b", tool: "deploy" }, store),
+      ).rejects.toThrow("connect it again first");
+      expect(live.fake.requests.filter((r) => r.body.action === "agentCall")).toEqual([]);
+
+      const retry = store.getState().connect();
+      const retried = await live.fake.next("connect");
+      retried.reply(live.handlers.connect!(retried.body));
+      await retry;
+      expect(store.getState().connection.status).toBe("connected");
+      expect(store.getState().catalogGeneration()).toBe(generations ? 3 : undefined);
+    },
+  );
+
+  test("selectServer publishes the generation it adopts from a remote catalog entry", async () => {
+    const live = liveHost(["servers"], { generations: true });
+    using _fetch = withFetch(live.fake.impl);
+    const store = createMcpPanelStore();
+    store.getState().setBridge(BRIDGE);
+    store.getState().setContext({ ownerKey: "o", projectId: "p", workspaceRoot: "/w1" });
+    const initial = await live.fake.next("servers");
+    initial.reply(live.handlers.servers!(initial.body));
+    await until(store, (s) => s.servers.status === "ready");
+
+    live.sessions.set("a", undefined);
+    live.replace("a");
+    const loading = store.getState().loadServers();
+    const catalog = await live.fake.next("servers");
+    const snapshot = live.handlers.servers!(catalog.body);
+    // Connecting B makes the in-flight list too old to seed session records for A.
+    await store.getState().connect();
+    catalog.reply(snapshot);
+    await loading;
+    store.getState().selectServer("a");
+    expect(store.getState().connection).toMatchObject({
+      status: "connected",
+      serverId: "a",
+      generation: live.gens.get("a"),
+    });
+    expect(store.getState().catalogGeneration()).toBe(live.gens.get("a"));
+    const refresh = await live.fake.next("servers");
+    refresh.reply(live.handlers.servers!(refresh.body));
+    await until(store, (s) => s.tools.status === "ready");
+  });
+});
+
+describe("Edit blur", () => {
+  test.each([
+    ["Replace URL", "", "https://saved.test", false],
+    ["Replace command", "", "saved-command", false],
+    ["Replace value for TOKEN", "", "Saved value", true],
+    ["Name", "Saved name", undefined, false],
+  ] as const)("%s preserves replacements and allows ordinary fields to clear", async (label, value, placeholder, secret) => {
+    const window = new Window();
+    const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
+    const original = Object.getOwnPropertyDescriptors(globalThis);
+    for (const [key, value] of Object.entries(globals)) {
+      Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+    }
+    // React DOM must initialize after the DOM exists for input event support.
+    const { createRoot } = await import("react-dom/client");
+    const container = window.document.createElement("div");
+    window.document.body.append(container);
+    const root = createRoot(container as unknown as HTMLElement);
+    const saved: string[] = [];
+    try {
+      await act(async () => {
+        root.render(createElement(Edit, {
+          label,
+          value,
+          placeholder,
+          secret,
+          onSave: async (next) => {
+            saved.push(next);
+            return true;
+          },
+        }));
+      });
+      const input = container.querySelector("input")!;
+      const change = async (value: string) => {
+        await act(async () => {
+          // Use the native setter to model typing, bypassing React's value tracker.
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+          setter.call(input, value);
+          input.dispatchEvent(new window.Event("input", { bubbles: true }));
+        });
+      };
+      const blur = async () => {
+        await act(async () => {
+          input.dispatchEvent(new window.FocusEvent("focusout", { bubbles: true }));
+        });
+      };
+      await blur();
+      expect(saved).toEqual([]);
+      await change("replacement");
+      await change("");
+      await blur();
+      expect(saved).toEqual(value === "" ? [] : [""]);
+      // Resetting the draft restores the displayed value after the blur.
+      expect(input.value).toBe(value);
+      expect(input.placeholder).toBe(placeholder ?? "");
+      await change("replacement");
+      await blur();
+      expect(saved.at(-1)).toBe("replacement");
+    } finally {
+      await act(async () => root.unmount());
+      await window.happyDOM.close();
+      for (const key of Object.keys(globals)) {
+        if (original[key]) Object.defineProperty(globalThis, key, original[key]!);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
   });
 });
 

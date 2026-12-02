@@ -33,6 +33,7 @@ use conn_process::OwnedChild;
 use conn_state::{AnnotationRecord, BrowserTabId};
 use conn_theme::Tokens;
 use conn_ui::RT;
+use conn_ui::text::sanitize_single_line;
 use conn_ui::theme::MONO_FONT;
 use conn_web::{NewTabRequest, Rect as WebRect};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -1707,10 +1708,10 @@ impl DeclarativeBrowserPanel {
             return entry.state.clone();
         }
 
-        let placeholder_owned = placeholder.to_owned();
+        let placeholder = sanitize_single_line(placeholder);
         let initial_value = value.to_owned();
         let state = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder(placeholder_owned);
+            let mut input = InputState::new(window, cx).placeholder(placeholder);
             if !initial_value.is_empty() {
                 input.set_value(initial_value, window, cx);
             }
@@ -2804,7 +2805,8 @@ mod tests {
                         UiNode::TextInput {
                             id: "url.input".into(),
                             value: url_val.into(),
-                            placeholder: "Search or enter URL".into(),
+                            // The child can send a multiline hint for this single-line field.
+                            placeholder: "Search\r\nor enter URL".into(),
                             submit_id: Some("url.submit".into()),
                             trailing_slot: Some(HostSlotKind::VaultButton),
                         },
@@ -2856,7 +2858,7 @@ mod tests {
                 p.sync_annotations(Vec::new(), false, true, cx);
                 p.handle_child_outbound(
                     PanelOutbound::Render {
-                        tree: sample_tree("https://example.com"),
+                        tree: sample_tree(""),
                     },
                     cx,
                 );
@@ -2886,6 +2888,11 @@ mod tests {
         });
         cx.update_window(window, |_, w, cx| {
             input_entity.update(cx, |state, cx| {
+                assert_eq!(
+                    state.presentation().placeholder().as_ref(),
+                    "Search or enter URL",
+                    "the host must shape child placeholders as a single line"
+                );
                 state.set_value("https://example.com/typing", w, cx);
             });
         })
@@ -2895,7 +2902,7 @@ mod tests {
             panel.update(cx, |p, cx| {
                 p.handle_child_outbound(
                     PanelOutbound::Render {
-                        tree: sample_tree("https://example.com"),
+                        tree: sample_tree(""),
                     },
                     cx,
                 );

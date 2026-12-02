@@ -22,6 +22,7 @@ use conn_state::provider_settings::{
     self as settings_logic, Control, DRIVERS, DriverDef, EnvField, FieldDef, InstanceRow,
 };
 use conn_state::providers::ProviderGroup;
+use conn_ui::text::sanitize_single_line;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::Colorize as _;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
@@ -351,7 +352,7 @@ impl ProvidersView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Entity<InputState> {
-        let placeholder = placeholder.to_owned();
+        let placeholder = sanitize_single_line(placeholder);
         let text = text.to_owned();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -786,9 +787,11 @@ impl ProvidersView {
         };
         let driver = first.kind.to_owned();
         let mut subs = Vec::new();
-        let label = cx.new(|cx| InputState::new(window, cx).placeholder(first.label));
+        let label =
+            cx.new(|cx| InputState::new(window, cx).placeholder(sanitize_single_line(first.label)));
         let accent = self.accent_picker(None, false, &mut subs, window, cx);
-        let instance_id = cx.new(|cx| InputState::new(window, cx).placeholder(first.kind));
+        let instance_id =
+            cx.new(|cx| InputState::new(window, cx).placeholder(sanitize_single_line(first.kind)));
         for input in [&label, &instance_id] {
             subs.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {

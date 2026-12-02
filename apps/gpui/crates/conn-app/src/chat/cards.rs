@@ -22,6 +22,7 @@ use conn_state::{
     plan_can_collapse, strip_displayed_plan_markdown, subagent_status_visual,
 };
 use conn_theme::Appearance;
+use conn_ui::text::sanitize_single_line;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -1102,7 +1103,7 @@ impl ChatView {
                     let input = cx.new(|cx| {
                         InputState::new(window, cx)
                             .masked(true)
-                            .placeholder(placeholder)
+                            .placeholder(sanitize_single_line(placeholder))
                     });
                     let entry_id = id.clone();
                     let subscription = cx.subscribe_in(

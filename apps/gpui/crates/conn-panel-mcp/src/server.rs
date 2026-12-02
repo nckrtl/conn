@@ -54,7 +54,7 @@ impl McpPanel {
             }
             return (name, value);
         }
-        let placeholder = name_placeholder.to_owned();
+        let placeholder = conn_ui::text::sanitize_single_line(name_placeholder);
         let name = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder(placeholder);
             state.set_value(row.name.clone(), window, cx);

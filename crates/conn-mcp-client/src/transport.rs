@@ -2,7 +2,7 @@
 //! messages out and feeds every message it reads into one inbound channel.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -142,7 +142,8 @@ impl StdioTransport {
         emitter: Emitter,
         stderr_tail: Arc<Mutex<String>>,
     ) -> Result<Self, SpawnError> {
-        let mut command = Command::new(spec.command);
+        let program = resolve_executable(spec.command, &spec.env, spec.cwd)?;
+        let mut command = Command::new(&program);
         command
             .args(spec.args)
             .env_clear()
@@ -301,6 +302,165 @@ fn signal_group(pgid: Option<i32>, signal: GroupSignal) {
 
 #[cfg(not(unix))]
 fn signal_group(_pgid: Option<i32>, _signal: GroupSignal) {}
+
+#[derive(Debug)]
+enum CandidateStatus {
+    Executable,
+    NotFound,
+    NotADirectory(String),
+    Directory,
+    NotExecutable,
+    PermissionDenied(String),
+    Other(String),
+}
+
+/// Resolves `command` to an absolute path using the child's effective `PATH` and `cwd`.
+///
+/// Passing an absolute program path to `tokio::process::Command` keeps `std::process` on
+/// `posix_spawn` on macOS even when `.env_clear()`, `.current_dir(...)`, and `.process_group(0)`
+/// are combined. A bare executable name with a cleared or modified `PATH` forces stdlib to fall
+/// back to `fork()` + `execve()`, which can crash in multithreaded macOS processes inside
+/// `libSystem_atfork_child` -> `_notify_fork_child`.
+fn resolve_executable(
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+) -> Result<PathBuf, SpawnError> {
+    if command.is_empty() {
+        return Err(SpawnError::NotFound);
+    }
+
+    let base_cwd = anchor_cwd(cwd);
+    let path = Path::new(command);
+    let has_separator = command.chars().any(std::path::is_separator);
+    if path.is_absolute() || has_separator {
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            join_relative(&base_cwd, path)
+        };
+        return match inspect_candidate(&candidate) {
+            CandidateStatus::Executable => Ok(candidate),
+            CandidateStatus::NotFound => Err(SpawnError::NotFound),
+            CandidateStatus::Directory | CandidateStatus::NotExecutable => {
+                Err(permission_denied_error(&candidate))
+            }
+            CandidateStatus::PermissionDenied(message)
+            | CandidateStatus::NotADirectory(message)
+            | CandidateStatus::Other(message) => Err(SpawnError::Other(message)),
+        };
+    }
+
+    let Some(path_var) = effective_path(env) else {
+        return Err(SpawnError::NotFound);
+    };
+    let mut permission_denied: Option<SpawnError> = None;
+    for entry in std::env::split_paths(path_var) {
+        let dir = if entry.as_os_str().is_empty() {
+            base_cwd.clone()
+        } else if entry.is_absolute() {
+            entry
+        } else {
+            join_relative(&base_cwd, &entry)
+        };
+        let candidate = dir.join(command);
+        match inspect_candidate(&candidate) {
+            CandidateStatus::Executable => return Ok(candidate),
+            CandidateStatus::NotFound
+            | CandidateStatus::NotADirectory(_)
+            | CandidateStatus::Directory => {}
+            CandidateStatus::NotExecutable => {
+                permission_denied.get_or_insert_with(|| permission_denied_error(&candidate));
+            }
+            CandidateStatus::PermissionDenied(message) => {
+                permission_denied.get_or_insert(SpawnError::Other(message));
+            }
+            CandidateStatus::Other(_) => {}
+        }
+    }
+
+    Err(permission_denied.unwrap_or(SpawnError::NotFound))
+}
+
+fn anchor_cwd(cwd: &Path) -> PathBuf {
+    if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else if let Ok(current) = std::env::current_dir() {
+        join_relative(&current, cwd)
+    } else {
+        cwd.to_path_buf()
+    }
+}
+
+/// Joins a relative path onto `base`, stripping redundant leading `./` segments while preserving
+/// symlinks and `..` segments untouched.
+fn join_relative(base: &Path, relative: &Path) -> PathBuf {
+    let mut trimmed = relative;
+    while let Ok(rest) = trimmed.strip_prefix(".") {
+        if rest.as_os_str().len() == trimmed.as_os_str().len() {
+            break;
+        }
+        trimmed = rest;
+    }
+    if trimmed.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(trimmed)
+    }
+}
+
+fn effective_path(env: &HashMap<String, String>) -> Option<&str> {
+    #[cfg(windows)]
+    {
+        env.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_str())
+    }
+    #[cfg(not(windows))]
+    {
+        env.get("PATH").map(String::as_str)
+    }
+}
+
+fn inspect_candidate(path: &Path) -> CandidateStatus {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                CandidateStatus::Directory
+            } else if !metadata.is_file() {
+                CandidateStatus::NotExecutable
+            } else if is_executable_metadata(&metadata) {
+                CandidateStatus::Executable
+            } else {
+                CandidateStatus::NotExecutable
+            }
+        }
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound => CandidateStatus::NotFound,
+            std::io::ErrorKind::NotADirectory => CandidateStatus::NotADirectory(error.to_string()),
+            std::io::ErrorKind::PermissionDenied => {
+                CandidateStatus::PermissionDenied(error.to_string())
+            }
+            _ => CandidateStatus::Other(error.to_string()),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_metadata(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_metadata(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn permission_denied_error(path: &Path) -> SpawnError {
+    let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    SpawnError::Other(format!("{}: {error}", path.display()))
+}
 
 /// The valid UTF-8 prefix of `bytes`, leaving an incomplete trailing character for later.
 fn take_utf8(bytes: &mut Vec<u8>) -> String {
@@ -715,6 +875,290 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer t"),
             "trimmed name"
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "conn-mcp-transport-{name}-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 0755");
+        }
+    }
+
+    fn write_non_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write non-executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+    }
+
+    fn env_with_path(path: &str) -> HashMap<String, String> {
+        HashMap::from([("PATH".to_owned(), path.to_owned())])
+    }
+
+    #[test]
+    fn resolves_absolute_executable_and_preserves_symlinks() {
+        let dir = TempDir::new("abs");
+        let exe = dir.path().join("server");
+        write_executable(&exe);
+        let env = HashMap::new();
+
+        let resolved =
+            resolve_executable(exe.to_str().expect("utf8 path"), &env, dir.path()).expect("abs");
+        assert_eq!(resolved, exe, "absolute executable returned unchanged");
+        assert!(resolved.is_absolute(), "resolved path is absolute");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("server-link");
+            std::os::unix::fs::symlink(&exe, &link).expect("symlink");
+            let linked = resolve_executable(link.to_str().expect("utf8 link"), &env, dir.path())
+                .expect("symlink");
+            assert_eq!(
+                linked, link,
+                "symlink path is preserved rather than canonicalized"
+            );
+        }
+
+        let missing = dir.path().join("missing");
+        assert!(
+            matches!(
+                resolve_executable(missing.to_str().expect("utf8 missing"), &env, dir.path()),
+                Err(SpawnError::NotFound)
+            ),
+            "missing absolute path reports NotFound"
+        );
+
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).expect("subdir");
+        let dir_err = resolve_executable(subdir.to_str().expect("utf8 dir"), &env, dir.path())
+            .expect_err("directory is not executable");
+        assert!(
+            matches!(dir_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+            "directory reports permission denied: {dir_err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_exec = dir.path().join("nonexec");
+            write_non_executable(&non_exec);
+            let perm_err =
+                resolve_executable(non_exec.to_str().expect("utf8 nonexec"), &env, dir.path())
+                    .expect_err("non-executable absolute path must fail");
+            assert!(
+                matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "non-executable absolute path reports permission denied: {perm_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_relative_slash_command_against_cwd() {
+        let dir = TempDir::new("rel");
+        let local = dir.path().join("tool");
+        let nested = dir.path().join("bin").join("nested");
+        write_executable(&local);
+        write_executable(&nested);
+        let env = HashMap::new();
+
+        let from_dot = resolve_executable("./tool", &env, dir.path()).expect("./tool");
+        assert_eq!(from_dot, local, "./tool resolves against cwd");
+        assert!(from_dot.is_absolute(), "./tool result is absolute");
+
+        let from_double_dot_slash =
+            resolve_executable("././tool", &env, dir.path()).expect("././tool");
+        assert_eq!(
+            from_double_dot_slash, local,
+            "././tool strips redundant leading ./"
+        );
+
+        let from_subdir = resolve_executable("bin/nested", &env, dir.path()).expect("bin/nested");
+        assert_eq!(from_subdir, nested, "bin/nested resolves against cwd");
+
+        assert!(
+            matches!(
+                resolve_executable("./missing", &env, dir.path()),
+                Err(SpawnError::NotFound)
+            ),
+            "missing relative path reports NotFound"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_exec = dir.path().join("not-exec");
+            write_non_executable(&non_exec);
+            let perm_err = resolve_executable("./not-exec", &env, dir.path())
+                .expect_err("non-executable relative path must fail");
+            assert!(
+                matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "non-executable relative path reports permission denied: {perm_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_bare_command_from_child_path_with_relative_and_empty_segments() {
+        let dir = TempDir::new("path");
+        let cwd = dir.path().join("work");
+        let abs_bin = dir.path().join("abs-bin");
+        let rel_bin = cwd.join("local-bin");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+
+        let abs_tool = abs_bin.join("alpha");
+        let rel_tool = rel_bin.join("beta");
+        let cwd_tool = cwd.join("gamma");
+        write_executable(&abs_tool);
+        write_executable(&rel_tool);
+        write_executable(&cwd_tool);
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let path_val = format!("{}{sep}local-bin{sep}./missing-rel", abs_bin.display());
+        let env = env_with_path(&path_val);
+
+        let found_abs = resolve_executable("alpha", &env, &cwd).expect("alpha in abs PATH");
+        assert_eq!(found_abs, abs_tool, "found in absolute PATH entry");
+
+        let found_rel = resolve_executable("beta", &env, &cwd).expect("beta in rel PATH");
+        assert_eq!(found_rel, rel_tool, "found in relative PATH entry");
+        assert!(
+            found_rel.is_absolute(),
+            "relative PATH entry anchored to cwd"
+        );
+
+        // Empty PATH segments (leading, middle, trailing, and bare empty) mean `.` (cwd).
+        for (label, empty_path) in [
+            ("leading empty", format!("{sep}{}", abs_bin.display())),
+            (
+                "middle empty",
+                format!("{}{sep}{sep}{}", abs_bin.display(), rel_bin.display()),
+            ),
+            ("trailing empty", format!("{}{sep}", abs_bin.display())),
+            ("empty PATH", String::new()),
+        ] {
+            let env = env_with_path(&empty_path);
+            let found = resolve_executable("gamma", &env, &cwd).expect(label);
+            assert_eq!(found, cwd_tool, "{label} searches cwd");
+        }
+
+        assert!(
+            matches!(
+                resolve_executable("missing-cmd", &env, &cwd),
+                Err(SpawnError::NotFound)
+            ),
+            "missing command reports NotFound"
+        );
+        assert!(
+            matches!(
+                resolve_executable("alpha", &HashMap::new(), &cwd),
+                Err(SpawnError::NotFound)
+            ),
+            "absent PATH reports NotFound"
+        );
+        assert!(
+            matches!(
+                resolve_executable("", &env, &cwd),
+                Err(SpawnError::NotFound)
+            ),
+            "empty command reports NotFound"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_non_executable_and_directories_in_path_or_reports_permission_error() {
+        let dir = TempDir::new("perms");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let regular_file_as_path_entry = dir.path().join("not-a-dir");
+        std::fs::write(&regular_file_as_path_entry, "file").expect("regular file");
+
+        // `shadowed`: non-executable in `first`, executable in `second` -> must skip `first` and find `second`.
+        write_non_executable(&first.join("shadowed"));
+        let shadowed_exec = second.join("shadowed");
+        write_executable(&shadowed_exec);
+
+        // `only-nonexec`: non-executable in `first`, absent in `second` -> must report permission denied.
+        write_non_executable(&first.join("only-nonexec"));
+
+        // `dir-shadowed`: directory in `first`, executable in `second` -> must skip directory and find `second`.
+        std::fs::create_dir_all(first.join("dir-shadowed")).expect("dir-shadowed");
+        let dir_shadowed_exec = second.join("dir-shadowed");
+        write_executable(&dir_shadowed_exec);
+
+        // `only-dir`: directory in `first`, absent in `second` -> NotFound (not permission denied).
+        std::fs::create_dir_all(first.join("only-dir")).expect("only-dir");
+
+        let path_val = format!(
+            "{}:{}:{}",
+            regular_file_as_path_entry.display(),
+            first.display(),
+            second.display()
+        );
+        let env = env_with_path(&path_val);
+
+        assert_eq!(
+            resolve_executable("shadowed", &env, dir.path()).expect("shadowed"),
+            shadowed_exec,
+            "non-executable earlier PATH entry skipped for later executable"
+        );
+
+        let perm_err = resolve_executable("only-nonexec", &env, dir.path())
+            .expect_err("non-executable-only PATH match must fail");
+        assert!(
+            matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+            "non-executable-only PATH match reports permission denied: {perm_err:?}"
+        );
+
+        assert_eq!(
+            resolve_executable("dir-shadowed", &env, dir.path()).expect("dir-shadowed"),
+            dir_shadowed_exec,
+            "directory in PATH skipped for later executable"
+        );
+
+        assert!(
+            matches!(
+                resolve_executable("only-dir", &env, dir.path()),
+                Err(SpawnError::NotFound)
+            ),
+            "directory-only PATH match reports NotFound"
         );
     }
 }

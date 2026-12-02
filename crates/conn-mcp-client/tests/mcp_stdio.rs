@@ -308,6 +308,124 @@ async fn explains_failed_connects() {
     );
 }
 
+/// Regression test for the macOS multithreaded `fork()` crash (`_notify_fork_child` ->
+/// `_os_once_gate_corruption_abort` / `SIGKILL`): spawns 16 bare-command stdio MCP servers
+/// concurrently with `env_clear()` + `.current_dir(...)` + `.process_group(0)` while background
+/// threads actively exercise DNS resolution, subprocess spawning, and stdio locking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_stdio_spawns_succeed_under_multithreaded_load() {
+    use std::io::Write as _;
+    use std::net::ToSocketAddrs as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SPAWN_COUNT: usize = 16;
+
+    struct StopOnDrop(Arc<AtomicBool>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(Arc::clone(&stop));
+    let mut workers = Vec::new();
+
+    for _ in 0..2 {
+        let stop = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = ("localhost", 80).to_socket_addrs();
+                std::thread::yield_now();
+            }
+        }));
+    }
+    {
+        let stop = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            let bin = if std::path::Path::new("/usr/bin/true").exists() {
+                "/usr/bin/true"
+            } else {
+                "/bin/true"
+            };
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::process::Command::new(bin)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }));
+    }
+    {
+        let stop = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut stderr = std::io::stderr().lock();
+                let _ = stderr.write_all(b"");
+                drop(stderr);
+                let _ = std::env::var("PATH");
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    let (sessions, mut events) = sessions();
+    let drain_events = tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for index in 0..SPAWN_COUNT {
+        let sessions = sessions.clone();
+        join_set.spawn(async move {
+            let session_id = format!("stress-{index}");
+            let connected = sessions
+                .connect(McpConnectRequest {
+                    session_id: session_id.clone(),
+                    server: fake_server(),
+                })
+                .await;
+            assert_eq!(
+                connected.error, None,
+                "concurrent spawn {session_id} failed (possible SIGKILL/fork crash)"
+            );
+            let payload = format!("ping-{index}");
+            let echoed = sessions
+                .request(McpRequest {
+                    session_id: session_id.clone(),
+                    method: McpMethod::ToolsCall,
+                    params: json!({
+                        "name": "echo",
+                        "arguments": { "message": payload },
+                    }),
+                })
+                .await;
+            assert_eq!(
+                echoed.error, None,
+                "echo call failed on concurrent session {session_id}"
+            );
+            assert_eq!(
+                echoed.result["content"][0]["text"],
+                json!(format!("ping-{index}")),
+                "echo payload mismatch on concurrent session {session_id}"
+            );
+        });
+    }
+
+    while let Some(result) = join_set.join_next().await {
+        result.expect("concurrent spawn task panicked");
+    }
+
+    sessions.disconnect_all().await;
+    drop(sessions);
+    let _ = drain_events.await;
+
+    stop.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().expect("background worker thread panicked");
+    }
+}
+
 /// `cargo test -p conn-desktop --test mcp_stdio -- --ignored` (needs `npx` and the network).
 #[tokio::test]
 #[ignore = "runs npx and downloads @modelcontextprotocol/server-everything"]
@@ -390,7 +508,7 @@ impl HttpEverything {
     /// Starts it on `port` in `mode` (`streamableHttp` or `sse`).
     fn start(mode: &str, port: u16) -> std::io::Result<Self> {
         use std::os::unix::process::CommandExt;
-        std::process::Command::new("sh")
+        std::process::Command::new("/bin/sh")
             .args([
                 "-lc",
                 &format!("exec npx -y @modelcontextprotocol/server-everything {mode}"),

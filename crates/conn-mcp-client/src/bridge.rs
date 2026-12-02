@@ -40,7 +40,7 @@ pub const CAPABILITY_MCP_CONNECT: &str = "mcp.connect";
 /// Calls a tool.
 pub const CAPABILITY_MCP_CALL: &str = "mcp.call";
 
-/// The bundled MCP Client panel (`apps/panels/mcp/conn-panel.json`), the only panel that
+/// The bundled MCP Client panel (`apps/gpui/panels/mcp/conn-panel.json`), the only panel that
 /// may hold `mcp.*` grants.
 pub const MCP_PANEL_ID: &str = "mcp-addon";
 
@@ -452,7 +452,37 @@ impl McpBridge {
         if !granted.contains(capability) {
             return McpBridgeReply::failed(format!("Missing capability: {capability}"), 0.0);
         }
-        let action = action.in_scope();
+        let mut action = action.in_scope();
+        match &mut action {
+            McpBridgeAction::Servers { project_key }
+            | McpBridgeAction::Tools { project_key, .. }
+            | McpBridgeAction::Call { project_key, .. }
+            | McpBridgeAction::Disconnect { project_key, .. } => {
+                if let Err(error) = self.editor.runtime_root(project_key) {
+                    return McpBridgeReply::failed(error, 0.0);
+                }
+            }
+            McpBridgeAction::Connect {
+                project_key,
+                workspace_root,
+                ..
+            }
+            | McpBridgeAction::AgentConnect {
+                project_key,
+                workspace_root,
+                ..
+            }
+            | McpBridgeAction::AgentCall {
+                project_key,
+                workspace_root,
+                ..
+            } => match self.editor.runtime_root(project_key) {
+                Ok(Some(root)) => *workspace_root = root,
+                Ok(None) => {}
+                Err(error) => return McpBridgeReply::failed(error, 0.0),
+            },
+            _ => {}
+        }
         match action {
             McpBridgeAction::ServerConfig(scope) => return self.configure(scope, None).await,
             McpBridgeAction::ConfigureServer { scope, change } => {
@@ -915,7 +945,11 @@ impl McpBridge {
         if !self.sessions.is_connected(&connection.live_id) {
             return Ok(Liveness::Disconnected);
         }
-        let root = workspace_root.or(connection.workspace_root.as_deref());
+        let bound = self.editor.runtime_root(project_key)?;
+        let root = bound
+            .as_ref()
+            .map(|root| root.as_deref())
+            .unwrap_or_else(|| workspace_root.or(connection.workspace_root.as_deref()));
         Ok(match settings(draft, root) {
             Ok((_, fingerprint)) if fingerprint == connection.fingerprint => Liveness::Current,
             Ok(_) => Liveness::Stale,
@@ -1011,7 +1045,14 @@ impl McpBridge {
     ) -> Result<Connected, McpBridgeReply> {
         let base = session_id(project_key, &draft.id);
         let remembered = self.state().roots.get(&base).cloned();
-        let workspace_root = workspace_root.or(remembered.as_deref());
+        let bound = self
+            .editor
+            .runtime_root(project_key)
+            .map_err(|error| McpBridgeReply::failed(error, 0.0))?;
+        let workspace_root = bound
+            .as_ref()
+            .map(|root| root.as_deref())
+            .unwrap_or_else(|| workspace_root.or(remembered.as_deref()));
         let (server, fingerprint) =
             settings(draft, workspace_root).map_err(|error| McpBridgeReply::failed(error, 0.0))?;
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);

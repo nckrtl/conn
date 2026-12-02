@@ -99,10 +99,8 @@ impl Transport {
     /// Lets a stdio server's last stderr arrive before a failed connect reports it.
     pub(crate) async fn settle_stderr(&self) {
         if let Self::Stdio(transport) = self {
-            let handle = lock(&transport.stderr_reader).take();
-            if let Some(handle) = handle {
-                let _ = tokio::time::timeout(STDERR_SETTLE, handle).await;
-            }
+            let mut reader_done = transport.stderr_done.clone();
+            let _ = tokio::time::timeout(STDERR_SETTLE, reader_done.wait_for(|done| *done)).await;
         }
     }
 }
@@ -125,6 +123,7 @@ pub(crate) struct StdioTransport {
     stopped: AtomicBool,
     stdout_reader: JoinHandle<()>,
     stderr_reader: Mutex<Option<JoinHandle<()>>>,
+    stderr_done: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a stdio server runs.
@@ -183,6 +182,7 @@ impl StdioTransport {
             }
             let _ = inbound.send(Inbound::Closed);
         });
+        let (done_tx, stderr_done) = tokio::sync::watch::channel(false);
         let stderr_reader = stderr.map(|mut stderr| {
             tokio::spawn(async move {
                 let mut buffer = vec![0_u8; 8_192];
@@ -204,6 +204,7 @@ impl StdioTransport {
                     push_tail(&stderr_tail, &text);
                     emitter.emit(McpEventKind::Stderr { text }).await;
                 }
+                done_tx.send_replace(true);
             })
         });
         Ok(Self {
@@ -213,6 +214,7 @@ impl StdioTransport {
             stopped: AtomicBool::new(false),
             stdout_reader,
             stderr_reader: Mutex::new(stderr_reader),
+            stderr_done,
         })
     }
 

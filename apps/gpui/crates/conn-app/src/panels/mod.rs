@@ -1308,6 +1308,9 @@ impl RightPanel {
     fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
         let mut context = self.web_panel_context();
         if id == "mcp-addon" {
+            if self.linked_environment.is_some() {
+                context.workspace_root = None;
+            }
             if self.confirmed_general {
                 context.project_id = None;
                 context.workspace_root = None;

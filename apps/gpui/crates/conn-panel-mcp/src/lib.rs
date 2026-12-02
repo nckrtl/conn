@@ -844,10 +844,7 @@ impl McpPanel {
             session.disconnect();
         }
         cx.notify();
-        let mcp = self.mcp.clone();
-        conn_ui::RT.spawn(async move {
-            mcp.disconnect(&session_key).await;
-        });
+        conn_ui::RT.spawn(self.mcp.disconnect(&session_key));
     }
 
     fn load_lists(

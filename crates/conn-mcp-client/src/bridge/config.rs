@@ -226,6 +226,24 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    /// The outer option distinguishes an unbound test/embedded bridge from a desktop bridge.
+    pub(super) fn runtime_root(&self, project: &str) -> Result<Option<Option<String>>, String> {
+        if self.path.is_none() {
+            return Ok(None);
+        }
+        let route = self.route.lock().unwrap_or_else(PoisonError::into_inner);
+        let route = route
+            .as_ref()
+            .filter(|route| route.project == project)
+            .ok_or("The MCP panel is no longer bound to this project.")?;
+        Ok(Some(
+            route
+                .root
+                .as_ref()
+                .map(|root| root.to_string_lossy().into_owned()),
+        ))
+    }
+
     pub(super) fn load_store(&self) -> Option<Result<McpServerStore, String>> {
         self.path.as_deref().map(McpServerStore::load_from_file)
     }

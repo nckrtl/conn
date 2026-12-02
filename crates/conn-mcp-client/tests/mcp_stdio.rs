@@ -2377,7 +2377,28 @@ mod web_bridge {
         )
         .with_config_file(path.clone());
 
-        let connected = bridge.dispatch(page_connect("a", None), &all()).await;
+        assert!(
+            bridge
+                .dispatch(page_connect("a", None), &all())
+                .await
+                .error
+                .is_some()
+        );
+        bridge.set_config_context("local:thread", Some("other"), None);
+        assert!(
+            bridge
+                .dispatch(page_connect("a", None), &all())
+                .await
+                .error
+                .is_some()
+        );
+        bridge.set_config_context("local:thread", Some("p"), None);
+        let connected = bridge
+            .dispatch(
+                page_connect("a", Some("/missing/guest-supplied-path")),
+                &all(),
+            )
+            .await;
         assert_eq!(connected.error, None, "{connected:?}");
         let generation = connected.generation.expect("generation");
 

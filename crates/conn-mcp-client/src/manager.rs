@@ -382,7 +382,7 @@ impl McpSessions {
     }
 
     /// Ends the session and stops its server. Unknown ids are ignored.
-    pub async fn disconnect(&self, session_id: &str) {
+    pub fn disconnect(&self, session_id: &str) -> impl Future<Output = ()> + Send + use<> {
         let session = {
             let mut sessions = self.inner.sessions();
             let mut opening = self.inner.opening();
@@ -391,8 +391,10 @@ impl McpSessions {
             }
             sessions.remove(session_id)
         };
-        if let Some(session) = session {
-            session.shutdown().await;
+        async move {
+            if let Some(session) = session {
+                session.shutdown().await;
+            }
         }
     }
 
@@ -620,8 +622,11 @@ mod tests {
             "opening replacement is not yet registered in sessions"
         );
 
-        sessions.disconnect("row-1").await;
+        let old_shutdown = sessions.disconnect("row-1");
         assert!(!sessions.is_active("row-1"));
+        let (_replacement, _) = sessions.inner.replace_opening("row-1", 2);
+        old_shutdown.await;
+        assert!(sessions.is_active("row-1"));
         assert!(!sessions.is_connected("row-1"));
     }
 }

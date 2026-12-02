@@ -1653,6 +1653,28 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             app.select_thread("thread-selected", cx);
         });
     });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            use crate::panels::McpEditorScope;
+            app.apply_event_for_test(
+                conn_client::ClientEvent::Status(conn_client::ConnectionStatus::Reconnecting {
+                    attempt: 1,
+                }),
+                cx,
+            );
+            app.select_thread("thread-other", cx);
+            assert_eq!(
+                app.right_panel_for_test().read(cx).mcp_scope_for_test(),
+                &McpEditorScope::Unresolved
+            );
+            app.learn_primary_environment_for_test("env-a", cx);
+            assert_eq!(
+                app.right_panel_for_test().read(cx).mcp_scope_for_test(),
+                &McpEditorScope::General
+            );
+            app.select_thread("thread-selected", cx);
+        })
+    });
     render_frames(cx, window);
     let ask = |cx: &mut TestAppContext, thread: &str, body: serde_json::Value| {
         let mut request = json!({ "requestId": "req-mcp", "threadId": thread, "panel": "mcp", "focusWindow": false });

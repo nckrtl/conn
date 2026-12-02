@@ -1766,6 +1766,11 @@ impl RightPanel {
     }
 
     #[cfg(all(test, feature = "panel-mcp"))]
+    pub(crate) fn mcp_scope_for_test(&self) -> &McpEditorScope {
+        &self.mcp_editor_scope
+    }
+
+    #[cfg(all(test, feature = "panel-mcp"))]
     pub(crate) fn owner_mcp_host_for_test(&self, owner: &conn_state::PanelOwner) -> bool {
         self.owner_mcp_hosts.contains_key(owner)
     }

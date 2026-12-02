@@ -39,6 +39,9 @@ const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// echo or fail as busy before assuming admission (`agy` 1.5.20+ emits no live
 /// `user_message_chunk`).
 const INITIAL_PROMPT_ADMISSION_GRACE: Duration = Duration::from_millis(100);
+/// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
+/// Match the prompt inactivity limit; expiry kills the runtime before fallback can deliver.
+const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Cap on buffered `user_message_chunk` bytes while matching a split or multi-block echo.
 const MAX_ECHO_BUFFER_BYTES: usize = 256 * 1024;
 /// Separators an ACP agent may use when concatenating multi-block text prompts in echoes.
@@ -1585,6 +1588,49 @@ impl Inner {
         }
     }
 
+    /// Invalidate and stop an unacknowledged request before releasing its receipt or turn.
+    async fn expire_steer(self: &Arc<Self>, generation: u64, request: i64) {
+        let mut state = self.state.lock().await;
+        if state.generation != generation
+            || state.pending_steer.as_ref().map(|steer| steer.request) != Some(request)
+        {
+            return;
+        }
+        let steer = state.pending_steer.take();
+        state.generation += 1;
+        let expired_generation = state.generation;
+        state.restart_required = true;
+        state.queue_steers = true;
+        state.active_prompt = None;
+        state.prompt_request = None;
+        state.retry_prompt = None;
+        state.delivery = None;
+        state.initial_prompt.mark_ready();
+        state.echo_buffer.clear();
+        state.echo_message_id = None;
+        state.detached_requests.clear();
+        state.ordered_calls.clear();
+        if let Some(timer) = state.prompt_watchdog.take() {
+            timer.abort();
+        }
+        let stopper = state.runtime.take().map(|runtime| runtime.stopper);
+        // Keep the mapper hold and receipt until the old agent is gone. Late frames
+        // cannot acknowledge the request because its generation is already invalid.
+        drop(state);
+        if let Some(stopper) = stopper {
+            stopper.stop(StopKind::Kill).await;
+        }
+        let detail = "The Antigravity agent did not acknowledge the steer within 15 minutes.";
+        let mut state = self.state.lock().await;
+        if state.generation == expired_generation {
+            let outs = state.mapper.agent_exited(detail);
+            self.deliver(&mut state, outs).await;
+        }
+        if let Some(steer) = steer {
+            let _ = steer.accepted.send(Err(protocol_error(detail)));
+        }
+    }
+
     fn accept_steer(self: &Arc<Self>, state: &mut State<DynEnv>, steer: PendingSteer) {
         state.prompt_request = Some(steer.request);
         state.retry_prompt = None;
@@ -2318,7 +2364,9 @@ impl Inner {
                     state.last_progress = tokio::time::Instant::now();
                     continue;
                 }
-                if state.last_progress.elapsed() < LIMIT {
+                // An uncertain steer has its own deadline and must stop the agent before
+                // its failed receipt permits fallback delivery.
+                if state.pending_steer.is_some() || state.last_progress.elapsed() < LIMIT {
                     continue;
                 }
                 state.active_prompt = None;
@@ -3822,8 +3870,23 @@ impl Session for AcpSession {
                 accepted,
                 previous_reply: None,
             });
+            let generation = state.generation;
+            let weak = Arc::downgrade(inner);
             drop(state);
-            receipt.await.unwrap_or(Err(ProviderError::SessionStopped))
+            // Own the deadline separately so cancelling the caller cannot leave the
+            // mapper held forever. Acknowledgement drops this timer immediately.
+            tokio::spawn(async move {
+                let mut receipt = receipt;
+                if let Ok(result) = tokio::time::timeout(STEER_ACK_TIMEOUT, &mut receipt).await {
+                    return result.unwrap_or(Err(ProviderError::SessionStopped));
+                }
+                if let Some(inner) = weak.upgrade() {
+                    inner.expire_steer(generation, request).await;
+                }
+                receipt.await.unwrap_or(Err(ProviderError::SessionStopped))
+            })
+            .await
+            .unwrap_or(Err(ProviderError::SessionStopped))
         })
     }
 

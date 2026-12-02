@@ -2368,6 +2368,7 @@ struct MockAgyHarness {
     events: Arc<Mutex<Vec<Value>>>,
     session_id: String,
     provider_thread: conn_contract::ProviderThread,
+    stops: Arc<Mutex<Vec<session::StopKind>>>,
 }
 
 impl MockAgyHarness {
@@ -2450,12 +2451,17 @@ impl MockAgyHarness {
         });
 
         let spawned = Arc::new(Mutex::new(Some((stdin_tx, events_rx))));
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let stop_log = stops.clone();
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("mock agy spawns once");
             Ok(session::Spawned {
                 writer,
                 events,
-                stop: Box::new(|_| Box::pin(async {})),
+                stop: {
+                    let stops = stop_log.clone();
+                    Box::new(move |kind| Box::pin(async move { crate::lock(&stops).push(kind) }))
+                },
             })
         });
 
@@ -2520,6 +2526,7 @@ impl MockAgyHarness {
             events,
             session_id,
             provider_thread,
+            stops,
         }
     }
 
@@ -3091,8 +3098,8 @@ async fn antigravity_multiblock_initial_and_steer_echoes_match_per_block_concate
 }
 
 #[tokio::test(start_paused = true)]
-async fn antigravity_deferred_finalize_holds_for_in_flight_steer_and_rearms_on_rpc_error() {
-    for reject_steer in [false, true] {
+async fn antigravity_deferred_finalize_holds_for_steer_until_reply_or_timeout() {
+    for reject_steer in [Some(false), Some(true), None] {
         let mut harness = MockAgyHarness::open("1.5.20").await;
         harness
             .session
@@ -3187,7 +3194,36 @@ async fn antigravity_deferred_finalize_holds_for_in_flight_steer_and_rearms_on_r
             "in-flight steer receipt must not be dropped by deferred finalize"
         );
 
-        if reject_steer {
+        if reject_steer.is_none() {
+            // The agent keeps its connection open but never acknowledges p2.
+            assert!(crate::lock(&harness.stops).is_empty());
+            tokio::time::advance(Duration::from_secs(15 * 60)).await;
+            let receipt = tokio::time::timeout(Duration::from_secs(1), s_task)
+                .await
+                .expect("silent steer must resolve after its deadline")
+                .expect("steer task");
+            assert!(
+                receipt.is_err(),
+                "an unacknowledged steer cannot be accepted"
+            );
+            assert_eq!(
+                *crate::lock(&harness.stops),
+                vec![session::StopKind::Kill],
+                "stop the uncertain request before returning a failed receipt"
+            );
+            tokio::task::yield_now().await;
+            assert!(!harness.session.has_turn().await);
+            let terminals = harness.terminals();
+            assert_eq!(terminals.len(), 1, "{terminals:?}");
+            assert_eq!(terminals[0]["status"], "failed");
+            let later = harness.steer_input(&turn_id, "s-later", "try again", Vec::new());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), harness.session.steer_turn(later))
+                    .await
+                    .expect("later steers must not be blocked")
+                    .is_err()
+            );
+        } else if reject_steer == Some(true) {
             // Definitive RPC rejection releases the hold and re-arms deferred finalization.
             harness
                 .emit(json!({
@@ -3225,5 +3261,64 @@ async fn antigravity_deferred_finalize_holds_for_in_flight_steer_and_rearms_on_r
             assert_eq!(terminals.len(), 1, "{terminals:?}");
             assert_eq!(terminals[0]["status"], "completed");
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_steer_timeout_survives_original_reply_and_caller_cancellation() {
+    for (reply_to_original, cancel_caller) in [(false, false), (true, false), (true, true)] {
+        let mut harness = MockAgyHarness::open("1.5.20").await;
+        harness
+            .session
+            .start_turn(harness.turn_input("start work", Vec::new()))
+            .await
+            .expect("start_turn");
+        let original = harness.next_outbound().await;
+        let turn_id = harness.current_provider_turn_id();
+        let session = harness.session.clone();
+        let input = harness.steer_input(&turn_id, "silent-steer", "keep going", Vec::new());
+        let receipt = tokio::spawn(async move { session.steer_turn(input).await });
+        let steer = harness.next_outbound().await;
+        assert_eq!(steer["method"], "session/prompt");
+        if reply_to_original {
+            harness
+                .emit(json!({
+                    "jsonrpc": "2.0",
+                    "id": original["id"],
+                    "error": {"code": -32603, "message": "Original prompt failed"}
+                }))
+                .await;
+        }
+        if cancel_caller {
+            receipt.abort();
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(15 * 60)).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), receipt)
+            .await
+            .expect("steer must not hang");
+        if cancel_caller {
+            assert!(result.unwrap_err().is_cancelled());
+        } else {
+            assert!(result.expect("steer task").is_err());
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(*crate::lock(&harness.stops), vec![session::StopKind::Kill]);
+        assert!(!harness.session.has_turn().await);
+        assert_eq!(harness.terminals().len(), 1);
+        assert_eq!(harness.terminals()[0]["status"], "failed");
+
+        // A late reply or echo from the invalid runtime must not resume the turn.
+        harness.emit_user_echo("keep going").await;
+        harness
+            .emit(json!({
+                "jsonrpc": "2.0",
+                "id": steer["id"],
+                "result": {"stopReason": "end_turn"}
+            }))
+            .await;
+        tokio::task::yield_now().await;
+        assert!(!harness.session.has_turn().await);
+        assert_eq!(harness.terminals().len(), 1);
     }
 }

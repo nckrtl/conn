@@ -331,7 +331,9 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   negotiated media, records per-turn usage, and checks the current prompt's
   native error step before reporting completion. It recovers child work from
   the active instance's profile and reads that instance's shared Gemini settings
-  and skills. The prompt inactivity limit is 15 minutes.
+  and skills. The prompt inactivity limit is 15 minutes. An unacknowledged steer has
+  its own 15-minute deadline, including after deferred prompt settlement. Expiry stops
+  the agent and fails the turn before releasing the steer receipt for fallback delivery.
 - **Dropped Conn MCP results** (T3 #41552): agy 1.5.x may complete a Conn MCP call with no
   output or a summary although `/mcp` ran it. `/mcp` keeps each thread call's compact result
   (`conn_provider::McpToolResults`, at most 64 per thread, cleared at turn end and when the

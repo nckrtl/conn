@@ -234,6 +234,10 @@ pub struct PairingTokenRequest {
     /// Any JSON value, so `null` and numbers reach [`session_ttl`] and get its 400.
     #[serde(default, deserialize_with = "present")]
     session_ttl: Option<Value>,
+    /// The Orbit Gateway holds the session this code grants for another environment's Node
+    /// (`auth::SUBJECT_ORBIT_HELD`). Older servers ignore the field.
+    #[serde(default)]
+    orbit_held: bool,
 }
 
 /// A field that is present, `null` included; a missing one stays `None` (`serde(default)`).
@@ -349,13 +353,36 @@ fn pairing_token_blocking(
     if let Some(missing) = scopes.iter().find(|s| !principal.has_scope(s)) {
         return scope_required(missing);
     }
+    // Only the Orbit Gateway's own admin session may mint a code for a session it holds.
+    if request.orbit_held {
+        match state.auth.is_orbit_gateway_session(&principal.session_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "EnvironmentOperationForbiddenError",
+                    "operation_forbidden",
+                    "orbit_gateway_session_required",
+                );
+            }
+            Err(e) => {
+                eprintln!("conn-server: pairing_credential_issuance_failed: {e}");
+                return internal_reason("pairing_credential_issuance_failed");
+            }
+        }
+    }
     let label = request.label.filter(|l| !l.trim().is_empty());
-    let issued = match state.auth.issue_pairing(PairingRequest {
+    let pairing = PairingRequest {
         scopes,
         label,
         ttl_ms: auth::PAIRING_CODE_TTL_MS,
         session_ttl_ms,
-    }) {
+    };
+    let issued = match if request.orbit_held {
+        state.auth.issue_orbit_held_pairing(pairing)
+    } else {
+        state.auth.issue_pairing(pairing)
+    } {
         Ok(issued) => issued,
         Err(e) => return internal("pairing_credential_issuance_failed", e),
     };

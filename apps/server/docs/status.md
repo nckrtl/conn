@@ -18,6 +18,34 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
+Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.
+`conn_environment_links` merges `GET /environments` (5 s bound; stored links alone when the
+Gateway is silent) with `peer-links.json`. A call reads this Node's held session
+(`GET /environments/{id}/session`, following a 202 Operation), checks the address's descriptor,
+and keeps the bearer in memory only. A stored link still comes first while it works; an expired,
+silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session, never more.
+Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
+`orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
+settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
+`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it)
+names its sender thread and a launch's `delegatedFrom`, waits while
+Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`; an ordinary
+device session does neither. A held session in memory is reused only after its address answers
+as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
+one fresh session per call, and one way in, across `conn_*`/`t3_*` names; an ended token is never
+sent; a `link` or `unlink` keeps a Gateway read already running from keeping its session; an
+echoed bearer is struck out of answers and `lastError`. The
+Gateway is https only (plain http to loopback for tests), never through a proxy, and a managed
+target keeps its provisioned address and CA or turns Orbit off. `peerLinks.list` keeps to stored
+link access and expiry even with a cached held session. When the Gateway omits a stored peer
+or fails, `conn_environment_links` probes the cached session address. OAuth peer registration
+uses the same Orbit default and explicit setting as peer calls. Completed session reads free
+the single-flight slot before waking waiters. Proven against a fake Gateway and loopback peers;
+host held sessions wait on the Orbit
+Gateway (`conn.environment_not_instance` until it serves them, and `orbitHeld` on its pairing
+call). Not yet proven on a lab fleet.
+
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The
 provider comparisons against the T3 server moved to the audit kit, `tools/audit.sh`, which the

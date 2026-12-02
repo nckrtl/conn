@@ -147,6 +147,13 @@ fn gateway_base(state_dir: &Path) -> String {
     )
 }
 
+/// The Gateway address set for this server, by the override or the state file; `None` when
+/// neither names one. Blocking.
+pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
+    let from_file = std::fs::read_to_string(state_dir.join(GATEWAY_FILE)).ok();
+    url_of(std::env::var(GATEWAY_VAR).ok().as_deref()).or_else(|| url_of(from_file.as_deref()))
+}
+
 /// Saves the address a successful `environment link-orbit` used, so the push follows it.
 /// Blocking. A failure is logged: the link itself worked.
 pub fn remember_gateway(state_dir: &Path, gateway_url: &str) {

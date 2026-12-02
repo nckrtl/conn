@@ -153,6 +153,7 @@ fn linked(access: &'static str) -> Caller {
         narrowed: None,
         sender_thread: None,
         scopes: None,
+        orbit_held: false,
     })
 }
 
@@ -540,6 +541,36 @@ async fn only_a_remote_task_names_its_parent_there() {
             .is_null(),
         "an unlinked client cannot name a parent"
     );
+    // Another environment's Orbit held session names the parent there, as a link's client
+    // does. An ordinary device session that may operate cannot: its scopes are no provenance.
+    let operating = |orbit_held: bool| {
+        Caller::Client(ClientCaller {
+            session_id: format!("native-{orbit_held}"),
+            max_runtime_mode: Some("full-access"),
+            scopes: Some(vec![
+                "orchestration:read".into(),
+                "orchestration:operate".into(),
+            ]),
+            orbit_held,
+            ..ClientCaller::default()
+        })
+    };
+    for orbit_held in [true, false] {
+        let mut native = Client::open(&f.service, operating(orbit_held)).await;
+        let task = native
+            .ok(
+                "conn_thread_launch",
+                json!({"projectId": project_id(), "title": "native task", "delegatedFrom": from,
+                    "modelSelection": model}),
+            )
+            .await;
+        let named = delegated_from(&f, task["threadId"].as_str().unwrap()).await;
+        if orbit_held {
+            assert_eq!(named["threadId"], "parent-there");
+        } else {
+            assert!(named.is_null(), "a device session named a parent: {named}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

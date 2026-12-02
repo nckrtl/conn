@@ -4,13 +4,19 @@
 //! link, takes the code from it and links with [`PeerLinks`]. The code and the link never
 //! reach the result, an error, a log or storage.
 //!
+//! The same Gateway client serves [`PeerLinks`] on demand: `GET /environments` lists the
+//! environments this Node may reach, and `GET /environments/{id}/session` hands out this
+//! Node's held session there ([`Gateway::held_session`]). Its bearer stays in memory.
+//!
 //! Orbit knows callers by their WireGuard address, so the request carries no credential. It
 //! goes through `crate::services::http_client` (`laravel::http::client::Client`), which
 //! trusts the OS CA store natively via `rustls-platform-verifier` (including Orbit's root CA)
 //! and never follows redirects (`Policy::none()`).
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
+use conn_source_control::Secret;
+use laravel::http::client::Client;
 use serde_json::{Value, json};
 
 use crate::{
@@ -42,11 +48,11 @@ fn link_error(code: &'static str, message: impl Into<String>) -> OrbitLinkError 
 }
 
 /// `OrbitGatewayError`: the Gateway's code, or `gateway.unreachable` /
-/// `gateway.response_invalid`, and its details.
+/// `gateway.response_invalid`, and its details. Never the Gateway's body.
 #[derive(Clone, Debug)]
-struct GatewayError {
-    code: String,
-    details: Value,
+pub(crate) struct GatewayError {
+    pub(crate) code: String,
+    pub(crate) details: Value,
 }
 
 fn gateway_error(code: &str) -> GatewayError {
@@ -56,12 +62,26 @@ fn gateway_error(code: &str) -> GatewayError {
     }
 }
 
-/// One environment of `GET /environments`.
-struct Environment {
-    environment_id: String,
-    label: String,
-    url: String,
-    status: String,
+/// One environment of `GET /environments` (`ConnEnvironment`).
+#[derive(Clone, Debug)]
+pub(crate) struct OrbitEnvironment {
+    pub(crate) environment_id: String,
+    pub(crate) label: String,
+    pub(crate) url: String,
+    /// `registered`, or `session_expired` when the server must register again.
+    pub(crate) status: String,
+    /// `stopped` when a container Instance sleeps; `None` for a host server.
+    pub(crate) power_state: Option<String>,
+    pub(crate) admin_session_expires_at: Option<String>,
+}
+
+/// This Node's held session on a Conn server (`ConnHeldSession`). The bearer never reaches a
+/// log, an error or a file.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldSession {
+    pub(crate) url: String,
+    pub(crate) token: Secret,
+    pub(crate) expires_at_ms: u64,
 }
 
 /// A Gateway transport: `(method, path below /api/v1/conn)` to `(status, body)`, or `Err` when
@@ -91,6 +111,49 @@ pub fn http_transport(gateway_url: &str) -> Transport {
     })
 }
 
+/// Whether answers from `url` may carry bearers: https, or plain http to this machine only.
+pub(crate) fn protected_gateway_url(url: &str) -> bool {
+    url::Url::parse(url).ok().is_some_and(|u| match u.scheme() {
+        "https" => u.host_str().is_some_and(|h| !h.is_empty()),
+        "http" => u.host_str().is_some_and(crate::peers::is_loopback_host),
+        _ => false,
+    })
+}
+
+/// The transport for held sessions: `gateway_url` must be protected, requests never go
+/// through `HTTP_PROXY`/`ALL_PROXY` (an answer holds a bearer), and `client`, when given, is
+/// a managed target's lab-CA client (which bypasses proxies too).
+fn held_transport(gateway_url: &str, client: Option<Client>) -> Result<Transport, String> {
+    if !protected_gateway_url(gateway_url) {
+        return Err(format!(
+            "the Orbit Gateway address {gateway_url} is neither https nor this machine"
+        ));
+    }
+    let base = gateway_url.trim_end_matches('/').to_owned();
+    Ok(Arc::new(move |method, path| {
+        let url = format!("{base}/api/v1/conn{path}");
+        let client = client.clone();
+        Box::pin(async move {
+            let method = Method::from_bytes(method.as_bytes())
+                .map_err(|e| format!("Invalid HTTP method: {e}"))?;
+            let request = HttpRequest::new(method, url)
+                .header("accept", "application/json")
+                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
+                .max_response_bytes(MAX_RESPONSE_BYTES)
+                .no_proxy();
+            let response = match &client {
+                Some(client) => http_client::send_with_client(client, request).await,
+                None => http_client::send(request).await,
+            }
+            .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
+            if response.truncated {
+                return Err("Orbit answered with too much data.".to_owned());
+            }
+            Ok((response.status, response.text()))
+        })
+    }))
+}
+
 /// Sends one JSON request through `laravel::http::client::Client`, trusting the OS/Orbit CA
 /// store natively and capping the response body to [`MAX_RESPONSE_BYTES`].
 pub async fn send_json(
@@ -117,12 +180,22 @@ pub async fn send_json(
     Ok((response.status, response.text()))
 }
 
-/// The Gateway's `/api/v1/conn` client, as far as a link needs it (`createOrbitGatewayClient`).
-struct Gateway {
+/// The Gateway's `/api/v1/conn` client, as far as links need it (`createOrbitGatewayClient`).
+pub(crate) struct Gateway {
     transport: Transport,
 }
 
+impl std::fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gateway").finish_non_exhaustive()
+    }
+}
+
 impl Gateway {
+    pub(crate) fn new(transport: Transport) -> Self {
+        Self { transport }
+    }
+
     /// One call: the envelope's `data`, or the Gateway's error.
     async fn call(&self, method: &'static str, path: String) -> Result<Value, GatewayError> {
         let (status, body) = (self.transport)(method, path)
@@ -149,32 +222,72 @@ impl Gateway {
         }
     }
 
-    async fn environments(&self) -> Result<Vec<Environment>, GatewayError> {
+    /// Every environment this Node may reach. A row this version cannot read is left out, so
+    /// one odd row hides only itself.
+    pub(crate) async fn environments(&self) -> Result<Vec<OrbitEnvironment>, GatewayError> {
         let data = self.call("GET", "/environments".to_owned()).await?;
         let Some(rows) = data.as_array() else {
             return Err(gateway_error("gateway.response_invalid"));
         };
-        rows.iter()
-            .map(|row| {
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
                 let text = |key: &str| row[key].as_str().map(str::to_owned);
-                match (
-                    text("environment_id"),
-                    text("label"),
-                    text("url"),
-                    text("status").filter(|s| s == "registered" || s == "session_expired"),
-                ) {
-                    (Some(environment_id), Some(label), Some(url), Some(status)) => {
-                        Ok(Environment {
-                            environment_id,
-                            label,
-                            url,
-                            status,
-                        })
-                    }
-                    _ => Err(gateway_error("gateway.response_invalid")),
-                }
+                Some(OrbitEnvironment {
+                    environment_id: text("environment_id")?,
+                    label: text("label")?,
+                    url: text("url")?,
+                    status: text("status")
+                        .filter(|s| s == "registered" || s == "session_expired")?,
+                    power_state: text("power_state"),
+                    admin_session_expires_at: text("admin_session_expires_at"),
+                })
             })
-            .collect()
+            .collect())
+    }
+
+    /// This Node's held session on `environment_id`. Without one the Gateway opens it in an
+    /// Operation (202): that is followed, then the session read again.
+    pub(crate) async fn held_session(
+        &self,
+        environment_id: &str,
+    ) -> Result<HeldSession, GatewayError> {
+        let path = format!(
+            "/environments/{}/session",
+            conn_support::ids::encode_component(environment_id)
+        );
+        let mut data = self.call("GET", path.clone()).await?;
+        // At most two Operations: a session that ended between the two reads opens once more.
+        for _ in 0..2 {
+            if data["access_token"].is_string() {
+                break;
+            }
+            self.settle(data).await?;
+            data = self.call("GET", path.clone()).await?;
+        }
+        let token_type_ok = data["token_type"]
+            .as_str()
+            .is_none_or(|t| t.eq_ignore_ascii_case("bearer"));
+        match (
+            data["environment_id"].as_str(),
+            data["url"].as_str(),
+            data["access_token"].as_str().and_then(Secret::non_empty),
+            data["expires_at"]
+                .as_str()
+                .and_then(conn_support::time::millis_from_iso)
+                .and_then(|ms| u64::try_from(ms).ok()),
+        ) {
+            (Some(id), Some(url), Some(token), Some(expires_at_ms))
+                if id == environment_id && token_type_ok =>
+            {
+                Ok(HeldSession {
+                    url: url.to_owned(),
+                    token,
+                    expires_at_ms,
+                })
+            }
+            _ => Err(gateway_error("gateway.response_invalid")),
+        }
     }
 
     /// Mints a one-time pairing link, following the Gateway's Operation. Returns the link and
@@ -261,11 +374,7 @@ fn gateway_failure(error: &GatewayError, environment_id: &str) -> OrbitLinkError
             ),
         ),
         "operation.timeout" => {
-            let operation = match &error.details["operation_id"] {
-                Value::Number(n) => n.to_string(),
-                Value::String(s) => s.clone(),
-                _ => "unknown".to_owned(),
-            };
+            let operation = operation_id(error);
             link_error(
                 "pairing_pending",
                 format!(
@@ -277,12 +386,130 @@ fn gateway_failure(error: &GatewayError, environment_id: &str) -> OrbitLinkError
             "gateway_unreachable",
             "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit.",
         ),
-        code => link_error(
+        _ => link_error(
             "pairing_failed",
             format!(
-                "Orbit could not pair with {environment_id} ({code}). Check that the server runs and is registered with Orbit, then try again."
+                "Orbit could not pair with {environment_id}. Check that the server runs and is registered with Orbit, then try again."
             ),
         ),
+    }
+}
+
+/// A failed held-session read in words an agent can act on: only codes and our own text, never
+/// the Gateway's body or a bearer.
+pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> PeerLinkError {
+    let fail = |reason, message: String| PeerLinkError::new(reason, message);
+    match error.code.as_str() {
+        "peer.identity_unknown" | "node_access.required" => fail(
+            "node_access",
+            format!(
+                "This machine's Orbit Node has no node access to the Node that serves {environment_id}. Give it node access in Orbit, then try again."
+            ),
+        ),
+        "conn.environment_asleep" => fail(
+            "orbit",
+            format!(
+                "The Orbit Instance that serves {environment_id} is asleep, and this Node holds no session there. Wake the Instance, then try again."
+            ),
+        ),
+        "conn.session_expired" => fail(
+            "orbit",
+            format!(
+                "Orbit's admin session on {environment_id} expired. That server renews it when it registers with Orbit again (on its next start); try again after that."
+            ),
+        ),
+        "conn.environment_not_instance" => fail(
+            "orbit",
+            format!(
+                "The Orbit Gateway hands out sessions only for container Instances, and {environment_id} is a host server. Update the Orbit Gateway, then try again."
+            ),
+        ),
+        "instance.removal_conflict" => fail(
+            "orbit",
+            format!("Orbit is removing the Instance that serves {environment_id}."),
+        ),
+        "operation.timeout" => fail(
+            "orbit",
+            format!(
+                "Orbit is still opening a session on {environment_id} (Operation {}). Try again in a minute.",
+                operation_id(error)
+            ),
+        ),
+        "gateway.unreachable" => fail(
+            "orbit",
+            "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit."
+                .to_owned(),
+        ),
+        code if code == "resource.not_found" || code.ends_with(".not_found") => fail(
+            "unknown_link",
+            format!(
+                "Neither a link here nor Orbit knows {environment_id}. Use conn_environment_links to list the environments this machine reaches."
+            ),
+        ),
+        // The Gateway's own code is not shown: an unknown one is text from outside.
+        _ => fail(
+            "orbit",
+            format!(
+                "Orbit could not open a session for {environment_id}. Check that the server runs and is registered with Orbit, then try again."
+            ),
+        ),
+    }
+}
+
+/// The Operation an error names: a whole number, else `unknown`. Never other text from outside.
+fn operation_id(error: &GatewayError) -> String {
+    error.details["operation_id"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_owned(), |id| id.to_string())
+}
+
+/// The Orbit Gateway as this server's [`PeerLinks`] uses it.
+#[derive(Debug)]
+pub struct OrbitAccess {
+    pub(crate) gateway: Gateway,
+    /// Orbit is known to serve this server from the start: `ORBIT_GATEWAY_URL`, the state
+    /// file `environment link-orbit` writes, managed provisioning, or a test. Otherwise Orbit
+    /// counts once it has registered this server (a live "Orbit Gateway" session).
+    pub(crate) configured: bool,
+}
+
+impl OrbitAccess {
+    /// Orbit through `transport`, on from the start.
+    pub fn with_transport(transport: Transport) -> Self {
+        Self {
+            gateway: Gateway::new(transport),
+            configured: true,
+        }
+    }
+
+    /// The Gateway of the server in `state_dir`. A managed target keeps its provisioned
+    /// address and trusts only its lab CA, whatever else is set; it fails closed when that
+    /// client cannot be built. Otherwise the override, else the address
+    /// `environment link-orbit` saved, else `https://gateway.orbit`. Each must be https (plain
+    /// http only to this machine). Blocking: it reads a state file.
+    pub fn for_server(
+        state_dir: &Path,
+        managed: Option<(String, Vec<u8>)>,
+    ) -> Result<Self, String> {
+        if let Some((url, ca_pem)) = managed {
+            let client = http_client::client_with_certs_only(
+                &ca_pem,
+                Duration::from_secs(REQUEST_TIMEOUT_SECONDS),
+            )
+            .map_err(|e| format!("the managed Orbit CA: {e}"))?;
+            return Ok(Self {
+                gateway: Gateway::new(held_transport(&url, Some(client))?),
+                configured: true,
+            });
+        }
+        let configured = crate::thread_push::configured_gateway(state_dir);
+        let url = configured
+            .clone()
+            .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+        Ok(Self {
+            gateway: Gateway::new(held_transport(&url, None)?),
+            configured: configured.is_some(),
+        })
     }
 }
 
@@ -493,6 +720,72 @@ mod tests {
         );
         assert_eq!(pending.code, "pairing_pending");
         assert!(pending.message.contains("Operation 7"));
+    }
+
+    /// A held session's bearer comes back from the Gateway: only https carries it, or plain
+    /// http to this machine (for tests).
+    #[test]
+    fn held_sessions_come_only_over_protected_addresses() {
+        for good in [
+            "https://gateway.orbit",
+            "https://gateway.orbit/",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(protected_gateway_url(good), "{good}");
+            assert!(held_transport(good, None).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://gateway.orbit",
+            "http://10.44.0.1",
+            "http://192.168.1.5:8080",
+            "ftp://gateway.orbit",
+            "gateway.orbit",
+            "https://",
+        ] {
+            assert!(!protected_gateway_url(bad), "{bad}");
+            assert!(held_transport(bad, None).is_err(), "{bad}");
+        }
+    }
+
+    /// A state file naming a plain-http Gateway turns Orbit off for peer links, never on.
+    #[test]
+    fn a_plain_http_gateway_is_refused() {
+        let dir = std::env::temp_dir().join(format!("conn-orbit-http-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::thread_push::GATEWAY_FILE),
+            "http://gateway.example\n",
+        )
+        .unwrap();
+        let refused = OrbitAccess::for_server(&dir, None).unwrap_err();
+        assert!(refused.contains("neither https"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A managed target keeps its provisioned Gateway and CA ahead of the state file, and a CA
+    /// that cannot be read turns Orbit off rather than trusting the system's roots.
+    #[test]
+    fn a_managed_gateway_fails_closed_on_its_ca() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-orbit-managed-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::thread_push::GATEWAY_FILE),
+            "https://elsewhere.example\n",
+        )
+        .unwrap();
+        let refused = OrbitAccess::for_server(
+            &dir,
+            Some((
+                "https://gateway.orbit".into(),
+                b"not a certificate".to_vec(),
+            )),
+        )
+        .unwrap_err();
+        assert!(refused.contains("managed Orbit CA"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "current_thread")]

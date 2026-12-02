@@ -2361,18 +2361,6 @@ async fn antigravity_agent_exit_fails_post_settle_reply_and_cancels_pending_requ
     }
 }
 
-/// Drain the mock transport before the session barrier, which otherwise can overtake frames
-/// still waiting for `Connection`'s reader task. Then wait for `drive()` to process them.
-async fn drain_inbound(
-    inbound: &mpsc::Sender<conn_provider_support::process::ProcEvent>,
-    session: &AcpSession,
-) {
-    while !inbound.is_closed() && inbound.capacity() < inbound.max_capacity() {
-        tokio::task::yield_now().await;
-    }
-    session.drain().await;
-}
-
 struct MockAgyHarness {
     session: Arc<AcpSession>,
     outbound: mpsc::Receiver<Value>,
@@ -2561,8 +2549,10 @@ impl MockAgyHarness {
             .expect("send inbound frame");
     }
 
+    /// Waits until `Connection`'s reader task has consumed every frame sent to `self.inbound`
+    /// (or exited on EOF) and `drive()` has finished processing them.
     async fn drain(&self) {
-        drain_inbound(&self.inbound, &self.session).await;
+        drain_session_inbound(&self.inbound, &self.session).await;
     }
 
     async fn emit_user_echo(&self, text: &str) {
@@ -2674,6 +2664,70 @@ impl MockAgyHarness {
             .cloned()
             .collect()
     }
+}
+
+/// Polls `condition` until it returns `true` without ever allowing Tokio's paused virtual clock
+/// (`start_paused = true`) to auto-advance past active timers (such as the 2s grace hold).
+/// Uses a short wall-clock sleep after initial yields so OS blocking-pool threads (such as
+/// `handle_permission`'s `spawn_blocking(policy::disposition)`) always make progress on loaded CI.
+async fn wait_for_condition(label: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut spins = 0u32;
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::task::yield_now().await;
+        spins += 1;
+        if spins > 16 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Waits until `Connection`'s reader task has consumed every frame sent to `inbound` (or exited
+/// on EOF) and `session`'s `drive()` task has processed a barrier placed after them, without
+/// advancing Tokio's paused virtual clock while `drive()` awaits `spawn_blocking`.
+async fn drain_session_inbound(
+    inbound: &mpsc::Sender<conn_provider_support::process::ProcEvent>,
+    session: &Arc<AcpSession>,
+) {
+    wait_for_condition(
+        "Connection reader to drain inbound ProcEvent channel",
+        || inbound.is_closed() || inbound.capacity() == inbound.max_capacity(),
+    )
+    .await;
+    let s = session.clone();
+    let barrier = tokio::spawn(async move { s.drain().await });
+    wait_for_condition("AcpSession::drain() barrier", || barrier.is_finished()).await;
+    barrier.await.expect("session drain task panicked");
+}
+
+/// Variant of [`drain_session_inbound`] for tests with a small manually-drained `ProviderEvent`
+/// channel (`rx`) where `drive()` may block sending events until `rx` is drained concurrently.
+async fn drain_session_inbound_with_rx(
+    inbound: &mpsc::Sender<conn_provider_support::process::ProcEvent>,
+    session: &Arc<AcpSession>,
+    rx: &mut mpsc::Receiver<ProviderEvent>,
+) {
+    wait_for_condition(
+        "Connection reader to drain inbound ProcEvent channel",
+        || {
+            while rx.try_recv().is_ok() {}
+            inbound.is_closed() || inbound.capacity() == inbound.max_capacity()
+        },
+    )
+    .await;
+    let s = session.clone();
+    let barrier = tokio::spawn(async move { s.drain().await });
+    wait_for_condition("AcpSession::drain() barrier", || {
+        while rx.try_recv().is_ok() {}
+        barrier.is_finished()
+    })
+    .await;
+    barrier.await.expect("session drain task panicked");
+    while rx.try_recv().is_ok() {}
 }
 
 #[tokio::test(start_paused = true)]
@@ -6032,7 +6086,12 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         .await
         .expect("start_turn");
     let _p1 = outbound_rx.recv().await.expect("initial grok prompt");
-    tokio::task::yield_now().await;
+    wait_for_condition("initial grok providerTurn id", || {
+        crate::lock(&events)
+            .iter()
+            .any(|e| e["providerTurn"]["id"].as_str().is_some())
+    })
+    .await;
     let turn_id = crate::lock(&events)
         .iter()
         .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -6305,6 +6364,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
+    let tx_probe = tx.clone();
     let (session, _) = AcpSession::open(config, spawner, Box::new(FixedEnv::default()), tx)
         .await
         .expect("open session");
@@ -6392,8 +6452,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         )))
         .await
         .unwrap();
-    tokio::task::yield_now().await;
-    while rx.try_recv().is_ok() {}
+    drain_session_inbound_with_rx(&agent_inbound, &session, &mut rx).await;
 
     let s_session = session.clone();
     let s_input = conn_provider::SteerInput {
@@ -6432,8 +6491,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         .await
         .unwrap();
     assert!(s_task.await.unwrap().is_ok());
-    tokio::task::yield_now().await;
-    while rx.try_recv().is_ok() {}
+    drain_session_inbound_with_rx(&agent_inbound, &session, &mut rx).await;
 
     // Fill the 1-slot bounded event channel completely before the grace timer fires!
     agent_inbound
@@ -6453,8 +6511,10 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         )))
         .await
         .unwrap();
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+    wait_for_condition("1-slot event channel to fill before grace expiry", || {
+        tx_probe.capacity() == 0
+    })
+    .await;
 
     // Advance past the 2s grace timer while channel is FULL; the timer task yields on
     // `events.send().await` and MUST NOT self-abort!
@@ -7263,9 +7323,18 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         )))
         .await
         .unwrap();
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+    drain_session_inbound(&agent_inbound, &session).await;
     assert!(!session.has_turn().await);
+    wait_for_condition("turn 1 providerTurn id", || {
+        crate::lock(&events)
+            .iter()
+            .any(|e| e["providerTurn"]["id"].as_str().is_some())
+    })
+    .await;
+    let turn1_id = crate::lock(&events)
+        .iter()
+        .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+        .expect("turn 1 id");
 
     // Turn 2 starts without changing `k`.
     session
@@ -7273,11 +7342,23 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         .await
         .expect("start_turn 2");
     let _p2 = outbound_rx.recv().await.expect("p2");
-    tokio::task::yield_now().await;
+    wait_for_condition("turn 2 providerTurn id", || {
+        crate::lock(&events).iter().any(|e| {
+            e["providerTurn"]["id"]
+                .as_str()
+                .is_some_and(|id| id != turn1_id)
+        })
+    })
+    .await;
     let turn2_id = crate::lock(&events)
         .iter()
         .rev()
-        .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
+        .find_map(|e| {
+            e["providerTurn"]["id"]
+                .as_str()
+                .filter(|id| *id != turn1_id)
+                .map(str::to_owned)
+        })
         .expect("turn 2 id");
 
     let make_steer =
@@ -7728,7 +7809,12 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             .await
             .expect("start_turn");
         let _p1: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
-        tokio::task::yield_now().await;
+        wait_for_condition("grace-stop providerTurn id", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["providerTurn"]["id"].as_str().is_some())
+        })
+        .await;
         let turn_id = crate::lock(&events)
             .iter()
             .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -7751,7 +7837,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             )))
             .await
             .unwrap();
-        tokio::task::yield_now().await;
+        drain_session_inbound(&events_tx, &session).await;
 
         let s_session = session.clone();
         let s_input = conn_provider::SteerInput {
@@ -7783,7 +7869,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             .await
             .unwrap();
         assert!(s_task.await.unwrap().is_ok());
-        tokio::task::yield_now().await;
+        drain_session_inbound(&events_tx, &session).await;
         assert!(session.has_turn().await);
 
         match mode {
@@ -7946,7 +8032,13 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                     )))
                     .await
                     .unwrap();
-                drain_inbound(&events_tx, &session).await;
+                drain_session_inbound(&events_tx, &session).await;
+                wait_for_condition("stalled-permission runtime_request.updated", || {
+                    crate::lock(&events)
+                        .iter()
+                        .any(|e| e["type"] == "runtime_request.updated")
+                })
+                .await;
                 assert!(session.has_turn().await);
 
                 // Fill the 1-slot writer queue so `interrupt_turn` blocks immediately on the
@@ -7983,11 +8075,14 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
                         ))
                         .await
                         .unwrap();
-                    tokio::task::yield_now().await;
-                    tokio::task::yield_now().await;
-                    drain_inbound(&events_tx, &session).await;
+                    drain_session_inbound(&events_tx, &session).await;
                 }
-                tokio::task::yield_now().await;
+                wait_for_condition("teardown turn.terminal", || {
+                    crate::lock(&events)
+                        .iter()
+                        .any(|e| e["type"] == "turn.terminal")
+                })
+                .await;
                 assert!(!session.has_turn().await);
                 assert!(
                     !int_task.is_finished(),
@@ -8644,18 +8739,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             )))
             .await
             .unwrap();
-        let drain_task = {
-            let s = session.clone();
-            tokio::spawn(async move { s.drain().await })
-        };
-        while !drain_task.is_finished() {
-            tokio::select! {
-                Some(_) = rx.recv() => {}
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        drain_task.await.unwrap();
-        while rx.try_recv().is_ok() {}
+        drain_session_inbound_with_rx(&agent_inbound, &session, &mut rx).await;
 
         // Steer and settle steer before p1 -> enters 2s grace hold.
         let s_session = session.clone();
@@ -8719,18 +8803,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             )))
             .await
             .unwrap();
-        let drain_perm = {
-            let s = session.clone();
-            tokio::spawn(async move { s.drain().await })
-        };
-        while !drain_perm.is_finished() {
-            tokio::select! {
-                Some(_) = rx.recv() => {}
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        drain_perm.await.unwrap();
-        while rx.try_recv().is_ok() {}
+        drain_session_inbound_with_rx(&agent_inbound, &session, &mut rx).await;
         assert!(session.has_turn().await);
 
         // Fill the 1-slot ProviderEvent channel so the very next `events.send().await` blocks!
@@ -8751,9 +8824,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             )))
             .await
             .unwrap();
-        while tx_probe.capacity() > 0 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_condition("event channel full", || tx_probe.capacity() == 0).await;
         assert_eq!(tx_probe.capacity(), 0, "event channel must be full");
 
         // Call `interrupt_turn` while the bounded event channel is completely full.
@@ -8812,12 +8883,10 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
                 let task = tokio::spawn(async move {
                     s.close().await;
                 });
-                for _ in 0..8 {
-                    if !crate::lock(&stops).is_empty() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                wait_for_condition("close() to invoke StopKind::Kill", || {
+                    !crate::lock(&stops).is_empty()
+                })
+                .await;
                 assert_eq!(
                     *crate::lock(&stops),
                     vec![session::StopKind::Kill],
@@ -8841,12 +8910,10 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
                     ))
                     .await
                     .unwrap();
-                for _ in 0..8 {
-                    if !crate::lock(&stops).is_empty() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                wait_for_condition("EOF to invoke StopKind::Exited", || {
+                    !crate::lock(&stops).is_empty()
+                })
+                .await;
                 assert_eq!(
                     *crate::lock(&stops),
                     vec![session::StopKind::Exited],
@@ -9119,18 +9186,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         )))
         .await
         .unwrap();
-    let drain_perm = {
-        let s = session.clone();
-        tokio::spawn(async move { s.drain().await })
-    };
-    while !drain_perm.is_finished() {
-        tokio::select! {
-            Some(_) = rx.recv() => {}
-            () = tokio::task::yield_now() => {}
-        }
-    }
-    drain_perm.await.unwrap();
-    while rx.try_recv().is_ok() {}
+    drain_session_inbound_with_rx(&agent_inbound, &session, &mut rx).await;
 
     // Fill the 1-slot ProviderEvent channel so `events.send().await` blocks!
     agent_inbound
@@ -9150,9 +9206,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         )))
         .await
         .unwrap();
-    while tx_probe.capacity() > 0 {
-        tokio::task::yield_now().await;
-    }
+    wait_for_condition("grok event channel full", || tx_probe.capacity() == 0).await;
     assert_eq!(tx_probe.capacity(), 0);
 
     // Call `interrupt_turn` (`StopStyle::KillProcessGroup`): both the permission-cancel reply AND
@@ -9173,12 +9227,10 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         .expect("wire reply");
     assert_eq!(wire["id"], 999);
     assert_eq!(wire["result"]["outcome"]["outcome"], "cancelled");
-    for _ in 0..8 {
-        if !crate::lock(&stops).is_empty() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    wait_for_condition("KillProcessGroup StopKind::Terminate", || {
+        !crate::lock(&stops).is_empty()
+    })
+    .await;
     assert_eq!(
         *crate::lock(&stops),
         vec![session::StopKind::Terminate],
@@ -9384,7 +9436,12 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             .await
             .expect("start_turn");
         let p1: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
-        tokio::task::yield_now().await;
+        wait_for_condition("stalled-wire providerTurn id", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["providerTurn"]["id"].as_str().is_some())
+        })
+        .await;
         let turn_id = crate::lock(&events)
             .iter()
             .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -9407,7 +9464,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
 
         if grace_mode {
             // Steer and settle steer before p1 -> enters 2s grace hold with p1 still in flight.
@@ -9446,7 +9503,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            drain_inbound(&events_tx, &session).await;
+            drain_session_inbound(&events_tx, &session).await;
         }
 
         // Send a permission request so `interrupt_turn` has both a permission-cancel reply and
@@ -9475,7 +9532,13 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
+        wait_for_condition("permission runtime_request.updated", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+        })
+        .await;
         assert!(
             crate::lock(&events)
                 .iter()
@@ -9518,11 +9581,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 )))
                 .await
                 .unwrap();
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            drain_inbound(&events_tx, &session).await;
-            tokio::task::yield_now().await;
+            drain_session_inbound(&events_tx, &session).await;
 
             let mid_events = crate::lock(&events).clone();
             assert!(
@@ -9543,7 +9602,12 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             let cancel: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
             assert_eq!(cancel["method"], "session/cancel");
             int_task.await.unwrap().expect("interrupt_turn");
-            tokio::task::yield_now().await;
+            wait_for_condition("grace interrupt turn.terminal", || {
+                crate::lock(&events)
+                    .iter()
+                    .any(|e| e["type"] == "turn.terminal")
+            })
+            .await;
 
             let final_events = crate::lock(&events).clone();
             let terminal_idx = final_events
@@ -9592,17 +9656,13 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 )))
                 .await
                 .unwrap();
-            for _ in 0..16 {
-                if crate::lock(&events)
+            drain_session_inbound(&events_tx, &session).await;
+            wait_for_condition("concurrent-during-cancel event", || {
+                crate::lock(&events)
                     .iter()
                     .any(|e| e.to_string().contains("concurrent-during-cancel"))
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            drain_inbound(&events_tx, &session).await;
-            tokio::task::yield_now().await;
+            })
+            .await;
 
             let mid_events = crate::lock(&events).clone();
             assert!(
@@ -9619,21 +9679,12 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             assert_eq!(reply["id"], 999, "unexpected first wire frame: {reply}");
             let cancel: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
             assert_eq!(cancel["method"], "session/cancel");
-            for _ in 0..8 {
-                if crate::lock(&events)
-                    .iter()
-                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            assert!(
+            wait_for_condition("cancelled runtime_request after session/cancel", || {
                 crate::lock(&events)
                     .iter()
-                    .any(|e| e["runtimeRequest"]["status"] == "cancelled"),
-                "cancellation events must publish once session/cancel has been sent"
-            );
+                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
+            })
+            .await;
 
             // Agent replies cancelled to p1 -> `turn.terminal` arrives strictly after cancellations.
             events_tx
@@ -9644,7 +9695,12 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
                 .await
                 .unwrap();
             int_task.await.unwrap().expect("interrupt_turn");
-            tokio::task::yield_now().await;
+            wait_for_condition("non-grace interrupt turn.terminal", || {
+                crate::lock(&events)
+                    .iter()
+                    .any(|e| e["type"] == "turn.terminal")
+            })
+            .await;
 
             let final_events = crate::lock(&events).clone();
             let terminal_idx = final_events
@@ -9817,7 +9873,12 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             .await
             .expect("start_turn");
         let p1: Value = serde_json::from_str(&stdin_rx.recv().await.unwrap()).unwrap();
-        tokio::task::yield_now().await;
+        wait_for_condition("drop-interrupt providerTurn id", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["providerTurn"]["id"].as_str().is_some())
+        })
+        .await;
         let turn_id = crate::lock(&events)
             .iter()
             .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -9840,7 +9901,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
 
         if grace_mode {
             let s_session = session.clone();
@@ -9871,7 +9932,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            drain_inbound(&events_tx, &session).await;
+            drain_session_inbound(&events_tx, &session).await;
         }
 
         events_tx
@@ -9898,7 +9959,13 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
+        wait_for_condition("drop-interrupt permission runtime_request.updated", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+        })
+        .await;
 
         // Fill the 1-slot writer, spawn `interrupt_turn`, then ABORT the caller's future!
         writer_clone.send("blocker".to_owned()).await.unwrap();
@@ -9928,9 +9995,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                 )))
                 .await
                 .unwrap();
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            drain_session_inbound(&events_tx, &session).await;
         } else {
             events_tx
                 .send(ProcEvent::Line(Line::Text(
@@ -9949,15 +10014,13 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                 )))
                 .await
                 .unwrap();
-            for _ in 0..16 {
-                if crate::lock(&events)
+            drain_session_inbound(&events_tx, &session).await;
+            wait_for_condition("after-caller-drop event", || {
+                crate::lock(&events)
                     .iter()
                     .any(|e| e.to_string().contains("after-caller-drop"))
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            })
+            .await;
         }
         assert!(
             crate::lock(&events)
@@ -9976,15 +10039,12 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
         assert_eq!(cancel["method"], "session/cancel");
 
         if !grace_mode {
-            for _ in 0..16 {
-                if crate::lock(&events)
+            wait_for_condition("cancelled runtime_request after unblock", || {
+                crate::lock(&events)
                     .iter()
                     .any(|e| e["runtimeRequest"]["status"] == "cancelled")
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            })
+            .await;
             events_tx
                 .send(ProcEvent::Line(Line::Text(
                     json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "cancelled"}})
@@ -9992,17 +10052,14 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
                 )))
                 .await
                 .unwrap();
+            drain_session_inbound(&events_tx, &session).await;
         }
-        for _ in 0..32 {
-            if !session.has_turn().await
-                && crate::lock(&events)
-                    .iter()
-                    .any(|e| e["type"] == "turn.terminal")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        wait_for_condition("detached cancel owner turn.terminal", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "turn.terminal")
+        })
+        .await;
         assert!(
             !session.has_turn().await,
             "detached cancel owner must settle turn even after caller dropped future (grace_mode={grace_mode})"
@@ -10184,7 +10241,12 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             let _ = ack.send(true);
         }
         let p1: Value = serde_json::from_str(&p1_write.line).unwrap();
-        tokio::task::yield_now().await;
+        wait_for_condition("flush-ack providerTurn id", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["providerTurn"]["id"].as_str().is_some())
+        })
+        .await;
         let turn_id = crate::lock(&events)
             .iter()
             .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -10207,7 +10269,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
 
         if grace_mode {
             let s_session = session.clone();
@@ -10242,7 +10304,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
                 .await
                 .unwrap();
             assert!(s_task.await.unwrap().is_ok());
-            drain_inbound(&events_tx, &session).await;
+            drain_session_inbound(&events_tx, &session).await;
         }
 
         events_tx
@@ -10269,7 +10331,13 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             )))
             .await
             .unwrap();
-        drain_inbound(&events_tx, &session).await;
+        drain_session_inbound(&events_tx, &session).await;
+        wait_for_condition("flush-ack permission runtime_request.updated", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+        })
+        .await;
 
         let int_session = session.clone();
         let int_task = tokio::spawn(async move {
@@ -10320,21 +10388,12 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
         // Now resolve the flush ack (simulating `stdin.write_all + flush` completing).
         cancel_ack.send(true).unwrap();
         if !grace_mode {
-            for _ in 0..16 {
-                if crate::lock(&events)
-                    .iter()
-                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            assert!(
+            wait_for_condition("cancelled runtime_request after flush ack", || {
                 crate::lock(&events)
                     .iter()
-                    .any(|e| e["runtimeRequest"]["status"] == "cancelled"),
-                "cancellation events must publish immediately once session/cancel flush acks"
-            );
+                    .any(|e| e["runtimeRequest"]["status"] == "cancelled")
+            })
+            .await;
             events_tx
                 .send(ProcEvent::Line(Line::Text(
                     json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "cancelled"}})
@@ -10344,7 +10403,12 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
                 .unwrap();
         }
         int_task.await.unwrap().expect("interrupt_turn");
-        tokio::task::yield_now().await;
+        wait_for_condition("flush-ack turn.terminal", || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "turn.terminal")
+        })
+        .await;
 
         let final_events = crate::lock(&events).clone();
         let terminal_idx = final_events
@@ -10519,7 +10583,12 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         .await
         .expect("start_turn");
     let _p1 = stdin_rx.recv().await.unwrap();
-    tokio::task::yield_now().await;
+    wait_for_condition("grok wedged-flush providerTurn id", || {
+        crate::lock(&events)
+            .iter()
+            .any(|e| e["providerTurn"]["id"].as_str().is_some())
+    })
+    .await;
     let turn_id = crate::lock(&events)
         .iter()
         .find_map(|e| e["providerTurn"]["id"].as_str().map(str::to_owned))
@@ -10550,15 +10619,16 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         )))
         .await
         .unwrap();
-    for _ in 0..16 {
-        if crate::lock(&events)
-            .iter()
-            .any(|e| e["type"] == "runtime_request.updated")
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    drain_session_inbound(&events_tx, &session).await;
+    wait_for_condition(
+        "grok wedged-flush permission runtime_request.updated",
+        || {
+            crate::lock(&events)
+                .iter()
+                .any(|e| e["type"] == "runtime_request.updated")
+        },
+    )
+    .await;
 
     let int_session = session.clone();
     let int_task = tokio::spawn(async move {
@@ -10586,7 +10656,12 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
     // to `StopKind::Terminate` and drains `turn.terminal` (`interrupted`).
     tokio::time::advance(Duration::from_millis(300)).await;
     int_task.await.unwrap().expect("interrupt_turn");
-    tokio::task::yield_now().await;
+    wait_for_condition("grok wedged-flush turn.terminal", || {
+        crate::lock(&events)
+            .iter()
+            .any(|e| e["type"] == "turn.terminal")
+    })
+    .await;
 
     assert_eq!(*crate::lock(&stops), vec![session::StopKind::Terminate]);
     let final_events = crate::lock(&events).clone();

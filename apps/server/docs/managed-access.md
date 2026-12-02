@@ -14,8 +14,8 @@ pairing code; its native listener is the restricted fixture path.
 | Part | File | Does |
 | --- | --- | --- |
 | Authority | `authority.rs` | Applied revision, lease, provisional and confirmed fenced sets, admitted edges, open handlers, owed ACKs. No I/O; every rule has a test. |
-| Gateway | `gateway.rs` | `POST /api/v1/conn/managed/{authority,introspect,ack,realtime,broadcasting/auth}` over HTTPS that trusts the lab CA only. 2 s per call. |
-| Notices | `notices.rs` | Reverb (Pusher protocol 7) on `private-conn-target.{id}.{generation}`, signed by the Gateway. A notice only restricts. |
+| Gateway | `gateway.rs` | `POST /api/v1/conn/managed/{authority,introspect,ack,realtime,attention}` over HTTPS that trusts the lab CA only. 2 s per call. |
+| Notices | `notices.rs` | Orbit NATS over WSS, on the target generation's `TARGET_NOTICES` consumer. A notice only restricts. |
 | Ingress | `ingress.rs` | Managed tickets, `/ws`, shell and thread snapshots, a read-only preview of a provisioned tab. Everything else: 403. |
 | Gate | `mod.rs`, `session.rs`, `routes/preview.rs` | One handler per socket, stream or request, registered before the upgrade. Checked before every dispatch and every frame; its close ends the socket. |
 
@@ -43,14 +43,14 @@ native credential is refused on the managed ingress.
 
 Each is the fail-closed reading.
 
-- A closed Reverb link is a "closed control connection": managed access fails closed and
+- A closed NATS notice link is a "closed control connection": managed access fails closed and
   reopens only with the link up and a fresh snapshot.
 - An introspection the Gateway cannot answer (transport, timeout, bad reply) is a failed
   check: fail closed, unless a snapshot barrier already dropped that introspection.
 - Every managed path needs a managed principal, including discovery and health.
 - The "known test tab" is the provisioning's `previewTabs` list; empty refuses every preview.
 - `peer_address` is the TCP peer's IP, IPv4-mapped addresses unwrapped.
-- Realtime `url` must be `wss://` or `https://`; the socket path is `{url}/app/{key}`.
+- Discovery must name a `wss://` endpoint in `nats_url`. Without it the target retries discovery after one second.
 - Owed revisions in the first snapshot of a process are acknowledged `recovered`. Later,
   a revision whose fence this process observed is `observed`, also after a fail-closed
   recovery.
@@ -78,10 +78,9 @@ Each is the fail-closed reading.
   monotonic too. The reported offset interval is widened by a millisecond each side for
   truncation. Close times are the fence's wall time plus elapsed
   monotonic time, so a wall clock step never puts a close before its fence.
-- `/broadcasting/auth` answers the bare Pusher object `{"auth": …}`; every other target
-  route answers `{"data": …}`. A target refusal on any route (`/ack` included) fails
-  closed at once. An authority reply without a
-  readable `server_time` or without its `owed` list is incomplete: it fails closed.
+- Managed access closes immediately if the Gateway refuses the target on an access-control
+  route, including `/ack`. It also closes if an authority reply omits a readable
+  `server_time` or its `owed` list.
 - An introspected revision pauses everything until a probe applies it; notices never end
   that pause. It stays known even when a notice names it: no probe may disprove
   that notice, and a later head below it fails closed. A snapshot below the applied
@@ -108,7 +107,7 @@ Each is the fail-closed reading.
 
 ## Not proven here
 
-The real Gateway, Reverb and lab CA (no lab Gateway yet: Orbit group 5870), the media fence
+The real Gateway, NATS and lab CA (no lab Gateway yet: Orbit group 5870), the media fence
 in a lab test (the preview needs a browser; the session gate tests cover its gate), terminal
 streams in the lab (the lab has no terminal manager), and the NAT-mode proxy's caller
 address. Legacy peer-link, held and device-paired credentials stay as they are on the native

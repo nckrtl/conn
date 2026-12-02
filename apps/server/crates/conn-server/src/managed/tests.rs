@@ -284,14 +284,6 @@ impl Gateway for FakeGateway {
     fn realtime(&self) -> BoxFuture<'static, Result<Value, GatewayError>> {
         Box::pin(async { refused(404, "unused") })
     }
-
-    fn broadcasting_auth(
-        &self,
-        _: String,
-        _: String,
-    ) -> BoxFuture<'static, Result<Value, GatewayError>> {
-        Box::pin(async { refused(404, "unused") })
-    }
 }
 
 pub(crate) struct Lab {

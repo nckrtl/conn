@@ -144,6 +144,9 @@ pub(crate) struct Store {
     /// Test hook: the next settlements fail with an I/O error.
     #[cfg(test)]
     pub(crate) settle_faults: std::cell::Cell<u32>,
+    /// Pause a matching transaction after its final ownership check, before SQLite COMMIT.
+    #[cfg(test)]
+    pub(crate) before_sqlite_commit: Option<crate::engine::CommitPause>,
 }
 
 /// The last sequence the database holds.
@@ -265,6 +268,8 @@ pub(crate) struct Tx<'a> {
     host: Option<std::sync::Arc<dyn crate::EngineHost>>,
     /// The command id [`Tx::reserve`] took, whose receipt the commit completes.
     reserved: Option<String>,
+    #[cfg(test)]
+    before_sqlite_commit: &'a mut Option<crate::engine::CommitPause>,
 }
 
 impl Store {
@@ -321,6 +326,8 @@ impl Store {
             owner: None,
             #[cfg(test)]
             settle_faults: std::cell::Cell::new(0),
+            #[cfg(test)]
+            before_sqlite_commit: None,
         })
     }
 
@@ -339,6 +346,12 @@ impl Store {
     /// The connection, outside any write: the attention outbox reads and deletes its own rows.
     pub(crate) fn raw(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Lock-free handle that interrupts an in-progress SQLite statement or commit on this
+    /// store's writer connection without acquiring the store mutex.
+    pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
     }
 
     pub(crate) fn set_clock(&mut self, clock: std::sync::Arc<dyn crate::clock::Clock>) {
@@ -369,6 +382,8 @@ impl Store {
             zone: self.zone.clone(),
             host: self.host.clone(),
             reserved: None,
+            #[cfg(test)]
+            before_sqlite_commit: &mut self.before_sqlite_commit,
             attention: self.attention.clone(),
             attention_written: false,
             thread_push: self.thread_push.clone(),

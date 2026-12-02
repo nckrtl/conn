@@ -281,9 +281,7 @@ impl Drop for SqliteEngine {
     /// nothing more, and an effect still running (only a test outlives its engine) fails its
     /// next write (`Store::take_ownership`).
     fn drop(&mut self) {
-        self.inner
-            .engine_dropped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.steer_commit_gate.close_for_drop();
         self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
@@ -350,6 +348,8 @@ pub(crate) struct Inner {
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
     pub(crate) shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes steer fallback `tx.commit` against `shutdown()` and `Drop`.
+    pub(crate) steer_commit_gate: Arc<crate::runner::SteerFallbackCommitGate>,
     /// Woken when `shutdown()` or `Drop` runs so retry backoffs exit immediately.
     pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
@@ -592,6 +592,12 @@ impl SqliteEngine {
         let shell_notify = store.shell_published.clone();
         let thread_wakes = store.thread_wakes.clone();
         let limit_recovery_wake = store.limit_recovery_wake.clone();
+        let shutdown_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let steer_commit_gate = Arc::new(crate::runner::SteerFallbackCommitGate::new(
+            Arc::clone(&shutdown_entered),
+            Arc::clone(&engine_dropped),
+            store.interrupt_handle(),
+        ));
         let engine = Self {
             inner: Arc::new(Inner {
                 store: Arc::new(Mutex::new(store)),
@@ -608,7 +614,8 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
-                shutdown_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_entered,
+                steer_commit_gate,
                 shutdown_wake: Arc::new(tokio::sync::Notify::new()),
                 home,
                 scratch,
@@ -2893,11 +2900,15 @@ impl Engine for SqliteEngine {
             self.inner
                 .shutting_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            self.inner
-                .shutdown_entered
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Synchronously close the steer gate on the very first poll of `shutdown()`, before
+            // any `.await`, so no new fallback commit or `steer_turn` can be admitted after
+            // `shutdown()` begins; then asynchronously await any already-admitted commit.
+            let has_in_flight = self.inner.steer_commit_gate.close_for_shutdown();
             self.inner.shutdown_wake.notify_waiters();
             self.inner.effects_wake.notify_one();
+            if has_in_flight {
+                self.inner.steer_commit_gate.wait_drained().await;
+            }
             // No launch starts after the flag. Admitted ones get their worktree setup
             // cancelled (conn-vcs removes what it made) and a grace to commit or clean up, as
             // T3 closes its preparation scope. A worktree a crash leaves stays on disk, as

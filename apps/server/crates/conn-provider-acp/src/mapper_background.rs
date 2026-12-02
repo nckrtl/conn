@@ -353,7 +353,7 @@ impl<E: Env> Mapper<E> {
     // ---- deferred finalize -----------------------------------------------------------------
 
     /// `hasDeferredBackgroundWork`.
-    pub(super) fn has_deferred_work(&self) -> bool {
+    pub(crate) fn has_deferred_work(&self) -> bool {
         self.blocks_settlement(false)
     }
 

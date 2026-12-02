@@ -105,9 +105,9 @@ struct Turn {
     /// Unnamed assistant segments are dropped when a tool update closes them.
     closed_assistant_warning: bool,
     prompt_usage: Option<Value>,
-    /// True while an earlier superseded prompt request for this turn has not replied yet,
-    /// so finalization labels current usage `partial` rather than `complete`.
-    pending_usage_requests: bool,
+    /// True when any request belonging to this turn failed, was cancelled/refused, timed out
+    /// before replying, or succeeded without usage counters, so usage is `partial` not `complete`.
+    incomplete_usage: bool,
     reasoning: TextStream,
     tools: HashMap<String, ToolState>,
     tool_started_at: HashMap<String, String>,
@@ -202,21 +202,9 @@ pub(crate) struct Mapper<E: Env> {
     carryover: Option<Box<Turn>>,
     /// What `/mcp` kept of each Conn MCP call; `None` without `/mcp`.
     pub(crate) tool_results: Option<conn_provider::McpToolResults>,
-    /// Snapshot of the latest finalized turn when earlier superseded requests were still
-    /// outstanding at finalization, so late usage replies can reconcile its `provider_turn.updated`.
-    last_finalized_turn: Option<FinalizedTurnSnapshot>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct FinalizedTurnSnapshot {
-    pub(crate) thread_id: String,
-    pub(crate) payload: Value,
-    pub(crate) status: String,
-    pub(crate) prompt_usage: Option<Value>,
-    pub(crate) has_subagents: bool,
-}
-
-pub(crate) fn merge_prompt_usage(previous: Option<&Value>, usage: &Value) -> Option<Value> {
+fn merge_prompt_usage(previous: Option<&Value>, usage: &Value) -> Option<Value> {
     let (Some(input), Some(output)) = (
         usage["inputTokens"].as_u64(),
         usage["outputTokens"].as_u64(),
@@ -273,19 +261,6 @@ impl<E: Env> std::fmt::Debug for Mapper<E> {
     }
 }
 
-/// Classification of peer activity carried by a root `session/update` notification after
-/// detached/wake/chatter filtering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnActivity {
-    None,
-    /// Active-turn metadata (e.g. `session_info_update`): confirms initial prompt admission
-    /// without accepting a pending steer after a superseded `end_turn`.
-    Metadata,
-    /// Active-turn execution output (assistant/thought chunks, tool calls, plans, compaction):
-    /// confirms both initial admission and post-handoff steer acceptance.
-    Execution,
-}
-
 impl<E: Env> Mapper<E> {
     pub(crate) fn new(
         env: E,
@@ -315,7 +290,6 @@ impl<E: Env> Mapper<E> {
             detached_turns: Vec::new(),
             carryover: None,
             tool_results: None,
-            last_finalized_turn: None,
         }
     }
 
@@ -554,7 +528,7 @@ impl<E: Env> Mapper<E> {
             assistant: TextStream::default(),
             closed_assistant_warning: false,
             prompt_usage: None,
-            pending_usage_requests: false,
+            incomplete_usage: false,
             reasoning: TextStream::default(),
             tools: HashMap::new(),
             tool_started_at: HashMap::new(),
@@ -635,13 +609,11 @@ impl<E: Env> Mapper<E> {
             usage["usageScope"] = json!("main_agent");
             usage["hasSubagents"] = json!(!turn.subagents.list.is_empty());
             usage["usageStatus"] =
-                json!(
-                    match (&turn.prompt_usage, status, turn.pending_usage_requests) {
-                        (None, _, _) => "unavailable",
-                        (Some(_), "completed", false) => "complete",
-                        _ => "partial",
-                    }
-                );
+                json!(match (&turn.prompt_usage, status, turn.incomplete_usage) {
+                    (None, _, _) => "unavailable",
+                    (Some(_), "completed", false) => "complete",
+                    _ => "partial",
+                });
             set(&mut payload, "turnTokenUsage", usage);
             if let Some(model) = &turn.executed_model {
                 set(&mut payload, "model", json!(model));
@@ -982,12 +954,9 @@ impl<E: Env> Mapper<E> {
         self.session_update_with_activity(params).0
     }
 
-    /// One `session/update` notification, also classifying any root-turn peer activity
-    /// attributable to the active (non-settled) prompt after detached/wake filtering.
-    pub(crate) fn session_update_with_activity(
-        &mut self,
-        params: &Value,
-    ) -> (Vec<Out>, TurnActivity) {
+    /// One `session/update` notification, also reporting whether it carried root-turn execution
+    /// activity attributable to the active (non-settled) prompt after detached/wake filtering.
+    pub(crate) fn session_update_with_activity(&mut self, params: &Value) -> (Vec<Out>, bool) {
         let mut out = Vec::new();
         let session_id = params["sessionId"].as_str().unwrap_or("").to_owned();
         let update = &params["update"];
@@ -1021,12 +990,12 @@ impl<E: Env> Mapper<E> {
             self.mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
         }
         if self.project_detached_command(&session_id, kind, update, &mut out) {
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         if self.turn.is_some()
             && self.project_detached_unawaited_tool(&session_id, kind, update, &mut out)
         {
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         if self.driver() == "antigravity" && self.is_root(&session_id) {
             if let Some(turn) = self.turn.as_mut() {
@@ -1045,16 +1014,11 @@ impl<E: Env> Mapper<E> {
             self.is_root(&session_id) && self.turn.as_ref().is_some_and(|t| !t.bg.prompt_settled);
         if kind == "usage_update" || kind == "session_info_update" {
             self.session_state_update(&session_id, kind, update, &mut out);
-            let activity = if active_root_turn && kind == "session_info_update" {
-                TurnActivity::Metadata
-            } else {
-                TurnActivity::None
-            };
-            return (out, activity);
+            return (out, false);
         }
         if self.turn.is_none() {
             self.idle_update(params, &mut out);
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         // A child session's updates belong to its subagent.
         if self.flavor.background.is_some()
@@ -1065,17 +1029,17 @@ impl<E: Env> Mapper<E> {
                 .is_some_and(|root| root != session_id)
         {
             self.child_session_update(params, &mut out);
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         if self.settled_wake(params, &mut out) {
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         if self.suppressed_chatter(kind) {
-            return (out, TurnActivity::None);
+            return (out, false);
         }
         self.turn_update(kind, update, &mut out);
         self.rearm_deferred_finalize(&mut out);
-        let activity = if active_root_turn
+        let execution = active_root_turn
             && matches!(
                 kind,
                 "agent_message_chunk"
@@ -1089,12 +1053,8 @@ impl<E: Env> Mapper<E> {
                     | "plan_removed"
                     | "compaction_update"
                     | "compaction_summary_chunk"
-            ) {
-            TurnActivity::Execution
-        } else {
-            TurnActivity::None
-        };
-        (out, activity)
+            );
+        (out, execution)
     }
 
     /// The in-turn part of `handleSessionUpdate`.
@@ -2097,41 +2057,10 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    pub(crate) fn set_pending_usage_requests(&mut self, pending: bool) {
+    pub(crate) fn set_incomplete_usage(&mut self, incomplete: bool) {
         if let Some(turn) = self.turn.as_mut() {
-            turn.pending_usage_requests = pending;
+            turn.incomplete_usage = incomplete;
         }
-    }
-
-    pub(crate) fn take_finalized_turn_snapshot(&mut self) -> Option<FinalizedTurnSnapshot> {
-        self.last_finalized_turn.take()
-    }
-
-    pub(crate) fn finalized_turn_usage_event(
-        &mut self,
-        snapshot: &FinalizedTurnSnapshot,
-        complete: bool,
-    ) -> Vec<Out> {
-        let mut payload = snapshot.payload.clone();
-        let mut usage = snapshot.prompt_usage.clone().unwrap_or_else(|| json!({}));
-        usage["usageScope"] = json!("main_agent");
-        usage["hasSubagents"] = json!(snapshot.has_subagents);
-        usage["usageStatus"] = json!(match (&snapshot.prompt_usage, complete) {
-            (None, _) => "unavailable",
-            (Some(_), true) => "complete",
-            (Some(_), false) => "partial",
-        });
-        set(&mut payload, "turnTokenUsage", usage);
-        let mut out = Vec::new();
-        self.event(
-            json!({
-                "type": "provider_turn.updated",
-                "threadId": snapshot.thread_id,
-                "providerTurn": payload
-            }),
-            &mut out,
-        );
-        out
     }
 
     pub(crate) fn record_prompt_usage(&mut self, usage: &Value) {
@@ -2246,13 +2175,6 @@ impl<E: Env> Mapper<E> {
             }
         }
         let payload = self.provider_turn_payload(&turn, settled, Some(&now));
-        self.last_finalized_turn = turn.pending_usage_requests.then(|| FinalizedTurnSnapshot {
-            thread_id: turn.thread_id.clone(),
-            payload: payload.clone(),
-            status: settled.to_owned(),
-            prompt_usage: turn.prompt_usage.clone(),
-            has_subagents: !turn.subagents.list.is_empty(),
-        });
         self.event(
             json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": payload}),
             &mut out,

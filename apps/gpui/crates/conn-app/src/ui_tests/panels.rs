@@ -1443,7 +1443,14 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
-            make_page: |_| {
+            make_page: |context| {
+                #[cfg(feature = "panel-api")]
+                assert_eq!(
+                    context.requests_scope,
+                    conn_api_client::store::ApiProjectScope::new("mini", "proj-parity", false)
+                );
+                #[cfg(not(feature = "panel-api"))]
+                let _ = context;
                 Arc::new(Page {
                     calls: AtomicUsize::new(0),
                 })
@@ -1452,6 +1459,9 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
         });
         app.update(cx, |app, cx| {
             let mut linked = linked_mini_shell("/work/mini", "Linked project");
+            // The linked and primary environments carry the same project ID.
+            linked.projects[0].id = "proj-parity".into();
+            linked.threads[0].project_id = "proj-parity".into();
             linked.projects[0].title = "Mini project".into();
             linked.threads[0].worktree_path = Some("/work/mini-feature".into());
             app.add_linked_shell_for_test("mini", "mini", linked, cx);
@@ -1511,6 +1521,87 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
     assert!(response.ok, "{:?}", response.error);
     assert_eq!(response.addon_result, Some(json!({"calls": 1})));
     assert_eq!(cx.read(|cx| host.read(cx).pending_tool_calls_for_test()), 0);
+}
+
+#[cfg(feature = "panel-api")]
+#[gpui_kit::test]
+async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppContext) {
+    use crate::panels::web_panel::{TestPanelPages, ToolCallContextScope, WebPanelContext};
+    use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
+    use conn_state::{PanelOwner, RightPanelTab};
+
+    static FINISH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    struct WaitingPage;
+    impl Cdp for WaitingPage {
+        fn send(&self, _: &str, _: serde_json::Value) -> CdpFuture {
+            Box::pin(async {
+                FINISH.acquire().await.unwrap().forget();
+                Ok(json!({"result":{"value":"finished"}}))
+            })
+        }
+        fn on_event(&self, _: EventListener) -> Subscription {
+            Subscription::new(|| {})
+        }
+    }
+
+    cx.executor().allow_parking();
+    let _api =
+        crate::panels::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
+    let (window, app) = mount_two_thread_app(cx);
+    let mut pages = Vec::new();
+    let mut replies = Vec::new();
+    for index in 0..10 {
+        let page = cx
+            .update_window(window, |_, window, cx| {
+                cx.set_global(TestPanelPages {
+                    make_page: |_| std::sync::Arc::new(WaitingPage),
+                    loaded: index != 0,
+                });
+                let panel = app.read(cx).right_panel_for_test().clone();
+                panel.update(cx, |panel, cx| {
+                    let owner = PanelOwner::new("primary", format!("thread-{index}"));
+                    let page = panel
+                        .ensure_owner_web_panel(
+                            &owner,
+                            &RightPanelTab::Api,
+                            WebPanelContext::default(),
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    if index < 2 {
+                        replies.push(page.update(cx, |host, cx| {
+                            host.invoke_tool_with(
+                                "wait",
+                                json!({}),
+                                Duration::from_secs(30),
+                                ToolCallContextScope::Bound,
+                                cx,
+                            )
+                        }));
+                    }
+                    page.downgrade()
+                })
+            })
+            .unwrap();
+        pages.push(page);
+    }
+    let cold = pages[0]
+        .upgrade()
+        .expect("oldest page awaits its first load");
+    assert_eq!(cx.read(|cx| cold.read(cx).pending_tool_calls_for_test()), 1);
+    assert!(pages[1].upgrade().is_some(), "second page runs a tool");
+    assert!(pages[2].upgrade().is_none() && pages[3].upgrade().is_none());
+    assert_eq!(
+        pages.iter().filter(|page| page.upgrade().is_some()).count(),
+        8
+    );
+
+    cx.update(|cx| cold.update(cx, |page, cx| page.page_loaded_for_test(cx)));
+    FINISH.add_permits(2);
+    for reply in replies {
+        assert_eq!(reply.await.unwrap().unwrap(), json!("finished"));
+    }
 }
 
 #[gpui_kit::test]

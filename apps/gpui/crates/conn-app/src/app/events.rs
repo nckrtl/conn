@@ -104,6 +104,18 @@ impl ConnApp {
         let panel_root = root.clone();
         let environment_id = self.environment_id();
         let panel_owner = self.thread_panels.owner().cloned();
+        #[cfg(feature = "panel-api")]
+        let requests_scope = panel_owner.as_ref().and_then(|owner| {
+            let primary = linked_environment.is_none();
+            if primary && !self.primary_confirmed {
+                return None;
+            }
+            conn_api_client::store::ApiProjectScope::new(
+                &owner.environment,
+                project_id.as_deref()?,
+                primary,
+            )
+        });
         #[cfg(feature = "panel-mcp")]
         let mcp_editor_scope = {
             let owner_env = linked_environment.as_deref().or_else(|| {
@@ -142,6 +154,8 @@ impl ConnApp {
             panel.set_linked_environment(linked_environment, cx);
             #[cfg(feature = "panel-mcp")]
             let newly_bound_general = panel.set_mcp_editor_scope(mcp_editor_scope);
+            #[cfg(feature = "panel-api")]
+            panel.set_api_scope(requests_scope, cx);
             panel.set_context(project_id.clone(), panel_root, thread_id, shell_thread, cx);
             panel.show_surface(&surface, surface_visible, cx);
             #[cfg(feature = "panel-mcp")]

@@ -181,11 +181,22 @@ impl ApiPanel {
     }
 
     /// Shows the requests of `project_key` (Conn keys them by project), seeding a first one.
-    pub fn set_project(&mut self, project_key: Option<String>, cx: &mut Context<'_, Self>) {
+    pub fn set_project(
+        &mut self,
+        scope: Option<conn_api_client::store::ApiProjectScope>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_key = scope.as_ref().map(|scope| scope.key().to_owned());
         if self.project_key == project_key {
             return;
         }
         self.project_key = project_key;
+        if let (Some(scope), Some(path)) = (scope, default_store_path())
+            && let Err(error) = scope.migrate_legacy(&path)
+        {
+            eprintln!("could not migrate saved API requests: {error}");
+            self.project_key = None;
+        }
         if let Some(key) = &self.project_key {
             // The web API Client may have edited this project since this panel last read it.
             self.saved_base =

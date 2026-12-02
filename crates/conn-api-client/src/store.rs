@@ -456,6 +456,53 @@ pub fn read_project_from_file(path: &Path, project_key: &str) -> Option<ApiProje
     load_store_file(path).by_project_key.remove(project_key)
 }
 
+/// The on-disk bucket for one environment's API requests. Only the primary
+/// environment may claim requests saved before buckets included an environment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApiProjectScope {
+    pub project: String,
+    key: String,
+    primary: bool,
+}
+
+impl ApiProjectScope {
+    #[must_use]
+    pub fn new(environment: &str, project: &str, primary: bool) -> Option<Self> {
+        let project = project.trim();
+        if project.is_empty() || environment.is_empty() {
+            return None;
+        }
+        Some(Self {
+            project: project.to_owned(),
+            // The length makes IDs containing separators unambiguous.
+            key: format!("env/{}/{environment}/{project}", environment.len()),
+            primary,
+        })
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Move a legacy bucket under the same lock used by both native and web writers.
+    /// Moving it once prevents a later primary environment from claiming it again.
+    pub fn migrate_legacy(&self, path: &Path) -> io::Result<()> {
+        if !self.primary || self.project.starts_with("env/") {
+            return Ok(());
+        }
+        let _lock = lock_store(path)?;
+        if let Some(mut store) = read_store_file(path)?
+            && !store.by_project_key.contains_key(&self.key)
+            && let Some(saved) = store.by_project_key.remove(&self.project)
+        {
+            store.by_project_key.insert(self.key.clone(), saved);
+            save_locked(path, &store)?;
+        }
+        Ok(())
+    }
+}
+
 /// Three-way merge by request id: `mine` is the writer's copy, `base` what it last read, and
 /// `current` what the file holds now. Requests the writer left as they were in `base` take
 /// `current`'s version (another surface's edit or delete); the writer's own edits, adds and
@@ -526,6 +573,11 @@ pub fn write_project_to_file(
     store
         .by_project_key
         .insert(project_key.to_owned(), merged.clone());
+    save_locked(path, &store)?;
+    Ok(merged)
+}
+
+fn save_locked(path: &Path, store: &ApiRequestStore) -> io::Result<()> {
     let json = store.to_persisted_json().map_err(io::Error::other)?;
     let tmp = path.with_extension(format!(
         "json.{}.{}.tmp",
@@ -535,8 +587,7 @@ pub fn write_project_to_file(
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(merged)
+    })
 }
 
 #[cfg(test)]

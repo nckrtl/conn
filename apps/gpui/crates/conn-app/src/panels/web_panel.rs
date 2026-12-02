@@ -333,6 +333,9 @@ fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WebPanelContext {
+    #[cfg(feature = "panel-api")]
+    #[serde(skip)]
+    pub(crate) requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     pub(crate) owner_key: String,
     pub(crate) thread_id: Option<String>,
     pub(crate) project_id: Option<String>,
@@ -618,11 +621,15 @@ fn public_panel_url(raw: &str) -> String {
 /// What a web panel tells its owner.
 #[derive(Debug)]
 pub(crate) enum WebPanelEvent {
+    CallsFinished,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
-    OpenTab { url: String, background: bool },
+    OpenTab {
+        url: String,
+        background: bool,
+    },
 }
 
 struct PendingToolCall {
@@ -679,6 +686,8 @@ pub(crate) struct WebPanelHost {
     tokens: Tokens,
     context: WebPanelContext,
     page_loaded: bool,
+    calls: usize,
+    pub(super) last_used: std::time::Instant,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
     pending_notices: Vec<PendingNotice>,
@@ -702,11 +711,7 @@ impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
-        self.serving.send_replace(None);
-        for (_, handle) in &self.preview_handles {
-            handle.set_control(None);
-            handle.set_panel_gate(None);
-        }
+        self.tab_closed();
     }
 }
 
@@ -747,8 +752,9 @@ impl WebPanelHost {
         } else {
             None
         };
+        #[cfg(feature = "panel-api")]
         if let Some(bridge) = &bridge {
-            bridge.set_requests_scope(context.project_id.as_deref());
+            bridge.set_requests_scope(context.requests_scope.as_ref());
         }
         let bridge_url_owned = bridge.as_ref().map(WebBridge::url);
         let bridge_parts = bridge
@@ -828,6 +834,8 @@ impl WebPanelHost {
             #[cfg(not(test))]
             page_loaded: false,
             next_tool_call_id: 1,
+            calls: 0,
+            last_used: std::time::Instant::now(),
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
             target_url,
@@ -1004,8 +1012,9 @@ impl WebPanelHost {
         if let Some(nodes) = self.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
             nodes.revoke("Panel context changed");
         }
+        #[cfg(feature = "panel-api")]
         if let Some(bridge) = &self.bridge {
-            bridge.set_requests_scope(context.project_id.as_deref());
+            bridge.set_requests_scope(context.requests_scope.as_ref());
         }
         self.context = context;
         if self.page_loaded {
@@ -1013,14 +1022,12 @@ impl WebPanelHost {
         }
     }
 
-    pub(super) fn tab_closed(&self) {
-        #[cfg(feature = "panel-api")]
-        if let Some(nodes) = self
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.nodes.as_ref())
-        {
-            nodes.revoke("Panel closed");
+    pub(super) fn tab_closed(&mut self) {
+        self.bridge.take();
+        self.serving.send_replace(None);
+        for (_, handle) in self.preview_handles.drain(..) {
+            handle.set_control(None);
+            handle.set_panel_gate(None);
         }
     }
 
@@ -1040,6 +1047,9 @@ impl WebPanelHost {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
             bridge.set_mcp_editor_visible(visible);
+        }
+        if visible {
+            self.last_used = std::time::Instant::now();
         }
         self.surface
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
@@ -1061,6 +1071,48 @@ impl WebPanelHost {
     /// [`ToolCallContextScope::Bound`], a call queued for a cold page runs only if the thread and
     /// project are unchanged when it loads.
     pub(crate) fn invoke_tool_with(
+        &mut self,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+        context_scope: ToolCallContextScope,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Result<Value, String>> {
+        let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
+        self.calls += 1;
+        let (tx, rx) = oneshot::channel();
+        cx.spawn(async move |host, cx| {
+            let result = result
+                .await
+                .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
+            let _ = host.update(cx, |page, cx| {
+                page.calls -= 1;
+                if page.calls == 0 {
+                    cx.emit(WebPanelEvent::CallsFinished);
+                }
+            });
+            let _ = tx.send(result);
+        })
+        .detach();
+        rx
+    }
+
+    pub(super) fn last_use(&self) -> std::time::Instant {
+        self.preview_handles
+            .iter()
+            .filter_map(|(_, handle)| handle.last_panel_call())
+            .fold(self.last_used, std::cmp::max)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.calls != 0
+            || self
+                .preview_handles
+                .iter()
+                .any(|(_, handle)| handle.panel_busy())
+    }
+
+    fn start_tool_call(
         &mut self,
         tool: &str,
         args: Value,
@@ -1397,6 +1449,8 @@ mod tests {
             thread_id: Some(thread.to_owned()),
             project_id: Some(project.to_owned()),
             workspace_root: Some(format!("/work/{project}")),
+            #[cfg(feature = "panel-api")]
+            requests_scope: None,
         };
         let original = context("t1", "p1");
         assert!(queued_call_context_holds(None, &context("t2", "p2")).is_ok());

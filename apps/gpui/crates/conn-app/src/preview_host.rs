@@ -23,7 +23,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conn_client::Connection;
 use conn_client::preview::{
@@ -88,10 +88,18 @@ pub(crate) fn is_panel_tab(id: BrowserTabId) -> bool {
 /// What the host asks the UI thread to do: the page lives in a GPUI entity.
 #[derive(Debug)]
 pub(crate) enum UiRequest {
+    PanelRecordClosed {
+        owner: PanelOwner,
+        record: String,
+    },
+    TrimParkedPanels,
     /// Make tab `0`'s browser and its Chromium page, even while hidden.
     Materialize(BrowserTabId),
     /// Navigate tab `tab` to `url` (e.g. an adopted desktop tab opened by `panel_open(url)`).
-    Navigate { tab: BrowserTabId, url: String },
+    Navigate {
+        tab: BrowserTabId,
+        url: String,
+    },
     /// An agent operation acted on `tab`; refresh UI state (e.g. declarative URL bar/tab strip)
     /// and `PageFacts` from the live view.
     SyncTab {
@@ -99,7 +107,10 @@ pub(crate) enum UiRequest {
         navigated_url: Option<String>,
     },
     /// An agent changed `tab`'s `prefers-color-scheme` emulation.
-    SetColorScheme { tab: BrowserTabId, scheme: String },
+    SetColorScheme {
+        tab: BrowserTabId,
+        scheme: String,
+    },
     /// An agent's `open` with `reuseExistingTab: false` on Browser tab `from`: a new Browser
     /// tab joins `from`'s thread, behind the active one. `reply` gets its id, `None` when
     /// `from` is gone.
@@ -190,6 +201,7 @@ pub(crate) struct BrowserHandle {
     focus_emulated: AtomicBool,
     /// The web-panel tab that owns this page, for the lifetime of the mount.
     panel_gate: Mutex<Option<PanelGate>>,
+    panel_calls: Arc<Mutex<Option<Instant>>>,
     /// The tab's record on its server once it has one: the id agents name it by.
     record: Mutex<Option<String>>,
 }
@@ -208,6 +220,14 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl BrowserHandle {
+    pub(crate) fn last_panel_call(&self) -> Option<Instant> {
+        *locked(&self.panel_calls)
+    }
+
+    pub(crate) fn panel_busy(&self) -> bool {
+        Arc::strong_count(&self.panel_calls) > 1
+    }
+
     /// Records the page's facts. Returns `true` if they changed.
     pub(crate) fn set_facts(&self, facts: PageFacts) -> bool {
         let mut held = locked(&self.facts);
@@ -504,6 +524,44 @@ struct EnvLink {
     api: Arc<dyn PreviewApi>,
     connection: Option<Connection>,
     connected: watch::Sender<bool>,
+    events: Option<JoinHandle<()>>,
+}
+
+impl Drop for EnvLink {
+    fn drop(&mut self) {
+        if let Some(task) = &self.events {
+            task.abort();
+        }
+    }
+}
+
+async fn forward_panel_closes(
+    connection: Connection,
+    environment: String,
+    mut connected: watch::Receiver<bool>,
+    ui: mpsc::UnboundedSender<UiRequest>,
+) {
+    while connected.wait_for(|ready| *ready).await.is_ok() {
+        let mut events = connection.subscribe_preview_events();
+        loop {
+            tokio::select! {
+                _ = connected.changed() => break,
+                event = events.recv() => match event {
+                    Some(Ok(conn_contract::PreviewEvent::Closed(closed))) => {
+                        let owner = PanelOwner::new(&environment, closed.thread_id);
+                        if ui.send(UiRequest::PanelRecordClosed { owner, record: closed.tab_id }).is_err() {
+                            return;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        tokio::time::sleep(OPEN_RETRY).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl EnvLink {
@@ -617,12 +675,21 @@ impl PreviewHost {
                 }
                 _ => {
                     let (connected, _) = watch::channel(env.connected);
+                    let events = env.connection.clone().map(|connection| {
+                        self.runtime.spawn(forward_panel_closes(
+                            connection,
+                            env.environment.clone(),
+                            connected.subscribe(),
+                            self.ui.clone(),
+                        ))
+                    });
                     self.envs.insert(
                         env.environment.clone(),
                         EnvLink {
                             api: env.api.clone(),
                             connection: env.connection.clone(),
                             connected,
+                            events,
                         },
                     );
                     renewed.insert(env.environment.clone());
@@ -830,6 +897,20 @@ impl PreviewHost {
                     .as_ref()
                     .is_some_and(|s| s.tab_id == record))
             .then_some(*id)
+        })
+    }
+
+    pub(crate) fn panel_record_matches(
+        &self,
+        tab: BrowserTabId,
+        owner: &PanelOwner,
+        record: &str,
+    ) -> bool {
+        self.tabs.get(&tab).is_some_and(|hosted| {
+            &hosted.owner == owner
+                && locked(&hosted.state.snapshot)
+                    .as_ref()
+                    .is_some_and(|s| s.tab_id == record)
         })
     }
 
@@ -1071,6 +1152,19 @@ impl HostExecutor {
     }
 }
 
+/// A preview call may outlive its registration or be cancelled before it answers.
+struct PanelPreviewCall {
+    active: Option<Arc<Mutex<Option<Instant>>>>,
+    ui: mpsc::UnboundedSender<UiRequest>,
+}
+
+impl Drop for PanelPreviewCall {
+    fn drop(&mut self) {
+        self.active.take();
+        let _ = self.ui.send(UiRequest::TrimParkedPanels);
+    }
+}
+
 impl DesktopTabExecutor for HostExecutor {
     fn disconnect(&self) -> BoxFuture<()> {
         let runner = locked(&self.runner).take();
@@ -1131,7 +1225,15 @@ impl DesktopTabExecutor for HostExecutor {
             (is_panel_tab(tab) && gate.is_some_and(|gate| !serves(&gate, tab)))
                 .then(|| OperationError::execution(PANEL_ON_ANOTHER_THREAD))
         });
+        let activity = (is_panel_tab(tab) && refusal.is_none() && resting.is_none()).then(|| {
+            *locked(&handle.panel_calls) = Some(Instant::now());
+            PanelPreviewCall {
+                active: Some(handle.panel_calls.clone()),
+                ui: ui.clone(),
+            }
+        });
         Box::pin(async move {
+            let _activity = activity;
             let runner = runner.ok_or_else(|| "The tab is not registered.".to_owned())?;
             let mut response = Self::answer(
                 runner,

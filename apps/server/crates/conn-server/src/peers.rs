@@ -1226,9 +1226,13 @@ impl PeerLinks {
     /// After a `link` or `unlink`: drops Orbit's session and MCP sessions for `environment_id`,
     /// and keeps any Gateway read already running from bringing one back.
     fn forget_orbit(&self, environment_id: &str) {
-        self.held_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            // Under the lock `remember_held_from` checks the generation in.
+            let mut held = crate::lock(&self.held);
+            self.held_generation.fetch_add(1, Ordering::SeqCst);
+            held.remove(environment_id);
+        }
         crate::lock(&self.fetching).remove(environment_id);
-        crate::lock(&self.held).remove(environment_id);
         self.forget_sessions(environment_id);
     }
 
@@ -1255,9 +1259,14 @@ impl PeerLinks {
         }
     }
 
-    fn remember_held(&self, environment_id: &str, session: Held) {
+    /// Keeps `session` unless a `link` or `unlink` moved the generation since `generation`. The
+    /// check and the insert hold the lock `forget_orbit` moves the generation under.
+    fn remember_held_from(&self, environment_id: &str, session: Held, generation: u64) {
         let now = now_ms();
         let mut held = crate::lock(&self.held);
+        if self.held_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
         if !held.contains_key(environment_id) && held.len() >= MAX_HELD {
             held.retain(|_, h| h.expires_at_ms > now);
             if held.len() >= MAX_HELD
@@ -1399,9 +1408,7 @@ impl PeerLinks {
             })?;
         // A `link` or `unlink` while Orbit answered: this call may use the session, but it is
         // not kept.
-        if self.held_generation.load(Ordering::SeqCst) == generation {
-            self.remember_held(environment_id, held.clone());
-        }
+        self.remember_held_from(environment_id, held.clone(), generation);
         Ok(held)
     }
 
@@ -1921,10 +1928,12 @@ impl PeerLinks {
         };
         // A stored link calls can use: unexpired, with its token. Without Orbit it is still what
         // this environment knows.
-        if let Some(row) = row.clone().filter(|r| !r.expired(now))
-            && (self.orbit_gateway().await.is_none() || self.has_token(&row).await)
-        {
-            return Ok(Some(info(row)));
+        let mut tokenless = false;
+        if let Some(row) = row.clone().filter(|r| !r.expired(now)) {
+            if self.orbit_gateway().await.is_none() || self.has_token(&row).await {
+                return Ok(Some(info(row)));
+            }
+            tokenless = true;
         }
         if environment_id != self.own_id()
             && let Some(gateway) = self.orbit_gateway().await
@@ -1935,6 +1944,10 @@ impl PeerLinks {
                 .find(|e| e.environment_id == environment_id)
         {
             return Ok(Some(orbit(found.label)));
+        }
+        // A link without its token is no way in, and Orbit knows none either.
+        if tokenless {
+            return Ok(None);
         }
         Ok(row.map(info))
     }
@@ -4464,5 +4477,28 @@ mod tests {
         );
         assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
         assert_eq!(session_reads(&asked), 1);
+    }
+
+    /// A stored link without its token is no way in: when Orbit's listing fails or leaves the
+    /// environment out, `/mcp`'s preflight knows nothing of it, never the link's narrow access.
+    #[tokio::test(flavor = "current_thread")]
+    async fn preflight_knows_nothing_of_a_tokenless_link_orbit_misses() {
+        for listing in [None, Some(json!([]))] {
+            let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
+                assert_eq!(path, "/environments");
+                match &listing {
+                    None => Err("down".into()),
+                    Some(rows) => Ok((200, json!({"data": rows, "meta": {}}).to_string())),
+                }
+            });
+            let peers = links_with_orbit(
+                "orbit-tokenless",
+                None,
+                Some(OrbitAccess::with_transport(transport)),
+            );
+            store_link(&peers, dead_url(), now_ms() + 60_000).await;
+            conn_support::secret_store::remove(&peers.secrets_dir, "peer-link-test").unwrap();
+            assert_eq!(McpPeers(peers).get(PEER).await.unwrap(), None);
+        }
     }
 }

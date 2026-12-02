@@ -70,13 +70,17 @@ pub(crate) struct TestHooks {
     pub(crate) settled: Arc<tokio::sync::Notify>,
     /// The next rollback failure writes fail (`rollback.rs`).
     pub(crate) rollback_result_faults: u32,
-    /// The next `steer` message store read fails (`runner.rs`).
+    /// The next `steer` message store read fails with a permanent error (`runner.rs`).
     pub(crate) steer_read_fault: bool,
+    /// The next N `steer` message store reads fail with a transient SQLite `BUSY` (`runner.rs`).
+    pub(crate) steer_read_busy_faults: u32,
+    /// A steer read or fallback dispatch met a transient SQLite lock and will retry (`runner.rs`).
+    pub(crate) steer_busy: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-/// The wait before settlement try `failures + 1`: 100 ms, doubling, at most 30 s (the
-/// backoff of T3's `retry`).
-fn settle_backoff(failures: u32) -> Duration {
+/// The wait before settlement or transient-lock try `failures + 1`: 100 ms, doubling, at most
+/// 30 s (the backoff of T3's `retry`).
+pub(crate) fn settle_backoff(failures: u32) -> Duration {
     let factor = 2u32.saturating_pow(failures.saturating_sub(1));
     LOCK_RETRY
         .saturating_mul(factor)
@@ -214,7 +218,7 @@ impl Inner {
         }
         #[cfg(test)]
         let effect_type = effect.effect_type();
-        let settlement = self.clone().run_effect(id, effect).await;
+        let settlement = self.clone().run_effect(effect).await;
         if let crate::engine::EffectSettlement::Settle(outcome) = settlement {
             #[cfg(test)]
             {

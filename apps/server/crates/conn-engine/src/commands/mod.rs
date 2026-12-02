@@ -83,6 +83,8 @@ pub(crate) enum Effect {
         run_id: String,
         message_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_selection: Option<Value>,
@@ -311,7 +313,10 @@ pub(super) fn thread_stopped_after_run_start(
            AND sequence >= (SELECT COALESCE(a.first_seq,r.first_seq) FROM entities r LEFT JOIN entities a
               ON a.thread_id=r.thread_id AND a.kind='attempts' AND a.id=json_extract(r.body,'$.activeAttemptId')
               WHERE r.thread_id=?1 AND r.kind='runs' AND r.id=?2))",
-        rusqlite::params![thread,run], |row|row.get(0)).map_err(|e|e.to_string())
+        rusqlite::params![thread, run],
+        |row| row.get(0),
+    )
+    .map_err(crate::store::err)
 }
 
 /// Queued runs in queue order: `queuePosition`, then ordinal. Position bookkeeping uses it.

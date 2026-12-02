@@ -3088,53 +3088,107 @@ impl Inner {
     /// already ended, the message goes to the queue instead (`EffectWorker.ts` follow-up).
     pub(crate) async fn steer(
         self: Arc<Self>,
-        effect_id: i64,
         thread_id: String,
         run_id: String,
         message_id: String,
+        attempt_id: Option<String>,
         command_id: Option<String>,
         model_selection: Option<Value>,
     ) -> Result<(), String> {
-        let (attempt_id, fallback_command_id) =
-            match command_id.as_deref().filter(|id| !id.is_empty()) {
-                Some(cid) => (
-                    cid.to_owned(),
-                    format!("command:steer-follow-up:{message_id}:cmd:{cid}"),
-                ),
-                None => {
-                    let aid = format!("effect:{effect_id}");
-                    let fcid = format!("command:steer-follow-up:{message_id}:{aid}");
-                    (aid, fcid)
+        let attempt_id = attempt_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| crate::attention::ulid(self.clock.now_millis()));
+        let fallback_command_id = format!("command:steer-follow-up-attempt:{attempt_id}");
+        let origin_command = command_id.as_deref().unwrap_or("");
+
+        let mut read_failures = 0u32;
+        let (message, fallback_receipt) = loop {
+            #[cfg(test)]
+            let (inject_read_fault, inject_read_busy) = {
+                let mut hooks = lock(&self.worker_hooks);
+                let fault = std::mem::take(&mut hooks.steer_read_fault);
+                let busy = if hooks.steer_read_busy_faults > 0 {
+                    hooks.steer_read_busy_faults -= 1;
+                    true
+                } else {
+                    false
+                };
+                (fault, busy)
+            };
+            let (tid, mid, fcid) = (
+                thread_id.clone(),
+                message_id.clone(),
+                fallback_command_id.clone(),
+            );
+            let state = self
+                .db(move |store| {
+                    #[cfg(test)]
+                    if inject_read_fault {
+                        return Err(("store: injected steer message read fault".into(), false));
+                    }
+                    #[cfg(test)]
+                    if inject_read_busy {
+                        let busy = rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                            Some("injected transient steer read busy".into()),
+                        );
+                        let (res, locked) = crate::store::capture_sqlite_lock(|| {
+                            Err::<(Option<Value>, Option<crate::store::Receipt>), String>(
+                                crate::store::err(busy),
+                            )
+                        });
+                        return res.map_err(|e| (e, locked));
+                    }
+                    store.read_steer_state(&tid, &mid, &fcid)
+                })
+                .await;
+            match state {
+                Ok(state) => break state,
+                Err((e, true)) => {
+                    if !self.still_owns().await {
+                        return Err(format!(
+                            "store ownership lost while reading steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                        ));
+                    }
+                    #[cfg(test)]
+                    if let Some(busy) = lock(&self.worker_hooks).steer_busy.take() {
+                        let _ = busy.send(());
+                    }
+                    read_failures += 1;
+                    eprintln!(
+                        "conn-engine: transient store lock reading steer message, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                    );
+                    tokio::time::sleep(crate::effect_worker::settle_backoff(read_failures)).await;
+                }
+                Err((e, false)) => {
+                    let detail = format!(
+                        "could not read steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    return Err(detail);
+                }
+            }
+        };
+
+        // Replay guard: if this attempt's fallback receipt is already committed (or permanently
+        // refused), never re-call `steer_turn`, or a provider that now accepts steers would
+        // double-deliver alongside the already-queued follow-up run.
+        if let Some(receipt) = fallback_receipt {
+            return match receipt.refusal {
+                None => Ok(()),
+                Some(refusal) => {
+                    let detail = format!(
+                        "declined steer fallback was previously refused (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {refusal}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    Err(detail)
                 }
             };
-        #[cfg(test)]
-        let inject_read_fault = {
-            let mut hooks = lock(&self.worker_hooks);
-            std::mem::take(&mut hooks.steer_read_fault)
-        };
-        let (tid, mid) = (thread_id.clone(), message_id.clone());
-        let message = self
-            .db(move |store| -> Result<Option<Value>, String> {
-                #[cfg(test)]
-                if inject_read_fault {
-                    return Err("store: injected steer message read fault".into());
-                }
-                let tx = store.tx()?;
-                let message = tx.entity(&tid, "messages", &mid);
-                tx.rollback();
-                message
-            })
-            .await
-            .map_err(|e| {
-                let detail = format!(
-                    "could not read steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}): {e}"
-                );
-                eprintln!("conn-engine: {detail}");
-                detail
-            })?;
+        }
+
         let Some(message) = message else {
             let detail = format!(
-                "steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id})"
+                "steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command})"
             );
             eprintln!("conn-engine: {detail}");
             return Err(detail);
@@ -3184,7 +3238,7 @@ impl Inner {
                     Ok(()) => true,
                     Err(error) => {
                         eprintln!(
-                            "conn-engine: steer_turn failed (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}): {error}"
+                            "conn-engine: steer_turn failed (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {error}"
                         );
                         false
                     }
@@ -3224,14 +3278,36 @@ impl Inner {
                 command[field] = message[field].clone();
             }
         }
-        self.dispatch_value(command).await.map_err(|e| {
-            let detail = format!(
-                "could not queue a declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, fallback_command_id={fallback_command_id}): {e}"
-            );
-            eprintln!("conn-engine: {detail}");
-            detail
-        })?;
-        Ok(())
+        let mut dispatch_failures = 0u32;
+        loop {
+            match self.dispatch_value(command.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(crate::engine::DispatchError::StoreBusy(e)) => {
+                    if !self.still_owns().await {
+                        return Err(format!(
+                            "store ownership lost while queuing declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                        ));
+                    }
+                    #[cfg(test)]
+                    if let Some(busy) = lock(&self.worker_hooks).steer_busy.take() {
+                        let _ = busy.send(());
+                    }
+                    dispatch_failures += 1;
+                    eprintln!(
+                        "conn-engine: transient store lock queuing declined steer, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                    );
+                    tokio::time::sleep(crate::effect_worker::settle_backoff(dispatch_failures))
+                        .await;
+                }
+                Err(e) => {
+                    let detail = format!(
+                        "could not queue a declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                    );
+                    eprintln!("conn-engine: {detail}");
+                    return Err(detail);
+                }
+            }
+        }
     }
 
     /// `forceStopThread`: ends the provider process without waiting for it, then ends the

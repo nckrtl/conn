@@ -26,7 +26,7 @@ final class TasksProfileSyncTests: XCTestCase {
     @MainActor
     func testBoundProfileClearsWhenUnboundAndPreservesOnError() async {
         enum StubError: Error { case transient }
-        let results = LockedBox<[Result<FfiOrbitBoundProfile?, Error>]>([
+        let results = LockedBox<Result<FfiOrbitBoundProfile?, Error>>([
             .success(Self.sampleBoundProfile(version: 7)),
             .failure(StubError.transient),
             .success(nil),

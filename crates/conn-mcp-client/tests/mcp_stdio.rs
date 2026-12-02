@@ -2412,10 +2412,29 @@ mod web_bridge {
             before
         );
         assert!(!before.contains("Existing server"));
-        McpServerStore::transact_file(&path, &scoped, |store, key| {
-            store.assign_legacy_project(env, raw, key)
-        })
-        .unwrap();
+        let assign = |confirm: bool| {
+            serde_json::from_value(json!({
+                "action": "assignLegacyServers", "ownerKey": format!("{env}:thread-1"),
+                "projectKey": scoped, "confirm": confirm
+            }))
+            .unwrap()
+        };
+        let caps = caps(&["mcp.configure"]);
+        assert!(bridge.dispatch(assign(true), &caps).await.error.is_some());
+        assert_eq!(
+            bridge.dispatch(assign(false), &caps).await.result["count"],
+            1
+        );
+        assert!(
+            McpServerStore::load_from_file(&path)
+                .unwrap()
+                .project(raw)
+                .is_some()
+        );
+        assert_eq!(
+            bridge.dispatch(assign(true), &caps).await.result["assigned"],
+            true
+        );
         let after = bridge.dispatch(probe(), &all()).await.error.unwrap();
         assert!(after.contains("Existing server (saved-id)"), "{after}");
         let other = format!("other:{raw}");

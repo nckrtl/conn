@@ -127,6 +127,7 @@ export interface McpPanelState {
   setJsonText(text: string): void;
   discardHeld(name: string): void;
   invoke(): Promise<void>;
+  assignLegacy(args: unknown): Promise<unknown>;
   agentConnect(args: unknown): Promise<unknown>;
   agentCall(args: unknown): Promise<unknown>;
   /** Shows a native refusal of an agent tool; it sends nothing to the host. */
@@ -1689,6 +1690,22 @@ export const createMcpPanelStore = () =>
               ? { status: "error", id: callCount, tool, error: message, byAgent: true }
               : empty.invocation,
         });
+      },
+
+      async assignLegacy(rawArgs) {
+        const args = rawArgs ?? {};
+        if (!isRecord(args) || Object.keys(args).some(key => key !== "confirm") ||
+            (args.confirm !== undefined && typeof args.confirm !== "boolean")) {
+          throw new Error("assign_legacy_servers accepts only an optional boolean confirm.");
+        }
+        const epoch = ownerEpoch;
+        const r = await whenReady();
+        const owner = get().context?.ownerKey;
+        if (epoch !== ownerEpoch || !owner) throw movedOwner("assign_legacy_servers");
+        if (!r.host.assignLegacy) throw new Error("Legacy assignment is unavailable on this host.");
+        const reply = await r.host.assignLegacy(r.projectKey, owner, args.confirm === true);
+        if (args.confirm && epoch === ownerEpoch) await get().loadServers();
+        return reply.value;
       },
 
       async agentConnect(rawArgs) {

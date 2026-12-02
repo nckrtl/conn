@@ -89,6 +89,12 @@ pub enum McpBridgeAction {
         #[serde(default)]
         workspace_root: Option<String>,
     },
+    AssignLegacyServers {
+        #[serde(flatten)]
+        scope: config::ConfigScope,
+        #[serde(default)]
+        confirm: bool,
+    },
     ServerConfig(config::ConfigScope),
     ConfigureServer {
         #[serde(flatten)]
@@ -169,9 +175,9 @@ impl McpBridgeAction {
     /// the native panel uses for a thread without a project (General).
     fn in_scope(mut self) -> Self {
         let key = match &mut self {
-            Self::ServerConfig(scope) | Self::ConfigureServer { scope, .. } => {
-                &mut scope.project_key
-            }
+            Self::AssignLegacyServers { scope, .. }
+            | Self::ServerConfig(scope)
+            | Self::ConfigureServer { scope, .. } => &mut scope.project_key,
             Self::ProtocolLog(session)
             | Self::ClearProtocolLog(session)
             | Self::Resources(session)
@@ -196,7 +202,9 @@ impl McpBridgeAction {
     /// The manifest capability this action needs.
     pub fn capability(&self) -> &'static str {
         match self {
-            Self::ServerConfig(_) | Self::ConfigureServer { .. } => CAPABILITY_MCP_CONFIGURE,
+            Self::AssignLegacyServers { .. }
+            | Self::ServerConfig(_)
+            | Self::ConfigureServer { .. } => CAPABILITY_MCP_CONFIGURE,
             Self::Servers { .. } => CAPABILITY_MCP_SERVERS,
             Self::ProtocolLog(_)
             | Self::ClearProtocolLog(_)
@@ -484,6 +492,12 @@ impl McpBridge {
             _ => {}
         }
         match action {
+            McpBridgeAction::AssignLegacyServers { scope, confirm } => {
+                return match self.assign_legacy(scope, confirm) {
+                    Ok(result) => McpBridgeReply::ok(result, 0.0),
+                    Err(error) => McpBridgeReply::failed(error, 0.0),
+                };
+            }
             McpBridgeAction::ServerConfig(scope) => return self.configure(scope, None).await,
             McpBridgeAction::ConfigureServer { scope, change } => {
                 return self.configure(scope, Some(change)).await;
@@ -502,7 +516,8 @@ impl McpBridge {
             Err(error) => return McpBridgeReply::failed(error, 0.0),
         };
         match action {
-            McpBridgeAction::ServerConfig(_)
+            McpBridgeAction::AssignLegacyServers { .. }
+            | McpBridgeAction::ServerConfig(_)
             | McpBridgeAction::ConfigureServer { .. }
             | McpBridgeAction::Disconnect { .. } => unreachable!(),
             McpBridgeAction::ProtocolLog(session) => self.protocol_log(&store, &session, false),

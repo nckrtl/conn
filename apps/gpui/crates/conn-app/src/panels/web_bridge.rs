@@ -116,11 +116,12 @@ pub(crate) enum McpEditorScope {
     /// Ownership or environment confirmation is not yet established; editor binding is cleared.
     #[default]
     Unresolved,
-    /// Explicitly authenticated General (scratch) owner; binds the native `"default"` bucket with
+    /// Explicitly authenticated owner without a project ID; binds the native `"default"` bucket with
     /// no workspace root.
     General,
     /// Explicitly authenticated user or linked project; binds its `<env>:<project_id>` bucket.
     Project(String),
+    Scratch(String),
 }
 
 /// Loopback HTTP bridge bound to `127.0.0.1:0`. Dropping it signals clean shutdown.
@@ -262,7 +263,7 @@ impl WebBridge {
                 McpEditorScope::General => {
                     mcp.set_config_context(&context.owner_key, None, None);
                 }
-                McpEditorScope::Project(key) => {
+                McpEditorScope::Project(key) | McpEditorScope::Scratch(key) => {
                     if linked
                         && !owner_environment.is_some_and(|env| {
                             key.strip_prefix(env)
@@ -275,7 +276,7 @@ impl WebBridge {
                     let root = context
                         .workspace_root
                         .as_deref()
-                        .filter(|_| !linked)
+                        .filter(|_| !linked && matches!(scope, McpEditorScope::Project(_)))
                         .map(Path::new);
                     mcp.set_config_context(&context.owner_key, Some(key.as_str()), root);
                 }

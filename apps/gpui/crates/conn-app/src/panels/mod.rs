@@ -1356,7 +1356,9 @@ impl RightPanel {
         #[cfg(feature = "panel-mcp")]
         if id == addons::MCP_ADDON_ID {
             context.project_id = self.mcp_project_key.clone();
-            if self.mcp_project_key.is_none() || self.linked_environment.is_some() {
+            if !matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
+                || self.linked_environment.is_some()
+            {
                 context.workspace_root = None;
             }
         }
@@ -1861,10 +1863,10 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let mcp = cx.new(|cx| McpPanel::new(tokens, window, cx));
         let project = self.mcp_project_key.clone();
-        let root = self
-            .workspace_root
-            .clone()
-            .filter(|_| self.linked_environment.is_none() && project.is_some());
+        let root = self.workspace_root.clone().filter(|_| {
+            self.linked_environment.is_none()
+                && matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
+        });
         mcp.update(cx, |p, cx| p.set_project(project, root, cx));
         self.mcp = Some(mcp.clone());
         mcp
@@ -2136,7 +2138,7 @@ impl RightPanel {
         let newly_bound_general =
             self.mcp_editor_scope == McpEditorScope::Unresolved && scope == McpEditorScope::General;
         let key = match &scope {
-            web_bridge::McpEditorScope::Project(key) => Some(key.clone()),
+            McpEditorScope::Project(key) | McpEditorScope::Scratch(key) => Some(key.clone()),
             web_bridge::McpEditorScope::General | web_bridge::McpEditorScope::Unresolved => None,
         };
         self.mcp_editor_scope = scope;
@@ -2442,9 +2444,10 @@ impl RightPanel {
         #[cfg(feature = "panel-mcp")]
         if let Some(mcp) = &self.mcp {
             let key = self.mcp_project_key.clone();
-            let root = workspace_root
-                .clone()
-                .filter(|_| self.linked_environment.is_none() && key.is_some());
+            let root = workspace_root.clone().filter(|_| {
+                self.linked_environment.is_none()
+                    && matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
+            });
             mcp.update(cx, |p, cx| p.set_project(key, root, cx));
         }
         self.project_id = project_id;

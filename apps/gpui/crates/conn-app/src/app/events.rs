@@ -111,24 +111,13 @@ impl ConnApp {
                     .then(|| panel_owner.as_ref().map(|owner| owner.environment.as_str()))
                     .flatten()
             });
-            let confirmed_general = project_id.as_deref().is_some_and(|pid| {
-                pid.trim().is_empty()
-                    || self.is_scratch_project_in_environment(
-                        linked_environment.as_deref(),
-                        pid,
-                        panel_root.as_deref(),
-                    )
-            });
-            match owner_env {
-                None => crate::panels::McpEditorScope::Unresolved,
-                Some(_) if confirmed_general => crate::panels::McpEditorScope::General,
-                Some(env) => match project_id.as_deref() {
-                    Some(pid) => crate::panels::McpEditorScope::Project(
-                        Self::mcp_storage_project_key(env, pid),
-                    ),
-                    None => crate::panels::McpEditorScope::Unresolved,
-                },
-            }
+            Self::mcp_scope(owner_env, project_id.as_deref(), |pid| {
+                self.is_scratch_project_in_environment(
+                    linked_environment.as_deref(),
+                    pid,
+                    panel_root.as_deref(),
+                )
+            })
         };
         let terminal_thread = thread_id
             .clone()

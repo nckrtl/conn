@@ -237,7 +237,7 @@ impl McpServerStore {
         if environment.is_empty() {
             return None;
         }
-        self.unclaimed_legacy_project(environment, raw_key, scoped_key).map(|_| "Open MCP Client in this thread and use the legacy saved servers banner to assign the servers to this environment. Then retry.")
+        self.unclaimed_legacy_project(environment, raw_key, scoped_key).map(|_| "Use assign_legacy_servers or the MCP Client legacy saved servers banner to assign the servers to this environment. Then retry.")
     }
 
     /// Resolves a named native agent call using its host-selected storage scope.

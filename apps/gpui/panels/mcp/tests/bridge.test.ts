@@ -348,6 +348,25 @@ describe("panel store", () => {
 });
 
 describe("agent tools", () => {
+  test("assign_legacy_servers previews then confirms in the offscreen thread's scope", async () => {
+    const fake = fakeHost({
+      servers: () => ok({ servers: [] }),
+      assignLegacyServers: (body) => ok({ assigned: body.confirm, count: 2 }),
+    });
+    using _fetch = withFetch(fake.impl);
+    const store = createMcpPanelStore();
+    const projectKey = "remote:project:2841f20a820e72ff";
+    const ownerKey = "remote:scratch-thread";
+    store.getState().setBridge(BRIDGE);
+    store.getState().setContext({ ownerKey, projectId: projectKey });
+    for (const confirm of [false, true]) {
+      expect(await handleToolCall("assign_legacy_servers", confirm ? { confirm } : {}, store))
+        .toEqual({ assigned: confirm, count: 2 });
+      expect(fake.requests.filter(r => r.body.action === "assignLegacyServers").at(-1)?.body)
+        .toEqual({ action: "assignLegacyServers", ownerKey, projectKey, confirm });
+    }
+  });
+
   test("connect_server and call_tool each send one agent action, show it in the panel and return result.agent", async () => {
     const agentCallResult = {
       content: [{ type: "text", text: "5" }],

@@ -213,6 +213,7 @@ impl Change {
 
 #[derive(Debug)]
 struct Route {
+    assignment_previewed: bool,
     owner: Arc<str>,
     project: String,
     root: Option<PathBuf>,
@@ -327,11 +328,58 @@ impl McpBridge {
             route.root = root.map(Path::to_owned);
         } else {
             *bound = Some(Route {
+                assignment_previewed: false,
                 owner: owner.into(),
                 project: project.into(),
                 root: root.map(Path::to_owned),
             });
         }
+    }
+
+    pub(super) fn assign_legacy(&self, scope: ConfigScope, confirm: bool) -> Result<Value, String> {
+        let mut bound = self
+            .editor
+            .route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let route = bound
+            .as_mut()
+            .filter(|r| r.owner.as_ref() == scope.owner_key && r.project == scope.project_key)
+            .ok_or("The MCP panel context changed.")?;
+        let (env, raw) = route
+            .project
+            .split_once(':')
+            .filter(|(env, raw)| {
+                !env.is_empty()
+                    && !raw.is_empty()
+                    && route
+                        .owner
+                        .split_once(':')
+                        .is_some_and(|(owner_env, _)| owner_env == *env)
+            })
+            .ok_or("No environment-scoped project is bound.")?;
+        let path = self
+            .editor
+            .path
+            .as_deref()
+            .ok_or("Saved-server store unavailable.")?;
+        if confirm {
+            if !std::mem::take(&mut route.assignment_previewed) {
+                return Err("Preview the assignment before confirming.".into());
+            }
+            McpServerStore::transact_file(path, &route.project, |store, key| {
+                store
+                    .assign_legacy_project(env, raw, key)?
+                    .then_some(())
+                    .ok_or_else(|| "No legacy servers available.".into())
+            })?;
+            return Ok(json!({"assigned": true}));
+        }
+        let count = McpServerStore::load_from_file(path)?
+            .unclaimed_legacy_project(env, raw, &route.project)
+            .unwrap_or_default();
+        route.assignment_previewed = count > 0;
+        Ok(json!({"count": count, "environment": env, "project": raw, "assigned": false}))
     }
 
     pub(super) async fn configure(

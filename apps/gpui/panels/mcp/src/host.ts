@@ -67,6 +67,7 @@ export interface McpHost {
     id: string,
     args: Record<string, string>,
   ): Promise<Timed<unknown>>;
+  assignLegacy?(projectKey: string, ownerKey: string, confirm: boolean): Promise<Timed<unknown>>;
   config?(projectKey: string, ownerKey: string, change?: Change): Promise<Timed<Snapshot>>;
   servers(projectKey: string): Promise<Timed<McpServerEntry[]>>;
   connect(
@@ -387,6 +388,7 @@ export function createBridgeHost(
           };
         });
       }),
+    assignLegacy: (projectKey, ownerKey, confirm) => send("assignLegacyServers", projectKey, { ownerKey, confirm }),
     config: (projectKey, ownerKey, change) =>
       map(
         change

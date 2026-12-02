@@ -4130,4 +4130,271 @@ pub(crate) mod tests {
         orbit.stop_realtime();
         orbit.stop_realtime();
     }
+
+    #[test]
+    fn overlapping_me_reads_serialize_and_apply_latest_channel() {
+        const KEY_A: &str = "private-conn-profile.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const KEY_B: &str = "private-conn-profile.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test rt");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_first = Arc::new(Mutex::new(Some(release_first_rx)));
+
+        struct GateTransport {
+            calls: Arc<AtomicUsize>,
+            first_started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_first: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        }
+
+        impl conn_orbit::gateway::GatewayTransport for GateTransport {
+            fn send(
+                &self,
+                req: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                if req.path == "/me" {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        if let Ok(mut tx) = self.first_started_tx.lock()
+                            && let Some(tx) = tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let rx = self.release_first.lock().ok().and_then(|mut g| g.take());
+                        return Box::pin(async move {
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            Ok(GatewayResponse {
+                                status: 200,
+                                body: json!({ "data": {
+                                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                                    "profile": null, "profile_channel": KEY_A,
+                                } })
+                                .to_string(),
+                            })
+                        });
+                    }
+                    return Box::pin(async move {
+                        Ok(GatewayResponse {
+                            status: 200,
+                            body: json!({ "data": {
+                                "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                                "profile": null, "profile_channel": KEY_B,
+                            } })
+                            .to_string(),
+                        })
+                    });
+                }
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({ "data": {} }).to_string(),
+                    })
+                })
+            }
+        }
+
+        let transport: Arc<dyn conn_orbit::gateway::GatewayTransport> = Arc::new(GateTransport {
+            calls: calls_ref,
+            first_started_tx: Mutex::new(Some(first_started_tx)),
+            release_first,
+        });
+        let tasks_client = conn_orbit::OrbitTasksClient::new(Arc::clone(&transport));
+        let profile_client = conn_orbit::OrbitProfileClient::new(transport);
+        let follower = Arc::new(conn_orbit::realtime::follow_orbit_tasks(
+            rt.handle(),
+            tasks_client,
+        ));
+        let feed = Arc::new(ProfileChannelFeed::default());
+        feed.attach(&follower);
+
+        let f1 = Arc::clone(&feed);
+        let c1 = profile_client.clone();
+        let t1 = rt.spawn(async move { f1.read_me(&c1).await });
+
+        first_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first /me started");
+
+        let f2 = Arc::clone(&feed);
+        let c2 = profile_client;
+        let t2 = rt.spawn(async move { f2.read_me(&c2).await });
+
+        // Second read must wait for the first read's gate before hitting the transport.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = release_first_tx.send(());
+        rt.block_on(async {
+            let n1 = t1.await.expect("t1").expect("me1");
+            let n2 = t2.await.expect("t2").expect("me2");
+            assert_eq!(n1.profile_channel.as_deref(), Some(KEY_A));
+            assert_eq!(n2.profile_channel.as_deref(), Some(KEY_B));
+        });
+        assert_eq!(follower.current_profile_channel().as_deref(), Some(KEY_B));
+        drop(follower);
+    }
+
+    #[test]
+    fn concurrent_starts_attach_the_installed_follower() {
+        const KEY_A: &str = "private-conn-profile.11111111111111111111111111111111";
+        let transport = MockGateway::new(move |req| {
+            let body = match req.path.as_str() {
+                "/me" => json!({ "data": {
+                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                    "profile": null, "profile_channel": KEY_A,
+                } }),
+                _ => json!({ "data": {} }),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: body.to_string(),
+            })
+        });
+        let orbit = Arc::new(OrbitCore::with_transport(transport).expect("orbit core"));
+
+        struct Noop;
+        impl OrbitListener for Noop {
+            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
+            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
+            fn on_fleet_changed(&self) {}
+            fn on_profile_changed(&self) {}
+        }
+
+        let o1 = Arc::clone(&orbit);
+        let o2 = Arc::clone(&orbit);
+        let h1 = std::thread::spawn(move || o1.start_realtime(Arc::new(Noop)));
+        let h2 = std::thread::spawn(move || o2.start_realtime(Arc::new(Noop)));
+        h1.join().expect("start 1");
+        h2.join().expect("start 2");
+
+        let installed = orbit
+            .realtime
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| Arc::clone(&h._follower)))
+            .expect("installed follower");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while installed.current_profile_channel().as_deref() != Some(KEY_A)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(installed.current_profile_channel().as_deref(), Some(KEY_A));
+        orbit.stop_realtime();
+    }
+
+    #[test]
+    fn an_aborted_renewal_read_finishes_before_the_next_read() {
+        const KEY_OLD: &str = "private-conn-profile.22222222222222222222222222222222";
+        const KEY_NEW: &str = "private-conn-profile.33333333333333333333333333333333";
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test rt");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        struct SlowFirst {
+            calls: Arc<AtomicUsize>,
+            started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        impl conn_orbit::gateway::GatewayTransport for SlowFirst {
+            fn send(
+                &self,
+                req: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                if req.path == "/me" {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        if let Ok(mut tx) = self.started_tx.lock()
+                            && let Some(tx) = tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let rx = self.release_rx.lock().ok().and_then(|mut g| g.take());
+                        return Box::pin(async move {
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                            Ok(GatewayResponse {
+                                status: 200,
+                                body: json!({ "data": {
+                                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                                    "profile": null, "profile_channel": KEY_OLD,
+                                } })
+                                .to_string(),
+                            })
+                        });
+                    }
+                    return Box::pin(async move {
+                        Ok(GatewayResponse {
+                            status: 200,
+                            body: json!({ "data": {
+                                "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
+                                "profile": null, "profile_channel": KEY_NEW,
+                            } })
+                            .to_string(),
+                        })
+                    });
+                }
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({ "data": {} }).to_string(),
+                    })
+                })
+            }
+        }
+
+        let transport: Arc<dyn conn_orbit::gateway::GatewayTransport> = Arc::new(SlowFirst {
+            calls: calls_ref,
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let tasks_client = conn_orbit::OrbitTasksClient::new(Arc::clone(&transport));
+        let profile_client = conn_orbit::OrbitProfileClient::new(transport);
+        let follower = Arc::new(conn_orbit::realtime::follow_orbit_tasks(
+            rt.handle(),
+            tasks_client,
+        ));
+        let feed = Arc::new(ProfileChannelFeed::default());
+        feed.attach(&follower);
+
+        let f1 = Arc::clone(&feed);
+        let c1 = profile_client.clone();
+        let aborted = rt.spawn(async move { f1.read_me(&c1).await });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first read started");
+
+        // Abort the caller while its /me request is in flight: the spawned inner task keeps the
+        // gate until the request completes, so the next read cannot overtake it.
+        aborted.abort();
+        let f2 = Arc::clone(&feed);
+        let c2 = profile_client;
+        let next = rt.spawn(async move { f2.read_me(&c2).await });
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = release_tx.send(());
+        let node = rt.block_on(async { next.await.expect("next join").expect("next me") });
+        assert_eq!(node.profile_channel.as_deref(), Some(KEY_NEW));
+        assert_eq!(follower.current_profile_channel().as_deref(), Some(KEY_NEW));
+        drop(follower);
+    }
 }

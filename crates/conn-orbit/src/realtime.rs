@@ -505,6 +505,12 @@ impl TasksFollower {
             let _ = self.profile_channel.send(normalized);
         }
     }
+
+    /// Returns the most recently set private Conn profile channel, if any.
+    #[must_use]
+    pub fn current_profile_channel(&self) -> Option<String> {
+        self.profile_channel.borrow().clone()
+    }
 }
 
 impl Drop for TasksFollower {
@@ -807,6 +813,9 @@ impl Follow {
         match nats_endpoint(&config) {
             Ok(Some(url)) => {
                 if self.nats_url.as_ref() != Some(&url) {
+                    if self.profile_nats.is_some() {
+                        self.profile_nats_recovering = true;
+                    }
                     self.nats_url = Some(url.clone());
                     self.drop_profile_nats();
                     self.profile_retry_at = None;
@@ -822,6 +831,9 @@ impl Follow {
                 }
             }
             Ok(None) | Err(NatsUrlError) => {
+                if self.profile_nats.is_some() {
+                    self.profile_nats_recovering = true;
+                }
                 self.nats_url = None;
                 self.drop_profile_nats();
                 self.nats_failed();
@@ -1571,6 +1583,53 @@ mod tests {
                 version: 9,
             },
         ))));
+        profile_changed(&mut events).await;
+        drop(follower);
+    }
+
+    /// On a Collection-only peer, if periodic discovery returns a null/missing `nats_url` and
+    /// drops an active `PROFILE_NOTICES` subscription, reopening when `nats_url` returns must
+    /// emit a catch-up `ProfileChanged` even with no new notice sent after reopening.
+    #[tokio::test]
+    async fn discovery_outage_drop_emits_catchup_profile_changed_on_reopen() {
+        let transport = nats_transport(json!("wss://10.44.0.1:4223"));
+        transport.fail_root_realtime.store(true, Ordering::SeqCst);
+        let nats = ScriptedNats::default();
+        let profile_nats = ScriptedProfileNats::default();
+        let first_tx = profile_nats.feed();
+        let _reopened_tx = profile_nats.feed();
+        let client = OrbitTasksClient::new(transport.clone());
+        let follower = follow_with_openers(
+            &tokio::runtime::Handle::current(),
+            client,
+            nats.opener(),
+            profile_nats.opener(),
+            FAST,
+        );
+        let mut events = follower.subscribe_events();
+        follower.set_profile_channel(Some(format!("private-conn-profile.{KEY_A}")));
+        wait_until("initial profile NATS opened", || {
+            profile_nats.opened().len() == 1
+        })
+        .await;
+        assert!(
+            timeout(BATCH * 2, events.recv()).await.is_err(),
+            "initial open must not invalidate"
+        );
+
+        // Discovery outage: Gateway returns null `nats_url`, dropping the active profile feed.
+        transport.set_nats_url(Some(json!(null)));
+        wait_until("profile NATS dropped on discovery outage", || {
+            first_tx.is_closed()
+        })
+        .await;
+
+        // Gateway recovers and advertises `nats_url` again; no notice is sent on `_reopened_tx`.
+        transport.set_nats_url(Some(json!("wss://10.44.0.1:4223")));
+        wait_until("profile NATS reopened after discovery outage", || {
+            profile_nats.opened().len() == 2
+        })
+        .await;
         profile_changed(&mut events).await;
         drop(follower);
     }

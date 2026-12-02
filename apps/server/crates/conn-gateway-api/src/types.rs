@@ -4007,20 +4007,6 @@ pub struct ConnProjectListResponse {
     pub data: ::std::vec::Vec<ConnProject>,
     pub meta: Meta,
 }
-///`ConnRealtimeAuthRequest`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct ConnRealtimeAuthRequest {
-    pub channel_name: ::std::string::String,
-    pub socket_id: ::std::string::String,
-}
-///`ConnRealtimeAuthResponse`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct ConnRealtimeAuthResponse {
-    ///The Reverb app key and the HMAC-SHA256 of `socket_id:channel_name`.
-    pub auth: ::std::string::String,
-}
 ///`ConnRealtimeShowResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnRealtimeShowResponse {
@@ -4030,12 +4016,9 @@ pub struct ConnRealtimeShowResponse {
 ///`ConnRealtimeShowResponseData`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnRealtimeShowResponseData {
-    ///The public Reverb app key, or null without a resolved Reverb connection.
+    ///The NATS WebSocket URL for PROFILE_NOTICES, or null when NATS WebSockets are not configured.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub key: ::std::option::Option<::std::string::String>,
-    ///The Reverb WebSocket URL, or null without a resolved Reverb connection.
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub url: ::std::option::Option<::std::string::String>,
+    pub nats_url: ::std::option::Option<::std::string::String>,
 }
 ///`ConnReservation`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

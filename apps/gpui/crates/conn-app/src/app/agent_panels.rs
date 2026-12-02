@@ -272,6 +272,27 @@ impl ConnApp {
             return resp;
         };
 
+        // An MCP action for a thread the user is not viewing runs through that thread's own MCP
+        // page, hidden, like an agent's own Browser tab; the shown thread sees nothing of it.
+        // Without the packaged MCP add-on, the native panel cannot isolate per-thread sessions
+        // without borrowing the shown thread's active session, so report that boundary explicitly.
+        #[cfg(feature = "panel-mcp")]
+        if !on_thread && is_owner_mcp_action(&request) {
+            if this
+                .update(cx, |app, cx| app.mcp_addon_installed(cx))
+                .unwrap_or(false)
+            {
+                return Self::handle_mcp_for_owner(this, request, owner, window_handle, resp, cx)
+                    .await;
+            }
+            resp.ok = false;
+            resp.error = Some(
+                "Background MCP actions require the packaged MCP add-on; open the thread to use the native MCP panel."
+                    .to_owned(),
+            );
+            return resp;
+        }
+
         if !on_thread {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
@@ -294,11 +315,24 @@ impl ConnApp {
             return Self::handle_addon_panel_request(this, request, window_handle, resp, cx).await;
         }
 
-        let target_tab = agent_panel_tab(request.panel, request.addon_id.as_deref(), &[]);
+        #[cfg(feature = "panel-mcp")]
+        if request.panel == AgentPanelKind::Mcp
+            && (request.mcp_server.is_some() || request.mcp_call.is_some())
+            && this
+                .update(cx, |app, cx| app.mcp_addon_installed(cx))
+                .unwrap_or(false)
+        {
+            return Self::handle_mcp_via_addon(this, request, owner, window_handle, resp, cx).await;
+        }
 
         // A thread without a project opens Tasks in place of Files.
         let redirected = this
             .update(cx, |app, cx| {
+                let target_tab = agent_panel_tab(
+                    request.panel,
+                    request.addon_id.as_deref(),
+                    &app.panel_addons,
+                );
                 let redirected = target_tab != app.tab_for_shown_thread(target_tab.clone());
                 app.select_right_panel_tab(target_tab, cx);
                 redirected
@@ -495,6 +529,29 @@ impl ConnApp {
             resp.error = Some("Conn window closed.".to_owned());
             return resp;
         };
+        #[cfg(feature = "panel-mcp")]
+        if addon_id == crate::panels::addons::MCP_ADDON_ID
+            && this
+                .read_with(cx, |app, _| {
+                    matches!(
+                        crate::panels::addons::current_mcp_addon_route(&app.panel_addons),
+                        crate::panels::addons::McpAddonRoute::Official(_)
+                    )
+                })
+                .unwrap_or(false)
+            && let Err(error) = conn_panel_mcp::verify_store_readable()
+        {
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.right_panel.update(cx, |panel, cx| {
+                        panel.report_mcp_addon_preparation_failure(&tool_name, window, cx);
+                    });
+                });
+            });
+            resp.ok = false;
+            resp.error = Some(error);
+            return resp;
+        }
         let action = crate::panels::AgentPanelAction::AddonCallTool {
             addon_id,
             tool: tool_name,
@@ -522,6 +579,453 @@ impl ConnApp {
             _ => {
                 resp.ok = false;
                 resp.error = Some("Conn window closed.".to_owned());
+            }
+        }
+        resp
+    }
+
+    /// Whether legacy MCP actions go to the MCP add-on route rather than the native panel.
+    /// Re-scans once when no add-on with its id is cached, so only a truly absent add-on keeps
+    /// the native panel; an overridden or incomplete one fails in [`Self::handle_mcp_via_addon`].
+    #[cfg(feature = "panel-mcp")]
+    fn mcp_addon_installed(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        use crate::panels::addons::{MCP_ADDON_ID, McpAddonRoute, current_mcp_addon_route};
+        if !self
+            .panel_addons
+            .iter()
+            .any(|addon| addon.manifest.id == MCP_ADDON_ID)
+        {
+            self.reload_panel_addons(cx);
+        }
+        current_mcp_addon_route(&self.panel_addons) != McpAddonRoute::Absent
+    }
+
+    /// Runs a legacy `mcp_connect` / `mcp_call` in the MCP add-on: the native store saves or
+    /// selects the server without connecting, then one `connect_server` / `call_tool` acts on it
+    /// by id. The native panel never connects or calls here, and nothing is retried.
+    #[cfg(feature = "panel-mcp")]
+    async fn handle_mcp_via_addon(
+        this: gpui_kit::WeakEntity<Self>,
+        request: conn_contract::AgentPanelRequest,
+        owner: PanelOwner,
+        window_handle: Option<gpui_kit::AnyWindowHandle>,
+        mut resp: conn_contract::AgentPanelResponse,
+        cx: &mut gpui_kit::AsyncApp,
+    ) -> conn_contract::AgentPanelResponse {
+        use crate::panels::addons::{
+            MCP_ADDON_CALL_TOOL, MCP_ADDON_CONNECT_TOOL, MCP_ADDON_ID, McpAddonAction,
+            McpAddonRoute, apply_mcp_addon_result, current_mcp_addon_route,
+        };
+        let Some(window_handle) = window_handle else {
+            resp.ok = false;
+            resp.error = Some("Conn window closed.".to_owned());
+            return resp;
+        };
+        let started = window_handle.update(cx, |_, window, cx| {
+            this.update(cx, |app, cx| {
+                let is_shown = app.thread_panels.owner() == Some(&owner);
+                let target = app.owner_mcp_target(&owner)?;
+                if let McpAddonRoute::Ineligible(error) = current_mcp_addon_route(&app.panel_addons)
+                {
+                    return Err(error);
+                }
+                let addon = app
+                    .panel_addons
+                    .iter()
+                    .find(|addon| addon.manifest.id == MCP_ADDON_ID)
+                    .cloned()
+                    .ok_or_else(|| format!("Add-on panel '{MCP_ADDON_ID}' is not installed."))?;
+                let tool = if request.mcp_call.is_some() {
+                    MCP_ADDON_CALL_TOOL
+                } else {
+                    MCP_ADDON_CONNECT_TOOL
+                };
+                if !is_shown {
+                    // The user switched to another thread between scheduling and dispatch: run
+                    // through the originating owner's hidden MCP page without touching the shown
+                    // thread or refusing the action.
+                    if addon.manifest.needs_project && !target.has_project {
+                        return Err(format!(
+                            "Add-on panel '{}' requires a project thread.",
+                            addon.manifest.name
+                        ));
+                    }
+                    let project_key = target.storage_project_key().to_owned();
+                    let prepared = app.right_panel.update(cx, |panel, cx| {
+                        panel.prepare_mcp_addon_action(
+                            Some(project_key.as_str()),
+                            conn_panel_mcp::AgentSelectionPolicy::Preserve,
+                            request.mcp_server,
+                            request.mcp_call,
+                            window,
+                            cx,
+                        )
+                    });
+                    let action = match prepared {
+                        Ok(action) => action,
+                        Err(error) => {
+                            app.right_panel.update(cx, |panel, cx| {
+                                panel.report_owner_mcp_preparation_failure(
+                                    &owner,
+                                    target.context,
+                                    tool,
+                                    window,
+                                    cx,
+                                );
+                            });
+                            return Err(error);
+                        }
+                    };
+                    let (tool, args) = action.tool_call();
+                    let rx = app.right_panel.update(cx, |panel, cx| {
+                        panel.invoke_owner_mcp_tool(
+                            &owner,
+                            target.context,
+                            tool,
+                            args,
+                            std::time::Duration::from_secs(90),
+                            window,
+                            cx,
+                        )
+                    });
+                    return Ok::<(McpAddonAction, _), String>((action, rx));
+                }
+                // MCP works in every thread (#573); only an add-on that declares it needs a
+                // project is refused on a thread without one, as for any add-on tool.
+                if !app.shown_thread_has_project() && addon.manifest.needs_project {
+                    return Err(format!(
+                        "Add-on panel '{}' requires a project thread.",
+                        addon.manifest.name
+                    ));
+                }
+                // The MCP panel opens first, so a failure before the call is shown where the
+                // user looks for it, as the native panel did.
+                app.select_right_panel_tab(
+                    conn_state::RightPanelTab::Addon(MCP_ADDON_ID.to_owned()),
+                    cx,
+                );
+                let project_key = target.storage_project_key().to_owned();
+                let prepared = app.right_panel.update(cx, |panel, cx| {
+                    panel.prepare_mcp_addon_action(
+                        Some(project_key.as_str()),
+                        conn_panel_mcp::AgentSelectionPolicy::Select,
+                        request.mcp_server,
+                        request.mcp_call,
+                        window,
+                        cx,
+                    )
+                });
+                let action = match prepared {
+                    Ok(action) => action,
+                    Err(error) => {
+                        app.right_panel.update(cx, |panel, cx| {
+                            panel.report_mcp_addon_preparation_failure(tool, window, cx);
+                        });
+                        return Err(error);
+                    }
+                };
+                let (tool, args) = action.tool_call();
+                let rx = app.right_panel.update(cx, |panel, cx| {
+                    panel.invoke_mcp_addon_tool(tool, args, window, cx)
+                });
+                Ok::<(McpAddonAction, _), String>((action, rx))
+            })
+        });
+        let (action, rx) = match started {
+            Ok(Ok(Ok(started))) => started,
+            Ok(Ok(Err(error))) => {
+                resp.ok = false;
+                resp.error = Some(error);
+                return resp;
+            }
+            _ => {
+                resp.ok = false;
+                resp.error = Some("Conn window closed.".to_owned());
+                return resp;
+            }
+        };
+        match rx.await {
+            Ok(Ok(value)) => apply_mcp_addon_result(&action, value, &mut resp),
+            Ok(Err(error)) => {
+                resp.ok = false;
+                resp.error = Some(error);
+            }
+            Err(_) => {
+                resp.ok = false;
+                resp.error = Some(
+                    match action {
+                        McpAddonAction::Connect { .. } => "MCP connect cancelled.",
+                        McpAddonAction::Call { .. } => "MCP tool call cancelled.",
+                    }
+                    .to_owned(),
+                );
+            }
+        }
+        resp
+    }
+
+    /// Permanent environment-qualified storage key in `mcp.json` for `(environment, project_id)`.
+    ///
+    /// Both primary and linked environments use `{environment}:{project_id}` so neither side can
+    /// read, overwrite, or inherit an unproven legacy raw `project_id` entry without explicit
+    /// local human assignment. Pure (no disk I/O), so storage errors always flow through
+    /// preparation and deliver sanitized notices to the verified owner's page.
+    #[cfg(feature = "panel-mcp")]
+    pub(super) fn mcp_storage_project_key(environment: &str, project_id: &str) -> String {
+        format!("{environment}:{project_id}")
+    }
+
+    /// Resolves `owner`'s authoritative shell entry (primary or linked) without conflating
+    /// identical thread IDs across environments or falling back to the shown thread.
+    #[cfg(feature = "panel-mcp")]
+    fn owner_mcp_target(&self, owner: &PanelOwner) -> Result<OwnerMcpTarget, String> {
+        let primary = self.primary_panel_environment();
+        let (thread, project_root, linked_env) = if owner.environment == primary {
+            if self.linked_environment_of_thread(&owner.thread).is_some() {
+                return Err(format!(
+                    "Thread '{}' belongs to a linked environment, not this Mac's primary environment.",
+                    owner.thread
+                ));
+            }
+            let thread = self.shell.find_thread(&owner.thread).ok_or_else(|| {
+                format!(
+                    "Thread '{}' is not available in environment '{}'.",
+                    owner.thread, owner.environment
+                )
+            })?;
+            let project_root = self
+                .shell
+                .project(&thread.project_id)
+                .map(|project| project.workspace_root.clone());
+            (thread, project_root, None)
+        } else {
+            let (linked_env_id, shell) = self
+                .linked
+                .shell_for_cache(&owner.environment)
+                .map(|shell| (owner.environment.clone(), shell))
+                .or_else(|| {
+                    self.saved_environment_by_server_id(&owner.environment)
+                        .and_then(|id| self.linked.shell_for_cache(&id).map(|shell| (id, shell)))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Thread '{}' is not available in linked environment '{}'.",
+                        owner.thread, owner.environment
+                    )
+                })?;
+            let thread = shell.find_thread(&owner.thread).ok_or_else(|| {
+                format!(
+                    "Thread '{}' is not available in linked environment '{}'.",
+                    owner.thread, owner.environment
+                )
+            })?;
+            let project_root = shell
+                .project(&thread.project_id)
+                .map(|project| project.workspace_root.clone());
+            (thread, project_root, Some(linked_env_id))
+        };
+        let has_project = !thread.project_id.trim().is_empty()
+            && !self.is_scratch_project_in_environment(
+                linked_env.as_deref(),
+                &thread.project_id,
+                project_root.as_deref(),
+            );
+        let (project_id, workspace_root) = if has_project {
+            (
+                Some(Self::mcp_storage_project_key(
+                    &owner.environment,
+                    &thread.project_id,
+                )),
+                thread
+                    .worktree_path
+                    .clone()
+                    .or(project_root)
+                    .filter(|_| linked_env.is_none()),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(OwnerMcpTarget {
+            context: crate::panels::web_panel::WebPanelContext {
+                owner_key: format!("{}:{}", owner.environment, owner.thread),
+                thread_id: Some(owner.thread.clone()),
+                project_id,
+                workspace_root,
+            },
+            has_project,
+        })
+    }
+
+    /// Runs an MCP action (legacy `mcp_connect` / `mcp_call`, or the MCP add-on's own
+    /// `call_tool`) for `owner`'s thread while another is shown: native preparation in that
+    /// thread's project, then one tool call on that thread's own hidden MCP page. Nothing is
+    /// selected, focused or shown, and nothing is retried. If `owner` became shown between
+    /// scheduling and dispatch, it runs once on `owner`'s now-shown page rather than refusing.
+    #[cfg(feature = "panel-mcp")]
+    async fn handle_mcp_for_owner(
+        this: gpui_kit::WeakEntity<Self>,
+        request: conn_contract::AgentPanelRequest,
+        owner: PanelOwner,
+        window_handle: Option<gpui_kit::AnyWindowHandle>,
+        mut resp: conn_contract::AgentPanelResponse,
+        cx: &mut gpui_kit::AsyncApp,
+    ) -> conn_contract::AgentPanelResponse {
+        use crate::panels::addons::{
+            MCP_ADDON_CALL_TOOL, MCP_ADDON_CONNECT_TOOL, MCP_ADDON_ID, McpAddonAction,
+            McpAddonRoute, apply_mcp_addon_result, current_mcp_addon_route,
+        };
+        const LEGACY_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+        let Some(window_handle) = window_handle else {
+            resp.ok = false;
+            resp.error = Some("Conn window closed.".to_owned());
+            return resp;
+        };
+        let canonical = request.panel == conn_contract::AgentPanelKind::Addon;
+        let started = window_handle.update(cx, |_, window, cx| {
+            this.update(cx, |app, cx| {
+                let is_shown = app.thread_panels.owner() == Some(&owner);
+                if let McpAddonRoute::Ineligible(error) = current_mcp_addon_route(&app.panel_addons)
+                {
+                    return Err(error);
+                }
+                let addon = app
+                    .panel_addons
+                    .iter()
+                    .find(|addon| addon.manifest.id == MCP_ADDON_ID)
+                    .cloned()
+                    .ok_or_else(|| format!("Add-on panel '{MCP_ADDON_ID}' is not installed."))?;
+                let target = app.owner_mcp_target(&owner)?;
+                if addon.manifest.needs_project && !target.has_project {
+                    return Err(format!(
+                        "Add-on panel '{}' requires a project thread.",
+                        addon.manifest.name
+                    ));
+                }
+                if canonical {
+                    let tool = request
+                        .addon_tool
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty())
+                        .ok_or_else(|| "Missing addonTool for call_tool request.".to_owned())?
+                        .to_owned();
+                    if !addon.manifest.tools.iter().any(|t| t.name == tool) {
+                        return Err(format_unknown_addon_tool(
+                            MCP_ADDON_ID,
+                            &tool,
+                            &addon.manifest.tools,
+                        ));
+                    }
+                    let args = request
+                        .addon_args
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Err(error) = conn_panel_mcp::verify_store_readable() {
+                        app.right_panel.update(cx, |panel, cx| {
+                            panel.report_owner_mcp_preparation_failure(
+                                &owner,
+                                target.context,
+                                &tool,
+                                window,
+                                cx,
+                            );
+                        });
+                        return Err(error);
+                    }
+                    let rx = app.right_panel.update(cx, |panel, cx| {
+                        panel.invoke_owner_mcp_tool(
+                            &owner,
+                            target.context,
+                            &tool,
+                            args,
+                            crate::panels::web_panel::TOOL_CALL_TIMEOUT,
+                            window,
+                            cx,
+                        )
+                    });
+                    return Ok::<_, String>((None, rx));
+                }
+                let tool = if request.mcp_call.is_some() {
+                    MCP_ADDON_CALL_TOOL
+                } else {
+                    MCP_ADDON_CONNECT_TOOL
+                };
+                let selection = if is_shown {
+                    conn_panel_mcp::AgentSelectionPolicy::Select
+                } else {
+                    conn_panel_mcp::AgentSelectionPolicy::Preserve
+                };
+                let project_key = target.storage_project_key().to_owned();
+                let prepared = app.right_panel.update(cx, |panel, cx| {
+                    panel.prepare_mcp_addon_action(
+                        Some(project_key.as_str()),
+                        selection,
+                        request.mcp_server.clone(),
+                        request.mcp_call.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                let action = match prepared {
+                    Ok(action) => action,
+                    Err(error) => {
+                        app.right_panel.update(cx, |panel, cx| {
+                            panel.report_owner_mcp_preparation_failure(
+                                &owner,
+                                target.context,
+                                tool,
+                                window,
+                                cx,
+                            );
+                        });
+                        return Err(error);
+                    }
+                };
+                let (tool, args) = action.tool_call();
+                let rx = app.right_panel.update(cx, |panel, cx| {
+                    panel.invoke_owner_mcp_tool(
+                        &owner,
+                        target.context,
+                        tool,
+                        args,
+                        LEGACY_MCP_TIMEOUT,
+                        window,
+                        cx,
+                    )
+                });
+                Ok((Some(action), rx))
+            })
+        });
+        let (action, rx): (Option<McpAddonAction>, _) = match started {
+            Ok(Ok(Ok(started))) => started,
+            Ok(Ok(Err(error))) => {
+                resp.ok = false;
+                resp.error = Some(error);
+                return resp;
+            }
+            _ => {
+                resp.ok = false;
+                resp.error = Some("Conn window closed.".to_owned());
+                return resp;
+            }
+        };
+        match (rx.await, action) {
+            (Ok(Ok(value)), Some(action)) => apply_mcp_addon_result(&action, value, &mut resp),
+            (Ok(Ok(value)), None) => resp.addon_result = Some(value),
+            (Ok(Err(error)), _) => {
+                resp.ok = false;
+                resp.error = Some(error);
+            }
+            (Err(_), action) => {
+                resp.ok = false;
+                resp.error = Some(
+                    match action {
+                        Some(McpAddonAction::Connect { .. }) => "MCP connect cancelled.",
+                        Some(McpAddonAction::Call { .. }) => "MCP tool call cancelled.",
+                        None => "Panel tool call cancelled.",
+                    }
+                    .to_owned(),
+                );
             }
         }
         resp
@@ -572,6 +1076,39 @@ impl ConnApp {
 
         self.select_right_panel_tab(conn_state::RightPanelTab::Addon(addon.manifest.id), cx);
         Ok(())
+    }
+}
+
+/// Authoritative shell resolution for an owner-scoped MCP request.
+#[cfg(feature = "panel-mcp")]
+struct OwnerMcpTarget {
+    context: crate::panels::web_panel::WebPanelContext,
+    has_project: bool,
+}
+
+#[cfg(feature = "panel-mcp")]
+impl OwnerMcpTarget {
+    fn storage_project_key(&self) -> &str {
+        self.context
+            .project_id
+            .as_deref()
+            .unwrap_or(conn_mcp_client::bridge::DEFAULT_PROJECT_KEY)
+    }
+}
+
+/// Whether `request` is an MCP action an agent may run for its own thread while another is shown:
+/// a legacy `mcp_connect` / `mcp_call`, or `call_tool` on the MCP add-on.
+#[cfg(feature = "panel-mcp")]
+fn is_owner_mcp_action(request: &conn_contract::AgentPanelRequest) -> bool {
+    use conn_contract::AgentPanelKind;
+    match request.panel {
+        AgentPanelKind::Mcp => request.mcp_server.is_some() || request.mcp_call.is_some(),
+        AgentPanelKind::Addon => {
+            request.addon_action.as_deref() == Some("call_tool")
+                && request.addon_id.as_deref().map(str::trim)
+                    == Some(crate::panels::addons::MCP_ADDON_ID)
+        }
+        _ => false,
     }
 }
 

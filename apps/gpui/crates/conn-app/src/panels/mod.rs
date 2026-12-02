@@ -119,6 +119,8 @@ pub(crate) use conn_panel_terminal::demo as terminal_demo;
 mod nodes_relay;
 pub(crate) mod terminal_drawer;
 mod web_bridge;
+#[cfg(feature = "panel-mcp")]
+pub(crate) use web_bridge::McpEditorScope;
 pub(crate) mod web_panel;
 #[cfg(feature = "zed-files")]
 pub(crate) use conn_panel_files::zed_preview;
@@ -132,7 +134,7 @@ use std::sync::Arc;
 use conn_client::Connection;
 use conn_state::{AnnotationRecord, BrowserTabId, PanelSurface, RightPanelTab, RightPanelTabs};
 use conn_theme::Tokens;
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
@@ -242,6 +244,11 @@ pub(crate) type BrowserPanelHandle = BrowserPanel;
 #[cfg(feature = "automation")]
 const NO_BROWSER_TAB: &str = "No browser tab is open.";
 
+/// The fixed one-way notice an MCP page gets when Conn could not prepare an agent's request.
+#[cfg(feature = "panel-mcp")]
+const MCP_PREPARATION_FAILURE: &str =
+    "Conn could not prepare this MCP request, so nothing ran. The agent was told why.";
+
 /// Uniform dispatch boundary for agent-initiated panel actions targeting optional
 /// right-panel surfaces. Mounts the target panel on demand with `&mut Window`.
 pub(crate) enum AgentPanelAction {
@@ -319,7 +326,6 @@ pub struct RightPanel {
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,
     linked_environment: Option<String>,
-    confirmed_general: bool,
     /// The browser history's project key, and the host its environment runs on. Every browser tab
     /// reads and feeds the history under them.
     history_project: Option<String>,
@@ -333,6 +339,22 @@ pub struct RightPanel {
     addons: Arc<[addons::PanelAddon]>,
     /// Lazily mounted [`WebPanelHost`] entities keyed by add-on id.
     addon_hosts: HashMap<String, Entity<web_panel::WebPanelHost>>,
+    /// MCP add-on pages of threads other than the shown one, by owner: an agent acts through
+    /// its own thread's panel. The page becomes the shown one when its thread is shown.
+    #[cfg(feature = "panel-mcp")]
+    owner_mcp_hosts: HashMap<conn_state::PanelOwner, Entity<web_panel::WebPanelHost>>,
+    /// Environment-disambiguated MCP storage key for the shown thread (raw `project_id` for
+    /// primary or unambiguous linked projects, `{env}:{project_id}` on same-ID collision).
+    #[cfg(feature = "panel-mcp")]
+    mcp_project_key: Option<String>,
+    #[cfg(feature = "panel-mcp")]
+    mcp_editor_scope: web_bridge::McpEditorScope,
+    /// Pending local human confirmation to assign an unassigned legacy raw MCP entry to
+    /// `(owner, raw_project_id, scoped_key)`. Cleared on any owner or project change.
+    #[cfg(feature = "panel-mcp")]
+    mcp_legacy_confirm: Option<(conn_state::PanelOwner, String, String)>,
+    #[cfg(feature = "panel-mcp")]
+    mcp_legacy_error: Option<String>,
     /// The desktop tabs of each add-on's panel, one per thread that holds it, by add-on id.
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
@@ -496,7 +518,6 @@ impl RightPanel {
             environment_id: None,
             owner: None,
             linked_environment: None,
-            confirmed_general: false,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -506,6 +527,16 @@ impl RightPanel {
             web_api: None,
             addons: Arc::from(addons::load_addons()),
             addon_hosts: HashMap::new(),
+            #[cfg(feature = "panel-mcp")]
+            owner_mcp_hosts: HashMap::new(),
+            #[cfg(feature = "panel-mcp")]
+            mcp_project_key: None,
+            #[cfg(feature = "panel-mcp")]
+            mcp_editor_scope: web_bridge::McpEditorScope::Unresolved,
+            #[cfg(feature = "panel-mcp")]
+            mcp_legacy_confirm: None,
+            #[cfg(feature = "panel-mcp")]
+            mcp_legacy_error: None,
             addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
@@ -1249,6 +1280,21 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let previous = std::mem::replace(&mut self.addons, addons);
+        #[cfg(feature = "panel-mcp")]
+        {
+            let find = |list: &[addons::PanelAddon]| {
+                list.iter()
+                    .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+                    .cloned()
+            };
+            let same = match (find(&previous), find(&self.addons)) {
+                (Some(prev), Some(next)) => prev.same_host(&next),
+                _ => false,
+            };
+            if !same {
+                self.owner_mcp_hosts.clear();
+            }
+        }
         self.addon_hosts.retain(|id, _| {
             let Some(next) = self.addons.iter().find(|addon| addon.manifest.id == *id) else {
                 return false;
@@ -1307,31 +1353,15 @@ impl RightPanel {
 
     fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
         let mut context = self.web_panel_context();
-        if id == "mcp-addon" {
-            if self.linked_environment.is_some() {
+        #[cfg(feature = "panel-mcp")]
+        if id == addons::MCP_ADDON_ID {
+            context.project_id = self.mcp_project_key.clone();
+            if self.mcp_project_key.is_none() || self.linked_environment.is_some() {
                 context.workspace_root = None;
-            }
-            if self.confirmed_general {
-                context.project_id = None;
-                context.workspace_root = None;
-            } else if self.linked_environment.is_some()
-                && let Some(owner) = self.owner.as_ref()
-            {
-                let env = owner.environment.trim();
-                if !env.is_empty()
-                    && let Some(raw) = context
-                        .project_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    && !raw
-                        .strip_prefix(env)
-                        .is_some_and(|rest| rest.starts_with(':'))
-                {
-                    context.project_id = Some(format!("{env}:{raw}"));
-                }
             }
         }
+        #[cfg(not(feature = "panel-mcp"))]
+        let _ = id;
         context
     }
 
@@ -1347,13 +1377,13 @@ impl RightPanel {
             let serving = self.addon_serving_tab(id);
             host.update(cx, |host, cx| {
                 host.set_context(ctx_copy, cx);
+                host.set_serving_tab(serving, cx);
                 #[cfg(feature = "panel-mcp")]
                 host.bind_mcp_editor(
+                    &self.mcp_editor_scope,
                     self.linked_environment.is_some(),
                     self.owner.as_ref().map(|o| o.environment.as_str()),
-                    self.confirmed_general,
                 );
-                host.set_serving_tab(serving, cx);
             });
         }
     }
@@ -1487,9 +1517,9 @@ impl RightPanel {
         host.update(cx, |panel, cx| {
             #[cfg(feature = "panel-mcp")]
             panel.bind_mcp_editor(
+                &self.mcp_editor_scope,
                 self.linked_environment.is_some(),
                 self.owner.as_ref().map(|o| o.environment.as_str()),
-                self.confirmed_general,
             );
             panel.set_visible(visible, cx);
             panel.set_serving_tab(serving, cx);
@@ -1541,7 +1571,258 @@ impl RightPanel {
             let _ = tx.send(Err(format!("Add-on panel '{addon_id}' is not installed.")));
             return rx;
         };
-        host.update(cx, |panel, cx| panel.invoke_tool(tool, args, cx))
+        host.update(cx, |panel, cx| {
+            panel.make_page_for_agent(cx);
+            panel.invoke_tool(tool, args, cx)
+        })
+    }
+
+    /// Runs one MCP add-on tool for a legacy MCP action: the legacy 90 s window, and a call that
+    /// waits for a cold page runs only in the thread and project it was made in.
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn invoke_mcp_addon_tool(
+        &mut self,
+        tool: &str,
+        args: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>> {
+        const LEGACY_MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+        let Some(host) = self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Err(format!(
+                "Add-on panel '{}' is not installed.",
+                addons::MCP_ADDON_ID
+            )));
+            return rx;
+        };
+        host.update(cx, |panel, cx| {
+            panel.make_page_for_agent(cx);
+            panel.invoke_tool_with(
+                tool,
+                args,
+                LEGACY_MCP_TIMEOUT,
+                web_panel::ToolCallContextScope::Bound,
+                cx,
+            )
+        })
+    }
+
+    /// Tells the MCP add-on page, one way, that Conn could not prepare `tool` and called
+    /// nothing. The text is fixed: no arguments, server details or error text reach the page.
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn report_mcp_addon_preparation_failure(
+        &mut self,
+        tool: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(host) = self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
+            host.update(cx, |panel, cx| {
+                panel.make_page_for_agent(cx);
+                panel.report_tool_error(tool, MCP_PREPARATION_FAILURE, cx);
+            });
+        }
+    }
+
+    /// Runs one MCP add-on tool for `owner`'s thread through that thread's own page: the shown
+    /// page when `owner` is shown, else its page kept hidden in `context`. Nothing is selected,
+    /// focused or shown, and the shown thread's page is never used for another thread.
+    #[cfg(feature = "panel-mcp")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner, its page context and the call travel together from one caller"
+    )]
+    pub(crate) fn invoke_owner_mcp_tool(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        context: web_panel::WebPanelContext,
+        tool: &str,
+        args: serde_json::Value,
+        timeout: std::time::Duration,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>> {
+        match self.ensure_owner_mcp_host(owner, context, window, cx) {
+            Ok(host) => host.update(cx, |panel, cx| {
+                panel.make_page_for_agent(cx);
+                panel.invoke_tool_with(
+                    tool,
+                    args,
+                    timeout,
+                    web_panel::ToolCallContextScope::Bound,
+                    cx,
+                )
+            }),
+            Err(error) => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(Err(error));
+                rx
+            }
+        }
+    }
+
+    /// As [`Self::report_mcp_addon_preparation_failure`], on `owner`'s own MCP page.
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn report_owner_mcp_preparation_failure(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        context: web_panel::WebPanelContext,
+        tool: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Ok(host) = self.ensure_owner_mcp_host(owner, context, window, cx) {
+            host.update(cx, |panel, cx| {
+                panel.report_tool_error(tool, MCP_PREPARATION_FAILURE, cx);
+            });
+        }
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    fn ensure_owner_mcp_host(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        context: web_panel::WebPanelContext,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<Entity<web_panel::WebPanelHost>, String> {
+        let not_installed = || format!("Add-on panel '{}' is not installed.", addons::MCP_ADDON_ID);
+        if self.owner.as_ref() == Some(owner) {
+            return self
+                .ensure_addon_host(addons::MCP_ADDON_ID, window, cx)
+                .ok_or_else(not_installed);
+        }
+        // The owner lookup supplied this context and removed roots belonging to linked machines.
+        let scope = context
+            .project_id
+            .clone()
+            .map_or(McpEditorScope::General, McpEditorScope::Project);
+        if let Some(host) = self.owner_mcp_hosts.get(owner) {
+            host.update(cx, |host, cx| {
+                host.set_context(context, cx);
+                host.bind_mcp_editor(&scope, false, Some(&owner.environment));
+            });
+            return Ok(host.clone());
+        }
+        let addon = self
+            .addons
+            .iter()
+            .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+            .cloned()
+            .ok_or_else(not_installed)?;
+        let tokens = self.tokens.clone();
+        let config = web_panel::WebPanelConfig::for_addon(&addon);
+        let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
+        let serving = crate::preview_host::panel_tab_id(owner, addons::MCP_ADDON_ID);
+        host.update(cx, |host, cx| {
+            host.bind_mcp_editor(&scope, false, Some(&owner.environment));
+            host.set_visible(false, cx);
+            host.set_serving_tab(Some(serving), cx);
+            host.make_page_for_agent(cx);
+        });
+        self.owner_mcp_hosts.insert(owner.clone(), host.clone());
+        Ok(host)
+    }
+
+    /// Parks the previous thread's MCP page in `owner_mcp_hosts` and adopts the next thread's own
+    /// MCP page (if any) as the shown page, so switching A -> B -> A preserves A's live page and
+    /// result without reloading or leaking it into B.
+    #[cfg(feature = "panel-mcp")]
+    fn adopt_owner_mcp_host(
+        &mut self,
+        next: Option<&conn_state::PanelOwner>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let previous = self.owner.clone();
+        if previous.as_ref() == next {
+            return;
+        }
+        let policy = self
+            .addons
+            .iter()
+            .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+            .map(|addon| addon.preview_policy(None));
+        if let Some(shown) = self.addon_hosts.remove(addons::MCP_ADDON_ID) {
+            shown.update(cx, |host, cx| {
+                host.set_visible(false, cx);
+                if let Some(policy) = policy {
+                    host.set_preview_handles(Vec::new(), policy, cx);
+                }
+            });
+            if let Some(previous) = previous {
+                let serving = crate::preview_host::panel_tab_id(&previous, addons::MCP_ADDON_ID);
+                shown.update(cx, |host, cx| host.set_serving_tab(Some(serving), cx));
+                self.owner_mcp_hosts.insert(previous, shown);
+            }
+        }
+        if let Some(adopted) = next.and_then(|next| self.owner_mcp_hosts.remove(next)) {
+            let tokens = self.tokens.clone();
+            adopted.update(cx, |host, cx| host.set_tokens(tokens, cx));
+            self.addon_hosts
+                .insert(addons::MCP_ADDON_ID.to_owned(), adopted);
+            self.attach_addon_preview(addons::MCP_ADDON_ID, cx);
+        }
+    }
+
+    #[cfg(all(test, feature = "panel-mcp"))]
+    pub(crate) fn mcp_scope_for_test(&self) -> &McpEditorScope {
+        &self.mcp_editor_scope
+    }
+
+    #[cfg(all(test, feature = "panel-mcp"))]
+    pub(crate) fn owner_mcp_host_for_test(&self, owner: &conn_state::PanelOwner) -> bool {
+        self.owner_mcp_hosts.contains_key(owner)
+    }
+
+    /// Saves or selects the server a legacy MCP action names in the MCP store, without
+    /// connecting, so the MCP add-on acts on it by id. A call wins over a server, as natively.
+    /// A call that names no server leaves the panel's live choice alone.
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn prepare_mcp_addon_action(
+        &mut self,
+        project_key: Option<&str>,
+        selection: conn_panel_mcp::AgentSelectionPolicy,
+        server: Option<conn_contract::AgentPanelMcpServer>,
+        call: Option<conn_contract::AgentPanelMcpCall>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<addons::McpAddonAction, String> {
+        let named = |name: Option<&String>| name.is_some_and(|name| !name.trim().is_empty());
+        if let Some(call) = call.as_ref().filter(|call| !named(call.server.as_ref())) {
+            conn_panel_mcp::verify_store_readable()?;
+            return Ok(addons::McpAddonAction::Call {
+                server_id: None,
+                call: call.clone(),
+            });
+        }
+        let _ = window;
+        let resolved_key = project_key
+            .map(str::to_owned)
+            .or_else(|| self.mcp_project_key.clone())
+            .ok_or_else(|| "MCP panel has no active environment owner.".to_owned())?;
+        let outcome = match (call, server) {
+            (Some(call), _) => conn_panel_mcp::prepare_agent_call_server_on_disk(
+                &resolved_key,
+                selection,
+                call.server.as_deref(),
+            )
+            .map(|server_id| addons::McpAddonAction::Call {
+                server_id: Some(server_id),
+                call,
+            }),
+            (None, Some(spec)) => {
+                conn_panel_mcp::prepare_agent_server_on_disk(&resolved_key, selection, spec)
+                    .map(|server_id| addons::McpAddonAction::Connect { server_id })
+            }
+            (None, None) => Err("Missing MCP server or call.".to_owned()),
+        };
+        if outcome.is_ok()
+            && let Some(mcp) = self.mcp.clone()
+        {
+            mcp.update(cx, |panel, cx| panel.reload_store_from_disk(cx));
+        }
+        outcome
     }
 
     /// Mounts the Database panel on first use with the latest theme tokens, owner, linked
@@ -1579,8 +1860,11 @@ impl RightPanel {
         }
         let tokens = self.tokens.clone();
         let mcp = cx.new(|cx| McpPanel::new(tokens, window, cx));
-        let project = self.project_id.clone();
-        let root = self.workspace_root.clone();
+        let project = self.mcp_project_key.clone();
+        let root = self
+            .workspace_root
+            .clone()
+            .filter(|_| self.linked_environment.is_none() && project.is_some());
         mcp.update(cx, |p, cx| p.set_project(project, root, cx));
         self.mcp = Some(mcp.clone());
         mcp
@@ -1819,12 +2103,16 @@ impl RightPanel {
     /// The shown thread's panel owner, for what waits per thread (the Database query). Set it
     /// before [`Self::set_context`], so a waiting query never lands in another project.
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
+        #[cfg(feature = "panel-mcp")]
+        self.adopt_owner_mcp_host(owner.as_ref(), cx);
         self.owner = owner;
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
             database.update(cx, |p, _| p.set_owner(self.owner.clone()));
         }
-        self.sync_web_panel_contexts(cx);
+        // Web panel contexts are published by `set_context` immediately after `set_owner` +
+        // `set_linked_environment`, so a restored MCP page never sees the previous thread's
+        // project/workspace_root before its own tuple is in place.
     }
 
     /// The shown thread's linked environment (`None`: the primary), before its project is set,
@@ -1843,14 +2131,44 @@ impl RightPanel {
         let _ = (environment, cx);
     }
 
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn set_mcp_editor_scope(&mut self, scope: web_bridge::McpEditorScope) -> bool {
+        let newly_bound_general =
+            self.mcp_editor_scope == McpEditorScope::Unresolved && scope == McpEditorScope::General;
+        let key = match &scope {
+            web_bridge::McpEditorScope::Project(key) => Some(key.clone()),
+            web_bridge::McpEditorScope::General | web_bridge::McpEditorScope::Unresolved => None,
+        };
+        self.mcp_editor_scope = scope;
+        if self.mcp_project_key != key {
+            self.mcp_project_key = key;
+            self.mcp_legacy_confirm = None;
+            self.mcp_legacy_error = None;
+        }
+        newly_bound_general
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn refresh_shown_mcp_servers(&self, cx: &Context<'_, Self>) {
+        if let Some(host) = self.addon_hosts.get(addons::MCP_ADDON_ID) {
+            host.read(cx).refresh_mcp_servers(cx);
+        }
+    }
+
     /// A deleted thread's waiting Database query goes with it.
     pub fn forget_owner(&mut self, owner: &conn_state::PanelOwner, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
             database.update(cx, |panel, _| panel.forget_owner(owner));
         }
+        #[cfg(feature = "panel-mcp")]
+        {
+            self.owner_mcp_hosts.remove(owner);
+        }
+        #[cfg(not(any(feature = "panel-database", feature = "panel-mcp")))]
+        let _ = owner;
         #[cfg(not(feature = "panel-database"))]
-        let _ = (owner, cx);
+        let _ = cx;
     }
 
     /// The address browser tab `id` shows or will load, for saving the thread's layout.
@@ -2104,12 +2422,6 @@ impl RightPanel {
         }
     }
 
-    /// Records whether the current thread or draft belongs to a confirmed General (scratch)
-    /// project, as classified by the app owner.
-    pub fn set_confirmed_general(&mut self, confirmed_general: bool) {
-        self.confirmed_general = confirmed_general;
-    }
-
     /// Updates the active project, workspace root, and thread context.
     pub fn set_context(
         &mut self,
@@ -2126,6 +2438,14 @@ impl RightPanel {
                 api.update(cx, |p, cx| p.set_project(key.clone(), cx));
             }
             for_each_project_panel(self, key, workspace_root.clone(), cx);
+        }
+        #[cfg(feature = "panel-mcp")]
+        if let Some(mcp) = &self.mcp {
+            let key = self.mcp_project_key.clone();
+            let root = workspace_root
+                .clone()
+                .filter(|_| self.linked_environment.is_none() && key.is_some());
+            mcp.update(cx, |p, cx| p.set_project(key, root, cx));
         }
         self.project_id = project_id;
         if self.workspace_root != workspace_root {
@@ -2716,14 +3036,179 @@ impl Render for RightPanel {
             .child(body);
 
         if !self.chrome {
-            return v_flex().size_full().child(wrapped_body);
+            return v_flex()
+                .size_full()
+                .children(self.render_mcp_legacy_recovery_banner(cx))
+                .child(wrapped_body);
         }
         v_flex()
             .size_full()
             .bg(card_bg)
             .child(self.render_tabs(cx))
             .child(div().w_full().h(px(1.0)).bg(divider))
+            .children(self.render_mcp_legacy_recovery_banner(cx))
             .child(wrapped_body)
+    }
+}
+
+impl RightPanel {
+    /// Renders a trusted local-only recovery banner above the MCP surface (both packaged
+    /// `mcp-addon` and native `McpPanel`) when unassigned legacy raw-key servers exist for the
+    /// shown project. Shows only a neutral count and destination; never reachable by agents.
+    fn render_mcp_legacy_recovery_banner(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        #[cfg(not(feature = "panel-mcp"))]
+        {
+            let _ = cx;
+            None
+        }
+        #[cfg(feature = "panel-mcp")]
+        {
+            let is_mcp_surface = self.tab == RightPanelTab::Mcp
+                || (matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID)
+                    && matches!(
+                        addons::current_mcp_addon_route(&self.addons),
+                        addons::McpAddonRoute::Official(_)
+                    ));
+            if !is_mcp_surface {
+                return None;
+            }
+            let owner = self.owner.clone()?;
+            let raw_pid = self.project_id.clone()?;
+            let scoped_key = self.mcp_project_key.clone()?;
+            let count = conn_panel_mcp::unclaimed_legacy_server_count(
+                &owner.environment,
+                &raw_pid,
+                &scoped_key,
+            )?;
+            let target = (owner.clone(), raw_pid.clone(), scoped_key.clone());
+            let confirming = self.mcp_legacy_confirm.as_ref() == Some(&target);
+            let label = format!(
+                "{count} legacy saved MCP server{} found for {raw_pid} — assign to {}?",
+                if count == 1 { "" } else { "s" },
+                owner.environment
+            );
+            let bg = to_hsla(self.tokens.shell_card);
+            let border = to_hsla(self.tokens.shell_divider);
+            let fg = to_hsla(self.tokens.foreground);
+            let muted = to_hsla(self.tokens.muted_foreground);
+
+            let mut actions = h_flex().items_center().gap_2();
+            if confirming {
+                let target_confirm = target.clone();
+                actions = actions
+                    .child(
+                        div()
+                            .id("mcp-legacy-confirm")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(fg)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let (expected_owner, expected_raw, expected_scoped) =
+                                    target_confirm.clone();
+                                if this.owner.as_ref() != Some(&expected_owner)
+                                    || this.project_id.as_deref() != Some(expected_raw.as_str())
+                                    || this.mcp_project_key.as_deref()
+                                        != Some(expected_scoped.as_str())
+                                {
+                                    this.mcp_legacy_confirm = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                match conn_panel_mcp::assign_legacy_project_on_disk(
+                                    &expected_owner.environment,
+                                    &expected_raw,
+                                    &expected_scoped,
+                                ) {
+                                    Ok(true) => {
+                                        this.mcp_legacy_confirm = None;
+                                        this.mcp_legacy_error = None;
+                                        if let Some(mcp) = this.mcp.clone() {
+                                            mcp.update(cx, |panel, cx| {
+                                                panel.reload_store_from_disk(cx);
+                                            });
+                                        }
+                                        if let Some(host) =
+                                            this.addon_hosts.get(addons::MCP_ADDON_ID).cloned()
+                                        {
+                                            host.update(cx, |panel, cx| {
+                                                panel.refresh_mcp_servers(cx);
+                                            });
+                                        }
+                                        this.sync_web_panel_contexts(cx);
+                                    }
+                                    Ok(false) => {
+                                        this.mcp_legacy_confirm = None;
+                                    }
+                                    Err(err) => {
+                                        this.mcp_legacy_confirm = None;
+                                        this.mcp_legacy_error = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Confirm assign"),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-legacy-cancel")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mcp_legacy_confirm = None;
+                                this.mcp_legacy_error = None;
+                                cx.notify();
+                            }))
+                            .child("Cancel"),
+                    );
+            } else {
+                let target_start = target;
+                actions = actions.child(
+                    div()
+                        .id("mcp-legacy-assign")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(fg)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.mcp_legacy_confirm = Some(target_start.clone());
+                            this.mcp_legacy_error = None;
+                            cx.notify();
+                        }))
+                        .child("Assign to this environment"),
+                );
+            }
+
+            let mut banner = v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .bg(bg)
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().text_color(fg).child(label))
+                        .child(actions),
+                );
+            if let Some(err) = &self.mcp_legacy_error {
+                banner = banner.child(div().text_xs().text_color(muted).child(err.clone()));
+            }
+            Some(banner.into_any_element())
+        }
     }
 }
 
@@ -2801,12 +3286,6 @@ fn for_each_project_panel(
     #[cfg(feature = "panel-database")]
     if let Some(database) = &panel.database {
         database.update(cx, |p, cx| {
-            p.set_project(project_key.clone(), workspace_root.clone(), cx);
-        });
-    }
-    #[cfg(feature = "panel-mcp")]
-    if let Some(mcp) = &panel.mcp {
-        mcp.update(cx, |p, cx| {
             p.set_project(project_key.clone(), workspace_root.clone(), cx);
         });
     }

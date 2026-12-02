@@ -108,6 +108,21 @@ struct BridgeState {
     requests: Option<RequestsAccess>,
 }
 
+/// Authoritative MCP storage scope for the shown thread, distinguishing an explicit
+/// authenticated General owner from an owner-qualified project and from unresolved ownership.
+#[cfg(feature = "panel-mcp")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum McpEditorScope {
+    /// Ownership or environment confirmation is not yet established; editor binding is cleared.
+    #[default]
+    Unresolved,
+    /// Explicitly authenticated General (scratch) owner; binds the native `"default"` bucket with
+    /// no workspace root.
+    General,
+    /// Explicitly authenticated user or linked project; binds its `<env>:<project_id>` bucket.
+    Project(String),
+}
+
 /// Loopback HTTP bridge bound to `127.0.0.1:0`. Dropping it signals clean shutdown.
 pub(crate) struct WebBridge {
     #[cfg(feature = "panel-api")]
@@ -216,70 +231,6 @@ impl WebBridge {
         })
     }
 
-    #[cfg(feature = "panel-mcp")]
-    pub(crate) fn set_mcp_context(
-        &self,
-        context: &super::web_panel::WebPanelContext,
-        linked: bool,
-        owner_environment: Option<&str>,
-        confirmed_general: bool,
-    ) {
-        let Some(mcp) = &self.mcp else {
-            return;
-        };
-        let Some(env) = owner_environment.map(str::trim).filter(|s| !s.is_empty()) else {
-            // Unresolved ownership must never fall back to app-wide `default`.
-            mcp.clear_config_context();
-            return;
-        };
-        let raw_project = context
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let qualified_project: Option<String> = if confirmed_general {
-            // Confirmed General (primary or linked) maps to app-wide `default`, even when the
-            // shell carries a nonempty scratch project ID.
-            None
-        } else {
-            match (linked, raw_project) {
-                // Unresolved selected thread (before shell lookup confirms its project).
-                (_, None) => {
-                    mcp.clear_config_context();
-                    return;
-                }
-                // Linked project: accept already-qualified `<env>:<id>` or qualify a raw project ID.
-                (true, Some(key)) => {
-                    if key
-                        .strip_prefix(env)
-                        .is_some_and(|rest| rest.starts_with(':'))
-                    {
-                        Some(key.to_owned())
-                    } else {
-                        Some(format!("{env}:{key}"))
-                    }
-                }
-                // Primary owned project.
-                (false, Some(key)) => Some(key.to_owned()),
-            }
-        };
-        // Only a primary owned project gets a local workspace import root; confirmed General and
-        // linked threads never bind one.
-        let root = context
-            .workspace_root
-            .as_deref()
-            .filter(|_| !linked && qualified_project.is_some())
-            .map(Path::new);
-        mcp.set_config_context(&context.owner_key, qualified_project.as_deref(), root);
-    }
-
-    #[cfg(feature = "panel-mcp")]
-    pub(crate) fn set_mcp_editor_visible(&self, visible: bool) {
-        if let Some(mcp) = &self.mcp {
-            mcp.set_config_visible(visible);
-        }
-    }
-
     /// Points `/api/requests` at `project_id`'s saved requests; `None` (projectless) has none.
     pub(crate) fn set_requests_scope(&self, project_id: Option<&str>) {
         let Some(scope) = &self.requests_scope else {
@@ -291,6 +242,52 @@ impl WebBridge {
             scope.held.insert(project.to_owned());
         }
         scope.current = project.map(str::to_owned);
+    }
+
+    /// Authoritative MCP editor scope for the shown thread, distinguishing an explicit
+    /// authenticated General owner from an owner-qualified project and from unresolved ownership.
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn set_mcp_context(
+        &self,
+        context: &super::web_panel::WebPanelContext,
+        scope: &McpEditorScope,
+        linked: bool,
+        owner_environment: Option<&str>,
+    ) {
+        if let Some(mcp) = &self.mcp {
+            match scope {
+                McpEditorScope::Unresolved => {
+                    mcp.clear_config_context();
+                }
+                McpEditorScope::General => {
+                    mcp.set_config_context(&context.owner_key, None, None);
+                }
+                McpEditorScope::Project(key) => {
+                    if linked
+                        && !owner_environment.is_some_and(|env| {
+                            key.strip_prefix(env)
+                                .is_some_and(|rest| rest.starts_with(':'))
+                        })
+                    {
+                        mcp.clear_config_context();
+                        return;
+                    }
+                    let root = context
+                        .workspace_root
+                        .as_deref()
+                        .filter(|_| !linked)
+                        .map(Path::new);
+                    mcp.set_config_context(&context.owner_key, Some(key.as_str()), root);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    pub(crate) fn set_mcp_editor_visible(&self, visible: bool) {
+        if let Some(mcp) = &self.mcp {
+            mcp.set_config_visible(visible);
+        }
     }
 
     /// Base URL of this bridge (`http://127.0.0.1:<port>`).
@@ -1394,13 +1391,42 @@ mod tests {
             let config = |owner: &str, project: &str| json!({"action":"serverConfig","ownerKey":owner,"projectKey":project});
             let local = post(&state, config("local:A","p")).await.1;
             let source_id = local["result"]["imports"][0]["id"].as_str().expect("local import");
-            host.set_mcp_context(&context, true, Some("linked"), false);
-            let linked = post(&state, config("linked:B","linked:p")).await.1;
+            host.set_mcp_context(
+                &context,
+                &McpEditorScope::Project("linked:p".into()),
+                true,
+                Some("linked"),
+            );
+            let linked = post(&state, config("linked:B", "linked:p")).await.1;
             assert_eq!(linked["result"]["imports"], json!([]));
             let import = json!({"action":"configureServer","ownerKey":"linked:B","projectKey":"linked:p","change":{"op":"import","serverId":source_id}});
             assert!(post(&state, import).await.1["error"].is_string());
-            host.set_mcp_context(&context, true, Some("unrelated"), false);
-            assert!(post(&state, config("linked:B","linked:p")).await.1["error"].is_string());
+            host.set_mcp_context(
+                &context,
+                &McpEditorScope::Project("linked:p".into()),
+                true,
+                Some("unrelated"),
+            );
+            assert!(post(&state, config("linked:B", "linked:p")).await.1["error"].is_string());
+            // Confirmed linked General binds the native "default" bucket with no workspace root.
+            let linked_general = crate::panels::web_panel::WebPanelContext {
+                owner_key: "linked:G".into(),
+                thread_id: Some("G".into()),
+                project_id: None,
+                workspace_root: None,
+            };
+            host.set_mcp_context(&linked_general, &McpEditorScope::General, true, Some("linked"));
+            let gen_cfg = post(&state, config("linked:G", "default")).await.1;
+            assert_eq!(gen_cfg["result"]["imports"], json!([]));
+            // Unresolved primary ownership clears editor binding and refuses "default".
+            let unresolved = crate::panels::web_panel::WebPanelContext {
+                owner_key: "local:U".into(),
+                thread_id: Some("U".into()),
+                project_id: None,
+                workspace_root: None,
+            };
+            host.set_mcp_context(&unresolved, &McpEditorScope::Unresolved, false, None);
+            assert!(post(&state, config("local:U", "default")).await.1["error"].is_string());
             assert!(
                 post(&state, change).await.1["error"].is_string(),
                 "old owner denied"

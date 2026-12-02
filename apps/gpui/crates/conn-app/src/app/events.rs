@@ -59,10 +59,15 @@ impl ConnApp {
         } else {
             shell_thread.map(|t| t.title.clone())
         };
+        let linked_environment = self.context_environment();
+        let owner_shell = linked_environment
+            .as_deref()
+            .and_then(|env| self.linked.shell_for_cache(env))
+            .unwrap_or(&self.shell);
         let root = shell_thread
             .and_then(|t| {
                 t.worktree_path.clone().or_else(|| {
-                    self.shell
+                    owner_shell
                         .project_for_thread(&t.id, &t.project_id)
                         .map(|p| p.workspace_root.clone())
                 })
@@ -70,7 +75,7 @@ impl ConnApp {
             .or_else(|| {
                 self.draft
                     .as_ref()
-                    .and_then(|d| self.shell.project(&d.project_id))
+                    .and_then(|d| owner_shell.project(&d.project_id))
                     .map(|p| p.workspace_root.clone())
             });
         let perf_open = if self.perf_open_pending_chat {
@@ -99,7 +104,32 @@ impl ConnApp {
         let panel_root = root.clone();
         let environment_id = self.environment_id();
         let panel_owner = self.thread_panels.owner().cloned();
-        let linked_environment = self.context_environment();
+        #[cfg(feature = "panel-mcp")]
+        let mcp_editor_scope = {
+            let owner_env = linked_environment.as_deref().or_else(|| {
+                self.primary_confirmed
+                    .then(|| panel_owner.as_ref().map(|owner| owner.environment.as_str()))
+                    .flatten()
+            });
+            let confirmed_general = project_id.as_deref().is_some_and(|pid| {
+                pid.trim().is_empty()
+                    || self.is_scratch_project_in_environment(
+                        linked_environment.as_deref(),
+                        pid,
+                        panel_root.as_deref(),
+                    )
+            });
+            match owner_env {
+                None => crate::panels::McpEditorScope::Unresolved,
+                Some(_) if confirmed_general => crate::panels::McpEditorScope::General,
+                Some(env) => match project_id.as_deref() {
+                    Some(pid) => crate::panels::McpEditorScope::Project(
+                        Self::mcp_storage_project_key(env, pid),
+                    ),
+                    None => crate::panels::McpEditorScope::Unresolved,
+                },
+            }
+        };
         let terminal_thread = thread_id
             .clone()
             .or_else(|| self.draft.as_ref().map(|draft| draft.draft_id.clone()));
@@ -112,14 +142,6 @@ impl ConnApp {
             None => self.connection.clone().map(Some),
         };
         let (history_key, history_hostname) = self.browser_history_context(project_id.as_deref());
-        let confirmed_general = project_id.as_deref().is_some_and(|pid| {
-            pid.trim().is_empty()
-                || self.is_scratch_project_in_environment(
-                    linked_environment.as_deref(),
-                    pid,
-                    panel_root.as_deref(),
-                )
-        });
         self.right_panel.update(cx, |panel, cx| {
             if let Some(connection) = files_connection {
                 panel.set_files_connection(connection, cx);
@@ -129,9 +151,14 @@ impl ConnApp {
             panel.set_browser_history_context(history_key, history_hostname, cx);
             panel.set_owner(panel_owner, cx);
             panel.set_linked_environment(linked_environment, cx);
-            panel.set_confirmed_general(confirmed_general);
+            #[cfg(feature = "panel-mcp")]
+            let newly_bound_general = panel.set_mcp_editor_scope(mcp_editor_scope);
             panel.set_context(project_id.clone(), panel_root, thread_id, shell_thread, cx);
             panel.show_surface(&surface, surface_visible, cx);
+            #[cfg(feature = "panel-mcp")]
+            if newly_bound_general {
+                panel.refresh_shown_mcp_servers(cx);
+            }
         });
         let (
             model_instance,
@@ -309,7 +336,23 @@ impl ConnApp {
 
     /// Applies one primary shell item to the merged shell. [`Self::settle_shell`] catches up.
     pub(super) fn apply_shell_item(&mut self, item: conn_state::ShellStreamItem) {
-        let change = self.shell.apply(item);
+        let touches_projects_or_colliding_thread = match &item {
+            conn_state::ShellStreamItem::Snapshot(_)
+            | conn_state::ShellStreamItem::ProjectUpdated(_)
+            | conn_state::ShellStreamItem::ProjectRemoved(_) => true,
+            conn_state::ShellStreamItem::ThreadUpdated(updated) => {
+                self.linked.is_linked_thread(&updated.thread.id)
+            }
+            _ => false,
+        };
+        let stripped = touches_projects_or_colliding_thread && !self.linked.is_empty();
+        if stripped {
+            self.linked.strip_from_shell(&mut self.shell);
+        }
+        let mut change = self.shell.apply(item);
+        if stripped {
+            change.projects_changed = true;
+        }
         match &mut self.pending_shell {
             Some(pending) => {
                 pending.projects_changed |= change.projects_changed;

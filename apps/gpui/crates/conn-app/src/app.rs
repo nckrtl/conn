@@ -1169,6 +1169,15 @@ fn agent_panel_tab(
     match panel {
         AgentPanelKind::Browser => RightPanelTab::Browser,
         AgentPanelKind::Database => RightPanelTab::Database,
+        #[cfg(feature = "panel-mcp")]
+        AgentPanelKind::Mcp
+            if matches!(
+                crate::panels::addons::current_mcp_addon_route(addons),
+                crate::panels::addons::McpAddonRoute::Official(_)
+            ) =>
+        {
+            RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned())
+        }
         AgentPanelKind::Mcp => RightPanelTab::Mcp,
         AgentPanelKind::Diff => RightPanelTab::Diff,
         AgentPanelKind::Files => RightPanelTab::Files,

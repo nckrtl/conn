@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::servers::{
-    AgentMcpCallResult, McpServerDraft, agent_tool_call_result, fields_from_schema,
-    form_from_arguments, mcp_server_label,
+    AgentMcpCallResult, AgentMcpServer, McpServerDraft, agent_server_draft, agent_tool_call_result,
+    fields_from_schema, form_from_arguments, mcp_server_label,
 };
 use super::types::{
     McpCapabilities, McpConnectResponse, McpEvent, McpEventKind, McpMethod, McpResponse,
@@ -146,6 +146,12 @@ impl McpProjectServers {
         self.servers.push(server);
     }
 
+    /// Adds or replaces the server with its id, leaving `selected_id` untouched.
+    pub fn upsert(&mut self, server: McpServerDraft) {
+        self.servers.retain(|candidate| candidate.id != server.id);
+        self.servers.push(server);
+    }
+
     /// Edits the server with `id`; its id stays.
     pub fn change(&mut self, id: &str, patch: impl FnOnce(&mut McpServerDraft)) {
         if let Some(server) = self.servers.iter_mut().find(|server| server.id == id) {
@@ -196,6 +202,101 @@ impl McpServerStore {
             .or_default()
     }
 
+    /// Saves an agent's server in the project (updating the one with its name, else its URL or
+    /// command) and selects it, without connecting. Returns the saved server.
+    pub fn prepare_agent_server(
+        &mut self,
+        project_key: &str,
+        request: &AgentMcpServer,
+    ) -> McpServerDraft {
+        let existing = self
+            .project(project_key)
+            .map_or(&[][..], |project| project.servers.as_slice());
+        let (draft, _) = agent_server_draft(existing, request);
+        self.project_mut(project_key).add(draft.clone());
+        draft
+    }
+
+    /// As [`Self::prepare_agent_server`], but leaves the project's `selected_id` untouched so a
+    /// background thread sharing the project does not change the visible thread's picker.
+    pub fn upsert_agent_server(
+        &mut self,
+        project_key: &str,
+        request: &AgentMcpServer,
+    ) -> McpServerDraft {
+        let existing = self
+            .project(project_key)
+            .map_or(&[][..], |project| project.servers.as_slice());
+        let (draft, _) = agent_server_draft(existing, request);
+        self.project_mut(project_key).upsert(draft.clone());
+        draft
+    }
+
+    /// Returns the number of saved servers in an unassigned legacy raw-key entry (`raw_key`)
+    /// when `scoped_key` does not yet hold any servers and `raw_key` is not marked for a different
+    /// environment. Never exposes URLs, headers, or env.
+    pub fn unclaimed_legacy_project(
+        &self,
+        env: &str,
+        raw_key: &str,
+        scoped_key: &str,
+    ) -> Option<usize> {
+        if raw_key == scoped_key {
+            return None;
+        }
+        if self
+            .by_project_key
+            .get(scoped_key)
+            .is_some_and(|existing| !existing.servers.is_empty())
+        {
+            return None;
+        }
+        let legacy = self.by_project_key.get(raw_key)?;
+        if legacy
+            .owner_environment
+            .as_deref()
+            .is_some_and(|marked| marked != env)
+        {
+            return None;
+        }
+        (!legacy.servers.is_empty()).then_some(legacy.servers.len())
+    }
+
+    /// Explicitly assigns (moves) an unassigned legacy raw-key entry (`raw_key`) to `scoped_key`
+    /// after local human confirmation, preserving exact server IDs, `selected_id`, headers, and
+    /// env. Refuses if `scoped_key` already holds saved servers, `raw_key` is marked for another
+    /// environment, or `raw_key` is absent.
+    pub fn assign_legacy_project(
+        &mut self,
+        env: &str,
+        raw_key: &str,
+        scoped_key: &str,
+    ) -> Result<bool, String> {
+        if raw_key == scoped_key {
+            return Ok(false);
+        }
+        if self
+            .by_project_key
+            .get(scoped_key)
+            .is_some_and(|existing| !existing.servers.is_empty())
+        {
+            return Err("This environment already has saved MCP servers for this project.".into());
+        }
+        if self
+            .by_project_key
+            .get(raw_key)
+            .and_then(|entry| entry.owner_environment.as_deref())
+            .is_some_and(|marked| marked != env)
+        {
+            return Err("These legacy MCP servers belong to a different environment.".into());
+        }
+        let Some(entry) = self.by_project_key.remove(raw_key) else {
+            return Ok(false);
+        };
+        self.by_project_key.insert(scoped_key.to_owned(), entry);
+        Ok(true)
+    }
+
     /// Changes after a committed in-process edit, so mounted native editors can reload.
     pub fn file_revision() -> u64 {
         STORE_REVISION.load(Ordering::Acquire)
@@ -217,6 +318,27 @@ impl McpServerStore {
         Ok((store, value))
     }
 
+    /// Atomically moves a pre-existing native raw-key entry (`raw_key`) to its permanent
+    /// environment-scoped key (`scoped_key`) ONLY when `raw_key` carries durable ownership
+    /// evidence matching `env` (`owner_environment == Some(env)`) and `scoped_key` does not yet
+    /// exist. Unproven raw entries (`owner_environment: None`) are never reassigned.
+    pub fn claim_legacy_project(&mut self, env: &str, raw_key: &str, scoped_key: &str) -> bool {
+        if raw_key == scoped_key || self.by_project_key.contains_key(scoped_key) {
+            return false;
+        }
+        let owned_by_env = self
+            .by_project_key
+            .get(raw_key)
+            .is_some_and(|entry| entry.owner_environment.as_deref() == Some(env));
+        if !owned_by_env {
+            return false;
+        }
+        let Some(entry) = self.by_project_key.remove(raw_key) else {
+            return false;
+        };
+        self.by_project_key.insert(scoped_key.to_owned(), entry);
+        true
+    }
     /// Reads the store from `path`. Only a genuinely absent file (`NotFound`) returns an empty
     /// store; unreadable files (e.g. mode `0200`), malformed JSON, and dangling or unreadable
     /// symlinks return an error so a caller never overwrites existing projects with an empty store.
@@ -854,6 +976,224 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_save_keeps_every_projects_saved_servers() {
+        use crate::servers::{McpPairs, McpRow};
+        let dir = std::env::temp_dir().join(format!(
+            "conn-mcp-store-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("mcp.json");
+        let mut store = McpServerStore::default();
+        let mut laravel = draft("a1", "Laravel");
+        laravel.url = "https://a.test/mcp".into();
+        laravel.headers = vec![McpRow::new("Authorization", "Bearer a")];
+        store.project_mut("project-a").add(laravel);
+        let mut artisan = draft("b1", "Artisan");
+        artisan.env = vec![McpRow::new("APP_KEY", "base64:b")];
+        store.project_mut("project-b").add(artisan);
+        store.project_mut("project-b").add(draft("b2", "Other"));
+        store.project_mut("project-b").select("b1");
+        store.write_to_file(&path).expect("first save");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        }
+        let original = std::fs::read(&path).expect("saved");
+        assert!(original.len() > 64);
+        // Writes 64 bytes of the new store, then fails: a full disk or a killed write.
+        let torn = |file: &mut std::fs::File, json: &[u8]| -> io::Result<()> {
+            file.write_all(&json[..64])?;
+            Err(io::Error::other("disk full"))
+        };
+        let unchanged = |store: &McpServerStore| {
+            assert_eq!(
+                std::fs::read(&path).expect("file"),
+                original,
+                "old bytes kept"
+            );
+            let reopened: McpServerStore =
+                serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("parses");
+            assert_eq!(&reopened, store, "a restart reads every project back");
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .expect("dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .filter(|name| name != "mcp.json")
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no temporary file left: {leftovers:?}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+                assert_eq!(mode & 0o777, 0o640, "permissions kept");
+            }
+        };
+        let before = store.clone();
+
+        // mcp_connect: an upsert in project A.
+        let connect = store.commit_to_file_with(
+            &path,
+            "project-a",
+            |store, key| {
+                Ok(store
+                    .prepare_agent_server(
+                        key,
+                        &AgentMcpServer {
+                            name: Some("New".into()),
+                            url: Some("https://new.test/mcp".into()),
+                            headers: Some(McpPairs(vec![("X-Key".into(), "k".into())])),
+                            ..AgentMcpServer::default()
+                        },
+                    )
+                    .id)
+            },
+            torn,
+        );
+        assert!(connect.is_err_and(|e| e.contains("could not save servers: disk full")));
+        assert_eq!(store, before, "in memory too");
+        unchanged(&before);
+
+        // mcp_call naming a server: selects it in project B.
+        let call = store.commit_to_file_with(
+            &path,
+            "project-b",
+            |store, key| {
+                let id = agent_call_server(store.project(key), Some("Other"))?
+                    .id
+                    .clone();
+                store.project_mut(key).select(&id);
+                Ok(id)
+            },
+            torn,
+        );
+        assert!(call.is_err());
+        assert_eq!(store, before);
+        unchanged(&before);
+
+        // An ordinary save replaces the file whole and keeps its permissions.
+        let id = store
+            .commit_to_file(&path, "project-b", |store, key| {
+                let id = agent_call_server(store.project(key), Some("Other"))?
+                    .id
+                    .clone();
+                store.project_mut(key).select(&id);
+                Ok(id)
+            })
+            .expect("saved");
+        assert_eq!(id, "b2");
+        let reopened: McpServerStore =
+            serde_json::from_slice(&std::fs::read(&path).expect("file")).expect("parses");
+        assert_eq!(reopened, store);
+        assert_eq!(reopened.project("project-a"), before.project("project-a"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_servers_are_saved_and_selected_without_losing_rows() {
+        use crate::servers::{McpPairs, McpTransport};
+        let pairs = |items: &[(&str, &str)]| {
+            McpPairs(
+                items
+                    .iter()
+                    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                    .collect(),
+            )
+        };
+        let rows = |server: &McpServerDraft| {
+            (
+                server
+                    .headers
+                    .iter()
+                    .map(|r| (r.name.clone(), r.value.clone()))
+                    .collect::<Vec<_>>(),
+                server
+                    .env
+                    .iter()
+                    .map(|r| (r.name.clone(), r.value.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut store = McpServerStore::default();
+        store.project_mut("p").add(draft("other", "Other"));
+
+        let http = store.prepare_agent_server(
+            "p",
+            &AgentMcpServer {
+                name: Some("Laravel".into()),
+                url: Some("https://app.test/mcp".into()),
+                headers: Some(pairs(&[("Authorization", "Bearer s3cret")])),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_eq!(http.transport, McpTransport::Http);
+        assert_eq!(store.project("p").and_then(|p| p.selected()), Some(&http));
+        assert_eq!(
+            rows(&http).0,
+            vec![("Authorization".to_owned(), "Bearer s3cret".to_owned())]
+        );
+
+        // Same name: the saved server's id stays; URL and transport update; headers given
+        // earlier survive when a later request omits them.
+        let sse = store.prepare_agent_server(
+            "p",
+            &AgentMcpServer {
+                name: Some("laravel".into()),
+                url: Some("https://app.test/sse".into()),
+                transport: Some(McpTransport::Sse),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_eq!(sse.id, http.id, "upserted, not duplicated");
+        assert_eq!(
+            (sse.transport, sse.url.as_str()),
+            (McpTransport::Sse, "https://app.test/sse")
+        );
+        assert_eq!(rows(&sse).0, rows(&http).0, "headers kept");
+
+        // Stdio by command, with env; then the same command renamed keeps its env.
+        let stdio = store.prepare_agent_server(
+            "p",
+            &AgentMcpServer {
+                command: Some("php artisan mcp:start".into()),
+                env: Some(pairs(&[("APP_KEY", "base64:k")])),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_eq!(stdio.transport, McpTransport::Stdio);
+        let renamed = store.prepare_agent_server(
+            "p",
+            &AgentMcpServer {
+                command: Some("php artisan mcp:start".into()),
+                name: Some("Artisan".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_eq!(renamed.id, stdio.id);
+        assert_eq!(renamed.name, "Artisan");
+        assert_eq!(
+            rows(&renamed).1,
+            vec![("APP_KEY".to_owned(), "base64:k".to_owned())]
+        );
+
+        let project = store.project("p").expect("project");
+        assert_eq!(project.servers.len(), 3, "other, laravel, artisan");
+        assert_eq!(project.selected_id.as_deref(), Some(stdio.id.as_str()));
+        assert!(store.project("q").is_none(), "other projects untouched");
+    }
+
+    #[test]
     fn log_names_responses_by_their_request() {
         let mut session = McpSession::default();
         session.begin_connect();
@@ -994,5 +1334,500 @@ mod tests {
         let summary = agent_connect_result(server, &session);
         assert_eq!(summary.tools[0].name, "echo", "summary");
         assert_eq!(summary.server, "App", "label");
+    }
+
+    #[test]
+    fn upsert_agent_server_preserves_selected_server() {
+        let mut store = McpServerStore::default();
+        let visible = store.prepare_agent_server(
+            "proj-shared",
+            &AgentMcpServer {
+                name: Some("Visible".into()),
+                url: Some("https://visible.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        let bg = store.upsert_agent_server(
+            "proj-shared",
+            &AgentMcpServer {
+                name: Some("Background".into()),
+                url: Some("https://bg.test/mcp".into()),
+                headers: Some(crate::servers::McpPairs(vec![(
+                    "Authorization".into(),
+                    "Bearer bg-secret".into(),
+                )])),
+                ..AgentMcpServer::default()
+            },
+        );
+        let project = store.project("proj-shared").expect("shared project");
+        assert_eq!(
+            project.selected_id.as_deref(),
+            Some(visible.id.as_str()),
+            "visible thread's selected server must stay unchanged"
+        );
+        let saved_bg = project
+            .servers
+            .iter()
+            .find(|s| s.id == bg.id)
+            .expect("background server saved");
+        assert_eq!(saved_bg.name, "Background");
+        assert_eq!(saved_bg.headers[0].name, "Authorization");
+        assert_eq!(saved_bg.headers[0].value, "Bearer bg-secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_read_only_store_file_and_preserves_bytes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "conn-mcp-ro-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("mcp.json");
+
+        let mut store = McpServerStore::default();
+        let initial = store.prepare_agent_server(
+            "proj-a",
+            &AgentMcpServer {
+                name: Some("Docs".into()),
+                url: Some("https://docs.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        store.write_to_file(&path).expect("initial write");
+        let before_bytes = std::fs::read(&path).expect("read before");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+
+        // Connect/upsert fails and rolls back in-memory state.
+        let err = store
+            .commit_to_file(&path, "proj-a", |s, key| {
+                Ok(s.prepare_agent_server(
+                    key,
+                    &AgentMcpServer {
+                        name: Some("Other".into()),
+                        url: Some("https://other.test/mcp".into()),
+                        ..AgentMcpServer::default()
+                    },
+                )
+                .id)
+            })
+            .expect_err("read-only store must refuse upsert");
+        assert!(err.contains("could not save servers"), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read after"), before_bytes);
+        assert_eq!(
+            store.project("proj-a").expect("proj").servers.len(),
+            1,
+            "in-memory store rolled back"
+        );
+
+        // Named selection also fails without modifying the read-only file.
+        let err = store
+            .commit_to_file(&path, "proj-a", |s, key| {
+                s.project_mut(key).select(&initial.id);
+                Ok(())
+            })
+            .expect_err("read-only store must refuse selection write");
+        assert!(err.contains("could not save servers"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read after select"),
+            before_bytes
+        );
+
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_preserves_writable_symlink_and_refuses_dangling_or_readonly_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!(
+            "conn-mcp-symlink-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("real-mcp.json");
+        let link = dir.join("mcp.json");
+
+        let mut store = McpServerStore::default();
+        store.prepare_agent_server(
+            "proj-a",
+            &AgentMcpServer {
+                name: Some("Initial".into()),
+                url: Some("https://initial.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        store.write_to_file(&target).expect("initial target");
+        symlink(&target, &link).expect("symlink");
+
+        // Writable symlink updates target atomically and preserves symlink.
+        store
+            .commit_to_file(&link, "proj-a", |s, key| {
+                Ok(s.prepare_agent_server(
+                    key,
+                    &AgentMcpServer {
+                        name: Some("Updated".into()),
+                        url: Some("https://updated.test/mcp".into()),
+                        ..AgentMcpServer::default()
+                    },
+                )
+                .id)
+            })
+            .expect("writable symlink save");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "mcp.json must remain a symlink"
+        );
+        let target_text = std::fs::read_to_string(&target).expect("read target");
+        assert!(target_text.contains("https://updated.test/mcp"));
+
+        // Read-only symlink target fails without replacing symlink or modifying target.
+        let before_ro = std::fs::read(&target).expect("before ro");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+        let _ = store
+            .commit_to_file(&link, "proj-a", |s, key| {
+                Ok(s.prepare_agent_server(
+                    key,
+                    &AgentMcpServer {
+                        name: Some("Blocked".into()),
+                        url: Some("https://blocked.test/mcp".into()),
+                        ..AgentMcpServer::default()
+                    },
+                )
+                .id)
+            })
+            .expect_err("read-only symlink target must fail");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("lstat ro")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).expect("after ro"), before_ro);
+
+        // Dangling symlink fails without removing symlink.
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("missing.json"), &dangling).expect("dangling symlink");
+        let _ = store
+            .commit_to_file(&dangling, "proj-a", |s, key| {
+                Ok(s.prepare_agent_server(
+                    key,
+                    &AgentMcpServer {
+                        name: Some("Dangling".into()),
+                        url: Some("https://dangling.test/mcp".into()),
+                        ..AgentMcpServer::default()
+                    },
+                )
+                .id)
+            })
+            .expect_err("dangling symlink must fail");
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .expect("lstat dangling")
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_file_refuses_unreadable_malformed_or_dangling_and_preserves_bytes() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!(
+            "conn-mcp-load-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Absent file returns an empty store.
+        let missing = dir.join("absent.json");
+        assert_eq!(
+            McpServerStore::load_from_file(&missing).expect("absent"),
+            McpServerStore::default()
+        );
+
+        // Write-only (0200) file fails without modifying bytes.
+        let wo = dir.join("write-only.json");
+        std::fs::write(&wo, b"{\"byProjectKey\":{}}").expect("write wo");
+        std::fs::set_permissions(&wo, std::fs::Permissions::from_mode(0o200)).expect("chmod 0200");
+        let err = McpServerStore::load_from_file(&wo).expect_err("0200 must fail");
+        assert!(err.contains("could not read servers"), "{err}");
+        std::fs::set_permissions(&wo, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert_eq!(
+            std::fs::read(&wo).expect("read wo"),
+            b"{\"byProjectKey\":{}}"
+        );
+
+        // Malformed JSON fails without modifying bytes.
+        let bad = dir.join("malformed.json");
+        std::fs::write(&bad, b"{not json").expect("write bad");
+        let err = McpServerStore::load_from_file(&bad).expect_err("malformed must fail");
+        assert!(err.contains("could not read servers"), "{err}");
+        assert_eq!(std::fs::read(&bad).expect("read bad"), b"{not json");
+
+        // Symlink to malformed JSON fails and preserves symlink + target.
+        let bad_link = dir.join("bad-link.json");
+        symlink(&bad, &bad_link).expect("symlink bad");
+        let err = McpServerStore::load_from_file(&bad_link).expect_err("bad symlink must fail");
+        assert!(err.contains("could not read servers"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&bad_link)
+                .expect("lstat")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&bad).expect("read bad after"), b"{not json");
+
+        // Dangling symlink fails.
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("nowhere.json"), &dangling).expect("dangling");
+        let err = McpServerStore::load_from_file(&dangling).expect_err("dangling must fail");
+        assert!(err.contains("could not read servers"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_legacy_project_moves_unambiguous_linked_row_and_prevents_ownership_transfer() {
+        let mut store = McpServerStore::default();
+        // 0. An unproven raw entry (e.g. primary's row when primary is absent) is NEVER claimed.
+        let primary_row = store.prepare_agent_server(
+            "proj-primary",
+            &AgentMcpServer {
+                name: Some("PrimaryDocs".into()),
+                url: Some("https://primary-only.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert!(
+            !store.claim_legacy_project("env-a", "proj-primary", "env-a:proj-primary"),
+            "unproven raw entry must never be claimed by a linked environment"
+        );
+        assert_eq!(
+            store
+                .project("proj-primary")
+                .expect("primary preserved")
+                .selected_id
+                .as_deref(),
+            Some(primary_row.id.as_str())
+        );
+
+        // 1. Linked A originally saved under raw `proj-1` with durable `owner_environment`.
+        let a_row = store.prepare_agent_server(
+            "proj-1",
+            &AgentMcpServer {
+                name: Some("Docs".into()),
+                url: Some("https://a.test/mcp".into()),
+                headers: Some(crate::servers::McpPairs(vec![(
+                    "Authorization".into(),
+                    "Bearer a-secret".into(),
+                )])),
+                ..AgentMcpServer::default()
+            },
+        );
+        store.project_mut("proj-1").owner_environment = Some("env-a".to_owned());
+        // Another linked env cannot claim env-a's entry.
+        assert!(!store.claim_legacy_project("env-b", "proj-1", "env-b:proj-1"));
+        // 2. Linked A claims raw `proj-1` into permanent `env-a:proj-1`.
+        assert!(store.claim_legacy_project("env-a", "proj-1", "env-a:proj-1"));
+        assert!(store.project("proj-1").is_none(), "raw duplicate removed");
+        let a_claimed = store.project("env-a:proj-1").expect("a scoped");
+        assert_eq!(a_claimed.selected_id.as_deref(), Some(a_row.id.as_str()));
+        assert_eq!(a_claimed.servers[0].headers[0].value, "Bearer a-secret");
+
+        // 3. Primary later acquires `proj-1` and adds same-label `Docs` with different URL:
+        //    primary sees nothing of A's row and inherits none of A's secret header.
+        let p_row = store.prepare_agent_server(
+            "proj-1",
+            &AgentMcpServer {
+                name: Some("Docs".into()),
+                url: Some("https://primary.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_ne!(p_row.id, a_row.id);
+        assert!(p_row.headers.is_empty(), "primary never inherits A secret");
+        assert_eq!(
+            store
+                .project("env-a:proj-1")
+                .expect("a intact")
+                .selected_id
+                .as_deref(),
+            Some(a_row.id.as_str())
+        );
+
+        // 4. Linked B joins with `proj-1` (`env-b:proj-1`); B never inherits A's row even if A
+        //    disconnects, and A's row remains at `env-a:proj-1`.
+        let b_row = store.prepare_agent_server(
+            "env-b:proj-1",
+            &AgentMcpServer {
+                name: Some("Docs".into()),
+                url: Some("https://b.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert_ne!(b_row.id, a_row.id);
+        assert_eq!(
+            store
+                .project("env-b:proj-1")
+                .expect("b intact")
+                .selected_id
+                .as_deref(),
+            Some(b_row.id.as_str())
+        );
+        assert_eq!(
+            store
+                .project("env-a:proj-1")
+                .expect("a still intact")
+                .selected_id
+                .as_deref(),
+            Some(a_row.id.as_str())
+        );
+    }
+
+    #[test]
+    fn assign_legacy_project_explicitly_moves_unproven_raw_rows_with_conflict_guard() {
+        let mut store = McpServerStore::default();
+        let legacy = store.prepare_agent_server(
+            "proj-legacy",
+            &AgentMcpServer {
+                name: Some("Docs".into()),
+                url: Some("https://legacy.test/mcp".into()),
+                headers: Some(crate::servers::McpPairs(vec![(
+                    "Authorization".into(),
+                    "Bearer legacy-secret".into(),
+                )])),
+                ..AgentMcpServer::default()
+            },
+        );
+        // Neither primary nor linked scoped key sees the raw entry before explicit assignment.
+        assert!(store.project("env-primary:proj-legacy").is_none());
+        assert!(store.project("env-linked:proj-legacy").is_none());
+        assert_eq!(
+            store.unclaimed_legacy_project("env-linked", "proj-legacy", "env-linked:proj-legacy"),
+            Some(1)
+        );
+        // Explicit human assignment moves it to env-linked:proj-legacy, preserving ID & secret.
+        assert!(
+            store
+                .assign_legacy_project("env-linked", "proj-legacy", "env-linked:proj-legacy")
+                .expect("assign")
+        );
+        assert!(store.project("proj-legacy").is_none());
+        assert!(store.project("env-primary:proj-legacy").is_none());
+        let assigned = store
+            .project("env-linked:proj-legacy")
+            .expect("assigned entry");
+        assert_eq!(assigned.selected_id.as_deref(), Some(legacy.id.as_str()));
+        assert_eq!(assigned.servers[0].headers[0].value, "Bearer legacy-secret");
+
+        // Conflict guard: refuses if destination already has servers.
+        store.prepare_agent_server(
+            "proj-legacy",
+            &AgentMcpServer {
+                name: Some("Other".into()),
+                url: Some("https://other.test/mcp".into()),
+                ..AgentMcpServer::default()
+            },
+        );
+        assert!(
+            store
+                .assign_legacy_project("env-linked", "proj-legacy", "env-linked:proj-legacy")
+                .is_err()
+        );
+
+        // Marked-owner guard: an entry marked for env-a cannot be assigned to env-b.
+        store.project_mut("proj-legacy").owner_environment = Some("env-a".to_owned());
+        assert_eq!(
+            store.unclaimed_legacy_project("env-b", "proj-legacy", "env-b:proj-legacy"),
+            None
+        );
+        assert!(
+            store
+                .assign_legacy_project("env-b", "proj-legacy", "env-b:proj-legacy")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transact_file_preserves_same_project_external_peer_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-mcp-transact-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("mcp.json");
+
+        // Initial row A saved in project.
+        let (_, a) = McpServerStore::transact_file(&path, "env-a:proj-1", |s, key| {
+            Ok(s.prepare_agent_server(
+                key,
+                &AgentMcpServer {
+                    name: Some("Alpha".into()),
+                    url: Some("https://alpha.test/mcp".into()),
+                    ..AgentMcpServer::default()
+                },
+            ))
+        })
+        .expect("save alpha");
+
+        // External writer adds peer row B in the SAME project.
+        let (_, b) = McpServerStore::transact_file(&path, "env-a:proj-1", |s, key| {
+            Ok(s.upsert_agent_server(
+                key,
+                &AgentMcpServer {
+                    name: Some("Beta".into()),
+                    url: Some("https://beta.test/mcp".into()),
+                    headers: Some(crate::servers::McpPairs(vec![(
+                        "X-Peer".into(),
+                        "keep-me".into(),
+                    )])),
+                    ..AgentMcpServer::default()
+                },
+            ))
+        })
+        .expect("external add beta");
+
+        // Native editor edits ONLY row A via transact_file: peer row B and its header survive!
+        let (after, ()) = McpServerStore::transact_file(&path, "env-a:proj-1", |s, key| {
+            s.project_mut(key).change(&a.id, |draft| {
+                draft.url = "https://alpha-v2.test/mcp".into();
+            });
+            Ok(())
+        })
+        .expect("edit alpha");
+        let proj = after.project("env-a:proj-1").expect("project");
+        assert_eq!(proj.servers.len(), 2, "external peer row B preserved");
+        let saved_b = proj
+            .servers
+            .iter()
+            .find(|s| s.id == b.id)
+            .expect("beta present");
+        assert_eq!(saved_b.headers[0].value, "keep-me");
+        let saved_a = proj
+            .servers
+            .iter()
+            .find(|s| s.id == a.id)
+            .expect("alpha present");
+        assert_eq!(saved_a.url, "https://alpha-v2.test/mcp");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

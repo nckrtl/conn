@@ -23,5 +23,9 @@ tokio.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 
+[features]
+# Lets dependents' tests keep the saved-server store out of the real Application Support.
+test-support = []
+
 [lints]
 workspace = true

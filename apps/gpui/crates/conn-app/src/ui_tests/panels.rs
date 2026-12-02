@@ -1623,6 +1623,383 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     }
 }
 
+/// With the packaged MCP add-on installed, `mcp_connect` / `mcp_call` save or select the server
+/// natively without connecting and go to the add-on once; the native panel never connects.
+#[cfg(feature = "panel-mcp")]
+#[gpui_kit::test]
+fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut TestAppContext) {
+    use conn_state::RightPanelTab;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let resources = temp.path().join("Conn.app/Contents/Resources/panels");
+    let addon_dir = resources.join("mcp-addon");
+    std::fs::create_dir_all(addon_dir.join("dist")).expect("dist dir");
+    std::fs::write(addon_dir.join("dist/index.html"), "<!doctype html>").expect("entry");
+    std::fs::write(
+        addon_dir.join("conn-panel.json"),
+        r#"{ "id": "mcp-addon", "name": "MCP", "entry": "dist/index.html",
+             "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
+    )
+    .expect("manifest");
+    let store_file = temp.path().join("mcp.json");
+    let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
+    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(Some(resources));
+    let _store = conn_panel_mcp::set_test_store_path(store_file.clone());
+
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_scratch_project_for_test(Some("proj-other"));
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            use crate::panels::McpEditorScope;
+            app.apply_event_for_test(
+                conn_client::ClientEvent::Status(conn_client::ConnectionStatus::Reconnecting {
+                    attempt: 1,
+                }),
+                cx,
+            );
+            app.select_thread("thread-other", cx);
+            assert_eq!(
+                app.right_panel_for_test().read(cx).mcp_scope_for_test(),
+                &McpEditorScope::Unresolved
+            );
+            app.learn_primary_environment_for_test("env-a", cx);
+            assert_eq!(
+                app.right_panel_for_test().read(cx).mcp_scope_for_test(),
+                &McpEditorScope::General
+            );
+            app.select_thread("thread-selected", cx);
+        })
+    });
+    render_frames(cx, window);
+    let ask = |cx: &mut TestAppContext, thread: &str, body: serde_json::Value| {
+        let mut request = json!({ "requestId": "req-mcp", "threadId": thread, "panel": "mcp", "focusWindow": false });
+        if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
+            target.extend(extra.clone());
+        }
+        let mut rx = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.dispatch_agent_panel_request_for_test(panel_request(request), None, cx)
+            })
+        });
+        render_frames(cx, window);
+        cx.run_until_parked();
+        rx.try_recv().expect("answered").panel
+    };
+    let native = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let panel = app.read(cx).right_panel_for_test().read(cx).mcp_for_test();
+            panel.map(|mcp| mcp.read(cx).agent_state_for_test())
+        })
+    };
+    let laravel = json!({
+        "mcpServer": {
+            "name": "Laravel",
+            "url": "https://app.test/mcp",
+            "headers": { "Authorization": "Bearer s3cret" },
+            "env": { "APP_ENV": "local" }
+        }
+    });
+
+    // Another thread's request runs through that thread's own MCP page, hidden: saved in its
+    // project, and the shown thread's tab and MCP page are untouched. Headless tests cannot load
+    // the page, so its one call answers "unavailable"; nothing falls back or retries.
+    let other = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-other"));
+    let shown_tab = cx.read(|cx| app.read(cx).layout().right_panel_tab.clone());
+    let response = ask(cx, "thread-other", laravel.clone());
+    assert!(
+        !response.ok
+            && response
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unavailable")),
+        "{response:?}"
+    );
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.layout().right_panel_tab, shown_tab, "nothing selected");
+        let panel = app.right_panel_for_test().read(cx);
+        assert!(
+            !panel.addon_mounted_for_test("mcp-addon"),
+            "the shown thread's MCP page is not used"
+        );
+        assert!(
+            panel.owner_mcp_host_for_test(&other),
+            "the agent's own page"
+        );
+    });
+    let persisted = std::fs::read_to_string(&store_file).expect("saved in General default bucket");
+    assert!(
+        persisted.contains("\"default\"")
+            && !persisted.contains("proj-other")
+            && persisted.contains("Bearer s3cret"),
+        "{persisted}"
+    );
+    assert!(
+        native(cx).is_none(),
+        "the native panel is not mounted for web add-on preparation"
+    );
+    let saved_project = |key: &str| {
+        serde_json::from_str::<conn_mcp_client::store::McpServerStore>(
+            &std::fs::read_to_string(&store_file).expect("store file"),
+        )
+        .expect("valid store json")
+        .project(key)
+        .cloned()
+    };
+    let selected_project = "env-a:proj-parity";
+    assert!(
+        saved_project(selected_project).is_none(),
+        "empty visible B must not get a blank stdio row"
+    );
+
+    // Foreground connect: saved and selected natively, then one connect_server in the add-on,
+    // which headless tests cannot load, so its error is the answer and nothing falls back.
+    let response = ask(cx, "thread-selected", laravel);
+    assert!(
+        !response.ok
+            && response
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unavailable")),
+        "{response:?}"
+    );
+    assert!(response.mcp.is_none());
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.layout().right_panel_tab,
+            RightPanelTab::Addon("mcp-addon".to_owned())
+        );
+        assert!(
+            app.right_panel_for_test()
+                .read(cx)
+                .addon_mounted_for_test("mcp-addon")
+        );
+    });
+    assert!(native(cx).is_none(), "the native panel never connected");
+    let saved = saved_project(selected_project).expect("project servers");
+    let server = saved.selected().expect("selected").clone();
+    assert_eq!(
+        (server.name.as_str(), server.url.as_str()),
+        ("Laravel", "https://app.test/mcp")
+    );
+    assert_eq!(server.headers[0].value, "Bearer s3cret");
+    assert_eq!(server.env[0].value, "local");
+    let persisted = std::fs::read_to_string(&store_file).expect("store persisted");
+    assert!(persisted.contains("Bearer s3cret") && persisted.contains("APP_ENV"));
+
+    // Same name again: updated in place, headers kept.
+    let response = ask(
+        cx,
+        "thread-selected",
+        json!({ "mcpServer": { "name": "laravel", "url": "https://app.test/sse", "transport": "sse" } }),
+    );
+    assert!(!response.ok);
+    let saved = saved_project(selected_project).expect("project servers");
+    let updated = saved.selected().expect("selected");
+    assert_eq!(updated.id, server.id, "upserted");
+
+    // Canonical `mcp-addon` `call_tool` for a background thread runs on that thread's own MCP
+    // page without disturbing the shown thread's tab or selection.
+    let mut canonical_rx = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_agent_panel_request_for_test(
+                panel_request(json!({
+                    "requestId": "req-canonical-bg",
+                    "threadId": "thread-other",
+                    "panel": "addon",
+                    "focusWindow": false,
+                    "addonId": "mcp-addon",
+                    "addonAction": "call_tool",
+                    "addonTool": "connect_server",
+                    "addonArgs": { "server": "Laravel" }
+                })),
+                None,
+                cx,
+            )
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+    let canonical_resp = canonical_rx.try_recv().expect("answered").panel;
+    assert!(
+        !canonical_resp.ok
+            && canonical_resp
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unavailable")),
+        "{canonical_resp:?}"
+    );
+    assert_eq!(
+        saved_project(selected_project)
+            .expect("project servers")
+            .selected()
+            .expect("selected")
+            .id,
+        server.id,
+        "shown thread's selected server stays untouched"
+    );
+
+    // An unknown linked-environment owner with the same thread ID is refused with a concrete
+    // reason and never borrows the local thread's MCP bridge or saved settings.
+    let linked_same_id = conn_state::PanelOwner::new("linked-remote", "thread-selected");
+    let mut linked_rx = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_agent_panel_request_for_test(
+                panel_request(json!({
+                    "requestId": "req-linked-same-id",
+                    "threadId": "thread-selected",
+                    "panel": "mcp",
+                    "focusWindow": false,
+                    "mcpServer": { "name": "Remote", "url": "https://remote.test/mcp" }
+                })),
+                Some("linked-remote"),
+                cx,
+            )
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+    let linked_resp = linked_rx.try_recv().expect("answered").panel;
+    assert!(
+        !linked_resp.ok
+            && linked_resp
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("linked environment")),
+        "{linked_resp:?}"
+    );
+    cx.read(|cx| {
+        assert!(
+            !app.read(cx)
+                .right_panel_for_test()
+                .read(cx)
+                .owner_mcp_host_for_test(&linked_same_id),
+            "no local MCP host allocated for an unknown linked origin"
+        );
+    });
+    assert_eq!(updated.url, "https://app.test/sse");
+    assert_eq!(updated.headers, server.headers);
+    assert_eq!(
+        saved.servers.iter().filter(|s| s.name == "laravel").count(),
+        1
+    );
+
+    // An unknown server keeps the native message and calls nothing, with the MCP panel open.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Files, cx)
+        })
+    });
+    let response = ask(
+        cx,
+        "thread-selected",
+        json!({ "mcpCall": { "tool": "search", "arguments": {}, "server": "nope" } }),
+    );
+    assert!(
+        response
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("No saved MCP server named \"nope\"")),
+        "{:?}",
+        response.error
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            RightPanelTab::Addon("mcp-addon".to_owned()),
+            "a failure before the call still opens the MCP panel"
+        );
+    });
+    // A known one is selected and called once in the add-on, never natively.
+    let response = ask(
+        cx,
+        "thread-selected",
+        json!({ "mcpCall": { "tool": "search", "arguments": { "q": "x" } } }),
+    );
+    assert!(!response.ok && response.mcp_call.is_none(), "{response:?}");
+    assert!(native(cx).is_none(), "the native panel never connected");
+    assert_eq!(
+        saved_project(selected_project).and_then(|p| p.selected_id),
+        Some(server.id.clone()),
+        "default call uses the selected server"
+    );
+
+    // A settings write that fails (readable store, write denied) undoes the change and runs
+    // nothing, preserving original bytes and selection.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let before_bytes = std::fs::read(&store_file).expect("read before ro");
+        std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+        let response = ask(
+            cx,
+            "thread-selected",
+            json!({ "mcpServer": { "name": "Other", "url": "https://other.test/mcp",
+                                   "headers": { "Authorization": "Bearer other" } } }),
+        );
+        std::fs::set_permissions(&store_file, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        assert!(
+            !response.ok
+                && response
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("could not save servers")),
+            "{response:?}"
+        );
+        assert_eq!(
+            std::fs::read(&store_file).expect("read after ro"),
+            before_bytes
+        );
+        assert!(native(cx).is_none(), "the native panel never connected");
+        let saved = saved_project(selected_project).expect("project servers");
+        assert!(saved.servers.iter().all(|s| s.name != "Other"), "undone");
+        assert_eq!(saved.selected_id.as_deref(), Some(server.id.as_str()));
+    }
+
+    // MCP works in every thread (#573): without a project the call still goes to the add-on
+    // (whose manifest here needs no project), once, and the native panel never runs it.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+    render_frames(cx, window);
+    // Shown now, the thread gets its own page back; the previous thread keeps its own.
+    let selected = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-selected"));
+    cx.read(|cx| {
+        let panel = app.read(cx).right_panel_for_test().read(cx);
+        assert!(panel.addon_mounted_for_test("mcp-addon"));
+        assert!(!panel.owner_mcp_host_for_test(&other), "adopted");
+        assert!(
+            panel.owner_mcp_host_for_test(&selected),
+            "kept for its thread"
+        );
+    });
+    let response = ask(
+        cx,
+        "thread-other",
+        json!({ "mcpCall": { "tool": "search", "arguments": {} } }),
+    );
+    assert!(
+        !response.ok
+            && response
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unavailable")),
+        "{response:?}"
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            RightPanelTab::Addon("mcp-addon".to_owned())
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir for panels");

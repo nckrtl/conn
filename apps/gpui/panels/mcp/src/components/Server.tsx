@@ -47,7 +47,13 @@ export function useConfiguration() {
     // Synchronize this mounted owner with the native saved-server store.
     // oxlint-disable-next-line react/set-state-in-effect -- refresh publishes the asynchronous host response.
     void refresh();
+    const onServersChanged = () => {
+      void refresh();
+      void useMcpPanelStore.getState().loadServers();
+    };
+    window.addEventListener("conn-mcp-servers-changed", onServersChanged);
     return () => {
+      window.removeEventListener("conn-mcp-servers-changed", onServersChanged);
       mounted.current = false;
       version.current++;
     };

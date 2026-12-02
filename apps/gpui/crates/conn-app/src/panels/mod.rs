@@ -209,6 +209,11 @@ pub(crate) enum RightPanelEvent {
     /// Browser or Device panel emitted a project annotation queue action.
     Annotation(annotations::AnnotationAction),
     /// A surface or a page asked to show `url` in a new browser tab (`openUrlInPreview`).
+    OpenPanelBrowserTab {
+        owner: Option<conn_state::PanelOwner>,
+        url: String,
+        background: bool,
+    },
     OpenBrowserTab {
         url: String,
         background: bool,
@@ -246,7 +251,7 @@ const NO_BROWSER_TAB: &str = "No browser tab is open.";
 
 /// The fixed one-way notice an MCP page gets when Conn could not prepare an agent's request.
 #[cfg(feature = "panel-mcp")]
-const MCP_PREPARATION_FAILURE: &str =
+pub(crate) const MCP_PREPARATION_FAILURE: &str =
     "Conn could not prepare this MCP request, so nothing ran. The agent was told why.";
 
 /// Uniform dispatch boundary for agent-initiated panel actions targeting optional
@@ -262,11 +267,6 @@ pub(crate) enum AgentPanelAction {
     },
     McpConnect(conn_contract::AgentPanelMcpServer),
     McpCall(conn_contract::AgentPanelMcpCall),
-    AddonCallTool {
-        addon_id: String,
-        tool: String,
-        args: serde_json::Value,
-    },
     /// Lazily mounts the opt-in declarative browser panel when an agent calls
     /// `panel_open(panel: "browser", ...)` while `CONN_DECLARATIVE_BROWSER` is active.
     OpenDeclarativeBrowser {
@@ -282,7 +282,6 @@ pub(crate) enum AgentPanelDispatch {
     ),
     McpConnect(tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpResult, String>>),
     McpCall(tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpCallResult, String>>),
-    AddonTool(tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>),
 }
 
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
@@ -339,10 +338,9 @@ pub struct RightPanel {
     addons: Arc<[addons::PanelAddon]>,
     /// Lazily mounted [`WebPanelHost`] entities keyed by add-on id.
     addon_hosts: HashMap<String, Entity<web_panel::WebPanelHost>>,
-    /// MCP add-on pages of threads other than the shown one, by owner: an agent acts through
-    /// its own thread's panel. The page becomes the shown one when its thread is shown.
-    #[cfg(feature = "panel-mcp")]
-    owner_mcp_hosts: HashMap<conn_state::PanelOwner, Entity<web_panel::WebPanelHost>>,
+    /// Live web pages belonging to threads other than the one on screen.
+    parked_web_panels:
+        HashMap<conn_state::PanelOwner, HashMap<RightPanelTab, Entity<web_panel::WebPanelHost>>>,
     /// Environment-disambiguated MCP storage key for the shown thread (raw `project_id` for
     /// primary or unambiguous linked projects, `{env}:{project_id}` on same-ID collision).
     #[cfg(feature = "panel-mcp")]
@@ -527,8 +525,7 @@ impl RightPanel {
             web_api: None,
             addons: Arc::from(addons::load_addons()),
             addon_hosts: HashMap::new(),
-            #[cfg(feature = "panel-mcp")]
-            owner_mcp_hosts: HashMap::new(),
+            parked_web_panels: HashMap::new(),
             #[cfg(feature = "panel-mcp")]
             mcp_project_key: None,
             #[cfg(feature = "panel-mcp")]
@@ -1119,7 +1116,7 @@ impl RightPanel {
             }
         }
         self.preview_handles = Some(handles);
-        let mounted: Vec<String> = self.addon_hosts.keys().cloned().collect();
+        let mounted: Vec<String> = self.addon_preview_tabs.keys().cloned().collect();
         for id in mounted {
             self.attach_addon_preview(&id, cx);
         }
@@ -1280,27 +1277,17 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let previous = std::mem::replace(&mut self.addons, addons);
-        #[cfg(feature = "panel-mcp")]
-        {
-            let find = |list: &[addons::PanelAddon]| {
-                list.iter()
-                    .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
-                    .cloned()
-            };
-            let same = match (find(&previous), find(&self.addons)) {
-                (Some(prev), Some(next)) => prev.same_host(&next),
-                _ => false,
-            };
-            if !same {
-                self.owner_mcp_hosts.clear();
-            }
-        }
-        self.addon_hosts.retain(|id, _| {
-            let Some(next) = self.addons.iter().find(|addon| addon.manifest.id == *id) else {
-                return false;
-            };
-            let prev = previous.iter().find(|addon| addon.manifest.id == *id);
-            prev.is_some_and(|p| p.same_host(next))
+        let unchanged = |id: &str| {
+            previous
+                .iter()
+                .find(|addon| addon.manifest.id == id)
+                .zip(self.addons.iter().find(|addon| addon.manifest.id == id))
+                .is_some_and(|(prev, next)| prev.same_host(next))
+        };
+        self.addon_hosts.retain(|id, _| unchanged(id));
+        self.parked_web_panels.retain(|_, pages| {
+            pages.retain(|tab, _| !matches!(tab, RightPanelTab::Addon(id) if !unchanged(id)));
+            !pages.is_empty()
         });
         cx.notify();
     }
@@ -1389,8 +1376,7 @@ impl RightPanel {
         }
     }
 
-    /// The desktop tab of add-on `id`'s panel in the shown thread: the one whose agent may use
-    /// the shared panel page now.
+    /// The desktop tab of add-on `id`'s panel in the shown thread: used by its own agent.
     fn addon_serving_tab(&self, id: &str) -> Option<BrowserTabId> {
         self.owner
             .as_ref()
@@ -1421,48 +1407,53 @@ impl RightPanel {
 
     /// Gives add-on `id`'s mounted panel the handles of its desktop tabs.
     fn attach_addon_preview(&self, id: &str, cx: &mut Context<'_, Self>) {
-        let (Some(host), Some(handles)) = (self.addon_hosts.get(id), &self.preview_handles) else {
+        let Some(handles) = &self.preview_handles else {
             return;
         };
         let Some(addon) = self.addons.iter().find(|addon| addon.manifest.id == id) else {
             return;
         };
-        let tabs: Vec<_> = self
-            .addon_preview_tabs
-            .get(id)
-            .into_iter()
-            .flatten()
-            .map(|tab| (*tab, handles.get_or_create(*tab)))
-            .collect();
-        let policy = addon.preview_policy(None);
-        host.update(cx, |host, cx| host.set_preview_handles(tabs, policy, cx));
-    }
-
-    /// Mounts add-on `id`'s panel and makes its page, even while hidden, for an agent's request.
-    /// `false` when no such add-on is installed.
-    pub(crate) fn host_addon_preview(
-        &mut self,
-        id: &str,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        let Some(host) = self.ensure_addon_host(id, window, cx) else {
-            return false;
+        let registered = self.addon_preview_tabs.get(id);
+        let attach = |owner: &conn_state::PanelOwner,
+                      host: &Entity<web_panel::WebPanelHost>,
+                      cx: &mut Context<'_, Self>| {
+            let tab = crate::preview_host::panel_tab_id(owner, id);
+            let tabs = registered
+                .filter(|tabs| tabs.contains(&tab))
+                .map(|_| (tab, handles.get_or_create(tab)))
+                .into_iter()
+                .collect();
+            host.update(cx, |page, cx| {
+                page.set_preview_handles(tabs, addon.preview_policy(None), cx)
+            });
         };
-        host.update(cx, |host, cx| host.make_page_for_agent(cx));
-        true
+        if let (Some(owner), Some(host)) = (&self.owner, self.addon_hosts.get(id)) {
+            attach(owner, host, cx);
+        }
+        let tab = RightPanelTab::Addon(id.to_owned());
+        for (owner, pages) in &self.parked_web_panels {
+            if let Some(host) = pages.get(&tab) {
+                attach(owner, host, cx);
+            }
+        }
     }
 
-    /// The address add-on `id`'s panel rests at (without bridge credentials), the origin agents
-    /// may navigate it within, and its desktop tabs' title. A panel served by the local bridge has
-    /// neither address nor origin until it mounts. Not the shared page's current address: that
-    /// belongs to the thread it shows.
+    /// The resting URL, allowed origin and title of this owner's panel. A loopback panel
+    /// gets its own origin when it mounts.
     pub(crate) fn addon_preview_facts(
         &self,
+        owner: &conn_state::PanelOwner,
         id: &str,
         cx: &App,
     ) -> Option<(String, Option<String>, String)> {
-        if let Some(host) = self.addon_hosts.get(id) {
+        let host = if self.owner.as_ref() == Some(owner) {
+            self.addon_hosts.get(id)
+        } else {
+            self.parked_web_panels
+                .get(owner)
+                .and_then(|pages| pages.get(&RightPanelTab::Addon(id.to_owned())))
+        };
+        if let Some(host) = host {
             let host = host.read(cx);
             return Some((
                 host.resting_url(),
@@ -1493,6 +1484,7 @@ impl RightPanel {
         let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
         let visible = self.surface_visible && self.tab == RightPanelTab::Api;
         host.update(cx, |panel, cx| panel.set_visible(visible, cx));
+        self.subscribe_panel_events(&host, self.owner.clone(), cx);
         self.web_api = Some(host.clone());
         host
     }
@@ -1525,57 +1517,34 @@ impl RightPanel {
             panel.set_visible(visible, cx);
             panel.set_serving_tab(serving, cx);
         });
-        cx.subscribe(
-            &host,
-            |_, _, event: &web_panel::WebPanelEvent, cx| match event {
-                web_panel::WebPanelEvent::PageChanged => {
-                    cx.emit(RightPanelEvent::BrowserNavChanged)
-                }
-                // The shared page shows the shown thread, so the tab joins that thread.
-                web_panel::WebPanelEvent::OpenTab { url, background } => {
-                    cx.emit(RightPanelEvent::OpenBrowserTab {
-                        url: url.clone(),
-                        background: *background,
-                        from: None,
-                    });
-                }
-            },
-        )
-        .detach();
+        self.subscribe_panel_events(&host, self.owner.clone(), cx);
         self.addon_hosts.insert(id.to_owned(), host.clone());
         self.attach_addon_preview(id, cx);
         Some(host)
     }
 
-    /// Invokes a live tool handler on add-on `addon_id` (or `"api"` when `CONN_WEB_PANEL_API_URL`
-    /// is active), mounting its web panel host on demand.
-    pub(crate) fn invoke_addon_tool(
-        &mut self,
-        addon_id: &str,
-        tool: &str,
-        args: serde_json::Value,
-        window: &mut Window,
+    fn subscribe_panel_events(
+        &self,
+        host: &Entity<web_panel::WebPanelHost>,
+        owner: Option<conn_state::PanelOwner>,
         cx: &mut Context<'_, Self>,
-    ) -> tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>> {
-        // Same rule as validation: an `api` that resolves to an installed add-on (the bundled API
-        // Client carrying the dev URL, or a user/profile override) dispatches to that add-on.
-        #[cfg(feature = "panel-api")]
-        if addons::routes_to_configured_web_api(addon_id, &self.addons)
-            && let Some(url) = web_panel::configured_api_panel_url()
-        {
-            let host = self.ensure_web_api(&url, window, cx);
-            return host.update(cx, |panel, cx| panel.invoke_tool(tool, args, cx));
-        }
-        let addon_id = addons::resolve_addon_id(addon_id, &self.addons);
-        let Some(host) = self.ensure_addon_host(addon_id, window, cx) else {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let _ = tx.send(Err(format!("Add-on panel '{addon_id}' is not installed.")));
-            return rx;
-        };
-        host.update(cx, |panel, cx| {
-            panel.make_page_for_agent(cx);
-            panel.invoke_tool(tool, args, cx)
-        })
+    ) {
+        cx.subscribe(
+            host,
+            move |_, _, event: &web_panel::WebPanelEvent, cx| match event {
+                web_panel::WebPanelEvent::PageChanged => {
+                    cx.emit(RightPanelEvent::BrowserNavChanged)
+                }
+                web_panel::WebPanelEvent::OpenTab { url, background } => {
+                    cx.emit(RightPanelEvent::OpenPanelBrowserTab {
+                        owner: owner.clone(),
+                        url: url.clone(),
+                        background: *background,
+                    });
+                }
+            },
+        )
+        .detach();
     }
 
     /// Runs one MCP add-on tool for a legacy MCP action: the legacy 90 s window, and a call that
@@ -1644,7 +1613,13 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>> {
-        match self.ensure_owner_mcp_host(owner, context, window, cx) {
+        match self.ensure_owner_web_panel(
+            owner,
+            &RightPanelTab::Addon(addons::MCP_ADDON_ID.into()),
+            context,
+            window,
+            cx,
+        ) {
             Ok(host) => host.update(cx, |panel, cx| {
                 panel.make_page_for_agent(cx);
                 panel.invoke_tool_with(
@@ -1673,96 +1648,132 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Ok(host) = self.ensure_owner_mcp_host(owner, context, window, cx) {
+        if let Ok(host) = self.ensure_owner_web_panel(
+            owner,
+            &RightPanelTab::Addon(addons::MCP_ADDON_ID.into()),
+            context,
+            window,
+            cx,
+        ) {
             host.update(cx, |panel, cx| {
                 panel.report_tool_error(tool, MCP_PREPARATION_FAILURE, cx);
             });
         }
     }
 
-    #[cfg(feature = "panel-mcp")]
-    fn ensure_owner_mcp_host(
+    /// Gets the same page that will be rendered when the user opens this owner's panel.
+    pub(crate) fn ensure_owner_web_panel(
         &mut self,
         owner: &conn_state::PanelOwner,
+        tab: &RightPanelTab,
         context: web_panel::WebPanelContext,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Result<Entity<web_panel::WebPanelHost>, String> {
-        let not_installed = || format!("Add-on panel '{}' is not installed.", addons::MCP_ADDON_ID);
-        if self.owner.as_ref() == Some(owner) {
-            return self
-                .ensure_addon_host(addons::MCP_ADDON_ID, window, cx)
-                .ok_or_else(not_installed);
-        }
-        // The owner lookup supplied this context and removed roots belonging to linked machines.
+        let shown = self.owner.as_ref() == Some(owner);
+        let config = match tab {
+            RightPanelTab::Addon(id) => {
+                let missing = || format!("Add-on panel '{id}' is not installed.");
+                if shown {
+                    return self.ensure_addon_host(id, window, cx).ok_or_else(missing);
+                }
+                let addon = self
+                    .addons
+                    .iter()
+                    .find(|a| a.manifest.id == *id)
+                    .ok_or_else(missing)?;
+                web_panel::WebPanelConfig::for_addon(addon)
+            }
+            #[cfg(feature = "panel-api")]
+            RightPanelTab::Api => {
+                let url = web_panel::configured_api_panel_url()
+                    .ok_or("No web API panel is configured.")?;
+                if shown {
+                    return Ok(self.ensure_web_api(&url, window, cx));
+                }
+                web_panel::WebPanelConfig::for_web_api(url)
+            }
+            _ => return Err("Expected a web-based panel.".into()),
+        };
+        #[cfg(feature = "panel-mcp")]
         let scope = context
             .project_id
             .clone()
             .map_or(McpEditorScope::General, McpEditorScope::Project);
-        if let Some(host) = self.owner_mcp_hosts.get(owner) {
-            host.update(cx, |host, cx| {
-                host.set_context(context, cx);
-                host.bind_mcp_editor(&scope, false, Some(&owner.environment));
+        let host = if let Some(host) = self
+            .parked_web_panels
+            .get(owner)
+            .and_then(|pages| pages.get(tab))
+        {
+            host.update(cx, |host, cx| host.set_context(context, cx));
+            host.clone()
+        } else {
+            let host = cx.new(|cx| {
+                web_panel::WebPanelHost::new(config, self.tokens.clone(), context, window, cx)
             });
-            return Ok(host.clone());
+            host.update(cx, |page, cx| {
+                page.set_visible(false, cx);
+                if let RightPanelTab::Addon(id) = tab {
+                    page.set_serving_tab(Some(crate::preview_host::panel_tab_id(owner, id)), cx);
+                }
+            });
+            self.subscribe_panel_events(&host, Some(owner.clone()), cx);
+            self.parked_web_panels
+                .entry(owner.clone())
+                .or_default()
+                .insert(tab.clone(), host.clone());
+            if let RightPanelTab::Addon(id) = tab {
+                self.attach_addon_preview(id, cx);
+            }
+            host
+        };
+        #[cfg(feature = "panel-mcp")]
+        if matches!(tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID) {
+            host.update(cx, |host, _| {
+                host.bind_mcp_editor(&scope, false, Some(&owner.environment))
+            });
         }
-        let addon = self
-            .addons
-            .iter()
-            .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
-            .cloned()
-            .ok_or_else(not_installed)?;
-        let tokens = self.tokens.clone();
-        let config = web_panel::WebPanelConfig::for_addon(&addon);
-        let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
-        let serving = crate::preview_host::panel_tab_id(owner, addons::MCP_ADDON_ID);
-        host.update(cx, |host, cx| {
-            host.bind_mcp_editor(&scope, false, Some(&owner.environment));
-            host.set_visible(false, cx);
-            host.set_serving_tab(Some(serving), cx);
-            host.make_page_for_agent(cx);
-        });
-        self.owner_mcp_hosts.insert(owner.clone(), host.clone());
         Ok(host)
     }
 
-    /// Parks the previous thread's MCP page in `owner_mcp_hosts` and adopts the next thread's own
-    /// MCP page (if any) as the shown page, so switching A -> B -> A preserves A's live page and
-    /// result without reloading or leaking it into B.
-    #[cfg(feature = "panel-mcp")]
-    fn adopt_owner_mcp_host(
+    fn switch_web_panels(
         &mut self,
         next: Option<&conn_state::PanelOwner>,
         cx: &mut Context<'_, Self>,
     ) {
-        let previous = self.owner.clone();
-        if previous.as_ref() == next {
+        if self.owner.as_ref() == next {
             return;
         }
-        let policy = self
-            .addons
-            .iter()
-            .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
-            .map(|addon| addon.preview_policy(None));
-        if let Some(shown) = self.addon_hosts.remove(addons::MCP_ADDON_ID) {
-            shown.update(cx, |host, cx| {
-                host.set_visible(false, cx);
-                if let Some(policy) = policy {
-                    host.set_preview_handles(Vec::new(), policy, cx);
-                }
-            });
-            if let Some(previous) = previous {
-                let serving = crate::preview_host::panel_tab_id(&previous, addons::MCP_ADDON_ID);
-                shown.update(cx, |host, cx| host.set_serving_tab(Some(serving), cx));
-                self.owner_mcp_hosts.insert(previous, shown);
-            }
+        let mut pages = HashMap::new();
+        #[cfg(feature = "panel-api")]
+        if let Some(host) = self.web_api.take() {
+            pages.insert(RightPanelTab::Api, host);
         }
-        if let Some(adopted) = next.and_then(|next| self.owner_mcp_hosts.remove(next)) {
-            let tokens = self.tokens.clone();
-            adopted.update(cx, |host, cx| host.set_tokens(tokens, cx));
+        pages.extend(
             self.addon_hosts
-                .insert(addons::MCP_ADDON_ID.to_owned(), adopted);
-            self.attach_addon_preview(addons::MCP_ADDON_ID, cx);
+                .drain()
+                .map(|(id, host)| (RightPanelTab::Addon(id), host)),
+        );
+        for host in pages.values() {
+            host.update(cx, |page, cx| page.set_visible(false, cx));
+        }
+        if let Some(owner) = &self.owner
+            && !pages.is_empty()
+        {
+            self.parked_web_panels.insert(owner.clone(), pages);
+        }
+        if let Some(pages) = next.and_then(|owner| self.parked_web_panels.remove(owner)) {
+            for (tab, host) in pages {
+                host.update(cx, |page, cx| page.set_tokens(self.tokens.clone(), cx));
+                match tab {
+                    RightPanelTab::Addon(id) => {
+                        self.addon_hosts.insert(id, host);
+                    }
+                    #[cfg(feature = "panel-api")]
+                    RightPanelTab::Api => self.web_api = Some(host),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1773,7 +1784,9 @@ impl RightPanel {
 
     #[cfg(all(test, feature = "panel-mcp"))]
     pub(crate) fn owner_mcp_host_for_test(&self, owner: &conn_state::PanelOwner) -> bool {
-        self.owner_mcp_hosts.contains_key(owner)
+        self.parked_web_panels
+            .get(owner)
+            .is_some_and(|p| p.contains_key(&RightPanelTab::Addon(addons::MCP_ADDON_ID.into())))
     }
 
     /// Saves or selects the server a legacy MCP action names in the MCP store, without
@@ -2063,13 +2076,6 @@ impl RightPanel {
                     AgentPanelDispatch::McpCall(rx)
                 }
             }
-            AgentPanelAction::AddonCallTool {
-                addon_id,
-                tool,
-                args,
-            } => AgentPanelDispatch::AddonTool(
-                self.invoke_addon_tool(&addon_id, &tool, args, window, cx),
-            ),
             AgentPanelAction::OpenDeclarativeBrowser { tab_id } => {
                 if declarative_browser::is_enabled() {
                     let owner_key = self.declarative_owner_key();
@@ -2104,8 +2110,7 @@ impl RightPanel {
     /// The shown thread's panel owner, for what waits per thread (the Database query). Set it
     /// before [`Self::set_context`], so a waiting query never lands in another project.
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
-        #[cfg(feature = "panel-mcp")]
-        self.adopt_owner_mcp_host(owner.as_ref(), cx);
+        self.switch_web_panels(owner.as_ref(), cx);
         self.owner = owner;
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
@@ -2162,12 +2167,14 @@ impl RightPanel {
         if let Some(database) = &self.database {
             database.update(cx, |panel, _| panel.forget_owner(owner));
         }
-        #[cfg(feature = "panel-mcp")]
-        {
-            self.owner_mcp_hosts.remove(owner);
+        self.parked_web_panels.remove(owner);
+        if self.owner.as_ref() == Some(owner) {
+            self.addon_hosts.clear();
+            #[cfg(feature = "panel-api")]
+            {
+                self.web_api = None;
+            }
         }
-        #[cfg(not(any(feature = "panel-database", feature = "panel-mcp")))]
-        let _ = owner;
         #[cfg(not(feature = "panel-database"))]
         let _ = cx;
     }

@@ -10,8 +10,8 @@
 //! A thread's open web-panel add-on (Orbit, Radar, ...) is a desktop tab too, under an id from
 //! [`panel_tab_id`]. Its handle carries a [`PagePolicy`]: navigation stays on the panel's origin,
 //! a panel whose bridge grants any capability runs no agent scripts, and no answer carries the
-//! bridge credentials of the panel's address. One page serves every thread holding the panel,
-//! so only the agent of the thread it shows may use it (see [`while_serving`]).
+//! bridge credentials of the panel's address. Each thread has its own page, and
+//! [`while_serving`] checks that the page still belongs to the requesting tab.
 //!
 //! A panel remounts when its bridge grant changes, so a request is checked against the policy
 //! of the page it runs on once that page is ready, and reaches the page only while that policy
@@ -188,8 +188,7 @@ pub(crate) struct BrowserHandle {
     dialog_listener: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     intercepting: AtomicBool,
     focus_emulated: AtomicBool,
-    /// For a web-panel tab: which panel tab the shared page shows now. One page serves every
-    /// thread holding the panel, so only that tab's agent may use it.
+    /// The web-panel tab that owns this page, for the lifetime of the mount.
     panel_gate: Mutex<Option<PanelGate>>,
     /// The tab's record on its server once it has one: the id agents name it by.
     record: Mutex<Option<String>>,
@@ -360,7 +359,7 @@ async fn while_serving<T>(
 }
 
 /// Adapts the page's CEF CDP handle to the driver's [`Cdp`].
-struct CefCdp(CdpHandle);
+pub(crate) struct CefCdp(pub(crate) CdpHandle);
 
 impl Cdp for CefCdp {
     fn send(&self, method: &str, params: Value) -> CdpFuture {

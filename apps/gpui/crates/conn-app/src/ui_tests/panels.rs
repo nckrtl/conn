@@ -1395,6 +1395,7 @@ fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut Tes
 
 #[gpui_kit::test]
 fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppContext) {
+    cx.executor().allow_parking(); // CDP evaluations return on the Conn client runtime.
     let temp = tempfile::TempDir::new().expect("tempdir for panels");
     let custom_dir = temp.path().join("custom-tool");
     std::fs::create_dir_all(custom_dir.join("dist")).expect("create dist dir");
@@ -1432,35 +1433,96 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     });
     render_frames(cx, window);
 
-    // 1. Background thread cannot execute live call_tool.
-    let mut bg = cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.dispatch_agent_panel_request_for_test(
-                panel_request(json!({
-                    "requestId": "addon-call-bg",
-                    "threadId": "thread-other",
-                    "panel": "addon",
-                    "addonId": "custom-tool",
-                    "addonAction": "call_tool",
-                    "addonTool": "ping",
-                    "focusWindow": false,
-                })),
-                None,
-                cx,
+    // Headless GPUI supplies Chromium's Runtime.evaluate reply from a separate
+    // counter on each mounted page. The request, host lifecycle and reply are real.
+    struct Page {
+        thread: String,
+        count: std::sync::atomic::AtomicUsize,
+    }
+    impl conn_preview_driver::Cdp for Page {
+        fn send(&self, method: &str, params: serde_json::Value) -> conn_preview_driver::CdpFuture {
+            assert_eq!(method, "Runtime.evaluate");
+            assert!(
+                params["expression"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(r#")("ping", {})"#)
+            );
+            let count = self
+                .count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            let value = json!({"thread":self.thread, "count":count});
+            Box::pin(async move { Ok(json!({"result":{"value":value}})) })
+        }
+        fn on_event(
+            &self,
+            _: conn_preview_driver::EventListener,
+        ) -> conn_preview_driver::Subscription {
+            conn_preview_driver::Subscription::new(|| {})
+        }
+    }
+    cx.update(|cx| {
+        cx.set_global(crate::panels::web_panel::TestPanelPages(|context| {
+            std::sync::Arc::new(Page {
+                thread: context.thread_id.clone().unwrap(),
+                count: Default::default(),
+            })
+        }))
+    });
+    let ping = |cx: &mut TestAppContext, thread: &str| {
+        let mut reply = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.dispatch_agent_panel_request_for_test(
+                    panel_request(json!({
+                        "requestId": "ping", "threadId": thread, "panel": "addon",
+                        "addonId": "custom-tool", "addonAction": "call_tool",
+                        "addonTool": "ping", "focusWindow": true,
+                    })),
+                    None,
+                    cx,
+                )
+            })
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            if let Ok(reply) = reply.try_recv() {
+                assert!(reply.panel.ok, "{:?}", reply.panel.error);
+                break reply.panel.addon_result.unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "panel did not answer");
+            std::thread::yield_now();
+        }
+    };
+    let shown = "thread-selected";
+    let other = "thread-other";
+    let visible = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let layout = app.read(cx).layout();
+            (
+                layout.selected_thread_id.clone(),
+                layout.right_panel_open,
+                layout.right_panel_tab.clone(),
             )
         })
+    };
+    let before = visible(cx);
+    assert_eq!(ping(cx, other), json!({"thread":other,"count":1}));
+    assert_eq!(visible(cx), before);
+    assert_eq!(ping(cx, shown), json!({"thread":shown,"count":1}));
+    let before = visible(cx);
+    assert_eq!(ping(cx, other), json!({"thread":other,"count":2}));
+    assert_eq!(visible(cx), before);
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread(other, cx)));
+    assert_eq!(ping(cx, other), json!({"thread":other,"count":3}));
+    let before = visible(cx);
+    assert_eq!(ping(cx, shown), json!({"thread":shown,"count":2}));
+    assert_eq!(visible(cx), before);
+    cx.update(|cx| {
+        cx.remove_global::<crate::panels::web_panel::TestPanelPages>();
+        app.update(cx, |app, cx| app.select_thread(shown, cx));
     });
-    render_frames(cx, window);
-    let bg_resp = bg.try_recv().expect("bg call answered").panel;
-    assert!(!bg_resp.ok, "background call_tool must be refused");
-    assert!(
-        bg_resp
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("looking at another thread")),
-        "unexpected error: {:?}",
-        bg_resp.error
-    );
 
     // 2. Unknown add-on id returns a clear error without opening the right panel.
     let mut unknown_panel = cx.update(|cx| {
@@ -1529,39 +1591,7 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     );
 
     // 4. Valid call_tool on a discovered add-on opens its tab and lazily mounts its WebPanelHost.
-    let mut valid_addon = cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.dispatch_agent_panel_request_for_test(
-                panel_request(json!({
-                    "requestId": "addon-call-valid",
-                    "threadId": "thread-selected",
-                    "panel": "addon",
-                    "addonId": "custom-tool",
-                    "addonAction": "call_tool",
-                    "addonTool": "ping",
-                    "addonArgs": { "hello": "world" },
-                    "focusWindow": true,
-                })),
-                None,
-                cx,
-            )
-        })
-    });
-    render_frames(cx, window);
-    let valid_addon_resp = valid_addon
-        .try_recv()
-        .expect("valid addon call answered in headless test")
-        .panel;
-    // Chromium is disabled in headless UI tests, so WebPanelHost fails immediately with a clear
-    // surface-unavailable error AFTER opening and mounting the target add-on tab.
-    assert!(
-        !valid_addon_resp.ok
-            && valid_addon_resp
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("unavailable")),
-        "expected unavailable surface error in headless test, got: {valid_addon_resp:?}"
-    );
+    assert_eq!(ping(cx, shown), json!({"thread":shown,"count":3}));
     cx.read(|cx| {
         let app_ref = app.read(cx);
         assert!(

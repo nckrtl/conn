@@ -123,19 +123,27 @@ impl ConnApp {
         from: Option<conn_state::BrowserTabId>,
         cx: &mut Context<'_, Self>,
     ) {
-        let parked_owner = from
-            .and_then(|id| {
-                self.thread_panels
-                    .owner_of_browser(id, &self.right_panel_tabs)
-            })
-            .filter(|owner| self.thread_panels.owner() != Some(owner));
-        let Some(owner) = parked_owner else {
+        let owner = from.and_then(|id| {
+            self.thread_panels
+                .owner_of_browser(id, &self.right_panel_tabs)
+        });
+        self.open_browser_tab_for_owner(owner.as_ref(), url, background, cx);
+    }
+
+    pub(super) fn open_browser_tab_for_owner(
+        &mut self,
+        owner: Option<&PanelOwner>,
+        url: String,
+        background: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(owner) = owner.filter(|owner| self.thread_panels.owner() != Some(*owner)) else {
             self.open_browser_tab(url, background, cx);
             return;
         };
         let id =
             self.thread_panels
-                .open_parked_browser(&owner, background, &mut self.right_panel_tabs);
+                .open_parked_browser(owner, background, &mut self.right_panel_tabs);
         self.right_panel
             .update(cx, |panel, _| panel.queue_browser_url(id, url));
         self.save_thread_panels(cx);
@@ -307,11 +315,6 @@ impl ConnApp {
         use conn_contract::AgentPanelKind;
         if request.panel == AgentPanelKind::Mcp
             && (request.mcp_server.is_some() || request.mcp_call.is_some())
-        {
-            return Some(not_on_thread.to_owned());
-        }
-        if request.panel == AgentPanelKind::Addon
-            && request.addon_action.as_deref() == Some("call_tool")
         {
             return Some(not_on_thread.to_owned());
         }

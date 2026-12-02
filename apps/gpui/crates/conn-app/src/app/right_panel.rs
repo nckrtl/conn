@@ -426,18 +426,17 @@ impl ConnApp {
     /// Switches the active route powering external web-panel add-on `panel_id`, or resets it to
     /// its canonical default route when `next_url` is `None`.
     ///
-    /// Applies immediately in `RightPanel` (recreating/navigating any mounted `WebPanelHost`), and
-    /// persists `previewUrl` back to the bound Orbit profile when the panel is profile-synced.
+    /// Profile-owned routes take effect when the Gateway confirms the write.
     pub(crate) fn set_panel_route(
         &mut self,
         panel_id: &str,
         next_url: Option<String>,
         cx: &mut Context<'_, Self>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> gpui_kit::Task<Result<serde_json::Value, String>> {
         let id = panel_id.trim();
         let addon = self.resolve_panel_addon(id, None, cx);
         let Some(addon) = addon else {
-            return Err(format!("Add-on panel '{id}' is not installed."));
+            return gpui_kit::Task::ready(Err(format!("Add-on panel '{id}' is not installed.")));
         };
         let id = addon.manifest.id.as_str();
 
@@ -448,9 +447,9 @@ impl ConnApp {
                 if trimmed.is_empty() {
                     None
                 } else if !crate::panels::addons::is_valid_panel_url(&trimmed) {
-                    return Err(format!(
+                    return gpui_kit::Task::ready(Err(format!(
                         "Panel route '{trimmed}' must be an https:// or loopback http:// URL without embedded credentials."
-                    ));
+                    )));
                 } else {
                     Some(trimmed)
                 }
@@ -461,59 +460,40 @@ impl ConnApp {
         let effective_preview =
             normalized.filter(|candidate| default_url.as_deref() != Some(candidate.as_str()));
 
-        self.panel_route_overrides
-            .insert(id.to_owned(), effective_preview.clone());
         self.panel_route_menu_open = false;
-
-        let mut synced_to_profile = false;
-        // A local panel that shadows a profile panel's id keeps its route on this device.
-        if addon.synced
-            && let Some(profile_panel) = self
-                .orbit
-                .profile_panels
-                .iter_mut()
-                .find(|panel| panel.id == id)
-        {
-            profile_panel.preview_url = effective_preview.clone();
-            if let Some(snap_panel) = self
-                .orbit
-                .snapshot
-                .panels
-                .iter_mut()
-                .find(|panel| panel.id == id)
-            {
-                snap_panel.preview_url = effective_preview.clone();
-            }
-            if let Some(profile_id) = self.orbit.active_profile_id() {
-                synced_to_profile = true;
-                self.push_orbit_panel_preview_url(
-                    profile_id,
-                    id.to_owned(),
-                    effective_preview.clone(),
-                    cx,
-                );
-            }
+        if addon.synced && self.orbit.profile_panels.iter().any(|panel| panel.id == id) {
+            let Some(profile_id) = self.orbit.active_profile_id() else {
+                return gpui_kit::Task::ready(Err("No Orbit profile is bound.".to_owned()));
+            };
+            return self.push_orbit_panel_preview_url(
+                profile_id,
+                id.to_owned(),
+                effective_preview,
+                cx,
+            );
         }
+        self.panel_route_overrides
+            .insert(id.to_owned(), effective_preview);
+        self.reload_panel_addons(cx);
+        gpui_kit::Task::ready(self.panel_route_result(id, false))
+    }
 
-        let reloaded = self.reload_panel_addons(cx);
-        let updated = reloaded.iter().find(|a| a.manifest.id == id);
-        let active_url = updated
-            .and_then(crate::panels::addons::PanelAddon::external_url)
-            .or(effective_preview)
-            .or_else(|| default_url.clone());
-        let orbit_project = updated
-            .and_then(crate::panels::addons::PanelAddon::orbit_project)
-            .map(str::to_owned);
-        let preview_url = updated
-            .and_then(crate::panels::addons::PanelAddon::preview_url)
-            .map(str::to_owned);
-
+    pub(super) fn panel_route_result(
+        &self,
+        id: &str,
+        synced: bool,
+    ) -> Result<serde_json::Value, String> {
+        let addon = self
+            .panel_addons
+            .iter()
+            .find(|a| a.manifest.id == id)
+            .ok_or_else(|| format!("Add-on panel '{id}' is no longer installed."))?;
         Ok(serde_json::json!({
-            "url": active_url,
-            "defaultUrl": default_url,
-            "previewUrl": preview_url,
-            "orbitProject": orbit_project,
-            "syncedToProfile": synced_to_profile,
+            "url": addon.external_url(),
+            "defaultUrl": addon.default_url(),
+            "previewUrl": addon.preview_url(),
+            "orbitProject": addon.orbit_project(),
+            "syncedToProfile": synced,
         }))
     }
 

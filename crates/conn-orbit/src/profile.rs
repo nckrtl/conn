@@ -15,14 +15,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::client::OrbitErrorReason;
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
-use super::panels::{OrbitPanelDescriptor, decode_panel, panel_to_wire};
+mod panels;
+pub use panels::{
+    PanelDriver, PanelItem, ProfilePanelEdit, ProfilePanelRow, ProfilePanelsSection,
+    parse_profile_panels, profile_panels_to_wire,
+};
 
-/// Current schema version for `appearance`, `panels`, and `devices.*` profile sections.
+/// Current schema version for `appearance` and `devices.*` profile sections.
 pub const PROFILE_SCHEMA_VERSION: i64 = 1;
 /// Section name for theme mode, light/dark slots, contrast, and custom themes.
 pub const APPEARANCE_SECTION: &str = "appearance";
@@ -39,7 +44,7 @@ pub const MAX_CUSTOM_THEMES: usize = 50;
 /// Maximum keys allowed in a `devices.*` section (Gateway limit).
 pub const MAX_DEVICE_KEYS: usize = 128;
 /// Maximum synced panels allowed in a profile `panels` section (Gateway limit).
-pub const MAX_PROFILE_PANELS: usize = 32;
+pub const MAX_PROFILE_PANELS: usize = 64;
 
 /// Error from Orbit profile reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,15 +142,17 @@ pub struct OrbitProfileSettings {
     pub updated_at: String,
     /// Complete raw settings JSON document so unknown sections survive untouched.
     pub document: Map<String, Value>,
+    /// Original panels JSON for lossless field edits, including opaque numbers and escapes.
+    pub panels_json: Option<String>,
     /// Per-section version metadata, or `None` when talking to an older Gateway without PATCH.
     pub sections: Option<BTreeMap<String, SectionMeta>>,
 }
 
 /// One section entry in a `PATCH /profiles/{id}/settings` payload.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SectionPatch {
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SectionPatch<T = Map<String, Value>> {
     pub version: i64,
-    pub value: Option<Map<String, Value>>,
+    pub value: Option<T>,
 }
 
 /// Appearance polarity inside a profile theme or slot.
@@ -283,13 +290,6 @@ pub struct ProfileThemeSlots {
 pub struct ProfileDeviceSection {
     pub schema: i64,
     pub values: Map<String, Value>,
-}
-
-/// Parsed `panels` section of an Orbit profile (`{"schema": 1, "items": [...]}`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProfilePanelsSection {
-    pub schema: i64,
-    pub items: Vec<OrbitPanelDescriptor>,
 }
 
 /// Per-device Orbit sync opt-in preferences saved locally.
@@ -798,49 +798,6 @@ pub fn parse_profile_device_section(value: &Value) -> Option<ProfileDeviceSectio
     Some(ProfileDeviceSection { schema, values })
 }
 
-/// Parses `document["panels"]` when present and well-formed (`{"schema": 1, "items": [...]}`).
-///
-/// Malformed panel entries are skipped rather than discarding the entire section.
-#[must_use]
-pub fn parse_profile_panels(value: &Value) -> Option<ProfilePanelsSection> {
-    let obj = value.as_object()?;
-    let schema = obj.get("schema")?.as_i64()?;
-    let raw_items = obj.get("items")?.as_array()?;
-    let mut seen_ids = HashSet::new();
-    let mut items = Vec::new();
-    for raw in raw_items {
-        if let Some(panel) = decode_panel(raw)
-            && seen_ids.insert(panel.id.clone())
-        {
-            items.push(panel);
-            if items.len() >= MAX_PROFILE_PANELS {
-                break;
-            }
-        }
-    }
-    Some(ProfilePanelsSection { schema, items })
-}
-
-/// Serializes a [`ProfilePanelsSection`] into a Gateway `PATCH /profiles/{id}/settings` value object.
-#[must_use]
-pub fn profile_panels_to_wire(section: &ProfilePanelsSection) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert(
-        "schema".to_owned(),
-        Value::Number(section.schema.max(1).into()),
-    );
-    let mut seen = HashSet::new();
-    let items: Vec<Value> = section
-        .items
-        .iter()
-        .filter(|panel| seen.insert(panel.id.trim().to_owned()))
-        .take(MAX_PROFILE_PANELS)
-        .map(panel_to_wire)
-        .collect();
-    out.insert("items".to_owned(), Value::Array(items));
-    out
-}
-
 /// Extracts a raw section JSON object from an [`OrbitProfileSettings`] document.
 #[must_use]
 pub fn extract_section(
@@ -935,15 +892,15 @@ impl OrbitProfileClient {
         Ok(Self::new(Arc::new(OrbitGateway::new()?)))
     }
 
-    async fn call(&self, request: GatewayRequest) -> ProfileResult<Value> {
+    async fn call<T: DeserializeOwned>(&self, request: GatewayRequest) -> ProfileResult<T> {
         let path = request.path.clone();
         let response = self
             .transport
             .send(request)
             .await
             .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-        let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
         if !(200..300).contains(&response.status) {
+            let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
             let err_obj = json.get("error").and_then(Value::as_object);
             let code = err_obj
                 .and_then(|e| e.get("code"))
@@ -966,9 +923,13 @@ impl OrbitProfileClient {
                 status: response.status,
             });
         }
-        json.get("data")
-            .cloned()
-            .ok_or(ProfileError::InvalidResponse { path })
+        #[derive(Deserialize)]
+        struct Envelope<T> {
+            data: T,
+        }
+        serde_json::from_str::<Envelope<T>>(&response.body)
+            .map(|res| res.data)
+            .map_err(|_| invalid(&path))
     }
 
     /// `GET /me`
@@ -979,7 +940,7 @@ impl OrbitProfileClient {
 
     /// `GET /profiles`
     pub async fn profiles(&self) -> ProfileResult<Vec<OrbitProfile>> {
-        let data = self.call(GatewayRequest::get("/profiles")).await?;
+        let data: Value = self.call(GatewayRequest::get("/profiles")).await?;
         let arr = data.as_array().ok_or(ProfileError::InvalidResponse {
             path: "/profiles".to_owned(),
         })?;
@@ -1007,7 +968,7 @@ impl OrbitProfileClient {
     /// `GET /profiles/{id}/settings`
     pub async fn settings(&self, profile_id: i64) -> ProfileResult<OrbitProfileSettings> {
         let path = format!("/profiles/{profile_id}/settings");
-        let data = self.call(GatewayRequest::get(path)).await?;
+        let data: Box<RawValue> = self.call(GatewayRequest::get(path)).await?;
         decode_settings(&data, "/profiles/settings")
     }
 
@@ -1025,7 +986,7 @@ impl OrbitProfileClient {
             "settings": { "workspaces": wire },
         })
         .to_string();
-        let data = self.call(GatewayRequest::put(path).with_body(body)).await?;
+        let data: Box<RawValue> = self.call(GatewayRequest::put(path).with_body(body)).await?;
         decode_settings(&data, "/profiles/settings")
     }
 
@@ -1035,23 +996,42 @@ impl OrbitProfileClient {
         profile_id: i64,
         sections: &BTreeMap<String, SectionPatch>,
     ) -> ProfileResult<OrbitProfileSettings> {
-        let path = format!("/profiles/{profile_id}/settings");
-        let mut wire_sections = Map::new();
+        let mut normalized = BTreeMap::new();
         for (name, patch) in sections {
-            let val = match &patch.value {
-                Some(obj) => Value::Object(to_gateway_form(obj)),
-                None => Value::Null,
-            };
-            wire_sections.insert(
-                name.clone(),
-                json!({
-                    "version": patch.version,
-                    "value": val,
-                }),
+            let value = patch.value.as_ref().map(|value| {
+                if name == PANELS_SECTION {
+                    value.clone()
+                } else {
+                    to_gateway_form(value)
+                }
+            });
+            normalized.insert(
+                name.as_str(),
+                SectionPatch {
+                    version: patch.version,
+                    value,
+                },
             );
         }
-        let body = json!({ "sections": wire_sections }).to_string();
-        match self.call(GatewayRequest::patch(path).with_body(body)).await {
+        self.send_section_patches(profile_id, normalized).await
+    }
+
+    /// The common PATCH transport. Raw panel values go straight to the serializer.
+    async fn send_section_patches<T: Serialize>(
+        &self,
+        profile_id: i64,
+        sections: BTreeMap<&str, SectionPatch<T>>,
+    ) -> ProfileResult<OrbitProfileSettings> {
+        #[derive(Serialize)]
+        struct Body<'a, T> {
+            sections: BTreeMap<&'a str, SectionPatch<T>>,
+        }
+        let body = serde_json::to_string(&Body { sections }).map_err(|_| invalid("sections"))?;
+        let path = format!("/profiles/{profile_id}/settings");
+        match self
+            .call::<Box<RawValue>>(GatewayRequest::patch(path).with_body(body))
+            .await
+        {
             Ok(data) => decode_settings(&data, "/profiles/settings"),
             Err(ProfileError::Gateway {
                 status: 404 | 405, ..
@@ -1133,151 +1113,6 @@ impl OrbitProfileClient {
                     };
                     version = remote_version;
                 }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(ProfileError::VersionConflict)
-    }
-
-    /// Upserts one panel descriptor (keyed by `panel.id`) in the profile's synced `panels` section
-    /// via `PATCH /profiles/{id}/settings`, retrying automatically on section version conflicts.
-    ///
-    /// Preserves all other panels in the profile untouched.
-    pub async fn upsert_profile_panel(
-        &self,
-        profile_id: i64,
-        panel: OrbitPanelDescriptor,
-    ) -> ProfileResult<OrbitProfileSettings> {
-        let target_id = panel.id.trim().to_owned();
-        for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
-            let latest = self.settings(profile_id).await?;
-            let version = latest
-                .sections
-                .as_ref()
-                .and_then(|s| s.get(PANELS_SECTION))
-                .map_or(0, |meta| meta.version);
-            let mut section = extract_section(&latest, PANELS_SECTION)
-                .and_then(|raw| parse_profile_panels(&Value::Object(raw)))
-                .unwrap_or(ProfilePanelsSection {
-                    schema: PROFILE_SCHEMA_VERSION,
-                    items: Vec::new(),
-                });
-            if let Some(existing) = section.items.iter_mut().find(|p| p.id == target_id) {
-                *existing = panel.clone();
-            } else {
-                section.items.push(panel.clone());
-            }
-            let mut patches = BTreeMap::new();
-            patches.insert(
-                PANELS_SECTION.to_owned(),
-                SectionPatch {
-                    version,
-                    value: Some(profile_panels_to_wire(&section)),
-                },
-            );
-            match self.patch_sections(profile_id, &patches).await {
-                Ok(saved) => return Ok(saved),
-                Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(ProfileError::VersionConflict)
-    }
-
-    /// Removes one panel descriptor by `panel_id` from the profile's synced `panels` section via
-    /// `PATCH /profiles/{id}/settings`, retrying automatically on section version conflicts.
-    pub async fn remove_profile_panel(
-        &self,
-        profile_id: i64,
-        panel_id: &str,
-    ) -> ProfileResult<OrbitProfileSettings> {
-        let target_id = panel_id.trim();
-        for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
-            let latest = self.settings(profile_id).await?;
-            let version = latest
-                .sections
-                .as_ref()
-                .and_then(|s| s.get(PANELS_SECTION))
-                .map_or(0, |meta| meta.version);
-            let mut section = extract_section(&latest, PANELS_SECTION)
-                .and_then(|raw| parse_profile_panels(&Value::Object(raw)))
-                .unwrap_or(ProfilePanelsSection {
-                    schema: PROFILE_SCHEMA_VERSION,
-                    items: Vec::new(),
-                });
-            let before = section.items.len();
-            section.items.retain(|p| p.id != target_id);
-            if section.items.len() == before {
-                return Ok(latest);
-            }
-            let mut patches = BTreeMap::new();
-            patches.insert(
-                PANELS_SECTION.to_owned(),
-                SectionPatch {
-                    version,
-                    value: Some(profile_panels_to_wire(&section)),
-                },
-            );
-            match self.patch_sections(profile_id, &patches).await {
-                Ok(saved) => return Ok(saved),
-                Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(ProfileError::VersionConflict)
-    }
-
-    /// Updates only `previewUrl` on one panel in the profile's synced `panels` section via
-    /// `PATCH /profiles/{id}/settings`, preserving its canonical default `url`, `orbitProject`,
-    /// `tools`, and all other panels.
-    ///
-    /// Returns `Ok(None)` when `panel_id` is not present in the profile's `panels` section.
-    pub async fn set_panel_preview_url(
-        &self,
-        profile_id: i64,
-        panel_id: &str,
-        preview_url: Option<String>,
-    ) -> ProfileResult<Option<OrbitProfileSettings>> {
-        let target_id = panel_id.trim();
-        let normalized_preview = preview_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
-            let latest = self.settings(profile_id).await?;
-            let version = latest
-                .sections
-                .as_ref()
-                .and_then(|s| s.get(PANELS_SECTION))
-                .map_or(0, |meta| meta.version);
-            let mut section = extract_section(&latest, PANELS_SECTION)
-                .and_then(|raw| parse_profile_panels(&Value::Object(raw)))
-                .unwrap_or(ProfilePanelsSection {
-                    schema: PROFILE_SCHEMA_VERSION,
-                    items: Vec::new(),
-                });
-            let Some(existing) = section.items.iter_mut().find(|p| p.id == target_id) else {
-                return Ok(None);
-            };
-            let next_preview = normalized_preview
-                .clone()
-                .filter(|candidate| candidate != existing.url.trim());
-            if existing.preview_url == next_preview {
-                return Ok(Some(latest));
-            }
-            existing.preview_url = next_preview;
-            let mut patches = BTreeMap::new();
-            patches.insert(
-                PANELS_SECTION.to_owned(),
-                SectionPatch {
-                    version,
-                    value: Some(profile_panels_to_wire(&section)),
-                },
-            );
-            match self.patch_sections(profile_id, &patches).await {
-                Ok(saved) => return Ok(Some(saved)),
-                Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => continue,
                 Err(err) => return Err(err),
             }
         }
@@ -1437,13 +1272,26 @@ fn decode_sections(value: Option<&Value>) -> Option<BTreeMap<String, SectionMeta
     Some(out)
 }
 
-fn decode_settings(value: &Value, path: &str) -> ProfileResult<OrbitProfileSettings> {
-    let obj = value.as_object().ok_or_else(|| invalid(path))?;
-    let document = obj
-        .get("settings")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid(path))?
-        .clone();
+fn decode_settings(raw: &RawValue, path: &str) -> ProfileResult<OrbitProfileSettings> {
+    #[derive(Deserialize)]
+    struct SettingsData<'a> {
+        profile_id: i64,
+        version: i64,
+        updated_at: String,
+        sections: Option<Value>,
+        #[serde(borrow)]
+        settings: indexmap::IndexMap<String, &'a RawValue>,
+    }
+    let data: SettingsData<'_> = serde_json::from_str(raw.get()).map_err(|_| invalid(path))?;
+    let panels_json = data
+        .settings
+        .get(PANELS_SECTION)
+        .map(|raw| raw.get().to_owned());
+    let mut document = Map::new();
+    for (name, value) in data.settings {
+        let parsed = serde_json::from_str(value.get()).map_err(|_| invalid(path))?;
+        document.insert(name, parsed);
+    }
     let workspaces_raw = document
         .get("workspaces")
         .and_then(Value::as_array)
@@ -1453,22 +1301,13 @@ fn decode_settings(value: &Value, path: &str) -> ProfileResult<OrbitProfileSetti
         .map(|entry| decode_workspace(entry, path))
         .collect::<ProfileResult<Vec<_>>>()?;
     Ok(OrbitProfileSettings {
-        profile_id: obj
-            .get("profile_id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| invalid(path))?,
-        version: obj
-            .get("version")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| invalid(path))?,
-        updated_at: obj
-            .get("updated_at")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(path))?
-            .to_owned(),
+        profile_id: data.profile_id,
+        version: data.version,
+        updated_at: data.updated_at,
+        panels_json,
         workspaces,
         document,
-        sections: decode_sections(obj.get("sections")),
+        sections: decode_sections(data.sections.as_ref()),
     })
 }
 
@@ -1826,28 +1665,30 @@ mod tests {
         });
 
         let parsed = parse_profile_panels(&raw).expect("parsed panels");
-        assert_eq!(parsed.schema, 1);
-        assert_eq!(parsed.items.len(), 2);
+        let wire = profile_panels_to_wire(&parsed).unwrap();
         assert_eq!(
-            parsed.items[0].preview_url.as_deref(),
+            serde_json::from_str::<Value>(wire.get()).unwrap()["schema"],
+            2
+        );
+        let descriptors = parsed.orbit_descriptors();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(
+            descriptors[0].preview_url.as_deref(),
             Some("https://feat-metrics.orbit-panel.test")
         );
+        assert_eq!(descriptors[0].orbit_project.as_deref(), Some("orbit-panel"));
         assert_eq!(
-            parsed.items[0].orbit_project.as_deref(),
-            Some("orbit-panel")
-        );
-        assert_eq!(
-            parsed.items[0].effective_url(),
+            descriptors[0].effective_url(),
             "https://feat-metrics.orbit-panel.test"
         );
-        assert!(parsed.items[0].is_preview_active());
-        assert!(parsed.items[0].supports_platform(OrbitPanelPlatform::Desktop));
-        assert!(parsed.items[0].supports_platform(OrbitPanelPlatform::Mobile));
-        assert!(!parsed.items[1].supports_platform(OrbitPanelPlatform::Desktop));
-        assert!(parsed.items[1].supports_platform(OrbitPanelPlatform::Mobile));
-        assert!(!parsed.items[1].is_preview_active());
+        assert!(descriptors[0].is_preview_active());
+        assert!(descriptors[0].supports_platform(OrbitPanelPlatform::Desktop));
+        assert!(descriptors[0].supports_platform(OrbitPanelPlatform::Mobile));
+        assert!(!descriptors[1].supports_platform(OrbitPanelPlatform::Desktop));
+        assert!(descriptors[1].supports_platform(OrbitPanelPlatform::Mobile));
+        assert!(!descriptors[1].is_preview_active());
         assert_eq!(
-            parsed.items[0].tools,
+            descriptors[0].tools,
             vec![OrbitPanelTool {
                 name: "orbit_navigate".to_owned(),
                 description: "Navigate Orbit panel".to_owned(),
@@ -1855,15 +1696,14 @@ mod tests {
             }]
         );
 
-        let wire = Value::Object(profile_panels_to_wire(&parsed));
-        let round_tripped = parse_profile_panels(&wire).expect("round-trip");
-        assert_eq!(round_tripped, parsed);
+        let round_tripped = ProfilePanelsSection::from_json(wire.get()).expect("round-trip");
+        assert_eq!(round_tripped.orbit_descriptors(), descriptors);
     }
 
     #[tokio::test]
     async fn upsert_and_remove_profile_panel_retries_on_conflict() {
         use super::super::gateway::GatewayMethod;
-        use super::super::panels::OrbitPanelPlatform;
+        use crate::panels::{OrbitPanelDescriptor, OrbitPanelPlatform};
 
         let initial_doc = json!({
             "data": {
@@ -1970,9 +1810,10 @@ mod tests {
         let panels = extract_section(&saved, PANELS_SECTION)
             .and_then(|m| parse_profile_panels(&Value::Object(m)))
             .expect("panels present");
-        assert_eq!(panels.items.len(), 2);
-        assert_eq!(panels.items[0].id, "existing");
-        assert_eq!(panels.items[1].id, "orbit");
+        let descriptors = panels.orbit_descriptors();
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].id, "existing");
+        assert_eq!(descriptors[1].id, "orbit");
     }
 
     #[tokio::test]
@@ -2109,15 +1950,13 @@ mod tests {
             extract_section(&updated, PANELS_SECTION).expect("panels section"),
         ))
         .expect("parsed");
-        assert_eq!(parsed.items[0].url, "https://orbit-panel.orbit");
+        let descriptors = parsed.orbit_descriptors();
+        assert_eq!(descriptors[0].url, "https://orbit-panel.orbit");
         assert_eq!(
-            parsed.items[0].preview_url.as_deref(),
+            descriptors[0].preview_url.as_deref(),
             Some("https://feat-ui.orbit-panel.test")
         );
-        assert_eq!(
-            parsed.items[0].orbit_project.as_deref(),
-            Some("orbit-panel")
-        );
+        assert_eq!(descriptors[0].orbit_project.as_deref(), Some("orbit-panel"));
 
         let reset = client
             .set_panel_preview_url(7, "orbit", None)
@@ -2128,8 +1967,11 @@ mod tests {
             extract_section(&reset, PANELS_SECTION).expect("panels section"),
         ))
         .expect("parsed reset");
-        assert_eq!(parsed_reset.items[0].url, "https://orbit-panel.orbit");
-        assert_eq!(parsed_reset.items[0].preview_url, None);
+        assert_eq!(
+            parsed_reset.orbit_descriptors()[0].url,
+            "https://orbit-panel.orbit"
+        );
+        assert_eq!(parsed_reset.orbit_descriptors()[0].preview_url, None);
 
         let missing = client
             .set_panel_preview_url(7, "nonexistent", Some("https://a.test".to_owned()))

@@ -16,7 +16,7 @@
 //!
 //! Notices only invalidate: the read that follows is authoritative. A full list refresh also runs
 //! every 30 s, live or not, because metric-only changes emit no event. While not live, every
-//! second tick tries to connect again.
+//! second tick tries to connect again. Without either NATS feed, each tick also refreshes the profile.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,7 +77,7 @@ pub enum TasksLiveStatus {
 pub enum OrbitRealtimeEvent {
     /// A Node or Instance was created, updated, woken, stopped, deployed, or removed.
     FleetChanged,
-    /// A Conn profile document changed on another device.
+    /// Re-read the bound profile after a notice or a poll without NATS.
     ProfileChanged,
 }
 
@@ -943,6 +943,9 @@ async fn run(
             () = sleep_until_some(follow.batch_at) => follow.flush(),
             () = sleep_until(next_tick) => {
                 follow.enqueue(TasksInvalidation::List);
+                if !follow.live && !follow.profile_nats_open {
+                    follow.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
+                }
                 follow.flush();
                 cycles += 1;
                 if follow.needs_connect() && cycles.is_multiple_of(2) {
@@ -1589,11 +1592,12 @@ mod tests {
         .await;
 
         let _ = events_tx.send(Ok(Some(envelope("node.updated", json!(1), json!({})))));
-        let fleet = timeout(Duration::from_secs(2), events.recv()).await;
-        assert_eq!(
-            fleet.ok().and_then(Result::ok),
-            Some(OrbitRealtimeEvent::FleetChanged)
-        );
+        // Poll invalidations can already be queued from before the connection opened.
+        timeout(Duration::from_secs(2), async {
+            while events.recv().await.unwrap() != OrbitRealtimeEvent::FleetChanged {}
+        })
+        .await
+        .unwrap();
         let _ = profile_tx.send(Ok(Some(ProfileNoticeDelivery::Updated(
             ProfileUpdatedNotice {
                 profile_id: 1,

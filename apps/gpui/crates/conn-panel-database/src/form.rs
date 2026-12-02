@@ -21,6 +21,7 @@ use conn_ui::chrome::CONTROL_RADIUS_PX;
 use conn_ui::chrome::{self, FloatingSurfaceExt as _, UI_LINE_HEIGHT_PX, UI_TEXT_PX};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
+use conn_ui::text::sanitize_single_line;
 
 /// Conn's `Button size="sm"` (`sm:h-7`, 28px; `text-sm`, 14px / 20px; `gap-1.5`, 6px;
 /// `px-[calc(--spacing(2.5)-1px)]`, 9px; `rounded-(--control-radius)`, 6px).
@@ -58,7 +59,7 @@ impl ConnectionFormState {
         window: &mut Window,
         cx: &mut Context<'_, DatabasePanel>,
     ) -> Self {
-        let initial_name_placeholder = name_placeholder(&initial);
+        let initial_name_placeholder = sanitize_single_line(name_placeholder(&initial));
         let initial_port_placeholder = default_port_placeholder(initial.connection.driver);
 
         let name_input = cx.new(|cx| {
@@ -157,7 +158,7 @@ impl ConnectionFormState {
         window: &mut Window,
         cx: &mut Context<'_, DatabasePanel>,
     ) {
-        let placeholder = name_placeholder(&self.draft);
+        let placeholder = sanitize_single_line(name_placeholder(&self.draft));
         self.name_input
             .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
     }

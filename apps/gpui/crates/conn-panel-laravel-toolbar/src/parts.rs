@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use super::LaravelToolbar;
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
 use gpui_kit::TestSupportExt as _;
@@ -325,6 +325,7 @@ pub(super) fn key_value_rows(
 ) -> AnyElement {
     let mut list = div().flex().flex_col().w_full();
     let count = rows.len();
+    let mut ids = ListRowIds::new(format!("browser.laravel-toolbar.kv.{id}"));
     for (index, (key, value)) in rows.into_iter().enumerate() {
         let cell = match value {
             Value::Text(text) if mono => div().font_family(MONO).child(text),
@@ -332,13 +333,11 @@ pub(super) fn key_value_rows(
             Value::Mono(text) => div().font_family(MONO).child(text),
             Value::Element(element) => div().child(element),
         };
+        let row_id = ids.id_for(&key);
         let row = div()
-            .id(SharedString::from(format!("kv-{id}-{key}")))
+            .id(row_id.clone())
             .test_support()
-            .a11y_group(
-                format!("browser.laravel-toolbar.kv.{id}.{key}"),
-                key.clone(),
-            )
+            .a11y_group(row_id, key.clone())
             .flex()
             .flex_row()
             .items_center()

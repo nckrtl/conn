@@ -346,7 +346,7 @@ mod native_tests {
     use conn_mcp_client::{
         McpCapabilities, McpServerInfo,
         servers::new_mcp_server,
-        store::{McpStatus, McpTool},
+        store::{McpServerStore, McpStatus, McpTool},
     };
     use conn_theme::Tokens;
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -359,6 +359,17 @@ mod native_tests {
     fn catalog_sidebar_aligns_with_search_and_examples_follow_the_selected_tool(
         cx: &mut TestAppContext,
     ) {
+        // A store revision from any test can make the panel reload during a frame.
+        let dir = tempfile::tempdir().expect("temporary saved-server store");
+        let path = dir.path().join("mcp.json");
+        let _guard = crate::set_test_store_path(path.clone());
+        let server = new_mcp_server(None);
+        let id = server.id.clone();
+        McpServerStore::transact_file(&path, "fixture", |store, key| {
+            store.project_mut(key).add(server);
+            Ok(())
+        })
+        .expect("seed catalog fixture");
         let (window, _) = cx.update(|cx| {
             gpui_kit::init(cx);
             let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
@@ -367,12 +378,8 @@ mod native_tests {
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
                     let mut panel = McpPanel::new(tokens, window, cx);
-                    // Configure the loaded session in memory. No project/server settings are persisted.
                     panel.project_key = Some("fixture".to_owned());
-                    let server = new_mcp_server(None);
-                    panel.synced_target = Some(("fixture".to_owned(), server.id.clone()));
-                    panel.store = Default::default();
-                    panel.store.project_mut("fixture").add(server);
+                    panel.synced_target = Some(("fixture".to_owned(), id));
                     let key = panel.current_session_key().expect("selected server");
                     let session = panel.sessions.entry(key).or_default();
                     session.status = McpStatus::Connected;

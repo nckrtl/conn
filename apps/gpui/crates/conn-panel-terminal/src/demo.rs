@@ -189,7 +189,6 @@ fn paint_demo(
     let (cw, ch) = (metrics.cell_width, metrics.cell_height);
     let origin = point(bounds.origin.x + px(PAD_PX), bounds.origin.y + px(PAD_PX));
     let foreground = rgb8_to_hsla(palette.foreground);
-    let text_system = window.text_system().clone();
 
     let mut cursor_at = (0_usize, 0_usize);
     for (row, pieces) in LINES.iter().enumerate() {
@@ -197,14 +196,12 @@ fn paint_demo(
         for (text, color) in *pieces {
             let color: Hsla = color.map_or(foreground, |n| rgb8_to_hsla(palette.ansi[n]));
             let run = TextRun {
-                len: text.len(),
                 font: metrics.font.clone(),
                 color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+                ..TextRun::default()
             };
-            let shaped = text_system.shape_line((*text).into(), metrics.size, &[run], Some(px(cw)));
+            let shaped =
+                conn_ui::text::shape_single_line(window, *text, metrics.size, run, Some(px(cw)));
             let at = point(
                 origin.x + px(cw * column as f32),
                 origin.y + px(ch * row as f32),

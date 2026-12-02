@@ -58,6 +58,7 @@ use conn_ui::chrome::{
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
+use conn_ui::text::sanitize_single_line;
 use conn_ui::theme::MONO_FONT;
 
 const COMMAND_PLACEHOLDER: &str = "npx -y @modelcontextprotocol/server-everything";
@@ -989,14 +990,14 @@ impl McpPanel {
                 .update(cx, |s, cx| s.set_value(next_scalars.1.clone(), window, cx));
         }
         self.name_input.update(cx, |s, cx| {
-            s.set_placeholder(placeholder_name, window, cx);
+            s.set_placeholder(sanitize_single_line(placeholder_name), window, cx);
         });
         if should_set(prev_scalars.as_ref().map(|s| s.2.as_str()), &next_scalars.2) {
             self.name_input
                 .update(cx, |s, cx| s.set_value(next_scalars.2.clone(), window, cx));
         }
         self.cwd_input.update(cx, |s, cx| {
-            s.set_placeholder(cwd_placeholder, window, cx);
+            s.set_placeholder(sanitize_single_line(cwd_placeholder), window, cx);
         });
         if should_set(prev_scalars.as_ref().map(|s| s.3.as_str()), &next_scalars.3) {
             self.cwd_input

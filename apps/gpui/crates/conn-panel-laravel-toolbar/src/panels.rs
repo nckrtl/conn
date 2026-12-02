@@ -22,7 +22,7 @@ use super::parts::{
     stat, stat_strip, underline_tabs,
 };
 use super::{LaravelToolbar, PanelId};
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::color::to_hsla;
 use conn_ui::theme::hsla_alpha;
 use gpui_kit::TestSupportExt as _;
@@ -82,7 +82,7 @@ impl LaravelToolbar {
     )]
     fn waterfall_row(
         &self,
-        key: &str,
+        row_id: SharedString,
         label: &str,
         color: gpui_kit::Hsla,
         left: f32,
@@ -95,12 +95,9 @@ impl LaravelToolbar {
         let tokens = &self.tokens;
         let hover = hsla_alpha(tokens.foreground, 0.04);
         h_flex()
-            .id(SharedString::from(format!("waterfall-{key}-{label}")))
+            .id(row_id.clone())
             .test_support()
-            .a11y_group(
-                format!("browser.laravel-toolbar.{key}.{label}"),
-                format!("{label} {value}"),
-            )
+            .a11y_group(row_id, format!("{label} {value}"))
             .w_full()
             .items_center()
             .gap(px(12.0))
@@ -202,6 +199,7 @@ impl LaravelToolbar {
                 })
                 .collect();
             let mut rows = div().flex().flex_col().w_full();
+            let mut ids = ListRowIds::new("browser.laravel-toolbar.timings");
             for stage in &list {
                 let color = self.stage_color(&stage.color);
                 let (start, share) = if total > 0.0 {
@@ -213,7 +211,7 @@ impl LaravelToolbar {
                     (0.0, 0.0)
                 };
                 rows = rows.child(self.waterfall_row(
-                    "timings",
+                    ids.id_for(&stage.label),
                     &stage.label,
                     color,
                     start,
@@ -330,6 +328,7 @@ impl LaravelToolbar {
                 })
                 .collect();
             let mut rows = div().flex().flex_col().w_full();
+            let mut ids = ListRowIds::new("browser.laravel-toolbar.memory");
             for (stage, from, to) in steps {
                 let color = self.stage_color(&stage.color);
                 let value_color = if stage.memory_bytes < 0.0 {
@@ -346,7 +345,7 @@ impl LaravelToolbar {
                     "–".to_owned()
                 };
                 rows = rows.child(self.waterfall_row(
-                    "memory",
+                    ids.id_for(&stage.label),
                     &stage.label,
                     color,
                     ((from.min(to) - low) / span) as f32,

@@ -15,6 +15,7 @@ use conn_state::model_preferences::{
     self as prefs, MODEL_FILTER_THRESHOLD, ModelEntry, ModelGroup, ModelRow,
 };
 use conn_state::providers::ProviderGroup;
+use conn_ui::text::sanitize_single_line;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -308,7 +309,6 @@ impl ProvidersView {
         let expected = expected_texts(&edit.draft);
         edit.inputs
             .retain(|key, _| expected.iter().any(|(k, _)| k == key));
-        let placeholder = edit.draft.slug.clone();
         let mut added = Vec::new();
         for (key, text) in expected {
             if let Some((input, _)) = edit.inputs.get(&key) {
@@ -318,10 +318,10 @@ impl ProvidersView {
                 continue;
             }
             let hint = match key {
-                TextKey::Name => placeholder.clone(),
-                TextKey::OptionId(_) => "optionId".to_owned(),
-                TextKey::OptionLabel(_) | TextKey::ChoiceLabel(..) => "Label".to_owned(),
-                TextKey::ChoiceId(..) => "value".to_owned(),
+                TextKey::Name => sanitize_single_line(edit.draft.slug.as_str()),
+                TextKey::OptionId(_) => "optionId".into(),
+                TextKey::OptionLabel(_) | TextKey::ChoiceLabel(..) => "Label".into(),
+                TextKey::ChoiceId(..) => "value".into(),
             };
             let input = cx.new(|cx| {
                 InputState::new(window, cx)

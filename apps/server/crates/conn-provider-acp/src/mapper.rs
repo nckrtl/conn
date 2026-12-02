@@ -209,6 +209,19 @@ impl<E: Env> std::fmt::Debug for Mapper<E> {
     }
 }
 
+/// Classification of peer activity carried by a root `session/update` notification after
+/// detached/wake/chatter filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnActivity {
+    None,
+    /// Active-turn metadata (e.g. `session_info_update`): confirms initial prompt admission
+    /// without accepting a pending steer after a superseded `end_turn`.
+    Metadata,
+    /// Active-turn execution output (assistant/thought chunks, tool calls, plans, compaction):
+    /// confirms both initial admission and post-handoff steer acceptance.
+    Execution,
+}
+
 impl<E: Env> Mapper<E> {
     pub(crate) fn new(
         env: E,
@@ -261,6 +274,11 @@ impl<E: Env> Mapper<E> {
     /// The current compaction marker, read when a prompt is built.
     pub(crate) fn compaction_marker(&self) -> Option<u64> {
         self.compaction_marker
+    }
+
+    /// Monotonic compaction epoch, incremented only when a new compaction completes.
+    pub(crate) fn compaction_epoch(&self) -> u64 {
+        self.marker_seq
     }
 
     /// A prompt that carried T3's instructions succeeded: the compaction it saw is handled,
@@ -895,9 +913,12 @@ impl<E: Env> Mapper<E> {
         self.session_update_with_activity(params).0
     }
 
-    /// One `session/update` notification, also reporting whether it carried root-turn peer
-    /// activity attributable to the active (non-settled) prompt after detached/wake filtering.
-    pub(crate) fn session_update_with_activity(&mut self, params: &Value) -> (Vec<Out>, bool) {
+    /// One `session/update` notification, also classifying any root-turn peer activity
+    /// attributable to the active (non-settled) prompt after detached/wake filtering.
+    pub(crate) fn session_update_with_activity(
+        &mut self,
+        params: &Value,
+    ) -> (Vec<Out>, TurnActivity) {
         let mut out = Vec::new();
         let session_id = params["sessionId"].as_str().unwrap_or("").to_owned();
         let update = &params["update"];
@@ -931,12 +952,12 @@ impl<E: Env> Mapper<E> {
             self.mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
         }
         if self.project_detached_command(&session_id, kind, update, &mut out) {
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         if self.turn.is_some()
             && self.project_detached_unawaited_tool(&session_id, kind, update, &mut out)
         {
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         if self.driver() == "antigravity" && self.is_root(&session_id) {
             if let Some(turn) = self.turn.as_mut() {
@@ -955,12 +976,16 @@ impl<E: Env> Mapper<E> {
             self.is_root(&session_id) && self.turn.as_ref().is_some_and(|t| !t.bg.prompt_settled);
         if kind == "usage_update" || kind == "session_info_update" {
             self.session_state_update(&session_id, kind, update, &mut out);
-            let activity = active_root_turn && kind == "session_info_update";
+            let activity = if active_root_turn && kind == "session_info_update" {
+                TurnActivity::Metadata
+            } else {
+                TurnActivity::None
+            };
             return (out, activity);
         }
         if self.turn.is_none() {
             self.idle_update(params, &mut out);
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         // A child session's updates belong to its subagent.
         if self.flavor.background.is_some()
@@ -971,21 +996,23 @@ impl<E: Env> Mapper<E> {
                 .is_some_and(|root| root != session_id)
         {
             self.child_session_update(params, &mut out);
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         if self.settled_wake(params, &mut out) {
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         if self.suppressed_chatter(kind) {
-            return (out, false);
+            return (out, TurnActivity::None);
         }
         self.turn_update(kind, update, &mut out);
         self.rearm_deferred_finalize(&mut out);
-        let activity = active_root_turn
+        let activity = if active_root_turn
             && matches!(
                 kind,
                 "agent_message_chunk"
                     | "agent_thought_chunk"
+                    | "agent_message"
+                    | "agent_thought"
                     | "tool_call"
                     | "tool_call_update"
                     | "plan"
@@ -993,7 +1020,11 @@ impl<E: Env> Mapper<E> {
                     | "plan_removed"
                     | "compaction_update"
                     | "compaction_summary_chunk"
-            );
+            ) {
+            TurnActivity::Execution
+        } else {
+            TurnActivity::None
+        };
         (out, activity)
     }
 

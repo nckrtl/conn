@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::connection::{CallError, Connection, Incoming};
 use crate::flavor::{Completion, Flavor, ModelSwitch, StopStyle};
-use crate::mapper::{self, Disposition, Mapper, Out, PromptOutcome};
+use crate::mapper::{self, Disposition, Mapper, Out, PromptOutcome, TurnActivity};
 use crate::ordered::{J, obj};
 use crate::policy;
 use crate::prompt::{self, InstructionState};
@@ -238,6 +238,9 @@ struct State<E: Env> {
     /// Antigravity's overlapping prompt is provisional until its echo, attributable peer activity
     /// after a superseded `end_turn`, or its own non-refusal RPC reply.
     pending_steer: Option<PendingSteer>,
+    /// Earlier prompt requests superseded by an accepted steer before their own reply arrived,
+    /// kept in chronological order until the turn ends so deliveries commit and late usage sums.
+    superseded_requests: Vec<i64>,
     /// Once a steer is queued, subsequent steers for this turn must wait behind it.
     queue_steers: bool,
     /// Duplicate text has no unique wire echo. Its request id still proves acceptance.
@@ -260,6 +263,8 @@ struct State<E: Env> {
     instruction_state: Option<InstructionState>,
     delivered_notes: Option<String>,
     delivered_context: std::collections::HashMap<String, String>,
+    /// Latest compaction epoch for which `delivered_context` has already been cleared.
+    cleared_compaction_epoch: u64,
     snapshot: crate::snapshot::Snapshot,
     loading_snapshot: Option<crate::snapshot::Snapshot>,
     snapshot_enabled: bool,
@@ -315,6 +320,19 @@ fn is_startup_metadata(params: &Value) -> bool {
     )
 }
 
+/// Sideband/metadata updates that can interleave between chunks of the same user message
+/// without starting a new message boundary.
+fn is_echo_sideband_update(kind: &str) -> bool {
+    matches!(
+        kind,
+        "usage_update"
+            | "session_info_update"
+            | "config_option_update"
+            | "available_commands_update"
+            | "current_mode_update"
+    )
+}
+
 impl<E: Env> State<E> {
     fn set_delivery(&mut self, request: i64, delivery: Delivery) {
         if let Some((_, slot)) = self.deliveries.iter_mut().find(|(id, _)| *id == request) {
@@ -341,9 +359,12 @@ impl<E: Env> State<E> {
     }
 
     fn commit_delivery(&mut self, delivery: Delivery) {
-        if self.mapper.compaction_marker() == delivery.compaction_marker {
-            if delivery.compaction_marker.is_some() {
+        if self.mapper.compaction_epoch() == delivery.compaction_epoch {
+            if delivery.compaction_marker.is_some()
+                && self.cleared_compaction_epoch < delivery.compaction_epoch
+            {
                 self.delivered_context.clear();
+                self.cleared_compaction_epoch = delivery.compaction_epoch;
             }
             self.delivered_context
                 .extend(delivery.app_context.into_iter().map(|e| (e.key, e.text)));
@@ -418,7 +439,12 @@ impl InitialPrompt {
     }
 
     fn advance_echo(&self, chunk: &str, state: &mut EchoAccumulator) -> bool {
-        let Self::Pending { echoes, .. } = self else {
+        let Self::Pending {
+            retrying: false,
+            echoes,
+            ..
+        } = self
+        else {
             return false;
         };
         state.advance(echoes, chunk)
@@ -587,6 +613,8 @@ struct Delivery {
     notes: Option<String>,
     /// The compaction marker the prompt saw when it was built.
     compaction_marker: Option<u64>,
+    /// The monotonic compaction epoch when the prompt was built.
+    compaction_epoch: u64,
 }
 
 pub struct AcpSession {
@@ -948,6 +976,7 @@ impl AcpSession {
             };
             // A compacted session gets T3's instructions and notes again.
             let compaction_marker = state.mapper.compaction_marker();
+            let compaction_epoch = state.mapper.compaction_epoch();
             let previous = if compaction_marker.is_some() {
                 None
             } else {
@@ -1023,6 +1052,7 @@ impl AcpSession {
                 instruction_state: (text != message_text).then_some(instruction_state),
                 notes: send_notes.then_some(notes.clone()),
                 compaction_marker,
+                compaction_epoch,
             };
             let mut params = obj()
                 .with("sessionId", session_id.clone())
@@ -1049,6 +1079,7 @@ impl AcpSession {
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
             state.deliveries.clear();
+            state.superseded_requests.clear();
             if flavor.driver == "antigravity" {
                 let initial_echoes = build_echo_candidates(
                     &text_blocks,
@@ -1163,6 +1194,7 @@ impl AcpSession {
                 retry_prompt: None,
                 initial_prompt: InitialPrompt::Ready,
                 pending_steer: None,
+                superseded_requests: Vec::new(),
                 queue_steers: false,
                 prompt_texts: Default::default(),
                 echo_state: EchoAccumulator::Fresh,
@@ -1171,6 +1203,7 @@ impl AcpSession {
                 instruction_state: None,
                 delivered_notes: None,
                 delivered_context: Default::default(),
+                cleared_compaction_epoch: 0,
                 snapshot: Default::default(),
                 loading_snapshot: None,
                 snapshot_enabled: false,
@@ -1386,7 +1419,9 @@ impl Inner {
             state.instruction_state = None;
             state.delivered_notes = None;
             state.deliveries.clear();
+            state.superseded_requests.clear();
             state.mapper.reset_compaction();
+            state.cleared_compaction_epoch = state.mapper.compaction_epoch();
             let stopper = Stopper::new(stop);
             state.stopper = Some(stopper.clone());
             state.runtime = Some(Runtime {
@@ -1673,6 +1708,7 @@ impl Inner {
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
             state.deliveries.clear();
+            state.superseded_requests.clear();
             state.generation += 1;
             state.runtime = None;
             state.stopper.clone()
@@ -1699,6 +1735,7 @@ impl Inner {
         state.prompt_request = None;
         state.retry_prompt = None;
         state.deliveries.clear();
+        state.superseded_requests.clear();
         state.initial_prompt.mark_ready();
         state.echo_state.reset();
         state.echo_message_id = None;
@@ -1753,6 +1790,12 @@ impl Inner {
     fn accept_steer(self: &Arc<Self>, state: &mut State<DynEnv>, mut steer: PendingSteer) {
         if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
             self.finish_superseded_prompt(state, prev_id, &prev_result);
+        } else if state.active_prompt.is_some()
+            && let Some(prev_id) = state.prompt_request
+            && prev_id != steer.request
+            && !state.superseded_requests.contains(&prev_id)
+        {
+            state.superseded_requests.push(prev_id);
         }
         state.prompt_request = Some(steer.request);
         state.retry_prompt = None;
@@ -1774,7 +1817,8 @@ impl Inner {
         // `ConfigOptionsUpdated` and `AvailableCommandsUpdated`: the session's options follow
         // the agent, and the observer hears both.
         let update = &params["update"];
-        if update["sessionUpdate"] == "user_message_chunk"
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        if kind == "user_message_chunk"
             && update["content"]["type"] == "text"
             && let Some(echo) = update["content"]["text"].as_str()
         {
@@ -1783,58 +1827,61 @@ impl Inner {
                 state.echo_state.reset();
                 state.echo_message_id = message_id.map(str::to_owned);
             }
-            if state
-                .initial_prompt
-                .advance_echo(echo, &mut state.echo_state)
-            {
-                state.initial_prompt.mark_ready();
-                state.retry_prompt = None;
-                state.echo_message_id = None;
-            } else if state.echo_state.is_fresh()
-                && let Some(pos) = state.trailing_echo_blocks.iter().position(|b| b == echo)
-            {
-                // Consume a known trailing block (e.g. `<runtime_info>`) from the initial prompt
-                // without transitioning the matcher into `Rejected`.
-                state.trailing_echo_blocks.remove(pos);
-            } else if let Some(steer) = state.pending_steer.as_ref()
-                && state.echo_state.advance(&steer.echoes, echo)
-                && let Some(steer) = state.pending_steer.take()
-            {
-                state.echo_message_id = None;
-                self.accept_steer(state, steer);
+            if !matches!(
+                state.initial_prompt,
+                InitialPrompt::Pending { retrying: true, .. }
+            ) {
+                if state
+                    .initial_prompt
+                    .advance_echo(echo, &mut state.echo_state)
+                {
+                    state.initial_prompt.mark_ready();
+                    state.retry_prompt = None;
+                    state.echo_message_id = None;
+                } else if state.echo_state.is_fresh()
+                    && let Some(pos) = state.trailing_echo_blocks.iter().position(|b| b == echo)
+                {
+                    // Consume a known trailing block (e.g. `<runtime_info>`) from the initial
+                    // prompt without transitioning the matcher into `Rejected`.
+                    state.trailing_echo_blocks.remove(pos);
+                } else if let Some(steer) = state.pending_steer.as_ref()
+                    && state.echo_state.advance(&steer.echoes, echo)
+                    && let Some(steer) = state.pending_steer.take()
+                {
+                    state.echo_message_id = None;
+                    self.accept_steer(state, steer);
+                }
             }
-        } else if update["sessionUpdate"] != "user_message_chunk" {
+        } else if kind != "user_message_chunk" && !is_echo_sideband_update(kind) {
             state.echo_state.reset();
             state.echo_message_id = None;
         }
         if matches!(
-            update["sessionUpdate"].as_str(),
-            Some(
-                "agent_message_chunk"
-                    | "agent_thought_chunk"
-                    | "agent_message"
-                    | "agent_thought"
-                    | "tool_call"
-                    | "tool_call_update"
-                    | "plan"
-                    | "plan_update"
-                    | "compaction_update"
-                    | "usage_update"
-            )
+            kind,
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "agent_message"
+                | "agent_thought"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "plan_update"
+                | "compaction_update"
+                | "usage_update"
         ) {
             state.last_progress = tokio::time::Instant::now();
         }
-        if update["sessionUpdate"] == "current_mode_update" {
+        if kind == "current_mode_update" {
             state.setup["modes"]["currentModeId"] = update["currentModeId"].clone();
         }
-        if update["sessionUpdate"] == "config_option_update"
+        if kind == "config_option_update"
             && let Some(options) = update.get("configOptions").filter(|o| o.is_array())
         {
             state.setup["configOptions"] = options.clone();
             state.config_updates += 1;
             self.observe(state, HeldUpdate::ConfigOptions(options.clone()));
         }
-        if update["sessionUpdate"] == "available_commands_update"
+        if kind == "available_commands_update"
             && let Some(commands) = update.get("availableCommands").filter(|c| c.is_array())
         {
             state.commands = commands.as_array().map(|a| {
@@ -1851,17 +1898,26 @@ impl Inner {
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
         let (outs, turn_activity) = state.mapper.session_update_with_activity(params);
-        if turn_activity {
-            if state.initial_prompt.is_awaiting_evidence() {
-                state.initial_prompt.mark_ready();
-                state.retry_prompt = None;
-            } else if state
-                .pending_steer
-                .as_ref()
-                .is_some_and(PendingSteer::previous_superseded_ok)
-                && let Some(steer) = state.pending_steer.take()
-            {
-                self.accept_steer(state, steer);
+        match turn_activity {
+            TurnActivity::None => {}
+            TurnActivity::Metadata => {
+                if state.initial_prompt.is_awaiting_evidence() {
+                    state.initial_prompt.mark_ready();
+                    state.retry_prompt = None;
+                }
+            }
+            TurnActivity::Execution => {
+                if state.initial_prompt.is_awaiting_evidence() {
+                    state.initial_prompt.mark_ready();
+                    state.retry_prompt = None;
+                } else if state
+                    .pending_steer
+                    .as_ref()
+                    .is_some_and(PendingSteer::previous_superseded_ok)
+                    && let Some(steer) = state.pending_steer.take()
+                {
+                    self.accept_steer(state, steer);
+                }
             }
         }
         self.deliver(state, outs).await;
@@ -2353,6 +2409,7 @@ impl Inner {
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
             state.deliveries.clear();
+            state.superseded_requests.clear();
             state.initial_prompt.mark_ready();
             state.queue_steers = false;
         }
@@ -2508,6 +2565,7 @@ impl Inner {
                 state.prompt_request = None;
                 state.retry_prompt = None;
                 state.deliveries.clear();
+                state.superseded_requests.clear();
                 state.pending_steer.take();
                 state.mapper.clear_steer_hold();
                 state.initial_prompt.mark_ready();
@@ -2630,6 +2688,9 @@ impl Inner {
                         );
                     let retry = params.clone();
                     if let Some(id) = rt.connection.send("session/prompt", params).await {
+                        if let Some(prev) = request.or(state.prompt_request) {
+                            state.rekey_delivery(prev, id);
+                        }
                         state.retry_prompt = Some(retry);
                         state.resumed_outcome = true;
                         state.prompt_request = Some(id);
@@ -2665,10 +2726,20 @@ impl Inner {
         }
         let delivery = state.take_delivery(request);
         // Grok cancels locally, refusals discard the prompt, and errors need a retry.
-        if let Some(delivery) = delivery
-            && matches!(&outcome, PromptOutcome::Stopped(reason) if reason != "cancelled" && reason != "refusal" && reason != "error")
-        {
-            state.commit_delivery(delivery);
+        if matches!(
+            &outcome,
+            PromptOutcome::Stopped(reason)
+                if reason != "cancelled" && reason != "refusal" && reason != "error"
+        ) {
+            let superseded_ids = state.superseded_requests.clone();
+            for superseded_id in superseded_ids {
+                if let Some(superseded_delivery) = state.take_delivery(Some(superseded_id)) {
+                    state.commit_delivery(superseded_delivery);
+                }
+            }
+            if let Some(delivery) = delivery {
+                state.commit_delivery(delivery);
+            }
         }
         if native_reply_pending {
             state.mapper.mark_native_reply_pending();
@@ -2958,7 +3029,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         } else {
                             (id, result)
                         }
-                    } else if state.has_delivery(id) {
+                    } else if state.has_delivery(id) || state.superseded_requests.contains(&id) {
+                        state.superseded_requests.retain(|&req| req != id);
                         if state.mapper.has_turn() {
                             inner.finish_superseded_prompt(&mut state, id, &result);
                         } else {
@@ -3013,6 +3085,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             state.prompt_request = new_request;
                             if let Some(new_id) = new_request {
                                 state.rekey_delivery(id, new_id);
+                                state.echo_state.reset();
+                                state.echo_message_id = None;
                                 state.initial_prompt.reset_after_retry();
                             }
                         }
@@ -3037,6 +3111,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     state.prompt_request = None;
                     state.retry_prompt = None;
                     state.deliveries.clear();
+                    state.superseded_requests.clear();
                     state.pending_steer.take();
                     state.mapper.clear_steer_hold();
                     state.initial_prompt.mark_ready();
@@ -3873,7 +3948,8 @@ impl Session for AcpSession {
                     .into_iter()
                     .filter(|e| {
                         !input.message.text.trim_start().starts_with('/')
-                            && state.delivered_context.get(&e.key) != Some(&e.text)
+                            && (state.mapper.compaction_marker().is_some()
+                                || state.delivered_context.get(&e.key) != Some(&e.text))
                     })
                     .collect();
                 let notes: Vec<_> = entries
@@ -3891,7 +3967,8 @@ impl Session for AcpSession {
                     .with_opt("content", (!images.is_empty()).then_some(J::Arr(images)));
                 let generation = state.generation;
                 let epoch = state.activation_epoch;
-                let marker = state.mapper.compaction_marker();
+                let compaction_marker = state.mapper.compaction_marker();
+                let compaction_epoch = state.mapper.compaction_epoch();
                 drop(state);
                 let reply = connection
                     .setup_call("_x.ai/interject", params)
@@ -3903,8 +3980,14 @@ impl Session for AcpSession {
                 let mut state = inner.state.lock().await;
                 if state.generation == generation
                     && state.activation_epoch == epoch
-                    && state.mapper.compaction_marker() == marker
+                    && state.mapper.compaction_epoch() == compaction_epoch
                 {
+                    if compaction_marker.is_some()
+                        && state.cleared_compaction_epoch < compaction_epoch
+                    {
+                        state.delivered_context.clear();
+                        state.cleared_compaction_epoch = compaction_epoch;
+                    }
                     for (_, pending) in &mut state.deliveries {
                         pending
                             .app_context
@@ -3985,12 +4068,15 @@ impl Session for AcpSession {
                 .session_id
                 .clone()
                 .ok_or(ProviderError::SessionStopped)?;
+            let compaction_marker = state.mapper.compaction_marker();
+            let compaction_epoch = state.mapper.compaction_epoch();
             let entries: Vec<_> = input
                 .app_context
                 .into_iter()
                 .filter(|e| {
                     !input.message.text.trim_start().starts_with('/')
-                        && state.delivered_context.get(&e.key) != Some(&e.text)
+                        && (compaction_marker.is_some()
+                            || state.delivered_context.get(&e.key) != Some(&e.text))
                 })
                 .collect();
             let notes: Vec<_> = entries
@@ -4035,7 +4121,8 @@ impl Session for AcpSession {
                 app_context: entries,
                 instruction_state: None,
                 notes: None,
-                compaction_marker: state.mapper.compaction_marker(),
+                compaction_marker,
+                compaction_epoch,
             };
             state.pending_steer = Some(PendingSteer {
                 request,
@@ -4202,6 +4289,7 @@ impl Session for AcpSession {
                 }
                 state.closed = true;
                 state.pending_steer.take();
+                state.superseded_requests.clear();
                 state.mapper.clear_steer_hold();
                 state.initial_prompt.mark_ready();
                 state.echo_state.reset();
@@ -4539,7 +4627,9 @@ mod mcp_tests {
 
 #[cfg(test)]
 mod echo_tests {
-    use super::{EchoAccumulator, MAX_ECHO_BUFFER_BYTES, build_echo_candidates};
+    use super::{
+        EchoAccumulator, MAX_ECHO_BUFFER_BYTES, build_echo_candidates, is_echo_sideband_update,
+    };
 
     #[test]
     fn echo_candidates_cover_per_block_concatenated_and_chunked_matches() {
@@ -4602,5 +4692,41 @@ mod echo_tests {
         let mut acc = EchoAccumulator::Fresh;
         assert!(!acc.advance(&candidates, &huge));
         assert_eq!(acc, EchoAccumulator::Rejected);
+    }
+
+    #[test]
+    fn sideband_metadata_updates_preserve_rejected_echo_state() {
+        for kind in [
+            "usage_update",
+            "session_info_update",
+            "config_option_update",
+            "available_commands_update",
+            "current_mode_update",
+        ] {
+            assert!(is_echo_sideband_update(kind), "expected sideband: {kind}");
+        }
+        for kind in [
+            "agent_thought_chunk",
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "plan",
+        ] {
+            assert!(
+                !is_echo_sideband_update(kind),
+                "expected turn boundary: {kind}"
+            );
+        }
+
+        // Simulate `"say "` -> `usage_update` -> `"hello"` staying rejected.
+        let candidates = build_echo_candidates(&["hello".to_owned()], Some(0), &["hello"]);
+        let mut acc = EchoAccumulator::Fresh;
+        assert!(!acc.advance(&candidates, "say "));
+        assert_eq!(acc, EchoAccumulator::Rejected);
+        if !is_echo_sideband_update("usage_update") {
+            acc.reset();
+        }
+        assert_eq!(acc, EchoAccumulator::Rejected);
+        assert!(!acc.advance(&candidates, "hello"));
     }
 }

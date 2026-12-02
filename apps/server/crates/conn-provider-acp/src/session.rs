@@ -5125,6 +5125,113 @@ mod spawn_tests {
         assert!(pid > 0 && wait_gone(pid, Duration::from_secs(5)).await);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn close_preserves_terminal_when_command_watchdog_is_blocked_draining() {
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1"}}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let mut config = config();
+        config.flavor = &crate::antigravity::ANTIGRAVITY;
+        config.instance_id = "antigravity".into();
+        let (tx, mut events) = mpsc::channel(1);
+        let (session, _) =
+            AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+        let inner = &session.inner;
+        let fixture: Value =
+            serde_json::from_str(include_str!("../testdata/grok/turn_interrupt.json")).unwrap();
+        let input = crate::testing::turn_input(
+            &fixture["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["method"] == "startTurn")
+                .unwrap()["input"],
+        );
+        {
+            let mut state = inner.state.lock().await;
+            let _ = state.mapper.begin_turn(&input, "s1", "build");
+            let _ = state.mapper.session_update(&json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "command",
+                    "title": "Run command", "kind": "execute", "status": "in_progress",
+                    "rawInput": {"CommandLine": "build", "WaitMsBeforeAsync": 1000}}
+            }));
+            let generation = state.generation;
+            inner.finish_settled_turn_queued(
+                &mut state,
+                generation,
+                PromptOutcome::Stopped("end_turn".into()),
+                Vec::new(),
+                false,
+            );
+            assert!(state.mapper.has_turn(), "the command must hold the turn");
+            assert!(state.prompt_watchdog.is_some());
+        }
+        // Register the watchdog's sleep before advancing the paused clock.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+
+        // The final provider-thread update follows provider_turn.updated and precedes
+        // turn.terminal. Leave that update in the one-slot channel so the watchdog
+        // blocks specifically while delivering turn.terminal.
+        loop {
+            let event = events.recv().await.expect("watchdog events");
+            if serde_json::to_value(event).unwrap()["type"] == "provider_turn.updated" {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(events.len(), 1, "the final thread update fills the channel");
+        assert!(inner.event_drain_lock.try_lock().is_err());
+        assert!(!inner.state.lock().await.mapper.has_turn());
+
+        // Poll close before releasing channel capacity: it must abort the watchdog
+        // while the latter is blocked in drain_events.
+        let mut close = session.close();
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(inner.state.lock().await.closed);
+        let (_, drained) = tokio::join!(close, async {
+            let mut drained = Vec::new();
+            while let Some(event) = events.recv().await {
+                drained.push(serde_json::to_value(event).unwrap());
+            }
+            drained
+        });
+        assert_eq!(
+            drained
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["provider_thread.updated", "turn.terminal"],
+            "close must preserve FIFO delivery without losing or duplicating the terminal event"
+        );
+        assert_eq!(drained[1]["status"], "completed");
+    }
+
     /// `close` during a restart's spawn returns only after the new agent is stopped.
     #[tokio::test(flavor = "current_thread")]
     async fn close_waits_for_a_restart_spawn_in_flight() {

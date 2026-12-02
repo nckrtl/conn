@@ -349,7 +349,7 @@ pub(crate) struct Inner {
     /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
     /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
-    pub(crate) shutdown_entered: std::sync::atomic::AtomicBool,
+    pub(crate) shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
     /// Woken when `shutdown()` or `Drop` runs so retry backoffs exit immediately.
     pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
@@ -608,7 +608,7 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
-                shutdown_entered: std::sync::atomic::AtomicBool::new(false),
+                shutdown_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 shutdown_wake: Arc::new(tokio::sync::Notify::new()),
                 home,
                 scratch,
@@ -2939,6 +2939,7 @@ impl Engine for SqliteEngine {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
 

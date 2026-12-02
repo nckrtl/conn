@@ -1319,11 +1319,11 @@ async fn steer_backoff_stops_on_shutdown_without_calling_steer_turn() {
     )
     .await;
 
-    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     {
         let mut hooks = crate::lock(&engine.inner().worker_hooks);
         hooks.steer_read_busy_faults = 1;
-        hooks.steer_busy = Some(busy_tx);
+        hooks.steer_backoff_entered = Some(entered_tx);
     }
     let inner = engine.inner().clone();
     let steer_task = tokio::spawn(async move {
@@ -1339,9 +1339,9 @@ async fn steer_backoff_stops_on_shutdown_without_calling_steer_turn() {
             .await
     });
 
-    timeout(Duration::from_secs(5), busy_rx)
+    timeout(Duration::from_secs(5), entered_rx)
         .await
-        .expect("steer entered read retry backoff")
+        .expect("steer parked inside wait_steer_retry backoff")
         .unwrap();
     engine.shutdown().await;
 
@@ -1408,13 +1408,13 @@ async fn steer_backoff_stops_on_ownership_loss_without_calling_steer_turn() {
     )
     .await;
 
-    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     {
         let mut hooks = crate::lock(&engine.inner().worker_hooks);
         // Only one busy fault: the retry read after sleep would succeed if ownership were not
         // re-checked after waking from backoff.
         hooks.steer_read_busy_faults = 1;
-        hooks.steer_busy = Some(busy_tx);
+        hooks.steer_backoff_entered = Some(entered_tx);
     }
     let inner = engine.inner().clone();
     let steer_task = tokio::spawn(async move {
@@ -1430,9 +1430,9 @@ async fn steer_backoff_stops_on_ownership_loss_without_calling_steer_turn() {
             .await
     });
 
-    timeout(Duration::from_secs(5), busy_rx)
+    timeout(Duration::from_secs(5), entered_rx)
         .await
-        .expect("steer entered read retry backoff")
+        .expect("steer parked inside wait_steer_retry backoff")
         .unwrap();
 
     // Another engine takes ownership of the database while the old steer sleeps in backoff.
@@ -1560,5 +1560,314 @@ async fn declined_web_steer_on_archived_thread_fails_without_creating_queued_run
             .count(),
         0,
         "declined web steer on archived thread must not create a queued run"
+    );
+}
+
+/// Calling `begin_shutdown()` wakes a steer parked inside `wait_steer_retry` immediately so
+/// graceful drain is never stalled on a long backoff sleep.
+#[tokio::test(flavor = "current_thread")]
+async fn begin_shutdown_wakes_sleeping_steer_backoff_immediately() {
+    let db = TempDb::new("steer-begin-shutdown-wake");
+    let (engine, provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "woken by begin_shutdown",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig",
+            "threadId": "t1",
+            "runId": orig,
+        }),
+    )
+    .await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut hooks = crate::lock(&engine.inner().worker_hooks);
+        hooks.steer_read_busy_faults = 1;
+        hooks.steer_backoff_entered = Some(entered_tx);
+    }
+    let inner = engine.inner().clone();
+    let steer_task = tokio::spawn(async move {
+        inner
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB3".into()),
+                command_id: Some("steer-begin-shutdown".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("steer parked inside wait_steer_retry backoff")
+        .unwrap();
+    let started = std::time::Instant::now();
+    engine.begin_shutdown();
+
+    // Must wake immediately via `shutdown_wake` rather than waiting out the 100ms+ backoff.
+    let settlement = timeout(Duration::from_millis(50), steer_task)
+        .await
+        .expect("begin_shutdown woke sleeping steer retry immediately")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "expected immediate wake, took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(settlement, EffectSettlement::Settle(Err(_))));
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// Drop during `app_context` (right before the final provider boundary) and a permanent
+/// ownership-read error both fail closed without calling `live.session.steer_turn`.
+#[tokio::test(flavor = "current_thread")]
+async fn steer_provider_boundary_and_fail_closed_ownership_block_stale_delivery() {
+    // 1. Engine Drop after `app_context` resolves prevents invoking `steer_turn`.
+    let db = TempDb::new("steer-drop-at-provider-boundary");
+    let (engine, provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "dropped before steer_turn",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig",
+            "threadId": "t1",
+            "runId": orig,
+        }),
+    )
+    .await;
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    crate::lock(&engine.inner().worker_hooks).steer_before_turn_pause =
+        Some((paused_tx, release_rx));
+    let inner = engine.inner().clone();
+    let steer_task = tokio::spawn(async move {
+        inner
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB4".into()),
+                command_id: Some("steer-drop-boundary".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    timeout(Duration::from_secs(5), paused_rx)
+        .await
+        .expect("steer paused right after app_context, before steer_turn gate")
+        .unwrap();
+    drop(engine);
+    release_tx.send(()).unwrap();
+
+    let settlement = timeout(Duration::from_secs(5), steer_task)
+        .await
+        .expect("steer completed after drop")
+        .unwrap();
+    assert!(matches!(settlement, EffectSettlement::Settle(Err(_))));
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "engine Drop after app_context must prevent calling steer_turn"
+    );
+
+    // 2. Permanent ownership-check read failure fails closed (no `steer_turn` call).
+    let db2 = TempDb::new("steer-owns-fail-closed");
+    let (engine2, provider2) = open_with(&db2, FakeProvider::new("claudeAgent"));
+    dispatch(&engine2, create("t1", "c1")).await;
+    let mut thread2 = engine2
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread2).await;
+    dispatch(&engine2, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread2).await;
+    dispatch(
+        &engine2,
+        message_with(
+            "t1",
+            "c3",
+            "owns fault",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig2 = wait_for_requeued_run(&mut thread2, "message:c3", &[]).await;
+    dispatch(
+        &engine2,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig2",
+            "threadId": "t1",
+            "runId": orig2,
+        }),
+    )
+    .await;
+
+    crate::lock(&engine2.inner().worker_hooks).steer_owns_fault = true;
+    let settlement2 = engine2
+        .inner()
+        .clone()
+        .run_effect(Effect::Steer {
+            thread_id: "t1".into(),
+            run_id: "run:t1:1".into(),
+            message_id: "message:c3".into(),
+            attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB5".into()),
+            command_id: Some("steer-owns-fault".into()),
+            model_selection: None,
+        })
+        .await;
+    assert!(matches!(settlement2, EffectSettlement::Settle(Err(_))));
+    assert_eq!(
+        provider2
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "permanent ownership read fault must fail closed before steer_turn"
+    );
+}
+
+/// If `shutdown()` enters while the fallback `message.dispatch` is awaiting commit,
+/// `SteerFallbackCommitGate` refuses the commit atomically so no queued follow-up run is written.
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_during_fallback_commit_is_refused_atomically_by_commit_gate() {
+    let db = TempDb::new("steer-fallback-commit-gate-shutdown");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent").without_steering());
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "shutdown during commit",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    let orig = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-run.cancel",
+            "commandId": "cancel-orig",
+            "threadId": "t1",
+            "runId": orig,
+        }),
+    )
+    .await;
+
+    let attempt_id = "01ARZ3NDEKTSV4RRFFQ69G5FB6";
+    let fallback_cid = format!("command:steer-follow-up-attempt:{attempt_id}");
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *crate::lock(&engine.inner().commit_pause) = Some(crate::engine::CommitPause {
+        command_id: fallback_cid,
+        paused: paused_tx,
+        release: release_rx,
+    });
+
+    let inner = engine.inner().clone();
+    let steer_task = tokio::spawn(async move {
+        inner
+            .run_effect(Effect::Steer {
+                thread_id: "t1".into(),
+                run_id: "run:t1:1".into(),
+                message_id: "message:c3".into(),
+                attempt_id: Some(attempt_id.into()),
+                command_id: Some("steer-commit-gate".into()),
+                model_selection: None,
+            })
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || paused_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("fallback dispatch paused right before commit_gate");
+
+    engine.shutdown().await;
+    release_tx.send(()).unwrap();
+
+    let settlement = timeout(Duration::from_secs(5), steer_task)
+        .await
+        .expect("fallback steer completed after commit gate refusal")
+        .unwrap();
+    assert!(
+        matches!(&settlement, EffectSettlement::Settle(Err(e)) if e.contains("access was revoked")),
+        "expected commit-gate refusal, got something else"
+    );
+    let p = projection(&engine, "t1").await;
+    assert_eq!(
+        p["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "queued")
+            .count(),
+        0,
+        "shutdown racing fallback commit must not persist a queued follow-up run"
     );
 }

@@ -596,6 +596,7 @@ impl SqliteEngine {
         let steer_commit_gate = Arc::new(crate::runner::SteerFallbackCommitGate::new(
             Arc::clone(&shutdown_entered),
             Arc::clone(&engine_dropped),
+            store.interrupt_handle(),
         ));
         let engine = Self {
             inner: Arc::new(Inner {
@@ -2899,10 +2900,15 @@ impl Engine for SqliteEngine {
             self.inner
                 .shutting_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Synchronously close the steer gate on the very first poll of `shutdown()`, before
+            // any `.await`, so no new fallback commit or `steer_turn` can be admitted after
+            // `shutdown()` begins; then asynchronously await any already-admitted commit.
+            let has_in_flight = self.inner.steer_commit_gate.close_for_shutdown();
             self.inner.shutdown_wake.notify_waiters();
             self.inner.effects_wake.notify_one();
-            let gate = Arc::clone(&self.inner.steer_commit_gate);
-            let _ = tokio::task::spawn_blocking(move || gate.close_for_shutdown()).await;
+            if has_in_flight {
+                self.inner.steer_commit_gate.wait_drained().await;
+            }
             // No launch starts after the flag. Admitted ones get their worktree setup
             // cancelled (conn-vcs removes what it made) and a grace to commit or clean up, as
             // T3 closes its preparation scope. A worktree a crash leaves stays on disk, as

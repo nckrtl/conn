@@ -341,6 +341,12 @@ impl Store {
         &self.conn
     }
 
+    /// Lock-free handle that interrupts an in-progress SQLite statement or commit on this
+    /// store's writer connection without acquiring the store mutex.
+    pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
     pub(crate) fn set_clock(&mut self, clock: std::sync::Arc<dyn crate::clock::Clock>) {
         self.clock = clock;
     }

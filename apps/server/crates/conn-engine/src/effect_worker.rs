@@ -89,6 +89,14 @@ pub(crate) struct TestHooks {
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
+    /// Fired after `verify_steer_delivery_open` returns `Ok(())`, right before acquiring
+    /// `live.state` in `runner.rs::steer`.
+    pub(crate) steer_before_live_state_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    /// Fired immediately before blocking on `lock(&live.state)` in `runner.rs::steer`.
+    pub(crate) steer_entering_live_state: Option<tokio::sync::oneshot::Sender<()>>,
     /// The next `steer_owns_store` check fails with a permanent store error (`runner.rs`).
     pub(crate) steer_owns_fault: bool,
 }

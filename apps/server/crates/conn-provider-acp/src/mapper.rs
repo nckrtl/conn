@@ -105,6 +105,9 @@ struct Turn {
     /// Unnamed assistant segments are dropped when a tool update closes them.
     closed_assistant_warning: bool,
     prompt_usage: Option<Value>,
+    /// True while an earlier superseded prompt request for this turn has not replied yet,
+    /// so finalization labels current usage `partial` rather than `complete`.
+    pending_usage_requests: bool,
     reasoning: TextStream,
     tools: HashMap<String, ToolState>,
     tool_started_at: HashMap<String, String>,
@@ -199,6 +202,67 @@ pub(crate) struct Mapper<E: Env> {
     carryover: Option<Box<Turn>>,
     /// What `/mcp` kept of each Conn MCP call; `None` without `/mcp`.
     pub(crate) tool_results: Option<conn_provider::McpToolResults>,
+    /// Snapshot of the latest finalized turn when earlier superseded requests were still
+    /// outstanding at finalization, so late usage replies can reconcile its `provider_turn.updated`.
+    last_finalized_turn: Option<FinalizedTurnSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FinalizedTurnSnapshot {
+    pub(crate) thread_id: String,
+    pub(crate) payload: Value,
+    pub(crate) status: String,
+    pub(crate) prompt_usage: Option<Value>,
+    pub(crate) has_subagents: bool,
+}
+
+pub(crate) fn merge_prompt_usage(previous: Option<&Value>, usage: &Value) -> Option<Value> {
+    let (Some(input), Some(output)) = (
+        usage["inputTokens"].as_u64(),
+        usage["outputTokens"].as_u64(),
+    ) else {
+        return None;
+    };
+    let read = usage["cachedReadTokens"].as_u64();
+    let input = input.saturating_add(read.unwrap_or_default());
+    let mut counters = json!({"inputTokens": input, "outputTokens": output});
+    for (key, value) in [
+        ("cachedInputTokens", read),
+        (
+            "cacheCreationTokens",
+            usage["cachedWriteTokens"]
+                .as_u64()
+                .map(|v| v.min(input.saturating_sub(read.unwrap_or_default()))),
+        ),
+        (
+            "reasoningTokens",
+            usage["thoughtTokens"].as_u64().map(|v| v.min(output)),
+        ),
+    ] {
+        if let Some(count) = value {
+            counters[key] = json!(count);
+        }
+    }
+    if let Some(previous) = previous {
+        for key in [
+            "inputTokens",
+            "outputTokens",
+            "cachedInputTokens",
+            "cacheCreationTokens",
+            "reasoningTokens",
+        ] {
+            let total = match (previous[key].as_u64(), counters[key].as_u64()) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(total) = total {
+                counters[key] = json!(total);
+            }
+        }
+    }
+    Some(counters)
 }
 
 impl<E: Env> std::fmt::Debug for Mapper<E> {
@@ -251,6 +315,7 @@ impl<E: Env> Mapper<E> {
             detached_turns: Vec::new(),
             carryover: None,
             tool_results: None,
+            last_finalized_turn: None,
         }
     }
 
@@ -489,6 +554,7 @@ impl<E: Env> Mapper<E> {
             assistant: TextStream::default(),
             closed_assistant_warning: false,
             prompt_usage: None,
+            pending_usage_requests: false,
             reasoning: TextStream::default(),
             tools: HashMap::new(),
             tool_started_at: HashMap::new(),
@@ -568,11 +634,14 @@ impl<E: Env> Mapper<E> {
             let mut usage = turn.prompt_usage.clone().unwrap_or_else(|| json!({}));
             usage["usageScope"] = json!("main_agent");
             usage["hasSubagents"] = json!(!turn.subagents.list.is_empty());
-            usage["usageStatus"] = json!(match (&turn.prompt_usage, status) {
-                (None, _) => "unavailable",
-                (Some(_), "completed") => "complete",
-                _ => "partial",
-            });
+            usage["usageStatus"] =
+                json!(
+                    match (&turn.prompt_usage, status, turn.pending_usage_requests) {
+                        (None, _, _) => "unavailable",
+                        (Some(_), "completed", false) => "complete",
+                        _ => "partial",
+                    }
+                );
             set(&mut payload, "turnTokenUsage", usage);
             if let Some(model) = &turn.executed_model {
                 set(&mut payload, "model", json!(model));
@@ -2028,54 +2097,50 @@ impl<E: Env> Mapper<E> {
         }
     }
 
+    pub(crate) fn set_pending_usage_requests(&mut self, pending: bool) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.pending_usage_requests = pending;
+        }
+    }
+
+    pub(crate) fn take_finalized_turn_snapshot(&mut self) -> Option<FinalizedTurnSnapshot> {
+        self.last_finalized_turn.take()
+    }
+
+    pub(crate) fn finalized_turn_usage_event(
+        &mut self,
+        snapshot: &FinalizedTurnSnapshot,
+        complete: bool,
+    ) -> Vec<Out> {
+        let mut payload = snapshot.payload.clone();
+        let mut usage = snapshot.prompt_usage.clone().unwrap_or_else(|| json!({}));
+        usage["usageScope"] = json!("main_agent");
+        usage["hasSubagents"] = json!(snapshot.has_subagents);
+        usage["usageStatus"] = json!(match (&snapshot.prompt_usage, complete) {
+            (None, _) => "unavailable",
+            (Some(_), true) => "complete",
+            (Some(_), false) => "partial",
+        });
+        set(&mut payload, "turnTokenUsage", usage);
+        let mut out = Vec::new();
+        self.event(
+            json!({
+                "type": "provider_turn.updated",
+                "threadId": snapshot.thread_id,
+                "providerTurn": payload
+            }),
+            &mut out,
+        );
+        out
+    }
+
     pub(crate) fn record_prompt_usage(&mut self, usage: &Value) {
-        let (Some(turn), Some(input), Some(output)) = (
-            self.turn.as_mut(),
-            usage["inputTokens"].as_u64(),
-            usage["outputTokens"].as_u64(),
-        ) else {
+        let Some(turn) = self.turn.as_mut() else {
             return;
         };
-        let read = usage["cachedReadTokens"].as_u64();
-        let input = input.saturating_add(read.unwrap_or_default());
-        let mut counters = json!({"inputTokens": input, "outputTokens": output});
-        for (key, value) in [
-            ("cachedInputTokens", read),
-            (
-                "cacheCreationTokens",
-                usage["cachedWriteTokens"]
-                    .as_u64()
-                    .map(|v| v.min(input.saturating_sub(read.unwrap_or_default()))),
-            ),
-            (
-                "reasoningTokens",
-                usage["thoughtTokens"].as_u64().map(|v| v.min(output)),
-            ),
-        ] {
-            if let Some(count) = value {
-                counters[key] = json!(count);
-            }
+        if let Some(counters) = merge_prompt_usage(turn.prompt_usage.as_ref(), usage) {
+            turn.prompt_usage = Some(counters);
         }
-        if let Some(previous) = turn.prompt_usage.as_ref() {
-            for key in [
-                "inputTokens",
-                "outputTokens",
-                "cachedInputTokens",
-                "cacheCreationTokens",
-                "reasoningTokens",
-            ] {
-                let total = match (previous[key].as_u64(), counters[key].as_u64()) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                if let Some(total) = total {
-                    counters[key] = json!(total);
-                }
-            }
-        }
-        turn.prompt_usage = Some(counters);
     }
 
     /// The prompt settled: finalize with the status its outcome gives.
@@ -2181,6 +2246,13 @@ impl<E: Env> Mapper<E> {
             }
         }
         let payload = self.provider_turn_payload(&turn, settled, Some(&now));
+        self.last_finalized_turn = turn.pending_usage_requests.then(|| FinalizedTurnSnapshot {
+            thread_id: turn.thread_id.clone(),
+            payload: payload.clone(),
+            status: settled.to_owned(),
+            prompt_usage: turn.prompt_usage.clone(),
+            has_subagents: !turn.subagents.list.is_empty(),
+        });
         self.event(
             json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": payload}),
             &mut out,

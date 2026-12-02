@@ -241,6 +241,9 @@ struct State<E: Env> {
     /// Earlier prompt requests superseded by an accepted steer before their own reply arrived,
     /// kept in chronological order until the turn ends so deliveries commit and late usage sums.
     superseded_requests: Vec<i64>,
+    /// Finalized turn waiting for late replies from earlier superseded prompt requests so their
+    /// usage is reconciled without blocking turn settlement or mislabeling partial usage complete.
+    settled_turn_usage: Option<SettledTurnUsage>,
     /// Once a steer is queued, subsequent steers for this turn must wait behind it.
     queue_steers: bool,
     /// Duplicate text has no unique wire echo. Its request id still proves acceptance.
@@ -262,7 +265,12 @@ struct State<E: Env> {
     previous_mode: Option<String>,
     instruction_state: Option<InstructionState>,
     delivered_notes: Option<String>,
-    delivered_context: std::collections::HashMap<String, String>,
+    /// Delivered `app_context` values keyed by context key, paired with the monotonic send
+    /// sequence (`delivery_seq`) that delivered them so an older out-of-order reply never
+    /// overwrites a newer steer's value for the same key.
+    delivered_context: std::collections::HashMap<String, (u64, String)>,
+    /// Monotonic send sequence assigned to every prompt/steer/interjection built on this session.
+    delivery_seq: u64,
     /// Latest compaction epoch for which `delivered_context` has already been cleared.
     cleared_compaction_epoch: u64,
     snapshot: crate::snapshot::Snapshot,
@@ -334,6 +342,17 @@ fn is_echo_sideband_update(kind: &str) -> bool {
 }
 
 impl<E: Env> State<E> {
+    fn next_delivery_seq(&mut self) -> u64 {
+        self.delivery_seq += 1;
+        self.delivery_seq
+    }
+
+    fn delivered_context_matches(&self, key: &str, text: &str) -> bool {
+        self.delivered_context
+            .get(key)
+            .is_some_and(|(_, value)| value == text)
+    }
+
     fn set_delivery(&mut self, request: i64, delivery: Delivery) {
         if let Some((_, slot)) = self.deliveries.iter_mut().find(|(id, _)| *id == request) {
             *slot = delivery;
@@ -366,8 +385,16 @@ impl<E: Env> State<E> {
                 self.delivered_context.clear();
                 self.cleared_compaction_epoch = delivery.compaction_epoch;
             }
-            self.delivered_context
-                .extend(delivery.app_context.into_iter().map(|e| (e.key, e.text)));
+            for entry in delivery.app_context {
+                let replace = self
+                    .delivered_context
+                    .get(&entry.key)
+                    .is_none_or(|(prev_seq, _)| delivery.seq >= *prev_seq);
+                if replace {
+                    self.delivered_context
+                        .insert(entry.key, (delivery.seq, entry.text));
+                }
+            }
         }
         if let Some(instruction_state) = delivery.instruction_state {
             self.instruction_state = Some(instruction_state);
@@ -380,11 +407,26 @@ impl<E: Env> State<E> {
     }
 }
 
-#[derive(Default)]
+struct SettledTurnUsage {
+    pending_requests: Vec<i64>,
+    snapshot: mapper::FinalizedTurnSnapshot,
+    incomplete_usage: bool,
+    dirty: bool,
+}
+
+impl SettledTurnUsage {
+    fn is_complete(&self) -> bool {
+        self.pending_requests.is_empty()
+            && !self.incomplete_usage
+            && self.snapshot.status == "completed"
+            && self.snapshot.prompt_usage.is_some()
+    }
+}
+
 enum InitialPrompt {
-    /// No initial prompt is awaiting admission.
-    #[default]
-    Ready,
+    /// No initial prompt is awaiting admission. Retains the turn's echo candidates in case
+    /// a busy RPC error still arrives after metadata and triggers the 1-second retry.
+    Ready(Vec<String>),
     /// Initial prompt was sent; waiting for attributable peer evidence or busy retry.
     Pending {
         sent_at: tokio::time::Instant,
@@ -397,20 +439,45 @@ enum InitialPrompt {
     },
 }
 
+impl Default for InitialPrompt {
+    fn default() -> Self {
+        Self::Ready(Vec::new())
+    }
+}
+
 impl InitialPrompt {
     fn mark_ready(&mut self) {
+        if let Self::Pending {
+            echoes, changed, ..
+        } = std::mem::take(self)
+        {
+            *self = Self::Ready(echoes);
+            changed.notify_waiters();
+        }
+    }
+
+    fn clear(&mut self) {
         if let Self::Pending { changed, .. } = std::mem::take(self) {
             changed.notify_waiters();
         }
     }
 
     fn mark_retrying(&mut self) {
-        if let Self::Pending {
-            retrying, changed, ..
-        } = self
-        {
-            *retrying = true;
-            changed.notify_waiters();
+        match self {
+            Self::Pending {
+                retrying, changed, ..
+            } => {
+                *retrying = true;
+                changed.notify_waiters();
+            }
+            Self::Ready(echoes) => {
+                *self = Self::Pending {
+                    sent_at: tokio::time::Instant::now(),
+                    retrying: true,
+                    echoes: std::mem::take(echoes),
+                    changed: Arc::new(tokio::sync::Notify::new()),
+                };
+            }
         }
     }
 
@@ -608,6 +675,8 @@ type OrderedReply = tokio::sync::oneshot::Sender<Result<Value, CallError>>;
 /// records `promptInstructionStates` and `promptRuntimeInstructions` in the reply callback.
 #[derive(Debug, Default)]
 struct Delivery {
+    /// Monotonic send sequence assigned when this prompt/steer was built.
+    seq: u64,
     app_context: Vec<conn_provider::AppContextEntry>,
     instruction_state: Option<InstructionState>,
     notes: Option<String>,
@@ -1019,7 +1088,7 @@ impl AcpSession {
                 .filter(|entry| {
                     !slash
                         && (compaction_marker.is_some()
-                            || state.delivered_context.get(&entry.key) != Some(&entry.text))
+                            || !state.delivered_context_matches(&entry.key, &entry.text))
                 })
                 .cloned()
                 .collect();
@@ -1048,6 +1117,7 @@ impl AcpSession {
                 blocks.push(obj().with("type", "text").with("text", notes.clone()));
             }
             let pending_delivery = Delivery {
+                seq: state.next_delivery_seq(),
                 app_context,
                 instruction_state: (text != message_text).then_some(instruction_state),
                 notes: send_notes.then_some(notes.clone()),
@@ -1073,12 +1143,19 @@ impl AcpSession {
             state.step_boundary = step_boundary;
             state.resumed_outcome = false;
             state.queue_steers = false;
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.prompt_texts.clear();
             state.echo_state.reset();
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
-            state.deliveries.clear();
+            let keep_deliveries: Vec<i64> = state
+                .settled_turn_usage
+                .as_ref()
+                .map(|s| s.pending_requests.clone())
+                .unwrap_or_default();
+            state
+                .deliveries
+                .retain(|(id, _)| keep_deliveries.contains(id));
             state.superseded_requests.clear();
             if flavor.driver == "antigravity" {
                 let initial_echoes = build_echo_candidates(
@@ -1192,9 +1269,10 @@ impl AcpSession {
                 previous_mode: None,
                 prompt_request: None,
                 retry_prompt: None,
-                initial_prompt: InitialPrompt::Ready,
+                initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),
+                settled_turn_usage: None,
                 queue_steers: false,
                 prompt_texts: Default::default(),
                 echo_state: EchoAccumulator::Fresh,
@@ -1203,6 +1281,7 @@ impl AcpSession {
                 instruction_state: None,
                 delivered_notes: None,
                 delivered_context: Default::default(),
+                delivery_seq: 0,
                 cleared_compaction_epoch: 0,
                 snapshot: Default::default(),
                 loading_snapshot: None,
@@ -1420,6 +1499,7 @@ impl Inner {
             state.delivered_notes = None;
             state.deliveries.clear();
             state.superseded_requests.clear();
+            state.settled_turn_usage = None;
             state.mapper.reset_compaction();
             state.cleared_compaction_epoch = state.mapper.compaction_epoch();
             let stopper = Stopper::new(stop);
@@ -1703,12 +1783,13 @@ impl Inner {
             let mut state = self.state.lock().await;
             state.pending_steer.take();
             state.mapper.clear_steer_hold();
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.echo_state.reset();
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
             state.deliveries.clear();
             state.superseded_requests.clear();
+            state.settled_turn_usage = None;
             state.generation += 1;
             state.runtime = None;
             state.stopper.clone()
@@ -1727,6 +1808,9 @@ impl Inner {
             return;
         }
         let mut steer = state.pending_steer.take();
+        if let Some((prev_id, prev_result)) = steer.as_mut().and_then(|s| s.previous_reply.take()) {
+            self.finish_superseded_prompt(&mut state, prev_id, &prev_result);
+        }
         state.generation += 1;
         let expired_generation = state.generation;
         state.restart_required = true;
@@ -1736,7 +1820,8 @@ impl Inner {
         state.retry_prompt = None;
         state.deliveries.clear();
         state.superseded_requests.clear();
-        state.initial_prompt.mark_ready();
+        state.settled_turn_usage = None;
+        state.initial_prompt.clear();
         state.echo_state.reset();
         state.echo_message_id = None;
         state.trailing_echo_blocks.clear();
@@ -1797,9 +1882,11 @@ impl Inner {
         {
             state.superseded_requests.push(prev_id);
         }
+        let pending_usage = !state.superseded_requests.is_empty();
+        state.mapper.set_pending_usage_requests(pending_usage);
         state.prompt_request = Some(steer.request);
         state.retry_prompt = None;
-        state.initial_prompt.mark_ready();
+        state.initial_prompt.clear();
         state.echo_state.reset();
         state.echo_message_id = None;
         state.mapper.resume_deferred_turn();
@@ -1836,7 +1923,6 @@ impl Inner {
                     .advance_echo(echo, &mut state.echo_state)
                 {
                     state.initial_prompt.mark_ready();
-                    state.retry_prompt = None;
                     state.echo_message_id = None;
                 } else if state.echo_state.is_fresh()
                     && let Some(pos) = state.trailing_echo_blocks.iter().position(|b| b == echo)
@@ -1901,15 +1987,15 @@ impl Inner {
         match turn_activity {
             TurnActivity::None => {}
             TurnActivity::Metadata => {
+                // Keep `retry_prompt` until the initial prompt RPC resolves or is superseded;
+                // a pre-error `session_info_update` must not strip the busy-retry payload.
                 if state.initial_prompt.is_awaiting_evidence() {
                     state.initial_prompt.mark_ready();
-                    state.retry_prompt = None;
                 }
             }
             TurnActivity::Execution => {
                 if state.initial_prompt.is_awaiting_evidence() {
                     state.initial_prompt.mark_ready();
-                    state.retry_prompt = None;
                 } else if state
                     .pending_steer
                     .as_ref()
@@ -2402,16 +2488,50 @@ impl Inner {
     /// Applies outs: events to the engine, replies to the agent, a flush timer. Runs under
     /// the state lock, so order holds.
     async fn deliver(self: &Arc<Self>, state: &mut State<DynEnv>, outs: Vec<Out>) {
+        let mut deferred_usage_outs = Vec::new();
         if !state.mapper.has_turn() {
             state.pending_steer.take();
+            state.retry_prompt = None;
             state.prompt_texts.clear();
             state.echo_state.reset();
             state.echo_message_id = None;
             state.trailing_echo_blocks.clear();
-            state.deliveries.clear();
-            state.superseded_requests.clear();
-            state.initial_prompt.mark_ready();
+            state.initial_prompt.clear();
             state.queue_steers = false;
+            let snapshot = state.mapper.take_finalized_turn_snapshot();
+            if !state.superseded_requests.is_empty()
+                && let Some(snapshot) = snapshot
+            {
+                let pending_requests = std::mem::take(&mut state.superseded_requests);
+                state
+                    .deliveries
+                    .retain(|(id, _)| pending_requests.contains(id));
+                state.settled_turn_usage = Some(SettledTurnUsage {
+                    pending_requests,
+                    snapshot,
+                    incomplete_usage: false,
+                    dirty: false,
+                });
+            } else {
+                state.superseded_requests.clear();
+                if let Some(settled) = state.settled_turn_usage.as_mut() {
+                    state
+                        .deliveries
+                        .retain(|(id, _)| settled.pending_requests.contains(id));
+                    if settled.dirty {
+                        settled.dirty = false;
+                        let complete = settled.is_complete();
+                        deferred_usage_outs = state
+                            .mapper
+                            .finalized_turn_usage_event(&settled.snapshot, complete);
+                        if settled.pending_requests.is_empty() {
+                            state.settled_turn_usage = None;
+                        }
+                    }
+                } else {
+                    state.deliveries.clear();
+                }
+            }
         }
         self.pending_background.store(
             state.mapper.pending_background_work(),
@@ -2426,6 +2546,11 @@ impl Inner {
                 Out::Timer(timer) => self.run_timer(timer),
                 other => deliver_one(state, other).await,
             }
+        }
+        // Emit any deferred prior-turn usage reconciliation strictly after the current turn's
+        // terminal event so the engine's active turn state is already cleared.
+        for out in deferred_usage_outs {
+            deliver_one(state, out).await;
         }
         // `None` (replays) holds both flushes, as T3's paused test clock does.
         let Some(interval) = self.config.flush_interval else {
@@ -2566,9 +2691,10 @@ impl Inner {
                 state.retry_prompt = None;
                 state.deliveries.clear();
                 state.superseded_requests.clear();
+                state.settled_turn_usage = None;
                 state.pending_steer.take();
                 state.mapper.clear_steer_hold();
-                state.initial_prompt.mark_ready();
+                state.initial_prompt.clear();
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The Antigravity agent stopped responding for 15 minutes.".into(),
                     code: None,
@@ -2716,10 +2842,12 @@ impl Inner {
             return;
         }
         state.retry_prompt = None;
-        state.initial_prompt.mark_ready();
+        state.initial_prompt.clear();
         if let Some(usage) = usage {
             state.mapper.record_prompt_usage(&usage);
         }
+        let pending_usage = !state.superseded_requests.is_empty();
+        state.mapper.set_pending_usage_requests(pending_usage);
         let outcome = state.mapper.prompt_outcome(outcome);
         if let Some(timer) = state.prompt_watchdog.take() {
             timer.abort();
@@ -3000,9 +3128,16 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 if state.mapper.turn_interrupted()
                                     && reply["stopReason"] == "cancelled" =>
                             {
+                                if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
+                                    inner.finish_superseded_prompt(
+                                        &mut state,
+                                        prev_id,
+                                        &prev_result,
+                                    );
+                                }
                                 state.prompt_request = Some(steer.request);
                                 state.retry_prompt = None;
-                                state.initial_prompt.mark_ready();
+                                state.initial_prompt.clear();
                                 state.echo_state.reset();
                                 state.echo_message_id = None;
                                 state.mapper.clear_steer_hold();
@@ -3031,10 +3166,58 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         }
                     } else if state.has_delivery(id) || state.superseded_requests.contains(&id) {
                         state.superseded_requests.retain(|&req| req != id);
+                        let pending_usage = !state.superseded_requests.is_empty();
+                        state.mapper.set_pending_usage_requests(pending_usage);
                         if state.mapper.has_turn() {
                             inner.finish_superseded_prompt(&mut state, id, &result);
                         } else {
                             state.take_delivery(Some(id));
+                        }
+                        continue;
+                    } else if state
+                        .settled_turn_usage
+                        .as_ref()
+                        .is_some_and(|settled| settled.pending_requests.contains(&id))
+                    {
+                        let delivery = state.take_delivery(Some(id));
+                        let mut reconciled = Vec::new();
+                        if let Some(mut settled) = state.settled_turn_usage.take() {
+                            settled.pending_requests.retain(|&req| req != id);
+                            let ok_stop = result.as_ref().ok().filter(|reply| {
+                                let reason = reply["stopReason"].as_str().unwrap_or("end_turn");
+                                reason != "cancelled" && reason != "refusal" && reason != "error"
+                            });
+                            if let Some(reply) = ok_stop {
+                                if inner.config.flavor.driver == "antigravity"
+                                    && let Some(usage) = reply.get("usage")
+                                    && let Some(merged) = crate::mapper::merge_prompt_usage(
+                                        settled.snapshot.prompt_usage.as_ref(),
+                                        usage,
+                                    )
+                                {
+                                    settled.snapshot.prompt_usage = Some(merged);
+                                }
+                                if let Some(delivery) = delivery {
+                                    state.commit_delivery(delivery);
+                                }
+                            } else {
+                                settled.incomplete_usage = true;
+                            }
+                            if !state.mapper.has_turn() {
+                                let complete = settled.is_complete();
+                                reconciled = state
+                                    .mapper
+                                    .finalized_turn_usage_event(&settled.snapshot, complete);
+                                if !settled.pending_requests.is_empty() {
+                                    state.settled_turn_usage = Some(settled);
+                                }
+                            } else {
+                                settled.dirty = true;
+                                state.settled_turn_usage = Some(settled);
+                            }
+                        }
+                        for out in reconciled {
+                            deliver_one(&mut state, out).await;
                         }
                         continue;
                     } else {
@@ -3112,9 +3295,10 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     state.retry_prompt = None;
                     state.deliveries.clear();
                     state.superseded_requests.clear();
+                    state.settled_turn_usage = None;
                     state.pending_steer.take();
                     state.mapper.clear_steer_hold();
-                    state.initial_prompt.mark_ready();
+                    state.initial_prompt.clear();
                     state.echo_state.reset();
                     state.echo_message_id = None;
                     state.trailing_echo_blocks.clear();
@@ -3949,7 +4133,7 @@ impl Session for AcpSession {
                     .filter(|e| {
                         !input.message.text.trim_start().starts_with('/')
                             && (state.mapper.compaction_marker().is_some()
-                                || state.delivered_context.get(&e.key) != Some(&e.text))
+                                || !state.delivered_context_matches(&e.key, &e.text))
                     })
                     .collect();
                 let notes: Vec<_> = entries
@@ -3969,6 +4153,7 @@ impl Session for AcpSession {
                 let epoch = state.activation_epoch;
                 let compaction_marker = state.mapper.compaction_marker();
                 let compaction_epoch = state.mapper.compaction_epoch();
+                let seq = state.next_delivery_seq();
                 drop(state);
                 let reply = connection
                     .setup_call("_x.ai/interject", params)
@@ -3988,14 +4173,15 @@ impl Session for AcpSession {
                         state.delivered_context.clear();
                         state.cleared_compaction_epoch = compaction_epoch;
                     }
-                    for (_, pending) in &mut state.deliveries {
-                        pending
-                            .app_context
-                            .retain(|e| !entries.iter().any(|newer| newer.key == e.key));
+                    for entry in entries {
+                        let replace = state
+                            .delivered_context
+                            .get(&entry.key)
+                            .is_none_or(|(prev_seq, _)| seq >= *prev_seq);
+                        if replace {
+                            state.delivered_context.insert(entry.key, (seq, entry.text));
+                        }
                     }
-                    state
-                        .delivered_context
-                        .extend(entries.into_iter().map(|e| (e.key, e.text)));
                 }
                 return Ok(());
             }
@@ -4025,7 +4211,7 @@ impl Session for AcpSession {
                     ));
                 }
                 match &state.initial_prompt {
-                    InitialPrompt::Ready => break,
+                    InitialPrompt::Ready(_) => break,
                     InitialPrompt::Pending { retrying: true, .. } => {
                         state.queue_steers = true;
                         return Err(protocol_error(
@@ -4076,7 +4262,7 @@ impl Session for AcpSession {
                 .filter(|e| {
                     !input.message.text.trim_start().starts_with('/')
                         && (compaction_marker.is_some()
-                            || state.delivered_context.get(&e.key) != Some(&e.text))
+                            || !state.delivered_context_matches(&e.key, &e.text))
                 })
                 .collect();
             let notes: Vec<_> = entries
@@ -4118,6 +4304,7 @@ impl Session for AcpSession {
             state.last_progress = tokio::time::Instant::now();
             state.mapper.hold_for_steer();
             let delivery = Delivery {
+                seq: state.next_delivery_seq(),
                 app_context: entries,
                 instruction_state: None,
                 notes: None,
@@ -4290,8 +4477,9 @@ impl Session for AcpSession {
                 state.closed = true;
                 state.pending_steer.take();
                 state.superseded_requests.clear();
+                state.settled_turn_usage = None;
                 state.mapper.clear_steer_hold();
-                state.initial_prompt.mark_ready();
+                state.initial_prompt.clear();
                 state.echo_state.reset();
                 state.echo_message_id = None;
                 state.trailing_echo_blocks.clear();

@@ -78,7 +78,7 @@ pub(crate) fn native_scope(tool: &str) -> Option<&'static str> {
 /// What `threadNotFound` adds while links are on, for a caller that may use them.
 pub(crate) const THREAD_IDS_HINT: &str = " Thread ids belong to one environment: for a thread on a linked one, find it with `conn_environment_links` and pass its `environmentId` to a tool that takes one.";
 
-const NOT_LISTED: &str = "For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For an unlisted external machine the user explicitly requests, call conn_environment_link with a hint from their words.";
+const NOT_LISTED: &str = "For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. Never call conn_environment_link for Orbit instances or Orbit hosts/nodes. Only call conn_environment_link when the user explicitly asks to pair a non-Orbit external machine.";
 
 fn full_access(limits: &crate::tools::Limits) -> Result<(), ToolError> {
     if limits.runtime_mode == "full-access" && limits.interaction_mode == "default" {

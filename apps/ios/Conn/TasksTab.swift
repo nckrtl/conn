@@ -27,6 +27,11 @@ final class TasksModel {
     @ObservationIgnored private var listener: TasksListener?
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private let boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)?
+
+    init(boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil) {
+        self.boundProfileLoader = boundProfileLoader
+    }
 
     private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:])
 
@@ -87,14 +92,30 @@ final class TasksModel {
     }
 
     /// Refreshes `/api/v1/conn/me` (applying any renewed `profile_channel` back to the active
-    /// follower in order) and pulls the bound profile's latest settings.
-    fileprivate func refreshProfile() {
+    /// follower in order) and pulls the bound profile's latest settings. Clears `boundProfile`
+    /// when the device is no longer bound, and preserves it on error or cancellation.
+    func refreshProfile() {
         profileRefreshTask?.cancel()
         profileRefreshTask = Task { [weak self] in
-            guard let self, let orbit = self.orbitCore() else { return }
-            if let profile = try? await orbit.boundProfile(), !Task.isCancelled {
+            guard let self else { return }
+            await self.loadBoundProfile()
+        }
+    }
+
+    func loadBoundProfile() async {
+        do {
+            let profile: FfiOrbitBoundProfile?
+            if let loader = boundProfileLoader {
+                profile = try await loader()
+            } else {
+                guard let orbit = orbitCore() else { return }
+                profile = try await orbit.boundProfile()
+            }
+            if !Task.isCancelled {
                 self.boundProfile = profile
             }
+        } catch {
+            // Preserve the last known bound profile on transient errors or cancellation.
         }
     }
 

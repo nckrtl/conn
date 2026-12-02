@@ -1368,11 +1368,10 @@ impl RightPanel {
     }
 
     fn sync_web_panel_contexts(&self, cx: &mut Context<'_, Self>) {
-        let context = self.web_panel_context();
         #[cfg(feature = "panel-api")]
         if let Some(web_api) = &self.web_api {
-            let ctx_copy = context.clone();
-            web_api.update(cx, |host, cx| host.set_context(ctx_copy, cx));
+            let context = self.web_panel_context();
+            web_api.update(cx, |host, cx| host.set_context(context, cx));
         }
         for (id, host) in &self.addon_hosts {
             let ctx_copy = self.web_panel_context_for_addon(id);
@@ -3083,7 +3082,7 @@ impl RightPanel {
                 &raw_pid,
                 &scoped_key,
             )?;
-            let target = (owner.clone(), raw_pid.clone(), scoped_key.clone());
+            let target = (owner.clone(), raw_pid.clone(), scoped_key);
             let confirming = self.mcp_legacy_confirm.as_ref() == Some(&target);
             let label = format!(
                 "{count} legacy saved MCP server{} found for {raw_pid} — assign to {}?",
@@ -3097,7 +3096,6 @@ impl RightPanel {
 
             let mut actions = h_flex().items_center().gap_2();
             if confirming {
-                let target_confirm = target.clone();
                 actions = actions
                     .child(
                         div()
@@ -3110,7 +3108,7 @@ impl RightPanel {
                             .text_color(fg)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let (expected_owner, expected_raw, expected_scoped) =
-                                    target_confirm.clone();
+                                    target.clone();
                                 if this.owner.as_ref() != Some(&expected_owner)
                                     || this.project_id.as_deref() != Some(expected_raw.as_str())
                                     || this.mcp_project_key.as_deref()

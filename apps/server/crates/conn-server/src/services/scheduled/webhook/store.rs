@@ -141,20 +141,28 @@ pub async fn record(app: &AppHandle, row: &DeliveryRow) -> Result<()> {
             let missing_fields_json = row.missing_fields_json.clone();
             let rendered_prompt = row.rendered_prompt.clone();
             let error = row.error.clone();
+            let dispatch_state = if row.outcome == "accepted" {
+                "pending"
+            } else {
+                "settled"
+            };
             laravel::db::query!(
                 tx,
                 "INSERT INTO scheduled_task_webhook_deliveries (
                    delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes,
-                   body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error)
+                   body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error,
+                   dispatch_state)
                  VALUES (
                    {delivery_id}, {task_id}, {received_at}, {method}, {query}, {headers_json}, {body}, {body_bytes},
-                   {body_truncated}, {outcome}, {signature_verified}, {missing_fields_json}, {rendered_prompt}, {error})
+                   {body_truncated}, {outcome}, {signature_verified}, {missing_fields_json}, {rendered_prompt}, {error},
+                   {dispatch_state})
                  ON CONFLICT (delivery_id) DO UPDATE SET
                    outcome = excluded.outcome,
                    signature_verified = excluded.signature_verified,
                    missing_fields_json = excluded.missing_fields_json,
                    rendered_prompt = excluded.rendered_prompt,
-                   error = excluded.error"
+                   error = excluded.error,
+                   dispatch_state = excluded.dispatch_state"
             )
             .insert()
             .await?;
@@ -178,7 +186,9 @@ pub async fn mark_failed(app: &AppHandle, delivery_id: &str, message: &str) -> R
             let updated = laravel::db::query!(
                 tx,
                 "UPDATE scheduled_task_webhook_deliveries
-                 SET outcome = 'dispatch_failed', error = {message}
+                 SET outcome = 'dispatch_failed',
+                     error = {message},
+                     dispatch_state = 'failed'
                  WHERE delivery_id = {delivery_id}"
             )
             .update()
@@ -199,6 +209,211 @@ pub async fn mark_failed(app: &AppHandle, delivery_id: &str, message: &str) -> R
             // An oversized prompt moves the row into the suppression bucket.
             prune(tx, &task, bucket("dispatch_failed", Some(&message))).await?;
             Ok(())
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Marks an unstarted `'accepted'` delivery as `'started'` immediately before handing it to the
+/// runner, preventing concurrent shutdown/startup settlement from modifying it or releasing its
+/// replay key. Returns `Ok(false)` only when the row already moved to a non-accepted outcome.
+pub async fn mark_dispatched(app: &AppHandle, delivery_id: &str) -> Result<bool> {
+    let delivery_id = delivery_id.to_owned();
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            // Execute the conditional UPDATE first to acquire SQLite's RESERVED write lock.
+            let updated = laravel::db::query!(
+                tx,
+                "UPDATE scheduled_task_webhook_deliveries
+                 SET dispatch_state = 'started'
+                 WHERE delivery_id = {delivery_id}
+                   AND outcome = 'accepted'
+                   AND dispatch_state = 'pending'"
+            )
+            .update()
+            .await?;
+            if updated > 0 {
+                return Ok(true);
+            }
+            let rows = laravel::db::query!(
+                tx,
+                "SELECT outcome FROM scheduled_task_webhook_deliveries
+                 WHERE delivery_id = {delivery_id} LIMIT 1"
+            )
+            .select()
+            .await?;
+            match rows.first() {
+                Some(row) => {
+                    let outcome: String = row.try_get("outcome")?;
+                    Ok(outcome == "accepted")
+                }
+                // Pruned from the log bucket while queued; still safe to dispatch.
+                None => Ok(true),
+            }
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomically settles an unstarted `'accepted'` (`dispatch_state = 'pending'`) webhook delivery to
+/// `'dispatch_failed'` and deletes its replay key in a single write-locked SQLite transaction.
+///
+/// Already-started (`dispatch_state = 'started'`) or already-settled deliveries are NEVER touched
+/// and return `Ok(false)`.
+pub async fn settle_unstarted_delivery(
+    app: &AppHandle,
+    delivery_id: &str,
+    message: &str,
+) -> Result<bool> {
+    let delivery_id = delivery_id.to_owned();
+    let message = message.to_owned();
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            // Execute the conditional UPDATE first so SQLite acquires the RESERVED write lock
+            // before reading, avoiding WAL SQLITE_BUSY_SNAPSHOT under concurrent commits.
+            let updated = laravel::db::query!(
+                tx,
+                "UPDATE scheduled_task_webhook_deliveries
+                 SET outcome = 'dispatch_failed',
+                     error = {message},
+                     dispatch_state = 'failed'
+                 WHERE delivery_id = {delivery_id}
+                   AND outcome = 'accepted'
+                   AND dispatch_state = 'pending'"
+            )
+            .update()
+            .await?;
+            if updated == 0 {
+                return Ok(false);
+            }
+            laravel::db::query!(
+                tx,
+                "DELETE FROM scheduled_task_webhook_replay_keys
+                 WHERE delivery_id = {delivery_id}"
+            )
+            .delete()
+            .await?;
+            let rows = laravel::db::query!(
+                tx,
+                "SELECT task_id FROM scheduled_task_webhook_deliveries
+                 WHERE delivery_id = {delivery_id}"
+            )
+            .select()
+            .await?;
+            if let Some(found) = rows.first() {
+                let task: String = found.try_get("task_id")?;
+                prune(tx, &task, bucket("dispatch_failed", Some(&message))).await?;
+            }
+            Ok(true)
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomically marks a webhook delivery whose runner dispatch positively failed (`launch` / `send`
+/// returned an error) as `'dispatch_failed'` and releases its replay key in one transaction.
+pub async fn settle_failed_delivery(
+    app: &AppHandle,
+    delivery_id: &str,
+    message: &str,
+) -> Result<bool> {
+    let delivery_id = delivery_id.to_owned();
+    let message = message.to_owned();
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            let updated = laravel::db::query!(
+                tx,
+                "UPDATE scheduled_task_webhook_deliveries
+                 SET outcome = 'dispatch_failed',
+                     error = {message},
+                     dispatch_state = 'failed'
+                 WHERE delivery_id = {delivery_id}
+                   AND outcome = 'accepted'"
+            )
+            .update()
+            .await?;
+            laravel::db::query!(
+                tx,
+                "DELETE FROM scheduled_task_webhook_replay_keys
+                 WHERE delivery_id = {delivery_id}"
+            )
+            .delete()
+            .await?;
+            if updated > 0 {
+                let rows = laravel::db::query!(
+                    tx,
+                    "SELECT task_id FROM scheduled_task_webhook_deliveries
+                     WHERE delivery_id = {delivery_id}"
+                )
+                .select()
+                .await?;
+                if let Some(found) = rows.first() {
+                    let task: String = found.try_get("task_id")?;
+                    prune(tx, &task, bucket("dispatch_failed", Some(&message))).await?;
+                }
+            }
+            Ok(updated > 0)
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// On startup recovery, atomically settles all leftover unstarted `'accepted'`
+/// (`dispatch_state = 'pending'`) deliveries left behind by a crash or aborted shutdown and
+/// releases their replay keys without touching already-started deliveries.
+pub async fn settle_all_unstarted_deliveries(app: &AppHandle, message: &str) -> Result<usize> {
+    let message = message.to_owned();
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            let updated = laravel::db::query!(
+                tx,
+                "UPDATE scheduled_task_webhook_deliveries
+                 SET outcome = 'dispatch_failed',
+                     error = {message},
+                     dispatch_state = 'failed'
+                 WHERE outcome = 'accepted'
+                   AND dispatch_state = 'pending'"
+            )
+            .update()
+            .await?;
+            if updated == 0 {
+                return Ok(0usize);
+            }
+            laravel::db::query!(
+                tx,
+                "DELETE FROM scheduled_task_webhook_replay_keys
+                 WHERE delivery_id IN (
+                     SELECT delivery_id
+                     FROM scheduled_task_webhook_deliveries
+                     WHERE outcome = 'dispatch_failed'
+                       AND dispatch_state = 'failed'
+                 )"
+            )
+            .delete()
+            .await?;
+            let task_rows = laravel::db::query!(
+                tx,
+                "SELECT DISTINCT task_id
+                 FROM scheduled_task_webhook_deliveries
+                 WHERE outcome = 'dispatch_failed'
+                   AND dispatch_state = 'failed'"
+            )
+            .select()
+            .await?;
+            let target_bucket = bucket("dispatch_failed", Some(&message));
+            for row in task_rows {
+                let task_id: String = row.try_get("task_id")?;
+                prune(tx, &task_id, target_bucket).await?;
+            }
+            Ok(usize::try_from(updated).unwrap_or(usize::MAX))
         })
         .await
     })

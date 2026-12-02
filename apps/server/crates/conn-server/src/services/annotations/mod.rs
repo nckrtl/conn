@@ -26,6 +26,7 @@ mod record;
 /// The most annotations one project keeps.
 pub const MAX_PER_PROJECT: usize = 1_000;
 const SCREENSHOT_EXTENSIONS: [&str; 3] = ["jpg", "png", "webp"];
+const LEGACY_SCREENSHOT_SWEEP_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
 const SCREENSHOTS_SUBDIR: &str = "screenshots";
 const SCREENSHOT_LOCK_FILE: &str = "annotations.screenshots.lock";
 /// The largest screenshot, decoded (8 MiB).
@@ -340,21 +341,138 @@ fn remove_versioned_screenshot(dir: &Path, rel: &str) {
     }
 }
 
-fn cleanup_orphaned_screenshots(dir: &Path, live_files: &HashSet<String>) {
-    let screenshots_root = dir.join(SCREENSHOTS_SUBDIR);
-    let Ok(entries) = std::fs::read_dir(&screenshots_root) else {
-        return;
+fn legacy_image_stem(file_name: &str) -> Option<&str> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !is_annotation_id(stem) {
+        return None;
+    }
+    LEGACY_SCREENSHOT_SWEEP_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        .then_some(stem)
+}
+
+fn legacy_json_stem(file_name: &str) -> Option<&str> {
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if file_name.starts_with('_') || !is_annotation_id(stem) {
+        return None;
+    }
+    ext.eq_ignore_ascii_case("json").then_some(stem)
+}
+
+fn dir_has_sweep_candidates(dir: &Path) -> bool {
+    if dir.join(SCREENSHOTS_SUBDIR).try_exists().unwrap_or(false) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let nonce = entry.file_name().to_string_lossy().into_owned();
-        let prefix = format!("{SCREENSHOTS_SUBDIR}/{nonce}/");
-        let referenced = live_files.iter().any(|rel| rel.starts_with(&prefix));
-        if !referenced {
-            let _ = std::fs::remove_dir_all(&path);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if legacy_image_stem(&name).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn legacy_json_is_imported(
+    path: &Path,
+    stem: &str,
+    imported_items: &HashSet<String>,
+    imported_projects: &HashSet<String>,
+    tombstones: &HashSet<(String, String)>,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(Value::Object(raw)) = parse_disk_json(&text) else {
+        return false;
+    };
+    let Some(raw_id) = raw.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if !raw_id.eq_ignore_ascii_case(stem) {
+        return false;
+    }
+    let Ok(decoded) = record::decode(raw) else {
+        return false;
+    };
+    let Some(project_id) = decoded.get("projectId").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(id) = decoded.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+    if imported_items.contains(&legacy_item_marker(project_id, id)) {
+        return true;
+    }
+    imported_projects.contains(&legacy_project_marker(project_id))
+        && tombstones.contains(&(project_id.to_owned(), id.to_owned()))
+}
+
+struct OrphanSweepContext {
+    live_files: HashSet<String>,
+    live_legacy_ids_lower: HashSet<String>,
+    imported_items: HashSet<String>,
+    imported_projects: HashSet<String>,
+    tombstones: HashSet<(String, String)>,
+}
+
+fn cleanup_orphaned_screenshots(dir: &Path, ctx: &OrphanSweepContext) {
+    let screenshots_root = dir.join(SCREENSHOTS_SUBDIR);
+    if let Ok(entries) = std::fs::read_dir(&screenshots_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let nonce = entry.file_name().to_string_lossy().into_owned();
+            let prefix_lower = format!("{SCREENSHOTS_SUBDIR}/{nonce}/").to_ascii_lowercase();
+            let referenced = ctx
+                .live_files
+                .iter()
+                .any(|rel| rel.to_ascii_lowercase().starts_with(&prefix_lower));
+            if !referenced {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut unimported_json_stems = HashSet::new();
+    let mut legacy_images = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = legacy_json_stem(&name) {
+            if !legacy_json_is_imported(
+                &path,
+                stem,
+                &ctx.imported_items,
+                &ctx.imported_projects,
+                &ctx.tombstones,
+            ) {
+                unimported_json_stems.insert(stem.to_ascii_lowercase());
+            }
+        } else if let Some(stem) = legacy_image_stem(&name) {
+            legacy_images.push((path, stem.to_ascii_lowercase()));
+        }
+    }
+
+    for (path, stem_lower) in legacy_images {
+        if !ctx.live_legacy_ids_lower.contains(&stem_lower)
+            && !unimported_json_stems.contains(&stem_lower)
+        {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -592,6 +710,9 @@ struct Inner {
     /// Test-only: hook executed inside the blocking orphan-sweep worker while holding locks.
     #[cfg(test)]
     sweep_blocking_hook: StdMutex<Option<SweepBlockingHook>>,
+    /// Test-only: hook executed inside the blocking screenshot-retirement worker while holding locks.
+    #[cfg(test)]
+    retire_blocking_hook: StdMutex<Option<SweepBlockingHook>>,
 }
 
 impl Annotations {
@@ -618,6 +739,8 @@ impl Annotations {
                 fail_after_create_commit: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 sweep_blocking_hook: StdMutex::new(None),
+                #[cfg(test)]
+                retire_blocking_hook: StdMutex::new(None),
             }),
         }
     }
@@ -712,7 +835,7 @@ impl Annotations {
     /// Both the owned `screenshot_lock` guard and the `flock` guard are moved into the blocking
     /// sweep worker so cancelling the async caller cannot drop either lock while unlinks are
     /// still in progress.
-    async fn ensure_screenshots_swept(&self, dir: &Path) {
+    async fn ensure_screenshots_swept(&self, dir_name: &str, dir: &Path) {
         if self.is_dir_swept(dir) {
             return;
         }
@@ -721,12 +844,12 @@ impl Annotations {
             return;
         }
 
-        let screenshots_root = dir.join(SCREENSHOTS_SUBDIR);
-        let has_screenshots_dir =
-            tokio::task::spawn_blocking(move || screenshots_root.try_exists().unwrap_or(false))
+        let dir_check = dir.to_path_buf();
+        let has_candidates =
+            tokio::task::spawn_blocking(move || dir_has_sweep_candidates(&dir_check))
                 .await
                 .unwrap_or(false);
-        if !has_screenshots_dir {
+        if !has_candidates {
             self.mark_dir_swept(dir);
             return;
         }
@@ -738,34 +861,98 @@ impl Annotations {
             return;
         };
 
-        // Ensure WAL is durably flushed before removing any unreferenced screenshot directories so
-        // an uncheckpointed replacement commit cannot have its previous file removed prematurely.
+        // Ensure WAL is durably flushed before removing any unreferenced screenshot directories or
+        // legacy image files so an uncheckpointed replacement/removal commit cannot lose a live
+        // screenshot prematurely.
         match self.inner.app.durable_checkpoint().await {
             Ok(true) => {}
             Ok(false) | Err(_) => return,
         }
 
-        let live_files = match self
+        let target_dir = dir_name.to_owned();
+        let ctx = match self
             .inner
             .app
-            .scope(async || -> laravel::Result<HashSet<String>> {
+            .scope(async || -> laravel::Result<OrphanSweepContext> {
                 let shot_rows = laravel::db::query!(
                     "SELECT screenshot_file FROM annotations WHERE screenshot_file IS NOT NULL"
                 )
                 .select()
                 .await?;
-                Ok(shot_rows
+                let live_files = shot_rows
                     .into_iter()
                     .filter_map(|row| {
                         row.try_get::<Option<String>>("screenshot_file")
                             .ok()
                             .flatten()
                     })
-                    .collect())
+                    .collect();
+
+                let legacy_rows = laravel::db::query!(
+                    "SELECT project_id, annotation_id FROM annotations \
+                     WHERE has_screenshot = 1 AND screenshot_file IS NULL"
+                )
+                .select()
+                .await?;
+                let live_legacy_ids_lower = legacy_rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let project = row.try_get::<String>("project_id").ok()?;
+                        if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
+                            return None;
+                        }
+                        row.try_get::<String>("annotation_id")
+                            .ok()
+                            .map(|id| id.to_ascii_lowercase())
+                    })
+                    .collect();
+
+                let import_rows = laravel::db::query!(
+                    "SELECT source FROM legacy_imports \
+                     WHERE source LIKE 'annotation_item:%' OR source LIKE 'annotations:%'"
+                )
+                .select()
+                .await?;
+                let mut imported_items = HashSet::new();
+                let mut imported_projects = HashSet::new();
+                for row in import_rows {
+                    if let Ok(source) = row.try_get::<String>("source") {
+                        if source.starts_with("annotation_item:") {
+                            imported_items.insert(source);
+                        } else if source.starts_with("annotations:") {
+                            imported_projects.insert(source);
+                        }
+                    }
+                }
+
+                let tombstone_rows = laravel::db::query!(
+                    "SELECT project_id, annotation_id FROM annotation_tombstones"
+                )
+                .select()
+                .await?;
+                let tombstones = tombstone_rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let project = row.try_get::<String>("project_id").ok()?;
+                        if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
+                            return None;
+                        }
+                        let annotation_id = row.try_get::<String>("annotation_id").ok()?;
+                        Some((project, annotation_id))
+                    })
+                    .collect();
+
+                Ok(OrphanSweepContext {
+                    live_files,
+                    live_legacy_ids_lower,
+                    imported_items,
+                    imported_projects,
+                    tombstones,
+                })
             })
             .await
         {
-            Ok(files) => files,
+            Ok(ctx) => ctx,
             Err(_) => return,
         };
 
@@ -783,7 +970,7 @@ impl Annotations {
             {
                 (hook.0)();
             }
-            cleanup_orphaned_screenshots(&dir_for_cleanup, &live_files);
+            cleanup_orphaned_screenshots(&dir_for_cleanup, &ctx);
             match inner.swept_dirs.lock() {
                 Ok(mut swept) => {
                     swept.insert(dir_for_cleanup);
@@ -804,7 +991,8 @@ impl Annotations {
     /// never releases locks while files are being removed).
     ///
     /// Legacy `<dir>/<id>.<ext>` files are unlinked ONLY when zero live annotations across ALL
-    /// projects with the same sanitized directory still reference that legacy path.
+    /// projects with the same sanitized directory (matched case-insensitively on both folder name
+    /// and annotation id) still reference that legacy path.
     async fn retire_screenshots_after_checkpoint(
         &self,
         dir_name: &str,
@@ -834,16 +1022,21 @@ impl Annotations {
                     .app
                     .scope(async || -> laravel::Result<bool> {
                         let rows = laravel::db::query!(
-                            "SELECT project_id FROM annotations \
+                            "SELECT project_id, annotation_id FROM annotations \
                              WHERE has_screenshot = 1 AND screenshot_file IS NULL \
-                               AND annotation_id = {target_id}"
+                               AND LOWER(annotation_id) = LOWER({target_id})"
                         )
                         .select()
                         .await?;
                         Ok(rows.into_iter().any(|row| {
-                            row.try_get::<String>("project_id")
-                                .ok()
-                                .is_some_and(|project| folder_name(&project) == target_dir)
+                            let Ok(project) = row.try_get::<String>("project_id") else {
+                                return false;
+                            };
+                            let Ok(annotation_id) = row.try_get::<String>("annotation_id") else {
+                                return false;
+                            };
+                            folder_name(&project).eq_ignore_ascii_case(&target_dir)
+                                && annotation_id.eq_ignore_ascii_case(&target_id)
                         }))
                     })
                     .await;
@@ -866,10 +1059,12 @@ impl Annotations {
                             .into_iter()
                             .filter_map(|row| {
                                 let project = row.try_get::<String>("project_id").ok()?;
-                                if folder_name(&project) != target_dir {
+                                if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
                                     return None;
                                 }
-                                row.try_get::<String>("annotation_id").ok()
+                                row.try_get::<String>("annotation_id")
+                                    .ok()
+                                    .map(|id| id.to_ascii_lowercase())
                             })
                             .collect())
                     })
@@ -877,7 +1072,7 @@ impl Annotations {
                 match live_legacy_ids {
                     Ok(referenced) => legacy_ids
                         .into_iter()
-                        .filter(|id| !referenced.contains(id))
+                        .filter(|id| !referenced.contains(&id.to_ascii_lowercase()))
                         .collect(),
                     Err(_) => Vec::new(),
                 }
@@ -893,10 +1088,21 @@ impl Annotations {
             return;
         }
 
+        #[cfg(test)]
+        let inner = Arc::clone(&self.inner);
         let dir_owned = dir.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
             let _shot_guard = shot_guard;
             let _file_lock = file_lock;
+            #[cfg(test)]
+            if let Some(hook) = inner
+                .retire_blocking_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                (hook.0)();
+            }
             for rel in &versioned_files {
                 remove_versioned_screenshot(&dir_owned, rel);
             }
@@ -911,13 +1117,17 @@ impl Annotations {
 
     /// Runs one-shot legacy import for `project_id` and startup orphan screenshot recovery for
     /// `dir` while the caller holds `project_lock`.
+    ///
+    /// Lock order across the entire module is strictly:
+    /// `project_lock` -> `screenshot_lock` -> `flock` -> SQLite transaction.
     async fn ensure_imported_locked(
         &self,
         project_id: &str,
+        dir_name: &str,
         dir: &Path,
     ) -> Result<(), AnnotationError> {
         if self.is_imported_cached(project_id) {
-            self.ensure_screenshots_swept(dir).await;
+            self.ensure_screenshots_swept(dir_name, dir).await;
             return Ok(());
         }
         let source = legacy_project_marker(project_id);
@@ -937,7 +1147,7 @@ impl Annotations {
 
         if already_recorded {
             self.mark_imported_cached(project_id);
-            self.ensure_screenshots_swept(dir).await;
+            self.ensure_screenshots_swept(dir_name, dir).await;
             return Ok(());
         }
 
@@ -951,6 +1161,23 @@ impl Annotations {
         let project = project_id.to_owned();
         let source = legacy_project_marker(project_id);
         let complete = legacy.as_ref().is_none_or(|data| data.rejected_count == 0);
+
+        // Serialize legacy annotation import against screenshot retirements and orphan sweeps
+        // (preserving strict `screenshot_lock` -> `flock` -> SQLite write lock order) so a
+        // concurrent retirement cannot check SQLite, miss a newly imported legacy screenshot
+        // reference, and unlink the live legacy file.
+        let shot_locks = if legacy.as_ref().is_some_and(|data| !data.records.is_empty()) {
+            let mem_guard = Arc::clone(&self.inner.screenshot_lock).lock_owned().await;
+            let lock_path = self.inner.screenshot_lock_path.clone();
+            let file_guard =
+                tokio::task::spawn_blocking(move || acquire_screenshot_file_lock(&lock_path))
+                    .await
+                    .map_err(|_| AnnotationError::store("Could not read the annotations."))?
+                    .map_err(AnnotationError::store_io("Could not read the annotations."))?;
+            Some((file_guard, mem_guard))
+        } else {
+            None
+        };
 
         self.inner
             .app
@@ -1124,7 +1351,8 @@ impl Annotations {
             })
             .await?;
 
-        self.ensure_screenshots_swept(dir).await;
+        drop(shot_locks);
+        self.ensure_screenshots_swept(dir_name, dir).await;
 
         if complete {
             self.mark_imported_cached(project_id);
@@ -1142,10 +1370,11 @@ impl Annotations {
     /// `list`: sorted by number.
     pub async fn list(&self, project_id: &str) -> Result<Value, AnnotationError> {
         self.require_project(project_id).await?;
-        let (_, dir) = self.directory(project_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
         let project = project_id.to_owned();
         let rows = self
             .inner
@@ -1237,7 +1466,8 @@ impl Annotations {
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         let now_iso = self.now_iso();
         let payload_json = extract_extra_payload(fields);
@@ -1298,7 +1528,7 @@ impl Annotations {
                     .await
                     .map_err(|_| AnnotationError::store("Could not save the screenshot."))?
                     .map_err(AnnotationError::store_io("Could not save the screenshot."))?;
-            Some((mem_guard, file_guard))
+            Some((file_guard, mem_guard))
         } else {
             None
         };
@@ -1574,7 +1804,8 @@ impl Annotations {
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         struct RemoveOutcome {
             ids: Vec<String>,
@@ -1736,10 +1967,11 @@ impl Annotations {
             require_id(id)?;
         }
         self.require_project(project_id).await?;
-        let (_, dir) = self.directory(project_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         let now_iso = self.now_iso();
         let project = project_id.to_owned();
@@ -1908,10 +2140,11 @@ impl Annotations {
     ) -> Result<Value, AnnotationError> {
         require_id(&id)?;
         self.require_project(project_id).await?;
-        let (_, dir) = self.directory(project_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         let now_iso = self.now_iso();
         let trimmed_summary = summary
@@ -2021,10 +2254,11 @@ impl Annotations {
             ));
         }
         self.require_project(project_id).await?;
-        let (_, dir) = self.directory(project_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         let project = project_id.to_owned();
         let (row, changed_revision) = self
@@ -2116,10 +2350,11 @@ impl Annotations {
     ) -> Result<Option<PathBuf>, AnnotationError> {
         require_id(&id)?;
         self.require_project(project_id).await?;
-        let (_, dir) = self.directory(project_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
-        self.ensure_imported_locked(project_id, &dir).await?;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
 
         let project = project_id.to_owned();
         let annotation_id = id.clone();

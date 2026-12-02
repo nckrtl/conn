@@ -1149,6 +1149,7 @@ mod tests {
             "2026_12_01_000005_create_scheduled_tasks_tables",
             "2026_12_01_000006_create_auth_tables",
             "2026_12_02_000007_harden_annotations_and_webhook_replay_keys",
+            "2026_12_02_000008_add_webhook_delivery_dispatch_state",
         ] {
             assert!(
                 ran.iter().any(|name| name == expected),

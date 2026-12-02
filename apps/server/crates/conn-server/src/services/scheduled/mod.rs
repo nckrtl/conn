@@ -340,6 +340,9 @@ struct Inner {
     /// Fails store writes in tests (simulating a read-only or full disk).
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+    /// Test-only override for `stop()`'s drain deadline so abort-path tests run quickly.
+    #[cfg(test)]
+    stop_drain_timeout: StdMutex<Duration>,
     /// Webhook tokens and secrets, rate windows, queue counts and run permits.
     hooks: webhook::State,
 }
@@ -1024,6 +1027,8 @@ impl ScheduledTasks {
                 write_gate: StdMutex::new(None),
                 #[cfg(test)]
                 fail_writes: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                stop_drain_timeout: StdMutex::new(Duration::from_secs(5)),
                 hooks,
             }),
         };
@@ -1036,13 +1041,37 @@ impl ScheduledTasks {
         Ok(service)
     }
 
+    fn stop_drain_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self
+                .inner
+                .stop_drain_timeout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        #[cfg(not(test))]
+        {
+            Duration::from_secs(5)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_stop_drain_timeout(&self, timeout: Duration) {
+        *self
+            .inner
+            .stop_drain_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
+    }
+
     /// Cancels the timer and outcome waits, rejects new webhook admissions, and drains in-flight
     /// webhook dispatches and completion writes within a bounded deadline before `engine` and
     /// `laravel_app` shut down.
     pub async fn stop(&self) {
-        const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+        let drain_timeout = self.stop_drain_timeout();
         self.inner.stopped.send_replace(true);
-        let deadline = tokio::time::Instant::now() + STOP_DRAIN_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + drain_timeout;
         if let Some(mut handle) = self.inner.timer_handle.lock().await.take()
             && tokio::time::timeout_at(deadline, &mut handle)
                 .await
@@ -1058,7 +1087,7 @@ impl ScheduledTasks {
             let mut gate = self.inner.hooks.admission_gate.write().await;
             *gate = true;
         }
-        let drain_deadline = tokio::time::Instant::now() + STOP_DRAIN_TIMEOUT;
+        let drain_deadline = tokio::time::Instant::now() + drain_timeout;
         {
             let mut dispatches = self.inner.hooks.dispatch_tasks.lock().await;
             let drain = async { while dispatches.join_next().await.is_some() {} };
@@ -1076,11 +1105,10 @@ impl ScheduledTasks {
         }
         // Settle any never-started webhook deliveries that were aborted before their own cleanup
         // completed so none are left stuck in `accepted` holding 7-day replay keys after stop().
-        for delivery_id in self.inner.hooks.drain_pending_deliveries() {
-            self.mark_delivery_failed(&delivery_id, "Server is shutting down.")
-                .await;
-            self.release_replay(&delivery_id).await;
-        }
+        // Snapshots remaining IDs and removes each entry ONLY when its atomic DB settlement
+        // succeeds.
+        self.settle_pending_deliveries("Server is shutting down.")
+            .await;
         loop {
             let pending: Vec<tokio::task::JoinHandle<()>> = {
                 let mut followers = self
@@ -1806,16 +1834,41 @@ impl ScheduledTasks {
         let command_id = format!("scheduled-task:{fire_key}");
         let message_id = format!("scheduled-task-message:{fire_key}");
         let thread_mode = thread_mode_of(&active);
-        let dispatched = match &active.thread_id {
-            None => {
-                let strategy = self
-                    .workspace_strategy(&active.project_id, &active.workspace_strategy)
-                    .await;
-                // Keep deliveries tracked through preparation, but never release replay keys
-                // on shutdown after the runner may have accepted the dispatch.
-                if let Some(run) = webhook {
+        let strategy = match &active.thread_id {
+            None => Some(
+                self.workspace_strategy(&active.project_id, &active.workspace_strategy)
+                    .await,
+            ),
+            Some(_) => None,
+        };
+        // Keep deliveries tracked through preparation, but mark them started and untrack right
+        // before handing off to the runner so shutdown never releases replay keys after the
+        // runner may have accepted the dispatch.
+        if let Some(run) = webhook {
+            match webhook::store::mark_dispatched(&self.inner.app, &run.delivery_id).await {
+                Ok(true) => {
                     self.inner.hooks.untrack_pending_delivery(&run.delivery_id);
                 }
+                Ok(false) => {
+                    return Err(TaskError::new(
+                        "Webhook delivery was already settled before dispatch.",
+                        Some(&active.id),
+                    ));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "scheduled tasks: could not mark webhook delivery {} started: {error}",
+                        run.delivery_id
+                    );
+                    return Err(TaskError::new(
+                        "Could not mark webhook delivery as started.",
+                        Some(&active.id),
+                    ));
+                }
+            }
+        }
+        let dispatched = match (&active.thread_id, strategy) {
+            (None, Some(strategy)) => {
                 let launched = self
                     .inner
                     .runner
@@ -1841,16 +1894,27 @@ impl ScheduledTasks {
                 }
                 launched
             }
-            Some(thread) => {
-                if let Some(run) = webhook {
-                    self.inner.hooks.untrack_pending_delivery(&run.delivery_id);
-                }
-                self.send_bound(&active, thread, &command_id, &message_id, &prompt)
-                    .await
-                    .map(|()| thread.clone())
-                    .map_err(|e| e.to_string())
-            }
+            (Some(thread), _) => self
+                .send_bound(&active, thread, &command_id, &message_id, &prompt)
+                .await
+                .map(|()| thread.clone())
+                .map_err(|e| e.to_string()),
+            (None, None) => unreachable!("strategy computed whenever thread_id is None"),
         };
+        if let Some(run) = webhook
+            && dispatched.is_err()
+            && let Err(error) = webhook::store::settle_failed_delivery(
+                &self.inner.app,
+                &run.delivery_id,
+                "The run failed to start.",
+            )
+            .await
+        {
+            eprintln!(
+                "scheduled tasks: could not settle failed webhook delivery {}: {error}",
+                run.delivery_id
+            );
+        }
         let completed = self.now();
         let (status, error, thread_id) = match dispatched {
             Ok(thread) => (ScheduledTaskRunStatus::Succeeded, None, Some(thread)),
@@ -2188,8 +2252,18 @@ impl ScheduledTasks {
         }
     }
 
-    /// Runs a stopped server left `running` are recorded as failed and planned again.
+    /// Runs a stopped server left `running` are recorded as failed and planned again, and any
+    /// unstarted webhook deliveries left pending by a crash/abort are settled so their replay
+    /// keys do not stay stuck for 7 days.
     async fn recover_interrupted_runs(&self) {
+        if let Err(error) = webhook::store::settle_all_unstarted_deliveries(
+            &self.inner.app,
+            "Server restarted before this delivery ran.",
+        )
+        .await
+        {
+            eprintln!("scheduled tasks: could not settle interrupted webhook deliveries: {error}");
+        }
         let now = self.now();
         let mut tasks = self.inner.tasks.lock().await;
         if !tasks

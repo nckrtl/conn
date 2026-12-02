@@ -231,11 +231,8 @@ impl State {
         lock(&self.pending_deliveries).remove(delivery_id);
     }
 
-    pub(super) fn drain_pending_deliveries(&self) -> Vec<String> {
-        lock(&self.pending_deliveries)
-            .drain()
-            .map(|(delivery_id, _)| delivery_id)
-            .collect()
+    pub(super) fn snapshot_pending_deliveries(&self) -> Vec<String> {
+        lock(&self.pending_deliveries).keys().cloned().collect()
     }
 
     /// `forgetWebhookTask`: a deleted task's windows, queue count and permit.
@@ -825,18 +822,28 @@ impl ScheduledTasks {
         }
     }
 
-    pub(super) async fn mark_delivery_failed(&self, delivery_id: &str, message: &str) {
-        if let Err(error) = store::mark_failed(&self.inner.app, delivery_id, message).await {
-            eprintln!(
-                "scheduled tasks: could not mark webhook delivery {delivery_id} failed: {error}"
-            );
-        }
+    pub(super) async fn cancel_unstarted_webhook_delivery(
+        &self,
+        delivery_id: &str,
+        reason: &str,
+    ) -> Result<bool, String> {
+        let settled =
+            store::settle_unstarted_delivery(&self.inner.app, delivery_id, reason).await?;
+        self.hooks().untrack_pending_delivery(delivery_id);
+        Ok(settled)
     }
 
-    async fn cancel_unstarted_webhook_delivery(&self, delivery_id: &str, reason: &str) {
-        self.mark_delivery_failed(delivery_id, reason).await;
-        self.release_replay(delivery_id).await;
-        self.hooks().untrack_pending_delivery(delivery_id);
+    pub(super) async fn settle_pending_deliveries(&self, reason: &str) {
+        for delivery_id in self.hooks().snapshot_pending_deliveries() {
+            if let Err(error) = self
+                .cancel_unstarted_webhook_delivery(&delivery_id, reason)
+                .await
+            {
+                eprintln!(
+                    "scheduled tasks: could not settle pending webhook delivery {delivery_id}: {error}"
+                );
+            }
+        }
     }
 
     /// `triggerWebhook`: checks a request in T3's order and starts the run. A wrong token
@@ -1078,9 +1085,18 @@ impl ScheduledTasks {
         {
             drop(dispatches);
             drop(place);
-            self.release_replay(&delivery_id).await;
-            self.mark_delivery_failed(&delivery_id, "Server is shutting down.")
-                .await;
+            if let Err(error) = store::settle_unstarted_delivery(
+                &self.inner.app,
+                &delivery_id,
+                "Server is shutting down.",
+            )
+            .await
+            {
+                eprintln!(
+                    "scheduled tasks: could not settle rejected webhook delivery {delivery_id}: {error}"
+                );
+                self.hooks().track_pending_delivery(&delivery_id, &task.id);
+            }
             drop(admission);
             return Err(TaskError::new("Server is shutting down.", None));
         }
@@ -1101,9 +1117,14 @@ impl ScheduledTasks {
                 }
             };
             let Some(_permit) = permit_guard else {
-                service
+                if let Err(error) = service
                     .cancel_unstarted_webhook_delivery(&run_delivery, "Server is shutting down.")
-                    .await;
+                    .await
+                {
+                    eprintln!(
+                        "scheduled tasks: could not settle cancelled webhook delivery {run_delivery}: {error}"
+                    );
+                }
                 return;
             };
             service
@@ -1136,19 +1157,40 @@ impl ScheduledTasks {
             Some(_) => None,
         };
         if let Some(reason) = skipped {
-            self.cancel_unstarted_webhook_delivery(delivery_id, reason)
-                .await;
+            if let Err(error) = self
+                .cancel_unstarted_webhook_delivery(delivery_id, reason)
+                .await
+            {
+                eprintln!(
+                    "scheduled tasks: could not settle skipped webhook delivery {delivery_id}: {error}"
+                );
+            }
             return;
         }
+        // Keep `delivery_id` in `pending_deliveries` until `run_task` actually marks the delivery
+        // dispatched immediately before handing it to the runner (after `mark_running` and any
+        // pre-dispatch workspace lookup).
         let run = super::WebhookRun {
             delivery_id: delivery_id.to_owned(),
             prompt,
         };
-        match self.run_task(task, Trigger::Webhook, Some(&run)).await {
-            Ok(outcome) if outcome.thread_id.is_some() => {}
-            Ok(_) | Err(_) => {
-                self.cancel_unstarted_webhook_delivery(delivery_id, "The run failed to start.")
-                    .await;
+        if self
+            .run_task(task, Trigger::Webhook, Some(&run))
+            .await
+            .is_err()
+        {
+            let reason = if self.is_stopped() {
+                "Server is shutting down."
+            } else {
+                "The run failed to start."
+            };
+            if let Err(error) = self
+                .cancel_unstarted_webhook_delivery(delivery_id, reason)
+                .await
+            {
+                eprintln!(
+                    "scheduled tasks: could not settle failed webhook delivery {delivery_id}: {error}"
+                );
             }
         }
     }

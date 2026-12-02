@@ -3888,6 +3888,80 @@ done
     }
 
     #[tokio::test]
+    async fn oauth_peer_registration_uses_orbit_link_defaults() {
+        for enabled in [None, Some(false), Some(true)] {
+            let dir =
+                std::env::temp_dir().join(format!("conn-oauth-orbit-{}", conn_support::uuid_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(enabled) = enabled {
+                std::fs::write(
+                    dir.join("settings.json"),
+                    json!({"linkedEnvironmentsEnabled": enabled}).to_string(),
+                )
+                .unwrap();
+            }
+            let environment = Arc::new(
+                crate::environment::Environment::load(&dir, None, dir.clone(), Default::default())
+                    .unwrap(),
+            );
+            if enabled.is_none() {
+                assert!(
+                    environment
+                        .settings
+                        .raw()
+                        .get("linkedEnvironmentsEnabled")
+                        .is_none()
+                );
+            }
+            let engine: Arc<dyn Engine> = Arc::new(
+                conn_engine::SqliteEngine::open(conn_engine::EngineConfig::new(
+                    dir.join("engine.sqlite"),
+                ))
+                .unwrap(),
+            );
+            let orbit = crate::orbit_link::OrbitAccess::with_transport(Arc::new(|_, _| {
+                panic!("registration must not request an Orbit session");
+            }));
+            let peers = crate::peers::PeerLinks::with_orbit(
+                environment.clone(),
+                engine.clone(),
+                Some(orbit),
+            );
+            let oauth = Arc::new(crate::oauth::McpOAuth::new(&dir));
+            let deps = crate::methods::Deps {
+                peers: Some(peers),
+                environment: Some(environment),
+                oauth: Some(oauth),
+                ..Default::default()
+            };
+            let (addr, _) = serve_with_deps(Some(engine), deps).await;
+            let body = json!({
+                "client_name": "peer-test",
+                "software_id": crate::oauth::MCP_PEER_LINK_SOFTWARE_ID,
+                "redirect_uris": ["http://127.0.0.1:9999/callback"],
+            })
+            .to_string();
+
+            let (status, response) = call(
+                addr,
+                "POST /oauth/mcp/register HTTP/1.1\r\ncontent-type: application/json",
+                &body,
+            )
+            .await;
+
+            assert_eq!(
+                status,
+                if enabled == Some(false) { 400 } else { 201 },
+                "{response}"
+            );
+            let response: Value = serde_json::from_str(&response).unwrap();
+            if enabled != Some(false) {
+                assert!(response["client_id"].as_str().is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn oauth_mcp_preserves_x_forwarded_proto_https_behind_tls_proxy() {
         let dir = std::env::temp_dir().join(format!(
             "conn-oauth-mcp-proto-{}-{}",

@@ -38,7 +38,11 @@ sent; a `link` or `unlink` keeps a Gateway read already running from keeping its
 echoed bearer is struck out of answers and `lastError`. The
 Gateway is https only (plain http to loopback for tests), never through a proxy, and a managed
 target keeps its provisioned address and CA or turns Orbit off. `peerLinks.list` keeps to stored
-links. Proven against a fake Gateway and loopback peers; host held sessions wait on the Orbit
+link access and expiry even with a cached held session. When the Gateway omits a stored peer
+or fails, `conn_environment_links` probes the cached session address. OAuth peer registration
+uses the same Orbit default and explicit setting as peer calls. Completed session reads free
+the single-flight slot before waking waiters. Proven against a fake Gateway and loopback peers;
+host held sessions wait on the Orbit
 Gateway (`conn.environment_not_instance` until it serves them, and `orbitHeld` on its pairing
 call). Not yet proven on a lab fleet.
 

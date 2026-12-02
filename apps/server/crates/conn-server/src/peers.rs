@@ -987,7 +987,13 @@ impl PeerLinks {
     /// `PeerLinks.list`: every stored link with whether it answers now. The `peerLinks.list`
     /// method shows these: a user manages stored links there.
     pub async fn list_links(self: &Arc<Self>) -> Result<Vec<Value>, PeerLinkError> {
-        self.list_with(Vec::new()).await
+        let rows = self.read_rows().await?;
+        self.list_entries(
+            rows.into_iter()
+                .map(|row| Listed::Link(row, None))
+                .collect(),
+        )
+        .await
     }
 
     /// The stored links and the environments Orbit lists for this Node, each once, with
@@ -1043,7 +1049,10 @@ impl PeerLinks {
             .into_iter()
             .map(|row| match from_orbit.remove(&row.environment_id) {
                 Some(environment) => Listed::Orbit(environment, Some(row)),
-                None => Listed::Link(row),
+                None => {
+                    let held = self.cached_held(&row.environment_id);
+                    Listed::Link(row, held)
+                }
             })
             .collect();
         entries.extend(
@@ -1051,6 +1060,13 @@ impl PeerLinks {
                 .into_values()
                 .map(|environment| Listed::Orbit(environment, None)),
         );
+        self.list_entries(entries).await
+    }
+
+    async fn list_entries(
+        self: &Arc<Self>,
+        mut entries: Vec<Listed>,
+    ) -> Result<Vec<Value>, PeerLinkError> {
         entries.sort_by(|a, b| a.order().cmp(&b.order()));
         let now = now_ms();
         let mut set = JoinSet::new();
@@ -1058,7 +1074,7 @@ impl PeerLinks {
             let this = self.clone();
             set.spawn(async move {
                 let link = match entry {
-                    Listed::Link(row) => this.listed_link(row, now).await,
+                    Listed::Link(row, held) => this.listed_link(row, held, now).await,
                     Listed::Orbit(environment, row) => {
                         this.listed_orbit(environment, row, now).await
                     }
@@ -1078,8 +1094,8 @@ impl PeerLinks {
 
     /// A stored link Orbit does not list, probed. While Orbit's session is in memory, calls
     /// use it, so the entry shows that session's address, end and access.
-    async fn listed_link(self: &Arc<Self>, mut row: Row, now: u64) -> Value {
-        if let Some(held) = self.cached_held(&row.environment_id) {
+    async fn listed_link(self: &Arc<Self>, mut row: Row, held: Option<Held>, now: u64) -> Value {
+        if let Some(held) = held {
             let found = self
                 .race_answers(
                     std::slice::from_ref(&held.url),
@@ -1355,13 +1371,14 @@ impl PeerLinks {
             };
             match waiting {
                 Ok((sender, read)) => {
-                    // Declared after `sender`, so it clears the slot before waiters wake.
+                    // On cancellation, clear the slot before dropping `sender` wakes waiters.
                     let _slot = FetchSlot {
                         links: self,
                         environment_id,
                         read,
                     };
                     let fetched = self.fetch_held(gateway, environment_id).await;
+                    drop(_slot);
                     sender.send_replace(Some(fetched.clone()));
                     return fetched.map(|held| held.resolved());
                 }
@@ -2193,10 +2210,10 @@ fn descriptor_of(response: &HttpResponse) -> Option<Value> {
 /// One address checked in `answering_as`, by its place in the list.
 type Checked = (usize, Result<(String, Value), PeerLinkError>);
 
-/// One entry of a listing: a stored link alone, or an environment Orbit lists with the stored
-/// link to it, if any.
+/// A stored link (optionally using a held session), or an Orbit environment with its stored
+/// link, if any.
 enum Listed {
-    Link(Row),
+    Link(Row, Option<Held>),
     Orbit(OrbitEnvironment, Option<Row>),
 }
 
@@ -2204,7 +2221,7 @@ impl Listed {
     /// Listings run by name, then id.
     fn order(&self) -> (&str, &str) {
         match self {
-            Listed::Link(row) => (&row.label, &row.environment_id),
+            Listed::Link(row, _) => (&row.label, &row.environment_id),
             Listed::Orbit(environment, _) => (&environment.label, &environment.environment_id),
         }
     }
@@ -3618,6 +3635,97 @@ mod tests {
             asked.lock().unwrap().is_empty(),
             "peerLinks.list asked Orbit"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stored_link_listing_keeps_metadata_with_a_cached_held_session() {
+        for expired in [false, true] {
+            let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
+            let asked: Asked = Arc::default();
+            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+                assert_eq!(path, session_path());
+                Ok((200, held_json(&url, "held-1")))
+            });
+            let peers = links_with_orbit(
+                "stored-list-held",
+                None,
+                Some(OrbitAccess::with_transport(transport)),
+            );
+            let expires = if expired {
+                now_ms() - 1
+            } else {
+                now_ms() + 60_000
+            };
+            store_link(&peers, dead_url(), expires).await;
+            let stored = peers.read_rows().await.unwrap()[0].to_link();
+            peers.orbit_session(PEER, None).await.unwrap();
+            asked.lock().unwrap().clear();
+            let probes_before = probes.load(std::sync::atomic::Ordering::SeqCst);
+
+            let links = peers.list_links().await.unwrap();
+
+            assert_eq!(links.len(), 1);
+            let mut expected = stored;
+            expected["status"] = json!(if expired { "expired" } else { "unreachable" });
+            assert_eq!(
+                links[0], expected,
+                "stored metadata must not use the held session"
+            );
+            assert!(
+                asked.lock().unwrap().is_empty(),
+                "stored listing asked Orbit"
+            );
+            assert_eq!(
+                probes.load(std::sync::atomic::Ordering::SeqCst),
+                probes_before,
+                "stored listing probed the held URL"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn environment_listing_probes_cached_held_session_when_orbit_omits_peer() {
+        for gateway_fails in [false, true] {
+            let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
+            let asked: Asked = Arc::default();
+            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+                if path == "/environments" {
+                    return if gateway_fails {
+                        Err("connection refused".into())
+                    } else {
+                        Ok((200, json!({"data": [], "meta": {}}).to_string()))
+                    };
+                }
+                assert_eq!(path, session_path());
+                Ok((200, held_json(&url, "held-1")))
+            });
+            let peers = links_with_orbit(
+                "environment-list-held",
+                None,
+                Some(OrbitAccess::with_transport(transport)),
+            );
+            store_link(&peers, dead_url(), now_ms() - 1).await;
+            peers.orbit_session(PEER, None).await.unwrap();
+            asked.lock().unwrap().clear();
+            let probes_before = probes.load(std::sync::atomic::Ordering::SeqCst);
+
+            let links = peers.list().await.unwrap();
+
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0]["environmentId"], PEER);
+            assert_eq!(links[0]["status"], "reachable");
+            assert_eq!(links[0]["label"], "Peer");
+            assert_eq!(links[0]["access"], "full-access");
+            assert_eq!(links[0]["expiresAt"], "2099-01-01T00:00:00.000Z");
+            assert!(
+                probes.load(std::sync::atomic::Ordering::SeqCst) > probes_before,
+                "environment listing must probe the held URL"
+            );
+            assert_eq!(*asked.lock().unwrap(), ["/environments"]);
+            let stored = peers.read_rows().await.unwrap();
+            assert_eq!(stored[0].access, "auto");
+            assert!(stored[0].expired(now_ms()));
+        }
     }
 
     /// A Gateway that does not answer leaves the stored links listed.

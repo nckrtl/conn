@@ -965,7 +965,7 @@ impl WebPanelHost {
     }
 
     /// Refresh the picker and editor after a native assignment without remounting the guest.
-    pub(crate) fn refresh_mcp_servers(&self, cx: &Context<'_, Self>) {
+    pub(crate) fn refresh_mcp_servers(&self, cx: &gpui_kit::App) {
         self.surface
             .read(cx)
             .run_js("window.dispatchEvent(new Event('conn-mcp-servers-changed'))");

@@ -113,56 +113,37 @@ impl ConnApp {
         self.reload_panel_addons(cx);
     }
 
-    /// Persists a panel's active `previewUrl` (or clears it with `None`) to the bound Orbit
-    /// profile's `panels` section so all devices stay in sync.
+    /// Adopt the authoritative saved route only while the same profile is still bound.
     pub(super) fn push_orbit_panel_preview_url(
         &mut self,
         profile_id: i64,
         panel_id: String,
         preview_url: Option<String>,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> gpui_kit::Task<Result<serde_json::Value, String>> {
         if !crate::orbit_sync::orbit_sync_enabled_by_env() {
-            return;
+            return gpui_kit::Task::ready(Err("Orbit profile sync is disabled.".to_owned()));
         }
+        let generation = self.orbit.binding_generation;
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::push_panel_preview_url(
-                profile_id,
-                panel_id.clone(),
-                preview_url,
-            ));
-            if let Ok(Ok(Some(saved))) = task.await {
-                let _ = this.update(cx, |app, cx| {
-                    app.orbit.snapshot.profile_version = saved.version;
-                    if let Some(meta) = saved
-                        .sections
-                        .as_ref()
-                        .and_then(|s| s.get(conn_desktop::orbit::PANELS_SECTION))
-                        .cloned()
-                    {
-                        app.orbit.snapshot.panels_version = meta.version;
-                        app.orbit.snapshot.panels_meta = Some(meta);
-                    }
-                    if let Some(raw) = conn_desktop::orbit::extract_section(
-                        &saved,
-                        conn_desktop::orbit::PANELS_SECTION,
-                    ) {
-                        app.orbit.snapshot.panels_base = Some(raw.clone());
-                        if let Some(parsed) = conn_desktop::orbit::parse_profile_panels(
-                            &serde_json::Value::Object(raw),
-                        ) {
-                            app.orbit.profile_panels = parsed.items.clone();
-                            app.orbit.snapshot.panels = parsed.items;
-                        }
-                    }
-                    app.panel_route_overrides.remove(&panel_id);
-                    app.orbit.persist_snapshot();
-                    app.reload_panel_addons(cx);
-                    app.refresh_settings_orbit_info(cx);
-                });
-            }
+            let saved = crate::live::RT
+                .spawn(crate::orbit_sync::push_panel_preview_url(
+                    profile_id,
+                    panel_id.clone(),
+                    preview_url,
+                ))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?
+                .ok_or("The panel is no longer in the Orbit profile.")?;
+            this.update(cx, |app, cx| {
+                app.orbit.apply_saved_panel_edit(generation, &saved)?;
+                app.reload_panel_addons(cx);
+                app.refresh_settings_orbit_info(cx);
+                app.panel_route_result(&panel_id, true)
+            })
+            .map_err(|e| e.to_string())?
         })
-        .detach();
     }
 
     /// Refreshes the cached list of active routed Orbit Instances for `project_slug`.

@@ -234,24 +234,33 @@ impl ConnApp {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
             let focus_window = request.focus_window;
-            let outcome = this.update(cx, |app, cx| {
-                let result = app.set_panel_route(&addon_id, next_url, cx)?;
-                if focus_window && app.thread_panels.owner() == Some(&owner) {
-                    let id = crate::panels::addons::resolve_addon_id(&addon_id, &app.panel_addons)
-                        .to_owned();
-                    app.select_right_panel_tab(conn_state::RightPanelTab::Addon(id), cx);
+            let task = this.update(cx, |app, cx| app.set_panel_route(&addon_id, next_url, cx));
+            let result = match task {
+                Ok(task) => task.await,
+                Err(_) => Err("Conn window closed.".to_owned()),
+            };
+            match result {
+                Ok(value) => {
+                    if focus_window {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.thread_panels.owner() == Some(&owner) {
+                                let id = crate::panels::addons::resolve_addon_id(
+                                    &addon_id,
+                                    &app.panel_addons,
+                                )
+                                .to_owned();
+                                app.select_right_panel_tab(
+                                    conn_state::RightPanelTab::Addon(id),
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                    resp.addon_result = Some(value);
                 }
-                Ok::<serde_json::Value, String>(result)
-            });
-            match outcome {
-                Ok(Ok(value)) => resp.addon_result = Some(value),
-                Ok(Err(err)) => {
+                Err(err) => {
                     resp.ok = false;
                     resp.error = Some(err);
-                }
-                Err(_) => {
-                    resp.ok = false;
-                    resp.error = Some("Conn window closed.".to_owned());
                 }
             }
             return resp;

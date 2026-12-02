@@ -439,7 +439,7 @@ fn the_timeline_no_longer_renders_queued_bubbles(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn steer_sends_that_message_now_like_send_now_did(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
-    click(cx, mounted.window, "chat-queue-steer-q-2");
+    click(cx, mounted.window, "chat-queue-steer-1-q-2");
     assert_eq!(
         mounted.take_events(),
         vec![ChatEvent::PromoteQueuedMessage {
@@ -458,7 +458,7 @@ fn steer_sends_that_message_now_like_send_now_did(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_trash_button_removes_the_message_from_the_queue(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
-    click(cx, mounted.window, "chat-queue-remove-q-2");
+    click(cx, mounted.window, "chat-queue-remove-1-q-2");
     assert_eq!(
         mounted.take_events(),
         vec![ChatEvent::CancelQueuedMessage {
@@ -498,7 +498,7 @@ fn the_trash_button_removes_the_message_from_the_queue(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
-    click(cx, mounted.window, "chat-queue-more-q-2");
+    click(cx, mounted.window, "chat-queue-more-1-q-2");
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         for label in ["Edit", "Move up", "Move down"] {
@@ -507,7 +507,7 @@ fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut 
                 "the menu has `{label}`"
             );
         }
-        assert!(window.try_find("chat-queue-cancel-edit-q-2").is_none());
+        assert!(window.try_find("chat-queue-cancel-edit-1-q-2").is_none());
     })
     .expect("mounted window");
     assert_eq!(
@@ -525,8 +525,8 @@ fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut 
             "the menu closes after its row runs"
         );
         // The row says where the text went, and offers to give it back.
-        assert!(window.try_find("chat-queue-cancel-edit-q-2").is_some());
-        assert!(window.try_find("chat-queue-steer-q-2").is_none());
+        assert!(window.try_find("chat-queue-cancel-edit-1-q-2").is_some());
+        assert!(window.try_find("chat-queue-steer-1-q-2").is_none());
     })
     .expect("mounted window");
     assert_eq!(
@@ -550,10 +550,10 @@ fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut 
     );
 
     // Cancel gives the row back its buttons and empties the composer.
-    click(cx, mounted.window, "chat-queue-cancel-edit-q-2");
+    click(cx, mounted.window, "chat-queue-cancel-edit-1-q-2");
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("chat-queue-steer-q-2").is_some());
+        assert!(window.try_find("chat-queue-steer-1-q-2").is_some());
     })
     .expect("mounted window");
     assert_eq!(
@@ -569,7 +569,7 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
 
     // Move down on the first message: before the run after the next one.
-    click(cx, mounted.window, "chat-queue-more-q-1");
+    click(cx, mounted.window, "chat-queue-more-0-q-1");
     click(cx, mounted.window, "chat-queue-menu-2");
     assert_eq!(
         mounted.take_events(),
@@ -582,7 +582,7 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
     );
 
     // Move up on the last message: before the run above it (now `run-q-1`).
-    click(cx, mounted.window, "chat-queue-more-q-3");
+    click(cx, mounted.window, "chat-queue-more-2-q-3");
     click(cx, mounted.window, "chat-queue-menu-1");
     assert_eq!(
         mounted.take_events(),
@@ -594,7 +594,7 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
     );
 
     // Move down on the middle message (`run-q-3` now) goes past the last one, to the end.
-    click(cx, mounted.window, "chat-queue-more-q-3");
+    click(cx, mounted.window, "chat-queue-more-1-q-3");
     click(cx, mounted.window, "chat-queue-menu-2");
     assert_eq!(mounted.take_events(), vec![reorder("run-q-3", None)]);
     assert_eq!(
@@ -608,7 +608,7 @@ fn the_ends_of_the_queue_cannot_move_past_the_ends(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
 
     // The first message: `Move up` is off.
-    click(cx, mounted.window, "chat-queue-more-q-1");
+    click(cx, mounted.window, "chat-queue-more-0-q-1");
     click(cx, mounted.window, "chat-queue-menu-1");
     assert!(
         mounted.take_events().is_empty(),
@@ -628,7 +628,7 @@ fn the_ends_of_the_queue_cannot_move_past_the_ends(cx: &mut TestAppContext) {
     .expect("mounted window");
     // A press outside the menu closes it; this one opens the last message's menu.
     // The last message: `Move down` is off.
-    click(cx, mounted.window, "chat-queue-more-q-3");
+    click(cx, mounted.window, "chat-queue-more-2-q-3");
     click(cx, mounted.window, "chat-queue-menu-2");
     assert!(
         mounted.take_events().is_empty(),
@@ -647,7 +647,7 @@ fn dragging_a_row_to_another_reorders_the_queue(cx: &mut TestAppContext) {
     // Drop the first row on the middle of the third: the gap above the third row.
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        window.drag_to("chat-queue-row-q-1", "chat-queue-row-q-3", cx);
+        window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-2-q-3", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, mounted.window);
@@ -663,7 +663,7 @@ fn dragging_a_row_to_another_reorders_the_queue(cx: &mut TestAppContext) {
     // And back up: the last row dropped on the first goes to the top.
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        window.drag_to("chat-queue-row-q-3", "chat-queue-row-q-2", cx);
+        window.drag_to("chat-queue-row-2-q-3", "chat-queue-row-0-q-2", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, mounted.window);
@@ -682,7 +682,7 @@ fn dropping_a_row_back_where_it_was_sends_nothing(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        window.drag_to("chat-queue-row-q-1", "chat-queue-row-q-1", cx);
+        window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-0-q-1", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, mounted.window);
@@ -693,7 +693,7 @@ fn dropping_a_row_back_where_it_was_sends_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_reorder_the_server_refuses_puts_the_servers_order_back(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
-    click(cx, mounted.window, "chat-queue-more-q-1");
+    click(cx, mounted.window, "chat-queue-more-0-q-1");
     click(cx, mounted.window, "chat-queue-menu-2");
     assert_eq!(tray_order(cx, &mounted.chat), ["run-q-2", "run-q-1"]);
     mounted
@@ -705,7 +705,7 @@ fn a_reorder_the_server_refuses_puts_the_servers_order_back(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn the_servers_new_order_replaces_the_optimistic_one(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
-    click(cx, mounted.window, "chat-queue-more-q-1");
+    click(cx, mounted.window, "chat-queue-more-0-q-1");
     click(cx, mounted.window, "chat-queue-menu-2");
     assert_eq!(tray_order(cx, &mounted.chat), ["run-q-2", "run-q-1"]);
     // The server's queue now has them the other way round, as it was asked.
@@ -952,12 +952,12 @@ async fn a_drag_and_the_menu_send_queued_run_reorder_to_the_server_in_that_order
     // Drag the first message down onto the third: before `run-q-3`.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.drag_to("chat-queue-row-q-1", "chat-queue-row-q-3", cx);
+        window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-2-q-3", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, window);
     // Then `Move up` on the last message (now `run-q-3`, below `run-q-1`): before `run-q-1`.
-    click(cx, window, "chat-queue-more-q-3");
+    click(cx, window, "chat-queue-more-2-q-3");
     click(cx, window, "chat-queue-menu-1");
 
     let mut commands = Vec::new();

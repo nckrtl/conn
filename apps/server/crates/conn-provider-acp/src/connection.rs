@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use conn_provider_support::lines::Line;
-use conn_provider_support::process::{ExitInfo, ProcEvent};
+use conn_provider_support::process::{ExitInfo, ProcEvent, StdinWriter};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -91,7 +91,7 @@ impl Pending {
 /// The writing half; cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Connection {
-    writer: mpsc::Sender<String>,
+    writer: StdinWriter,
     pending: Arc<Mutex<Pending>>,
     /// The incoming channel, for [`Connection::barrier`].
     incoming: mpsc::Sender<Incoming>,
@@ -125,7 +125,7 @@ impl Connection {
     /// Starts routing `events` (the agent's stdout lines and exit). Returns the connection and
     /// the channel of everything that is not a reply.
     pub(crate) fn start(
-        writer: mpsc::Sender<String>,
+        writer: impl Into<StdinWriter>,
         events: mpsc::Receiver<ProcEvent>,
         capacity: usize,
     ) -> (Self, mpsc::Receiver<Incoming>) {
@@ -134,11 +134,12 @@ impl Connection {
 
     /// [`Connection::start`] with a [`Signal`] checked on every stdout line.
     pub(crate) fn start_with_signal(
-        writer: mpsc::Sender<String>,
+        writer: impl Into<StdinWriter>,
         mut events: mpsc::Receiver<ProcEvent>,
         capacity: usize,
         signal: Option<Signal>,
     ) -> (Self, mpsc::Receiver<Incoming>) {
+        let writer = writer.into();
         let pending = Arc::new(Mutex::new(Pending {
             next_id: FIRST_REQUEST_ID,
             ..Pending::default()
@@ -319,11 +320,10 @@ impl Connection {
         }
     }
 
-    pub(crate) async fn notify(&self, method: &str, params: J) -> bool {
+    pub(crate) async fn notify_flushed(&self, method: &str, params: J) -> bool {
         self.writer
-            .send(protocol::notification(method, params))
+            .send_flushed(protocol::notification(method, params))
             .await
-            .is_ok()
     }
 
     pub(crate) async fn reply(&self, id: &RequestId, result: J) -> bool {
@@ -331,6 +331,12 @@ impl Connection {
             .send(protocol::response(id, result))
             .await
             .is_ok()
+    }
+
+    pub(crate) async fn reply_flushed(&self, id: &RequestId, result: J) -> bool {
+        self.writer
+            .send_flushed(protocol::response(id, result))
+            .await
     }
 
     pub(crate) async fn reply_error(&self, id: &RequestId, code: i64, message: &str) -> bool {

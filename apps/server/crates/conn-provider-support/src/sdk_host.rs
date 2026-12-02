@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::lines::Line;
-use crate::process::{LaunchSpec, ProcEvent, Process};
+use crate::process::{LaunchSpec, ProcEvent, Process, StdinWriter};
 use conn_provider::{ProviderError, ProviderResult};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -390,7 +390,7 @@ impl Inner {
     }
 
     /// The running helper's stdin, starting the helper first if needed.
-    fn ensure_running(self: &Arc<Self>, state: &mut State) -> ProviderResult<mpsc::Sender<String>> {
+    fn ensure_running(self: &Arc<Self>, state: &mut State) -> ProviderResult<StdinWriter> {
         if let Some(running) = state.running.as_ref().filter(|r| !r.process.has_exited()) {
             return Ok(running.process.writer());
         }
@@ -422,7 +422,7 @@ impl Inner {
 
     async fn request(
         &self,
-        writer: &mpsc::Sender<String>,
+        writer: &StdinWriter,
         mut command: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, String> {
@@ -723,7 +723,7 @@ impl QueryHandle {
         &self.helper
     }
 
-    fn writer(&self) -> Option<mpsc::Sender<String>> {
+    fn writer(&self) -> Option<StdinWriter> {
         self.helper
             .inner
             .lock()
@@ -941,8 +941,9 @@ read abort"#;
             plain_driver("claude"),
         );
         let (tx, mut rx) = mpsc::channel(1);
+        let writer = StdinWriter::from_lines(tx);
         {
-            let call = helper.inner.request(&tx, json!({"t":"call"}), None);
+            let call = helper.inner.request(&writer, json!({"t":"call"}), None);
             tokio::pin!(call);
             tokio::select! {
                 _ = &mut call => panic!("a call waits for its reply"),
@@ -961,7 +962,7 @@ read abort"#;
         assert_eq!(
             helper
                 .inner
-                .request(&tx, json!({"t":"call"}), None)
+                .request(&writer, json!({"t":"call"}), None)
                 .await
                 .unwrap_err(),
             "too many pending SDK calls"
@@ -980,9 +981,12 @@ read abort"#;
         );
         let (tx, _rx) = mpsc::channel(1);
         tx.send("filler".into()).await.unwrap();
-        let call = helper
-            .inner
-            .request(&tx, json!({"t":"call"}), Some(Duration::from_millis(50)));
+        let writer = StdinWriter::from_lines(tx);
+        let call = helper.inner.request(
+            &writer,
+            json!({"t":"call"}),
+            Some(Duration::from_millis(50)),
+        );
         let answer = tokio::time::timeout(Duration::from_secs(2), call)
             .await
             .expect("the deadline ends the call");

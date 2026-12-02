@@ -352,7 +352,7 @@ impl ConnApp {
                     let panel_id = panel_id.clone();
                     Rc::new(move |url, _, cx| {
                         app.update(cx, |this, cx| {
-                            let _ = this.set_panel_route(&panel_id, url, cx);
+                            this.set_panel_route(&panel_id, url, cx).detach();
                         });
                     })
                 },

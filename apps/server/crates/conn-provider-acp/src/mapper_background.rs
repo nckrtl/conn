@@ -68,6 +68,8 @@ pub(super) struct TurnBackground {
     pub(super) prompt_settled: bool,
     pub(super) reply_open: bool,
     pub(super) native_reply_pending: bool,
+    /// Suspends deferred finalization while an overlapping Antigravity steer request is in flight.
+    pub(super) steer_in_flight: bool,
     pub(super) prompt_settled_status: Option<String>,
     /// `backgroundFinalizeGeneration`.
     pub(super) finalize_generation: u64,
@@ -212,13 +214,56 @@ impl<E: Env> Mapper<E> {
             })
     }
 
+    pub(crate) fn prompt_settled_flag(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.bg.prompt_settled)
+    }
+
     pub(crate) fn resume_deferred_turn(&mut self) {
         if let Some(turn) = self.turn.as_mut() {
             turn.bg.prompt_settled = false;
             turn.bg.native_reply_pending = false;
+            turn.bg.steer_in_flight = false;
             turn.bg.prompt_settled_status = None;
             turn.bg.finalize_generation += 1;
         }
+    }
+
+    /// Suspends deferred finalization while a steer `session/prompt` is on the wire,
+    /// invalidating any sleeping finalize timer so it cannot close the turn mid-flight.
+    pub(crate) fn hold_for_steer(&mut self) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.bg.steer_in_flight = true;
+            turn.bg.finalize_generation += 1;
+        }
+    }
+
+    /// Clears the steer hold without scheduling a timer (used when another outcome will
+    /// settle or end the turn right away).
+    pub(crate) fn clear_steer_hold(&mut self) {
+        if let Some(turn) = self.turn.as_mut() {
+            turn.bg.steer_in_flight = false;
+        }
+    }
+
+    /// Releases the steer hold after a steer is definitively rejected by RPC error,
+    /// resuming deferred finalization if the preceding prompt had already settled.
+    pub(crate) fn release_steer_hold(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        let Some(turn) = self.turn.as_mut() else {
+            return out;
+        };
+        if !turn.bg.steer_in_flight {
+            return out;
+        }
+        turn.bg.steer_in_flight = false;
+        if turn.bg.prompt_settled {
+            if turn.interrupted {
+                out.extend(self.finalize("interrupted", None));
+            } else {
+                self.rearm_deferred_finalize(&mut out);
+            }
+        }
+        out
     }
 
     fn hooks(&self) -> Option<BackgroundHooks> {
@@ -308,7 +353,7 @@ impl<E: Env> Mapper<E> {
     // ---- deferred finalize -----------------------------------------------------------------
 
     /// `hasDeferredBackgroundWork`.
-    pub(super) fn has_deferred_work(&self) -> bool {
+    pub(crate) fn has_deferred_work(&self) -> bool {
         self.blocks_settlement(false)
     }
 
@@ -343,6 +388,9 @@ impl<E: Env> Mapper<E> {
         let Some(turn) = self.turn.as_ref() else {
             return false;
         };
+        if turn.bg.steer_in_flight {
+            return true;
+        }
         if self.flavor.driver == "antigravity"
             && (!self.pending.is_empty()
                 || turn.tools.values().any(|t| {

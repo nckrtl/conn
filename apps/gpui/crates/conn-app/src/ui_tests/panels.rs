@@ -2400,6 +2400,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
         },
         profiles: Vec::new(),
         settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+            panels_json: None,
             profile_id: 1,
             version: 2,
             workspaces: Vec::new(),
@@ -2457,6 +2458,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
         },
         profiles: Vec::new(),
         settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+            panels_json: None,
             profile_id: 1,
             version: 3,
             workspaces: Vec::new(),
@@ -2538,6 +2540,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
             },
             profiles: Vec::new(),
             settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+                panels_json: None,
                 profile_id: 1,
                 version: version + 1,
                 workspaces: Vec::new(),
@@ -2583,7 +2586,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     assert_eq!(orbit_meta["orbitProject"], "orbit-panel");
     assert!(orbit_meta.get("previewUrl").is_none());
 
-    // 3. `panel_set_route` switches to a feature-instance route while preserving `defaultUrl`.
+    // A profile route stays on its saved URL when sync is disabled in this test.
     let mut switch_rx = cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.dispatch_agent_panel_request_for_test(
@@ -2603,20 +2606,11 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     });
     render_frames(cx, window);
     let switch_resp = switch_rx.try_recv().expect("set_route answered").panel;
-    assert!(
-        switch_resp.ok,
-        "set_route should succeed: {:?}",
-        switch_resp.error
-    );
-    let switched = switch_resp.addon_result.as_ref().unwrap();
-    assert_eq!(switched["url"], "https://feat-metrics.orbit-panel.test");
-    assert_eq!(switched["defaultUrl"], "https://orbit-panel.orbit");
+    assert!(!switch_resp.ok);
     assert_eq!(
-        switched["previewUrl"],
-        "https://feat-metrics.orbit-panel.test"
+        switch_resp.error.as_deref(),
+        Some("Orbit profile sync is disabled.")
     );
-    assert_eq!(switched["orbitProject"], "orbit-panel");
-    assert_eq!(switched["syncedToProfile"], true);
 
     cx.read(|cx| {
         let right = app.read(cx).right_panel_for_test().read(cx);
@@ -2627,17 +2621,13 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
             .expect("orbit addon");
         assert_eq!(
             orbit.external_url().as_deref(),
-            Some("https://feat-metrics.orbit-panel.test")
+            Some("https://orbit-panel.orbit")
         );
         assert_eq!(
             orbit.default_url().as_deref(),
             Some("https://orbit-panel.orbit")
         );
-        assert_eq!(
-            orbit.preview_url(),
-            Some("https://feat-metrics.orbit-panel.test")
-        );
-        assert!(right.addon_mounted_for_test("orbit"));
+        assert_eq!(orbit.preview_url(), None);
     });
 
     // 4. Unsafe route URLs are refused without altering the active route.
@@ -2662,36 +2652,39 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     let bad_resp = bad_rx.try_recv().expect("bad set_route answered").panel;
     assert!(!bad_resp.ok);
 
-    // 5. Resetting with `url: null` restores canonical `defaultUrl` cleanly.
-    let mut reset_rx = cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.dispatch_agent_panel_request_for_test(
-                panel_request(json!({
-                    "requestId": "route-reset-1",
-                    "threadId": "thread-selected",
-                    "panel": "addon",
-                    "addonId": "orbit",
-                    "addonAction": "set_route",
-                    "addonArgs": { "url": null },
-                    "focusWindow": false,
-                })),
-                None,
-                cx,
-            )
-        })
-    });
-    render_frames(cx, window);
-    let reset_resp = reset_rx.try_recv().expect("reset set_route answered").panel;
-    assert!(reset_resp.ok);
-    let reset_val = reset_resp.addon_result.as_ref().unwrap();
-    assert_eq!(reset_val["url"], "https://orbit-panel.orbit");
-    assert_eq!(reset_val["previewUrl"], serde_json::Value::Null);
+    // A confirmed edit applies the saved section. A later reset and a profile switch
+    // both leave older write completions unable to replace the current route.
+    let mut state = crate::orbit_sync::OrbitSyncState::default();
+    let appearance = conn_theme::Appearance::Dark;
+    state.apply_fetch(make_fetch(1, None), appearance, false);
+    let generation = state.binding_generation;
+    let saved = make_fetch(2, Some("https://feat-metrics.orbit-panel.test"))
+        .settings
+        .unwrap();
+    state.apply_saved_panel_edit(generation, &saved).unwrap();
+    assert_eq!(
+        state.profile_panels[0].effective_url(),
+        "https://feat-metrics.orbit-panel.test"
+    );
+    assert_eq!(state.profile_panels[0].url, "https://orbit-panel.orbit");
+    let reset = make_fetch(3, None).settings.unwrap();
+    state.apply_saved_panel_edit(generation, &reset).unwrap();
+    state.apply_saved_panel_edit(generation, &saved).unwrap();
+    assert_eq!(state.profile_panels[0].preview_url, None);
+
+    let mut other = make_fetch(4, None);
+    other.node.profile.as_mut().unwrap().id = 2;
+    other.settings.as_mut().unwrap().profile_id = 2;
+    state.apply_fetch(other, appearance, false);
+    state.apply_fetch(make_fetch(4, None), appearance, false);
+    assert!(state.apply_saved_panel_edit(generation, &saved).is_err());
+    assert_eq!(state.profile_panels[0].preview_url, None);
 
     // 6. A remote Orbit profile update setting `previewUrl` switches the live panel route too.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.apply_orbit_profile_fetch_for_test(
-                make_fetch(2, Some("https://remote-feat.orbit-panel.test")),
+                make_fetch(5, Some("https://remote-feat.orbit-panel.test")),
                 cx,
             );
         });

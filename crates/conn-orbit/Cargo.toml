@@ -13,6 +13,7 @@ testkit = []
 
 [dependencies]
 futures.workspace = true
+indexmap = { version = "2", features = ["serde"] }
 reqwest.workspace = true
 # Explicit rustls + platform verifier so HTTPS and NATS WSS verify certificates through Apple's
 # Security.framework (`SecTrustEvaluateWithError`) on BOTH macOS and iOS. `rustls-native-certs`
@@ -29,6 +30,9 @@ url.workspace = true
 # Orbit NATS: `EVENTS` and `PROFILE_NOTICES` over NATS WSS with the platform TLS config (`realtime.rs`).
 orbit-nats.workspace = true
 async-nats.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

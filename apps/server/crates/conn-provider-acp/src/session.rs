@@ -14,9 +14,9 @@ use conn_provider::{
     ProviderResult, ResumeThreadInput, RuntimeRequestResponse, Session, TurnInput,
 };
 use conn_provider_support::ids::{Env, SystemEnv};
-use conn_provider_support::process::ProcEvent;
+use conn_provider_support::process::{ProcEvent, StdinWriter};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::connection::{CallError, Connection, Incoming};
 use crate::flavor::{Completion, Flavor, ModelSwitch, StopStyle};
@@ -35,10 +35,25 @@ const SUBAGENT_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 pub(crate) const FINALIZE_DEBOUNCE: Duration = Duration::from_secs(3);
 /// `ACP_STOP_CONFIRM_TIMEOUT_MS`.
 const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap how long `StopStyle::KillProcessGroup` waits for permission-cancel replies to flush to
+/// child stdin before proceeding to `StopKind::Terminate` so a wedged stdin pipe cannot hang Stop.
+const KILL_REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long an early Antigravity steer waits for peer admission evidence before declining safely.
+const INITIAL_PROMPT_ADMISSION_WAIT: Duration = Duration::from_millis(100);
+/// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
+/// Match the prompt inactivity limit; expiry kills the runtime before fallback can deliver.
+const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Short pre-terminal grace wait when a steer resolves before an earlier superseded prompt reply
+/// arrives, so late usage can be merged before emitting `turn.terminal` (never after).
+const SUPERSEDED_USAGE_WAIT: Duration = Duration::from_secs(2);
+/// Cap on buffered `user_message_chunk` bytes while matching a split or multi-block echo.
+const MAX_ECHO_BUFFER_BYTES: usize = 256 * 1024;
+/// Separators an ACP agent may use when concatenating multi-block text prompts in echoes.
+const ECHO_SEPARATORS: [&str; 3] = ["", "\n", "\n\n"];
 
 /// A started agent: its stdin, its stdout events, and what stops it.
 pub(crate) struct Spawned {
-    pub writer: mpsc::Sender<String>,
+    pub writer: StdinWriter,
     pub events: mpsc::Receiver<ProcEvent>,
     /// Ends the agent. `Kill` at session close, `Terminate` for Stop's hard restart.
     pub stop: Box<dyn FnOnce(StopKind) -> BoxFuture<'static, ()> + Send>,
@@ -210,6 +225,9 @@ impl Stopper {
 struct State<E: Env> {
     mapper: Mapper<E>,
     events: Option<mpsc::Sender<ProviderEvent>>,
+    /// FIFO queue of emitted provider events drained by [`Inner::drain_events`] without holding
+    /// `state` across `events.send().await`.
+    pending_events: std::collections::VecDeque<ProviderEvent>,
     runtime: Option<Runtime>,
     /// The latest agent's [`Stopper`]; it stays after the drive task took `runtime`.
     stopper: Option<Arc<Stopper>>,
@@ -222,16 +240,38 @@ struct State<E: Env> {
     prompt_seq: u64,
     /// The request id of the running `session/prompt`.
     prompt_request: Option<i64>,
+    /// A reply owns settlement across unlocked native-state reads; steers wait for it.
+    prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
-    /// Until its native echo, the first request could still be rejected as busy.
-    awaiting_initial_prompt: bool,
-    /// Antigravity's overlapping prompt is provisional until its own user echo or RPC reply.
+    /// Until attributable peer evidence arrives, the initial request could still fail as busy.
+    initial_prompt: InitialPrompt,
+    /// Antigravity's overlapping prompt is provisional until its echo, attributable peer activity
+    /// after a superseded `end_turn`, or its own non-refusal RPC reply.
     pending_steer: Option<PendingSteer>,
+    /// Earlier prompt requests superseded by an accepted steer before their own reply arrived,
+    /// kept in chronological order until the turn ends so deliveries commit and late usage sums.
+    superseded_requests: Vec<i64>,
+    /// True if any request in the current turn failed, cancelled, refused, or succeeded without
+    /// usage counters, so the turn's final `usageStatus` stays `partial`.
+    incomplete_turn_usage: bool,
+    /// Short pre-terminal hold when a steer finishes while an earlier superseded prompt has not
+    /// replied yet, so late usage can settle before `turn.terminal` without post-terminal updates.
+    pending_superseded_settle: Option<PendingSupersededSettle>,
+    /// Non-wire cancellation events stashed by `interrupt_turn` (non-grace path) so `state` is
+    /// released before awaiting wire writes or a potentially full event channel, while ensuring
+    /// these events still flush strictly ahead of any later turn events / `turn.terminal`.
+    pending_interrupt_outs: Vec<Out>,
     /// Once a steer is queued, subsequent steers for this turn must wait behind it.
     queue_steers: bool,
     /// Duplicate text has no unique wire echo. Its request id still proves acceptance.
     prompt_texts: std::collections::HashSet<String>,
+    /// Message-boundary-aware echo matcher for `user_message_chunk` streams.
+    echo_state: EchoAccumulator,
+    echo_message_id: Option<String>,
+    /// Exact trailing blocks (e.g. `<runtime_info>`) from the initial prompt that may arrive
+    /// as separate `user_message_chunk` frames after the main block has already matched.
+    trailing_echo_blocks: Vec<String>,
     /// The prompt id of the running turn, for Grok's `prompt_complete`.
     active_prompt: Option<(u64, String)>,
     detached_requests: Vec<(RequestId, Value)>,
@@ -243,7 +283,14 @@ struct State<E: Env> {
     previous_mode: Option<String>,
     instruction_state: Option<InstructionState>,
     delivered_notes: Option<String>,
-    delivered_context: std::collections::HashMap<String, String>,
+    /// Delivered `app_context` values keyed by context key, paired with the monotonic send
+    /// sequence (`delivery_seq`) that delivered them so an older out-of-order reply never
+    /// overwrites a newer steer's value for the same key.
+    delivered_context: std::collections::HashMap<String, (u64, String)>,
+    /// Monotonic send sequence assigned to every prompt/steer/interjection built on this session.
+    delivery_seq: u64,
+    /// Latest compaction epoch for which `delivered_context` has already been cleared.
+    cleared_compaction_epoch: u64,
     snapshot: crate::snapshot::Snapshot,
     loading_snapshot: Option<crate::snapshot::Snapshot>,
     snapshot_enabled: bool,
@@ -254,10 +301,10 @@ struct State<E: Env> {
         String,
         tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     )>,
-    /// What the running prompt delivers once it succeeds.
-    delivery: Option<Delivery>,
-    flush_armed: bool,
-    subagent_flush_armed: bool,
+    /// What each in-flight prompt request delivers once that request succeeds, keyed by request id.
+    deliveries: Vec<(i64, Delivery)>,
+    flush_timer: Option<tokio::task::JoinHandle<()>>,
+    subagent_flush_timer: Option<tokio::task::JoinHandle<()>>,
     restart_required: bool,
     closed: bool,
     runtime_mode: String,
@@ -299,28 +346,398 @@ fn is_startup_metadata(params: &Value) -> bool {
     )
 }
 
+/// Sideband/metadata updates that can interleave between chunks of the same user message
+/// without starting a new message boundary.
+fn is_echo_sideband_update(kind: &str) -> bool {
+    matches!(
+        kind,
+        "usage_update"
+            | "session_info_update"
+            | "config_option_update"
+            | "available_commands_update"
+            | "current_mode_update"
+    )
+}
+
+impl<E: Env> State<E> {
+    fn clear_prompt_settlement(&mut self) {
+        if let Some(changed) = self.prompt_settling.take() {
+            changed.notify_waiters();
+        }
+    }
+
+    fn next_delivery_seq(&mut self) -> u64 {
+        self.delivery_seq += 1;
+        self.delivery_seq
+    }
+
+    fn abort_pending_superseded_settle(&mut self) {
+        if let Some(pending) = self.pending_superseded_settle.take()
+            && let Some(timer) = pending.timer
+        {
+            timer.abort();
+        }
+    }
+
+    /// Skip sending `(key, text)` only when committed `delivered_context[key]` (in the current
+    /// compaction epoch) already equals `text` AND no in-flight delivery in `state.deliveries`
+    /// (for the current compaction epoch) carries `key` with a different value.
+    fn effective_context_matches(&self, key: &str, text: &str) -> bool {
+        let current_epoch = self.mapper.compaction_epoch();
+        if self.mapper.compaction_marker().is_some()
+            && self.cleared_compaction_epoch < current_epoch
+        {
+            return false;
+        }
+        let committed_matches = self
+            .delivered_context
+            .get(key)
+            .is_some_and(|(_, val)| val == text);
+        if !committed_matches {
+            return false;
+        }
+        !self.deliveries.iter().any(|(_, delivery)| {
+            delivery.compaction_epoch == current_epoch
+                && delivery
+                    .app_context
+                    .iter()
+                    .any(|entry| entry.key == key && entry.text != text)
+        })
+    }
+
+    fn set_delivery(&mut self, request: i64, delivery: Delivery) {
+        if let Some((_, slot)) = self.deliveries.iter_mut().find(|(id, _)| *id == request) {
+            *slot = delivery;
+        } else {
+            self.deliveries.push((request, delivery));
+        }
+    }
+
+    fn take_delivery(&mut self, request: Option<i64>) -> Option<Delivery> {
+        let target = request.or(self.prompt_request)?;
+        let pos = self.deliveries.iter().position(|(id, _)| *id == target)?;
+        Some(self.deliveries.swap_remove(pos).1)
+    }
+
+    fn rekey_delivery(&mut self, old_id: i64, new_id: i64) {
+        if let Some((id, _)) = self.deliveries.iter_mut().find(|(id, _)| *id == old_id) {
+            *id = new_id;
+        }
+    }
+
+    fn has_delivery(&self, request: i64) -> bool {
+        self.deliveries.iter().any(|(id, _)| *id == request)
+    }
+
+    fn commit_delivery(&mut self, delivery: Delivery) {
+        if self.mapper.compaction_epoch() == delivery.compaction_epoch {
+            if delivery.compaction_marker.is_some()
+                && self.cleared_compaction_epoch < delivery.compaction_epoch
+            {
+                self.delivered_context.clear();
+                self.cleared_compaction_epoch = delivery.compaction_epoch;
+            }
+            for entry in delivery.app_context {
+                let replace = self
+                    .delivered_context
+                    .get(&entry.key)
+                    .is_none_or(|(prev_seq, _)| delivery.seq >= *prev_seq);
+                if replace {
+                    self.delivered_context
+                        .insert(entry.key, (delivery.seq, entry.text));
+                }
+            }
+        }
+        if let Some(instruction_state) = delivery.instruction_state {
+            self.instruction_state = Some(instruction_state);
+            self.mapper
+                .clear_compaction_marker(delivery.compaction_marker);
+        }
+        if let Some(notes) = delivery.notes {
+            self.delivered_notes = Some(notes);
+        }
+    }
+}
+
+struct PendingSupersededSettle {
+    generation: u64,
+    outcome: PromptOutcome,
+    timer: Option<tokio::task::JoinHandle<()>>,
+    /// Set once `interrupt_turn` has claimed this grace hold for cancellation so the grace timer
+    /// cannot race ahead while `session/cancel` is being sent, while still keeping the hold
+    /// visible to `close()` / EOF teardown.
+    cancelling: bool,
+    /// Non-wire cancellation events stashed by `interrupt_turn` without blocking on the event
+    /// channel so wire cancels go out first and teardown cannot deadlock; prepended ahead of
+    /// `turn.terminal` when this hold flushes.
+    pre_terminal_outs: Vec<Out>,
+}
+
+enum InitialPrompt {
+    /// Admission was observed, but a busy reply can still require another attempt.
+    Ready { echoes: Vec<String> },
+    /// Initial prompt was sent; waiting for genuine peer execution/echo or busy retry.
+    Pending {
+        sent_at: tokio::time::Instant,
+        /// Set once the peer rejected the initial prompt as busy and a retry is pending.
+        retrying: bool,
+        /// Exact or joined echo strings that prove the initial prompt was admitted.
+        echoes: Vec<String>,
+        /// Wakes any early steer waiting for admission when this state changes.
+        changed: Arc<tokio::sync::Notify>,
+    },
+}
+
+impl Default for InitialPrompt {
+    fn default() -> Self {
+        Self::Ready { echoes: Vec::new() }
+    }
+}
+
+impl InitialPrompt {
+    fn mark_ready(&mut self) {
+        if let Self::Pending {
+            echoes, changed, ..
+        } = self
+        {
+            changed.notify_waiters();
+            *self = Self::Ready {
+                echoes: std::mem::take(echoes),
+            };
+        }
+    }
+
+    fn clear(&mut self) {
+        self.mark_ready();
+        *self = Self::default();
+    }
+
+    fn mark_retrying(&mut self) {
+        match self {
+            Self::Ready { echoes } => {
+                *self = Self::Pending {
+                    sent_at: tokio::time::Instant::now(),
+                    retrying: true,
+                    echoes: std::mem::take(echoes),
+                    changed: Arc::new(tokio::sync::Notify::new()),
+                };
+            }
+            Self::Pending {
+                retrying, changed, ..
+            } => {
+                *retrying = true;
+                changed.notify_waiters();
+            }
+        }
+    }
+
+    fn reset_after_retry(&mut self) {
+        if let Self::Pending {
+            sent_at,
+            retrying,
+            changed,
+            ..
+        } = self
+        {
+            *sent_at = tokio::time::Instant::now();
+            *retrying = false;
+            changed.notify_waiters();
+        }
+    }
+
+    fn is_awaiting_evidence(&self) -> bool {
+        matches!(
+            self,
+            Self::Pending {
+                retrying: false,
+                ..
+            }
+        )
+    }
+
+    fn is_retrying(&self) -> bool {
+        matches!(self, Self::Pending { retrying: true, .. })
+    }
+
+    fn advance_echo(&self, chunk: &str, state: &mut EchoAccumulator) -> bool {
+        let Self::Pending {
+            retrying: false,
+            echoes,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        state.advance(echoes, chunk)
+    }
+}
+
+/// Message-boundary-aware echo matcher for `user_message_chunk` streams.
+#[derive(Default, Debug, PartialEq, Eq)]
+enum EchoAccumulator {
+    /// At a fresh message boundary, ready to match from byte 0.
+    #[default]
+    Fresh,
+    /// Mid-message prefix matching at least one candidate.
+    Matching(String),
+    /// Current message diverged from all candidates or exceeded `MAX_ECHO_BUFFER_BYTES`;
+    /// ignore subsequent chunks until a message boundary resets to `Fresh`.
+    Rejected,
+}
+
+impl EchoAccumulator {
+    fn reset(&mut self) {
+        *self = Self::Fresh;
+    }
+
+    fn is_fresh(&self) -> bool {
+        matches!(self, Self::Fresh)
+    }
+
+    fn advance(&mut self, candidates: &[String], chunk: &str) -> bool {
+        if candidates.is_empty() {
+            *self = Self::Rejected;
+            return false;
+        }
+        let mut buf = match std::mem::replace(self, Self::Rejected) {
+            Self::Fresh => String::new(),
+            Self::Matching(buf) => buf,
+            Self::Rejected => return false,
+        };
+        if buf.len().saturating_add(chunk.len()) > MAX_ECHO_BUFFER_BYTES {
+            return false;
+        }
+        buf.push_str(chunk);
+        if candidates.iter().any(|c| c == buf.as_str()) {
+            *self = Self::Fresh;
+            return true;
+        }
+        if candidates.iter().any(|c| c.starts_with(buf.as_str())) {
+            *self = Self::Matching(buf);
+        }
+        false
+    }
+}
+
 struct PendingSteer {
     request: i64,
-    echo: Option<String>,
-    entries: Vec<conn_provider::AppContextEntry>,
-    marker: Option<u64>,
-    accepted: tokio::sync::oneshot::Sender<ProviderResult<()>>,
+    echoes: Vec<String>,
+    delivery: Delivery,
+    accepted: Option<tokio::sync::oneshot::Sender<ProviderResult<()>>>,
     // The preceding prompt can reply before this steer. It remains the active request
-    // if the peer subsequently declines the steer.
+    // if the peer subsequently declines or refuses the steer.
     previous_reply: Option<(i64, Result<Value, CallError>)>,
+}
+
+impl PendingSteer {
+    fn previous_superseded_ok(&self) -> bool {
+        self.previous_reply
+            .as_ref()
+            .is_some_and(|(_, result)| is_superseded_prompt_reply(result))
+    }
+}
+
+/// Builds echo candidate strings for a multi-block prompt: individual main texts plus
+/// prefix/full concatenations across `ECHO_SEPARATORS`, omitting candidates past
+/// `MAX_ECHO_BUFFER_BYTES` (which fall back cleanly to request-reply correlation).
+fn build_echo_candidates(
+    blocks: &[String],
+    main_idx: Option<usize>,
+    extra_texts: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && value.len() <= MAX_ECHO_BUFFER_BYTES && !out.contains(&value) {
+            out.push(value);
+        }
+    };
+    for &text in extra_texts {
+        push(text.to_owned());
+    }
+    let non_empty: Vec<&str> = blocks
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() == 1 {
+        push(non_empty[0].to_owned());
+    } else if non_empty.len() > 1 {
+        for sep in ECHO_SEPARATORS {
+            push(non_empty.join(sep));
+        }
+    }
+    if let Some(idx) = main_idx
+        && idx < blocks.len()
+    {
+        if idx + 1 < blocks.len() {
+            let up_to_main: Vec<&str> = blocks[..=idx]
+                .iter()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if up_to_main.len() > 1 {
+                for sep in ECHO_SEPARATORS {
+                    push(up_to_main.join(sep));
+                }
+            }
+        }
+        for &alt in extra_texts {
+            if alt.is_empty() || alt == blocks[idx] {
+                continue;
+            }
+            let alt_blocks: Vec<&str> = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, s)| if i == idx { alt } else { s.as_str() })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if alt_blocks.len() > 1 {
+                for sep in ECHO_SEPARATORS {
+                    push(alt_blocks.join(sep));
+                }
+            }
+            if idx + 1 < blocks.len() {
+                let alt_prefix: Vec<&str> = blocks[..=idx]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| if i == idx { alt } else { s.as_str() })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if alt_prefix.len() > 1 {
+                    for sep in ECHO_SEPARATORS {
+                        push(alt_prefix.join(sep));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `agy` 1.5.20+ immediately resolves a superseded `session/prompt` with `stopReason: "end_turn"`
+/// when it accepts an overlapping steer prompt.
+fn is_superseded_prompt_reply(result: &Result<Value, CallError>) -> bool {
+    matches!(
+        result,
+        Ok(reply) if reply["stopReason"].as_str().unwrap_or("end_turn") == "end_turn"
+    )
 }
 
 type OrderedReply = tokio::sync::oneshot::Sender<Result<Value, CallError>>;
 
 /// What a prompt carried (`promptParts`): recorded only when the prompt succeeds, as T3
 /// records `promptInstructionStates` and `promptRuntimeInstructions` in the reply callback.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Delivery {
+    /// Monotonic send sequence assigned when this prompt/steer was built.
+    seq: u64,
     app_context: Vec<conn_provider::AppContextEntry>,
     instruction_state: Option<InstructionState>,
     notes: Option<String>,
     /// The compaction marker the prompt saw when it was built.
     compaction_marker: Option<u64>,
+    /// The monotonic compaction epoch when the prompt was built.
+    compaction_epoch: u64,
 }
 
 pub struct AcpSession {
@@ -336,11 +753,28 @@ impl std::fmt::Debug for AcpSession {
     }
 }
 
+#[cfg(test)]
+type SettlementGate = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 struct Inner {
     config: Config,
     spawner: Spawner,
     activation: Mutex<()>,
+    /// Serializes `steer_turn` calls in FIFO order so concurrent early steers keep order.
+    steer_serial: Mutex<()>,
+    /// Serializes draining `state.pending_events` into `state.events` in strict FIFO order.
+    /// Strict one-way lock order: ALWAYS `event_drain_lock -> state`, NEVER `state -> event_drain_lock`.
+    event_drain_lock: Mutex<()>,
+    /// Count of `interrupt_turn` calls currently awaiting wire writes (`cancel_replies` +
+    /// `session/cancel`). While > 0, non-teardown `queue_outs` calls must not publish
+    /// `pending_interrupt_outs` ahead of `session/cancel`.
+    interrupt_sending: std::sync::atomic::AtomicUsize,
     command_updates: tokio::sync::Notify,
+    #[cfg(test)]
+    settlement_gate: std::sync::Mutex<Option<SettlementGate>>,
     pending_background: std::sync::atomic::AtomicBool,
     state: Mutex<State<DynEnv>>,
     /// The run whose start Stop abandoned (`abandon_turn_start`). Outside `state`, which a
@@ -596,13 +1030,19 @@ impl AcpSession {
             user_text
         };
         let message_text = inner.attachment_text(&user_text, &attachments).await?;
-        let live = inner
-            .state
-            .lock()
-            .await
-            .runtime
-            .as_ref()
-            .map(|r| r.connection.clone());
+        let live = {
+            let state = inner.state.lock().await;
+            if state.closed {
+                return Err(ProviderError::SessionStopped);
+            }
+            if state.mapper.has_turn() {
+                return Err(protocol_error(format!(
+                    "ACP provider turn {} is still active",
+                    state.mapper.current_provider_turn_id().unwrap_or("")
+                )));
+            }
+            state.runtime.as_ref().map(|r| r.connection.clone())
+        };
         if let Some(connection) = live {
             let selection = to_json(&input.model_selection);
             let effort = crate::grok::selection_effort(&selection);
@@ -659,9 +1099,10 @@ impl AcpSession {
                 let outs = state
                     .mapper
                     .begin_turn(&input, &session_id, &input.message.text);
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 let requests = std::mem::take(&mut state.detached_requests);
                 drop(state);
+                inner.drain_events(false).await;
                 for (id, params) in requests {
                     handle_permission(inner, generation, id, &params).await;
                 }
@@ -680,6 +1121,7 @@ impl AcpSession {
             };
             // A compacted session gets T3's instructions and notes again.
             let compaction_marker = state.mapper.compaction_marker();
+            let compaction_epoch = state.mapper.compaction_epoch();
             let previous = if compaction_marker.is_some() {
                 None
             } else {
@@ -722,10 +1164,22 @@ impl AcpSession {
                 .filter(|entry| {
                     !slash
                         && (compaction_marker.is_some()
-                            || state.delivered_context.get(&entry.key) != Some(&entry.text))
+                            || !state.effective_context_matches(&entry.key, &entry.text))
                 })
                 .cloned()
                 .collect();
+            let mut text_blocks: Vec<String> = app_context
+                .iter()
+                .map(|entry| format!("<external_{0}>{1}</external_{0}>", entry.key, entry.text))
+                .collect();
+            let main_block_idx = (!text.is_empty()).then(|| {
+                let idx = text_blocks.len();
+                text_blocks.push(text.clone());
+                idx
+            });
+            if send_notes {
+                text_blocks.push(notes.clone());
+            }
             blocks.splice(
                 0..0,
                 app_context.iter().map(|entry| {
@@ -738,12 +1192,14 @@ impl AcpSession {
             if send_notes {
                 blocks.push(obj().with("type", "text").with("text", notes.clone()));
             }
-            state.delivery = Some(Delivery {
+            let pending_delivery = Delivery {
+                seq: state.next_delivery_seq(),
                 app_context,
                 instruction_state: (text != message_text).then_some(instruction_state),
-                notes: send_notes.then_some(notes),
+                notes: send_notes.then_some(notes.clone()),
                 compaction_marker,
-            });
+                compaction_epoch,
+            };
             let mut params = obj()
                 .with("sessionId", session_id.clone())
                 .with("prompt", J::Arr(blocks));
@@ -763,35 +1219,71 @@ impl AcpSession {
             state.step_boundary = step_boundary;
             state.resumed_outcome = false;
             state.queue_steers = false;
-            state.awaiting_initial_prompt = flavor.driver == "antigravity";
+            state.clear_prompt_settlement();
+            state.initial_prompt.clear();
             state.prompt_texts.clear();
+            state.echo_state.reset();
+            state.echo_message_id = None;
+            state.trailing_echo_blocks.clear();
+            state.abort_pending_superseded_settle();
+            state.deliveries.clear();
+            state.superseded_requests.clear();
+            state.incomplete_turn_usage = false;
             if flavor.driver == "antigravity" {
-                state.prompt_texts.insert(input.message.text.clone());
-                state.prompt_texts.insert(user_text.clone());
-                state.prompt_texts.insert(text);
+                let initial_echoes = build_echo_candidates(
+                    &text_blocks,
+                    main_block_idx,
+                    &[&input.message.text, &user_text, &text],
+                );
+                for candidate in &initial_echoes {
+                    state.prompt_texts.insert(candidate.clone());
+                }
+                for block in &text_blocks {
+                    if !block.is_empty() {
+                        state.prompt_texts.insert(block.clone());
+                    }
+                }
+                if send_notes && !notes.is_empty() {
+                    state.trailing_echo_blocks.push(notes);
+                }
+                state.initial_prompt = InitialPrompt::Pending {
+                    sent_at: tokio::time::Instant::now(),
+                    retrying: false,
+                    echoes: initial_echoes,
+                    changed: Arc::new(tokio::sync::Notify::new()),
+                };
             }
             state.active_prompt = Some((generation, prompt_id.unwrap_or_default()));
             if state.snapshot_enabled {
                 state.snapshot.remember_input(&input);
             }
-            let outs = state.mapper.begin_turn(&input, &session_id, &user_text);
-            inner.deliver(&mut state, outs).await;
-            // The reply comes back through the driver, in order with the turn's updates.
+            // Send the initial `session/prompt` before emitting `provider_turn.updated(running)`
+            // so any steer promoted on `turn.started` is always ordered after it on the wire.
+            // State remains locked across `begin_turn` and `deliver`, so `drive` still observes
+            // the turn before any reply arrives.
             state.retry_prompt = (flavor.driver == "antigravity").then(|| params.clone());
             state.prompt_request = connection.send("session/prompt", params).await;
+            if let Some(request_id) = state.prompt_request {
+                state.set_delivery(request_id, pending_delivery);
+            }
+            let outs = state.mapper.begin_turn(&input, &session_id, &user_text);
+            let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
             if state.prompt_request.is_none() {
                 state.active_prompt = None;
-                state.delivery = None;
+                state.deliveries.clear();
+                state.retry_prompt = None;
+                state.initial_prompt.clear();
                 state.restart_required = true;
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The ACP agent closed before accepting this prompt.".to_owned(),
                     code: None,
                 });
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
                 return Err(ProviderError::SessionStopped);
             }
             inner.arm_inactivity(&mut state);
         }
+        inner.drain_events(false).await;
         Ok(())
     }
 
@@ -827,11 +1319,17 @@ impl AcpSession {
         let inner = Arc::new(Inner {
             spawner,
             activation: Mutex::new(()),
+            steer_serial: Mutex::new(()),
+            event_drain_lock: Mutex::new(()),
+            interrupt_sending: std::sync::atomic::AtomicUsize::new(0),
             command_updates: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            settlement_gate: std::sync::Mutex::new(None),
             pending_background: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(State {
                 mapper,
                 events: Some(events),
+                pending_events: std::collections::VecDeque::new(),
                 runtime: None,
                 stopper: None,
                 generation: 0,
@@ -848,14 +1346,24 @@ impl AcpSession {
                 commands: None,
                 previous_mode: None,
                 prompt_request: None,
+                prompt_settling: None,
                 retry_prompt: None,
-                awaiting_initial_prompt: false,
+                initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
+                superseded_requests: Vec::new(),
+                incomplete_turn_usage: false,
+                pending_superseded_settle: None,
+                pending_interrupt_outs: Vec::new(),
                 queue_steers: false,
                 prompt_texts: Default::default(),
+                echo_state: EchoAccumulator::Fresh,
+                echo_message_id: None,
+                trailing_echo_blocks: Vec::new(),
                 instruction_state: None,
                 delivered_notes: None,
                 delivered_context: Default::default(),
+                delivery_seq: 0,
+                cleared_compaction_epoch: 0,
                 snapshot: Default::default(),
                 loading_snapshot: None,
                 snapshot_enabled: false,
@@ -863,9 +1371,9 @@ impl AcpSession {
                 app_thread: None,
                 activation_epoch: 0,
                 replay_activity: None,
-                delivery: None,
-                flush_armed: false,
-                subagent_flush_armed: false,
+                deliveries: Vec::new(),
+                flush_timer: None,
+                subagent_flush_timer: None,
                 restart_required: false,
                 closed: false,
                 runtime_mode,
@@ -1007,6 +1515,19 @@ impl AcpSession {
     }
 
     #[cfg(test)]
+    pub(crate) fn pause_prompt_settlement(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *self.inner.settlement_gate.lock().expect("settlement gate") = Some((entered, resume));
+        (waiting, release)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn pending_requests(&self) -> usize {
         self.inner.state.lock().await.mapper.pending_len()
     }
@@ -1066,12 +1587,17 @@ impl Inner {
                 EVENT_CAPACITY,
                 self.config.flavor.stdout_signal,
             );
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.prompt_seq = 0;
             state.instruction_state = None;
             state.delivered_notes = None;
-            state.delivery = None;
+            state.abort_pending_superseded_settle();
+            state.deliveries.clear();
+            state.superseded_requests.clear();
+            state.incomplete_turn_usage = false;
             state.mapper.reset_compaction();
+            state.cleared_compaction_epoch = state.mapper.compaction_epoch();
             let stopper = Stopper::new(stop);
             state.stopper = Some(stopper.clone());
             state.runtime = Some(Runtime {
@@ -1127,9 +1653,10 @@ impl Inner {
                 .iter()
                 .filter(|p| p["sessionId"] == session_id.as_str())
             {
-                self.root_update(&mut state, params).await;
+                self.root_update(&mut state, params);
             }
         }
+        self.drain_events(false).await;
         step(conn_provider::CheckStep::Verifying);
         let model = self.config.model.clone();
         let effort = self.config.effort.clone();
@@ -1339,9 +1866,11 @@ impl Inner {
         state.mapper.model_window = grok_window(&setup, initialize, &self.config.model);
         state.setup = setup;
         for params in buffered.iter().filter(|p| p["sessionId"] == session_id) {
-            self.root_update(&mut state, params).await;
+            self.root_update(&mut state, params);
         }
         state.active_model = None;
+        drop(state);
+        self.drain_events(false).await;
         Ok(uncached)
     }
 
@@ -1352,6 +1881,16 @@ impl Inner {
         let stopper = {
             let mut state = self.state.lock().await;
             state.pending_steer.take();
+            state.mapper.clear_steer_hold();
+            state.initial_prompt.clear();
+            state.echo_state.reset();
+            state.echo_message_id = None;
+            state.trailing_echo_blocks.clear();
+            state.abort_pending_superseded_settle();
+            state.deliveries.clear();
+            state.superseded_requests.clear();
+            state.incomplete_turn_usage = false;
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.runtime = None;
             state.stopper.clone()
@@ -1361,74 +1900,188 @@ impl Inner {
         }
     }
 
-    fn accept_steer(self: &Arc<Self>, state: &mut State<DynEnv>, steer: PendingSteer) {
+    /// Invalidate and stop an unacknowledged request before releasing its receipt or turn.
+    async fn expire_steer(self: &Arc<Self>, generation: u64, request: i64) {
+        let mut state = self.state.lock().await;
+        if state.generation != generation
+            || state.pending_steer.as_ref().map(|steer| steer.request) != Some(request)
+        {
+            return;
+        }
+        let mut steer = state.pending_steer.take();
+        if let Some((prev_id, prev_result)) = steer.as_mut().and_then(|s| s.previous_reply.take()) {
+            self.finish_superseded_prompt(&mut state, prev_id, &prev_result);
+        }
+        state.clear_prompt_settlement();
+        state.generation += 1;
+        let expired_generation = state.generation;
+        state.restart_required = true;
+        state.queue_steers = true;
+        state.active_prompt = None;
+        state.prompt_request = None;
+        state.retry_prompt = None;
+        state.abort_pending_superseded_settle();
+        state.deliveries.clear();
+        state.superseded_requests.clear();
+        state.incomplete_turn_usage = false;
+        state.initial_prompt.clear();
+        state.echo_state.reset();
+        state.echo_message_id = None;
+        state.trailing_echo_blocks.clear();
+        state.detached_requests.clear();
+        state.ordered_calls.clear();
+        if let Some(timer) = state.prompt_watchdog.take() {
+            timer.abort();
+        }
+        let stopper = state.runtime.take().map(|runtime| runtime.stopper);
+        // Keep the mapper hold and receipt until the old agent is gone. Late frames
+        // cannot acknowledge the request because its generation is already invalid.
+        drop(state);
+        if let Some(stopper) = stopper {
+            stopper.stop(StopKind::Kill).await;
+        }
+        let detail = "The Antigravity agent did not acknowledge the steer within 15 minutes.";
+        {
+            let mut state = self.state.lock().await;
+            if state.generation == expired_generation {
+                let outs = state.mapper.agent_exited(detail);
+                let _ = self.queue_outs(&mut state, outs, true);
+            }
+        }
+        self.drain_events(false).await;
+        if let Some(accepted) = steer.as_mut().and_then(|s| s.accepted.take()) {
+            let _ = accepted.send(Err(protocol_error(detail)));
+        }
+    }
+
+    fn finish_superseded_prompt(
+        &self,
+        state: &mut State<DynEnv>,
+        request_id: i64,
+        result: &Result<Value, CallError>,
+    ) {
+        let delivery = state.take_delivery(Some(request_id));
+        let Ok(reply) = result else {
+            state.incomplete_turn_usage = true;
+            return;
+        };
+        let reason = reply["stopReason"].as_str().unwrap_or("end_turn");
+        if reason == "cancelled" || reason == "refusal" || reason == "error" {
+            state.incomplete_turn_usage = true;
+            return;
+        }
+        if self.config.flavor.driver == "antigravity" {
+            if let Some(usage) = reply.get("usage")
+                && usage["inputTokens"].as_u64().is_some()
+                && usage["outputTokens"].as_u64().is_some()
+            {
+                state.mapper.record_prompt_usage(usage);
+            } else {
+                state.incomplete_turn_usage = true;
+            }
+        }
+        if let Some(delivery) = delivery {
+            state.commit_delivery(delivery);
+        }
+    }
+
+    fn accept_steer(self: &Arc<Self>, state: &mut State<DynEnv>, mut steer: PendingSteer) {
+        if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
+            self.finish_superseded_prompt(state, prev_id, &prev_result);
+        } else if state.active_prompt.is_some()
+            && let Some(prev_id) = state.prompt_request
+            && prev_id != steer.request
+            && !state.superseded_requests.contains(&prev_id)
+        {
+            state.superseded_requests.push(prev_id);
+        }
+        let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
+        state.mapper.set_incomplete_usage(incomplete_usage);
         state.prompt_request = Some(steer.request);
         state.retry_prompt = None;
+        state.initial_prompt.clear();
+        state.echo_state.reset();
+        state.echo_message_id = None;
         state.mapper.resume_deferred_turn();
         state.active_prompt = Some((state.generation, String::new()));
-        if state.mapper.compaction_marker() == steer.marker {
-            state
-                .delivery
-                .get_or_insert_with(|| Delivery {
-                    app_context: Vec::new(),
-                    instruction_state: None,
-                    notes: None,
-                    compaction_marker: steer.marker,
-                })
-                .app_context
-                .extend(steer.entries);
-        }
+        state.set_delivery(steer.request, std::mem::take(&mut steer.delivery));
         self.arm_inactivity(state);
-        let _ = steer.accepted.send(Ok(()));
+        if let Some(accepted) = steer.accepted.take() {
+            let _ = accepted.send(Ok(()));
+        }
     }
 
     /// One `session/update` of the root session: its config options and commands, then the
-    /// mapper.
-    async fn root_update(self: &Arc<Self>, state: &mut State<DynEnv>, params: &Value) {
+    /// mapper. Purely synchronous under `state`; callers drain events after dropping `state`.
+    fn root_update(self: &Arc<Self>, state: &mut State<DynEnv>, params: &Value) {
         // `ConfigOptionsUpdated` and `AvailableCommandsUpdated`: the session's options follow
         // the agent, and the observer hears both.
         let update = &params["update"];
-        if update["sessionUpdate"] == "user_message_chunk"
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        if kind == "user_message_chunk"
             && update["content"]["type"] == "text"
             && let Some(echo) = update["content"]["text"].as_str()
         {
-            if state.awaiting_initial_prompt && state.prompt_texts.contains(echo) {
-                state.awaiting_initial_prompt = false;
-            } else if let Some(steer) = state
-                .pending_steer
-                .take_if(|s| s.echo.as_deref() == Some(echo))
-            {
-                self.accept_steer(state, steer);
+            let message_id = update["messageId"].as_str();
+            if message_id.is_some() && state.echo_message_id.as_deref() != message_id {
+                state.echo_state.reset();
+                state.echo_message_id = message_id.map(str::to_owned);
             }
+            if !matches!(
+                state.initial_prompt,
+                InitialPrompt::Pending { retrying: true, .. }
+            ) {
+                if state
+                    .initial_prompt
+                    .advance_echo(echo, &mut state.echo_state)
+                {
+                    state.initial_prompt.mark_ready();
+                    state.retry_prompt = None;
+                    state.echo_message_id = None;
+                } else if state.echo_state.is_fresh()
+                    && let Some(pos) = state.trailing_echo_blocks.iter().position(|b| b == echo)
+                {
+                    // Consume a known trailing block (e.g. `<runtime_info>`) from the initial
+                    // prompt without transitioning the matcher into `Rejected`.
+                    state.trailing_echo_blocks.remove(pos);
+                } else if let Some(steer) = state.pending_steer.as_ref()
+                    && state.echo_state.advance(&steer.echoes, echo)
+                    && let Some(steer) = state.pending_steer.take()
+                {
+                    state.echo_message_id = None;
+                    self.accept_steer(state, steer);
+                }
+            }
+        } else if kind != "user_message_chunk" && !is_echo_sideband_update(kind) {
+            state.echo_state.reset();
+            state.echo_message_id = None;
         }
         if matches!(
-            update["sessionUpdate"].as_str(),
-            Some(
-                "agent_message_chunk"
-                    | "agent_thought_chunk"
-                    | "agent_message"
-                    | "agent_thought"
-                    | "tool_call"
-                    | "tool_call_update"
-                    | "plan"
-                    | "plan_update"
-                    | "compaction_update"
-                    | "usage_update"
-            )
+            kind,
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "agent_message"
+                | "agent_thought"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+                | "plan_update"
+                | "compaction_update"
+                | "usage_update"
         ) {
             state.last_progress = tokio::time::Instant::now();
         }
-        if update["sessionUpdate"] == "current_mode_update" {
+        if kind == "current_mode_update" {
             state.setup["modes"]["currentModeId"] = update["currentModeId"].clone();
         }
-        if update["sessionUpdate"] == "config_option_update"
+        if kind == "config_option_update"
             && let Some(options) = update.get("configOptions").filter(|o| o.is_array())
         {
             state.setup["configOptions"] = options.clone();
             state.config_updates += 1;
             self.observe(state, HeldUpdate::ConfigOptions(options.clone()));
         }
-        if update["sessionUpdate"] == "available_commands_update"
+        if kind == "available_commands_update"
             && let Some(commands) = update.get("availableCommands").filter(|c| c.is_array())
         {
             state.commands = commands.as_array().map(|a| {
@@ -1444,8 +2097,45 @@ impl Inner {
             self.command_updates.notify_waiters();
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
-        let outs = state.mapper.session_update(params);
-        self.deliver(state, outs).await;
+        if state.initial_prompt.is_retrying() {
+            // The initial prompt was rejected as busy and is awaiting retry; draining turn-owned
+            // updates belong to the prior prompt and must not be attributed to this retrying turn.
+            if kind == "compaction_update"
+                && update["status"] == "completed"
+                && let Some(id) = update["compactionId"].as_str()
+            {
+                let session_id = params["sessionId"].as_str().unwrap_or("");
+                state
+                    .mapper
+                    .mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
+            }
+            if let Some(outs) = state.mapper.detached_tool_update(params) {
+                let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
+                return;
+            }
+            if matches!(kind, "usage_update" | "session_info_update") {
+                let (outs, _) = state.mapper.session_update_with_activity(params);
+                let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
+            }
+            return;
+        }
+        let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
+        if kind == "compaction_update" || turn_execution {
+            state.retry_prompt = None;
+        }
+        if turn_execution {
+            if state.initial_prompt.is_awaiting_evidence() {
+                state.initial_prompt.mark_ready();
+            } else if state
+                .pending_steer
+                .as_ref()
+                .is_some_and(PendingSteer::previous_superseded_ok)
+                && let Some(steer) = state.pending_steer.take()
+            {
+                self.accept_steer(state, steer);
+            }
+        }
+        let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
     }
 
     async fn configure_mode(&self, connection: &Connection, policy: &Value) -> ProviderResult<()> {
@@ -1924,60 +2614,176 @@ impl Inner {
         self.config.mcp_servers.iter().any(|s| s.name == "conn")
     }
 
-    /// Applies outs: events to the engine, replies to the agent, a flush timer. Runs under
-    /// the state lock, so order holds.
-    async fn deliver(self: &Arc<Self>, state: &mut State<DynEnv>, outs: Vec<Out>) {
+    fn can_flush_interrupt_outs(&self) -> bool {
+        self.interrupt_sending
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+    }
+
+    /// Synchronously queues `Out::Event`s onto `state.pending_events` in exact FIFO order, updates
+    /// turn/background state, arms timers/flushes, and returns any `Out::Reply` wire replies to
+    /// send after releasing `state`. Never awaits while holding `state`.
+    fn queue_outs(
+        self: &Arc<Self>,
+        state: &mut State<DynEnv>,
+        outs: Vec<Out>,
+        flush_interrupt_outs: bool,
+    ) -> Vec<(RequestId, J)> {
+        let outs = if (flush_interrupt_outs || !state.mapper.has_turn())
+            && !state.pending_interrupt_outs.is_empty()
+        {
+            let mut combined = std::mem::take(&mut state.pending_interrupt_outs);
+            combined.extend(outs);
+            combined
+        } else {
+            outs
+        };
         if !state.mapper.has_turn() {
             state.pending_steer.take();
+            state.retry_prompt = None;
             state.prompt_texts.clear();
-            state.awaiting_initial_prompt = false;
+            state.echo_state.reset();
+            state.echo_message_id = None;
+            state.trailing_echo_blocks.clear();
+            state.abort_pending_superseded_settle();
+            state.deliveries.clear();
+            state.superseded_requests.clear();
+            state.incomplete_turn_usage = false;
+            state.initial_prompt.clear();
             state.queue_steers = false;
         }
         self.pending_background.store(
             state.mapper.pending_background_work(),
             std::sync::atomic::Ordering::Release,
         );
+        let mut replies = Vec::new();
         let mut arm = false;
         let mut arm_subagent = false;
         for out in outs {
             match out {
+                Out::Event(event) => {
+                    if state.snapshot_enabled
+                        && let ProviderEvent::MessageUpdated { message } = &event
+                    {
+                        state.snapshot.remember(message);
+                    }
+                    if state.events.is_some() {
+                        state.pending_events.push_back(event);
+                    }
+                }
+                Out::Reply { id, result } => replies.push((id, result)),
                 Out::ScheduleFlush => arm = true,
                 Out::ScheduleSubagentFlush => arm_subagent = true,
                 Out::Timer(timer) => self.run_timer(timer),
-                other => deliver_one(state, other).await,
             }
         }
         // `None` (replays) holds both flushes, as T3's paused test clock does.
         let Some(interval) = self.config.flush_interval else {
-            return;
+            return replies;
         };
-        if arm_subagent && !state.subagent_flush_armed {
-            state.subagent_flush_armed = true;
+        if arm_subagent && state.subagent_flush_timer.is_none() && !state.closed {
             let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
+            state.subagent_flush_timer = Some(tokio::spawn(async move {
                 tokio::time::sleep(SUBAGENT_FLUSH_INTERVAL).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut state = inner.state.lock().await;
-                state.subagent_flush_armed = false;
-                for out in state.mapper.flush_subagent_text() {
-                    deliver_one(&mut state, out).await;
+                {
+                    let mut state = inner.state.lock().await;
+                    state.subagent_flush_timer = None;
+                    if state.closed {
+                        return;
+                    }
+                    let outs = state.mapper.flush_subagent_text();
+                    let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
-            });
+                inner.drain_events(false).await;
+            }));
         }
-        if arm && !state.flush_armed {
-            state.flush_armed = true;
+        if arm && state.flush_timer.is_none() && !state.closed {
             let weak = Arc::downgrade(self);
-            tokio::spawn(async move {
+            state.flush_timer = Some(tokio::spawn(async move {
                 tokio::time::sleep(interval).await;
                 let Some(inner) = weak.upgrade() else { return };
-                let mut state = inner.state.lock().await;
-                state.flush_armed = false;
-                // A flush emits text only; it schedules nothing.
-                for out in state.mapper.flush_text() {
-                    deliver_one(&mut state, out).await;
+                {
+                    let mut state = inner.state.lock().await;
+                    state.flush_timer = None;
+                    if state.closed {
+                        return;
+                    }
+                    // A flush emits text only; it schedules nothing.
+                    let outs = state.mapper.flush_text();
+                    let _ = inner.queue_outs(&mut state, outs, inner.can_flush_interrupt_outs());
                 }
-            });
+                inner.drain_events(false).await;
+            }));
         }
+        replies
+    }
+
+    /// Drains `state.pending_events` into `state.events` in strict FIFO order without ever
+    /// holding `state` across `tx.reserve().await`.
+    ///
+    /// Cancel-safe: an event is popped from `state.pending_events` only *after* a channel permit
+    /// has been reserved, and `permit.send(event)` is synchronous, so aborting/dropping a caller
+    /// mid-drain can never lose an event.
+    ///
+    /// When `clear_sender_when_empty` is `true` (used by `close()`), `state.events` is cleared
+    /// atomically in the same `state` critical section that observes `pending_events.is_empty()`.
+    ///
+    /// Strict one-way lock order: ALWAYS `event_drain_lock -> state`.
+    async fn drain_events(&self, clear_sender_when_empty: bool) {
+        let _drain_guard = self.event_drain_lock.lock().await;
+        loop {
+            let tx = {
+                let mut state = self.state.lock().await;
+                if state.pending_events.is_empty() {
+                    if clear_sender_when_empty {
+                        state.events = None;
+                    }
+                    return;
+                }
+                match state.events.clone() {
+                    Some(tx) => tx,
+                    None => {
+                        state.pending_events.clear();
+                        return;
+                    }
+                }
+            };
+            let Ok(permit) = tx.reserve().await else {
+                let mut state = self.state.lock().await;
+                state.events = None;
+                state.pending_events.clear();
+                return;
+            };
+            let mut state = self.state.lock().await;
+            if state.events.is_none() {
+                state.pending_events.clear();
+                return;
+            }
+            if let Some(event) = state.pending_events.pop_front() {
+                permit.send(event);
+            }
+        }
+    }
+
+    /// Queues `outs` under `state`, drops `state`, sends any wire replies, and drains queued
+    /// events without holding `state` across wire or event-channel awaits.
+    async fn deliver_and_unlock(
+        self: &Arc<Self>,
+        mut state: tokio::sync::MutexGuard<'_, State<DynEnv>>,
+        outs: Vec<Out>,
+    ) {
+        let replies = self.queue_outs(&mut state, outs, self.can_flush_interrupt_outs());
+        let connection = (!replies.is_empty())
+            .then(|| state.runtime.as_ref().map(|r| r.connection.clone()))
+            .flatten();
+        drop(state);
+        if let Some(connection) = connection {
+            for (id, result) in replies {
+                connection.reply(&id, result).await;
+            }
+        }
+        self.drain_events(false).await;
     }
 
     /// Runs a mapper timer; when it fires, the mapper decides under the state lock.
@@ -2037,12 +2843,12 @@ impl Inner {
                 state = inner.state.lock().await;
                 if pending && state.mapper.recheck_reply(&timer) {
                     let out = state.mapper.wait_for_native_reply();
-                    Box::pin(inner.deliver(&mut state, out)).await;
+                    inner.deliver_and_unlock(state, out).await;
                     return;
                 }
             }
             let outs = state.mapper.timer_fired(timer);
-            Box::pin(inner.deliver(&mut state, outs)).await;
+            inner.deliver_and_unlock(state, outs).await;
         });
     }
 
@@ -2076,26 +2882,36 @@ impl Inner {
                     state.last_progress = tokio::time::Instant::now();
                     continue;
                 }
-                if state.last_progress.elapsed() < LIMIT {
+                // An uncertain steer has its own deadline and must stop the agent before
+                // its failed receipt permits fallback delivery.
+                if state.pending_steer.is_some() || state.last_progress.elapsed() < LIMIT {
                     continue;
                 }
                 state.active_prompt = None;
                 state.prompt_request = None;
                 state.retry_prompt = None;
-                state.delivery = None;
+                state.abort_pending_superseded_settle();
+                state.deliveries.clear();
+                state.superseded_requests.clear();
+                state.incomplete_turn_usage = false;
+                state.pending_steer.take();
+                state.mapper.clear_steer_hold();
+                state.initial_prompt.clear();
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
                     message: "The Antigravity agent stopped responding for 15 minutes.".into(),
                     code: None,
                 });
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, true);
                 state.restart_required = true;
                 state.prompt_watchdog.take();
+                state.clear_prompt_settlement();
                 state.generation += 1;
                 let stopper = state.runtime.take().map(|runtime| runtime.stopper);
                 drop(state);
                 if let Some(stopper) = stopper {
                     stopper.stop(StopKind::Kill).await;
                 }
+                inner.drain_events(false).await;
                 return;
             }
         }));
@@ -2129,7 +2945,7 @@ impl Inner {
             return;
         }
         let out = state.mapper.idle_recorded_children(&active);
-        self.deliver(&mut state, out).await;
+        self.deliver_and_unlock(state, out).await;
     }
 
     /// Settles the running prompt once (reply, or Grok's completion notification).
@@ -2159,7 +2975,14 @@ impl Inner {
             );
             drop(state);
             let refusal = matches!(&outcome, PromptOutcome::Stopped(r) if r == "refusal");
+            #[cfg(test)]
+            let gate = self.settlement_gate.lock().expect("settlement gate").take();
             let (failure, next_boundary, pending, model) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, resume)) = gate {
+                    let _ = entered.send(());
+                    resume.recv().expect("release settlement");
+                }
                 let failure =
                     crate::antigravity_work::terminal_error(&profile, &session, after, refusal);
                 let boundary = if failure.as_ref().is_some_and(|f| f.resume) {
@@ -2202,7 +3025,14 @@ impl Inner {
                         );
                     let retry = params.clone();
                     if let Some(id) = rt.connection.send("session/prompt", params).await {
+                        if let Some(prev) = request.or(state.prompt_request) {
+                            state.rekey_delivery(prev, id);
+                        }
                         state.retry_prompt = Some(retry);
+                        state.initial_prompt.clear();
+                        state.initial_prompt = InitialPrompt::Ready {
+                            echoes: vec!["continue".into()],
+                        };
                         state.resumed_outcome = true;
                         state.prompt_request = Some(id);
                         state.step_boundary = boundary;
@@ -2227,36 +3057,33 @@ impl Inner {
             return;
         }
         state.retry_prompt = None;
-        state.awaiting_initial_prompt = false;
-        if let Some(usage) = usage {
+        state.initial_prompt.clear();
+        if self.config.flavor.driver == "antigravity" {
+            if let Some(usage) = usage
+                && usage["inputTokens"].as_u64().is_some()
+                && usage["outputTokens"].as_u64().is_some()
+            {
+                state.mapper.record_prompt_usage(&usage);
+            } else {
+                state.incomplete_turn_usage = true;
+            }
+        } else if let Some(usage) = usage {
             state.mapper.record_prompt_usage(&usage);
         }
         let outcome = state.mapper.prompt_outcome(outcome);
         if let Some(timer) = state.prompt_watchdog.take() {
             timer.abort();
         }
-        let delivery = state.delivery.take();
+        let delivery = state.take_delivery(request);
+        let ok_stop = matches!(
+            &outcome,
+            PromptOutcome::Stopped(reason)
+                if reason != "cancelled" && reason != "refusal" && reason != "error"
+        );
         // Grok cancels locally, refusals discard the prompt, and errors need a retry.
-        if let Some(delivery) = delivery
-            && matches!(&outcome, PromptOutcome::Stopped(reason) if reason != "cancelled" && reason != "refusal" && reason != "error")
-        {
-            if state.mapper.compaction_marker() == delivery.compaction_marker {
-                if delivery.compaction_marker.is_some() {
-                    state.delivered_context.clear();
-                }
-                state
-                    .delivered_context
-                    .extend(delivery.app_context.into_iter().map(|e| (e.key, e.text)));
-            }
-            if let Some(instruction_state) = delivery.instruction_state {
-                state.instruction_state = Some(instruction_state);
-                state
-                    .mapper
-                    .clear_compaction_marker(delivery.compaction_marker);
-            }
-            if let Some(notes) = delivery.notes {
-                state.delivered_notes = Some(notes);
-            }
+        // Earlier superseded requests still in flight commit only when their own successful reply arrives.
+        if ok_stop && let Some(delivery) = delivery {
+            state.commit_delivery(delivery);
         }
         if native_reply_pending {
             state.mapper.mark_native_reply_pending();
@@ -2264,8 +3091,102 @@ impl Inner {
         if let Some(model) = executed_model {
             state.mapper.record_executed_model(model);
         }
-        let outs = state.mapper.prompt_settled(outcome);
-        self.deliver(&mut state, outs).await;
+        // If a steer succeeded before an earlier superseded prompt replied and nothing else holds
+        // deferred finalization open, wait briefly pre-terminal so late usage can merge before
+        // emitting `turn.terminal` (never emit `provider_turn.updated` after `turn.terminal`).
+        if self.config.flavor.driver == "antigravity"
+            && ok_stop
+            && !state.superseded_requests.is_empty()
+            && !state.mapper.turn_interrupted()
+            && !state.mapper.has_deferred_work()
+        {
+            state.abort_pending_superseded_settle();
+            let weak = Arc::downgrade(self);
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(SUPERSEDED_USAGE_WAIT).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let should_drain = {
+                    let mut state = inner.state.lock().await;
+                    if state
+                        .pending_superseded_settle
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.generation == generation && !pending.cancelling
+                        })
+                    {
+                        inner.flush_pending_superseded_settle_queued(&mut state, true, false);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_drain {
+                    inner.drain_events(false).await;
+                }
+            });
+            state.pending_superseded_settle = Some(PendingSupersededSettle {
+                generation,
+                outcome,
+                timer: Some(timer),
+                cancelling: false,
+                pre_terminal_outs: Vec::new(),
+            });
+            return;
+        }
+        self.finish_settled_turn_queued(&mut state, generation, outcome, Vec::new(), false);
+        drop(state);
+        self.drain_events(false).await;
+    }
+
+    fn flush_pending_superseded_settle_queued(
+        self: &Arc<Self>,
+        state: &mut State<DynEnv>,
+        from_timer: bool,
+        teardown: bool,
+    ) {
+        let Some(pending) = state.pending_superseded_settle.take() else {
+            return;
+        };
+        if !from_timer && let Some(timer) = pending.timer {
+            timer.abort();
+        }
+        self.finish_settled_turn_queued(
+            state,
+            pending.generation,
+            pending.outcome,
+            pending.pre_terminal_outs,
+            teardown,
+        );
+    }
+
+    fn finish_settled_turn_queued(
+        self: &Arc<Self>,
+        state: &mut State<DynEnv>,
+        generation: u64,
+        outcome: PromptOutcome,
+        pre_terminal_outs: Vec<Out>,
+        teardown: bool,
+    ) {
+        if state.generation != generation {
+            return;
+        }
+        let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
+        state.mapper.set_incomplete_usage(incomplete_usage);
+        let settled_outs = if teardown {
+            state.mapper.prompt_settled_immediate(outcome)
+        } else {
+            state.mapper.prompt_settled(outcome)
+        };
+        let mut outs = pre_terminal_outs;
+        outs.extend(settled_outs);
+        if teardown {
+            // Do not await wire replies or schedule new timers during EOF/close teardown.
+            outs.retain(|out| matches!(out, Out::Event(_)));
+        }
+        let _ = self.queue_outs(state, outs, teardown || self.can_flush_interrupt_outs());
+        if teardown {
+            return;
+        }
         if self.config.flavor.driver == "antigravity"
             && let Some(turn) = state.mapper.current_provider_turn_id().map(str::to_owned)
         {
@@ -2277,21 +3198,27 @@ impl Inner {
                 loop {
                     tokio::time::sleep(delay).await;
                     let Some(inner) = weak.upgrade() else { return };
-                    let mut state = inner.state.lock().await;
-                    if state.generation != generation
-                        || state.mapper.current_provider_turn_id() != Some(&turn)
-                        || state.active_prompt.is_some()
-                        || state.closed
-                    {
-                        return;
+                    let (finished, should_drain) = {
+                        let mut state = inner.state.lock().await;
+                        if state.generation != generation
+                            || state.mapper.current_provider_turn_id() != Some(&turn)
+                            || state.active_prompt.is_some()
+                            || state.closed
+                        {
+                            return;
+                        }
+                        delay = limit.saturating_sub(state.last_progress.elapsed());
+                        if !delay.is_zero() {
+                            continue;
+                        }
+                        let out = state.mapper.expire_command_hold();
+                        let _ = inner.queue_outs(&mut state, out, inner.can_flush_interrupt_outs());
+                        (!state.mapper.has_turn(), true)
+                    };
+                    if should_drain {
+                        inner.drain_events(false).await;
                     }
-                    delay = limit.saturating_sub(state.last_progress.elapsed());
-                    if !delay.is_zero() {
-                        continue;
-                    }
-                    let out = state.mapper.expire_command_hold();
-                    inner.deliver(&mut state, out).await;
-                    if !state.mapper.has_turn() {
+                    if finished {
                         return;
                     }
                     delay = limit;
@@ -2299,28 +3226,55 @@ impl Inner {
             }));
         }
     }
+
+    /// Converts one JSON-RPC reply to `session/prompt` into its usage + `PromptOutcome`
+    /// and settles the turn.
+    async fn settle_prompt_reply(
+        self: &Arc<Self>,
+        generation: u64,
+        id: i64,
+        result: Result<Value, CallError>,
+    ) {
+        let usage = result
+            .as_ref()
+            .ok()
+            .filter(|_| self.config.flavor.driver == "antigravity")
+            .and_then(|r| r.get("usage"))
+            .cloned();
+        let outcome = match result {
+            Ok(reply) => PromptOutcome::Stopped(
+                reply["stopReason"]
+                    .as_str()
+                    .unwrap_or("end_turn")
+                    .to_owned(),
+            ),
+            Err(CallError::Rpc(error)) => PromptOutcome::Failed {
+                message: error.message,
+                code: Some(error.code),
+            },
+            Err(CallError::Closed | CallError::Provider(_)) => return,
+        };
+        self.settle(generation, None, Some(id), usage, outcome)
+            .await;
+    }
 }
 
-async fn deliver_one(state: &mut State<DynEnv>, out: Out) {
-    match out {
-        Out::Event(event) => {
-            if state.snapshot_enabled
-                && let ProviderEvent::MessageUpdated { message } = &event
-            {
-                state.snapshot.remember(message);
-            }
-            if let Some(events) = &state.events
-                && events.send(event).await.is_err()
-            {
-                state.events = None;
-            }
-        }
-        Out::Reply { id, result } => {
-            if let Some(runtime) = &state.runtime {
-                runtime.connection.reply(&id, result).await;
-            }
-        }
-        Out::ScheduleFlush | Out::ScheduleSubagentFlush | Out::Timer(_) => {}
+struct OwnedSendingGuard(Arc<Inner>);
+
+impl OwnedSendingGuard {
+    fn acquire(inner: Arc<Inner>) -> Self {
+        inner
+            .interrupt_sending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(inner)
+    }
+}
+
+impl Drop for OwnedSendingGuard {
+    fn drop(&mut self) {
+        self.0
+            .interrupt_sending
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2345,7 +3299,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     }
                     let mut outs = state.mapper.capture_exit_plan(&params);
                     outs.push(Out::Reply{id,result:obj().with("outcome","abandoned").with("feedback","The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.")});
-                    inner.deliver(&mut state, outs).await;
+                    inner.deliver_and_unlock(state, outs).await;
                     continue;
                 }
                 if method == "elicitation/create" {
@@ -2378,7 +3332,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             result: obj().with("action", "decline"),
                         }]
                     };
-                    inner.deliver(&mut state, out).await;
+                    inner.deliver_and_unlock(state, out).await;
                     continue;
                 }
                 if method == "session/request_permission" {
@@ -2424,7 +3378,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         Vec::new()
                     }
                 };
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
             }
             Incoming::Barrier(done) => {
                 let _ = done.send(());
@@ -2439,24 +3393,69 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     let _ = waiter.send(result);
                     continue;
                 }
-                let (id, result) = {
+                let (id, result, busy_retry, settling) = {
                     let mut state = inner.state.lock().await;
                     if state.generation != generation {
                         continue;
                     }
-                    if let Some(steer) = state.pending_steer.take_if(|steer| steer.request == id) {
+                    let (id, result) = if let Some(mut steer) =
+                        state.pending_steer.take_if(|steer| steer.request == id)
+                    {
                         match result {
                             Err(error) => {
                                 state.queue_steers = true;
-                                let _ = steer.accepted.send(Err(failed(
-                                    inner.config.flavor,
-                                    "session/prompt",
-                                    &error,
-                                )));
-                                let Some(previous) = steer.previous_reply else {
+                                if let Some(accepted) = steer.accepted.take() {
+                                    let _ = accepted.send(Err(failed(
+                                        inner.config.flavor,
+                                        "session/prompt",
+                                        &error,
+                                    )));
+                                }
+                                if let Some(previous) = steer.previous_reply.take() {
+                                    state.mapper.clear_steer_hold();
+                                    previous
+                                } else {
+                                    let outs = state.mapper.release_steer_hold();
+                                    inner.deliver_and_unlock(state, outs).await;
                                     continue;
-                                };
-                                previous
+                                }
+                            }
+                            Ok(reply) if reply["stopReason"] == "refusal" => {
+                                state.queue_steers = true;
+                                if let Some(accepted) = steer.accepted.take() {
+                                    let _ = accepted.send(Err(protocol_error(
+                                        "Antigravity refused the steer prompt",
+                                    )));
+                                }
+                                if let Some(previous) = steer.previous_reply.take() {
+                                    state.mapper.clear_steer_hold();
+                                    previous
+                                } else {
+                                    let outs = state.mapper.release_steer_hold();
+                                    inner.deliver_and_unlock(state, outs).await;
+                                    continue;
+                                }
+                            }
+                            Ok(reply)
+                                if state.mapper.turn_interrupted()
+                                    && reply["stopReason"] == "cancelled" =>
+                            {
+                                if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
+                                    inner.finish_superseded_prompt(
+                                        &mut state,
+                                        prev_id,
+                                        &prev_result,
+                                    );
+                                }
+                                state.prompt_request = Some(steer.request);
+                                state.retry_prompt = None;
+                                state.initial_prompt.clear();
+                                state.echo_state.reset();
+                                state.echo_message_id = None;
+                                state.mapper.clear_steer_hold();
+                                state.active_prompt = Some((state.generation, String::new()));
+                                drop(steer.accepted.take());
+                                (id, Ok(reply))
                             }
                             Ok(reply) => {
                                 inner.accept_steer(&mut state, steer);
@@ -2464,20 +3463,58 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             }
                         }
                     } else if state.prompt_request == Some(id) {
-                        if state.mapper.turn_interrupted() {
-                            state.pending_steer.take();
-                        } else if let Some(steer) = state.pending_steer.as_mut() {
+                        if let Some(steer) = state.pending_steer.as_mut() {
+                            // Keep the original prompt's reply until attributable steer evidence
+                            // (echo, post-reply turn-owned update, or steer's own non-refusal
+                            // reply) proves the steer was accepted.
                             steer.previous_reply = Some((id, result));
                             continue;
+                        } else {
+                            (id, result)
                         }
-                        (id, result)
+                    } else if state.mapper.has_turn()
+                        && (state.has_delivery(id) || state.superseded_requests.contains(&id))
+                    {
+                        state.superseded_requests.retain(|&req| req != id);
+                        inner.finish_superseded_prompt(&mut state, id, &result);
+                        let incomplete_usage =
+                            state.incomplete_turn_usage || !state.superseded_requests.is_empty();
+                        state.mapper.set_incomplete_usage(incomplete_usage);
+                        // While `interrupt_turn` is awaiting wire cancels (`pending.cancelling`),
+                        // record late usage/delivery only and let `interrupt_turn` or teardown
+                        // flush the cancelling hold after `session/cancel` goes out.
+                        let should_drain = if state.superseded_requests.is_empty()
+                            && state
+                                .pending_superseded_settle
+                                .as_ref()
+                                .is_some_and(|pending| !pending.cancelling)
+                        {
+                            inner.flush_pending_superseded_settle_queued(&mut state, false, false);
+                            true
+                        } else {
+                            false
+                        };
+                        drop(state);
+                        if should_drain {
+                            inner.drain_events(false).await;
+                        }
+                        continue;
                     } else {
                         continue;
+                    };
+                    let busy_retry = inner.config.flavor.driver == "antigravity"
+                        && state.retry_prompt.is_some()
+                        && matches!(&result, Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"));
+                    if busy_retry {
+                        state.initial_prompt.mark_retrying();
                     }
+                    // Claim settlement before releasing the lock: settle() reads native state
+                    // on spawn_blocking and may fail, finalize, or send a recovery prompt.
+                    let settling = (!busy_retry).then(|| Arc::new(tokio::sync::Notify::new()));
+                    state.prompt_settling = settling.clone();
+                    (id, result, busy_retry, settling)
                 };
-                if inner.config.flavor.driver == "antigravity"
-                    && matches!(&result,Err(CallError::Rpc(error)) if error.message.starts_with("Agent is already processing"))
-                {
+                if busy_retry {
                     // A new turn can be busy while the preceding turn's native work drains.
                     // A steer rejection already returned to the engine above.
                     let weak = Arc::downgrade(&inner);
@@ -2508,36 +3545,31 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         }
                         if let (Some(runtime), Some(params)) = (&state.runtime, &state.retry_prompt)
                         {
-                            state.prompt_request = runtime
+                            let new_request = runtime
                                 .connection
                                 .send("session/prompt", params.clone())
                                 .await;
+                            state.prompt_request = new_request;
+                            if let Some(new_id) = new_request {
+                                state.rekey_delivery(id, new_id);
+                                state.echo_state.reset();
+                                state.echo_message_id = None;
+                                state.initial_prompt.reset_after_retry();
+                            }
                         }
                     });
                     continue;
                 }
-                let usage = result
+                inner.settle_prompt_reply(generation, id, result).await;
+                let mut state = inner.state.lock().await;
+                if state
+                    .prompt_settling
                     .as_ref()
-                    .ok()
-                    .filter(|_| inner.config.flavor.driver == "antigravity")
-                    .and_then(|r| r.get("usage"))
-                    .cloned();
-                let outcome = match result {
-                    Ok(reply) => PromptOutcome::Stopped(
-                        reply["stopReason"]
-                            .as_str()
-                            .unwrap_or("end_turn")
-                            .to_owned(),
-                    ),
-                    Err(CallError::Rpc(error)) => PromptOutcome::Failed {
-                        message: error.message,
-                        code: Some(error.code),
-                    },
-                    Err(CallError::Closed | CallError::Provider(_)) => continue,
-                };
-                inner
-                    .settle(generation, None, Some(id), usage, outcome)
-                    .await;
+                    .zip(settling.as_ref())
+                    .is_some_and(|(current, finished)| Arc::ptr_eq(current, finished))
+                {
+                    state.clear_prompt_settlement();
+                }
             }
             Incoming::Closed { exit, failure } => {
                 let kind = if exit.is_some() {
@@ -2551,10 +3583,22 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         return;
                     }
                     let stopper = state.runtime.take().map(|runtime| runtime.stopper);
+                    if state.pending_superseded_settle.is_some() {
+                        inner.flush_pending_superseded_settle_queued(&mut state, false, true);
+                    }
                     state.active_prompt = None;
                     state.prompt_request = None;
                     state.retry_prompt = None;
-                    state.delivery = None;
+                    state.abort_pending_superseded_settle();
+                    state.deliveries.clear();
+                    state.superseded_requests.clear();
+                    state.incomplete_turn_usage = false;
+                    state.pending_steer.take();
+                    state.mapper.clear_steer_hold();
+                    state.initial_prompt.clear();
+                    state.echo_state.reset();
+                    state.echo_message_id = None;
+                    state.trailing_echo_blocks.clear();
                     if let Some(timer) = state.prompt_watchdog.take() {
                         timer.abort();
                     }
@@ -2568,13 +3612,14 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                         (None, None) => "the agent closed its output".to_owned(),
                     };
                     let outs = state.mapper.agent_exited(&detail);
-                    inner.deliver(&mut state, outs).await;
+                    let _ = inner.queue_outs(&mut state, outs, true);
                     stopper
                 };
                 // The agent's own folder goes; the process tree too while it still runs.
                 if let Some(stopper) = stopper {
                     stopper.stop(kind).await;
                 }
+                inner.drain_events(false).await;
                 return;
             }
         }
@@ -2645,9 +3690,15 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                         result: obj().with("outcome", obj().with("outcome", "cancelled")),
                     });
                 }
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
                 return;
             }
+        } else if state.mapper.has_turn()
+            && !state.mapper.prompt_settled_flag()
+            && state.session_id.as_deref() == params["sessionId"].as_str()
+            && state.initial_prompt.is_awaiting_evidence()
+        {
+            state.initial_prompt.mark_ready();
         }
     }
     let (params, policy, kind, locations) = {
@@ -2692,7 +3743,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                 result: obj().with("outcome", obj().with("outcome", "cancelled")),
             }]
         };
-        inner.deliver(&mut state, out).await;
+        inner.deliver_and_unlock(state, out).await;
         return;
     }
     let flavor = inner.config.flavor;
@@ -2718,7 +3769,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             result: mapper::immediate_reply(&mapper::permission_options(&params), immediate),
         }],
     };
-    inner.deliver(&mut state, outs).await;
+    inner.deliver_and_unlock(state, outs).await;
 }
 
 async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, params: &Value) {
@@ -2836,11 +3887,13 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
             // child session's updates, through its mapper, never into the root's metadata.
             if inner.config.flavor.background.is_some() {
                 let outs = state.mapper.session_update(params);
-                inner.deliver(&mut state, outs).await;
+                inner.deliver_and_unlock(state, outs).await;
             }
             return;
         }
-        inner.root_update(&mut state, params).await;
+        inner.root_update(&mut state, params);
+        drop(state);
+        inner.drain_events(false).await;
         return;
     }
     if let Some(hooks) = inner.config.flavor.background
@@ -2851,7 +3904,7 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
             return;
         }
         let outs = state.mapper.apply_background_task_mutation(life);
-        inner.deliver(&mut state, outs).await;
+        inner.deliver_and_unlock(state, outs).await;
         return;
     }
     if inner.config.flavor.background.is_some()
@@ -2865,7 +3918,7 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
         let outs = state
             .mapper
             .finish_subagent(session_id, &child, status, result);
-        inner.deliver(&mut state, outs).await;
+        inner.deliver_and_unlock(state, outs).await;
         return;
     }
     if inner.config.flavor.completion == Completion::XAiPromptComplete
@@ -3336,7 +4389,7 @@ impl Session for AcpSession {
                 state
                     .mapper
                     .await_background_tasks(native, &input.task_ids, input.awaited);
-            inner.deliver(&mut state, outs).await;
+            inner.deliver_and_unlock(state, outs).await;
             Ok(matched)
         })
     }
@@ -3344,6 +4397,13 @@ impl Session for AcpSession {
     fn steer_turn(&self, input: conn_provider::SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
             let inner = &self.inner;
+            // Scope FIFO steer serialization to Antigravity only so Grok `_x.ai/interject`
+            // RPCs never block behind an earlier slow interjection.
+            let _steer_guard = if inner.config.flavor.driver == crate::antigravity::DRIVER {
+                Some(inner.steer_serial.lock().await)
+            } else {
+                None
+            };
             let attachments: Vec<_> = input.message.attachments.iter().map(to_json).collect();
             let images = inner.image_blocks(&attachments).await?;
             let text = inner
@@ -3352,32 +4412,33 @@ impl Session for AcpSession {
             let mut state = inner.state.lock().await;
             if state.mapper.current_provider_turn_id() != Some(input.provider_turn_id.as_str())
                 || state.mapper.turn_interrupted()
+                || state.pending_superseded_settle.is_some()
             {
                 return Err(protocol_error("The ACP turn is no longer active"));
             }
-            let connection = state
-                .runtime
-                .as_ref()
-                .ok_or(ProviderError::SessionStopped)?
-                .connection
-                .clone();
-            let native = state
-                .session_id
-                .clone()
-                .ok_or(ProviderError::SessionStopped)?;
-            let entries: Vec<_> = input
-                .app_context
-                .into_iter()
-                .filter(|e| {
-                    !input.message.text.trim_start().starts_with('/')
-                        && state.delivered_context.get(&e.key) != Some(&e.text)
-                })
-                .collect();
-            let notes: Vec<_> = entries
-                .iter()
-                .map(|e| format!("<external_{0}>{1}</external_{0}>", e.key, e.text))
-                .collect();
             if inner.config.flavor.driver == "grok" {
+                let connection = state
+                    .runtime
+                    .as_ref()
+                    .ok_or(ProviderError::SessionStopped)?
+                    .connection
+                    .clone();
+                let native = state
+                    .session_id
+                    .clone()
+                    .ok_or(ProviderError::SessionStopped)?;
+                let entries: Vec<_> = input
+                    .app_context
+                    .into_iter()
+                    .filter(|e| {
+                        !input.message.text.trim_start().starts_with('/')
+                            && !state.effective_context_matches(&e.key, &e.text)
+                    })
+                    .collect();
+                let notes: Vec<_> = entries
+                    .iter()
+                    .map(|e| format!("<external_{0}>{1}</external_{0}>", e.key, e.text))
+                    .collect();
                 let text = if notes.is_empty() {
                     text
                 } else {
@@ -3389,28 +4450,42 @@ impl Session for AcpSession {
                     .with_opt("content", (!images.is_empty()).then_some(J::Arr(images)));
                 let generation = state.generation;
                 let epoch = state.activation_epoch;
-                let marker = state.mapper.compaction_marker();
+                let compaction_marker = state.mapper.compaction_marker();
+                let compaction_epoch = state.mapper.compaction_epoch();
+                let seq = state.next_delivery_seq();
+                let delivery_id = -i64::try_from(seq).unwrap_or(i64::MAX);
+                state.set_delivery(
+                    delivery_id,
+                    Delivery {
+                        seq,
+                        app_context: entries.clone(),
+                        instruction_state: None,
+                        notes: None,
+                        compaction_marker,
+                        compaction_epoch,
+                    },
+                );
                 drop(state);
-                let reply = connection
-                    .setup_call("_x.ai/interject", params)
-                    .await
-                    .map_err(|e| failed(inner.config.flavor, "_x.ai/interject", &e))?;
-                if reply["result"]["status"] != "queued" {
-                    return Err(protocol_error("Grok did not queue the interjection"));
-                }
+                let reply = connection.setup_call("_x.ai/interject", params).await;
+                let reply = match reply {
+                    Ok(reply) if reply["result"]["status"] == "queued" => Ok(reply),
+                    Ok(_) => Err(protocol_error("Grok did not queue the interjection")),
+                    Err(e) => Err(failed(inner.config.flavor, "_x.ai/interject", &e)),
+                };
                 let mut state = inner.state.lock().await;
-                if state.generation == generation
-                    && state.activation_epoch == epoch
-                    && state.mapper.compaction_marker() == marker
-                {
-                    if let Some(pending) = state.delivery.as_mut() {
-                        pending
-                            .app_context
-                            .retain(|e| !entries.iter().any(|newer| newer.key == e.key));
-                    }
-                    state
-                        .delivered_context
-                        .extend(entries.into_iter().map(|e| (e.key, e.text)));
+                if state.generation == generation && state.activation_epoch == epoch {
+                    let _ = state.take_delivery(Some(delivery_id));
+                }
+                let _reply = reply?;
+                if state.generation == generation && state.activation_epoch == epoch {
+                    state.commit_delivery(Delivery {
+                        seq,
+                        app_context: entries,
+                        instruction_state: None,
+                        notes: None,
+                        compaction_marker,
+                        compaction_epoch,
+                    });
                 }
                 return Ok(());
             }
@@ -3423,15 +4498,106 @@ impl Session for AcpSession {
                     operation: "steer_turn",
                 });
             }
-            if state.queue_steers || state.pending_steer.is_some() || state.awaiting_initial_prompt
-            {
-                state.queue_steers = true;
-                return Err(protocol_error(
-                    "An earlier Antigravity message is awaiting delivery",
-                ));
+            // Wait for attributable peer admission evidence on the initial prompt without
+            // discarding `initial_prompt` / `retry_prompt` on timeout.
+            loop {
+                if state.closed
+                    || state.mapper.current_provider_turn_id()
+                        != Some(input.provider_turn_id.as_str())
+                    || state.mapper.turn_interrupted()
+                    || state.pending_superseded_settle.is_some()
+                {
+                    return Err(protocol_error("The ACP turn is no longer active"));
+                }
+                if state.queue_steers || state.pending_steer.is_some() {
+                    state.queue_steers = true;
+                    return Err(protocol_error(
+                        "An earlier Antigravity message is awaiting delivery",
+                    ));
+                }
+                if let Some(changed) = state.prompt_settling.clone() {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    drop(state);
+                    notified.await;
+                    state = inner.state.lock().await;
+                    continue;
+                }
+                match &state.initial_prompt {
+                    InitialPrompt::Ready { .. } => break,
+                    InitialPrompt::Pending { retrying: true, .. } => {
+                        state.queue_steers = true;
+                        return Err(protocol_error(
+                            "An earlier Antigravity message is awaiting delivery",
+                        ));
+                    }
+                    InitialPrompt::Pending {
+                        sent_at,
+                        retrying: false,
+                        changed,
+                        ..
+                    } => {
+                        let deadline = *sent_at + INITIAL_PROMPT_ADMISSION_WAIT;
+                        if tokio::time::Instant::now() >= deadline {
+                            state.queue_steers = true;
+                            return Err(protocol_error(
+                                "An earlier Antigravity message is awaiting delivery",
+                            ));
+                        }
+                        let changed = changed.clone();
+                        let notified = changed.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        drop(state);
+                        tokio::select! {
+                            () = &mut notified => {}
+                            () = tokio::time::sleep_until(deadline) => {}
+                        }
+                        state = inner.state.lock().await;
+                    }
+                }
             }
-            let echo =
-                (!text.is_empty() && state.prompt_texts.insert(text.clone())).then(|| text.clone());
+            let connection = state
+                .runtime
+                .as_ref()
+                .ok_or(ProviderError::SessionStopped)?
+                .connection
+                .clone();
+            let native = state
+                .session_id
+                .clone()
+                .ok_or(ProviderError::SessionStopped)?;
+            let compaction_marker = state.mapper.compaction_marker();
+            let compaction_epoch = state.mapper.compaction_epoch();
+            let entries: Vec<_> = input
+                .app_context
+                .into_iter()
+                .filter(|e| {
+                    !input.message.text.trim_start().starts_with('/')
+                        && !state.effective_context_matches(&e.key, &e.text)
+                })
+                .collect();
+            let notes: Vec<_> = entries
+                .iter()
+                .map(|e| format!("<external_{0}>{1}</external_{0}>", e.key, e.text))
+                .collect();
+            let mut text_blocks = notes.clone();
+            let main_block_idx = (!text.is_empty()).then(|| {
+                let idx = text_blocks.len();
+                text_blocks.push(text.clone());
+                idx
+            });
+            let echoes: Vec<String> =
+                build_echo_candidates(&text_blocks, main_block_idx, &[&input.message.text, &text])
+                    .into_iter()
+                    .filter(|candidate| state.prompt_texts.insert(candidate.clone()))
+                    .collect();
+            for block in &notes {
+                if !block.is_empty() {
+                    state.prompt_texts.insert(block.clone());
+                }
+            }
             let mut blocks: Vec<_> = notes
                 .into_iter()
                 .map(|s| obj().with("type", "text").with("text", s))
@@ -3446,16 +4612,42 @@ impl Session for AcpSession {
                 .await
                 .ok_or(ProviderError::SessionStopped)?;
             let (accepted, receipt) = tokio::sync::oneshot::channel();
+            state.echo_state.reset();
+            state.echo_message_id = None;
+            state.last_progress = tokio::time::Instant::now();
+            state.mapper.hold_for_steer();
+            let delivery = Delivery {
+                seq: state.next_delivery_seq(),
+                app_context: entries,
+                instruction_state: None,
+                notes: None,
+                compaction_marker,
+                compaction_epoch,
+            };
             state.pending_steer = Some(PendingSteer {
                 request,
-                echo,
-                entries,
-                marker: state.mapper.compaction_marker(),
-                accepted,
+                echoes,
+                delivery,
+                accepted: Some(accepted),
                 previous_reply: None,
             });
+            let generation = state.generation;
+            let weak = Arc::downgrade(inner);
             drop(state);
-            receipt.await.unwrap_or(Err(ProviderError::SessionStopped))
+            // Own the deadline separately so cancelling the caller cannot leave the
+            // mapper held forever. Acknowledgement drops this timer immediately.
+            tokio::spawn(async move {
+                let mut receipt = receipt;
+                if let Ok(result) = tokio::time::timeout(STEER_ACK_TIMEOUT, &mut receipt).await {
+                    return result.unwrap_or(Err(ProviderError::SessionStopped));
+                }
+                if let Some(inner) = weak.upgrade() {
+                    inner.expire_steer(generation, request).await;
+                }
+                receipt.await.unwrap_or(Err(ProviderError::SessionStopped))
+            })
+            .await
+            .unwrap_or(Err(ProviderError::SessionStopped))
         })
     }
 
@@ -3486,6 +4678,7 @@ impl Session for AcpSession {
                 return Ok(());
             }
             let runtime = state.runtime.take();
+            state.clear_prompt_settlement();
             state.generation += 1;
             state.restart_required = true;
             state.mapper.interrupt();
@@ -3507,48 +4700,156 @@ impl Session for AcpSession {
             if state.mapper.current_provider_turn_id() != Some(input.provider_turn_id.as_str()) {
                 return Ok(());
             }
-            let outs = state.mapper.interrupt();
-            inner.deliver(&mut state, outs).await;
+            let mut cancel_replies = Vec::new();
+            let mut non_reply_outs = Vec::new();
+            for out in state.mapper.interrupt() {
+                match out {
+                    Out::Reply { id, result } => cancel_replies.push((id, result)),
+                    other => non_reply_outs.push(other),
+                }
+            }
+            state.initial_prompt.clear();
             match inner.config.flavor.stop {
                 StopStyle::KillProcessGroup => {
+                    state.abort_pending_superseded_settle();
+                    let _ = inner.queue_outs(&mut state, non_reply_outs, true);
                     // Finalize before the kill, as T3 does for a hard restart.
                     let outs = state.mapper.finalize("interrupted", None);
-                    inner.deliver(&mut state, outs).await;
+                    let _ = inner.queue_outs(&mut state, outs, true);
                     state.active_prompt = None;
                     state.restart_required = true;
+                    state.clear_prompt_settlement();
                     state.generation += 1;
-                    let stopper = state.runtime.take().map(|r| r.stopper);
+                    let runtime = state.runtime.take();
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let inner_owned = inner.clone();
+                    tokio::spawn(async move {
+                        if let Some(runtime) = runtime {
+                            if !cancel_replies.is_empty() {
+                                let _ = tokio::time::timeout(KILL_REPLY_FLUSH_TIMEOUT, async {
+                                    for (id, result) in cancel_replies {
+                                        if !runtime.connection.reply_flushed(&id, result).await {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
+                            }
+                            runtime.stopper.stop(StopKind::Terminate).await;
+                        }
+                        inner_owned.drain_events(false).await;
+                        let _ = done_tx.send(Ok(()));
+                    });
                     drop(state);
-                    if let Some(stopper) = stopper {
-                        stopper.stop(StopKind::Terminate).await;
-                    }
-                    Ok(())
+                    done_rx.await.unwrap_or(Ok(()))
                 }
                 StopStyle::Cancel => {
+                    // Stop the grace timer, mark the hold as cancelling, and stash any non-wire
+                    // cancellation events without awaiting event delivery while holding `state`:
+                    // a full bounded provider-event channel must not block wire cancels
+                    // (permission-cancel replies / `session/cancel`) or starve `close()` / EOF.
+                    // The wire-write + settlement tail runs in a spawned owner task so dropping
+                    // the caller's `interrupt_turn` future never strands `cancelling = true` or
+                    // drops `OwnedSendingGuard` before `session/cancel` flushes to child stdin.
+                    let (grace_generation, sending_guard) =
+                        if let Some(pending) = state.pending_superseded_settle.as_mut() {
+                            if let Some(timer) = pending.timer.take() {
+                                timer.abort();
+                            }
+                            pending.cancelling = true;
+                            pending.outcome = PromptOutcome::Stopped("cancelled".to_owned());
+                            pending.pre_terminal_outs.extend(non_reply_outs);
+                            (Some(pending.generation), None)
+                        } else {
+                            state.pending_interrupt_outs.extend(non_reply_outs);
+                            (None, Some(OwnedSendingGuard::acquire(inner.clone())))
+                        };
+                    inner.pending_background.store(
+                        state.mapper.pending_background_work(),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
+                    let (done_tx, done_rx) = oneshot::channel();
+                    let inner_owned = inner.clone();
+                    let turn_id = input.provider_turn_id;
+                    tokio::spawn(async move {
+                        let notified = if let Some(connection) = connection {
+                            let mut ok = true;
+                            for (id, result) in cancel_replies {
+                                if !connection.reply_flushed(&id, result).await {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let params = obj().with("sessionId", session_id).with_opt(
+                                    "_meta",
+                                    inner_owned.config.flavor.cancel_meta.map(|m| m()),
+                                );
+                                connection.notify_flushed("session/cancel", params).await
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        drop(sending_guard);
+                        if let Some(generation) = grace_generation {
+                            {
+                                let mut state = inner_owned.state.lock().await;
+                                if state.generation == generation
+                                    && state.mapper.current_provider_turn_id()
+                                        == Some(turn_id.as_str())
+                                {
+                                    inner_owned.flush_pending_superseded_settle_queued(
+                                        &mut state, false, false,
+                                    );
+                                }
+                            }
+                            inner_owned.drain_events(false).await;
+                            let res = if notified {
+                                Ok(())
+                            } else {
+                                Err(ProviderError::SessionStopped)
+                            };
+                            let _ = done_tx.send(res);
+                            return;
+                        }
+                        {
+                            let mut state = inner_owned.state.lock().await;
+                            if inner_owned.can_flush_interrupt_outs()
+                                && !state.pending_interrupt_outs.is_empty()
+                            {
+                                let _ = inner_owned.queue_outs(&mut state, Vec::new(), true);
+                            }
+                        }
+                        inner_owned.drain_events(false).await;
+                        let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
+                        loop {
+                            if done_tx.is_closed() {
+                                return;
+                            }
+                            if !inner_owned.state.lock().await.mapper.has_turn() {
+                                let _ = done_tx.send(Ok(()));
+                                return;
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                // The agent still owns the requests. Keep a pending steer's
+                                // reply tracking and watchdog until it replies or stops.
+                                let _ = done_tx.send(Err(ProviderError::InterruptTimeout {
+                                    timeout_ms: STOP_CONFIRM_TIMEOUT
+                                        .as_millis()
+                                        .try_into()
+                                        .unwrap_or(u64::MAX),
+                                }));
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    });
                     drop(state);
-                    if let Some(connection) = connection {
-                        let params = obj()
-                            .with("sessionId", session_id)
-                            .with_opt("_meta", inner.config.flavor.cancel_meta.map(|m| m()));
-                        connection.notify("session/cancel", params).await;
-                    }
-                    let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
-                    loop {
-                        if !inner.state.lock().await.mapper.has_turn() {
-                            return Ok(());
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(ProviderError::InterruptTimeout {
-                                timeout_ms: STOP_CONFIRM_TIMEOUT
-                                    .as_millis()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                            });
-                        }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    done_rx.await.unwrap_or(Err(ProviderError::SessionStopped))
                 }
             }
         })
@@ -3579,7 +4880,7 @@ impl Session for AcpSession {
                         input.request_id.as_str()
                     ))
                 })?;
-            inner.deliver(&mut state, outs).await;
+            inner.deliver_and_unlock(state, outs).await;
             Ok(())
         })
     }
@@ -3593,18 +4894,37 @@ impl Session for AcpSession {
                     return Closed::RuntimeStopped;
                 }
                 state.closed = true;
+                if state.pending_superseded_settle.is_some() {
+                    inner.flush_pending_superseded_settle_queued(&mut state, false, true);
+                }
                 state.pending_steer.take();
+                state.abort_pending_superseded_settle();
+                state.superseded_requests.clear();
+                state.incomplete_turn_usage = false;
+                state.mapper.clear_steer_hold();
+                state.initial_prompt.clear();
+                state.echo_state.reset();
+                state.echo_message_id = None;
+                state.trailing_echo_blocks.clear();
+                state.deliveries.clear();
                 if let Some(timer) = state.prompt_watchdog.take() {
+                    timer.abort();
+                }
+                if let Some(timer) = state.flush_timer.take() {
+                    timer.abort();
+                }
+                if let Some(timer) = state.subagent_flush_timer.take() {
                     timer.abort();
                 }
                 state.detached_requests.clear();
                 let outs = state.mapper.close_background();
-                inner.deliver(&mut state, outs).await;
+                let _ = inner.queue_outs(&mut state, outs, true);
                 let can_close =
                     !state.initialize["agentCapabilities"]["sessionCapabilities"]["close"]
                         .is_null()
                         || !state.initialize["capabilities"]["session"].is_null();
                 let runtime = state.runtime.take();
+                state.clear_prompt_settlement();
                 state.generation += 1;
                 let (connection, stop) = match runtime {
                     Some(runtime) => (Some(runtime.connection.clone()), Some(runtime.stopper)),
@@ -3624,8 +4944,9 @@ impl Session for AcpSession {
             if let Some(stop) = stop {
                 stop.stop(StopKind::Kill).await;
             }
-            let mut state = inner.state.lock().await;
-            state.events = None;
+            // Atomically clears `state.events = None` in the same critical section that observes
+            // `pending_events.is_empty()` so no late event can be lost between drain and close.
+            inner.drain_events(true).await;
             // One agent process per session.
             Closed::RuntimeStopped
         })
@@ -3728,7 +5049,7 @@ mod spawn_tests {
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |_| Box::pin(async move { stop_flag.store(true, SeqCst) })),
             })
@@ -3812,6 +5133,113 @@ mod spawn_tests {
         assert!(pid > 0 && wait_gone(pid, Duration::from_secs(5)).await);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn close_preserves_terminal_when_command_watchdog_is_blocked_draining() {
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1"}}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let mut config = config();
+        config.flavor = &crate::antigravity::ANTIGRAVITY;
+        config.instance_id = "antigravity".into();
+        let (tx, mut events) = mpsc::channel(1);
+        let (session, _) =
+            AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+        let inner = &session.inner;
+        let fixture: Value =
+            serde_json::from_str(include_str!("../testdata/grok/turn_interrupt.json")).unwrap();
+        let input = crate::testing::turn_input(
+            &fixture["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["method"] == "startTurn")
+                .unwrap()["input"],
+        );
+        {
+            let mut state = inner.state.lock().await;
+            let _ = state.mapper.begin_turn(&input, "s1", "build");
+            let _ = state.mapper.session_update(&json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "command",
+                    "title": "Run command", "kind": "execute", "status": "in_progress",
+                    "rawInput": {"CommandLine": "build", "WaitMsBeforeAsync": 1000}}
+            }));
+            let generation = state.generation;
+            inner.finish_settled_turn_queued(
+                &mut state,
+                generation,
+                PromptOutcome::Stopped("end_turn".into()),
+                Vec::new(),
+                false,
+            );
+            assert!(state.mapper.has_turn(), "the command must hold the turn");
+            assert!(state.prompt_watchdog.is_some());
+        }
+        // Register the watchdog's sleep before advancing the paused clock.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30 * 60)).await;
+
+        // The final provider-thread update follows provider_turn.updated and precedes
+        // turn.terminal. Leave that update in the one-slot channel so the watchdog
+        // blocks specifically while delivering turn.terminal.
+        loop {
+            let event = events.recv().await.expect("watchdog events");
+            if serde_json::to_value(event).unwrap()["type"] == "provider_turn.updated" {
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(events.len(), 1, "the final thread update fills the channel");
+        assert!(inner.event_drain_lock.try_lock().is_err());
+        assert!(!inner.state.lock().await.mapper.has_turn());
+
+        // Poll close before releasing channel capacity: it must abort the watchdog
+        // while the latter is blocked in drain_events.
+        let mut close = session.close();
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(inner.state.lock().await.closed);
+        let (_, drained) = tokio::join!(close, async {
+            let mut drained = Vec::new();
+            while let Some(event) = events.recv().await {
+                drained.push(serde_json::to_value(event).unwrap());
+            }
+            drained
+        });
+        assert_eq!(
+            drained
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["provider_thread.updated", "turn.terminal"],
+            "close must preserve FIFO delivery without losing or duplicating the terminal event"
+        );
+        assert_eq!(drained[1]["status"], "completed");
+    }
+
     /// `close` during a restart's spawn returns only after the new agent is stopped.
     #[tokio::test(flavor = "current_thread")]
     async fn close_waits_for_a_restart_spawn_in_flight() {
@@ -3838,7 +5266,7 @@ mod spawn_tests {
                 // The first start: the agent that opens the session.
                 let (writer, events) = crate::replay_agent::spawn(script.clone());
                 return Ok(Spawned {
-                    writer,
+                    writer: writer.into(),
                     events,
                     stop: Box::new(|_| Box::pin(async {})),
                 });
@@ -3847,11 +5275,11 @@ mod spawn_tests {
                 let _ = started.send(());
             }
             let _ = crate::lock(&release_rx).recv_timeout(Duration::from_secs(5));
-            let (writer, _) = mpsc::channel(1);
+            let (writer, _) = mpsc::channel::<String>(1);
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
-                writer,
+                writer: writer.into(),
                 events,
                 stop: Box::new(move |_| {
                     Box::pin(async move {
@@ -3920,5 +5348,280 @@ mod mcp_tests {
                 ]})
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::{
+        EchoAccumulator, MAX_ECHO_BUFFER_BYTES, build_echo_candidates, is_echo_sideband_update,
+    };
+
+    #[test]
+    fn echo_candidates_cover_per_block_concatenated_and_chunked_matches() {
+        let blocks = vec![
+            "<external_ctx>A</external_ctx>".to_owned(),
+            "<user_request>hello world</user_request>".to_owned(),
+            "<runtime_info>notes</runtime_info>".to_owned(),
+        ];
+        let candidates = build_echo_candidates(
+            &blocks,
+            Some(1),
+            &["hello world", "<user_request>hello world</user_request>"],
+        );
+
+        // Per-block echo: context block alone does not match; main block matches.
+        let mut acc = EchoAccumulator::Fresh;
+        assert!(!acc.advance(&candidates, &blocks[0]));
+        assert!(acc.advance(&candidates, &blocks[1]));
+
+        // Concatenated across separators.
+        for sep in ["", "\n", "\n\n"] {
+            let joined = blocks.join(sep);
+            let mut acc = EchoAccumulator::Fresh;
+            assert!(
+                acc.advance(&candidates, &joined),
+                "expected match for sep {sep:?}"
+            );
+        }
+
+        // Chunked multi-block split mid-tag and mid-word.
+        let mut acc = EchoAccumulator::Fresh;
+        for chunk in [
+            "<external_ctx>A</ext",
+            "ernal_ctx>\n\n<user_req",
+            "uest>hello ",
+        ] {
+            assert!(!acc.advance(&candidates, chunk));
+        }
+        assert!(acc.advance(&candidates, "world</user_request>"));
+    }
+
+    #[test]
+    fn echo_accumulator_rejects_mid_message_fragments_and_oversized_echoes() {
+        let candidates = build_echo_candidates(&["hello".to_owned()], Some(0), &["hello"]);
+
+        // Delayed split fragment `"say "` + `"hello"` must NOT falsely match `"hello"`.
+        let mut acc = EchoAccumulator::Fresh;
+        assert!(!acc.advance(&candidates, "say "));
+        assert_eq!(acc, EchoAccumulator::Rejected);
+        assert!(!acc.advance(&candidates, "hello"));
+
+        // After a real message boundary reset, `"hello"` matches cleanly.
+        acc.reset();
+        assert!(acc.advance(&candidates, "hello"));
+
+        // Oversized prompts omit candidates > MAX_ECHO_BUFFER_BYTES and transition to Rejected.
+        let huge = "x".repeat(MAX_ECHO_BUFFER_BYTES + 16);
+        let huge_candidates = build_echo_candidates(std::slice::from_ref(&huge), Some(0), &[&huge]);
+        assert!(huge_candidates.is_empty());
+        let mut acc = EchoAccumulator::Fresh;
+        assert!(!acc.advance(&candidates, &huge));
+        assert_eq!(acc, EchoAccumulator::Rejected);
+    }
+
+    #[test]
+    fn sideband_metadata_updates_preserve_rejected_echo_state() {
+        for kind in [
+            "usage_update",
+            "session_info_update",
+            "config_option_update",
+            "available_commands_update",
+            "current_mode_update",
+        ] {
+            assert!(is_echo_sideband_update(kind), "expected sideband: {kind}");
+        }
+        for kind in [
+            "agent_thought_chunk",
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "plan",
+        ] {
+            assert!(
+                !is_echo_sideband_update(kind),
+                "expected turn boundary: {kind}"
+            );
+        }
+
+        // Simulate `"say "` -> `usage_update` -> `"hello"` staying rejected.
+        let candidates = build_echo_candidates(&["hello".to_owned()], Some(0), &["hello"]);
+        let mut acc = EchoAccumulator::Fresh;
+        assert!(!acc.advance(&candidates, "say "));
+        assert_eq!(acc, EchoAccumulator::Rejected);
+        if !is_echo_sideband_update("usage_update") {
+            acc.reset();
+        }
+        assert_eq!(acc, EchoAccumulator::Rejected);
+        assert!(!acc.advance(&candidates, "hello"));
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use conn_provider_support::ids::FixedEnv;
+
+    fn terminal_event(turn_id: &str) -> ProviderEvent {
+        from_json(json!({
+            "type": "turn.terminal",
+            "providerThreadId": "pt-1",
+            "providerTurnId": turn_id,
+            "runOrdinal": 1,
+            "status": "interrupted",
+            "failure": null,
+            "threadDisposition": "reusable"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_events_is_cancel_safe_when_task_aborted_on_full_channel() {
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
+        let config = Config {
+            flush_interval: None,
+            finalize_debounce: FINALIZE_DEBOUNCE,
+            #[cfg(feature = "fixture-replay")]
+            deferred_finalize_gate: None,
+            flavor: &crate::antigravity::ANTIGRAVITY,
+            instance_id: "antigravity".into(),
+            provider_session_id: "s-drain".into(),
+            cwd: "/workspace".into(),
+            policy: json!({"runtimeMode": "full-access", "interactionMode": "default"}),
+            runtime_mode: "full-access".into(),
+            effort: None,
+            model: "gemini-4-neon".into(),
+            mcp_servers: Vec::new(),
+            client_version: "0.0.0".into(),
+            self_command: "/conn-server".into(),
+            attachments_dir: None,
+            auth_method: None,
+            profile: None,
+            skill_cli: None,
+            default_model: None,
+            observer: None,
+            tool_results: None,
+        };
+        let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
+        let mapper = Mapper::new(
+            DynEnv(Box::new(FixedEnv::default())),
+            config.flavor,
+            &config.instance_id,
+            &config.provider_session_id,
+        );
+        // Fill the 1-slot channel before draining so `tx.reserve().await` blocks immediately.
+        tx.send(terminal_event("filler")).await.unwrap();
+        let inner = Arc::new(Inner {
+            spawner,
+            activation: Mutex::new(()),
+            steer_serial: Mutex::new(()),
+            event_drain_lock: Mutex::new(()),
+            interrupt_sending: std::sync::atomic::AtomicUsize::new(0),
+            command_updates: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            settlement_gate: std::sync::Mutex::new(None),
+            pending_background: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(State {
+                mapper,
+                events: Some(tx),
+                pending_events: std::collections::VecDeque::from(vec![
+                    terminal_event("turn-1"),
+                    terminal_event("turn-2"),
+                ]),
+                runtime: None,
+                stopper: None,
+                generation: 0,
+                session_id: None,
+                initialize: Value::Null,
+                setup: Value::Null,
+                prompt_seq: 0,
+                active_prompt: None,
+                detached_requests: Vec::new(),
+                step_boundary: -1,
+                resumed_outcome: false,
+                last_progress: tokio::time::Instant::now(),
+                prompt_watchdog: None,
+                commands: None,
+                previous_mode: None,
+                prompt_request: None,
+                prompt_settling: None,
+                retry_prompt: None,
+                initial_prompt: InitialPrompt::default(),
+                pending_steer: None,
+                superseded_requests: Vec::new(),
+                incomplete_turn_usage: false,
+                pending_superseded_settle: None,
+                pending_interrupt_outs: Vec::new(),
+                queue_steers: false,
+                prompt_texts: Default::default(),
+                echo_state: EchoAccumulator::Fresh,
+                echo_message_id: None,
+                trailing_echo_blocks: Vec::new(),
+                instruction_state: None,
+                delivered_notes: None,
+                delivered_context: Default::default(),
+                delivery_seq: 0,
+                cleared_compaction_epoch: 0,
+                snapshot: Default::default(),
+                loading_snapshot: None,
+                snapshot_enabled: false,
+                snapshot_needs_load: false,
+                app_thread: None,
+                activation_epoch: 0,
+                replay_activity: None,
+                deliveries: Vec::new(),
+                flush_timer: None,
+                subagent_flush_timer: None,
+                restart_required: false,
+                closed: false,
+                runtime_mode: "full-access".into(),
+                policy: config.policy.clone(),
+                active_model: None,
+                ordered_calls: Vec::new(),
+                config_updates: 0,
+                startup_updates: Vec::new(),
+                update_steps: std::collections::HashSet::new(),
+                held_updates: None,
+            }),
+            config,
+            abandoned_run: std::sync::Mutex::new(None),
+            spawning: Mutex::new(None),
+        });
+
+        // Spawn a drain task that blocks on `tx.reserve().await`, then abort it mid-drain.
+        let drain_task = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                inner.drain_events(false).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!drain_task.is_finished());
+        drain_task.abort();
+        let _ = drain_task.await;
+
+        // Neither event may be lost when the draining task was aborted before reserving a permit.
+        assert_eq!(inner.state.lock().await.pending_events.len(), 2);
+
+        // Drain again with `clear_sender_when_empty = true` while reading `rx`.
+        let drain_final = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                inner.drain_events(true).await;
+            })
+        };
+        let mut received = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let v = serde_json::to_value(&ev).unwrap();
+            received.push(v["providerTurnId"].as_str().unwrap().to_owned());
+        }
+        drain_final.await.unwrap();
+
+        assert_eq!(received, vec!["filler", "turn-1", "turn-2"]);
+        assert!(
+            inner.state.lock().await.events.is_none(),
+            "drain_events(true) must clear state.events atomically when empty"
+        );
     }
 }

@@ -16,6 +16,12 @@ const SCHEMA: i64 = 2;
 
 type RawObject = IndexMap<String, Box<RawValue>>;
 
+enum PanelUpdate {
+    Patch,
+    Unchanged,
+    MissingItem,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProfilePanelsSection {
     fields: RawObject,
@@ -249,9 +255,9 @@ impl ProfilePanelsSection {
         Ok(first)
     }
 
-    fn edit(&mut self, id: &str, edit: &ProfilePanelEdit) -> ProfileResult<bool> {
+    fn edit(&mut self, id: &str, edit: &ProfilePanelEdit) -> ProfileResult<PanelUpdate> {
         let Some(index) = self.index(id)? else {
-            return Ok(false);
+            return Ok(PanelUpdate::MissingItem);
         };
         let row = &mut self.rows[index];
         let ProfilePanelRow::Known(item) = decode_item(row) else {
@@ -265,7 +271,7 @@ impl ProfilePanelsSection {
             value = None;
         }
         replace_field(row, key, value)?;
-        Ok(true)
+        Ok(PanelUpdate::Patch)
     }
 }
 
@@ -378,18 +384,20 @@ impl OrbitProfileClient {
                         "capabilities",
                         "tools",
                     ];
+                    let mut update = PanelUpdate::Unchanged;
                     for key in keys {
                         if before.get(key) != wire.get(key) {
                             replace_field(row, key, wire.get(key).cloned())?;
+                            update = PanelUpdate::Patch;
                         }
                     }
-                } else {
-                    if rows.len() >= MAX_PROFILE_PANELS {
-                        return Err(invalid("panels item limit"));
-                    }
-                    rows.push(wire_json.clone());
+                    return Ok(update);
                 }
-                Ok(true)
+                if rows.len() >= MAX_PROFILE_PANELS {
+                    return Err(invalid("panels item limit"));
+                }
+                rows.push(wire_json.clone());
+                Ok(PanelUpdate::Patch)
             })
             .await?;
         saved.ok_or_else(|| invalid("panels"))
@@ -402,10 +410,11 @@ impl OrbitProfileClient {
     ) -> ProfileResult<OrbitProfileSettings> {
         let base = self.settings(profile_id).await?;
         self.update_panels(base, |section| {
-            if let Some(index) = section.index(id.trim())? {
-                section.rows.remove(index);
-            }
-            Ok(true)
+            let Some(index) = section.index(id.trim())? else {
+                return Ok(PanelUpdate::Unchanged);
+            };
+            section.rows.remove(index);
+            Ok(PanelUpdate::Patch)
         })
         .await?
         .ok_or_else(|| invalid("panels"))
@@ -414,7 +423,7 @@ impl OrbitProfileClient {
     async fn update_panels(
         &self,
         mut latest: OrbitProfileSettings,
-        apply: impl Fn(&mut ProfilePanelsSection) -> ProfileResult<bool>,
+        apply: impl Fn(&mut ProfilePanelsSection) -> ProfileResult<PanelUpdate>,
     ) -> ProfileResult<Option<OrbitProfileSettings>> {
         let profile_id = latest.profile_id;
         for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
@@ -425,14 +434,12 @@ impl OrbitProfileClient {
                     rows: Vec::new(),
                 },
             };
-            let before = profile_panels_to_wire(&section)?;
-            if !apply(&mut section)? {
-                return Ok(None);
+            match apply(&mut section)? {
+                PanelUpdate::Patch => {}
+                PanelUpdate::Unchanged => return Ok(Some(latest)),
+                PanelUpdate::MissingItem => return Ok(None),
             }
             let value = profile_panels_to_wire(&section)?;
-            if value.get() == before.get() {
-                return Ok(Some(latest));
-            }
             let meta = latest
                 .sections
                 .as_ref()

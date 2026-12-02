@@ -1,0 +1,53 @@
+{
+  "id": "mcp-addon",
+  "name": "MCP Client",
+  "icon": "plug",
+  "needsProject": false,
+  "entry": "dist/index.html",
+  "capabilities": ["mcp.servers", "mcp.connect", "mcp.call", "mcp.configure"],
+  "tools": [
+    {
+      "name": "connect_server",
+      "description": "Connect a saved MCP server in the MCP Client panel and list its tools. Fails when its tools cannot be listed. The user sees the connection.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "string",
+            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server selected in the panel."
+          },
+          "serverId": {
+            "type": "string",
+            "description": "Saved server id from the panel's picker. Wins over server."
+          }
+        }
+      }
+    },
+    {
+      "name": "call_tool",
+      "description": "Call one tool of a saved MCP server once, in the MCP Client panel. Connecting first needs the panel's mcp.connect capability. The panel fills the tool's form and shows the result.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "type": "string",
+            "description": "The tool's name."
+          },
+          "arguments": {
+            "type": "object",
+            "description": "The tool's arguments. Default {}."
+          },
+          "server": {
+            "type": "string",
+            "description": "Saved server by name, saved URL, id, or the picker's URL or command. Default: the server selected in the panel."
+          },
+          "serverId": {
+            "type": "string",
+            "description": "Saved server id from the panel's picker. Wins over server."
+          }
+        },
+        "required": ["tool"]
+      }
+    }
+  ]
+}

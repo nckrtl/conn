@@ -18,7 +18,7 @@ export interface ConnPanelBridgeConfig {
 }
 
 /** The agent tools the manifest declares. */
-export const AGENT_TOOLS = ["connect_server", "call_tool"] as const;
+export const AGENT_TOOLS = ["connect_server", "call_tool", "assign_legacy_servers"] as const;
 export type AgentTool = (typeof AGENT_TOOLS)[number];
 
 /**

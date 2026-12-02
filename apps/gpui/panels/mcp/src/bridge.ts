@@ -27,9 +27,10 @@ export function handleToolCall(
   store = useMcpPanelStore,
 ): Promise<unknown> {
   if (tool === "connect_server") return store.getState().agentConnect(args);
+  if (tool === "assign_legacy_servers") return store.getState().assignLegacy(args);
   if (tool === "call_tool") return store.getState().agentCall(args);
   return Promise.reject(
-    new Error(`Unknown tool: ${tool}. The MCP Client panel offers connect_server and call_tool.`),
+    new Error(`Unknown tool: ${tool}. The MCP Client panel offers ${AGENT_TOOLS.join(", ")}.`),
   );
 }
 

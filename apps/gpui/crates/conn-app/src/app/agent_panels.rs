@@ -771,8 +771,24 @@ impl ConnApp {
     /// local human assignment. Pure (no disk I/O), so storage errors always flow through
     /// preparation and deliver sanitized notices to the verified owner's page.
     #[cfg(feature = "panel-mcp")]
-    pub(super) fn mcp_storage_project_key(environment: &str, project_id: &str) -> String {
-        format!("{environment}:{project_id}")
+    pub(super) fn mcp_scope(
+        environment: Option<&str>,
+        project: Option<&str>,
+        is_scratch: impl FnOnce(&str) -> bool,
+    ) -> crate::panels::McpEditorScope {
+        use crate::panels::McpEditorScope;
+        let (Some(env), Some(id)) = (environment, project) else {
+            return McpEditorScope::Unresolved;
+        };
+        if id.trim().is_empty() {
+            return McpEditorScope::General;
+        }
+        let key = format!("{env}:{id}");
+        if is_scratch(id) {
+            McpEditorScope::Scratch(key)
+        } else {
+            McpEditorScope::Project(key)
+        }
     }
 
     /// Resolves `owner`'s authoritative shell entry (primary or linked) without conflating
@@ -824,27 +840,24 @@ impl ConnApp {
                 .map(|project| project.workspace_root.clone());
             (thread, project_root, Some(linked_env_id))
         };
-        let has_project = !thread.project_id.trim().is_empty()
-            && !self.is_scratch_project_in_environment(
+        use crate::panels::McpEditorScope;
+        let scope = Self::mcp_scope(Some(&owner.environment), Some(&thread.project_id), |pid| {
+            self.is_scratch_project_in_environment(
                 linked_env.as_deref(),
-                &thread.project_id,
+                pid,
                 project_root.as_deref(),
-            );
-        let (project_id, workspace_root) = if has_project {
-            (
-                Some(Self::mcp_storage_project_key(
-                    &owner.environment,
-                    &thread.project_id,
-                )),
-                thread
-                    .worktree_path
-                    .clone()
-                    .or(project_root)
-                    .filter(|_| linked_env.is_none()),
             )
-        } else {
-            (None, None)
+        });
+        let has_project = matches!(scope, McpEditorScope::Project(_));
+        let project_id = match scope {
+            McpEditorScope::Scratch(key) | McpEditorScope::Project(key) => Some(key),
+            _ => None,
         };
+        let workspace_root = thread
+            .worktree_path
+            .clone()
+            .or(project_root)
+            .filter(|_| has_project && linked_env.is_none());
         Ok(OwnerMcpTarget {
             context: crate::panels::web_panel::WebPanelContext {
                 owner_key: format!("{}:{}", owner.environment, owner.thread),
@@ -1125,4 +1138,32 @@ fn format_unknown_addon_tool(
         "Panel '{panel_id}' does not declare tool '{tool_name}'. Available tools: {}.",
         names.join(", ")
     )
+}
+
+#[cfg(all(test, feature = "panel-mcp"))]
+#[test]
+fn remote_scratch_thread_finds_unowned_legacy_bucket() {
+    use crate::panels::McpEditorScope;
+    let raw = "project:2841f20a820e72ff";
+    let env = "19d47977";
+    let McpEditorScope::Scratch(key) = ConnApp::mcp_scope(Some(env), Some(raw), |_| true) else {
+        panic!("remote scratch lost its project");
+    };
+    let mut store = conn_mcp_client::store::McpServerStore::default();
+    for (id, name) in [("saved-id", "Existing server"), ("draft-id", "")] {
+        store
+            .project_mut(raw)
+            .add(conn_mcp_client::servers::McpServerDraft {
+                id: id.into(),
+                name: name.into(),
+                ..Default::default()
+            });
+    }
+    assert_eq!(store.unclaimed_legacy_project(env, raw, &key), Some(2));
+    assert!(
+        store
+            .legacy_assignment_hint(&key)
+            .unwrap()
+            .contains("assign_legacy_servers")
+    );
 }

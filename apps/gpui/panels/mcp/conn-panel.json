@@ -48,6 +48,15 @@
         },
         "required": ["tool"]
       }
+    },
+    {
+      "name": "assign_legacy_servers",
+      "description": "Preview the number of unassigned legacy servers and their destination in this thread. Call again with confirm=true to move them to this environment and project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "confirm": { "type": "boolean" } },
+        "additionalProperties": false
+      }
     }
   ]
 }

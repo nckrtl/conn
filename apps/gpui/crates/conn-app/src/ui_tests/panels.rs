@@ -1670,7 +1670,7 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             app.learn_primary_environment_for_test("env-a", cx);
             assert_eq!(
                 app.right_panel_for_test().read(cx).mcp_scope_for_test(),
-                &McpEditorScope::General
+                &McpEditorScope::Scratch("env-a:proj-other".into())
             );
             app.select_thread("thread-selected", cx);
         })
@@ -1732,10 +1732,10 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             "the agent's own page"
         );
     });
-    let persisted = std::fs::read_to_string(&store_file).expect("saved in General default bucket");
+    let persisted = std::fs::read_to_string(&store_file).expect("saved in scratch project bucket");
     assert!(
-        persisted.contains("\"default\"")
-            && !persisted.contains("proj-other")
+        persisted.contains("\"env-a:proj-other\"")
+            && !persisted.contains("\"default\"")
             && persisted.contains("Bearer s3cret"),
         "{persisted}"
     );

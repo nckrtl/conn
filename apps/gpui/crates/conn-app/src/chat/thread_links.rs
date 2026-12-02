@@ -60,6 +60,12 @@ pub(crate) fn fingerprint<'a>(
     hasher.finish()
 }
 
+/// Collapses any whitespace run (including `\n` and `\r\n`) into a single space and trims ends,
+/// so resolved thread titles and chip labels are always single-line.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 impl ThreadDirectory {
     /// The directory of `threads` as `(id, linked environment, title)`.
     pub(crate) fn new<'a>(
@@ -73,7 +79,7 @@ impl ThreadDirectory {
                 .or_default()
                 .push(DirectoryEntry {
                     environment: environment.map(str::to_owned),
-                    title: title.trim().to_owned(),
+                    title: collapse_whitespace(title),
                 });
         }
         Self {
@@ -117,13 +123,13 @@ pub(crate) fn chip_label(
 ) -> String {
     let title = directory
         .and_then(|directory| directory.resolve(link))
-        .map(|thread| thread.title)
+        .map(|thread| collapse_whitespace(&thread.title))
         .filter(|title| !title.is_empty());
     if let Some(title) = title {
         return title;
     }
     let written = written
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(collapse_whitespace)
         .filter(|text| !text.is_empty() && parse_thread_link(text).is_none());
     written.unwrap_or_else(|| short_label(link))
 }
@@ -351,5 +357,51 @@ mod tests {
         assert_eq!(a, fingerprint(&primary, [("t", None, "One")]));
         assert_ne!(a, fingerprint(&primary, [("t", None, "Two")]));
         assert_ne!(a, fingerprint(&["other".to_owned()], [("t", None, "One")]));
+    }
+
+    #[test]
+    fn multiline_thread_titles_collapse_to_a_single_line() {
+        let directory = ThreadDirectory::new(
+            vec!["env-main".to_owned()],
+            [
+                ("thr-lf", None, "  Fix\nthe\n\nbuild  "),
+                ("thr-crlf", None, "Port\r\n  the\rparser"),
+                ("thr-blank", None, "\n\r\n  \t "),
+            ],
+        );
+
+        let lf = directory
+            .resolve(&link(Some("env-main"), "thr-lf"))
+            .expect("lf thread resolves");
+        assert_eq!(lf.title, "Fix the build", "LF title collapses");
+        assert_eq!(
+            chip_label(Some(&directory), &link(Some("env-main"), "thr-lf"), None),
+            "Fix the build",
+            "chip_label collapses LF in resolved thread title"
+        );
+
+        let crlf = directory
+            .resolve(&link(Some("env-main"), "thr-crlf"))
+            .expect("crlf thread resolves");
+        assert_eq!(crlf.title, "Port the parser", "CRLF/CR title collapses");
+        assert_eq!(
+            chip_label(
+                Some(&directory),
+                &link(Some("env-main"), "thr-crlf"),
+                Some("Fallback"),
+            ),
+            "Port the parser",
+            "chip_label collapses CRLF/CR in resolved thread title"
+        );
+
+        assert_eq!(
+            chip_label(
+                Some(&directory),
+                &link(Some("env-main"), "thr-blank"),
+                Some("Written\r\nfallback"),
+            ),
+            "Written fallback",
+            "whitespace/newline-only resolved title falls back to collapsed written text"
+        );
     }
 }

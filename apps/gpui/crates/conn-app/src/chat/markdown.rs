@@ -1917,6 +1917,24 @@ fn interactive_inline_text(
         .into_any_element()
 }
 
+/// Shapes a single link-glint row, replacing any stray `\n` or `\r` byte-for-byte with `' '`
+/// so `WindowTextSystem::shape_line` never panics and multi-run `TextRun` byte lengths stay aligned.
+fn shape_glint_line(
+    window: &Window,
+    words: &str,
+    font_size: gpui_kit::Pixels,
+    runs: &[gpui_kit::TextRun],
+) -> gpui_kit::ShapedLine {
+    let sanitized = if words.contains(['\n', '\r']) {
+        words.replace(['\n', '\r'], " ")
+    } else {
+        words.to_owned()
+    };
+    window
+        .text_system()
+        .shape_line(SharedString::from(sanitized), font_size, runs, None)
+}
+
 /// Paints the glint of a link just pressed in this paragraph over its words (`link_glint`).
 fn paint_link_glint(span_id: &str, link_text: &LinkText, window: &mut Window, cx: &mut App) {
     let Some((range, at, t)) = link_glint::playing(span_id, cx) else {
@@ -1945,12 +1963,7 @@ fn paint_link_glint(span_id: &str, link_text: &LinkText, window: &mut Window, cx
             return;
         };
         let runs = link_glint::lit_runs(&link_text.runs, bytes.clone(), strength);
-        let line = window.text_system().shape_line(
-            SharedString::from(words.to_owned()),
-            font_size,
-            &runs,
-            None,
-        );
+        let line = shape_glint_line(window, words, font_size, &runs);
         if let Err(err) = line.paint(
             gpui_kit::point(*left, *top),
             line_height,
@@ -3717,6 +3730,128 @@ mod tests {
                         && matches!(chip.icon, Some(ChipIcon::File(asset)) if asset.contains("rust"))
                 }));
                 let _ = styled;
+                gpui_kit::div()
+            }
+        }
+
+        let (_, vcx) = cx.add_window_view(|_, _| Probe);
+        vcx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn multiline_thread_titles_and_inline_code_shape_without_panicking(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render};
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _cx: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+                let directory = ThreadDirectory::new(
+                    vec!["env-1".to_owned()],
+                    [
+                        ("thr-lf", None, "Fix\nthe build"),
+                        ("thr-crlf", None, "Port\r\nthe parser"),
+                    ],
+                );
+                let mut spans = paragraph_spans(
+                    "See [old](conn://thread/env-1/thr-lf), conn://thread/env-1/thr-crlf, and `code\r\nspan`.",
+                );
+                spans.push(InlineSpan {
+                    text: "raw\nmultiline\r\ncode".to_owned(),
+                    style: InlineStyle {
+                        code: true,
+                        ..InlineStyle::default()
+                    },
+                    link: None,
+                });
+                let StyledFlow { styled, chips, .. } = build_styled_text_with_targets(
+                    &spans,
+                    &tokens,
+                    None,
+                    None,
+                    false,
+                    Some(&directory),
+                    Some(window),
+                    InlineLook::default(),
+                );
+                let labels: Vec<&str> =
+                    chips.iter().map(|chip| chip.shaped.text.as_ref()).collect();
+                assert_eq!(
+                    labels,
+                    vec![
+                        "Fix the build",
+                        "Port the parser",
+                        "code span",
+                        "raw multiline code",
+                    ],
+                    "all chip labels must be single-line"
+                );
+                assert!(
+                    chips
+                        .iter()
+                        .all(|chip| !chip.shaped.text.contains(['\n', '\r'])),
+                    "no shaped chip may contain newlines"
+                );
+                let _ = styled;
+                gpui_kit::div()
+            }
+        }
+
+        let (_, vcx) = cx.add_window_view(|_, _| Probe);
+        vcx.update(|window, cx| window.render_frame(cx));
+    }
+
+    #[gpui_kit::test]
+    fn shape_glint_line_sanitizes_newlines_while_preserving_runs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Context, IntoElement, Render};
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _cx: &mut Context<'_, Self>,
+            ) -> impl IntoElement {
+                let words = "first\nsecond\r\nthird";
+                let font = gpui_kit::font(SANS_FONT_FAMILY);
+                let run = |len: usize, color: Hsla| gpui_kit::TextRun {
+                    len,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let runs = [
+                    run("first\n".len(), gpui_kit::hsla(0.55, 0.8, 0.6, 1.0)),
+                    run("second\r\n".len(), gpui_kit::hsla(0.35, 0.8, 0.6, 1.0)),
+                    run("third".len(), gpui_kit::hsla(0.15, 0.8, 0.6, 1.0)),
+                ];
+                let shaped = shape_glint_line(window, words, px(14.0), &runs);
+                assert_eq!(
+                    shaped.text.as_ref(),
+                    "first second  third",
+                    "newlines replaced byte-for-byte with spaces"
+                );
+                assert_eq!(
+                    shaped.text.len(),
+                    words.len(),
+                    "byte length stays aligned with multi-run TextRuns"
+                );
+                assert!(
+                    f32::from(shaped.width()) > 0.0,
+                    "glint line shapes with positive width"
+                );
                 gpui_kit::div()
             }
         }

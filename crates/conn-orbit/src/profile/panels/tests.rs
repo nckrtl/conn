@@ -203,6 +203,48 @@ async fn reselecting_a_cached_route_writes_it_over_a_concurrent_change() {
 }
 
 #[tokio::test]
+async fn reselecting_the_cached_name_retries_after_a_concurrent_rename() {
+    use GatewayMethod::{Get, Patch};
+    let gateway = Gateway::new();
+    let first = OrbitProfileClient::new(gateway.clone());
+    let second = OrbitProfileClient::new(gateway.clone());
+    let cached = first.settings(7).await.unwrap();
+    assert_eq!(cached.sections.as_ref().unwrap()[PANELS_SECTION].version, 5);
+    assert_eq!(cached.document[PANELS_SECTION]["items"][1]["name"], "Radar");
+
+    let base = second.settings(7).await.unwrap();
+    second
+        .edit_profile_panel(
+            base,
+            "radar",
+            &ProfilePanelEdit::Name(Some("Weather".into())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let store = gateway.0.lock().unwrap();
+        assert_eq!(store.version, 6);
+        assert_eq!(store.section, WIRE.trim_end().replace("Radar", "Weather"));
+    }
+
+    let saved = first
+        .edit_profile_panel(
+            cached,
+            "radar",
+            &ProfilePanelEdit::Name(Some("Radar".into())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let store = gateway.0.lock().unwrap();
+    assert_eq!(store.calls, [Get, Get, Patch, Patch, Get, Patch]);
+    assert_eq!(store.version, 7);
+    assert_eq!(store.section, WIRE.trim_end());
+    assert_eq!(profile_panels_to_wire(&saved).unwrap().get(), store.section);
+}
+
+#[tokio::test]
 async fn stops_after_three_conflicting_writes() {
     use GatewayMethod::{Get, Patch};
     let store = Gateway::new();

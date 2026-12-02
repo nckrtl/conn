@@ -507,6 +507,7 @@ dependencies = [
  "conn-theme",
  "conn-ws",
  "futures",
+ "orbit-nats",
  "reqwest",
  "serde",
  "serde_json",

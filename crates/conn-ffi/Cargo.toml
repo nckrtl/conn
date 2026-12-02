@@ -36,9 +36,11 @@ uniffi = { version = "=0.32.2", features = ["tokio"] }
 url.workspace = true
 
 [dev-dependencies]
+conn-orbit = { workspace = true, features = ["testkit"] }
 conn-state = { workspace = true, features = ["testkit"] }
 conn-ws.workspace = true
 futures.workspace = true
+orbit-nats.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

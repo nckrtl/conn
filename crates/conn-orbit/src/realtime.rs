@@ -534,6 +534,23 @@ pub fn follow_orbit_tasks(
     )
 }
 
+/// Runs the production follower with scripted NATS subscriptions for bridge tests.
+#[cfg(feature = "testkit")]
+pub fn follow_orbit_tasks_with_openers(
+    runtime: &tokio::runtime::Handle,
+    client: OrbitTasksClient,
+    nats_opener: NatsOpener,
+    profile_nats_opener: ProfileNatsOpener,
+) -> TasksFollower {
+    follow_with_openers(
+        runtime,
+        client,
+        nats_opener,
+        profile_nats_opener,
+        Timing::LIVE,
+    )
+}
+
 /// [`follow_orbit_tasks`] with the NATS connection and the clock supplied, for tests.
 #[cfg(test)]
 fn follow_with_nats(

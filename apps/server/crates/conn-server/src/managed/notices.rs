@@ -1,14 +1,9 @@
-//! The link that wakes the target on a removal. The Gateway's `POST /realtime` picks the
-//! transport:
-//!
-//! - With a `nats_url`, Orbit NATS: NATS over a TLS WebSocket that trusts the lab Orbit CA
-//!   only, as `conn-target:{environment}:{generation}` with the service credential, reading
-//!   this target's `TARGET_NOTICES` consumer (`orbit_nats::client::NatsClient::revocations`).
-//!   A `nats_url` that is not `wss://` is refused, and the link stays down: it never falls
-//!   back to Reverb or to a plain socket.
-//! - Without one, Reverb: the Pusher protocol over a TLS WebSocket with the same CA, on the
-//!   private channel of the current generation, signed through the Gateway's target-only
-//!   `/broadcasting/auth`.
+//! Managed targets receive revocation notices from Orbit NATS over a TLS WebSocket.
+//! The target discovers `nats_url` through the Gateway's `POST /realtime` and trusts
+//! only the lab Orbit CA. It reads its `TARGET_NOTICES` consumer as
+//! `conn-target:{environment}:{generation}` with the service credential.
+//! If discovery omits the URL or the subscription fails, the target logs the reason,
+//! keeps the link down and retries discovery after one second.
 //!
 //! A notice only restricts access: it fences the named edges provisionally and asks for a
 //! probe. It never renews the lease or admits anything. Managed access stays closed while this
@@ -18,27 +13,20 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_core::future::BoxFuture;
-use futures_util::{SinkExt, StreamExt};
 use orbit_nats::{
     client::{NatsClient, RevocationSubscription},
     events::AuthorityRevokedNotice,
     ids::EnvironmentId,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-use super::{
-    Shared,
-    authority::Notice,
-    gateway::{Gateway, connect_tls},
-};
+use super::{Shared, authority::Notice, gateway::Gateway};
 
 /// Wait before reconnecting after the link drops.
 const RECONNECT_AFTER: Duration = Duration::from_secs(1);
 /// The longest wait for the handshake and the subscription.
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const EVENT: &str = "conn.authority.revoked";
 
 /// Runs the link for the life of the process. `credential` is the target's service
 /// credential: the NATS password. It is never logged.
@@ -59,36 +47,11 @@ pub async fn run(
     }
 }
 
-/// Whether `channel` is a target channel of `generation`.
-pub fn is_target_channel(channel: &str, generation: u64) -> bool {
-    channel
-        .strip_prefix("private-conn-target.")
-        .and_then(|rest| rest.rsplit_once('.'))
-        .is_some_and(|(target, g)| {
-            !target.is_empty()
-                && target.bytes().all(|b| b.is_ascii_digit())
-                && g == generation.to_string()
-        })
-}
-
-/// The `data` of a Pusher message: a JSON string, or JSON already.
-fn data(message: &Value) -> Option<Value> {
-    match message.get("data")? {
-        Value::String(text) => serde_json::from_str(text).ok(),
-        other => Some(other.clone()),
-    }
-}
-
-/// The `nats_url` that `/realtime` names. `None` when it names none (absent or `null`): Reverb
-/// then carries the notices. Only `nats_url` is read, never the legacy `relay_url`: a Gateway
-/// that names only `relay_url` serves only the old `relay.*` subjects, which orbit-nats does not
-/// speak, so the link stays on Reverb there. Any other value must be a `wss://` URL with a host, no user
-/// info, no query and no fragment; everything else is an error, so the link stays down
-/// instead of falling back. async-nats logs its server address with the query, so a token
-/// there would leak.
-pub fn nats_url(realtime: &Value) -> Result<Option<url::Url>, String> {
+/// Reads the secure NATS endpoint from discovery. Errors omit the URL because it
+/// may contain credentials. async-nats logs the address, so reject queries too.
+fn nats_url(realtime: &Value) -> Result<url::Url, String> {
     let raw = match realtime.get("nats_url") {
-        None | Some(Value::Null) => return Ok(None),
+        None | Some(Value::Null) => return Err("realtime has no nats_url".into()),
         Some(Value::String(raw)) => raw,
         Some(_) => return Err("nats_url is not text".into()),
     };
@@ -109,7 +72,7 @@ pub fn nats_url(realtime: &Value) -> Result<Option<url::Url>, String> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err("nats_url must not carry a query or fragment".into());
     }
-    Ok(Some(url))
+    Ok(url)
 }
 
 /// Whether `raw` starts with an explicit `wss://` authority: the prefix (any ASCII case)
@@ -168,8 +131,7 @@ pub fn nats_user(environment: &EnvironmentId, generation: u64) -> String {
     format!("conn-target:{environment}:{generation}")
 }
 
-/// A NATS notice as the authority reads it: the same fields as Reverb's
-/// `conn.authority.revoked` data.
+/// Maps a NATS revocation to the target's authority notice.
 pub fn notice_from_nats(notice: AuthorityRevokedNotice) -> Notice {
     Notice {
         environment_id: notice.environment_id.as_str().to_owned(),
@@ -187,10 +149,8 @@ async fn link(
     credential: &Arc<str>,
 ) -> Result<(), String> {
     let realtime = gateway.realtime().await.map_err(|e| e.to_string())?;
-    match nats_url(&realtime)? {
-        Some(url) => nats_link(shared, &url, tls, generation, credential).await,
-        None => reverb_link(shared, gateway, tls, generation, &realtime).await,
-    }
+    let url = nats_url(&realtime)?;
+    nats_link(shared, &url, tls, generation, credential).await
 }
 
 /// The notices of one NATS subscription. Tests feed [`follow`] through it without NATS.
@@ -269,142 +229,6 @@ pub async fn follow(
     }
 }
 
-async fn reverb_link(
-    shared: &Arc<Shared>,
-    gateway: &Arc<dyn Gateway>,
-    tls: &Arc<rustls::ClientConfig>,
-    generation: u64,
-    realtime: &Value,
-) -> Result<(), String> {
-    let text = |key: &str| {
-        realtime
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("realtime has no {key}"))
-    };
-    let (url, key, channel) = (text("url")?, text("key")?, text("channel")?);
-    if !is_target_channel(&channel, generation) {
-        return Err("realtime named another generation's channel".into());
-    }
-    let parsed = url::Url::parse(&url).map_err(|e| e.to_string())?;
-    if !matches!(parsed.scheme(), "wss" | "https") {
-        return Err("realtime must be TLS".into());
-    }
-    let host = parsed.host_str().ok_or("realtime has no host")?.to_owned();
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let path = format!(
-        "wss://{host}:{port}{}/app/{key}?protocol=7&client=conn-server&version=1&flash=false",
-        parsed.path().trim_end_matches('/')
-    );
-    let request = path.into_client_request().map_err(|e| e.to_string())?;
-    // One deadline for TCP, TLS and the WebSocket handshake: a peer that stalls any of them
-    // cannot hold the reconnect loop.
-    let (mut socket, _) = tokio::time::timeout(SUBSCRIBE_TIMEOUT, async {
-        let stream = connect_tls(&host, port, tls.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio_tungstenite::client_async(request, stream)
-            .await
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|_| "handshake timeout".to_owned())??;
-
-    let next_json = |message: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>| -> Result<Option<Value>, String> {
-        match message {
-            Some(Ok(Message::Text(text))) => Ok(serde_json::from_str(text.as_str()).ok()),
-            Some(Ok(Message::Close(_))) | None => Err("closed".into()),
-            Some(Ok(_)) => Ok(None),
-            Some(Err(e)) => Err(e.to_string()),
-        }
-    };
-    let subscribe = async {
-        let mut activity = 30u64;
-        loop {
-            let Some(message) = next_json(socket.next().await)? else {
-                continue;
-            };
-            match message.get("event").and_then(Value::as_str) {
-                Some("pusher:connection_established") => {
-                    let established = data(&message).ok_or("no connection data")?;
-                    let socket_id = established
-                        .get("socket_id")
-                        .and_then(Value::as_str)
-                        .ok_or("no socket id")?
-                        .to_owned();
-                    activity = established
-                        .get("activity_timeout")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(30)
-                        .clamp(5, 120);
-                    let auth = gateway
-                        .broadcasting_auth(socket_id, channel.clone())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let auth = auth
-                        .get("auth")
-                        .and_then(Value::as_str)
-                        .ok_or("no channel auth")?
-                        .to_owned();
-                    let frame = json!({
-                        "event": "pusher:subscribe",
-                        "data": { "channel": channel, "auth": auth },
-                    });
-                    socket
-                        .send(Message::Text(frame.to_string().into()))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                Some("pusher_internal:subscription_succeeded")
-                    if message.get("channel").and_then(Value::as_str) == Some(&channel) =>
-                {
-                    return Ok::<u64, String>(activity);
-                }
-                Some("pusher:error") => return Err("reverb refused".to_owned()),
-                _ => {}
-            }
-        }
-    };
-    let activity = tokio::time::timeout(SUBSCRIBE_TIMEOUT, subscribe)
-        .await
-        .map_err(|_| "subscribe timeout".to_owned())??;
-    shared.set_notice_link(true);
-
-    let mut ping = crate::http::check_every(Duration::from_secs(activity));
-    ping.tick().await;
-    let mut awaiting_pong = false;
-    loop {
-        tokio::select! {
-            message = socket.next() => {
-                let Some(message) = next_json(message)? else { continue };
-                match message.get("event").and_then(Value::as_str) {
-                    Some(EVENT) if message.get("channel").and_then(Value::as_str) == Some(&channel) => {
-                        if let Some(notice) = data(&message).and_then(|d| serde_json::from_value::<Notice>(d).ok()) {
-                            shared.notice(&notice);
-                        }
-                    }
-                    Some("pusher:ping") => {
-                        let pong = json!({"event": "pusher:pong", "data": {}});
-                        socket.send(Message::Text(pong.to_string().into())).await.map_err(|e| e.to_string())?;
-                    }
-                    Some("pusher:pong") => awaiting_pong = false,
-                    Some("pusher:error") => return Err("reverb error".into()),
-                    _ => {}
-                }
-            }
-            _ = ping.tick() => {
-                if awaiting_pong {
-                    return Err("reverb stopped answering".into());
-                }
-                awaiting_pong = true;
-                let frame = json!({"event": "pusher:ping", "data": {}});
-                socket.send(Message::Text(frame.to_string().into())).await.map_err(|e| e.to_string())?;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -412,7 +236,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
     use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
 
     use super::super::gateway::GatewayError;
     use super::*;
@@ -420,33 +247,13 @@ mod tests {
     const ENV: &str = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
 
     #[test]
-    fn channels_of_the_current_generation_only() {
-        assert!(is_target_channel("private-conn-target.7.3", 3));
-        assert!(!is_target_channel("private-conn-target.7.2", 3));
-        assert!(!is_target_channel("private-conn-target..3", 3));
-        assert!(!is_target_channel("private-orbit.7.3", 3));
-    }
-
-    #[test]
-    fn no_nats_url_means_reverb() {
-        let reverb = json!({"url": "wss://reverb.lab", "key": "k", "channel": "c"});
-        assert_eq!(nats_url(&reverb), Ok(None));
-        let null = json!({"url": "wss://reverb.lab", "nats_url": null});
-        assert_eq!(nats_url(&null), Ok(None));
-    }
-
-    /// An older Gateway names only the legacy `relay_url` and serves only `relay.*`, which
-    /// orbit-nats does not speak: the link ignores it and stays on Reverb, whatever its value,
-    /// instead of connecting and failing on NATS permissions.
-    #[test]
-    fn a_legacy_relay_url_only_stays_on_reverb() {
-        for legacy in [
-            json!("wss://10.44.0.2:4223"),
-            json!("ws://10.44.0.2:4223"),
-            json!(42),
+    fn discovery_requires_a_nats_url() {
+        for answer in [
+            json!({}),
+            json!({"nats_url": null}),
+            json!({"relay_url": "wss://old.lab"}),
         ] {
-            let answer = json!({"url": "wss://reverb.lab", "key": "k", "relay_url": legacy});
-            assert_eq!(nats_url(&answer), Ok(None), "{legacy}");
+            assert_eq!(nats_url(&answer).unwrap_err(), "realtime has no nats_url");
         }
     }
 
@@ -454,12 +261,11 @@ mod tests {
     fn a_nats_url_must_be_wss() {
         let url = nats_url(&json!({"nats_url": "wss://10.44.0.2:4223"}));
         assert_eq!(
-            url.ok().flatten().map(|u| u.to_string()).as_deref(),
+            url.ok().map(|u| u.to_string()).as_deref(),
             Some("wss://10.44.0.2:4223/")
         );
         let host = nats_url(&json!({"nats_url": "wss://nats.lab"}));
-        assert!(host.is_ok_and(|u| u.is_some()));
-        // Present but unusable: an error, never Reverb and never a plain socket.
+        assert!(host.is_ok());
         for bad in [
             json!("ws://10.44.0.2:4223"),
             json!("nats://10.44.0.2:4222"),
@@ -490,7 +296,7 @@ mod tests {
             json!({"url": "wss://10.44.0.2:4223"}),
             json!(true),
         ] {
-            let answer = json!({"url": "wss://reverb.lab", "nats_url": bad.clone()});
+            let answer = json!({"nats_url": bad});
             let refused = nats_url(&answer);
             assert!(refused.is_err(), "{bad} was accepted");
             // The reason is logged: it never repeats the URL or its token.
@@ -507,16 +313,12 @@ mod tests {
         assert_eq!(nats_user(&environment, 3), format!("conn-target:{ENV}:3"));
     }
 
-    /// The NATS notice and the Reverb `conn.authority.revoked` data are the same JSON, and
-    /// map to the same authority notice.
     #[test]
-    fn nats_notices_map_as_reverb_notices() {
+    fn nats_notices_preserve_the_authority_fields() {
         let wire =
             json!({"environment_id": ENV, "generation": 2, "revision": 7, "edge_ids": [11, 12]});
-        let nats: AuthorityRevokedNotice = serde_json::from_value(wire.clone()).unwrap();
-        let reverb: Notice = serde_json::from_value(wire).unwrap();
+        let nats: AuthorityRevokedNotice = serde_json::from_value(wire).unwrap();
         let mapped = notice_from_nats(nats);
-        assert_eq!(mapped, reverb);
         assert_eq!(
             mapped,
             Notice {
@@ -915,7 +717,6 @@ mod tests {
     /// The realtime answer that names the stand-in as the NATS server.
     fn nats_realtime(port: u16) -> Value {
         json!({
-            "url": "wss://127.0.0.1:1", "key": "k", "channel": "private-conn-target.7.1",
             "nats_url": format!("wss://127.0.0.1:{port}"),
         })
     }
@@ -937,10 +738,7 @@ mod tests {
             })
             .await;
             let shared = Shared::new(ENV.into(), 1);
-            let gateway = Arc::new(RealtimeGateway {
-                realtime: nats_realtime(stand_in.port),
-                auths: AtomicUsize::new(0),
-            });
+            let gateway = Arc::new(RealtimeGateway::new(nats_realtime(stand_in.port)));
             let task = tokio::spawn(run(
                 shared.clone(),
                 gateway,
@@ -1034,10 +832,7 @@ mod tests {
         })
         .await;
         let shared = Shared::new(ENV.into(), 1);
-        let gateway = Arc::new(RealtimeGateway {
-            realtime: nats_realtime(stand_in.port),
-            auths: AtomicUsize::new(0),
-        });
+        let gateway = Arc::new(RealtimeGateway::new(nats_realtime(stand_in.port)));
         let task = tokio::spawn(run(
             shared.clone(),
             gateway,
@@ -1234,11 +1029,18 @@ mod tests {
         assert_eq!(refused, Some(async_nats::ConnectErrorKind::Tls));
     }
 
-    /// A Gateway whose `/realtime` answers `realtime`, and that counts Reverb's channel
-    /// authorizations.
     struct RealtimeGateway {
-        realtime: Value,
-        auths: AtomicUsize,
+        realtime: Mutex<Value>,
+        discoveries: AtomicUsize,
+    }
+
+    impl RealtimeGateway {
+        fn new(realtime: Value) -> Self {
+            Self {
+                realtime: Mutex::new(realtime),
+                discoveries: AtomicUsize::new(0),
+            }
+        }
     }
 
     fn refused() -> BoxFuture<'static, Result<Value, GatewayError>> {
@@ -1270,16 +1072,9 @@ mod tests {
             refused()
         }
         fn realtime(&self) -> BoxFuture<'static, Result<Value, GatewayError>> {
-            let realtime = self.realtime.clone();
+            let realtime = self.realtime.lock().unwrap().clone();
+            self.discoveries.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(realtime) })
-        }
-        fn broadcasting_auth(
-            &self,
-            _: String,
-            _: String,
-        ) -> BoxFuture<'static, Result<Value, GatewayError>> {
-            self.auths.fetch_add(1, Ordering::SeqCst);
-            refused()
         }
         fn attention(&self, _: Value) -> BoxFuture<'static, Result<Value, GatewayError>> {
             refused()
@@ -1304,18 +1099,6 @@ mod tests {
         (address, accepted)
     }
 
-    /// No roots: every certificate fails, as one outside the lab CA does.
-    fn untrusting_tls() -> Arc<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        )
-    }
-
     struct Run {
         shared: Arc<Shared>,
         gateway: Arc<RealtimeGateway>,
@@ -1332,10 +1115,7 @@ mod tests {
     /// Starts [`run`] against `realtime`, and records every value the link takes.
     fn start(realtime: Value) -> Run {
         let shared = Shared::new(ENV.into(), 1);
-        let gateway = Arc::new(RealtimeGateway {
-            realtime,
-            auths: AtomicUsize::new(0),
-        });
+        let gateway = Arc::new(RealtimeGateway::new(realtime));
         let ups = Arc::new(Mutex::new(Vec::new()));
         let mut changes = shared.wait_change();
         tokio::spawn({
@@ -1349,7 +1129,7 @@ mod tests {
         let task = tokio::spawn(run(
             shared.clone(),
             gateway.clone(),
-            untrusting_tls(),
+            Arc::new(nats_ca()),
             1,
             Arc::from("conn_ms_secret"),
         ));
@@ -1372,10 +1152,12 @@ mod tests {
             "channel": "private-conn-target.7.1",
             "nats_url": format!("ws://127.0.0.1:{}", nats.port()),
         }));
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        until("two discoveries", || {
+            run.gateway.discoveries.load(Ordering::SeqCst) >= 2
+        })
+        .await;
         assert_eq!(nats_hits.load(Ordering::SeqCst), 0);
         assert_eq!(reverb_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(run.gateway.auths.load(Ordering::SeqCst), 0);
         assert!(!link_up(&run.shared));
         assert!(run.ups.lock().unwrap().iter().all(|up| !up));
     }
@@ -1396,27 +1178,31 @@ mod tests {
         })
         .await;
         assert_eq!(reverb_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(run.gateway.auths.load(Ordering::SeqCst), 0);
         assert!(!link_up(&run.shared));
         assert!(run.ups.lock().unwrap().iter().all(|up| !up));
     }
 
-    /// Without `nats_url` the Reverb link runs as before: it connects to the Reverb URL and
-    /// never to NATS.
     #[tokio::test]
-    async fn without_a_nats_url_reverb_carries_the_notices() {
-        let (nats, nats_hits) = listener(b"").await;
-        let (reverb, reverb_hits) = listener(b"").await;
+    async fn missing_nats_url_keeps_the_link_down_until_discovery_returns_one() {
+        let (legacy, legacy_hits) = listener(b"").await;
         let run = start(json!({
-            "url": format!("wss://127.0.0.1:{}", reverb.port()), "key": "k",
-            "channel": "private-conn-target.7.1",
+            "url": format!("wss://{legacy}"), "key": "k", "channel": "private-conn-target.7.1",
         }));
-        until("a Reverb attempt", || {
-            reverb_hits.load(Ordering::SeqCst) >= 1
+        until("discovery retried", || {
+            run.gateway.discoveries.load(Ordering::SeqCst) >= 2
         })
         .await;
-        let _ = nats;
-        assert_eq!(nats_hits.load(Ordering::SeqCst), 0);
         assert!(!link_up(&run.shared));
+
+        let notice =
+            json!({"environment_id": ENV, "generation": 1, "revision": 1, "edge_ids": [11]});
+        let (port, _, _close) = fake_nats(Some(notice)).await;
+        *run.gateway.realtime.lock().unwrap() = nats_realtime(port);
+        until("edge fenced after discovery recovered", || {
+            run.shared.read(|a| a.is_fenced(11))
+        })
+        .await;
+        assert!(link_up(&run.shared));
+        assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
     }
 }

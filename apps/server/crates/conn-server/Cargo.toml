@@ -64,9 +64,7 @@ rustix = { workspace = true, features = ["process", "event", "fs", "net", "syste
 futures-core = "0.3"
 # Parses the Orbit Instance URL the same way the TypeScript server does. Already in the graph.
 url = "2"
-# Managed access (`src/managed/`): the Gateway's target routes over HTTPS with the lab Orbit CA
-# only, and its Reverb notices over a WebSocket. All of these are already in the tree, at these
-# versions, through axum and conn-source-control; no new crate is built.
+# HTTP and WebSocket clients for local servers, device hubs and managed access.
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = "0.1"
@@ -79,8 +77,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
 # Application foundation (`app.sqlite`, migrations, models, encryption, HTTP routing).
 laravel-rust = { version = "0.1.2", default-features = false, features = ["database-sqlite"] }
-# Orbit NATS: when the Gateway's `/realtime` names a `nats_url`, the managed notices come
-# from NATS `TARGET_NOTICES` over WSS instead of Reverb (`managed/notices.rs`).
+# Managed targets read the Gateway's TARGET_NOTICES consumer over NATS WSS.
 orbit-nats.workspace = true
 async-nats.workspace = true
 

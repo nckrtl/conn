@@ -220,6 +220,13 @@ pub(crate) fn record(
 
     // A new run inside a background wake's grace cancels its completion.
     if previous["latestRunId"] != next["latestRunId"] {
+        #[cfg(test)]
+        if take_busy_fault(thread_id) {
+            return Err(err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("injected attention::record commit busy".into()),
+            )));
+        }
         conn.execute(
             "DELETE FROM attention_outbox WHERE thread_id = ?1 AND kind = 'turn_finished'
              AND type = 'attention' AND attempts = 0 AND next_attempt_ms > ?2",
@@ -281,8 +288,29 @@ fn cleared(request_id: Option<&str>) -> Planned {
     }
 }
 
+#[cfg(test)]
+static ATTENTION_BUSY_FAULT_THREADS: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Test hook: inject a single SQLite `BUSY` error during [`record`] for `thread_id`.
+#[cfg(test)]
+pub(crate) fn inject_busy_once(thread_id: &str) {
+    crate::lock(&ATTENTION_BUSY_FAULT_THREADS).push(thread_id.to_owned());
+}
+
+#[cfg(test)]
+fn take_busy_fault(thread_id: &str) -> bool {
+    let mut pending = crate::lock(&ATTENTION_BUSY_FAULT_THREADS);
+    if let Some(pos) = pending.iter().position(|id| id == thread_id) {
+        pending.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 fn err(e: rusqlite::Error) -> String {
-    format!("store: {e}")
+    crate::store::err(e)
 }
 
 /// Whether a request is still waiting: a pending runtime request or a waiting secret.

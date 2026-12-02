@@ -417,7 +417,7 @@ impl Inner {
         let updated = conn_support::time::iso_from_ms(self.clock.now_millis());
         self.db(move |s| {
             let tx = s.tx()?;
-            let count: i64 = tx.conn().query_row("SELECT COUNT(*) FROM mcp_app_model_context WHERE thread_id=?1 AND item_id<>?2",params![conversation,item_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            let count: i64 = tx.conn().query_row("SELECT COUNT(*) FROM mcp_app_model_context WHERE thread_id=?1 AND item_id<>?2",params![conversation,item_id],|r|r.get(0)).map_err(crate::store::err)?;
             if !text.trim().is_empty() && count >= 256 {return Err("Too many App context entries.".into());}
             let result = if text.trim().is_empty() {
                 tx.conn().execute("DELETE FROM mcp_app_model_context WHERE thread_id=?1 AND item_id=?2", params![conversation,item_id])
@@ -425,7 +425,7 @@ impl Inner {
                 tx.conn().execute("INSERT INTO mcp_app_model_context(thread_id,item_id,server,tool,text,updated_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET text=excluded.text,updated_at=excluded.updated_at",
                     params![conversation,item_id,app.get("server").and_then(Value::as_str),app.get("tool").and_then(Value::as_str),text,updated])
             };
-            result.map_err(|e|e.to_string())?;
+            result.map_err(crate::store::err)?;
             tx.commit(None)?;
             Ok(())
         }).await.map_err(|_: String| fail(source,"request-failed"))?;

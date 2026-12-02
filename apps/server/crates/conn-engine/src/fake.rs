@@ -107,6 +107,8 @@ pub struct FakeProvider {
     /// Stop and rollback take this long after their work, as a slow provider.
     control_delay: std::time::Duration,
     steering: Arc<AtomicBool>,
+    /// Number of times `steer_turn` was invoked on any session of this provider.
+    pub steer_calls: Arc<AtomicUsize>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
     background_wait: bool,
     close_delay: std::time::Duration,
@@ -201,6 +203,7 @@ impl FakeProvider {
             fail_fork: false,
             control_delay: std::time::Duration::ZERO,
             steering: Arc::new(AtomicBool::new(true)),
+            steer_calls: Arc::new(AtomicUsize::new(0)),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
             close_interrupts: false,
@@ -384,6 +387,8 @@ struct FakeSession {
     events: Mutex<Option<mpsc::Sender<ProviderEvent>>>,
     turn: Arc<Mutex<Option<Turn>>>,
     steering: Arc<AtomicBool>,
+    /// Number of times `steer_turn` was invoked on any session of this provider.
+    pub steer_calls: Arc<AtomicUsize>,
     background: Arc<AtomicBool>,
     background_wait: bool,
     /// The background roster of the `background-task` script: task id and whether it is
@@ -552,6 +557,7 @@ impl Provider for FakeProvider {
                     events: Mutex::new(Some(tx)),
                     turn: Arc::new(Mutex::new(None)),
                     steering: self.steering.clone(),
+                    steer_calls: self.steer_calls.clone(),
                     background: Arc::new(AtomicBool::new(false)),
                     background_wait: self.background_wait,
                     roster: Arc::default(),
@@ -1380,6 +1386,7 @@ impl Session for FakeSession {
 
     fn steer_turn(&self, input: SteerInput) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move {
+            self.steer_calls.fetch_add(1, Ordering::SeqCst);
             #[cfg(test)]
             let held = crate::lock(&self.steer_receipt).take();
             #[cfg(test)]

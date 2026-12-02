@@ -3084,6 +3084,35 @@ impl Inner {
         }
     }
 
+    /// Whether a steer retry loop may continue retrying after a transient SQLite lock: stops
+    /// when shutdown has begun or the engine no longer owns the store.
+    async fn can_retry_steer(&self) -> bool {
+        !self.shutting_down.load(Ordering::Acquire) && self.still_owns().await
+    }
+
+    /// Whether a steer attempt may proceed to `steer_turn` or fallback dispatch: allows steers
+    /// admitted during `begin_shutdown()` drain while sessions are open, but stops once
+    /// `shutdown()` enters or the engine no longer owns the store.
+    async fn can_deliver_steer(&self) -> bool {
+        !self.shutdown_entered.load(Ordering::Acquire) && self.still_owns().await
+    }
+
+    /// Waits for `settle_backoff(failures)`, waking immediately on shutdown/drop, and verifies
+    /// [`Self::can_retry_steer`] both before sleeping and after waking.
+    async fn wait_steer_retry(&self, failures: u32) -> bool {
+        let shutdown_notified = self.shutdown_wake.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        if !self.can_retry_steer().await {
+            return false;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(crate::effect_worker::settle_backoff(failures)) => {}
+            () = &mut shutdown_notified => {}
+        }
+        self.can_retry_steer().await
+    }
+
     /// Delivers a steer to the running provider turn. When the provider declines or the turn
     /// already ended, the message goes to the queue instead (`EffectWorker.ts` follow-up).
     pub(crate) async fn steer(
@@ -3145,9 +3174,9 @@ impl Inner {
             match state {
                 Ok(state) => break state,
                 Err((e, true)) => {
-                    if !self.still_owns().await {
+                    if !self.can_retry_steer().await {
                         return Err(format!(
-                            "store ownership lost while reading steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                            "steer aborted during shutdown or ownership loss while reading message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
                         ));
                     }
                     #[cfg(test)]
@@ -3158,7 +3187,11 @@ impl Inner {
                     eprintln!(
                         "conn-engine: transient store lock reading steer message, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
                     );
-                    tokio::time::sleep(crate::effect_worker::settle_backoff(read_failures)).await;
+                    if !self.wait_steer_retry(read_failures).await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss after read backoff (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}): {e}"
+                        ));
+                    }
                 }
                 Err((e, false)) => {
                     let detail = format!(
@@ -3193,6 +3226,11 @@ impl Inner {
             eprintln!("conn-engine: {detail}");
             return Err(detail);
         };
+        if !self.can_deliver_steer().await {
+            return Err(format!(
+                "steer aborted during shutdown or ownership loss before steer_turn (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command})"
+            ));
+        }
         let live = self.live_thread(&thread_id);
         let target = live.as_ref().and_then(|live| {
             let state = lock(&live.state);
@@ -3280,12 +3318,17 @@ impl Inner {
         }
         let mut dispatch_failures = 0u32;
         loop {
+            if !self.can_deliver_steer().await {
+                return Err(format!(
+                    "steer aborted during shutdown or ownership loss before fallback dispatch (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id})"
+                ));
+            }
             match self.dispatch_value(command.clone()).await {
                 Ok(_) => return Ok(()),
                 Err(crate::engine::DispatchError::StoreBusy(e)) => {
-                    if !self.still_owns().await {
+                    if !self.can_retry_steer().await {
                         return Err(format!(
-                            "store ownership lost while queuing declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                            "steer aborted during shutdown or ownership loss while queuing declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
                         ));
                     }
                     #[cfg(test)]
@@ -3296,8 +3339,11 @@ impl Inner {
                     eprintln!(
                         "conn-engine: transient store lock queuing declined steer, retrying (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
                     );
-                    tokio::time::sleep(crate::effect_worker::settle_backoff(dispatch_failures))
-                        .await;
+                    if !self.wait_steer_retry(dispatch_failures).await {
+                        return Err(format!(
+                            "steer aborted during shutdown or ownership loss after fallback backoff (thread_id={thread_id}, run_id={run_id}, message_id={message_id}, attempt_id={attempt_id}, command_id={origin_command}, fallback_command_id={fallback_command_id}): {e}"
+                        ));
+                    }
                 }
                 Err(e) => {
                     let detail = format!(

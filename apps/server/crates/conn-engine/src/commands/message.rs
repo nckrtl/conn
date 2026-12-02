@@ -332,10 +332,13 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         return reject("Delegated completion delivery must be a server-created queued message.");
     }
     let thread = live_thread(tx, &c.thread_id)?;
-    // `sendToThread`'s archive guard for a schedule's or an agent's send, checked again in the
-    // write that admits the message: an archive that landed after the caller read the thread
-    // still keeps it out. T3 checks only before dispatch; this closes that window.
-    if (c.scheduled_task_id.is_some() || (c.created_by == "agent" && c.creation_source == "mcp"))
+    // `sendToThread`'s archive guard for a schedule's, an agent's, or a declined steer's send,
+    // checked again in the write that admits the message: an archive that landed after the
+    // caller read the thread still keeps it out. T3 checks only before dispatch; this closes
+    // that window.
+    if (c.scheduled_task_id.is_some()
+        || (c.created_by == "agent" && c.creation_source == "mcp")
+        || c.steer_follow_up_of_run_id.is_some())
         && let Some(refusal) = crate::send_refusal(&thread)
     {
         return Err(CommandError::ThreadArchived(refusal));

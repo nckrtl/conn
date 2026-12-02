@@ -2405,6 +2405,12 @@ mod web_bridge {
         };
         let before = bridge.dispatch(probe(), &all()).await.error.unwrap();
         assert!(before.contains("assign"), "{before}");
+        assert_eq!(
+            saved
+                .agent_call_server(&scoped, Some("Existing server"))
+                .unwrap_err(),
+            before
+        );
         assert!(!before.contains("Existing server"));
         McpServerStore::transact_file(&path, &scoped, |store, key| {
             store.assign_legacy_project(env, raw, key)

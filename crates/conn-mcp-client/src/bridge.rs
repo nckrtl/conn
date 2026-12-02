@@ -1036,20 +1036,16 @@ impl McpBridge {
         server_id: Option<&str>,
     ) -> Result<&'a McpServerDraft, String> {
         let project = store.project(project_key);
-        if project.is_none_or(|project| project.servers.is_empty())
-            && let Some((environment, raw_key)) = project_key.split_once(':')
+        if let Some(hint) = store.legacy_assignment_hint(project_key)
             && self.editor.with_owner(project_key, |owner, _| {
-                owner.is_some_and(|owner| {
+                project_key.split_once(':').is_some_and(|(env, _)| {
                     owner
-                        .strip_prefix(environment)
-                        .is_some_and(|suffix| suffix.starts_with(':'))
+                        .and_then(|owner| owner.split_once(':'))
+                        .is_some_and(|(bound_env, _)| bound_env == env)
                 })
             })
-            && store
-                .unclaimed_legacy_project(environment, raw_key, project_key)
-                .is_some()
         {
-            return Err("Open MCP Client in this thread and use the legacy saved servers banner to assign the servers to this environment. Then retry.".into());
+            return Err(hint.into());
         }
         if let Some(server_id) = server_id.filter(|id| !id.trim().is_empty()) {
             return find(store, project_key, server_id.trim());

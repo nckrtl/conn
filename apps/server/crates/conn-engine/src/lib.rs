@@ -344,7 +344,7 @@ pub struct AgentSession {
     pub thread_id: String,
     pub project_id: Option<String>,
     pub provider_instance_id: String,
-    /// The thread is a delegated child (`lineage.relationshipToParent: subagent`).
+    /// The thread is a local subagent or was delegated from another thread.
     pub subagent: bool,
 }
 

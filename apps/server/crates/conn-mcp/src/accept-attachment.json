@@ -1,0 +1,1 @@
+{"name":"conn_thread_accept_attachment","inputSchema":{"type":"object","properties":{"threadId":{"type":"string","minLength":1}},"required":["threadId"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"thread":{"type":"object","properties":{"threadId":{"type":"string","minLength":1}},"required":["threadId"]}},"required":["thread"]}}

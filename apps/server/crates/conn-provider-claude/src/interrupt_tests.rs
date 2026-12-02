@@ -28,6 +28,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   switch (cmd.t) {
     case "open":
       sessions.set(cmd.sessionId, { driver: cmd.driver, instanceId: cmd.instanceId, sessionId: cmd.sessionId });
+      if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS"))
+        log(`device prompt; child context=${cmd.subagentStartContext ?? "absent"}`);
       log(`open resume=${cmd.options.resume ?? "-"}`);
       break;
     case "input":
@@ -204,6 +206,46 @@ async fn running_turn_id(events: &mut mpsc::Receiver<conn_provider::ProviderEven
         .as_str()
         .unwrap()
         .to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
+    if !node_available() {
+        return;
+    }
+    let scratch = Scratch::new("main-device-prompt");
+    let (helper, log) = fake_host(&scratch.0, true);
+    let (tx, _events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let session = ClaudeSession::open(
+        "provider-session-device".into(),
+        "claudeAgent",
+        ClaudeConfig {
+            device_instructions: Some("DEVICE_TEST_INSTRUCTIONS".into()),
+            ..no_home_config()
+        },
+        helper,
+        tx,
+        vec![conn_provider::McpServer {
+            device_tools: true,
+            name: "conn".into(),
+            url: "http://127.0.0.1:9/mcp".into(),
+            headers: vec![],
+        }],
+        Default::default(),
+    );
+    let cwd = scratch.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(1, &thread, "one", "full-access", &cwd))
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .any(|line| line == "device prompt; child context=absent")
+    );
+    session.close().await;
 }
 
 #[tokio::test(flavor = "current_thread")]

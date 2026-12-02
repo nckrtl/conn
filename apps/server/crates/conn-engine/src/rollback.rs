@@ -911,17 +911,10 @@ impl Inner {
         let session_id = context.provider_thread["providerSessionId"]
             .as_str()
             .unwrap_or_default();
-        self.open_live(
-            thread_id,
-            instance,
-            session_id,
-            &selection,
-            &policy,
-            &context.thread,
-        )
-        .await
-        .map_err(RollbackFailure::Failed)?
-        .ok_or_else(|| RollbackFailure::Failed("the server is stopping".into()))
+        self.open_live(thread_id, instance, session_id, &selection, &policy)
+            .await
+            .map_err(RollbackFailure::Failed)?
+            .ok_or_else(|| RollbackFailure::Failed("the server is stopping".into()))
     }
 }
 

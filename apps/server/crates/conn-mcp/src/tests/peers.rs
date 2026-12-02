@@ -105,7 +105,9 @@ impl Peers for StandIn {
         crate::lock(&self.calls).push(call.clone());
         Box::pin(async move {
             match call.tool.as_str() {
-                "conn_thread_read" => Ok(read.unwrap_or_else(|| remote_read("first"))),
+                "conn_thread_read" | "conn_thread_accept_attachment" => {
+                    Ok(read.unwrap_or_else(|| remote_read("first")))
+                }
                 "conn_thread_wait" if read.is_some() => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -424,6 +426,232 @@ async fn a_peer_links_work_stays_within_its_link() {
         json!({"threadId": own, "message": "x", "mode": "queue"}),
     )
     .await;
+}
+
+/// Use the credentials the engine actually handed each provider session on this server.
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full(
+        "peers-desktop-access",
+        Some(host.clone()),
+        fake,
+        Some(Arc::new(StandIn {
+            enabled: true,
+            ..Default::default()
+        })),
+    );
+    host.0.set(f.service.clone()).ok().unwrap();
+    let provider_caller = |id: &str| {
+        let servers = crate::lock(&servers);
+        let auth = &servers[0].headers[0].1;
+        let caller = f
+            .service
+            .resolve_thread_token(auth.strip_prefix("Bearer ").unwrap())
+            .unwrap();
+        assert_eq!(caller.thread_id, id);
+        Caller::Thread(caller)
+    };
+    let mut link = Client::open(&f.service, linked("full-access")).await;
+    let main_id = launch_as_swamp(&mut link, "Main", "hang", "full-access", "default").await;
+    until_provider_turn(&f, &main_id).await;
+    let mut main = Client::open(&f.service, provider_caller(&main_id)).await;
+    let desktop_tools = [
+        "panel_open",
+        "panel_list_tools",
+        "panel_call_tool",
+        "panel_set_route",
+        "preview_run",
+        "preview_act",
+        "conn_preview_list",
+        "conn_preview_close",
+        "files_selection",
+        "files_reveal",
+        "files_definition",
+        "database_query",
+        "mcp_connect",
+        "mcp_call",
+        "device_list",
+        "device_open",
+        "device_screenshot",
+        "device_close",
+        "html_render",
+        "request_secret",
+        "request_credentials",
+        "fill_credential",
+    ];
+    let listed = main.request("tools/list", json!({})).await;
+    for name in desktop_tools {
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name),
+            "{name}"
+        );
+    }
+    let broker = f.panels.as_ref().unwrap();
+    let mut desktop = broker.subscribe().unwrap();
+    let (result, ()) = tokio::join!(main.ok("panel_open", json!({"panel":"files"})), async {
+        let request = desktop.recv().await.unwrap();
+        assert_eq!(request.thread_id, main_id);
+        broker.respond(
+            from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"Mac"}))
+                .unwrap(),
+        );
+    });
+    assert_eq!(result["shownOn"], "Mac");
+
+    let local = main.ok("delegate_task", json!({"task":"hang"})).await;
+    let local_id = local["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, local_id).await;
+    let local = provider_caller(local_id);
+    let remote = link.ok("conn_thread_launch", json!({
+        "projectId":project_id(), "title":"From peer", "message":"hang",
+        "delegatedFrom":{"environmentId":"env-peer", "threadId":"parent-there", "title":"Parent"},
+        "modelSelection":{"instanceId":"claudeAgent","model":"claude-haiku-5-5"},
+    })).await;
+    let remote_id = remote["threadId"].as_str().unwrap();
+    until_provider_turn(&f, remote_id).await;
+
+    for caller in [local, provider_caller(remote_id)] {
+        let mut child = Client::open(&f.service, caller).await;
+        let listed = child.request("tools/list", json!({})).await;
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for name in desktop_tools {
+            assert!(!tools.iter().any(|t| t["name"] == name), "{name}");
+            let (_, message) = rpc_error(&mut child, name, json!({})).await;
+            assert_eq!(
+                message,
+                "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
+                "{name}"
+            );
+        }
+        for name in ["preview_click", "panel_bogus"] {
+            let (code, message) = rpc_error(&mut child, name, json!({})).await;
+            assert_eq!(code, -32602, "{name}");
+            assert_eq!(message, format!("Tool '{name}' not found"), "{name}");
+        }
+        let search = child
+            .ok("tool_search", json!({"query":"device_screenshot"}))
+            .await;
+        assert_eq!(search["tools"], json!([]));
+        assert!(tools.iter().any(|t| t["name"] == "conn_environment_read"));
+        // html_preview captures with server-side headless Chrome; html_render displays in Conn.
+        assert!(tools.iter().any(|t| t["name"] == "html_preview"));
+        assert!(tools.iter().any(|t| t["name"] == "save_test_login"));
+        child.ok("conn_environment_read", json!({})).await;
+    }
+    assert!(desktop.try_recv().is_err());
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn attach_subagent_on_target_restricts_the_live_token_and_future_runs() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full("attach-live-token", Some(host.clone()), fake, None);
+    host.0.set(f.service.clone()).ok().unwrap();
+    let mut owner = Client::open(&f.service, client(true)).await;
+    let id = launch_as_swamp(&mut owner, "Running", "hang", "full-access", "default").await;
+    until_provider_turn(&f, &id).await;
+    let bearer = || {
+        crate::lock(&servers)[0].headers[0]
+            .1
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_owned()
+    };
+    let original = bearer();
+    assert!(crate::lock(&servers)[0].device_tools);
+    assert!(f.service.resolve_thread_token(&original).unwrap().device);
+    let resolve = |token: &str| Caller::Thread(f.service.resolve_thread_token(token).unwrap());
+    let mut agent = Client::open(&f.service, resolve(&original)).await;
+    let listed = agent.request("tools/list", json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "device_open")
+    );
+
+    let accept = "conn_thread_accept_attachment";
+    let args = json!({"threadId":format!("thread_{id}")});
+    not_offered(&mut agent, accept, args.clone()).await;
+    let peer = |access, parent: &str| {
+        let Caller::Client(mut c) = linked(access) else {
+            unreachable!()
+        };
+        c.sender_thread = Some(PeerSender {
+            environment_id: "env-peer".into(),
+            thread_id: parent.into(),
+            title: "Parent".into(),
+        });
+        Caller::Client(c)
+    };
+    let mut reader = Client::open(&f.service, peer("read-only", "parent")).await;
+    assert_eq!(
+        reader.failure(accept, args.clone()).await.0,
+        "capability_denied"
+    );
+    let mut parent = Client::open(&f.service, peer("full-access", "parent")).await;
+    for _ in 0..2 {
+        assert_eq!(
+            parent.ok(accept, args.clone()).await["thread"]["threadId"],
+            id
+        );
+    }
+    let mut other = Client::open(&f.service, peer("full-access", "other")).await;
+    assert_eq!(
+        other.failure(accept, args).await.1,
+        "The thread already has a different parent."
+    );
+    let projection = f
+        .service
+        .config
+        .engine
+        .get_thread_projection(id.as_str().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        projection["thread"]["delegatedFrom"],
+        json!({"environmentId":"env-peer", "threadId":"parent", "title":"Parent"})
+    );
+    assert_eq!(projection["runs"].as_array().unwrap().len(), 1);
+    // The HTTP route resolves the same bearer on each request in this MCP session.
+    agent.caller = resolve(&original);
+    assert!(matches!(&agent.caller, Caller::Thread(c) if c.subagent && !c.device));
+    let denied = "Only main threads can use the Conn Desktop. Ask your parent agent to do this.";
+    assert_eq!(
+        rpc_error(&mut agent, "device_open", json!({})).await.1,
+        denied
+    );
+    agent.ok("conn_environment_read", json!({})).await;
+
+    owner
+        .ok("conn_thread_interrupt", json!({"threadId":id}))
+        .await;
+    owner
+        .ok("conn_thread_wait", json!({"threadId":id,"timeoutMs":5000}))
+        .await;
+    owner
+        .ok("conn_thread_send", json!({"threadId":id,"message":"hang"}))
+        .await;
+    until_provider_turn(&f, &id).await;
+    let next = bearer();
+    assert!(!crate::lock(&servers)[0].device_tools);
+    assert!(next != original, "the next run opens a child session");
+    let mut next = Client::open(&f.service, resolve(&next)).await;
+    assert_eq!(
+        rpc_error(&mut next, "device_open", json!({})).await.1,
+        denied
+    );
+    f.service.config.engine.shutdown().await;
 }
 
 /// Only a remote `delegate_task` names a parent there: a launch an agent forwards loses the
@@ -1111,8 +1339,16 @@ async fn attach_subagent_registers_existing_remote_thread_and_is_idempotent() {
     {
         let calls = crate::lock(&peers.calls);
         assert!(
-            calls.iter().any(|call| call.tool == "conn_thread_read"),
-            "verifies the remote thread via conn_thread_read"
+            calls
+                .iter()
+                .filter(|call| call.tool == "conn_thread_accept_attachment"
+                    && call
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| sender.thread_id == parent))
+                .count()
+                == 3,
+            "each attach confirms the parent on the remote server, including retries"
         );
         assert!(
             !calls.iter().any(|call| call.tool == "conn_thread_launch"),
@@ -1307,7 +1543,6 @@ async fn attach_subagent_completion_wakes_parent_and_send_records_a_follow_up() 
 async fn attach_subagent_idle_reattachment_has_a_fresh_key_and_metadata_fallbacks() {
     let mut read = remote_read("first");
     read["thread"]["activeRunId"] = Value::Null;
-    read["thread"]["threadId"] = Value::Null;
     read["thread"]["title"] = json!(" ");
     read["thread"]["providerInstanceId"] = json!("");
     read["thread"]["model"] = Value::Null;

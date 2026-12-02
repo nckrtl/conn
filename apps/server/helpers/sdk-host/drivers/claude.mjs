@@ -443,26 +443,12 @@ export function createDriver(host) {
         session.request("elicitation", callbackOptions?.requestId, request, callbackOptions?.signal);
       options.onUserDialog = (request, callbackOptions) =>
         session.request("userDialog", callbackOptions?.requestId, request, callbackOptions?.signal);
-      // T3's `hooks`: SubagentStart first, then Stop, so the CLI numbers their callbacks alike.
-      const hooks = {};
-      if (typeof command.subagentStartContext === "string") {
-        const additionalContext = command.subagentStartContext;
-        hooks.SubagentStart = [
-          {
-            hooks: [
-              () =>
-                Promise.resolve({
-                  hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext },
-                }),
-            ],
-          },
-        ];
-      }
       // T3's `onStop` answers `{continue: false}` only while a Claude goal is active and a
       // delegated task will wake the thread. The Conn Server tracks no Claude goals, so it gives
       // T3's answer for a thread without an active goal.
-      if (command.stopHook === true) hooks.Stop = [{ hooks: [(_input, _tool, options) => session.request("stopHook", undefined, {}, options?.signal)] }];
-      if (Object.keys(hooks).length > 0) options.hooks = hooks;
+      if (command.stopHook === true) {
+        options.hooks = { Stop: [{ hooks: [(_input, _tool, options) => session.request("stopHook", undefined, {}, options?.signal)] }] };
+      }
       if (command.wrap !== false) options.spawnClaudeCodeProcess = makeSpawner(state, describeError);
 
       let q;

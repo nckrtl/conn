@@ -280,10 +280,11 @@ impl Host {
                 &self.environment.settings.raw(),
                 session.project_id.as_deref(),
             ),
-            device: conn_devices::agent_device_access(
-                &self.environment.settings.raw(),
-                session.project_id.as_deref(),
-            ),
+            device: !session.subagent
+                && conn_devices::agent_device_access(
+                    &self.environment.settings.raw(),
+                    session.project_id.as_deref(),
+                ),
             thread_id: session.thread_id,
             provider_instance_id: session.provider_instance_id,
             subagent: session.subagent,
@@ -1758,6 +1759,64 @@ mod tests {
             !disabled.preview,
             "existing credential does not gain a grant"
         );
+        engine.shutdown().await;
+        drop(host);
+        drop(service);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subagent_tools_disable_devices_without_disabling_preview_credentials() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-subagent-tools-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = cleanup_host(&dir);
+        host.environment
+            .settings
+            .update(
+                json!({"enableDeviceSupport":true,"enableAgentDeviceAccess":true,"enableAgentBrowserAccess":true}),
+                None,
+            )
+            .unwrap();
+        let engine = Arc::new(
+            conn_engine::SqliteEngine::open(conn_engine::EngineConfig::new(
+                dir.join("engine.sqlite"),
+            ))
+            .unwrap(),
+        );
+        let service = mcp::service(
+            &Deps {
+                environment: Some(host.environment.clone()),
+                engine: Some(engine.clone()),
+                ..Deps::default()
+            },
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .unwrap();
+        host.attach(EngineHooks {
+            mcp: Some(service.clone()),
+            ..EngineHooks::default()
+        })
+        .unwrap();
+
+        for subagent in [false, true] {
+            let tools = host
+                .agent_tools(AgentSession {
+                    thread_id: "thread".into(),
+                    project_id: None,
+                    provider_instance_id: "claudeAgent".into(),
+                    subagent,
+                })
+                .unwrap();
+            let server = &tools.servers[0];
+            assert_eq!(server.device_tools, !subagent, "subagent={subagent}");
+            let caller = service
+                .resolve_thread_token(server.headers[0].1.strip_prefix("Bearer ").unwrap())
+                .unwrap();
+            assert_eq!(caller.device, !subagent, "subagent={subagent}");
+            assert!(caller.preview, "save_test_login still needs preview access");
+        }
+
         engine.shutdown().await;
         drop(host);
         drop(service);

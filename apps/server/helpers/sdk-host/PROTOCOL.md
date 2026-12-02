@@ -14,7 +14,7 @@ host's `request` (a callback the SDK made) gets a `response`.
 
 | `t`        | Fields                                                             | Meaning                                                                                                     |
 | ---------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `open`     | `driver`, `instanceId`, `sessionId`, `options`, driver extras      | Opens a session. `claude`: `query({prompt, options})` in streaming-input mode; `options` is the whole SDK option object as JSON. Extras: `subagentStartContext`, `wrap`. |
+| `open`     | `driver`, `instanceId`, `sessionId`, `options`, driver extras      | Opens a session. `claude`: `query({prompt, options})` in streaming-input mode; `options` is the whole SDK option object as JSON. Extras: `stopHook`, `wrap`. |
 | `input`    | `sessionId`, `id`, `message`                                       | Pushes input into the open session (`claude`: an `SDKUserMessage`, a prompt or a steer with `priority`). Bounded queue (64); a `reply` acknowledges it. |
 | `call`     | `sessionId`, `id`, `method`, `args`                                | A session method. `claude`: `interrupt`, `setModel`, `setPermissionMode`, `applyFlagSettings`, `setMcpServers`, `reconnectMcpServer`, `stopTask`, `backgroundTasks`, `initializationResult`, `mcpServerStatus`. |
 | `response` | `sessionId`, `id`, `value` or `error`                              | Answers a host `request`.                                                                                   |
@@ -49,7 +49,6 @@ Write `drivers/<name>.mjs` exporting `createDriver({describeError})`, which retu
 ## What the `claude` driver adds to `options`
 
 - `canUseTool`, `onElicitation`, `onUserDialog`: forwarded to the server as `request`.
-- `hooks.SubagentStart` returning `subagentStartContext`, when given (T3's device-tool text).
 - `hooks.Stop` answering `{}`, when `stopHook` is `true` (T3's `onStop` for a thread without an
   active Claude goal; the Conn Server tracks no goals).
 

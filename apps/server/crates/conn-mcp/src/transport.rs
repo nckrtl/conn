@@ -254,11 +254,19 @@ async fn call(
     };
     let renamed = legacy_tool_name(name);
     let name = renamed.as_deref().unwrap_or(name);
-    let found = catalog::tool(name)
-        .filter(|_| catalog::offered_to(name, caller, service.links_enabled(), forge));
-    let Some((tool, order)) = found else {
+    let Some((tool, order)) = catalog::tool(name) else {
         return invalid(&format!("Tool '{name}' not found"));
     };
+    if !catalog::offered_to(name, caller, service.links_enabled(), forge) {
+        if matches!(caller, Caller::Thread(thread) if thread.subagent)
+            && catalog::desktop_tool(name)
+        {
+            return invalid(
+                "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
+            );
+        }
+        return invalid(&format!("Tool '{name}' not found"));
+    }
     let capture = ResultCapture::start(service, caller, name, &arguments);
     if let Err(problem) =
         catalog::check_arguments(name, &tool["inputSchema"], &order, &mut arguments)

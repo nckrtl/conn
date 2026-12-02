@@ -30,9 +30,14 @@ use crate::lock;
 use crate::store::{Draft, Instance};
 use crate::streaming::AssistantStreaming;
 
+fn is_subagent(thread: &Value) -> bool {
+    thread["lineage"]["relationshipToParent"] == "subagent" || thread["delegatedFrom"].is_object()
+}
+
 /// A thread whose provider session is open.
 pub(crate) struct LiveThread {
     session: Arc<dyn Session>,
+    subagent: bool,
     /// Grok fixes the approval mode at process launch.
     grok_launch_mode: Option<conn_contract::RuntimeMode>,
     native_resume: bool,
@@ -654,9 +659,16 @@ impl Inner {
         session_id: &str,
         model_selection: &conn_contract::ModelSelection,
         runtime_policy: &RuntimePolicy,
-        thread: &Value,
     ) -> Result<Option<Arc<LiveThread>>, String> {
-        let subagent = thread["lineage"]["relationshipToParent"] == "subagent";
+        // Serialize the credential grant with attachment. A run may have loaded its context
+        // before the peer attached this thread.
+        let grant = self.lock_thread(thread_id).await;
+        let id = thread_id.to_owned();
+        let thread = self
+            .read(move |store| store.thread_record(&id))
+            .await?
+            .ok_or_else(|| format!("Thread {thread_id} does not exist."))?;
+        let subagent = is_subagent(&thread);
         // Only a run that names no instance may go to the one configured provider.
         let provider = self.providers.resolve(instance).ok_or_else(|| {
             format!("No provider instance `{instance}` is configured on this server.")
@@ -685,6 +697,7 @@ impl Inner {
             }
             host.agent_tools(session)
         });
+        drop(grant);
         let opened = match provider
             .open_session(OpenSessionInput {
                 thread_id: thread_id.into(),
@@ -757,6 +770,7 @@ impl Inner {
         } else {
             let live = Arc::new(LiveThread {
                 session,
+                subagent,
                 grok_launch_mode: (provider.driver() == "grok")
                     .then_some(runtime_policy.runtime_mode),
                 native_resume: provider_session["capabilities"]["turns"]["supportsNativeResume"]
@@ -1109,10 +1123,12 @@ impl Inner {
                         .into(),
                 );
             }
-            if context.fresh && live.has_background_work() {
+            let newly_attached = !live.subagent && is_subagent(&context.thread);
+            if (context.fresh || newly_attached) && live.has_background_work() {
                 lock(&self.live).remove(thread_id);
                 lock(&self.detached).push((thread_id.to_owned(), live));
-            } else if changed_policy
+            } else if newly_attached
+                || changed_policy
                 || live.instance != instance
                 || context.fresh
                 || context.leaves_side_conversation
@@ -1132,7 +1148,6 @@ impl Inner {
                         &format!("provider-session:{thread_id}:{run_id}"),
                         &model_selection,
                         &runtime_policy,
-                        &context.thread,
                     )
                     .await?
                 {
@@ -1215,7 +1230,6 @@ impl Inner {
                                     &format!("provider-session:{thread_id}:{run_id}:recover"),
                                     &model_selection,
                                     &runtime_policy,
-                                    &context.thread,
                                 )
                                 .await?
                             {
@@ -1876,7 +1890,6 @@ impl Inner {
                 &format!("provider-session:{thread_id}:{run_id}:recover"),
                 &original_input.model_selection,
                 &original_input.runtime_policy,
-                &context.thread,
             )
             .await?
         {

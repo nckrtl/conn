@@ -147,6 +147,20 @@ impl WebBridge {
     /// Binds an ephemeral loopback port with explicit static add-on roots and capabilities,
     /// spawning the accept loop on [`crate::live::RT`].
     pub(crate) fn start_with_config(config: WebBridgeConfig) -> io::Result<Self> {
+        #[cfg(feature = "panel-mcp")]
+        let path = conn_panel_mcp::store_path();
+        #[cfg(not(feature = "panel-mcp"))]
+        let path = None;
+        Self::start_with_mcp_store(config, path)
+    }
+
+    /// Uses an explicit saved-server file so desktop integration tests need no global HOME.
+    pub(super) fn start_with_mcp_store(
+        config: WebBridgeConfig,
+        mcp_store: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        #[cfg(not(feature = "panel-mcp"))]
+        let _ = mcp_store;
         let token = random_token_hex()?;
         let std_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = std_listener.local_addr()?.port();
@@ -158,7 +172,7 @@ impl WebBridge {
             TcpListener::from_std(std_listener)?
         };
         #[cfg(feature = "panel-mcp")]
-        let mcp = start_mcp_bridge(&config.capabilities);
+        let mcp = start_mcp_bridge(&config.capabilities, mcp_store);
         #[cfg(feature = "panel-mcp")]
         let mcp_for_drop = mcp.clone();
         #[cfg(feature = "panel-api")]
@@ -232,45 +246,22 @@ impl WebBridge {
             mcp.clear_config_context();
             return;
         };
-        let raw_project = context
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let qualified_project: Option<String> = if confirmed_general {
-            // Confirmed General (primary or linked) maps to app-wide `default`, even when the
-            // shell carries a nonempty scratch project ID.
-            None
-        } else {
-            match (linked, raw_project) {
-                // Unresolved selected thread (before shell lookup confirms its project).
-                (_, None) => {
-                    mcp.clear_config_context();
-                    return;
-                }
-                // Linked project: accept already-qualified `<env>:<id>` or qualify a raw project ID.
-                (true, Some(key)) => {
-                    if key
-                        .strip_prefix(env)
-                        .is_some_and(|rest| rest.starts_with(':'))
-                    {
-                        Some(key.to_owned())
-                    } else {
-                        Some(format!("{env}:{key}"))
-                    }
-                }
-                // Primary owned project.
-                (false, Some(key)) => Some(key.to_owned()),
-            }
-        };
-        // Only a primary owned project gets a local workspace import root; confirmed General and
-        // linked threads never bind one.
-        let root = context
-            .workspace_root
-            .as_deref()
-            .filter(|_| !linked && qualified_project.is_some())
-            .map(Path::new);
-        mcp.set_config_context(&context.owner_key, qualified_project.as_deref(), root);
+        let scope = super::mcp_scope::resolve(
+            context.project_id.as_deref(),
+            context.workspace_root.as_deref(),
+            linked,
+            Some(env),
+            confirmed_general,
+        );
+        if !confirmed_general && scope.project_id.is_none() {
+            mcp.clear_config_context();
+            return;
+        }
+        mcp.set_config_context(
+            &context.owner_key,
+            scope.project_id.as_deref(),
+            scope.workspace_root.as_deref().map(Path::new),
+        );
     }
 
     #[cfg(feature = "panel-mcp")]
@@ -325,7 +316,10 @@ impl Drop for WebBridge {
 /// A host for the panel's MCP actions when it declares any `mcp.*` capability. Its sessions
 /// are its own; the saved servers are the native panel's, read on every action.
 #[cfg(feature = "panel-mcp")]
-fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::bridge::McpBridge> {
+fn start_mcp_bridge(
+    capabilities: &HashSet<String>,
+    path: Option<PathBuf>,
+) -> Option<conn_mcp_client::bridge::McpBridge> {
     use conn_mcp_client::bridge::{
         CAPABILITY_MCP_CALL, CAPABILITY_MCP_CONFIGURE, CAPABILITY_MCP_CONNECT,
         CAPABILITY_MCP_SERVERS, McpBridge,
@@ -342,7 +336,7 @@ fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::b
         return None;
     }
     let (sessions, mut events) = conn_mcp_client::McpSessions::new();
-    let path = conn_panel_mcp::store_path()?;
+    let path = path?;
     let read_path = path.clone();
     let bridge = McpBridge::new(
         sessions,

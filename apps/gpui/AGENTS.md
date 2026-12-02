@@ -23,6 +23,8 @@ Build and run native Apple clients in `nick-vm`. Follow the shared VM rules in t
 4. **One GUI verification at a time.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
 5. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot when a test needs real data.
 
+Native and web MCP paths share `panels/mcp_scope.rs`: confirmed General uses `default`, linked projects use environment-qualified keys, and only primary projects use local workspace roots. Legacy scratch entries migrate atomically into General without overwriting existing servers.
+
 Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit tab close; switching tabs alone keeps them alive.
 
 ## Workspace boundaries (multi-agent safe)

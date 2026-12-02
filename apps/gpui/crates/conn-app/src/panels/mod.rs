@@ -111,6 +111,7 @@ use conn_theme::highlight;
 pub(crate) mod linked_items;
 #[cfg(feature = "panel-mcp")]
 use conn_panel_mcp as mcp;
+mod mcp_scope;
 mod pull_request;
 mod tasks;
 pub(crate) use conn_panel_terminal as terminal;
@@ -320,6 +321,10 @@ pub struct RightPanel {
     owner: Option<conn_state::PanelOwner>,
     linked_environment: Option<String>,
     confirmed_general: bool,
+    #[cfg(feature = "panel-mcp")]
+    mcp_migrated_general: Option<String>,
+    #[cfg(all(test, feature = "panel-mcp"))]
+    mcp_store_override: Option<std::path::PathBuf>,
     /// The browser history's project key, and the host its environment runs on. Every browser tab
     /// reads and feeds the history under them.
     history_project: Option<String>,
@@ -497,6 +502,10 @@ impl RightPanel {
             owner: None,
             linked_environment: None,
             confirmed_general: false,
+            #[cfg(feature = "panel-mcp")]
+            mcp_migrated_general: None,
+            #[cfg(all(test, feature = "panel-mcp"))]
+            mcp_store_override: None,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -1305,41 +1314,39 @@ impl RightPanel {
         }
     }
 
+    fn mcp_scope(&self) -> mcp_scope::McpScope {
+        mcp_scope::resolve(
+            self.project_id.as_deref(),
+            self.workspace_root.as_deref(),
+            self.linked_environment.is_some(),
+            self.owner.as_ref().map(|owner| owner.environment.as_str()),
+            self.confirmed_general,
+        )
+    }
+
+    #[cfg(feature = "panel-mcp")]
+    fn mcp_store_path(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.mcp_store_override {
+            return Some(path.clone());
+        }
+        mcp::store_path()
+    }
+
     fn web_panel_context_for_addon(&self, id: &str) -> web_panel::WebPanelContext {
         let mut context = self.web_panel_context();
         if id == "mcp-addon" {
-            if self.linked_environment.is_some() {
-                context.workspace_root = None;
-            }
-            if self.confirmed_general {
-                context.project_id = None;
-                context.workspace_root = None;
-            } else if self.linked_environment.is_some()
-                && let Some(owner) = self.owner.as_ref()
-            {
-                let env = owner.environment.trim();
-                if !env.is_empty()
-                    && let Some(raw) = context
-                        .project_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    && !raw
-                        .strip_prefix(env)
-                        .is_some_and(|rest| rest.starts_with(':'))
-                {
-                    context.project_id = Some(format!("{env}:{raw}"));
-                }
-            }
+            let scope = self.mcp_scope();
+            context.project_id = scope.project_id;
+            context.workspace_root = scope.workspace_root;
         }
         context
     }
 
     fn sync_web_panel_contexts(&self, cx: &mut Context<'_, Self>) {
-        let context = self.web_panel_context();
         #[cfg(feature = "panel-api")]
         if let Some(web_api) = &self.web_api {
-            let ctx_copy = context.clone();
+            let ctx_copy = self.web_panel_context();
             web_api.update(cx, |host, cx| host.set_context(ctx_copy, cx));
         }
         for (id, host) in &self.addon_hosts {
@@ -1578,10 +1585,16 @@ impl RightPanel {
             return mcp.clone();
         }
         let tokens = self.tokens.clone();
-        let mcp = cx.new(|cx| McpPanel::new(tokens, window, cx));
-        let project = self.project_id.clone();
-        let root = self.workspace_root.clone();
-        mcp.update(cx, |p, cx| p.set_project(project, root, cx));
+        let path = self.mcp_store_path();
+        let mcp = cx.new(|cx| McpPanel::with_store_path(tokens, path, window, cx));
+        let scope = self.mcp_scope();
+        mcp.update(cx, |p, cx| {
+            p.set_project(
+                Some(scope.project_key().to_owned()),
+                scope.workspace_root,
+                cx,
+            );
+        });
         self.mcp = Some(mcp.clone());
         mcp
     }
@@ -2148,6 +2161,29 @@ impl RightPanel {
         }
         let root = self.workspace_root.clone();
         for_each_thread_panel(self, root, thread_id, thread_shell, cx);
+        #[cfg(feature = "panel-mcp")]
+        {
+            if !self.confirmed_general {
+                self.mcp_migrated_general = None;
+            } else if self.mcp_migrated_general != self.project_id
+                && let Some(path) = self.mcp_store_path()
+            {
+                match mcp_scope::migrate_general(&path, self.project_id.as_deref()) {
+                    Ok(()) => self.mcp_migrated_general = self.project_id.clone(),
+                    Err(error) => log::error!("Could not migrate General MCP servers: {error}"),
+                }
+            }
+            if let Some(mcp) = &self.mcp {
+                let scope = self.mcp_scope();
+                mcp.update(cx, |p, cx| {
+                    p.set_project(
+                        Some(scope.project_key().to_owned()),
+                        scope.workspace_root,
+                        cx,
+                    );
+                });
+            }
+        }
         self.sync_web_panel_contexts(cx);
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
@@ -2801,12 +2837,6 @@ fn for_each_project_panel(
     #[cfg(feature = "panel-database")]
     if let Some(database) = &panel.database {
         database.update(cx, |p, cx| {
-            p.set_project(project_key.clone(), workspace_root.clone(), cx);
-        });
-    }
-    #[cfg(feature = "panel-mcp")]
-    if let Some(mcp) = &panel.mcp {
-        mcp.update(cx, |p, cx| {
             p.set_project(project_key.clone(), workspace_root.clone(), cx);
         });
     }

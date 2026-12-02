@@ -96,6 +96,7 @@ pub struct McpPanel {
     compact: bool,
     project_key: Option<String>,
     workspace_root: Option<String>,
+    store_path: Option<PathBuf>,
     store: McpServerStore,
     persisted_store: McpServerStore,
     store_revision: u64,
@@ -228,6 +229,16 @@ impl McpPanel {
     }
 
     pub fn new(tokens: Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        Self::with_store_path(tokens, store_path(), window, cx)
+    }
+
+    /// Creates an inspector backed by an explicit saved-server file.
+    pub fn with_store_path(
+        tokens: Tokens,
+        store_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let (mcp, mut events) = McpSessions::new();
         // A closed panel frees the result images it decoded.
         cx.on_release(|this: &mut Self, cx| {
@@ -312,12 +323,16 @@ impl McpPanel {
         });
 
         let store_revision = McpServerStore::file_revision();
-        let store = load_store();
+        let store = store_path
+            .as_deref()
+            .and_then(|path| McpServerStore::load_from_file(path).ok())
+            .unwrap_or_default();
         Self {
             tokens,
             compact: false,
             project_key: None,
             workspace_root: None,
+            store_path,
             store_revision,
             persisted_store: store.clone(),
             store,
@@ -372,6 +387,7 @@ impl McpPanel {
         workspace_root: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.refresh_saved_edits(cx);
         if let Some(key) = &project_key {
             self.project_roots
                 .insert(key.clone(), workspace_root.clone());
@@ -450,8 +466,8 @@ impl McpPanel {
         if self.store_revision == revision {
             return;
         }
-        if let Some(path) = store_path()
-            && let Ok(store) = McpServerStore::load_from_file(&path)
+        if let Some(path) = &self.store_path
+            && let Ok(store) = McpServerStore::load_from_file(path)
         {
             self.store_revision = revision;
             if self.store != store {
@@ -522,7 +538,10 @@ impl McpPanel {
     }
 
     fn persist(&mut self, cx: &mut Context<'_, Self>) -> Result<(), String> {
-        let path = store_path().ok_or("The MCP store is unavailable.")?;
+        let path = self
+            .store_path
+            .clone()
+            .ok_or("The MCP store is unavailable.")?;
         let key = self.project_key.as_deref().unwrap_or("default");
         let before = self.persisted_store.project(key);
         let was_unsaved_empty = before.is_none_or(|p| p.servers.is_empty());
@@ -789,7 +808,7 @@ impl McpPanel {
                 session_key.clone(),
                 (
                     project_key,
-                    server.id.clone(),
+                    server.id,
                     effective_server_fingerprint(&desktop_server),
                 ),
             );

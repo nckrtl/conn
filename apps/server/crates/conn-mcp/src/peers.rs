@@ -1,5 +1,5 @@
 //! Linked environments as `/mcp` sees them: the port to the server's peer links, the tools
-//! that run in another environment, and the four link tools. Reference:
+//! that run in another environment, and the link tools. Reference:
 //! `apps/server/src/peer/PeerForwarding.ts`, `McpToolAccess.routed` and the link handlers in
 //! `toolkits/orchestrator/handlers.ts`.
 //!
@@ -134,16 +134,6 @@ pub struct LinkInfo {
     pub expired: bool,
 }
 
-/// An agent's `conn_environment_link` call, checked here.
-#[derive(Clone, Debug)]
-pub struct LinkAsk {
-    pub thread_id: String,
-    pub provider_instance_id: String,
-    /// `requestNamespace`: retries with the same clientRequestId find their card.
-    pub namespace: String,
-    pub arguments: Map<String, Value>,
-}
-
 /// The server's peer links, as `/mcp` uses them.
 pub trait Peers: Send + Sync {
     /// Whether the Linked environments beta (Settings → Labs) is on here.
@@ -154,8 +144,6 @@ pub trait Peers: Send + Sync {
     fn unlink(&self, environment_id: &str) -> BoxFuture<'_, Result<bool, String>>;
     /// Runs a tool there and returns its structured result.
     fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>>;
-    /// Shows a link card in the calling thread (`PeerLinkRequests.request`).
-    fn request_link(&self, ask: LinkAsk) -> BoxFuture<'_, Result<Value, PeerFailure>>;
 }
 
 pub(crate) fn peer_failure(error: PeerFailure) -> ToolError {

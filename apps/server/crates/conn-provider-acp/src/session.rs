@@ -367,31 +367,30 @@ impl<E: Env> State<E> {
         }
     }
 
-    /// Whether the effective latest value already sent for `key` (across committed
-    /// `delivered_context` and all in-flight `deliveries` in the current compaction epoch,
-    /// ranked by monotonic `delivery_seq`) already equals `text`.
+    /// Skip sending `(key, text)` only when committed `delivered_context[key]` (in the current
+    /// compaction epoch) already equals `text` AND no in-flight delivery in `state.deliveries`
+    /// (for the current compaction epoch) carries `key` with a different value.
     fn effective_context_matches(&self, key: &str, text: &str) -> bool {
         let current_epoch = self.mapper.compaction_epoch();
-        let mut latest: Option<(u64, &str)> = if self.mapper.compaction_marker().is_none()
-            || self.cleared_compaction_epoch == current_epoch
+        if self.mapper.compaction_marker().is_some()
+            && self.cleared_compaction_epoch < current_epoch
         {
-            self.delivered_context
-                .get(key)
-                .map(|(seq, val)| (*seq, val.as_str()))
-        } else {
-            None
-        };
-        for (_, delivery) in &self.deliveries {
-            if delivery.compaction_epoch != current_epoch {
-                continue;
-            }
-            if let Some(entry) = delivery.app_context.iter().rev().find(|e| e.key == key)
-                && latest.is_none_or(|(prev_seq, _)| delivery.seq >= prev_seq)
-            {
-                latest = Some((delivery.seq, entry.text.as_str()));
-            }
+            return false;
         }
-        latest.is_some_and(|(_, val)| val == text)
+        let committed_matches = self
+            .delivered_context
+            .get(key)
+            .is_some_and(|(_, val)| val == text);
+        if !committed_matches {
+            return false;
+        }
+        !self.deliveries.iter().any(|(_, delivery)| {
+            delivery.compaction_epoch == current_epoch
+                && delivery
+                    .app_context
+                    .iter()
+                    .any(|entry| entry.key == key && entry.text != text)
+        })
     }
 
     fn set_delivery(&mut self, request: i64, delivery: Delivery) {
@@ -2059,24 +2058,38 @@ impl Inner {
             self.command_updates.notify_waiters();
             self.observe(state, HeldUpdate::AvailableCommands(commands.clone()));
         }
-        let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
-        // During backoff, execution and compaction updates belong to draining work,
-        // not to the rejected prompt. Keep its payload until the retry is sent.
-        if !state.initial_prompt.is_retrying() {
-            if kind == "compaction_update" || turn_execution {
-                state.retry_prompt = None;
+        if state.initial_prompt.is_retrying() {
+            // The initial prompt was rejected as busy and is awaiting retry; draining turn-owned
+            // updates belong to the prior prompt and must not be attributed to this retrying turn.
+            if kind == "compaction_update"
+                && update["status"] == "completed"
+                && let Some(id) = update["compactionId"].as_str()
+            {
+                let session_id = params["sessionId"].as_str().unwrap_or("");
+                state
+                    .mapper
+                    .mark_compacted(Some(&format!("{session_id}\u{0}{id}")));
             }
-            if turn_execution {
-                if state.initial_prompt.is_awaiting_evidence() {
-                    state.initial_prompt.mark_ready();
-                } else if state
-                    .pending_steer
-                    .as_ref()
-                    .is_some_and(PendingSteer::previous_superseded_ok)
-                    && let Some(steer) = state.pending_steer.take()
-                {
-                    self.accept_steer(state, steer);
-                }
+            if matches!(kind, "usage_update" | "session_info_update") {
+                let (outs, _) = state.mapper.session_update_with_activity(params);
+                self.deliver(state, outs).await;
+            }
+            return;
+        }
+        let (outs, turn_execution) = state.mapper.session_update_with_activity(params);
+        if kind == "compaction_update" || turn_execution {
+            state.retry_prompt = None;
+        }
+        if turn_execution {
+            if state.initial_prompt.is_awaiting_evidence() {
+                state.initial_prompt.mark_ready();
+            } else if state
+                .pending_steer
+                .as_ref()
+                .is_some_and(PendingSteer::previous_superseded_ok)
+                && let Some(steer) = state.pending_steer.take()
+            {
+                self.accept_steer(state, steer);
             }
         }
         self.deliver(state, outs).await;
@@ -2947,7 +2960,7 @@ impl Inner {
                     .is_some_and(|pending| pending.generation == generation)
                 {
                     inner
-                        .flush_pending_superseded_settle(&mut state, true)
+                        .flush_pending_superseded_settle(&mut state, true, false)
                         .await;
                 }
             });
@@ -2958,7 +2971,7 @@ impl Inner {
             });
             return;
         }
-        self.finish_settled_turn(&mut state, generation, outcome)
+        self.finish_settled_turn(&mut state, generation, outcome, false)
             .await;
     }
 
@@ -2966,6 +2979,7 @@ impl Inner {
         self: &Arc<Self>,
         state: &mut State<DynEnv>,
         from_timer: bool,
+        teardown: bool,
     ) {
         let Some(pending) = state.pending_superseded_settle.take() else {
             return;
@@ -2973,7 +2987,7 @@ impl Inner {
         if !from_timer {
             pending.timer.abort();
         }
-        self.finish_settled_turn(state, pending.generation, pending.outcome)
+        self.finish_settled_turn(state, pending.generation, pending.outcome, teardown)
             .await;
     }
 
@@ -2982,14 +2996,21 @@ impl Inner {
         state: &mut State<DynEnv>,
         generation: u64,
         outcome: PromptOutcome,
+        teardown: bool,
     ) {
         if state.generation != generation {
             return;
         }
         let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
         state.mapper.set_incomplete_usage(incomplete_usage);
+        if teardown {
+            state.mapper.clear_native_reply_pending();
+        }
         let outs = state.mapper.prompt_settled(outcome);
         self.deliver(state, outs).await;
+        if teardown {
+            return;
+        }
         if self.config.flavor.driver == "antigravity"
             && let Some(turn) = state.mapper.current_provider_turn_id().map(str::to_owned)
         {
@@ -3285,7 +3306,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             && state.pending_superseded_settle.is_some()
                         {
                             inner
-                                .flush_pending_superseded_settle(&mut state, false)
+                                .flush_pending_superseded_settle(&mut state, false, false)
                                 .await;
                         }
                         continue;
@@ -3375,7 +3396,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     let stopper = state.runtime.take().map(|runtime| runtime.stopper);
                     if state.pending_superseded_settle.is_some() {
                         inner
-                            .flush_pending_superseded_settle(&mut state, false)
+                            .flush_pending_superseded_settle(&mut state, false, true)
                             .await;
                     }
                     state.active_prompt = None;
@@ -4492,7 +4513,6 @@ impl Session for AcpSession {
             let outs = state.mapper.interrupt();
             state.initial_prompt.clear();
             inner.deliver(&mut state, outs).await;
-            let in_grace = state.pending_superseded_settle.is_some();
             match inner.config.flavor.stop {
                 StopStyle::KillProcessGroup => {
                     state.abort_pending_superseded_settle();
@@ -4511,21 +4531,38 @@ impl Session for AcpSession {
                     Ok(())
                 }
                 StopStyle::Cancel => {
+                    // Claim any active grace hold (and stop its timer) before releasing the lock
+                    // to send `session/cancel` so backpressure on the writer cannot let the grace
+                    // timer race ahead and settle the turn as `completed`.
+                    let claimed_grace = state.pending_superseded_settle.take().map(|pending| {
+                        pending.timer.abort();
+                        (pending.generation, pending.outcome)
+                    });
                     let session_id = state.session_id.clone().unwrap_or_default();
                     let connection = state.runtime.as_ref().map(|r| r.connection.clone());
                     drop(state);
-                    if let Some(connection) = connection {
+                    let notified = if let Some(connection) = connection {
                         let params = obj()
                             .with("sessionId", session_id)
                             .with_opt("_meta", inner.config.flavor.cancel_meta.map(|m| m()));
-                        connection.notify("session/cancel", params).await;
-                    }
-                    if in_grace {
+                        connection.notify("session/cancel", params).await
+                    } else {
+                        false
+                    };
+                    if let Some((generation, outcome)) = claimed_grace {
                         let mut state = inner.state.lock().await;
-                        inner
-                            .flush_pending_superseded_settle(&mut state, false)
-                            .await;
-                        return Ok(());
+                        if state.mapper.current_provider_turn_id()
+                            == Some(input.provider_turn_id.as_str())
+                        {
+                            inner
+                                .finish_settled_turn(&mut state, generation, outcome, false)
+                                .await;
+                        }
+                        return if notified {
+                            Ok(())
+                        } else {
+                            Err(ProviderError::SessionStopped)
+                        };
                     }
                     let deadline = tokio::time::Instant::now() + STOP_CONFIRM_TIMEOUT;
                     loop {
@@ -4590,7 +4627,7 @@ impl Session for AcpSession {
                 state.closed = true;
                 if state.pending_superseded_settle.is_some() {
                     inner
-                        .flush_pending_superseded_settle(&mut state, false)
+                        .flush_pending_superseded_settle(&mut state, false, true)
                         .await;
                 }
                 state.pending_steer.take();

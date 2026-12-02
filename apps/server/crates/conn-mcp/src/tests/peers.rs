@@ -528,6 +528,11 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
                 "{name}"
             );
         }
+        for name in ["preview_click", "panel_bogus"] {
+            let (code, message) = rpc_error(&mut child, name, json!({})).await;
+            assert_eq!(code, -32602, "{name}");
+            assert_eq!(message, format!("Tool '{name}' not found"), "{name}");
+        }
         let search = child
             .ok("tool_search", json!({"query":"device_screenshot"}))
             .await;

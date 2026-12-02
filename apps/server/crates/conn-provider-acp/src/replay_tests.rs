@@ -2549,6 +2549,15 @@ impl MockAgyHarness {
             .expect("send inbound frame");
     }
 
+    /// Waits until `Connection`'s reader task has consumed every frame sent to `self.inbound`
+    /// (or exited on EOF) and `drive()` has finished processing them.
+    async fn drain(&self) {
+        while !self.inbound.is_closed() && self.inbound.capacity() < self.inbound.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        self.session.drain().await;
+    }
+
     async fn emit_user_echo(&self, text: &str) {
         self.emit(json!({
             "jsonrpc": "2.0",
@@ -4161,7 +4170,7 @@ async fn antigravity_draining_execution_during_busy_retry_backoff_keeps_retry() 
                 "error": {"code": -32603, "message": "Agent is already processing another prompt"}
             }))
             .await;
-        harness.session.drain().await;
+        harness.drain().await;
         tokio::time::advance(Duration::from_millis(100)).await;
         harness
             .emit(json!({
@@ -4169,7 +4178,7 @@ async fn antigravity_draining_execution_during_busy_retry_backoff_keeps_retry() 
                 "params": {"sessionId": harness.session_id, "update": update}
             }))
             .await;
-        harness.session.drain().await;
+        harness.drain().await;
         tokio::time::advance(Duration::from_secs(1)).await;
         let retry = harness.next_outbound().await;
         assert_eq!(retry["method"], "session/prompt", "{update:?}");
@@ -4181,7 +4190,7 @@ async fn antigravity_draining_execution_during_busy_retry_backoff_keeps_retry() 
                 "jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}
             }))
             .await;
-        harness.session.drain().await;
+        harness.drain().await;
         tokio::task::yield_now().await;
         assert!(!harness.session.has_turn().await, "{update:?}");
         let terminals = harness.terminals();
@@ -4565,7 +4574,7 @@ async fn antigravity_original_reply_after_interrupt_keeps_pending_steer_until_re
                 }))
                 .await;
             tokio::task::yield_now().await;
-            harness.session.drain().await;
+            harness.drain().await;
             assert!(harness.session.has_turn().await, "P2 still owns the turn");
             assert!(harness.terminals().is_empty());
             assert!(!receipt.is_finished(), "P1 must not release P2's receipt");
@@ -4621,7 +4630,7 @@ async fn antigravity_steer_waits_for_native_prompt_settlement() {
         let p1 = harness.next_outbound().await;
         harness.emit_user_echo("first task").await;
         tokio::task::yield_now().await;
-        harness.session.drain().await;
+        harness.drain().await;
         let turn_id = harness.current_provider_turn_id();
         let db =
             rusqlite::Connection::open(conversations.join(format!("{}.db", harness.session_id)))
@@ -4697,7 +4706,7 @@ async fn antigravity_steer_waits_for_native_prompt_settlement() {
             );
         }
         tokio::task::yield_now().await;
-        harness.session.drain().await;
+        harness.drain().await;
         let terminals = harness.terminals();
         assert_eq!(terminals.len(), 1, "{outcome}: {terminals:?}");
         assert_eq!(
@@ -6106,7 +6115,7 @@ async fn antigravity_permission_admission_keeps_busy_retry_payload() {
                 "error": {"code": -32603, "message": "Agent is already processing another prompt"}
             }))
             .await;
-        harness.session.drain().await;
+        harness.drain().await;
         assert!(
             harness.session.has_turn().await,
             "busy prompt must remain retryable after permission admission"
@@ -6119,18 +6128,17 @@ async fn antigravity_permission_admission_keeps_busy_retry_payload() {
                 "steer during backoff",
                 Vec::new(),
             );
-            let session = harness.session.clone();
-            let steer = tokio::spawn(async move { session.steer_turn(input).await });
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            assert!(
-                steer.is_finished(),
-                "steer during backoff must decline immediately"
+            let before = tokio::time::Instant::now();
+            let error =
+                tokio::time::timeout(Duration::from_millis(10), harness.session.steer_turn(input))
+                    .await
+                    .expect("steer during backoff must decline immediately")
+                    .expect_err("busy retry must keep steer queued");
+            assert_eq!(
+                tokio::time::Instant::now(),
+                before,
+                "steer during backoff must decline immediately without waiting"
             );
-            let error = steer
-                .await
-                .expect("steer task")
-                .expect_err("busy retry must keep steer queued");
             assert!(error.to_string().contains("awaiting delivery"), "{error}");
             assert!(
                 harness.outbound.try_recv().is_err(),
@@ -6180,7 +6188,7 @@ async fn antigravity_permission_admission_keeps_busy_retry_payload() {
                 }))
                 .await;
         }
-        harness.session.drain().await;
+        harness.drain().await;
         tokio::task::yield_now().await;
         assert!(!harness.session.has_turn().await);
         let terminals = harness.terminals();
@@ -6807,7 +6815,7 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                 .expect("start turn one");
             let p1 = harness.next_outbound().await;
             harness.emit_user_echo("turn one").await;
-            harness.session.drain().await;
+            harness.drain().await;
             let first_id = harness.current_provider_turn_id();
             let session = harness.session.clone();
             let input = harness.steer_input(&first_id, "s1", "steer one", Vec::new());
@@ -6835,11 +6843,11 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                     "usage": {"inputTokens": 40, "outputTokens": 10}
                 }
             })).await;
-            harness.session.drain().await;
+            harness.drain().await;
             if first_outcome == "end_turn" {
                 // Successful turns wait briefly for superseded usage before settling partial.
                 tokio::time::advance(Duration::from_secs(2)).await;
-                harness.session.drain().await;
+                harness.drain().await;
             }
             if let Some(task) = interrupt {
                 task.await
@@ -6873,7 +6881,7 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
             });
             if reply_while_idle {
                 harness.emit(late_reply.clone()).await;
-                harness.session.drain().await;
+                harness.drain().await;
                 assert!(!harness.session.has_turn().await);
             }
 
@@ -6884,7 +6892,7 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                 .expect("start turn two");
             let p3 = harness.next_outbound().await;
             harness.emit_user_echo("turn two").await;
-            harness.session.drain().await;
+            harness.drain().await;
             tokio::task::yield_now().await;
             let second_id = crate::lock(&harness.events)
                 .iter()
@@ -6903,14 +6911,14 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                 // Both turns now have outstanding superseded requests. The old reply must not
                 // charge turn two or change turn one's already published partial usage.
                 harness.emit(late_reply).await;
-                harness.session.drain().await;
+                harness.drain().await;
                 assert!(harness.session.has_turn().await);
             }
             harness.emit(json!({
                 "jsonrpc": "2.0", "id": p4["id"],
                 "result": {"stopReason": "end_turn", "usage": {"inputTokens": 15, "outputTokens": 5}}
             })).await;
-            harness.session.drain().await;
+            harness.drain().await;
             assert!(
                 harness.session.has_turn().await,
                 "turn two must wait for its own superseded request"
@@ -6919,7 +6927,7 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
                 "jsonrpc": "2.0", "id": p3["id"],
                 "result": {"stopReason": "end_turn", "usage": {"inputTokens": 20, "outputTokens": 8}}
             })).await;
-            harness.session.drain().await;
+            harness.drain().await;
             tokio::task::yield_now().await;
             assert!(!harness.session.has_turn().await);
             let events = crate::lock(&harness.events).clone();
@@ -8177,7 +8185,7 @@ async fn antigravity_teardown_during_grace_with_permission_request_emits_complet
             }))
             .await;
         assert!(s_task.await.unwrap().is_ok());
-        harness.session.drain().await;
+        harness.drain().await;
         assert!(harness.session.has_turn().await);
         assert!(harness.terminals().is_empty());
 
@@ -8203,7 +8211,7 @@ async fn antigravity_teardown_during_grace_with_permission_request_emits_complet
                 }
             }))
             .await;
-        harness.session.drain().await;
+        harness.drain().await;
         assert!(harness.session.has_turn().await);
         assert!(harness.terminals().is_empty());
 
@@ -8223,7 +8231,7 @@ async fn antigravity_teardown_during_grace_with_permission_request_emits_complet
                 .unwrap();
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
-            harness.session.drain().await;
+            harness.drain().await;
         }
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
@@ -8301,7 +8309,7 @@ async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() 
         .await;
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
-    harness.session.drain().await;
+    harness.drain().await;
     assert!(
         harness.session.has_turn().await,
         "outliving command holds turn 1 open until released"
@@ -8322,7 +8330,7 @@ async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() 
     tokio::time::advance(session::FINALIZE_DEBOUNCE + Duration::from_millis(50)).await;
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
-    harness.session.drain().await;
+    harness.drain().await;
     assert!(
         !harness.session.has_turn().await,
         "turn 1 should settle after releasing the outliving command"
@@ -8348,7 +8356,7 @@ async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() 
             "error": {"code": -32603, "message": "Agent is already processing another prompt"}
         }))
         .await;
-    harness.session.drain().await;
+    harness.drain().await;
 
     // During Turn 2's busy retry backoff:
     // 1) A completion for Turn 1's detached tool arrives — MUST be routed so its row completes.
@@ -8382,7 +8390,7 @@ async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() 
             }
         }))
         .await;
-    harness.session.drain().await;
+    harness.drain().await;
     tokio::task::yield_now().await;
 
     let events_snapshot = crate::lock(&harness.events).clone();
@@ -8416,7 +8424,7 @@ async fn antigravity_detached_tool_update_completes_during_busy_retry_backoff() 
             "result": {"stopReason": "end_turn"}
         }))
         .await;
-    harness.session.drain().await;
+    harness.drain().await;
     tokio::task::yield_now().await;
     assert!(!harness.session.has_turn().await);
     let terminals = harness.terminals();

@@ -1594,6 +1594,27 @@ fn same_remote_thread(task: &Value, remote: &Value) -> bool {
         && task["remoteChild"]["threadId"] == remote["threadId"]
 }
 
+/// Record a linked parent on the target thread. Retries may only confirm the same parent.
+pub(crate) fn attach_remote_parent(tx: &mut Tx<'_>, c: Value) -> Outcome {
+    let id = c["threadId"].as_str().unwrap_or_default();
+    let parent: conn_contract::OrchestrationV2LinkedSender =
+        commands::decode(c["delegatedFrom"].clone())?;
+    let child = commands::live_thread(tx, id)?;
+    let existing = &child["delegatedFrom"];
+    if existing["environmentId"] == parent.environment_id
+        && existing["threadId"] == parent.thread_id
+    {
+        return Ok(vec![]);
+    }
+    if !existing.is_null() || child["lineage"]["relationshipToParent"] == "subagent" {
+        return reject("The thread already has a different parent.");
+    }
+    commands::patch_thread(tx, id, "thread.metadata-updated", true, |thread, _| {
+        thread["delegatedFrom"] = conn_contract::to_json(&parent);
+    })?;
+    Ok(vec![])
+}
+
 /// `delegated_task.remote.request` (T3 `dispatchRemoteDelegatedTaskRequest`): a task whose
 /// child is a thread in a linked environment. The parent gets the task node, its `subagents`
 /// row and turn item, as for a local task, but no child thread here. A follow-up to a finished

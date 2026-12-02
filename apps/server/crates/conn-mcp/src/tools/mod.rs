@@ -314,6 +314,7 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
         cx.assert_not_linked(what).await?;
     }
     match name {
+        "conn_thread_accept_attachment" => threads::accept_attachment(cx, &args).await,
         "conn_workflow_stop" => workflows::stop(cx, &args).await,
         "tool_search" => {
             let caller = cx.require_thread("tool_search")?;

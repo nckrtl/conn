@@ -1554,6 +1554,8 @@ impl Inner {
             Some(crate::secret_requests::record as commands::Handler)
         } else if command_type == "link_request.record" {
             Some(crate::link_requests::record as commands::Handler)
+        } else if command_type == "delegated_task.remote.attach_parent" {
+            Some(crate::families::attach_remote_parent as commands::Handler)
         } else if command_type == "delegated_task.remote.request" {
             Some(crate::families::remote_request as commands::Handler)
         } else if command_type == "delegated_task.remote.complete" {
@@ -2621,7 +2623,8 @@ impl Engine for SqliteEngine {
             if !matches!(
                 command["type"].as_str(),
                 Some(
-                    "delegated_task.remote.request"
+                    "delegated_task.remote.attach_parent"
+                        | "delegated_task.remote.request"
                         | "delegated_task.remote.complete"
                         | "delegated_task.remote.stop"
                 )

@@ -2233,13 +2233,7 @@ impl ClaudeSession {
                 .map_err(|e| failed_err("start_turn", e.to_string()))?
                 .map_err(|e| failed_err("start_turn", e))?;
         let options = launch::query_options(&inner.config, &input, env, &applied);
-        // T3's `openQuery` gives every turn's query its `onStop` hook, and a session with the
-        // device tools its SubagentStart hook.
-        let mut command = json!({"stopHook": true});
-        if let Some(device) = launch::device_text(&inner.config, &input) {
-            command["subagentStartContext"] = json!(device);
-        }
-        let mut query = inner.helper.open(options, command)?;
+        let mut query = inner.helper.open(options, json!({"stopHook": true}))?;
         let Some(rx) = query.take_events() else {
             return Err(failed_err("start_turn", "the query has no event stream"));
         };

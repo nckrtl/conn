@@ -115,6 +115,9 @@ const FORGE_HIDDEN: &str = include_str!("forge-hidden.txt");
 /// Whether `caller` is offered `tool`: outside clients lose the calling-thread tools, a
 /// delegated child the ones its parent owns, and an agent with no forge the forge tools.
 pub(crate) fn offered_to(tool: &str, caller: &crate::Caller, links: bool, forge: bool) -> bool {
+    if tool == "conn_thread_accept_attachment" {
+        return matches!(caller, crate::Caller::Client(c) if c.names_remote_thread() && c.sender_thread.is_some());
+    }
     (forge || !FORGE_HIDDEN.lines().any(|name| name == tool))
         && (links || !crate::peers::hidden_while_links_off(tool))
         && match caller {
@@ -164,6 +167,10 @@ pub(crate) fn tool(name: &str) -> Option<(Value, Vec<String>)> {
 
 /// One tool's catalog line, unparsed: its keys keep the contract's order.
 pub(crate) fn line(name: &str) -> Option<&'static str> {
+    // A peer-to-peer operation. Its schema is used for calls and responses, never discovery.
+    if name == "conn_thread_accept_attachment" {
+        return Some(include_str!("accept-attachment.json").trim_end());
+    }
     let prefix = format!("{{\"name\":{},", Value::String(name.to_owned()));
     lines().find(|line| line.starts_with(&prefix))
 }

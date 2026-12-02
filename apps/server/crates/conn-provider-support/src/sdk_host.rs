@@ -273,7 +273,7 @@ impl Helper {
     }
 
     /// Opens a query with this option object. `extra` holds the open command's other fields
-    /// (`subagentStartContext`, `wrap`).
+    /// (`stopHook`, `wrap`).
     pub fn open(&self, options: Value, extra: Value) -> ProviderResult<Query> {
         let id = {
             let mut state = self.inner.lock();

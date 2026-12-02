@@ -1255,27 +1255,31 @@ pub(crate) async fn attach(cx: &Cx<'_>, args: &Args) -> Result<String, ToolError
                 .and_then(|row| row["id"].as_str().map(str::to_owned))
         })
     };
-    if let Some(existing) = open_attachment(&parent, child_thread) {
-        cx.service.follow_remote_task(&caller.thread_id, &existing);
-        return Ok(existing);
-    }
-    let mut read_args = Map::new();
-    read_args.insert("threadId".into(), json!(child_thread));
-    read_args.insert("limit".into(), json!(1));
-    let read = cx
-        .forward("conn_thread_read", read_args, environment.to_owned())
+    // The target must persist the parent and restrict its live credentials, even when
+    // this server already has an open task from an earlier attachment.
+    let mut args_there = Map::new();
+    args_there.insert("threadId".into(), json!(child_thread));
+    let attached = cx
+        .forward(
+            "conn_thread_accept_attachment",
+            args_there,
+            environment.to_owned(),
+        )
         .await?;
-    let thread = &read["thread"];
+    let thread = &attached["thread"];
     let canonical_thread = thread["threadId"]
         .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(child_thread);
-    if canonical_thread != child_thread {
-        let parent = cx.projection(&caller.thread_id).await?;
-        if let Some(existing) = open_attachment(&parent, canonical_thread) {
-            cx.service.follow_remote_task(&caller.thread_id, &existing);
-            return Ok(existing);
-        }
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            fail(
+                "orchestration_error",
+                "The peer did not confirm the attachment.",
+            )
+        })?;
+    let latest = cx.projection(&caller.thread_id).await?;
+    if let Some(existing) = open_attachment(&latest, canonical_thread) {
+        cx.service.follow_remote_task(&caller.thread_id, &existing);
+        return Ok(existing);
     }
     let remote_title = thread["title"]
         .as_str()

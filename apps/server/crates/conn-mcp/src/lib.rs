@@ -311,8 +311,7 @@ pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
 pub const CLAUDE_INSTRUCTIONS: &str = include_str!("claude-instructions.txt");
 
 /// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH`: Claude's device text, after
-/// [`CLAUDE_INSTRUCTIONS`] (between newlines) and as the SubagentStart hook's context, when the
-/// session has the device tools.
+/// [`CLAUDE_INSTRUCTIONS`] when the main session has the device tools.
 pub const DEVICE_INSTRUCTIONS: &str = include_str!("device-instructions.txt");
 
 /// One tool's advertised definition, as one JSON line whose keys keep the contract's order.

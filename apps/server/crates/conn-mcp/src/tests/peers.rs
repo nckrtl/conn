@@ -105,7 +105,9 @@ impl Peers for StandIn {
         crate::lock(&self.calls).push(call.clone());
         Box::pin(async move {
             match call.tool.as_str() {
-                "conn_thread_read" => Ok(read.unwrap_or_else(|| remote_read("first"))),
+                "conn_thread_read" | "conn_thread_accept_attachment" => {
+                    Ok(read.unwrap_or_else(|| remote_read("first")))
+                }
                 "conn_thread_wait" if read.is_some() => {
                     self.waiting.notify_one();
                     self.release.notified().await;
@@ -544,6 +546,111 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
         child.ok("conn_environment_read", json!({})).await;
     }
     assert!(desktop.try_recv().is_err());
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn attach_subagent_on_target_restricts_the_live_token_and_future_runs() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full("attach-live-token", Some(host.clone()), fake, None);
+    host.0.set(f.service.clone()).ok().unwrap();
+    let mut owner = Client::open(&f.service, client(true)).await;
+    let id = launch_as_swamp(&mut owner, "Running", "hang", "full-access", "default").await;
+    until_provider_turn(&f, &id).await;
+    let bearer = || {
+        crate::lock(&servers)[0].headers[0]
+            .1
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_owned()
+    };
+    let original = bearer();
+    assert!(crate::lock(&servers)[0].device_tools);
+    assert!(f.service.resolve_thread_token(&original).unwrap().device);
+    let resolve = |token: &str| Caller::Thread(f.service.resolve_thread_token(token).unwrap());
+    let mut agent = Client::open(&f.service, resolve(&original)).await;
+    let listed = agent.request("tools/list", json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "device_open")
+    );
+
+    let accept = "conn_thread_accept_attachment";
+    let args = json!({"threadId":format!("thread_{id}")});
+    not_offered(&mut agent, accept, args.clone()).await;
+    let peer = |access, parent: &str| {
+        let Caller::Client(mut c) = linked(access) else {
+            unreachable!()
+        };
+        c.sender_thread = Some(PeerSender {
+            environment_id: "env-peer".into(),
+            thread_id: parent.into(),
+            title: "Parent".into(),
+        });
+        Caller::Client(c)
+    };
+    let mut reader = Client::open(&f.service, peer("read-only", "parent")).await;
+    assert_eq!(
+        reader.failure(accept, args.clone()).await.0,
+        "capability_denied"
+    );
+    let mut parent = Client::open(&f.service, peer("full-access", "parent")).await;
+    for _ in 0..2 {
+        assert_eq!(
+            parent.ok(accept, args.clone()).await["thread"]["threadId"],
+            id
+        );
+    }
+    let mut other = Client::open(&f.service, peer("full-access", "other")).await;
+    assert_eq!(
+        other.failure(accept, args).await.1,
+        "The thread already has a different parent."
+    );
+    let projection = f
+        .service
+        .config
+        .engine
+        .get_thread_projection(id.as_str().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        projection["thread"]["delegatedFrom"],
+        json!({"environmentId":"env-peer", "threadId":"parent", "title":"Parent"})
+    );
+    assert_eq!(projection["runs"].as_array().unwrap().len(), 1);
+    // The HTTP route resolves the same bearer on each request in this MCP session.
+    agent.caller = resolve(&original);
+    assert!(matches!(&agent.caller, Caller::Thread(c) if c.subagent && !c.device));
+    let denied = "Only main threads can use the Conn Desktop. Ask your parent agent to do this.";
+    assert_eq!(
+        rpc_error(&mut agent, "device_open", json!({})).await.1,
+        denied
+    );
+    agent.ok("conn_environment_read", json!({})).await;
+
+    owner
+        .ok("conn_thread_interrupt", json!({"threadId":id}))
+        .await;
+    owner
+        .ok("conn_thread_wait", json!({"threadId":id,"timeoutMs":5000}))
+        .await;
+    owner
+        .ok("conn_thread_send", json!({"threadId":id,"message":"hang"}))
+        .await;
+    until_provider_turn(&f, &id).await;
+    let next = bearer();
+    assert!(!crate::lock(&servers)[0].device_tools);
+    assert!(next != original, "the next run opens a child session");
+    let mut next = Client::open(&f.service, resolve(&next)).await;
+    assert_eq!(
+        rpc_error(&mut next, "device_open", json!({})).await.1,
+        denied
+    );
     f.service.config.engine.shutdown().await;
 }
 
@@ -1232,8 +1339,16 @@ async fn attach_subagent_registers_existing_remote_thread_and_is_idempotent() {
     {
         let calls = crate::lock(&peers.calls);
         assert!(
-            calls.iter().any(|call| call.tool == "conn_thread_read"),
-            "verifies the remote thread via conn_thread_read"
+            calls
+                .iter()
+                .filter(|call| call.tool == "conn_thread_accept_attachment"
+                    && call
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| sender.thread_id == parent))
+                .count()
+                == 3,
+            "each attach confirms the parent on the remote server, including retries"
         );
         assert!(
             !calls.iter().any(|call| call.tool == "conn_thread_launch"),
@@ -1428,7 +1543,6 @@ async fn attach_subagent_completion_wakes_parent_and_send_records_a_follow_up() 
 async fn attach_subagent_idle_reattachment_has_a_fresh_key_and_metadata_fallbacks() {
     let mut read = remote_read("first");
     read["thread"]["activeRunId"] = Value::Null;
-    read["thread"]["threadId"] = Value::Null;
     read["thread"]["title"] = json!(" ");
     read["thread"]["providerInstanceId"] = json!("");
     read["thread"]["model"] = Value::Null;

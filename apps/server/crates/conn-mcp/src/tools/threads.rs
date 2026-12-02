@@ -49,6 +49,37 @@ async fn chip_thread(cx: &Cx<'_>, args: &Args) -> Result<(String, Value), ToolEr
     Ok((id.to_owned(), found?))
 }
 
+/// Accept the parent named by the authenticated peer, without starting another turn.
+pub(super) async fn accept_attachment(cx: &Cx<'_>, args: &Args) -> ToolResult {
+    let sender = match cx.caller {
+        Caller::Client(c) if c.names_remote_thread() => c.sender_thread.as_ref(),
+        _ => None,
+    }
+    .ok_or_else(|| fail("capability_denied", "A linked parent thread is required."))?;
+    let (id, _) = chip_thread(cx, args).await?;
+    cx.writes_threads(&[Some(&id)]).await?;
+    let command = json!({
+        "type":"delegated_task.remote.attach_parent",
+        "threadId": id, "commandId":conn_support::uuid_v4(),
+        "delegatedFrom":{"threadId":sender.thread_id, "environmentId":sender.environment_id, "title":sender.title},
+    });
+    let service = cx.service.clone();
+    let child = id.clone();
+    // Complete the downgrade even if the peer disconnects after the database commit.
+    tokio::spawn(async move {
+        service.config.engine.remote_task(command).await?;
+        service.lock_credentials().mark_subagent(&child);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| internal(e.to_string()))?
+    .map_err(|e| fail("orchestration_error", e))?;
+    let projection = cx.projection(&id).await?;
+    Ok(
+        json!({"thread": view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), view::Page::First)}),
+    )
+}
+
 /// The thread a tool acts on: `threadId`, or the caller's own thread.
 fn target_id<'a>(cx: &'a Cx<'_>, args: &'a Args) -> Result<&'a str, ToolError> {
     str_arg(args, "threadId")

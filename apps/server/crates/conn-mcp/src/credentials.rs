@@ -28,6 +28,8 @@ pub struct ThreadCredentialRequest {
 
 struct Record {
     caller: ThreadCaller,
+    /// A shared provider process still holds the grants it was configured with.
+    downgraded: bool,
     /// Both clocks, so idle time a frozen container's wall clock shows still counts.
     last_alive: Mark,
     /// Set when a request finds the token idle; only `touch` clears it.
@@ -68,6 +70,7 @@ impl Credentials {
             hash(&token),
             Record {
                 caller: caller.clone(),
+                downgraded: false,
                 last_alive: Mark::now(),
                 expired: false,
             },
@@ -102,6 +105,7 @@ impl Credentials {
         self.records.values().any(|record| {
             let caller = &record.caller;
             caller.provider_session_id == provider_session_id
+                && !record.downgraded
                 && !record.expired
                 && record.last_alive.elapsed_to(&now) <= LIVENESS
                 && caller.thread_id == request.thread_id
@@ -110,6 +114,16 @@ impl Credentials {
                 && caller.preview == request.preview
                 && caller.device == request.device
         })
+    }
+
+    pub(crate) fn mark_subagent(&mut self, thread_id: &str) {
+        for record in self.records.values_mut() {
+            if record.caller.thread_id == thread_id && !record.caller.subagent {
+                record.caller.subagent = true;
+                record.caller.device = false;
+                record.downgraded = true;
+            }
+        }
     }
 
     pub(crate) fn touch(&mut self, thread_id: &str) {

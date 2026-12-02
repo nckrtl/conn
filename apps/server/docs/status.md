@@ -8,7 +8,9 @@ The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and pa
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
-from both the catalog and tool search, and direct calls return a refusal.
+from both the catalog and tool search, and direct calls return a refusal. Attaching a running
+thread on another server records its parent there and restricts its live credentials. Device
+instructions stay with the main thread. Provider-native children can still inherit a parent credential.
 
 Managed targets receive revocation notices only over Orbit NATS. When discovery omits
 `nats_url`, managed access stays closed and discovery retries after one second.

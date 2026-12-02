@@ -76,6 +76,15 @@ pub(crate) struct TestHooks {
     pub(crate) steer_read_busy_faults: u32,
     /// A steer read or fallback dispatch met a transient SQLite lock and will retry (`runner.rs`).
     pub(crate) steer_busy: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired immediately before `wait_steer_retry` parks in `tokio::select!` (`runner.rs`).
+    pub(crate) steer_backoff_entered: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Fired right after `app_context` resolves, before the final gate ahead of `steer_turn`.
+    pub(crate) steer_before_turn_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+    /// The next `steer_owns_store` check fails with a permanent store error (`runner.rs`).
+    pub(crate) steer_owns_fault: bool,
 }
 
 /// The wait before settlement or transient-lock try `failures + 1`: 100 ms, doubling, at most

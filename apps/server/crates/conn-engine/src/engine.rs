@@ -284,6 +284,7 @@ impl Drop for SqliteEngine {
         self.inner
             .engine_dropped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
 }
@@ -345,8 +346,12 @@ pub(crate) struct Inner {
     preparing: Mutex<std::collections::HashSet<String>>,
     /// Live output of running commands for `subscribeCommandOutput`; bounded, never stored.
     pub(crate) command_output: crate::output::CommandOutputHub,
-    /// Set when shutdown begins; no provider session opens after it.
+    /// Set when shutdown begins (`begin_shutdown` or `shutdown`); no provider session opens after it.
     pub(crate) shutting_down: std::sync::atomic::AtomicBool,
+    /// Set once `shutdown()` itself begins closing sessions (not during `begin_shutdown()` drain).
+    pub(crate) shutdown_entered: Arc<std::sync::atomic::AtomicBool>,
+    /// Woken when `shutdown()` or `Drop` runs so retry backoffs exit immediately.
+    pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
     /// Git checkpoints per turn (`checkpoint.rs`); `None` when off.
     pub(crate) checkpoints: Option<Arc<crate::checkpoint::Checkpoints>>,
     /// [`EngineConfig::runtime_policy_override`].
@@ -603,6 +608,8 @@ impl SqliteEngine {
                 thread_gates: Default::default(),
                 command_output: crate::output::CommandOutputHub::default(),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
+                shutdown_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                shutdown_wake: Arc::new(tokio::sync::Notify::new()),
                 home,
                 scratch,
                 titles: config.title_generator.clone(),
@@ -2886,6 +2893,10 @@ impl Engine for SqliteEngine {
             self.inner
                 .shutting_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .shutdown_entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner.shutdown_wake.notify_waiters();
             self.inner.effects_wake.notify_one();
             // No launch starts after the flag. Admitted ones get their worktree setup
             // cancelled (conn-vcs removes what it made) and a grace to commit or clean up, as
@@ -2928,6 +2939,7 @@ impl Engine for SqliteEngine {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.shutdown_wake.notify_waiters();
         self.inner.effects_wake.notify_one();
     }
 

@@ -11,7 +11,7 @@ use crate::shell::{IDLE_COMPACTION_MESSAGE_SQL, silent_run_sql};
 use crate::store::StoreResult;
 
 fn err(e: rusqlite::Error) -> String {
-    format!("store: {e}")
+    crate::store::err(e)
 }
 
 fn parse(text: &str) -> StoreResult<Value> {

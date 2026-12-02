@@ -2509,10 +2509,12 @@ async fn legacy_import_and_screenshot_retirement_serialize_under_screenshot_lock
     );
 
     // Part 1: While `retire_screenshots_after_checkpoint` holds `screenshot_lock` + `flock`, a
-    // concurrent legacy annotation import MUST block before running its SQLite write transaction.
+    // concurrent legacy annotation import MUST block before running its SQLite write transaction,
+    // AND retirement MUST preserve `a1.png` because `a1.json` belongs to unimported `proj_one`.
     let shared_one = dir.0.join("annotations").join("proj_one");
     std::fs::create_dir_all(&shared_one).expect("create proj_one dir");
-    std::fs::write(shared_one.join("a1.png"), b"legacy-a1").expect("write a1.png");
+    let a1_png = shared_one.join("a1.png");
+    std::fs::write(&a1_png, b"legacy-a1").expect("write a1.png");
     std::fs::write(
         shared_one.join("a1.json"),
         json!({
@@ -2621,11 +2623,26 @@ async fn legacy_import_and_screenshot_retirement_serialize_under_screenshot_lock
         .await
         .expect("retire join")
         .expect("retire succeeds");
+    assert_eq!(
+        std::fs::read(&a1_png)
+            .expect("a1.png MUST survive retirement while proj_one is unimported"),
+        b"legacy-a1"
+    );
     let listed = import_task
         .await
         .expect("import join")
         .expect("import succeeds after retirement releases locks");
     assert_eq!(ids(&listed), ["a1"]);
+    let imported_shot_path = store
+        .screenshot_path("proj_one", "a1".to_owned())
+        .await
+        .expect("screenshot_path ok")
+        .expect("imported proj_one annotation MUST still resolve its legacy screenshot");
+    assert_eq!(imported_shot_path, a1_png);
+    assert_eq!(
+        std::fs::read(&imported_shot_path).expect("read imported legacy screenshot"),
+        b"legacy-a1"
+    );
 
     // Part 2: When legacy import acquires `screenshot_lock` first and commits `proj_two`'s
     // legacy row before retirement runs, retirement sees `proj_two`'s row and preserves `b1.png`.
@@ -2997,5 +3014,361 @@ async fn startup_orphan_sweep_cleans_unreferenced_legacy_screenshots_and_preserv
             .expect("legacy screenshot beside corrupt/unimported .json must survive"),
         b"corrupt-note-webp"
     );
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn retirement_preserves_legacy_screenshot_when_unimported_json_exists_case_insensitively() {
+    let dir = Dir::new("retire-unimported-json-guard");
+    let app = AppHandle::boot_with_options(&dir.0, None, None)
+        .await
+        .expect("boot app");
+    let projects = Arc::new(FixedProjects(vec!["proj:one".into(), "proj_one".into()]));
+    let store = Annotations::new(
+        app.clone(),
+        &dir.0,
+        Arc::new(TestClock::new(1_700_000_000_000)),
+        projects,
+    );
+
+    let shared_dir = dir.0.join("annotations").join("proj_one");
+    std::fs::create_dir_all(&shared_dir).expect("create proj_one dir");
+    let a1_png = shared_dir.join("a1.png");
+    let b2_png = shared_dir.join("b2.png");
+    std::fs::write(&a1_png, b"unimported-a1-bytes").expect("write a1.png");
+    std::fs::write(&b2_png, b"unimported-b2-bytes").expect("write b2.png");
+    // Uppercase `A1.json` collides case-insensitively with `proj:one`'s `a1`.
+    std::fs::write(
+        shared_dir.join("A1.json"),
+        json!({
+            "id": "A1",
+            "projectId": "proj_one",
+            "number": 1,
+            "revision": 1,
+            "status": "todo",
+            "comment": "Unimported A1 for proj_one",
+            "hasScreenshot": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write A1.json");
+    std::fs::write(
+        shared_dir.join("b2.json"),
+        json!({
+            "id": "b2",
+            "projectId": "proj_one",
+            "number": 2,
+            "revision": 1,
+            "status": "todo",
+            "comment": "Unimported b2 for proj_one",
+            "hasScreenshot": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write b2.json");
+
+    // Seed `proj:one` as already imported with legacy rows `a1` and `b2`; `proj_one` is unimported.
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            let ts = laravel::time::Timestamp::now();
+            let marker = super::legacy_project_marker("proj:one");
+            laravel::db::query!(
+                tx,
+                "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms) VALUES ({marker}, 1)"
+            )
+            .insert()
+            .await?;
+            let empty_payload = "{}";
+            for (num, id) in [(1i64, "a1"), (2i64, "b2")] {
+                laravel::db::query!(
+                    tx,
+                    "INSERT INTO annotations ( \
+                        project_id, annotation_id, number, revision, status, comment, \
+                        summary, question, has_screenshot, screenshot_file, created_at_iso, \
+                        claimed_at_iso, completed_at_iso, payload_json, created_at, updated_at \
+                     ) VALUES ( \
+                        'proj:one', {id}, {num}, 1, 'todo', 'legacy', \
+                        NULL, 0, 1, NULL, '2026-01-01T00:00:00Z', \
+                        NULL, NULL, {empty_payload}, {ts}, {ts} \
+                     )"
+                )
+                .insert()
+                .await?;
+            }
+            laravel::db::query!(
+                tx,
+                "INSERT OR REPLACE INTO annotation_project_sequences (project_id, last_number, revision) \
+                 VALUES ('proj:one', 2, 2)"
+            )
+            .insert()
+            .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .expect("seed proj:one");
+
+    // 1. Replacing `proj:one`'s `a1` with a versioned screenshot tries to retire `a1.png`,
+    //    but MUST preserve it because `A1.json` belongs to unimported `proj_one`.
+    let replacement = format!(
+        "data:image/png;base64,{}",
+        conn_support::base64::encode(b"new-proj-colon-a1")
+    );
+    store
+        .create(
+            "proj:one",
+            rich_capture("a1", "updated", Some(&replacement)),
+        )
+        .await
+        .expect("update proj:one a1");
+    assert_eq!(
+        std::fs::read(&a1_png)
+            .expect("a1.png must survive replacement while A1.json is unimported"),
+        b"unimported-a1-bytes"
+    );
+
+    // 2. Removing `proj:one`'s `b2` tries to retire `b2.png`, but MUST preserve it while `b2.json`
+    //    is unimported.
+    store
+        .remove("proj:one", Some(vec!["b2".to_owned()]), None)
+        .await
+        .expect("remove proj:one b2");
+    assert_eq!(
+        std::fs::read(&b2_png).expect("b2.png must survive removal while b2.json is unimported"),
+        b"unimported-b2-bytes"
+    );
+
+    // 3. Importing `proj_one` now succeeds and reads its preserved legacy screenshot bytes.
+    let imported = store.list("proj_one").await.expect("import proj_one");
+    assert_eq!(ids(&imported), ["A1", "b2"]);
+    let b2_path = store
+        .screenshot_path("proj_one", "b2".to_owned())
+        .await
+        .expect("b2 screenshot_path")
+        .expect("b2 screenshot exists");
+    assert_eq!(
+        std::fs::read(&b2_path).expect("read imported b2.png"),
+        b"unimported-b2-bytes"
+    );
+
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_orphan_sweep_cleans_obsolete_legacy_screenshot_with_project_only_marker() {
+    let dir = Dir::new("startup-sweep-project-only-marker");
+    let app = AppHandle::boot_with_options(&dir.0, None, None)
+        .await
+        .expect("boot app");
+    let projects = Arc::new(FixedProjects(vec![
+        "proj:legacy".into(),
+        "proj_legacy".into(),
+        "proj_unimported".into(),
+    ]));
+    let store1 = Annotations::new(
+        app.clone(),
+        &dir.0,
+        Arc::new(TestClock::new(1_700_000_000_000)),
+        projects.clone(),
+    );
+
+    let proj_dir = dir.0.join("annotations").join("proj_legacy");
+    std::fs::create_dir_all(&proj_dir).expect("create proj_legacy dir");
+
+    // 1. Legacy annotation `a1` imported by an older server that only wrote the whole-project
+    //    marker `annotations:proj:legacy` (no per-item marker, no tombstone).
+    let a1_legacy_png = proj_dir.join("a1.png");
+    std::fs::write(&a1_legacy_png, b"obsolete-a1-legacy-png").expect("write a1.png");
+    std::fs::write(
+        proj_dir.join("a1.json"),
+        json!({
+            "id": "a1",
+            "projectId": "proj:legacy",
+            "number": 1,
+            "revision": 1,
+            "status": "todo",
+            "comment": "Imported under project-only marker",
+            "hasScreenshot": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write a1.json");
+
+    // 2. Legacy annotation `b2` with a live row pointing to a versioned screenshot and ZERO
+    //    `legacy_imports` markers (e.g. older partial import).
+    let b2_legacy_png = proj_dir.join("b2.png");
+    std::fs::write(&b2_legacy_png, b"obsolete-b2-legacy-png").expect("write b2.png");
+    std::fs::write(
+        proj_dir.join("b2.json"),
+        json!({
+            "id": "b2",
+            "projectId": "proj_legacy",
+            "number": 1,
+            "revision": 2,
+            "status": "todo",
+            "comment": "Already live with versioned screenshot",
+            "hasScreenshot": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write b2.json");
+    let b2_versioned_rel = "screenshots/live-b2-nonce/b2.png";
+    let b2_versioned_path = proj_dir.join(b2_versioned_rel);
+    std::fs::create_dir_all(b2_versioned_path.parent().expect("b2 versioned dir"))
+        .expect("create b2 versioned dir");
+    std::fs::write(&b2_versioned_path, b"live-b2-versioned-png").expect("write b2 versioned png");
+
+    // 3. Truly unimported annotation `c3` with no markers, no live row, and no tombstone.
+    let c3_unimported_png = proj_dir.join("c3.png");
+    std::fs::write(&c3_unimported_png, b"unimported-c3-png").expect("write c3.png");
+    std::fs::write(
+        proj_dir.join("c3.json"),
+        json!({
+            "id": "c3",
+            "projectId": "proj_unimported",
+            "number": 1,
+            "revision": 1,
+            "status": "todo",
+            "comment": "Still unimported",
+            "hasScreenshot": true,
+            "createdAt": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("write c3.json");
+
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            let ts = laravel::time::Timestamp::now();
+            let project_only_marker = super::legacy_project_marker("proj:legacy");
+            laravel::db::query!(
+                tx,
+                "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms) \
+                 VALUES ({project_only_marker}, 1)"
+            )
+            .insert()
+            .await?;
+            let empty_payload = "{}";
+            laravel::db::query!(
+                tx,
+                "INSERT INTO annotations ( \
+                    project_id, annotation_id, number, revision, status, comment, \
+                    summary, question, has_screenshot, screenshot_file, created_at_iso, \
+                    claimed_at_iso, completed_at_iso, payload_json, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj:legacy', 'a1', 1, 1, 'todo', 'Imported under project-only marker', \
+                    NULL, 0, 1, NULL, '2026-01-01T00:00:00Z', \
+                    NULL, NULL, {empty_payload}, {ts}, {ts} \
+                 )"
+            )
+            .insert()
+            .await?;
+            laravel::db::query!(
+                tx,
+                "INSERT OR REPLACE INTO annotation_project_sequences (project_id, last_number, revision) \
+                 VALUES ('proj:legacy', 1, 1)"
+            )
+            .insert()
+            .await?;
+            laravel::db::query!(
+                tx,
+                "INSERT INTO annotations ( \
+                    project_id, annotation_id, number, revision, status, comment, \
+                    summary, question, has_screenshot, screenshot_file, created_at_iso, \
+                    claimed_at_iso, completed_at_iso, payload_json, created_at, updated_at \
+                 ) VALUES ( \
+                    'proj_legacy', 'b2', 1, 2, 'todo', 'Already live with versioned screenshot', \
+                    NULL, 0, 1, {b2_versioned_rel}, '2026-01-01T00:00:00Z', \
+                    NULL, NULL, {empty_payload}, {ts}, {ts} \
+                 )"
+            )
+            .insert()
+            .await?;
+            laravel::db::query!(
+                tx,
+                "INSERT OR REPLACE INTO annotation_project_sequences (project_id, last_number, revision) \
+                 VALUES ('proj_legacy', 1, 2)"
+            )
+            .insert()
+            .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .expect("seed legacy project-only and live-row state");
+
+    // Hold a WAL read snapshot while updating `a1` to a versioned screenshot so retirement of the
+    // obsolete legacy `a1.png` is deferred to startup orphan sweep.
+    let reader = rusqlite::Connection::open(app.db_path()).expect("open reader");
+    reader
+        .execute_batch("BEGIN TRANSACTION; SELECT COUNT(*) FROM annotations;")
+        .expect("hold wal reader");
+
+    let new_png = format!(
+        "data:image/png;base64,{}",
+        conn_support::base64::encode(b"new-a1-versioned-png")
+    );
+    store1
+        .create(
+            "proj:legacy",
+            rich_capture("a1", "Updated with versioned screenshot", Some(&new_png)),
+        )
+        .await
+        .expect("update a1 with versioned screenshot");
+
+    let a1_versioned_path = store1
+        .screenshot_path("proj:legacy", "a1".to_owned())
+        .await
+        .expect("versioned screenshot_path")
+        .expect("versioned screenshot exists");
+    assert_ne!(a1_versioned_path, a1_legacy_png);
+    assert!(
+        a1_legacy_png.exists(),
+        "busy WAL checkpoint must defer retiring obsolete legacy a1.png"
+    );
+
+    // Release WAL reader and restart store: startup orphan sweep must sweep obsolete `a1.png` and
+    // `b2.png`, preserve both live versioned screenshots, and preserve unimported `c3.png`.
+    reader.execute_batch("COMMIT;").expect("release reader");
+    drop(reader);
+
+    let store2 = Annotations::new(
+        app.clone(),
+        &dir.0,
+        Arc::new(TestClock::new(1_700_000_002_000)),
+        projects,
+    );
+    store2
+        .list("proj:legacy")
+        .await
+        .expect("list after restart");
+
+    assert!(
+        !a1_legacy_png.exists(),
+        "startup orphan sweep must clean obsolete legacy a1.png under project-only marker"
+    );
+    assert!(
+        !b2_legacy_png.exists(),
+        "startup orphan sweep must clean obsolete legacy b2.png when live row already exists"
+    );
+    assert_eq!(
+        std::fs::read(&a1_versioned_path).expect("live a1 versioned screenshot survives"),
+        b"new-a1-versioned-png"
+    );
+    assert_eq!(
+        std::fs::read(&b2_versioned_path).expect("live b2 versioned screenshot survives"),
+        b"live-b2-versioned-png"
+    );
+    assert_eq!(
+        std::fs::read(&c3_unimported_png).expect("unimported c3.png must survive"),
+        b"unimported-c3-png"
+    );
+
     app.shutdown().await;
 }

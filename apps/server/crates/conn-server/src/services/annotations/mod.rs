@@ -379,13 +379,69 @@ fn dir_has_sweep_candidates(dir: &Path) -> bool {
     false
 }
 
-fn legacy_json_is_imported(
-    path: &Path,
-    stem: &str,
-    imported_items: &HashSet<String>,
-    imported_projects: &HashSet<String>,
-    tombstones: &HashSet<(String, String)>,
-) -> bool {
+struct LegacyImportState {
+    imported_items: HashSet<String>,
+    imported_projects: HashSet<String>,
+    live_rows: HashSet<(String, String)>,
+    tombstones: HashSet<(String, String)>,
+}
+
+impl LegacyImportState {
+    fn is_imported(&self, project_id: &str, annotation_id: &str) -> bool {
+        self.imported_items
+            .contains(&legacy_item_marker(project_id, annotation_id))
+            || self
+                .imported_projects
+                .contains(&legacy_project_marker(project_id))
+            || self
+                .live_rows
+                .contains(&(project_id.to_owned(), annotation_id.to_owned()))
+            || self
+                .tombstones
+                .contains(&(project_id.to_owned(), annotation_id.to_owned()))
+    }
+}
+
+async fn load_legacy_import_state_with_live_rows(
+    live_rows: HashSet<(String, String)>,
+) -> laravel::Result<LegacyImportState> {
+    let tombstone_rows =
+        laravel::db::query!("SELECT project_id, annotation_id FROM annotation_tombstones")
+            .select()
+            .await?;
+    let mut tombstones = HashSet::with_capacity(tombstone_rows.len());
+    for row in tombstone_rows {
+        let project = row.try_get::<String>("project_id")?;
+        let annotation_id = row.try_get::<String>("annotation_id")?;
+        tombstones.insert((project, annotation_id));
+    }
+
+    let import_rows = laravel::db::query!(
+        "SELECT source FROM legacy_imports \
+         WHERE source LIKE 'annotation_item:%' OR source LIKE 'annotations:%'"
+    )
+    .select()
+    .await?;
+    let mut imported_items = HashSet::new();
+    let mut imported_projects = HashSet::new();
+    for row in import_rows {
+        let source = row.try_get::<String>("source")?;
+        if source.starts_with("annotation_item:") {
+            imported_items.insert(source);
+        } else if source.starts_with("annotations:") {
+            imported_projects.insert(source);
+        }
+    }
+
+    Ok(LegacyImportState {
+        imported_items,
+        imported_projects,
+        live_rows,
+        tombstones,
+    })
+}
+
+fn legacy_json_is_imported(path: &Path, stem: &str, import_state: &LegacyImportState) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -407,19 +463,42 @@ fn legacy_json_is_imported(
     let Some(id) = decoded.get("id").and_then(Value::as_str) else {
         return false;
     };
-    if imported_items.contains(&legacy_item_marker(project_id, id)) {
-        return true;
+    import_state.is_imported(project_id, id)
+}
+
+/// Scans `dir` for legacy `<id>.json` files (optionally restricted to lowercase stems in
+/// `filter_stems_lower`) whose annotation has NOT been imported yet according to `import_state`.
+/// Shared by both startup orphan sweeps and post-checkpoint screenshot retirements so neither can
+/// unlink a legacy image still needed by an unimported JSON record.
+fn collect_unimported_legacy_json_stems(
+    dir: &Path,
+    import_state: &LegacyImportState,
+    filter_stems_lower: Option<&HashSet<String>>,
+) -> io::Result<HashSet<String>> {
+    let mut unimported_json_stems = HashSet::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = legacy_json_stem(&name) {
+            let stem_lower = stem.to_ascii_lowercase();
+            if filter_stems_lower.is_some_and(|filter| !filter.contains(&stem_lower)) {
+                continue;
+            }
+            if !legacy_json_is_imported(&entry.path(), stem, import_state) {
+                unimported_json_stems.insert(stem_lower);
+            }
+        }
     }
-    imported_projects.contains(&legacy_project_marker(project_id))
-        && tombstones.contains(&(project_id.to_owned(), id.to_owned()))
+    Ok(unimported_json_stems)
 }
 
 struct OrphanSweepContext {
     live_files: HashSet<String>,
     live_legacy_ids_lower: HashSet<String>,
-    imported_items: HashSet<String>,
-    imported_projects: HashSet<String>,
-    tombstones: HashSet<(String, String)>,
+    import_state: LegacyImportState,
 }
 
 fn cleanup_orphaned_screenshots(dir: &Path, ctx: &OrphanSweepContext) {
@@ -445,33 +524,35 @@ fn cleanup_orphaned_screenshots(dir: &Path, ctx: &OrphanSweepContext) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut unimported_json_stems = HashSet::new();
     let mut legacy_images = Vec::new();
     for entry in entries.flatten() {
         if !entry.file_type().ok().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(stem) = legacy_json_stem(&name) {
-            if !legacy_json_is_imported(
-                &path,
-                stem,
-                &ctx.imported_items,
-                &ctx.imported_projects,
-                &ctx.tombstones,
-            ) {
-                unimported_json_stems.insert(stem.to_ascii_lowercase());
+        if let Some(stem) = legacy_image_stem(&name) {
+            let stem_lower = stem.to_ascii_lowercase();
+            if !ctx.live_legacy_ids_lower.contains(&stem_lower) {
+                legacy_images.push((entry.path(), stem_lower));
             }
-        } else if let Some(stem) = legacy_image_stem(&name) {
-            legacy_images.push((path, stem.to_ascii_lowercase()));
         }
     }
+    if legacy_images.is_empty() {
+        return;
+    }
+
+    let candidate_stems: HashSet<String> = legacy_images
+        .iter()
+        .map(|(_, stem_lower)| stem_lower.clone())
+        .collect();
+    let Ok(unimported_json_stems) =
+        collect_unimported_legacy_json_stems(dir, &ctx.import_state, Some(&candidate_stems))
+    else {
+        return;
+    };
 
     for (path, stem_lower) in legacy_images {
-        if !ctx.live_legacy_ids_lower.contains(&stem_lower)
-            && !unimported_json_stems.contains(&stem_lower)
-        {
+        if !unimported_json_stems.contains(&stem_lower) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -874,80 +955,36 @@ impl Annotations {
             .inner
             .app
             .scope(async || -> laravel::Result<OrphanSweepContext> {
-                let shot_rows = laravel::db::query!(
-                    "SELECT screenshot_file FROM annotations WHERE screenshot_file IS NOT NULL"
+                let annotation_rows = laravel::db::query!(
+                    "SELECT project_id, annotation_id, has_screenshot, screenshot_file \
+                     FROM annotations"
                 )
                 .select()
                 .await?;
-                let live_files = shot_rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        row.try_get::<Option<String>>("screenshot_file")
-                            .ok()
-                            .flatten()
-                    })
-                    .collect();
-
-                let legacy_rows = laravel::db::query!(
-                    "SELECT project_id, annotation_id FROM annotations \
-                     WHERE has_screenshot = 1 AND screenshot_file IS NULL"
-                )
-                .select()
-                .await?;
-                let live_legacy_ids_lower = legacy_rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        let project = row.try_get::<String>("project_id").ok()?;
-                        if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
-                            return None;
-                        }
-                        row.try_get::<String>("annotation_id")
-                            .ok()
-                            .map(|id| id.to_ascii_lowercase())
-                    })
-                    .collect();
-
-                let import_rows = laravel::db::query!(
-                    "SELECT source FROM legacy_imports \
-                     WHERE source LIKE 'annotation_item:%' OR source LIKE 'annotations:%'"
-                )
-                .select()
-                .await?;
-                let mut imported_items = HashSet::new();
-                let mut imported_projects = HashSet::new();
-                for row in import_rows {
-                    if let Ok(source) = row.try_get::<String>("source") {
-                        if source.starts_with("annotation_item:") {
-                            imported_items.insert(source);
-                        } else if source.starts_with("annotations:") {
-                            imported_projects.insert(source);
-                        }
+                let mut live_files = HashSet::new();
+                let mut live_legacy_ids_lower = HashSet::new();
+                let mut live_rows = HashSet::with_capacity(annotation_rows.len());
+                for row in annotation_rows {
+                    let project = row.try_get::<String>("project_id")?;
+                    let annotation_id = row.try_get::<String>("annotation_id")?;
+                    let has_screenshot = row.try_get::<bool>("has_screenshot")?;
+                    let screenshot_file = row.try_get::<Option<String>>("screenshot_file")?;
+                    if let Some(rel) = screenshot_file {
+                        live_files.insert(rel);
+                    } else if has_screenshot
+                        && folder_name(&project).eq_ignore_ascii_case(&target_dir)
+                    {
+                        live_legacy_ids_lower.insert(annotation_id.to_ascii_lowercase());
                     }
+                    live_rows.insert((project, annotation_id));
                 }
 
-                let tombstone_rows = laravel::db::query!(
-                    "SELECT project_id, annotation_id FROM annotation_tombstones"
-                )
-                .select()
-                .await?;
-                let tombstones = tombstone_rows
-                    .into_iter()
-                    .filter_map(|row| {
-                        let project = row.try_get::<String>("project_id").ok()?;
-                        if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
-                            return None;
-                        }
-                        let annotation_id = row.try_get::<String>("annotation_id").ok()?;
-                        Some((project, annotation_id))
-                    })
-                    .collect();
+                let import_state = load_legacy_import_state_with_live_rows(live_rows).await?;
 
                 Ok(OrphanSweepContext {
                     live_files,
                     live_legacy_ids_lower,
-                    imported_items,
-                    imported_projects,
-                    tombstones,
+                    import_state,
                 })
             })
             .await
@@ -992,7 +1029,8 @@ impl Annotations {
     ///
     /// Legacy `<dir>/<id>.<ext>` files are unlinked ONLY when zero live annotations across ALL
     /// projects with the same sanitized directory (matched case-insensitively on both folder name
-    /// and annotation id) still reference that legacy path.
+    /// and annotation id) still reference that legacy path AND no unimported `<id>.json` file in
+    /// `dir` (matched case-insensitively on `<id>`) still belongs to an unimported project.
     async fn retire_screenshots_after_checkpoint(
         &self,
         dir_name: &str,
@@ -1011,72 +1049,51 @@ impl Annotations {
             return;
         };
 
-        let safe_legacy_ids = if legacy_ids.is_empty() {
-            Vec::new()
+        let (safe_legacy_ids, import_state) = if legacy_ids.is_empty() {
+            (Vec::new(), None)
         } else {
             let target_dir = dir_name.to_owned();
-            if let [single_id] = legacy_ids.as_slice() {
-                let target_id = single_id.clone();
-                let still_referenced = self
-                    .inner
-                    .app
-                    .scope(async || -> laravel::Result<bool> {
-                        let rows = laravel::db::query!(
-                            "SELECT project_id, annotation_id FROM annotations \
-                             WHERE has_screenshot = 1 AND screenshot_file IS NULL \
-                               AND LOWER(annotation_id) = LOWER({target_id})"
+            let check_result = self
+                .inner
+                .app
+                .scope(
+                    async || -> laravel::Result<(Vec<String>, Option<LegacyImportState>)> {
+                        let annotation_rows = laravel::db::query!(
+                            "SELECT project_id, annotation_id, has_screenshot, screenshot_file \
+                             FROM annotations"
                         )
                         .select()
                         .await?;
-                        Ok(rows.into_iter().any(|row| {
-                            let Ok(project) = row.try_get::<String>("project_id") else {
-                                return false;
-                            };
-                            let Ok(annotation_id) = row.try_get::<String>("annotation_id") else {
-                                return false;
-                            };
-                            folder_name(&project).eq_ignore_ascii_case(&target_dir)
-                                && annotation_id.eq_ignore_ascii_case(&target_id)
-                        }))
-                    })
-                    .await;
-                match still_referenced {
-                    Ok(false) => legacy_ids,
-                    Ok(true) | Err(_) => Vec::new(),
-                }
-            } else {
-                let live_legacy_ids = self
-                    .inner
-                    .app
-                    .scope(async || -> laravel::Result<HashSet<String>> {
-                        let rows = laravel::db::query!(
-                            "SELECT project_id, annotation_id FROM annotations \
-                             WHERE has_screenshot = 1 AND screenshot_file IS NULL"
-                        )
-                        .select()
-                        .await?;
-                        Ok(rows
-                            .into_iter()
-                            .filter_map(|row| {
-                                let project = row.try_get::<String>("project_id").ok()?;
-                                if !folder_name(&project).eq_ignore_ascii_case(&target_dir) {
-                                    return None;
-                                }
-                                row.try_get::<String>("annotation_id")
-                                    .ok()
-                                    .map(|id| id.to_ascii_lowercase())
-                            })
-                            .collect())
-                    })
-                    .await;
-                match live_legacy_ids {
-                    Ok(referenced) => legacy_ids
-                        .into_iter()
-                        .filter(|id| !referenced.contains(&id.to_ascii_lowercase()))
-                        .collect(),
-                    Err(_) => Vec::new(),
-                }
-            }
+                        let mut live_legacy_ids_lower = HashSet::new();
+                        let mut live_rows = HashSet::with_capacity(annotation_rows.len());
+                        for row in annotation_rows {
+                            let project = row.try_get::<String>("project_id")?;
+                            let annotation_id = row.try_get::<String>("annotation_id")?;
+                            let has_screenshot = row.try_get::<bool>("has_screenshot")?;
+                            let screenshot_file =
+                                row.try_get::<Option<String>>("screenshot_file")?;
+                            if has_screenshot
+                                && screenshot_file.is_none()
+                                && folder_name(&project).eq_ignore_ascii_case(&target_dir)
+                            {
+                                live_legacy_ids_lower.insert(annotation_id.to_ascii_lowercase());
+                            }
+                            live_rows.insert((project, annotation_id));
+                        }
+                        let candidates: Vec<String> = legacy_ids
+                            .iter()
+                            .filter(|id| !live_legacy_ids_lower.contains(&id.to_ascii_lowercase()))
+                            .cloned()
+                            .collect();
+                        if candidates.is_empty() {
+                            return Ok((Vec::new(), None));
+                        }
+                        let state = load_legacy_import_state_with_live_rows(live_rows).await?;
+                        Ok((candidates, Some(state)))
+                    },
+                )
+                .await;
+            check_result.unwrap_or_default()
         };
 
         if versioned_files.is_empty() && safe_legacy_ids.is_empty() {
@@ -1106,8 +1123,24 @@ impl Annotations {
             for rel in &versioned_files {
                 remove_versioned_screenshot(&dir_owned, rel);
             }
-            for id in &safe_legacy_ids {
-                remove_screenshots(&dir_owned, id, None);
+            if let Some(import_state) = import_state.as_ref()
+                && !safe_legacy_ids.is_empty()
+            {
+                let target_stems: HashSet<String> = safe_legacy_ids
+                    .iter()
+                    .map(|id| id.to_ascii_lowercase())
+                    .collect();
+                if let Ok(unimported_stems) = collect_unimported_legacy_json_stems(
+                    &dir_owned,
+                    import_state,
+                    Some(&target_stems),
+                ) {
+                    for id in &safe_legacy_ids {
+                        if !unimported_stems.contains(&id.to_ascii_lowercase()) {
+                            remove_screenshots(&dir_owned, id, None);
+                        }
+                    }
+                }
             }
             drop(_file_lock);
             drop(_shot_guard);

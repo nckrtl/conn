@@ -773,12 +773,11 @@ impl ScheduledTasks {
         }
     }
 
-    async fn log(
-        &self,
+    fn build_delivery_row(
         logged: &Logged<'_>,
         outcome: &str,
         details: LogDetails,
-    ) -> Result<(), TaskError> {
+    ) -> store::DeliveryRow {
         let Logged {
             task_id,
             delivery_id,
@@ -786,19 +785,15 @@ impl ScheduledTasks {
             request,
             body,
         } = *logged;
-        // Require the task to exist, so a delete cannot leave deliveries behind.
-        if self.find(task_id).await.is_none() {
-            return Ok(());
-        }
-        let (logged, truncated) = logged_body(body);
-        let row = store::DeliveryRow {
+        let (logged_text, truncated) = logged_body(body);
+        store::DeliveryRow {
             delivery_id: delivery_id.to_owned(),
             task_id: task_id.to_owned(),
             received_at: received_at.to_owned(),
             method: request.method.clone(),
             query: template::redact_query(&request.query),
             headers_json: ordered_object(&template::redact_headers(&request.headers)),
-            body: logged,
+            body: logged_text,
             body_bytes: i64::try_from(body.len()).unwrap_or(i64::MAX),
             body_truncated: truncated,
             outcome: outcome.to_owned(),
@@ -808,10 +803,23 @@ impl ScheduledTasks {
                 .rendered_prompt
                 .map(|p| js_prefix(&p, LOG_PROMPT_LIMIT).to_owned()),
             error: details.error,
-        };
+        }
+    }
+
+    async fn log(
+        &self,
+        logged: &Logged<'_>,
+        outcome: &str,
+        details: LogDetails,
+    ) -> Result<(), TaskError> {
+        // Require the task to exist, so a delete cannot leave deliveries behind.
+        if self.find(logged.task_id).await.is_none() {
+            return Ok(());
+        }
+        let row = Self::build_delivery_row(logged, outcome, details);
         store::record(&self.inner.app, &row)
             .await
-            .map_err(|_| TaskError::new("Could not record webhook delivery.", Some(task_id)))
+            .map_err(|_| TaskError::new("Could not record webhook delivery.", Some(logged.task_id)))
     }
 
     pub(super) async fn release_replay(&self, delivery_id: &str) {
@@ -1027,27 +1035,12 @@ impl ScheduledTasks {
             drop(place);
             return Err(TaskError::new("Server is shutting down.", None));
         }
-        // Checked and claimed in one transaction, so two requests with one key run once.
-        if !replay_key.is_empty() {
-            let claimed = store::claim_replay_key(
-                &self.inner.app,
-                &hooks.replay_claim_lock,
-                &task.id,
-                &replay_key,
-                &delivery_id,
-                now,
-            )
-            .await
-            .map_err(|_| dedupe_error())?;
-            if !claimed {
-                drop(place);
-                return Ok(TriggerResult::Accepted {
-                    delivery_id,
-                    outcome: "duplicate",
-                });
-            }
+        if self.find(&task.id).await.is_none() {
+            drop(place);
+            return Ok(TriggerResult::NotFound);
         }
-        if let Err(error) = log(
+        let pending_row = Self::build_delivery_row(
+            &logged,
             "accepted",
             LogDetails {
                 signature_verified: signed,
@@ -1055,12 +1048,41 @@ impl ScheduledTasks {
                 rendered_prompt: Some(rendered.prompt.clone()),
                 error: None,
             },
+        );
+        // Check and claim the replay key together with inserting the `'pending'` accepted delivery
+        // row in ONE SQLite write-locked transaction, so a crash cannot leave an orphan replay key
+        // without a pending delivery row for startup recovery to settle.
+        let claimed = store::claim_and_record_pending_delivery(
+            &self.inner.app,
+            &hooks.replay_claim_lock,
+            &replay_key,
+            now,
+            &pending_row,
         )
         .await
-        {
-            self.release_replay(&delivery_id).await;
-            drop(admission);
-            return Err(error);
+        .map_err(|_| {
+            if replay_key.is_empty() {
+                TaskError::new("Could not record webhook delivery.", Some(&task.id))
+            } else {
+                dedupe_error()
+            }
+        })?;
+        if !claimed {
+            drop(place);
+            if State::take_log_slot(&hooks.dedupe_log, &task.id, now, DEDUPE_LOG_PER_MINUTE) {
+                log(
+                    "duplicate",
+                    LogDetails {
+                        signature_verified: signed,
+                        ..LogDetails::default()
+                    },
+                )
+                .await?;
+            }
+            return Ok(TriggerResult::Accepted {
+                delivery_id,
+                outcome: "duplicate",
+            });
         }
         #[cfg(test)]
         {

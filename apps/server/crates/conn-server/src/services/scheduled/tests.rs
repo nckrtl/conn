@@ -4594,3 +4594,89 @@ async fn startup_recovery_settles_pending_webhook_deliveries_and_preserves_start
     service.stop().await;
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn startup_recovery_settles_pending_delivery_after_signature_rejection_flood() {
+    let env = Env::new("startup-pending-flood", "2026-04-01T00:00:00.000Z");
+    let app = env.app().await;
+    let now = ms("2026-04-01T00:00:00.000Z");
+    let claim_lock = tokio::sync::Mutex::new(());
+    let task_id = "scheduled-task:flood-hook";
+
+    let make_row =
+        |delivery_id: &str, outcome: &str, received_at: &str| super::webhook::store::DeliveryRow {
+            delivery_id: delivery_id.to_owned(),
+            task_id: task_id.to_owned(),
+            received_at: received_at.to_owned(),
+            method: "POST".to_owned(),
+            query: String::new(),
+            headers_json: "{}".to_owned(),
+            body: "{}".to_owned(),
+            body_bytes: 2,
+            body_truncated: false,
+            outcome: outcome.to_owned(),
+            signature_verified: outcome == "accepted",
+            missing_fields_json: "[]".to_owned(),
+            rendered_prompt: (outcome == "accepted").then(|| "prompt".to_owned()),
+            error: None,
+        };
+
+    // 1. Atomically claim the replay key and record the queued `'pending'` delivery.
+    let pending = make_row("del-queued-1", "accepted", "2026-04-01T00:00:00.000Z");
+    assert!(
+        super::webhook::store::claim_and_record_pending_delivery(
+            &app,
+            &claim_lock,
+            "rk-flood-1",
+            now,
+            &pending,
+        )
+        .await
+        .expect("atomic claim and pending record")
+    );
+
+    // 2. Flood the same task with 55 newer signature rejections (> 50-row main retention cap).
+    for i in 1..=55 {
+        let rej = make_row(
+            &format!("del-rej-{i:02}"),
+            "rejected_signature",
+            &format!("2026-04-01T00:00:{i:02}.000Z"),
+        );
+        super::webhook::store::record(&app, &rej)
+            .await
+            .expect("record signature rejection");
+    }
+
+    // The queued `'pending'` delivery MUST survive the 55-rejection flood.
+    let before_restart = super::webhook::store::get(&app, task_id, "del-queued-1")
+        .await
+        .expect("get pending before restart")
+        .expect("queued pending delivery must not be pruned by retention");
+    assert_eq!(before_restart.outcome, "accepted");
+    assert!(
+        super::webhook::store::has_replay_key(&app, task_id, "rk-flood-1", now)
+            .await
+            .expect("replay key held before restart")
+    );
+
+    // 3. Boot a fresh `ScheduledTasks` (`recover_interrupted_runs`): settles the surviving pending
+    //    delivery to `dispatch_failed`, deletes its replay key, and prunes back to 50 rows.
+    let service = env.start(Fake::default(), "UTC", false).await;
+    assert!(
+        !super::webhook::store::has_replay_key(&app, task_id, "rk-flood-1", now)
+            .await
+            .expect("replay key released on startup"),
+        "startup recovery MUST delete replay key of queued delivery that survived signature flood"
+    );
+    assert_eq!(
+        super::webhook::store::list(&app, task_id)
+            .await
+            .expect("list after startup")
+            .len(),
+        usize::try_from(super::webhook::store::MAIN_RETENTION).expect("retention"),
+        "settled delivery becomes eligible for normal 50-row retention pruning"
+    );
+
+    service.stop().await;
+    app.shutdown().await;
+}

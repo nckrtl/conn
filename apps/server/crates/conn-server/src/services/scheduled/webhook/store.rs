@@ -99,12 +99,14 @@ async fn prune(
     };
     let task_id = task_id.to_owned();
     let bucket = bucket.to_owned();
-    // Unstarted deliveries must survive until settlement can release their replay keys.
+    // Never prune queued unstarted (`dispatch_state = 'pending'`) deliveries so shutdown and
+    // startup settlement always find them and release their replay keys. Once a delivery moves to
+    // `'started'` or `'failed'`, normal per-bucket retention applies.
     laravel::db::query!(
         tx,
         "DELETE FROM scheduled_task_webhook_deliveries
          WHERE task_id = {task_id}
-           AND NOT (outcome = 'accepted' AND dispatch_state = 'pending')
+           AND dispatch_state != 'pending'
            AND (CASE WHEN outcome = 'filtered' THEN 'filtered'
                      WHEN outcome IN ('duplicate', 'coalesced', 'rate_limited')
                        OR error = 'The filled-in prompt is too long.' THEN 'dedupe'
@@ -123,55 +125,59 @@ async fn prune(
     Ok(())
 }
 
+async fn insert_delivery_tx(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    row: &DeliveryRow,
+) -> laravel::Result<()> {
+    let delivery_id = row.delivery_id.clone();
+    let task_id = row.task_id.clone();
+    let received_at = row.received_at.clone();
+    let method = row.method.clone();
+    let query = row.query.clone();
+    let headers_json = row.headers_json.clone();
+    let body = row.body.clone();
+    let body_bytes = row.body_bytes;
+    let body_truncated = row.body_truncated;
+    let outcome = row.outcome.clone();
+    let signature_verified = row.signature_verified;
+    let missing_fields_json = row.missing_fields_json.clone();
+    let rendered_prompt = row.rendered_prompt.clone();
+    let error = row.error.clone();
+    let dispatch_state = if row.outcome == "accepted" {
+        "pending"
+    } else {
+        "settled"
+    };
+    laravel::db::query!(
+        tx,
+        "INSERT INTO scheduled_task_webhook_deliveries (
+           delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes,
+           body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error,
+           dispatch_state)
+         VALUES (
+           {delivery_id}, {task_id}, {received_at}, {method}, {query}, {headers_json}, {body}, {body_bytes},
+           {body_truncated}, {outcome}, {signature_verified}, {missing_fields_json}, {rendered_prompt}, {error},
+           {dispatch_state})
+         ON CONFLICT (delivery_id) DO UPDATE SET
+           outcome = excluded.outcome,
+           signature_verified = excluded.signature_verified,
+           missing_fields_json = excluded.missing_fields_json,
+           rendered_prompt = excluded.rendered_prompt,
+           error = excluded.error,
+           dispatch_state = excluded.dispatch_state"
+    )
+    .insert()
+    .await?;
+    prune(tx, &row.task_id, bucket(&row.outcome, row.error.as_deref())).await?;
+    Ok(())
+}
+
 /// `recordDelivery`: writes the row and trims its bucket. A second write of the same id
 /// replaces the outcome fields.
 pub async fn record(app: &AppHandle, row: &DeliveryRow) -> Result<()> {
     let row = row.clone();
     app.scope(async || {
-        laravel::db::transaction(async |tx| {
-            let delivery_id = row.delivery_id.clone();
-            let task_id = row.task_id.clone();
-            let received_at = row.received_at.clone();
-            let method = row.method.clone();
-            let query = row.query.clone();
-            let headers_json = row.headers_json.clone();
-            let body = row.body.clone();
-            let body_bytes = row.body_bytes;
-            let body_truncated = row.body_truncated;
-            let outcome = row.outcome.clone();
-            let signature_verified = row.signature_verified;
-            let missing_fields_json = row.missing_fields_json.clone();
-            let rendered_prompt = row.rendered_prompt.clone();
-            let error = row.error.clone();
-            let dispatch_state = if row.outcome == "accepted" {
-                "pending"
-            } else {
-                "settled"
-            };
-            laravel::db::query!(
-                tx,
-                "INSERT INTO scheduled_task_webhook_deliveries (
-                   delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes,
-                   body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error,
-                   dispatch_state)
-                 VALUES (
-                   {delivery_id}, {task_id}, {received_at}, {method}, {query}, {headers_json}, {body}, {body_bytes},
-                   {body_truncated}, {outcome}, {signature_verified}, {missing_fields_json}, {rendered_prompt}, {error},
-                   {dispatch_state})
-                 ON CONFLICT (delivery_id) DO UPDATE SET
-                   outcome = excluded.outcome,
-                   signature_verified = excluded.signature_verified,
-                   missing_fields_json = excluded.missing_fields_json,
-                   rendered_prompt = excluded.rendered_prompt,
-                   error = excluded.error,
-                   dispatch_state = excluded.dispatch_state"
-            )
-            .insert()
-            .await?;
-            prune(tx, &row.task_id, bucket(&row.outcome, row.error.as_deref())).await?;
-            Ok(())
-        })
-        .await
+        laravel::db::transaction(async |tx| insert_delivery_tx(tx, &row).await).await
     })
     .await
     .map_err(|e| format!("{e:#}"))
@@ -237,6 +243,17 @@ pub async fn mark_dispatched(app: &AppHandle, delivery_id: &str) -> Result<bool>
             .update()
             .await?;
             if updated > 0 {
+                let rows = laravel::db::query!(
+                    tx,
+                    "SELECT task_id FROM scheduled_task_webhook_deliveries
+                     WHERE delivery_id = {delivery_id}"
+                )
+                .select()
+                .await?;
+                if let Some(found) = rows.first() {
+                    let task: String = found.try_get("task_id")?;
+                    prune(tx, &task, bucket("accepted", None)).await?;
+                }
                 return Ok(true);
             }
             let rows = laravel::db::query!(
@@ -497,6 +514,47 @@ pub async fn has_replay_key(app: &AppHandle, task_id: &str, key: &str, now: i64)
     .map_err(|e| format!("{e:#}"))
 }
 
+async fn claim_replay_key_tx(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    task_id: &str,
+    key: &str,
+    delivery_id: &str,
+    now: i64,
+) -> laravel::Result<bool> {
+    let task_id = task_id.to_owned();
+    let key = key.to_owned();
+    let delivery_id = delivery_id.to_owned();
+    let expires_at = now.saturating_add(REPLAY_KEY_MS);
+    // Execute a write first so SQLite acquires the RESERVED write lock before reading,
+    // avoiding WAL SQLITE_BUSY_SNAPSHOT when another writer commits concurrently.
+    laravel::db::query!(
+        tx,
+        "DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= {now}"
+    )
+    .delete()
+    .await?;
+    let held = !laravel::db::query!(
+        tx,
+        "SELECT 1 FROM scheduled_task_webhook_replay_keys
+         WHERE task_id = {task_id} AND replay_key = {key} AND expires_at > {now}
+         LIMIT 1"
+    )
+    .select()
+    .await?
+    .is_empty();
+    if held {
+        return Ok(false);
+    }
+    laravel::db::query!(
+        tx,
+        "INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
+         VALUES ({task_id}, {key}, {delivery_id}, {expires_at})"
+    )
+    .insert()
+    .await?;
+    Ok(true)
+}
+
 /// `claimReplayKey`, with `hasReplayKey` in the same transaction: drops expired keys and
 /// records this one for 7 days. `false` when a live key already holds it.
 pub async fn claim_replay_key(
@@ -514,36 +572,45 @@ pub async fn claim_replay_key(
     let task_id = task_id.to_owned();
     let key = key.to_owned();
     let delivery_id = delivery_id.to_owned();
-    let expires_at = now.saturating_add(REPLAY_KEY_MS);
     app.scope(async || {
         laravel::db::transaction(async |tx| {
-            // Execute a write first so SQLite acquires the RESERVED write lock before reading,
-            // avoiding WAL SQLITE_BUSY_SNAPSHOT when another writer commits concurrently.
-            laravel::db::query!(
-                tx,
-                "DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= {now}"
-            )
-            .delete()
-            .await?;
-            let held = !laravel::db::query!(
-                tx,
-                "SELECT 1 FROM scheduled_task_webhook_replay_keys
-                 WHERE task_id = {task_id} AND replay_key = {key} AND expires_at > {now}
-                 LIMIT 1"
-            )
-            .select()
-            .await?
-            .is_empty();
-            if held {
+            claim_replay_key_tx(tx, &task_id, &key, &delivery_id, now).await
+        })
+        .await
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// Atomically claims `replay_key` (when non-empty) and inserts the `'pending'` accepted delivery
+/// row (plus non-pending retention pruning) in ONE SQLite write-locked transaction.
+///
+/// Either both the replay key and the `'pending'` delivery row commit together, or neither does,
+/// so startup recovery always has the `'pending'` row to settle and release its replay key.
+/// Returns `Ok(false)` without inserting the pending row when a live replay key already exists.
+pub async fn claim_and_record_pending_delivery(
+    app: &AppHandle,
+    claim_lock: &Mutex<()>,
+    replay_key: &str,
+    now: i64,
+    row: &DeliveryRow,
+) -> Result<bool> {
+    let _guard = if replay_key.is_empty() {
+        None
+    } else {
+        Some(claim_lock.lock().await)
+    };
+    let replay_key = replay_key.to_owned();
+    let row = row.clone();
+    app.scope(async || {
+        laravel::db::transaction(async |tx| {
+            if !replay_key.is_empty()
+                && !claim_replay_key_tx(tx, &row.task_id, &replay_key, &row.delivery_id, now)
+                    .await?
+            {
                 return Ok(false);
             }
-            laravel::db::query!(
-                tx,
-                "INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
-                 VALUES ({task_id}, {key}, {delivery_id}, {expires_at})"
-            )
-            .insert()
-            .await?;
+            insert_delivery_tx(tx, &row).await?;
             Ok(true)
         })
         .await
@@ -922,20 +989,16 @@ mod tests {
     async fn retention_keeps_each_bucket_apart() {
         let (dir, app) = boot_temp("retention").await;
         for i in 0..60 {
+            let id = format!("m{i}");
             record(
                 &app,
-                &row(
-                    &format!("m{i}"),
-                    "accepted",
-                    &format!("2026-01-01T00:00:{i:02}.000Z"),
-                ),
+                &row(&id, "accepted", &format!("2026-01-01T00:00:{i:02}.000Z")),
             )
             .await
             .expect("record");
             assert!(
-                mark_dispatched(&app, &format!("m{i}"))
-                    .await
-                    .expect("mark started")
+                mark_dispatched(&app, &id).await.expect("mark_dispatched"),
+                "started delivery should become eligible for retention pruning"
             );
         }
         for i in 0..30 {
@@ -1355,6 +1418,322 @@ mod tests {
             .expect("found");
         assert_eq!(loaded.outcome, "dispatch_failed");
         assert_eq!(loaded.error.as_deref(), Some("boom"));
+        app.shutdown().await;
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn pending_delivery_survives_retention_flood_and_settles_with_replay_key_cleanup() {
+        let (dir, app) = boot_temp("pending-survives-prune").await;
+        let lock = Mutex::new(());
+        let now = 1_782_896_400_000_i64;
+
+        let make_row = |task_id: &str, id: &str, outcome: &str, at: &str| {
+            let mut r = row(id, outcome, at);
+            r.task_id = task_id.to_owned();
+            r
+        };
+
+        // Part 1: Shutdown settlement (`settle_unstarted_delivery`) after 55 newer signature
+        // rejections in the same `main` bucket.
+        let pending_shutdown = make_row(
+            "t-shutdown",
+            "del-pending-shutdown",
+            "accepted",
+            "2026-04-01T00:00:00.000Z",
+        );
+        assert!(
+            claim_and_record_pending_delivery(&app, &lock, "rk-shutdown", now, &pending_shutdown)
+                .await
+                .expect("claim and record pending")
+        );
+        for i in 1..=55 {
+            record(
+                &app,
+                &make_row(
+                    "t-shutdown",
+                    &format!("rej-s-{i:02}"),
+                    "rejected_signature",
+                    &format!("2026-04-01T00:00:{i:02}.000Z"),
+                ),
+            )
+            .await
+            .expect("record rejection");
+        }
+        let survived_shutdown = get(&app, "t-shutdown", "del-pending-shutdown")
+            .await
+            .expect("get pending")
+            .expect("queued pending delivery MUST NOT be pruned by newer rejections");
+        assert_eq!(survived_shutdown.outcome, "accepted");
+        assert!(
+            has_replay_key(&app, "t-shutdown", "rk-shutdown", now)
+                .await
+                .expect("check replay key"),
+            "replay key still held while delivery is pending"
+        );
+        assert_eq!(
+            list(&app, "t-shutdown").await.expect("list").len(),
+            usize::try_from(MAIN_RETENTION).expect("retention") + 1,
+            "50 newest rejections plus 1 protected pending delivery"
+        );
+
+        assert!(
+            settle_unstarted_delivery(&app, "del-pending-shutdown", "Server is shutting down.")
+                .await
+                .expect("settle shutdown pending"),
+            "shutdown settlement MUST find and settle the unpruned pending delivery"
+        );
+        assert!(
+            !has_replay_key(&app, "t-shutdown", "rk-shutdown", now)
+                .await
+                .expect("check replay key after shutdown settle"),
+            "shutdown settlement MUST delete the pending delivery's replay key"
+        );
+        assert_eq!(
+            list(&app, "t-shutdown")
+                .await
+                .expect("list after settle")
+                .len(),
+            usize::try_from(MAIN_RETENTION).expect("retention"),
+            "once settled away from 'pending', normal 50-row retention applies"
+        );
+
+        // Part 2: Startup recovery (`settle_all_unstarted_deliveries`) after 55 newer signature
+        // rejections, plus a second pending delivery within the top 50 to observe `dispatch_failed`
+        // directly before subsequent rejections prune it.
+        let pending_startup = make_row(
+            "t-startup",
+            "del-pending-startup",
+            "accepted",
+            "2026-04-01T00:00:00.000Z",
+        );
+        assert!(
+            claim_and_record_pending_delivery(&app, &lock, "rk-startup", now, &pending_startup)
+                .await
+                .expect("claim and record startup pending")
+        );
+        for i in 1..=55 {
+            record(
+                &app,
+                &make_row(
+                    "t-startup",
+                    &format!("rej-b-{i:02}"),
+                    "rejected_signature",
+                    &format!("2026-04-01T00:00:{i:02}.000Z"),
+                ),
+            )
+            .await
+            .expect("record rejection");
+        }
+        let pending_recent = make_row(
+            "t-startup",
+            "del-pending-recent",
+            "accepted",
+            "2026-04-01T00:01:00.000Z",
+        );
+        assert!(
+            claim_and_record_pending_delivery(&app, &lock, "rk-recent", now, &pending_recent)
+                .await
+                .expect("claim and record recent pending")
+        );
+        assert!(
+            get(&app, "t-startup", "del-pending-startup")
+                .await
+                .expect("get startup pending")
+                .is_some(),
+            "older pending delivery MUST survive 55 newer signature rejections"
+        );
+
+        let settled_count =
+            settle_all_unstarted_deliveries(&app, "Server restarted before this delivery ran.")
+                .await
+                .expect("startup settle");
+        assert_eq!(settled_count, 2);
+        assert!(
+            !has_replay_key(&app, "t-startup", "rk-startup", now)
+                .await
+                .expect("check rk-startup"),
+            "startup settlement MUST release replay key of flood-survived pending delivery"
+        );
+        assert!(
+            !has_replay_key(&app, "t-startup", "rk-recent", now)
+                .await
+                .expect("check rk-recent"),
+            "startup settlement MUST release replay key of recent pending delivery"
+        );
+        let settled_recent = get(&app, "t-startup", "del-pending-recent")
+            .await
+            .expect("get recent after settle")
+            .expect("recent delivery stays within top 50");
+        assert_eq!(settled_recent.outcome, "dispatch_failed");
+        assert_eq!(
+            list(&app, "t-startup")
+                .await
+                .expect("list after startup settle")
+                .len(),
+            usize::try_from(MAIN_RETENTION).expect("retention"),
+            "older settled delivery is pruned back to 50 once dispatch_state leaves 'pending'"
+        );
+
+        // Once settled, 55 newer rejections now prune `del-pending-recent` normally.
+        for i in 1..=55 {
+            record(
+                &app,
+                &make_row(
+                    "t-startup",
+                    &format!("rej-after-{i:02}"),
+                    "rejected_signature",
+                    &format!("2026-04-01T00:02:{i:02}.000Z"),
+                ),
+            )
+            .await
+            .expect("record later rejection");
+        }
+        assert!(
+            get(&app, "t-startup", "del-pending-recent")
+                .await
+                .expect("get recent after later flood")
+                .is_none(),
+            "settled delivery MUST be eligible for normal retention pruning"
+        );
+
+        app.shutdown().await;
+        std::fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn claim_and_record_pending_delivery_is_atomic_and_rejects_duplicates() {
+        let (dir, app) = boot_temp("atomic-claim-pending").await;
+        let lock = Mutex::new(());
+        let now = 1_782_896_400_000_i64;
+
+        // 1. Inject a failure on `scheduled_task_webhook_deliveries` INSERT to prove that claiming
+        //    the replay key and recording the pending row happen in ONE transaction (rollback
+        //    leaves neither the replay key nor the delivery row behind).
+        app.scope(async || {
+            laravel::db::query!(
+                "CREATE TRIGGER fail_webhook_delivery_insert \
+                 BEFORE INSERT ON scheduled_task_webhook_deliveries \
+                 BEGIN \
+                   SELECT RAISE(ABORT, 'injected delivery insert failure'); \
+                 END;"
+            )
+            .statement()
+            .await
+        })
+        .await
+        .expect("create trigger");
+
+        let aborted = row("del-aborted", "accepted", "2026-04-01T00:00:00.000Z");
+        let err = claim_and_record_pending_delivery(&app, &lock, "rk-atomic", now, &aborted)
+            .await
+            .expect_err("injected trigger must fail transaction");
+        assert!(
+            err.contains("injected delivery insert failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !has_replay_key(&app, "t", "rk-atomic", now)
+                .await
+                .expect("check replay key after rollback"),
+            "failed pending-row insert MUST roll back the replay-key claim atomically"
+        );
+        assert!(
+            get(&app, "t", "del-aborted")
+                .await
+                .expect("get aborted")
+                .is_none(),
+            "rolled-back pending delivery must not exist"
+        );
+
+        // Drop the trigger so the atomic commit succeeds.
+        app.scope(async || {
+            laravel::db::query!("DROP TRIGGER fail_webhook_delivery_insert;")
+                .statement()
+                .await
+        })
+        .await
+        .expect("drop trigger");
+
+        // 2. Fresh claim commits BOTH the replay key AND the `'pending'` accepted delivery row.
+        let fresh = row("del-fresh", "accepted", "2026-04-01T00:00:01.000Z");
+        assert!(
+            claim_and_record_pending_delivery(&app, &lock, "rk-atomic", now, &fresh)
+                .await
+                .expect("fresh atomic claim"),
+            "fresh replay key must claim and record pending delivery"
+        );
+        assert!(
+            has_replay_key(&app, "t", "rk-atomic", now)
+                .await
+                .expect("replay key committed"),
+            "replay key must be committed atomically with pending delivery"
+        );
+        let stored = get(&app, "t", "del-fresh")
+            .await
+            .expect("get fresh")
+            .expect("pending row committed");
+        assert_eq!(stored.outcome, "accepted");
+        let dispatch_state: String = app
+            .scope(async || {
+                let rows = laravel::db::query!(
+                    "SELECT dispatch_state FROM scheduled_task_webhook_deliveries \
+                     WHERE delivery_id = 'del-fresh'"
+                )
+                .select()
+                .await?;
+                rows[0].try_get("dispatch_state")
+            })
+            .await
+            .expect("read dispatch_state");
+        assert_eq!(dispatch_state, "pending");
+
+        // 3. Duplicate claim with the same live replay key returns `Ok(false)` and does NOT insert
+        //    a pending delivery row.
+        let dup = row("del-dup", "accepted", "2026-04-01T00:00:02.000Z");
+        assert!(
+            !claim_and_record_pending_delivery(&app, &lock, "rk-atomic", now + 1_000, &dup)
+                .await
+                .expect("duplicate check"),
+            "live replay key must reject duplicate"
+        );
+        assert!(
+            get(&app, "t", "del-dup").await.expect("get dup").is_none(),
+            "duplicate rejection MUST NOT insert a pending delivery row"
+        );
+        assert!(
+            has_replay_key(&app, "t", "rk-atomic", now + 1_000)
+                .await
+                .expect("original replay key preserved"),
+            "original replay key must stay live"
+        );
+
+        // 4. Startup recovery settles `del-fresh` to `dispatch_failed` AND deletes `rk-atomic`,
+        //    allowing a retry with the same replay key to succeed.
+        let settled =
+            settle_all_unstarted_deliveries(&app, "Server restarted before this delivery ran.")
+                .await
+                .expect("startup recovery");
+        assert_eq!(settled, 1);
+        let settled_row = get(&app, "t", "del-fresh")
+            .await
+            .expect("get settled")
+            .expect("settled row exists");
+        assert_eq!(settled_row.outcome, "dispatch_failed");
+        assert!(
+            !has_replay_key(&app, "t", "rk-atomic", now + 2_000)
+                .await
+                .expect("replay key deleted"),
+            "startup recovery MUST delete the settled pending delivery's replay key"
+        );
+        let retry = row("del-retry", "accepted", "2026-04-01T00:00:03.000Z");
+        assert!(
+            claim_and_record_pending_delivery(&app, &lock, "rk-atomic", now + 2_000, &retry)
+                .await
+                .expect("retry after recovery"),
+            "retrying with released replay key must succeed"
+        );
+
         app.shutdown().await;
         std::fs::remove_dir_all(dir).expect("clean up");
     }

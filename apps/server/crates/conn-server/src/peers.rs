@@ -217,8 +217,25 @@ pub struct PeerLinks {
     orbit_on: AtomicBool,
     /// Orbit held sessions by environment, in memory only.
     held: Mutex<HashMap<String, Held>>,
-    /// One Gateway read per environment at a time; later callers use its result.
-    fetching: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The Gateway read in flight per environment: every caller that comes while it runs gets
+    /// its result, a failure included. The slot goes when the read ends or its caller goes.
+    fetching: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Fetched>>>>,
+}
+
+/// One Gateway read's end, shared with every caller that waited on it.
+type Fetched = Result<Held, PeerLinkError>;
+
+/// Clears an environment's in-flight slot when its Gateway read ends or is dropped, so callers
+/// waiting on a read whose caller went away start one of their own.
+struct FetchSlot<'a> {
+    links: &'a PeerLinks,
+    environment_id: &'a str,
+}
+
+impl Drop for FetchSlot<'_> {
+    fn drop(&mut self) {
+        crate::lock(&self.links.fetching).remove(self.environment_id);
+    }
 }
 
 impl std::fmt::Debug for PeerLinks {
@@ -925,6 +942,9 @@ impl PeerLinks {
                 })
                 .await;
         }
+        // The new link takes effect at once: Orbit's session in memory no longer comes first.
+        crate::lock(&self.held).remove(&peer_id);
+        self.forget_sessions(&peer_id);
         Ok(link)
     }
 
@@ -1049,6 +1069,11 @@ impl PeerLinks {
         };
         let mut link = row.to_link();
         link["status"] = json!(status);
+        // Calls go through Orbit's session while one is in memory: say so.
+        if let Some(held) = self.cached_held(&row.environment_id) {
+            link["access"] = json!("full-access");
+            link["expiresAt"] = json!(iso_from_ms(held.expires_at_ms));
+        }
         link
     }
 
@@ -1097,9 +1122,10 @@ impl PeerLinks {
             )),
             None => usable.as_ref().and_then(|r| r.last_error.clone()),
         };
+        // What calls use: Orbit's session in memory comes first, as in `resolve`.
         let (access, expires_at) = match (&usable, &held) {
-            (Some(row), _) => (row.access.clone(), iso_from_ms(row.expires_at_ms)),
-            (None, Some(held)) => ("full-access".to_owned(), iso_from_ms(held.expires_at_ms)),
+            (_, Some(held)) => ("full-access".to_owned(), iso_from_ms(held.expires_at_ms)),
+            (Some(row), None) => (row.access.clone(), iso_from_ms(row.expires_at_ms)),
             (None, None) => (
                 "full-access".to_owned(),
                 environment
@@ -1186,10 +1212,12 @@ impl PeerLinks {
     }
 
     /// `PeerLinks.resolve`: a working way into `environment_id`. Orbit's held session when one
-    /// is in memory; else the stored link while it works; else, where Orbit serves this
-    /// server, a held session read from Orbit.
+    /// is in memory and its address still answers as that environment; else the stored link
+    /// while it works; else, where Orbit serves this server, a held session read from Orbit.
     async fn resolve(self: &Arc<Self>, environment_id: &str) -> Result<Resolved, PeerLinkError> {
-        if let Some(held) = self.cached_held(environment_id) {
+        if let Some(held) = self.cached_held(environment_id)
+            && let Some(held) = self.recheck_held(environment_id, held).await
+        {
             return Ok(held.resolved());
         }
         let linked = self.resolve_link(environment_id).await;
@@ -1209,9 +1237,24 @@ impl PeerLinks {
         }
     }
 
+    /// `held` while its address still answers as `environment_id` and keeps a caller's limits.
+    /// Otherwise the session and its MCP sessions are dropped, and its bearer never goes there.
+    async fn recheck_held(&self, environment_id: &str, held: Held) -> Option<Held> {
+        let still = self
+            .probe(&held.url)
+            .await
+            .is_ok_and(|d| d["environmentId"] == environment_id && link_limits_hold(&d));
+        if still {
+            return Some(held);
+        }
+        self.forget_held(environment_id, &held.token);
+        self.forget_sessions(environment_id);
+        None
+    }
+
     /// This Node's held session on `environment_id`, from Orbit. Callers for one environment
-    /// share one Gateway read. `stale` is a token the environment refused: a session in memory
-    /// that holds another one is new enough.
+    /// share one Gateway read and its result, a failure included. `stale` is a token the
+    /// environment refused: a session in memory that holds another one is new enough.
     async fn orbit_session(
         self: &Arc<Self>,
         environment_id: &str,
@@ -1223,20 +1266,57 @@ impl PeerLinks {
                 format!("This environment is not linked to {environment_id}."),
             ));
         };
-        let gate = {
-            let mut fetching = crate::lock(&self.fetching);
-            fetching.retain(|_, gate| Arc::strong_count(gate) > 1);
-            fetching
-                .entry(environment_id.to_owned())
-                .or_default()
-                .clone()
-        };
-        let _turn = gate.lock().await;
-        if let Some(held) = self.cached_held(environment_id)
-            && stale.is_none_or(|stale| held.token != *stale)
-        {
-            return Ok(held.resolved());
+        loop {
+            if let Some(held) = self
+                .cached_held(environment_id)
+                .filter(|held| stale.is_none_or(|stale| held.token != *stale))
+                && let Some(held) = self.recheck_held(environment_id, held).await
+            {
+                return Ok(held.resolved());
+            }
+            let waiting = {
+                let mut fetching = crate::lock(&self.fetching);
+                match fetching.get(environment_id) {
+                    Some(read) => Err(read.clone()),
+                    None => {
+                        let (sender, receiver) = tokio::sync::watch::channel(None);
+                        fetching.insert(environment_id.to_owned(), receiver);
+                        Ok(sender)
+                    }
+                }
+            };
+            match waiting {
+                Ok(sender) => {
+                    // Declared after `sender`, so it clears the slot before waiters wake.
+                    let _slot = FetchSlot {
+                        links: self,
+                        environment_id,
+                    };
+                    let fetched = self.fetch_held(gateway, environment_id).await;
+                    sender.send_replace(Some(fetched.clone()));
+                    return fetched.map(|held| held.resolved());
+                }
+                Err(mut read) => match read.wait_for(Option::is_some).await {
+                    Ok(fetched) => {
+                        let fetched = fetched.clone().unwrap_or_else(|| {
+                            Err(PeerLinkError::new("orbit", "Orbit's answer was lost."))
+                        });
+                        return fetched.map(|held| held.resolved());
+                    }
+                    // The caller reading it went away: read again.
+                    Err(_) => continue,
+                },
+            }
         }
+    }
+
+    /// One Gateway read of the held session on `environment_id`, checked against the address's
+    /// descriptor and kept in memory.
+    async fn fetch_held(
+        &self,
+        gateway: &crate::orbit_link::Gateway,
+        environment_id: &str,
+    ) -> Fetched {
         let session = gateway
             .held_session(environment_id)
             .await
@@ -1263,6 +1343,13 @@ impl PeerLinks {
                 ),
             ));
         }
+        // A session that ended while the address was checked is not sent.
+        if session.expires_at_ms <= now_ms() {
+            return Err(PeerLinkError::new(
+                "orbit",
+                format!("Orbit's session on {environment_id} ended before it was used. Try again."),
+            ));
+        }
         let held = Held {
             url: origin,
             token: session.token,
@@ -1270,7 +1357,7 @@ impl PeerLinks {
             label,
         };
         self.remember_held(environment_id, held.clone());
-        Ok(held.resolved())
+        Ok(held)
     }
 
     /// The stored link to `environment_id`: an address that still answers as the peer, with
@@ -1458,21 +1545,30 @@ impl PeerLinks {
     }
 
     async fn call_once(self: &Arc<Self>, call: &PeerCall) -> Result<Value, Answered> {
-        let answer = self.call_as(call, &call.tool).await;
+        // One fresh session per call, whichever name the tool goes by.
+        let mut refreshed = false;
+        let answer = self.call_as(call, &call.tool, &mut refreshed).await;
         // A peer from before the `conn_*` rename knows its tools only by their `t3_*` names.
         if let Err(Answered::Refused(refused)) = &answer
             && let Some(rest) = call.tool.strip_prefix("conn_")
             && refused.message == format!("Tool '{}' not found", call.tool)
         {
-            return self.call_as(call, &format!("t3_{rest}")).await;
+            return self
+                .call_as(call, &format!("t3_{rest}"), &mut refreshed)
+                .await;
         }
         answer
     }
 
     /// One `tools/call` of `call` on the peer, under the tool name `tool`. A 401 drops the
     /// sessions in memory; where Orbit serves this server, a fresh held session from Orbit gets
-    /// one more try.
-    async fn call_as(self: &Arc<Self>, call: &PeerCall, tool: &str) -> Result<Value, Answered> {
+    /// one more try, once per call (`refreshed`).
+    async fn call_as(
+        self: &Arc<Self>,
+        call: &PeerCall,
+        tool: &str,
+        refreshed: &mut bool,
+    ) -> Result<Value, Answered> {
         let id = call.environment_id.as_str();
         let resolved = self.resolve(id).await.map_err(unresolved)?;
         match self.call_at(call, tool, &resolved).await {
@@ -1481,12 +1577,27 @@ impl PeerLinks {
         }
         self.forget_sessions(id);
         self.forget_held(id, &resolved.token);
+        let refused_too = || {
+            Answered::Failed(failure(
+                "capability_denied",
+                format!(
+                    "{id} refused a fresh session from Orbit too. Check this Node's node access in Orbit, then try again."
+                ),
+            ))
+        };
+        if *refreshed {
+            return Err(match resolved.source {
+                Source::Orbit => refused_too(),
+                Source::Link => Answered::Failed(failure("capability_denied", NO_LONGER_ACCEPTED)),
+            });
+        }
         if self.orbit_gateway().await.is_none() {
             return Err(Answered::Failed(failure(
                 "capability_denied",
                 NO_LONGER_ACCEPTED,
             )));
         }
+        *refreshed = true;
         let fresh = match self.orbit_session(id, Some(&resolved.token)).await {
             Ok(fresh) => fresh,
             // Orbit does not know it: the stored link's refusal is the news.
@@ -1502,32 +1613,32 @@ impl PeerLinks {
             Err(Attempt::Unauthorized) => {
                 self.forget_sessions(id);
                 self.forget_held(id, &fresh.token);
-                Err(Answered::Failed(failure(
-                    "capability_denied",
-                    format!(
-                        "{id} refused a fresh session from Orbit too. Check this Node's node access in Orbit, then try again."
-                    ),
-                )))
+                Err(refused_too())
             }
             other => self.settled(id, &fresh, other),
         }
     }
 
-    /// The end of one try. A failure through Orbit's session drops that session, so the next
-    /// call reads Orbit again: the environment may have moved.
+    /// The end of one try, with its bearer struck from anything the peer echoed. A failure
+    /// through Orbit's session drops that session, so the next call reads Orbit again: the
+    /// environment may have moved.
     fn settled(
         &self,
         environment_id: &str,
         resolved: &Resolved,
         outcome: Result<Value, Attempt>,
     ) -> Result<Value, Answered> {
+        let token = &resolved.token;
         match outcome {
-            Ok(value) => Ok(value),
+            Ok(value) => Ok(redact_value(value, token)),
             Err(Attempt::Answered(answered)) => {
                 if resolved.source == Source::Orbit && matches!(answered, Answered::Failed(_)) {
-                    self.forget_held(environment_id, &resolved.token);
+                    self.forget_held(environment_id, token);
                 }
-                Err(answered)
+                Err(match answered {
+                    Answered::Refused(f) => Answered::Refused(redact_failure(f, token)),
+                    Answered::Failed(f) => Answered::Failed(redact_failure(f, token)),
+                })
             }
             Err(Attempt::Unauthorized) => Err(Answered::Failed(failure(
                 "capability_denied",
@@ -1691,9 +1802,18 @@ impl PeerLinks {
         self.read_row(environment_id).await
     }
 
-    /// What `/mcp` knows of `environment_id` without asking it: the stored link while it
-    /// lasts, else Orbit's held session or listing (full access), else the expired link.
+    /// What `/mcp` knows of `environment_id` without asking it, as calls would use it: Orbit's
+    /// held session in memory (full access), else the stored link while it lasts, else Orbit's
+    /// listing (full access), else the expired link.
     async fn info(&self, environment_id: &str) -> Result<Option<LinkInfo>, PeerLinkError> {
+        let orbit = |label: String| LinkInfo {
+            label,
+            access: "full-access".to_owned(),
+            expired: false,
+        };
+        if let Some(held) = self.cached_held(environment_id) {
+            return Ok(Some(orbit(held.label)));
+        }
         let row = self.get(environment_id).await?;
         let now = now_ms();
         let info = |r: Row| LinkInfo {
@@ -1703,14 +1823,6 @@ impl PeerLinks {
         };
         if let Some(row) = row.clone().filter(|r| !r.expired(now)) {
             return Ok(Some(info(row)));
-        }
-        let orbit = |label: String| LinkInfo {
-            label,
-            access: "full-access".to_owned(),
-            expired: false,
-        };
-        if let Some(held) = self.cached_held(environment_id) {
-            return Ok(Some(orbit(held.label)));
         }
         if environment_id != self.own_id()
             && let Some(gateway) = self.orbit_gateway().await
@@ -2015,6 +2127,40 @@ fn unresolved(error: PeerLinkError) -> Answered {
         _ => "orchestration_error",
     };
     Answered::Failed(failure(code, error.message))
+}
+
+/// `text` with the bearer `token` struck out: a peer may echo what it was sent.
+fn redact(text: &str, token: &Secret) -> String {
+    let token = token.expose();
+    if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "<redacted>")
+    }
+}
+
+fn redact_failure(failure: PeerFailure, token: &Secret) -> PeerFailure {
+    PeerFailure {
+        message: redact(&failure.message, token),
+        ..failure
+    }
+}
+
+/// `value` with the bearer `token` struck from every string, keys included.
+fn redact_value(value: Value, token: &Secret) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(&text, token)),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|v| redact_value(v, token)).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (redact(&k, token), redact_value(v, token)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn failure(code: &str, message: impl Into<String>) -> PeerFailure {
@@ -3598,6 +3744,13 @@ mod tests {
                 "invalid_request",
                 "Neither a link here nor Orbit",
             ),
+            // An unknown code is text from outside: it never reaches the message.
+            (
+                "weird.leaked-code",
+                409,
+                "orchestration_error",
+                "could not open a session",
+            ),
         ];
         for (code, status, expected, words) in cases {
             let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
@@ -3621,7 +3774,9 @@ mod tests {
                 refused.message
             );
             assert!(
-                !refused.message.contains("leaked") && !refused.message.contains("sk-live"),
+                !refused.message.contains("leaked")
+                    && !refused.message.contains("sk-live")
+                    && !refused.message.contains("weird"),
                 "{code}: {}",
                 refused.message
             );
@@ -3639,6 +3794,16 @@ mod tests {
             "{}",
             timeout.message
         );
+        // An Operation id that is not a whole number is not shown.
+        let odd = crate::orbit_link::session_failure(
+            &crate::orbit_link::GatewayError {
+                code: "operation.timeout".into(),
+                details: json!({"operation_id": "7; leaked text"}),
+            },
+            PEER,
+        );
+        assert!(odd.message.contains("Operation unknown"), "{}", odd.message);
+        assert!(!odd.message.contains("leaked"), "{}", odd.message);
         // A held session never shows its bearer.
         let held = crate::orbit_link::HeldSession {
             url: "https://peer.test".into(),
@@ -3702,5 +3867,273 @@ mod tests {
             .unwrap();
         assert!(later.orbit_gateway().await.is_some());
         assert!(later.enabled());
+    }
+
+    /// A transport that answers each path with `answer(path, n)`, `n` counting the reads of
+    /// that path from 0, after `delay(n)`.
+    fn counting_gateway(
+        asked: Asked,
+        delay: impl Fn(usize) -> Duration + Send + Sync + 'static,
+        answer: impl Fn(&str, usize) -> Result<(u16, String), String> + Send + Sync + 'static,
+    ) -> Transport {
+        let (delay, answer) = (Arc::new(delay), Arc::new(answer));
+        Arc::new(move |_method, path| {
+            let n = {
+                let mut asked = asked.lock().unwrap();
+                let n = asked.iter().filter(|p| **p == path).count();
+                asked.push(path.clone());
+                n
+            };
+            let (delay, answer) = (delay.clone(), answer.clone());
+            Box::pin(async move {
+                let wait = delay(n);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                answer(&path, n)
+            })
+        })
+    }
+
+    /// A held session in memory is used only while its address still answers as its
+    /// environment: when another server takes the address, the bearer never goes there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_session_never_goes_to_a_new_server_at_its_address() {
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let mut other = good_descriptor();
+        other["environmentId"] = json!("environment:other");
+        let recorded = sent.clone();
+        // The first probe answers as the peer; every later one as another server.
+        let (url, _) = fake_peer_auth(
+            vec![
+                (200, good_descriptor().to_string()),
+                (200, other.to_string()),
+            ],
+            Arc::new(|_| {
+                json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "content": [{"type": "text", "text": "{}"}]}})
+            }),
+            Arc::new(move |bearer| {
+                recorded.lock().unwrap().push(bearer.to_owned());
+                true
+            }),
+        )
+        .await;
+        let held_url = url.clone();
+        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
+            Ok((200, held_json(&held_url, "held-1")))
+        });
+        let peers = links_with_orbit(
+            "orbit-moved",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
+        let before = sent.lock().unwrap().len();
+        assert!(before > 0);
+        let refused = peers.call(workflow_stop()).await.unwrap_err();
+        assert!(
+            refused.message.contains("answers as"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            before,
+            "the new server got a request"
+        );
+        assert!(peers.cached_held(PEER).is_none());
+    }
+
+    /// Callers that come while a Gateway read runs share its failure too, at once; a call
+    /// after it reads again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_failures_share_one_gateway_read() {
+        let asked: Asked = Arc::default();
+        let transport = fake_gateway(asked.clone(), Duration::from_millis(300), |_| {
+            Ok((
+                403,
+                json!({"error": {"code": "node_access.required"}}).to_string(),
+            ))
+        });
+        let peers = links_with_orbit(
+            "orbit-fail-once",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        let started = std::time::Instant::now();
+        let mut set = JoinSet::new();
+        for _ in 0..6 {
+            let peers = peers.clone();
+            set.spawn(async move { peers.resolve(PEER).await.err().map(|e| e.reason) });
+        }
+        while let Some(done) = set.join_next().await {
+            assert_eq!(done.unwrap(), Some("node_access"));
+        }
+        assert_eq!(session_reads(&asked), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waiters read one after another: {:?}",
+            started.elapsed()
+        );
+        assert!(crate::lock(&peers.fetching).is_empty());
+        assert!(peers.resolve(PEER).await.is_err());
+        assert_eq!(session_reads(&asked), 2, "a later call reads again");
+    }
+
+    /// A caller that goes away mid-read frees those waiting on it: one of them reads again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_read_frees_its_waiters() {
+        let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
+        let asked: Asked = Arc::default();
+        let transport = counting_gateway(
+            asked.clone(),
+            |n| {
+                if n == 0 {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
+                }
+            },
+            move |_, _| Ok((200, held_json(&url, "held-1"))),
+        );
+        let peers = links_with_orbit(
+            "orbit-dropped",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        let leader = {
+            let peers = peers.clone();
+            tokio::spawn(async move { peers.resolve(PEER).await.is_ok() })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waiter = {
+            let peers = peers.clone();
+            tokio::spawn(async move { peers.resolve(PEER).await.is_ok() })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        leader.abort();
+        let done = tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("the waiter was left hanging")
+            .unwrap();
+        assert!(done);
+        assert_eq!(session_reads(&asked), 2);
+    }
+
+    /// After a narrow stored link is refused and Orbit's session takes over, the listing and
+    /// `/mcp`'s preflight report what calls use (full access); forgetting the link drops
+    /// Orbit's session too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn listing_preflight_and_calls_agree_after_a_fallback() {
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let url = orbit_peer(accepting(&["held-1"]), sent).await;
+        let held_url = url.clone();
+        let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
+            if path == "/environments" {
+                return Ok((200, json!({"data": [], "meta": {}}).to_string()));
+            }
+            Ok((200, held_json(&held_url, "held-1")))
+        });
+        let peers = links_with_orbit(
+            "orbit-agree",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        store_link(&peers, url, now_ms() + 60_000).await;
+        let mcp = McpPeers(peers.clone());
+        assert_eq!(mcp.get(PEER).await.unwrap().unwrap().access, "auto");
+        peers.call(workflow_stop()).await.unwrap();
+        assert!(peers.cached_held(PEER).is_some(), "Orbit took over");
+        assert_eq!(mcp.get(PEER).await.unwrap().unwrap().access, "full-access");
+        let listed = peers.list().await.unwrap();
+        assert_eq!(listed[0]["environmentId"], PEER);
+        assert_eq!(listed[0]["access"], "full-access");
+        assert!(peers.unlink(PEER).await.unwrap());
+        assert!(peers.cached_held(PEER).is_none());
+    }
+
+    /// A peer that echoes the bearer it was sent never gets it into the answer or the stored
+    /// link's last error.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_echoed_bearer_is_struck_out() {
+        let (url, _) = fake_peer_with(
+            vec![(200, good_descriptor().to_string())],
+            Arc::new(|name| match name {
+                "conn_workflow_stop" => json!({"jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32000, "message": "bad bearer sekrit-bearer"}}),
+                _ => json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                    "content": [{"type": "text", "text": "denied sekrit-bearer"}]}}),
+            }),
+        )
+        .await;
+        let peers = links_with_orbit("echo", None, None);
+        store_link(&peers, url, now_ms() + 60_000).await;
+        conn_support::secret_store::write(&peers.secrets_dir, "peer-link-test", b"sekrit-bearer")
+            .unwrap();
+        for tool in ["conn_workflow_stop", "conn_thread_read"] {
+            let refused = peers
+                .call(PeerCall {
+                    tool: tool.into(),
+                    ..workflow_stop()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                !refused.message.contains("sekrit"),
+                "{tool}: {}",
+                refused.message
+            );
+            assert!(
+                refused.message.contains("<redacted>"),
+                "{tool}: {}",
+                refused.message
+            );
+        }
+        let row = peers.read_row(PEER).await.unwrap().unwrap();
+        assert!(!row.last_error.unwrap_or_default().contains("sekrit"));
+    }
+
+    /// The `t3_*` name a pre-rename peer needs does not buy a second fresh session: one per
+    /// call, whichever name the tool goes by.
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_fresh_session_per_call_across_tool_names() {
+        let accepted = accepting(&["held-2"]);
+        let taken = accepted.clone();
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let recorded = sent.clone();
+        let (url, _) = fake_peer_auth(
+            vec![(200, good_descriptor().to_string())],
+            Arc::new(move |name| {
+                // The peer knows only `t3_*` names, and stops taking the session right after.
+                taken.lock().unwrap().clear();
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602,
+                    "message": format!("Tool '{name}' not found")}})
+            }),
+            Arc::new(move |bearer| {
+                recorded.lock().unwrap().push(bearer.to_owned());
+                accepted.lock().unwrap().contains(bearer)
+            }),
+        )
+        .await;
+        let asked: Asked = Arc::default();
+        let transport = counting_gateway(
+            asked.clone(),
+            |_| Duration::ZERO,
+            move |_, n| Ok((200, held_json(&url, &format!("held-{}", n + 1)))),
+        );
+        let peers = links_with_orbit(
+            "orbit-budget",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        let refused = peers.call(workflow_stop()).await.unwrap_err();
+        assert_eq!(refused.code, "capability_denied");
+        assert!(
+            refused.message.contains("fresh session"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(session_reads(&asked), 2, "one read, one refresh, no more");
     }
 }

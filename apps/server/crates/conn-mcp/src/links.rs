@@ -9,8 +9,10 @@ pub(crate) fn thread_link(
     title: &str,
 ) -> String {
     match caller {
-        // A peer link is another Conn environment: it renders thread chips too.
-        Caller::Thread(_) | Caller::Client(crate::ClientCaller { linked: true, .. }) => {
+        // A peer link or an Orbit held session is another Conn environment: it renders thread
+        // chips too.
+        Caller::Thread(_) => chip(&config.environment_id, thread_id, title),
+        Caller::Client(client) if client.names_remote_thread() => {
             chip(&config.environment_id, thread_id, title)
         }
         Caller::Client(_) => href(&config.environment_id, thread_id),

@@ -225,9 +225,9 @@ pub(crate) async fn call(
     if let Some(scope) = crate::peers::native_scope(name) {
         cx.require_scope(scope)?;
     }
-    // A remote `delegate_task` names its parent through a link's own client or an operating
-    // native session (Orbit's held session). Otherwise an agent's launch is top-level, unless
-    // it names its own thread here as the parent.
+    // A remote `delegate_task` names its parent through a link's own client or Orbit's held
+    // session. Otherwise an agent's launch is top-level, unless it names its own thread here
+    // as the parent.
     if name == "conn_thread_launch"
         && !matches!(caller, Caller::Client(client) if client.names_remote_thread())
         && !names_own_thread_here(service, caller, &args)

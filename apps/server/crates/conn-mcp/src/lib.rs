@@ -245,6 +245,10 @@ pub struct ClientCaller {
     /// A native bearer session's scopes (`None` for an MCP OAuth client, whose access level
     /// decides). Tools that change settings or links check them, as the RPC methods do.
     pub scopes: Option<Vec<String>>,
+    /// A native session the Orbit Gateway holds for another environment's Node
+    /// (`orbit-held-session`). Like a peer link it acts for that environment's agents, but it
+    /// is not fenced: Orbit's node access grants it.
+    pub orbit_held: bool,
 }
 
 impl ClientCaller {
@@ -253,15 +257,12 @@ impl ClientCaller {
         self.max_runtime_mode.unwrap_or("read-only")
     }
 
-    /// Whether this caller may name its own thread in another environment
-    /// (`T3-Sender-Thread`, a launch's `delegatedFrom`): a peer link, or a native session that
-    /// may operate here, such as another environment's Orbit held session.
+    /// Whether this caller acts for another environment's agents, so it may name its own
+    /// thread there (`T3-Sender-Thread`, a launch's `delegatedFrom`) and waits while Linked
+    /// environments is off here: a peer link, or another environment's Orbit held session.
+    /// Any other session, however broad, is a client of its own.
     pub fn names_remote_thread(&self) -> bool {
-        self.linked
-            || self
-                .scopes
-                .as_ref()
-                .is_some_and(|scopes| scopes.iter().any(|s| s == "orchestration:operate"))
+        self.linked || self.orbit_held
     }
 }
 

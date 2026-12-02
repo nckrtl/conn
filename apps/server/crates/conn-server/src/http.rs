@@ -479,6 +479,15 @@ mod tests {
 
     /// A server whose auth store keeps `auth.json` in a temp folder, with `/mcp` served.
     async fn serve_on_disk(dir: &std::path::Path) -> (std::net::SocketAddr, Arc<AuthStore>) {
+        serve_on_disk_with(dir, false).await
+    }
+
+    /// [`serve_on_disk`], with peer links when `peers` (Linked environments as the folder's
+    /// `settings.json` says).
+    async fn serve_on_disk_with(
+        dir: &std::path::Path,
+        peers: bool,
+    ) -> (std::net::SocketAddr, Arc<AuthStore>) {
         let auth = AuthStore::open(dir.join("auth.json")).unwrap();
         let environment = Arc::new(
             crate::environment::Environment::load(dir, None, dir.to_owned(), Default::default())
@@ -493,6 +502,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut deps = crate::methods::Deps {
+            peers: peers.then(|| crate::peers::PeerLinks::new(environment.clone(), engine.clone())),
             environment: Some(environment),
             engine: Some(engine),
             ..Default::default()
@@ -676,7 +686,12 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("conn-http-mcp-held-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (addr, auth) = serve_on_disk(&dir).await;
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":true}"#,
+        )
+        .unwrap();
+        let (addr, auth) = serve_on_disk_with(&dir, true).await;
         let token = auth
             .issue_session(auth::SessionRequest {
                 scopes: auth::STANDARD_SCOPES
@@ -684,7 +699,7 @@ mod tests {
                     .map(|s| (*s).to_owned())
                     .collect(),
                 label: Some("Orbit held session".into()),
-                subject: None,
+                subject: Some(auth::SUBJECT_ORBIT_HELD.into()),
                 ttl_ms: auth::SESSION_TTL_MS,
             })
             .unwrap()
@@ -731,6 +746,66 @@ mod tests {
         )
         .await;
         assert_eq!(status, 400, "a malformed limit is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `orbitHeld` on `POST /api/auth/pairing-token` marks the session its code grants as one
+    /// the Orbit Gateway holds for another environment. Such a session waits while Linked
+    /// environments is off here, as a peer link does; an ordinary device session does not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_orbit_held_session_waits_while_links_are_off() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-http-mcp-off-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":false}"#,
+        )
+        .unwrap();
+        let (addr, auth) = serve_on_disk_with(&dir, true).await;
+        let admin = auth
+            .issue_session(auth::SessionRequest {
+                scopes: auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some("Orbit Gateway".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap()
+            .token;
+        let mint = |body: &'static str| {
+            let head = format!(
+                "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {admin}\r\ncontent-type: application/json"
+            );
+            let auth = auth.clone();
+            async move {
+                let (status, reply) = call(addr, &head, body).await;
+                assert_eq!(status, 200, "{reply}");
+                let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                auth.exchange(&code, None, ClientInfo::default()).unwrap()
+            }
+        };
+        let held = mint(r#"{"orbitHeld":true}"#).await;
+        assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
+        let device = mint("{}").await;
+        assert_eq!(device.principal.subject, auth::SUBJECT_ONE_TIME_TOKEN);
+        let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"peer","version":"1"}}}"#;
+        let open = |token: String| async move {
+            let head = format!(
+                "POST /mcp HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream"
+            );
+            call(addr, &head, init).await
+        };
+        let (status, reply) = open(held.token).await;
+        assert_eq!(status, 403, "{reply}");
+        assert!(reply.contains("linked_environments_off"), "{reply}");
+        let (status, reply) = open(device.token).await;
+        assert_eq!(status, 200, "a device session is no link: {reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

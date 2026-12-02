@@ -436,11 +436,21 @@ pub async fn serve_with_instances(
         let managed = provision
             .as_ref()
             .map(|p| (p.gateway_url.clone(), p.ca_pem.clone()));
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             crate::orbit_link::OrbitAccess::for_server(&dir, managed)
         })
         .await
-        .ok()
+        {
+            Ok(Ok(orbit)) => Some(orbit),
+            Ok(Err(error)) => {
+                eprintln!("conn-server: peer links reach no Orbit environment: {error}");
+                None
+            }
+            Err(error) => {
+                eprintln!("conn-server: peer links reach no Orbit environment: {error}");
+                None
+            }
+        }
     };
     let mut deps = Deps {
         features,

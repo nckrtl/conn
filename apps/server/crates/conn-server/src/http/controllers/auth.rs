@@ -234,6 +234,10 @@ pub struct PairingTokenRequest {
     /// Any JSON value, so `null` and numbers reach [`session_ttl`] and get its 400.
     #[serde(default, deserialize_with = "present")]
     session_ttl: Option<Value>,
+    /// The Orbit Gateway holds the session this code grants for another environment's Node
+    /// (`auth::SUBJECT_ORBIT_HELD`). Older servers ignore the field.
+    #[serde(default)]
+    orbit_held: bool,
 }
 
 /// A field that is present, `null` included; a missing one stays `None` (`serde(default)`).
@@ -350,12 +354,17 @@ fn pairing_token_blocking(
         return scope_required(missing);
     }
     let label = request.label.filter(|l| !l.trim().is_empty());
-    let issued = match state.auth.issue_pairing(PairingRequest {
+    let pairing = PairingRequest {
         scopes,
         label,
         ttl_ms: auth::PAIRING_CODE_TTL_MS,
         session_ttl_ms,
-    }) {
+    };
+    let issued = match if request.orbit_held {
+        state.auth.issue_orbit_held_pairing(pairing)
+    } else {
+        state.auth.issue_pairing(pairing)
+    } {
         Ok(issued) => issued,
         Err(e) => return internal("pairing_credential_issuance_failed", e),
     };

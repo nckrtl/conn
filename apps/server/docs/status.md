@@ -27,10 +27,17 @@ and keeps the bearer in memory only. A stored link still comes first while it wo
 silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session, never more.
 Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
 `orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
-settings turn it off. An operating native session (a held session) names its sender thread and a
-launch's `delegatedFrom`, and still keeps to `T3-Mode-Limit`. `peerLinks.list` keeps to stored
+settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
+`orbit-held-session`) names its sender thread and a launch's `delegatedFrom`, waits while
+Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`; an ordinary
+device session does neither. A held session in memory is reused only after its address answers
+as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
+one fresh session per call across `conn_*`/`t3_*` names; an echoed bearer is struck out. The
+Gateway is https only (plain http to loopback for tests), never through a proxy, and a managed
+target keeps its provisioned address and CA or turns Orbit off. `peerLinks.list` keeps to stored
 links. Proven against a fake Gateway and loopback peers; host held sessions wait on the Orbit
-Gateway (`conn.environment_not_instance` until it serves them). Not yet proven on a lab fleet.
+Gateway (`conn.environment_not_instance` until it serves them, and `orbitHeld` on its pairing
+call). Not yet proven on a lab fleet.
 
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The

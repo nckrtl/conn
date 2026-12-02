@@ -504,7 +504,7 @@ pub(crate) fn drop_older(conn: &Connection, before_ms: u64) -> StoreResult<usize
 
 /// A ULID for `ms` milliseconds since the epoch: 48 bits of time, then 80 random bits from the
 /// OS random source, in Crockford base32 (26 characters). Ids made later sort later.
-fn ulid(ms: u64) -> String {
+pub(crate) fn ulid(ms: u64) -> String {
     let mut random = [0u8; 10];
     getrandom::fill(&mut random).expect("the OS random source is available");
     ulid_from(ms, random)

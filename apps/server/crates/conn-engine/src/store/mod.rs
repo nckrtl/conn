@@ -56,8 +56,32 @@ pub(crate) type StoreResult<T> = Result<T, String>;
 /// Per-connection prepared statement cache capacity (`rusqlite` `cache` feature).
 const STMT_CACHE_CAPACITY: usize = 64;
 
-fn err(e: rusqlite::Error) -> String {
+/// Whether a SQLite error is a transient busy/locked contention error.
+pub(crate) fn is_sqlite_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+thread_local! {
+    static LAST_SQLITE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn err(e: rusqlite::Error) -> String {
+    if is_sqlite_locked(&e) {
+        LAST_SQLITE_LOCKED.with(|flag| flag.set(true));
+    }
     format!("store: {e}")
+}
+
+/// Runs a synchronous store closure and reports whether a failed `StoreResult` came from a
+/// transient SQLite `BUSY`/`LOCKED` error rather than a permanent store error.
+pub(crate) fn capture_sqlite_lock<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    LAST_SQLITE_LOCKED.with(|flag| flag.set(false));
+    let result = f();
+    let locked = LAST_SQLITE_LOCKED.with(|flag| flag.replace(false));
+    (result, locked)
 }
 
 /// A stored JSON column. The engine wrote it, so bad JSON is a broken store, not a value.
@@ -400,6 +424,37 @@ impl Store {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(err)
+    }
+
+    /// Reads the steer message and any existing fallback receipt for one steer attempt,
+    /// returning `(message, locked)` on error so transient SQLite `BUSY`/`LOCKED` errors stay
+    /// distinct from permanent store failures.
+    pub(crate) fn read_steer_state(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        fallback_command_id: &str,
+    ) -> Result<(Option<Value>, Option<Receipt>), (String, bool)> {
+        let (result, locked) = capture_sqlite_lock(
+            || -> StoreResult<(Option<Value>, Option<Receipt>)> {
+                let receipt = self.outcome(fallback_command_id)?;
+                let message = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'messages' AND id = ?2",
+                    )
+                    .map_err(err)?
+                    .query_row(params![thread_id, message_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(err)?
+                    .map(parse)
+                    .transpose()?;
+                Ok((message, receipt))
+            },
+        );
+        result.map_err(|e| (e, locked))
     }
 }
 

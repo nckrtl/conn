@@ -101,6 +101,8 @@ fn every_effect_round_trips_under_its_effect_type() {
             thread_id: "t".into(),
             run_id: "r".into(),
             message_id: "m".into(),
+            attempt_id: None,
+            command_id: None,
             model_selection: None,
         },
         Effect::Interrupt {
@@ -187,6 +189,8 @@ fn steer_receipts_preserve_send_order_and_allow_native_control() {
         thread_id: "t".into(),
         run_id: "r".into(),
         message_id: id.into(),
+        attempt_id: None,
+        command_id: None,
         model_selection: None,
     };
     enqueue(
@@ -787,6 +791,8 @@ fn shutdown_withheld_turn_starts_do_not_block_same_lane_controls() {
         thread_id: "t2".into(),
         run_id: "r1".into(),
         message_id: "m1".into(),
+        attempt_id: None,
+        command_id: None,
         model_selection: None,
     };
     enqueue(
@@ -837,4 +843,57 @@ fn shutdown_withheld_turn_starts_do_not_block_same_lane_controls() {
         .map(|c| (c.id, c.effect.effect_type()))
         .collect();
     assert_eq!(second_types, [(3, "provider-thread.rename")]);
+}
+
+#[test]
+fn legacy_steer_outbox_row_backfills_unique_attempt_id_on_claim() {
+    let mut t = TempStore::new("steer-backfill-attempt-id");
+    let legacy_steer = |msg: &str| Effect::Steer {
+        thread_id: "t1".into(),
+        run_id: "r1".into(),
+        message_id: msg.into(),
+        attempt_id: None,
+        command_id: None,
+        model_selection: None,
+    };
+    enqueue(&mut t.1, &[legacy_steer("m1"), legacy_steer("m1")]);
+
+    let first = t.1.claim_effects(64).unwrap();
+    assert_eq!(first.len(), 1);
+    let first_attempt = match &first[0].effect {
+        Effect::Steer {
+            attempt_id: Some(id),
+            ..
+        } => id.clone(),
+        other => panic!("expected backfilled attempt_id, got {other:?}"),
+    };
+    assert!(!first_attempt.is_empty());
+    let stored_payload: String =
+        t.1.raw()
+            .query_row(
+                "SELECT payload FROM effect_outbox WHERE id = ?1",
+                [first[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+    let stored_json: Value = serde_json::from_str(&stored_payload).unwrap();
+    assert_eq!(stored_json["attemptId"], first_attempt);
+
+    assert!(
+        t.1.settle_effect(first[0].id, Settled::Succeeded, None)
+            .unwrap()
+    );
+    let second = t.1.claim_effects(64).unwrap();
+    assert_eq!(second.len(), 1);
+    let second_attempt = match &second[0].effect {
+        Effect::Steer {
+            attempt_id: Some(id),
+            ..
+        } => id.clone(),
+        other => panic!("expected backfilled attempt_id, got {other:?}"),
+    };
+    assert_ne!(
+        first_attempt, second_attempt,
+        "each legacy steer row must backfill a distinct attempt_id"
+    );
 }

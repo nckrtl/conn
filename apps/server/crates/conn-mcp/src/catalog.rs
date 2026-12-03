@@ -118,10 +118,11 @@ pub(crate) fn offered_to(tool: &str, caller: &crate::Caller, links: bool, forge:
     if tool == "conn_thread_accept_attachment" {
         return matches!(caller, crate::Caller::Client(c) if c.names_remote_thread() && c.sender_thread.is_some());
     }
-    // Another environment's `delegate_task` launches its child here, as a client that may
-    // start threads: never an agent here.
+    // Another environment's `delegate_task` launches its child here as a client, never an
+    // agent here. A read-only client reaches the tool's write check: "not found" must mean a
+    // server from before the tool, which the sender reports as one to update.
     if tool == crate::remote_tasks::DELEGATE_LAUNCH {
-        return matches!(caller, crate::Caller::Client(c) if c.max_runtime_mode.is_some());
+        return matches!(caller, crate::Caller::Client(_));
     }
     (forge || !FORGE_HIDDEN.lines().any(|name| name == tool))
         && (links || !crate::peers::hidden_while_links_off(tool))

@@ -37,7 +37,7 @@ fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// `subagentThreadTitle`: the title or prompt, cut to 72 characters.
-fn child_title(title: Option<&str>, prompt: &str, parent_title: &str) -> String {
+pub(crate) fn child_title(title: Option<&str>, prompt: &str, parent_title: &str) -> String {
     let text = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -214,29 +214,32 @@ pub(crate) fn delegated_task_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
 
 /// The parent's task rows for a child thread, when the thread is a delegated child.
 pub(crate) fn parent_task(tx: &Tx<'_>, child: &Value) -> StoreResult<Option<(String, Value)>> {
-    if child["lineage"]["relationshipToParent"] != "subagent" {
-        return Ok(None);
-    }
-    let (Some(parent_id), Some(node_id)) = (
-        child["lineage"]["parentThreadId"].as_str(),
-        child["forkedFrom"]["nodeId"].as_str(),
-    ) else {
+    let Some((parent_id, node_id)) = delegated_parent(child) else {
         return Ok(None);
     };
     Ok(tx
-        .entity(parent_id, "subagents", node_id)?
+        .entity(&parent_id, "subagents", &node_id)?
         .filter(|row| row["origin"] == "app_owned")
-        .map(|row| (parent_id.to_owned(), row)))
+        .map(|row| (parent_id, row)))
 }
 
-/// The parent of a delegated child thread, and its original task: the node it forked from.
-fn delegated_parent(child: &Value) -> Option<(String, String)> {
+/// The task a subagent thread's runs report to when they carry none of their own: the task
+/// that adopted it (`lineage.subagentTaskId`), else the node it was delegated from.
+pub(crate) fn original_task_id(child: &Value) -> Option<&str> {
+    child["lineage"]["subagentTaskId"]
+        .as_str()
+        .or_else(|| child["forkedFrom"]["nodeId"].as_str())
+}
+
+/// The current parent of a subagent thread, and its original task. The child's lineage is its
+/// current membership; the parent's `subagents` rows are only history.
+pub(crate) fn delegated_parent(child: &Value) -> Option<(String, String)> {
     if child["lineage"]["relationshipToParent"] != "subagent" {
         return None;
     }
     Some((
         child["lineage"]["parentThreadId"].as_str()?.to_owned(),
-        child["forkedFrom"]["nodeId"].as_str()?.to_owned(),
+        original_task_id(child)?.to_owned(),
     ))
 }
 
@@ -425,7 +428,7 @@ pub(crate) fn completion_undelivered(task: &Value) -> bool {
 }
 
 /// `isOrchestrationV2WorkActive` for a subagent row.
-fn work_active(row: &Value) -> bool {
+pub(crate) fn work_active(row: &Value) -> bool {
     matches!(
         row["status"].as_str(),
         Some("pending" | "running" | "waiting")
@@ -1150,7 +1153,7 @@ pub(crate) fn on_child_request(
 /// `always`), or the parent run it held back ended. A question the wait returned wakes too, as
 /// a queued message: answered before that run ends, the answer cancels it; unanswered, it
 /// reminds the parent once.
-fn wake_for_task_questions(
+pub(crate) fn wake_for_task_questions(
     tx: &mut Tx<'_>,
     parent_id: &str,
     task: &Value,
@@ -1323,7 +1326,11 @@ fn cancel_settled_question_wakes(
     Ok(effects)
 }
 
-fn cancel_wake_run(tx: &mut Tx<'_>, parent_id: &str, run: &Value) -> StoreResult<Vec<Effect>> {
+pub(crate) fn cancel_wake_run(
+    tx: &mut Tx<'_>,
+    parent_id: &str,
+    run: &Value,
+) -> StoreResult<Vec<Effect>> {
     let run_id = run["id"].as_str().unwrap_or_default();
     let cancel = commands::handler("queued-run.cancel").expect("queued-run.cancel");
     match cancel(

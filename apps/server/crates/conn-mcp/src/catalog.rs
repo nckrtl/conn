@@ -70,6 +70,7 @@ pub(crate) fn offered(tool: &str, outside: bool) -> bool {
                 | "panel_set_route"
                 | "preview_run"
                 | "attach_subagent"
+                | "detach_subagent"
         ) && !OUTSIDE_HIDDEN.lines().any(|name| name == tool))
 }
 

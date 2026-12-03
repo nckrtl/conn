@@ -1562,6 +1562,10 @@ impl Inner {
             Some(crate::families::remote_complete as commands::Handler)
         } else if command_type == "delegated_task.remote.stop" {
             Some(crate::families::remote_stop as commands::Handler)
+        } else if command_type == "thread.subagent.adopt" {
+            Some(crate::membership::adopt as commands::Handler)
+        } else if command_type == "thread.subagent.promote" {
+            Some(crate::membership::promote as commands::Handler)
         } else if command_type == "delegated_task.cancel" {
             Some(crate::families::cancel_task as commands::Handler)
         } else if command_type == "thread.pull-request-watch.sync" {
@@ -2630,6 +2634,22 @@ impl Engine for SqliteEngine {
                 )
             ) {
                 return Err("Not a remote task command.".into());
+            }
+            self.inner
+                .dispatch_value(command)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn subagent_membership(&self, command: Value) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            if !matches!(
+                command["type"].as_str(),
+                Some("thread.subagent.adopt" | "thread.subagent.promote")
+            ) {
+                return Err("Not a subagent membership command.".into());
             }
             self.inner
                 .dispatch_value(command)

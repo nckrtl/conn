@@ -56,6 +56,7 @@ mod html_cleanup;
 mod js_date;
 mod limit_recovery;
 mod link_requests;
+mod membership;
 mod outbox;
 mod outline;
 mod output;
@@ -764,6 +765,15 @@ pub trait Engine: Send + Sync {
     fn remote_task(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Err(
             "Tasks in linked environments are not supported.".into(),
+        )))
+    }
+
+    /// Subagent membership on this server (`thread.subagent.adopt`, `thread.subagent.promote`):
+    /// internal commands, so they never go through [`Engine::dispatch`]. `Err` carries the
+    /// refusal.
+    fn subagent_membership(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Err(
+            "Adopting and promoting subagents is not supported.".into(),
         )))
     }
 

@@ -146,7 +146,15 @@ impl Drop for WakeUpgrade {
 
 pub(super) async fn attach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let caller = cx.require_thread("attach_subagent")?.clone();
-    let task_id = crate::remote_tasks::attach(cx, args).await?;
+    let environment = str_arg(args, "environmentId")
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let task_id = match environment {
+        Some(environment) if environment != cx.config().environment_id => {
+            crate::remote_tasks::attach(cx, args).await?
+        }
+        _ => adopt(cx, args, &caller.thread_id).await?,
+    };
     read_task(
         cx,
         &caller.thread_id,
@@ -155,6 +163,114 @@ pub(super) async fn attach(cx: &Cx<'_>, args: &Args) -> ToolResult {
         Acknowledge::Terminal,
     )
     .await
+}
+
+fn thread_arg(args: &Args) -> Result<&str, ToolError> {
+    str_arg(args, "threadId")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| fail("invalid_request", "threadId must be a non-empty string."))
+}
+
+/// The engine's refusal of a membership change, as a tool failure.
+fn membership_refusal(message: String) -> ToolError {
+    if message.contains("does not exist") {
+        fail("thread_not_found", message)
+    } else {
+        fail("invalid_request", message)
+    }
+}
+
+/// `attach_subagent` for a thread on this server: the engine's `thread.subagent.adopt` makes it
+/// a subagent of the caller, idle or running, moving it from any other parent here. Returns the
+/// task its work reports to.
+async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolError> {
+    let child = thread_arg(args)?;
+    cx.writes_threads(&[Some(child)]).await?;
+    cx.assert_not_linked("use this environment's links").await?;
+    let key = Cx::request_key(args);
+    let mut command = json!({
+        "type": "thread.subagent.adopt",
+        "commandId": cx.stable_id("command", "subagent-adopt", &key),
+        "threadId": child,
+        "parentThreadId": parent,
+    });
+    for field in ["title", "task"] {
+        if let Some(value) = str_arg(args, field)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            command[field] = json!(value);
+        }
+    }
+    cx.engine()
+        .subagent_membership(command)
+        .await
+        .map_err(membership_refusal)?;
+    let thread = cx.projection(child).await?;
+    let lineage = &thread["thread"]["lineage"];
+    if lineage["relationshipToParent"] != "subagent" || lineage["parentThreadId"] != parent {
+        return Err(fail(
+            "orchestration_error",
+            format!("Thread {child} is no longer a subagent of this thread."),
+        ));
+    }
+    original_task(&thread["thread"])
+        .map(str::to_owned)
+        .ok_or_else(|| fail("orchestration_error", "The subagent has no task."))
+}
+
+/// The task a subagent's runs report to when they carry none: the task that adopted it, else
+/// the node it was delegated from (the engine's `original_task_id`).
+fn original_task(thread: &Value) -> Option<&str> {
+    thread["lineage"]["subagentTaskId"]
+        .as_str()
+        .or_else(|| thread["forkedFrom"]["nodeId"].as_str())
+}
+
+/// `detach_subagent`: the engine's `thread.subagent.promote` turns a subagent on this server back
+/// into a main thread. Its run goes on; its parent stops listing it and is not woken by it.
+pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
+    cx.require_thread("detach_subagent")?;
+    let child = thread_arg(args)?;
+    cx.writing_caller().await?;
+    cx.assert_not_linked("use this environment's links").await?;
+    let before = cx.projection(child).await?;
+    let lineage = &before["thread"]["lineage"];
+    let previous = if lineage["relationshipToParent"] == "subagent" {
+        lineage["parentThreadId"].clone()
+    } else {
+        Value::Null
+    };
+    let key = Cx::request_key(args);
+    let mut command = json!({
+        "type": "thread.subagent.promote",
+        "commandId": cx.stable_id("command", "subagent-promote", &key),
+        "threadId": child,
+    });
+    if let Some(parent) = str_arg(args, "parentThreadId")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        command["parentThreadId"] = json!(parent);
+    }
+    cx.engine()
+        .subagent_membership(command)
+        .await
+        .map_err(membership_refusal)?;
+    let after = cx.projection(child).await?;
+    let thread = &after["thread"];
+    Ok(json!({
+        "threadId": child,
+        "promoted": thread["lineage"]["relationshipToParent"] != "subagent",
+        "previousParentThreadId": previous,
+        "link": crate::links::thread_link(
+            cx.config(),
+            cx.caller,
+            child,
+            thread["title"].as_str().unwrap_or_default(),
+        ),
+    }))
 }
 
 pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
@@ -760,10 +876,12 @@ async fn read_task(
         .ok_or_else(not_found)?;
     let child_id = row["childThreadId"].as_str().unwrap_or_default().to_owned();
     let child = cx.projection(&child_id).await.map_err(|_| not_found())?;
-    if child["thread"]["lineage"]["parentThreadId"] != parent {
+    // A task whose child left this thread keeps the state it was closed with.
+    let detached = row["detachedAt"].is_string();
+    if child["thread"]["lineage"]["parentThreadId"] != parent && !detached {
         return Err(not_found());
     }
-    let original = child["thread"]["forkedFrom"]["nodeId"] == task_id;
+    let original = !detached && original_task(&child["thread"]) == Some(task_id);
     // A turn that only answers a monitor update is no task's work (`delegatedTaskProgress`).
     let monitor =
         conn_engine::monitor_runs(child["messages"].as_array().map_or(&[], Vec::as_slice));
@@ -791,6 +909,9 @@ async fn read_task(
     let ran = runs.iter().any(|run| !view::is_live(run));
     let (status, work_state) = if published {
         (task_status(Some(&row)), "result_available")
+    } else if row["status"] == "idle" && !row["completedAt"].is_null() && !active {
+        // Adopted while idle: its later runs report as follow-up tasks.
+        ("idle", "idle")
     } else if !active && ran {
         // `delegatedTaskProgress`: its turns ended, its children have not.
         ("running", "waiting_for_children")

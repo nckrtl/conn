@@ -477,10 +477,20 @@ fn shell_agent(child: &ThreadShell, timeline: Option<&ThreadState>, now_secs: i6
     }
 }
 
+/// Whether the panel of `parent_id` lists `child`, a loaded thread its history names: the
+/// child's lineage is its current membership, so a child promoted to a main thread or moved to
+/// another parent leaves this panel while the parent's timeline keeps its task.
+fn is_current_child(child: &ThreadShell, parent_id: &str) -> bool {
+    child.deleted_at.is_none()
+        && child.lineage.side_chat != Some(true)
+        && child.lineage.parent_thread_id.as_deref() == Some(parent_id)
+}
+
 /// Children the timeline lists but the shell does not: `delegate_task` children on another
 /// linked environment, and native subagents whose thread is not loaded.
 fn timeline_agents(
     shell: &ShellState,
+    parent_id: &str,
     timeline: Option<&ThreadState>,
     now_secs: i64,
     agents: &mut Agents,
@@ -514,9 +524,10 @@ fn timeline_agents(
             ),
             None => {
                 let thread_id = child_thread_id.clone().unwrap_or_default();
-                // A child the shell lists is a shell row, unless the panel hides it on purpose.
+                // A child the shell lists is a shell row, unless the panel hides it on purpose
+                // or it is no longer this thread's subagent.
                 if let Some(child) = shell.find_thread(&thread_id) {
-                    if child.deleted_at.is_none() && child.lineage.side_chat != Some(true) {
+                    if is_current_child(child, parent_id) {
                         agents.push_shell(child, timeline, now_secs);
                     }
                     continue;
@@ -555,6 +566,7 @@ fn timeline_agents(
 /// agents do (`ThreadState::turn_agents`).
 fn record_agents(
     shell: &ShellState,
+    parent_id: &str,
     timeline: Option<&ThreadState>,
     now_secs: i64,
     agents: &mut Agents,
@@ -596,7 +608,7 @@ fn record_agents(
         if environment_id.is_none()
             && let Some(child) = shell.find_thread(&thread_id)
         {
-            if child.deleted_at.is_none() && child.lineage.side_chat != Some(true) {
+            if is_current_child(child, parent_id) {
                 agents.push_shell(child, Some(timeline), now_secs);
             }
             continue;
@@ -667,8 +679,8 @@ pub fn thread_lineage<'a, 'b>(
         }
         agents.push_shell(child, timeline, now_secs);
     }
-    timeline_agents(shell, timeline, now_secs, &mut agents);
-    record_agents(shell, timeline, now_secs, &mut agents);
+    timeline_agents(shell, thread.id(), timeline, now_secs, &mut agents);
+    record_agents(shell, thread.id(), timeline, now_secs, &mut agents);
     // Tasks delegated to any merged environment, older settled pages included: the parent's
     // timeline is a recent slice, so older ones are found here.
     let parent_env = shell
@@ -835,6 +847,96 @@ mod tests {
             .map(|agent| agent.key.as_str())
             .collect();
         assert_eq!(keys, ["sub"]);
+    }
+
+    /// The child's lineage is its current membership. A promoted child leaves its old parent's
+    /// panel and returns to the main list, though the parent's timeline and records still name
+    /// its task; adopted again, or moved to another parent, it follows its lineage.
+    #[test]
+    fn a_promoted_child_leaves_its_old_parents_panel_and_returns_to_the_list() {
+        let subagent_of = |parent: &'static str| {
+            move |t: &mut Value| {
+                t["lineage"]["parentThreadId"] = json!(parent);
+                t["lineage"]["relationshipToParent"] = json!("subagent");
+            }
+        };
+        let promoted = |t: &mut Value| {
+            t["lineage"]["parentThreadId"] = Value::Null;
+            t["lineage"]["relationshipToParent"] = Value::Null;
+        };
+        let parent = thread("parent", "p", |_| {});
+        let other = thread("other", "p", |_| {});
+        let mut timeline = ThreadState::new("parent");
+        timeline.entries = vec![TimelineEntry::Subagent {
+            id: "task-1".to_owned(),
+            child_thread_id: Some("child".to_owned()),
+            title: "child".to_owned(),
+            role: "claudeAgent".to_owned(),
+            status: TurnItemStatus::Interrupted,
+            summary: None,
+            remote_child: None,
+            created_at: Some("2026-12-01T11:00:00Z".to_owned()),
+            started_at: Some("2026-12-01T11:00:00Z".to_owned()),
+            completed_at: None,
+        }];
+        timeline.subagents.insert(
+            "task-2".to_owned(),
+            SubagentRecord {
+                id: "task-2".to_owned(),
+                run_id: None,
+                title: "child".to_owned(),
+                status: TurnItemStatus::Running,
+                provider_instance_id: "claudeAgent".to_owned(),
+                child_thread_id: Some("child".to_owned()),
+                remote_child: None,
+                workflow: false,
+                started_at: Some("2026-12-01T12:00:00Z".to_owned()),
+                updated_at: "2026-12-01T12:00:00Z".to_owned(),
+                completed_at: None,
+            },
+        );
+        let shell_with = |child: ThreadShell| {
+            ShellState::from_parts(
+                Vec::new(),
+                vec![parent.clone(), other.clone(), child],
+                Vec::new(),
+                Some(1),
+            )
+        };
+        let panel = |shell: &ShellState, of: &ThreadShell, timeline: Option<&ThreadState>| {
+            let lineage = thread_lineage(shell, of, timeline, 0);
+            lineage
+                .running
+                .iter()
+                .chain(&lineage.previous)
+                .map(|agent| agent.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let listed = |shell: &ShellState| {
+            let child = shell.find_thread("child").expect("child");
+            (shell.is_listed(child), ShellState::is_child(child))
+        };
+
+        // Adopted: under the parent, out of the list.
+        let shell = shell_with(thread("child", "p", subagent_of("parent")));
+        assert_eq!(panel(&shell, &parent, Some(&timeline)), ["child"]);
+        assert_eq!(listed(&shell), (false, true));
+
+        // Promoted: the timeline still names its tasks, the panel does not list it.
+        let shell = shell_with(thread("child", "p", promoted));
+        assert!(panel(&shell, &parent, Some(&timeline)).is_empty());
+        assert!(panel(&shell, &parent, None).is_empty());
+        assert_eq!(listed(&shell), (true, false));
+
+        // Adopted again: back under the parent.
+        let shell = shell_with(thread("child", "p", subagent_of("parent")));
+        assert_eq!(panel(&shell, &parent, Some(&timeline)), ["child"]);
+
+        // Moved to another parent: only the new parent lists it.
+        let shell = shell_with(thread("child", "p", subagent_of("other")));
+        assert!(panel(&shell, &parent, Some(&timeline)).is_empty());
+        assert_eq!(panel(&shell, &other, None), ["child"]);
+        assert_eq!(listed(&shell), (false, true));
     }
 
     /// A remote child that took a follow-up has two tasks on one thread. The follow-up decides

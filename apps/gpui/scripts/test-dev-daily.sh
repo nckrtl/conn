@@ -18,7 +18,8 @@ if [[ -z "$REAL_BUN" || "$("$REAL_BUN" --version 2>/dev/null || true)" != "$PINN
 fi
 export REAL_BUN
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# One case makes part of its fixture read-only.
+trap 'chmod -R u+w "$WORK" 2> /dev/null; rm -rf "$WORK"' EXIT
 
 FAILURES=0
 fail() {
@@ -338,12 +339,38 @@ $repo|unset|unset|build --profile dev-daily -p conn-browser-panel-spike -p conn-
   else
     diff -r "$repo/before.app" "$kept/Interrupted.app" > "$repo/diff.log" 2>&1 \
       || fail "interrupted: the displaced bundle changed: $(cat "$repo/diff.log")"
-    grep -q "stopped during the install; $kept is kept" "$repo/out.log" \
+    grep -q "dev-daily: $kept is kept" "$repo/out.log" \
       || fail "interrupted: the message does not name the kept folder: $(cat "$repo/out.log")"
     rm -rf "$kept"
   fi
   codesign --verify --deep --strict "$raced" 2> /dev/null \
     || fail "interrupted: the destination is not a complete bundle"
+
+  # The previous bundle cannot be deleted whole (a read-only folder inside it). The install is
+  # done all the same: the new bundle stays, and the half-deleted old one is never put back.
+  locked="$repo/out/Locked.app"
+  cp -R "$dest" "$locked"
+  mkdir "$locked/Contents/Resources/locked"
+  : > "$locked/Contents/Resources/locked/file"
+  chmod 555 "$locked/Contents/Resources/locked"
+  if run_daily "$repo" "$locked"; then
+    fail "undeletable previous bundle: dev-daily.sh reported success with staging left behind"
+  fi
+  kept="$(leftovers "$repo/out")"
+  if [[ -e "$locked/Contents/Resources/locked" ]]; then
+    fail "undeletable previous bundle: the half-deleted old bundle was put back over the new one"
+  fi
+  codesign --verify --deep --strict "$locked" 2> /dev/null \
+    || fail "undeletable previous bundle: the destination is not the complete new bundle"
+  if [[ -z "$kept" || ! -f "$kept/Locked.app/Contents/Resources/locked/file" ]]; then
+    fail "undeletable previous bundle: what could not be deleted is not in staging"
+  elif ! grep -q "installed $locked, but could not remove the previous bundle at $kept" "$repo/out.log"; then
+    fail "undeletable previous bundle: the message does not name the staging folder: $(cat "$repo/out.log")"
+  fi
+  if [[ -n "$kept" ]]; then
+    chmod -R u+w "$kept"
+    rm -rf "$kept"
+  fi
 
   # A relative CARGO_TARGET_DIR means apps/gpui/<dir>, also when the script is called from
   # another folder that holds an older build under the same relative path.

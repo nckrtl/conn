@@ -350,6 +350,7 @@ impl ConnApp {
     /// Applies one primary shell item to the merged shell. [`Self::settle_shell`] catches up.
     pub(super) fn apply_shell_item(&mut self, item: conn_state::ShellStreamItem) {
         self.reconcile_opened_thread(None, &item);
+        self.note_primary_shell_item(&item);
         let touches_projects_or_colliding_thread = match &item {
             conn_state::ShellStreamItem::Snapshot(_)
             | conn_state::ShellStreamItem::ProjectUpdated(_)

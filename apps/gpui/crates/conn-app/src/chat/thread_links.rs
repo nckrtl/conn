@@ -45,18 +45,22 @@ pub(crate) struct ResolvedThread {
 }
 
 /// A fingerprint of the threads a directory is built from, to rebuild it only when they change.
+/// The rows' order does not count: the list reorders on activity, the directory does not.
 #[must_use]
 pub(crate) fn fingerprint<'a>(
     primary: &[String],
     threads: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
 ) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    primary.hash(&mut hasher);
+    let mut rows: u64 = 0;
+    let mut count: u64 = 0;
     for (id, environment, title) in threads {
-        id.hash(&mut hasher);
-        environment.hash(&mut hasher);
-        title.hash(&mut hasher);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (id, environment, title).hash(&mut hasher);
+        rows = rows.wrapping_add(hasher.finish());
+        count += 1;
     }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (primary, rows, count).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -357,6 +361,14 @@ mod tests {
         assert_eq!(a, fingerprint(&primary, [("t", None, "One")]));
         assert_ne!(a, fingerprint(&primary, [("t", None, "Two")]));
         assert_ne!(a, fingerprint(&["other".to_owned()], [("t", None, "One")]));
+        assert_ne!(a, fingerprint(&primary, [("t", Some("mini"), "One")]));
+        let both = fingerprint(&primary, [("t", None, "One"), ("u", None, "Two")]);
+        assert_eq!(
+            both,
+            fingerprint(&primary, [("u", None, "Two"), ("t", None, "One")]),
+            "a reorder is the same directory"
+        );
+        assert_ne!(both, a, "a thread more is another");
     }
 
     #[test]

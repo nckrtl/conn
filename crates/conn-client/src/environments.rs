@@ -9,6 +9,7 @@
 //! connection (the iPhone app) never needs this module.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -32,11 +33,16 @@ pub struct EnvironmentTarget {
 #[derive(Clone, Debug)]
 pub struct EnvironmentEvent {
     pub environment_id: String,
+    /// The connection that reported it: each [`EnvironmentSet::connect`] takes a new one. An
+    /// event of a replaced connection can still wait in the channel; check it with
+    /// [`EnvironmentSet::is_current`] before acting on it.
+    pub generation: u64,
     pub event: ClientEvent,
 }
 
 struct Entry {
     label: String,
+    generation: u64,
     connection: Connection,
     forwarder: JoinHandle<()>,
 }
@@ -47,6 +53,10 @@ pub struct EnvironmentSet {
     tx: mpsc::Sender<EnvironmentEvent>,
     entries: HashMap<String, Entry>,
 }
+
+/// The generation the next connection takes, across every [`EnvironmentSet`]: a set that
+/// replaces another never hands out a generation an event of the old one still carries.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl std::fmt::Debug for EnvironmentSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -75,11 +85,13 @@ impl EnvironmentSet {
     /// set already holds for that environment is closed and replaced (a renewed credential).
     pub fn connect(&mut self, target: EnvironmentTarget) -> Connection {
         self.disconnect(&target.environment_id);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let (connection, events) = Connection::start(target.config, &self.rt);
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
         let forwarder = self.rt.spawn(forward(
             target.environment_id.clone(),
+            generation,
             events,
             self.tx.clone(),
         ));
@@ -87,6 +99,7 @@ impl EnvironmentSet {
             target.environment_id,
             Entry {
                 label: target.label,
+                generation,
                 connection: connection.clone(),
                 forwarder,
             },
@@ -128,6 +141,21 @@ impl EnvironmentSet {
         self.entries.keys().cloned().collect()
     }
 
+    /// The generation of the connection the set holds for `environment_id`.
+    #[must_use]
+    pub fn generation(&self, environment_id: &str) -> Option<u64> {
+        self.entries
+            .get(environment_id)
+            .map(|entry| entry.generation)
+    }
+
+    /// Whether an event tagged `environment_id` and `generation` comes from the connection the
+    /// set holds now, not from one it dropped or replaced since.
+    #[must_use]
+    pub fn is_current(&self, environment_id: &str, generation: u64) -> bool {
+        self.generation(environment_id) == Some(generation)
+    }
+
     #[must_use]
     pub fn contains(&self, environment_id: &str) -> bool {
         self.entries.contains_key(environment_id)
@@ -160,15 +188,18 @@ impl Drop for EnvironmentSet {
     }
 }
 
-/// Tags each event of `events` with `environment_id` and passes it on until either side closes.
+/// Tags each event of `events` with `environment_id` and the connection's `generation`, and
+/// passes it on until either side closes.
 pub(crate) async fn forward(
     environment_id: String,
+    generation: u64,
     mut events: mpsc::Receiver<ClientEvent>,
     tx: mpsc::Sender<EnvironmentEvent>,
 ) {
     while let Some(event) = events.recv().await {
         let tagged = EnvironmentEvent {
             environment_id: environment_id.clone(),
+            generation,
             event,
         };
         if tx.send(tagged).await.is_err() {
@@ -187,8 +218,8 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let (a_tx, a_rx) = mpsc::channel(8);
         let (b_tx, b_rx) = mpsc::channel(8);
-        tokio::spawn(forward("env-a".to_owned(), a_rx, tx.clone()));
-        tokio::spawn(forward("env-b".to_owned(), b_rx, tx));
+        tokio::spawn(forward("env-a".to_owned(), 1, a_rx, tx.clone()));
+        tokio::spawn(forward("env-b".to_owned(), 2, b_rx, tx));
 
         a_tx.send(ClientEvent::Status(ConnectionStatus::Connecting))
             .await
@@ -231,7 +262,7 @@ mod tests {
     async fn a_forwarder_ends_when_the_receiver_is_dropped() {
         let (tx, rx) = mpsc::channel(1);
         let (a_tx, a_rx) = mpsc::channel(1);
-        let forwarder = tokio::spawn(forward("env-a".to_owned(), a_rx, tx));
+        let forwarder = tokio::spawn(forward("env-a".to_owned(), 1, a_rx, tx));
         drop(rx);
         a_tx.send(ClientEvent::Status(ConnectionStatus::Connected))
             .await
@@ -261,13 +292,33 @@ mod tests {
         assert_eq!(set.len(), 2);
         assert_eq!(set.label("mini"), Some("mini"));
 
+        let first = set.generation("mini").expect("mini is held");
         set.connect(target("mini", "mini (renewed)"));
         assert_eq!(set.len(), 2, "a second connect replaces the first");
         assert_eq!(set.label("mini"), Some("mini (renewed)"));
+        let second = set.generation("mini").expect("mini is held");
+        assert_ne!(first, second, "the replacement is another connection");
+        assert!(
+            !set.is_current("mini", first),
+            "the replaced one's events are stale"
+        );
+        assert!(set.is_current("mini", second));
 
         assert!(set.disconnect("mini"));
+        assert!(
+            !set.is_current("mini", second),
+            "a dropped one's events are stale"
+        );
         assert!(!set.disconnect("mini"));
         assert!(set.connection("mini").is_none());
         assert!(set.contains("nick-vm"));
+
+        // A set that replaces this one never reuses a generation.
+        let (mut next, _events) = EnvironmentSet::new(rt.handle());
+        next.connect(target("mini", "mini"));
+        let third = next.generation("mini").expect("mini is held");
+        assert!(third > second, "generations keep counting across sets");
+        assert!(!next.is_current("mini", first));
+        assert!(!next.is_current("mini", second));
     }
 }

@@ -85,6 +85,11 @@ impl ChatView {
     pub(crate) fn thread_directory_for_test(&self) -> Option<Rc<thread_links::ThreadDirectory>> {
         self.thread_directory.clone()
     }
+
+    /// The driver the subagent card `id` shows its child running, as the last chat sync set it.
+    pub(crate) fn subagent_driver_for_test(&self, id: &str) -> Option<String> {
+        self.subagent_children.get(id)?.driver.clone()
+    }
 }
 
 mod code_copy_tests {

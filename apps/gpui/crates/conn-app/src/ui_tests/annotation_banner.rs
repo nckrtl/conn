@@ -885,6 +885,25 @@ fn each_environment_shows_its_own_queue_for_a_shared_project_id(cx: &mut TestApp
     );
     assert_eq!(mounted.banner(cx), waiting(2), "mini's own queue");
 
+    // A snapshot of a connection to mini that was since replaced changes nothing.
+    mounted.app.update(cx, |app, cx| {
+        let current = app
+            .linked_generation_for_test("mini")
+            .expect("mini is held");
+        let stale = conn_client::environments::EnvironmentEvent {
+            environment_id: "mini".to_owned(),
+            generation: current.wrapping_sub(1),
+            event: primary_snapshot(vec![record("m9", AnnotationStatus::Todo, false)]),
+        };
+        app.apply_linked_batch(vec![stale], cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted.banner(cx),
+        waiting(2),
+        "a stale connection's queue is dropped"
+    );
+
     // Back on the primary thread: its own queue again, and mini's updates stay out.
     mounted.select(cx, THREAD);
     assert_eq!(mounted.banner(cx), None, "no stale mini queue");

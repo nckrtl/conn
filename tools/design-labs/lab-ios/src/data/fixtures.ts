@@ -87,6 +87,8 @@ export interface LabUserInputQuestion {
 
 export interface LabThread {
   readonly startedInGeneral?: boolean;
+  /** Set on a subagent thread: its parent's title, shown in front of it in the header. */
+  readonly parentTitle?: string;
   readonly key: string;
   readonly title: string;
   readonly project: string;
@@ -114,6 +116,7 @@ const CODE_LAB = [
 const TLS_RENEWAL_TASK: TaskCardData = {
   lane: "In progress",
   id: 476,
+  diff: { added: 17, removed: 4 },
   project: "Orbit",
   title: "Fix TLS renewal",
   subtasks: "2/2",
@@ -409,6 +412,16 @@ export interface ListThread {
   readonly machine: "laptop" | "server" | "cloud";
   readonly pr?: { readonly number: number; readonly state: "open" | "merged" | "draft" };
   readonly diff?: { readonly added: number; readonly removed: number };
+  /** Direct children only; the list shows the working and waiting ones (lab-gpui decision). */
+  readonly subagents?: ReadonlyArray<ListSubagent>;
+}
+
+export interface ListSubagent {
+  readonly key: string;
+  readonly title: string;
+  readonly provider: Provider;
+  /** `waiting` means waiting on a subagent of its own. */
+  readonly state: "working" | "waiting" | "idle";
 }
 
 export const LIST_THREADS: ReadonlyArray<ListThread> = [
@@ -422,6 +435,9 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     machine: "server",
     pr: { number: 4812, state: "open" },
     diff: { added: 17, removed: 4 },
+    subagents: [
+      { key: "delivery-measure", title: "Measure receipt to workspace time", provider: "claudeAgent", state: "waiting" },
+    ],
   },
   {
     title: "dlf-leden backlog: one Orbit task per item",
@@ -483,6 +499,10 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     state: "working",
     machine: "server",
     diff: { added: 17, removed: 0 },
+    subagents: [
+      { key: "stalled-scan", title: "Scan open PRs for stalled checks", provider: "codex", state: "working" },
+      { key: "stalled-threads", title: "List threads idle for a day", provider: "claudeAgent", state: "waiting" },
+    ],
   },
   {
     title: "Conn icons: superheroicons 16 solid",
@@ -494,6 +514,10 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     machine: "laptop",
     pr: { number: 1940, state: "draft" },
     diff: { added: 1204, removed: 388 },
+    subagents: [
+      { key: "icons-copy", title: "Copy the 16 solid set", provider: "codex", state: "working" },
+      { key: "icons-audit", title: "Audit missing glyphs", provider: "claudeAgent", state: "idle" },
+    ],
   },
 ];
 
@@ -575,11 +599,14 @@ export interface TaskCardData {
   readonly time: string;
   readonly pr: { readonly number: number; readonly state: "open" | "merged" | "closed" } | null;
   readonly dot: "working" | "waiting" | "done" | "failed";
+  /** Lines added and removed across the task's work. */
+  readonly diff?: { readonly added: number; readonly removed: number };
 }
 
 export const TASKS: ReadonlyArray<TaskCardData> = [
   {
     id: 482,
+    diff: { added: 214, removed: 38 },
     project: "Conn",
     title: "Image attachments in the composer",
     subtasks: "1/4",
@@ -591,6 +618,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   },
   {
     id: 479,
+    diff: { added: 96, removed: 61 },
     project: "Conn",
     title: "Paste performance in long threads",
     subtasks: "1/3",
@@ -603,6 +631,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   TLS_RENEWAL_TASK,
   {
     id: 471,
+    diff: { added: 342, removed: 120 },
     project: "Conn",
     title:
       "Show the agent's last message above the question so the user has the context to pick the right answer",
@@ -615,6 +644,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   },
   {
     id: 468,
+    diff: { added: 18, removed: 2 },
     project: "Orbit",
     title: "Retry the deploy step when the node is waking",
     subtasks: "0/3",
@@ -626,6 +656,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   },
   {
     id: 465,
+    diff: { added: 57, removed: 9 },
     project: "Hauzer",
     title: "Map view",
     subtasks: "4/4",
@@ -637,6 +668,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   },
   {
     id: 459,
+    diff: { added: 131, removed: 44 },
     project: "Vault",
     title: "Sync conflict banner: keep both copies, and explain which device wrote the newer one",
     subtasks: "1/2",
@@ -648,6 +680,7 @@ export const TASKS: ReadonlyArray<TaskCardData> = [
   },
   {
     id: 474,
+    diff: { added: 8, removed: 0 },
     project: "Conn",
     title: "Restore desktop tabs after restart",
     lane: "To do",

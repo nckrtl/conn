@@ -7,20 +7,24 @@ export function ProjectListRow(props: {
   light: boolean;
   status: DotState;
   statusLabel?: string;
+  /** Replaces the status dot, such as the clock a thread shows while a subagent works. */
+  statusBadge?: ReactNode;
   title: string;
   titleTrailing?: ReactNode;
   onOpen: () => void;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <button className="m-row" onClick={props.onOpen}>
       <span className="m-row-head">
         <ProjectFavicon project={props.project} light={props.light}>
-          <StatusDot
-            state={props.status}
-            ring="var(--color-screen)"
-            {...(props.statusLabel && { label: props.statusLabel })}
-          />
+          {props.statusBadge ?? (
+            <StatusDot
+              state={props.status}
+              ring="var(--color-screen)"
+              {...(props.statusLabel && { label: props.statusLabel })}
+            />
+          )}
         </ProjectFavicon>
         <span
           className="m-row-title"
@@ -31,7 +35,7 @@ export function ProjectListRow(props: {
         </span>
         {props.titleTrailing}
       </span>
-      <span className="m-row-meta">{props.children}</span>
+      {props.children != null && <span className="m-row-meta">{props.children}</span>}
     </button>
   );
 }

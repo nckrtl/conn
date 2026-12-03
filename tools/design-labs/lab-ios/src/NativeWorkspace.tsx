@@ -21,6 +21,7 @@ import {
   type LabThread,
   type LabAttachment,
   type ListThread,
+  type ListSubagent,
 } from "./data/fixtures";
 import { demoThread, listRow, demoFilingProject } from "./data/iosDemo";
 import type { LabUrlState } from "./urlState";
@@ -144,6 +145,20 @@ export function NativeWorkspace({
     if (!existing) fixtures.remember(t);
     go("thread", t.key);
   }
+  function openSubagent(parent: ListThread, subagent: ListSubagent) {
+    const existing = fixtures.threads.find((t) => t.key === subagent.key);
+    const t = existing ?? {
+      ...FEED_THREAD,
+      key: subagent.key,
+      title: subagent.title,
+      parentTitle: parent.title,
+      project: parent.project,
+      branch: parent.branch ?? "",
+      instanceId: subagent.provider,
+    };
+    if (!existing) fixtures.remember(t);
+    go("thread", t.key);
+  }
   function send(text: string, attachments: readonly LabAttachment[] = []) {
     fixtures.remember({
       ...thread,
@@ -154,7 +169,8 @@ export function NativeWorkspace({
       entries: [...thread.entries, { kind: "user", text, attachments, minutesAgo: 0 }],
     });
   }
-  const rows = fixtures.threads.map(listRow);
+  // Subagent threads open from their parent's row, never as list rows of their own.
+  const rows = fixtures.threads.filter((t) => !t.parentTitle).map(listRow);
   return (
     <>
       {(screen === "thread-list" || screen === "settings") && (
@@ -171,6 +187,7 @@ export function NativeWorkspace({
               : rows
           }
           open={open}
+          openSubagent={openSubagent}
           query={query}
         />
       )}

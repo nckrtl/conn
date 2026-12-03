@@ -50,6 +50,8 @@ pub(super) struct Threads {
     /// Linked environments whose live shell has synchronized since they connected.
     synced: HashSet<String>,
     kept_scheduled: bool,
+    /// The current event batch contains a projection or a subagent update.
+    pub(super) subagents_changed: bool,
     /// Linked engines being opened off the main thread, by environment, with the generation
     /// each will get; a stop or a newer start makes the opened engine stale.
     opening: HashMap<String, u64>,
@@ -273,7 +275,7 @@ impl ConnApp {
         generation: Option<u64>,
         item: ThreadStreamItem,
     ) {
-        let subagents = conn_state::touches_subagents(&item);
+        self.threads.subagents_changed |= conn_state::touches_subagents(&item);
         let live = matches!(item, ThreadStreamItem::Synchronized(_));
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.handle_for(id, generation, item);
@@ -288,10 +290,6 @@ impl ConnApp {
             self.forget_unlisted_thread(env, id);
         }
         self.note_child_open(id, live, "server");
-        // A subagent started or ended somewhere: which machines work needs may have changed.
-        if subagents {
-            self.mark_work_demand_dirty();
-        }
     }
 
     /// Requests one read of the stored remote subagents still at work, for the work demand.

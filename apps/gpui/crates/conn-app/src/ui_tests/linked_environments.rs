@@ -535,6 +535,32 @@ fn parent_breadcrumb_stays_on_the_delegating_environment_before_its_shell_loads(
 }
 
 #[gpui_kit::test]
+fn disabling_the_owner_of_an_unlisted_parent_selects_the_next_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(linked_mini_shell("/work/mini", "Mini diagnostics"), cx);
+            app.connect_linked_for_test("env-parent", silent_config(), cx);
+            app.open_remote_child("env-parent", "unloaded-parent", cx);
+            app.set_linked_environment_enabled("env-other", false, cx);
+            assert_eq!(app.selected_thread_for_test(), Some("unloaded-parent"));
+
+            app.set_linked_environment_enabled("env-parent", false, cx);
+            assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
+            app.apply_event_for_test(
+                conn_client::ClientEvent::Shell(
+                    from_json(json!({"kind": "synchronized"})).unwrap(),
+                ),
+                cx,
+            );
+            assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
+            assert_eq!(app.thread_environment_for_test("unloaded-parent"), None);
+        });
+    });
+}
+
+#[gpui_kit::test]
 fn an_unlisted_parent_on_the_primary_stays_selected_until_its_stream_refuses_it(
     cx: &mut TestAppContext,
 ) {

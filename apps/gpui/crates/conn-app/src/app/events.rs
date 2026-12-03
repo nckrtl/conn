@@ -284,12 +284,7 @@ impl ConnApp {
                         if app.connection_gen != generation {
                             return false;
                         }
-                        let shows = batch.iter().any(|event| app.event_shows(event));
                         app.apply_batch(batch, orbit_server_id.as_deref(), cx);
-                        if shows {
-                            app.sync_chat(cx);
-                            cx.notify();
-                        }
                         true
                     })
                     .unwrap_or(false);
@@ -311,6 +306,7 @@ impl ConnApp {
         orbit_server_id: Option<&str>,
         cx: &mut Context<'_, Self>,
     ) {
+        let shows = batch.iter().any(|event| self.event_shows(event));
         let mut status_changed = false;
         let mut shell_changed = false;
         for event in batch {
@@ -333,6 +329,21 @@ impl ConnApp {
         }
         if status_changed {
             self.refresh_settings_orbit_info(cx);
+        }
+        self.finish_event_batch(shows, cx);
+    }
+
+    pub(super) fn finish_event_batch(&mut self, shows: bool, cx: &mut Context<'_, Self>) {
+        let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
+        if subagents_changed {
+            self.schedule_work_demand(cx);
+        }
+        if shows {
+            self.sync_chat(cx);
+            cx.notify();
+        } else if subagents_changed {
+            // A background parent can make another projection necessary even with the sidebar hidden.
+            self.sync_open_threads(cx);
         }
     }
 
@@ -403,7 +414,13 @@ impl ConnApp {
         {
             self.pending_open_thread = None;
             self.select_thread(pending_id, cx);
-        } else if self.layout.selected_thread_id.is_none()
+        } else {
+            self.select_initial_thread();
+        }
+    }
+
+    pub(super) fn select_initial_thread(&mut self) {
+        if self.layout.selected_thread_id.is_none()
             && self.draft.is_none()
             // A saved list's order is the last launch's: open the newest thread only once the
             // server's list says which one that is now.
@@ -507,7 +524,6 @@ impl ConnApp {
                 let apply_start = std::time::Instant::now();
                 let env = self.server_url.clone();
                 self.apply_thread_item(env.as_deref(), &thread_id, generation, item);
-                self.refresh_work_demand_if_dirty(cx);
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }

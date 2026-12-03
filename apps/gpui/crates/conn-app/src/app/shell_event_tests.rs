@@ -435,6 +435,170 @@ fn a_linked_shell_change_updates_the_merged_list_in_place(cx: &mut TestAppContex
     );
 }
 
+fn batches(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> super::linked::LinkedBatchCounts {
+    cx.read(|cx| app.read(cx).linked_batch_counts_for_test())
+}
+
+/// The wire JSON of the merged shell's copy of `id`: an update with it changes nothing.
+fn held_copy(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> Value {
+    cx.read(|cx| {
+        let thread = app.read(cx).shell.find_thread(id).cloned();
+        conn_contract::to_json(&thread.expect("the thread is listed"))
+    })
+}
+
+fn select(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) {
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.layout.selected_thread_id = Some(id.to_owned());
+        });
+    });
+}
+
+fn linked_batch(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    environment: &str,
+    items: Vec<ShellStreamItem>,
+) {
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_linked_shell_batch_for_test(environment, items, cx);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn an_unchanged_linked_thread_update_merges_syncs_and_draws_nothing(cx: &mut TestAppContext) {
+    let app = mount_fleet(cx, small_fleet());
+    select(cx, &app, "nick-top-0");
+    let (merges, before) = (counts(cx, &app), batches(cx, &app));
+    // What a busy environment sends again and again: its threads as they already are.
+    let items = ["mini-top-1", "mini-child-0", "mini-top-2"]
+        .iter()
+        .enumerate()
+        .map(|(n, id)| updated(40 + i64::try_from(n).unwrap_or(0), held_copy(cx, &app, id)))
+        .collect();
+    linked_batch(cx, &app, "mini", items);
+    let after = batches(cx, &app);
+    assert_eq!(counts(cx, &app), merges, "no merge, in place or full");
+    assert_eq!(after.batches, before.batches + 1);
+    assert_eq!(after.chat_syncs, before.chat_syncs, "no chat sync");
+    assert_eq!(after.redraws, before.redraws, "no redraw");
+}
+
+#[gpui_kit::test]
+fn a_background_linked_change_redraws_the_list_without_syncing_the_chat(cx: &mut TestAppContext) {
+    let app = mount_fleet(cx, small_fleet());
+    select(cx, &app, "nick-top-0");
+    let (merges, before) = (counts(cx, &app), batches(cx, &app));
+    linked_batch(
+        cx,
+        &app,
+        "mini",
+        vec![updated(50, renamed("mini-top-1", "p-mini", "renamed live"))],
+    );
+    let after = batches(cx, &app);
+    assert_eq!(counts(cx, &app).in_place, merges.in_place + 1);
+    assert_eq!(counts(cx, &app).full, merges.full);
+    assert_eq!(
+        title(cx, &app, "mini-top-1").as_deref(),
+        Some("renamed live"),
+        "the change reaches the list at once"
+    );
+    assert_eq!(after.redraws, before.redraws + 1, "the list draws again");
+    assert_eq!(
+        after.chat_syncs, before.chat_syncs,
+        "the chat is not synced"
+    );
+}
+
+#[gpui_kit::test]
+fn a_linked_change_to_the_open_thread_or_its_subagents_syncs_the_chat(cx: &mut TestAppContext) {
+    let app = mount_fleet(cx, small_fleet());
+    select(cx, &app, "mini-top-0");
+    let before = batches(cx, &app);
+    // A subagent of the open thread: its card and approvals live in the chat.
+    let mut child = held_copy(cx, &app, "mini-child-0");
+    child["status"] = json!("completed");
+    child["updatedAt"] = json!(iso(now_ms() + 60_000));
+    linked_batch(cx, &app, "mini", vec![updated(60, child)]);
+    let after_child = batches(cx, &app);
+    assert_eq!(after_child.chat_syncs, before.chat_syncs + 1);
+    assert_eq!(after_child.redraws, before.redraws + 1);
+
+    // The open thread itself.
+    linked_batch(
+        cx,
+        &app,
+        "mini",
+        vec![updated(
+            61,
+            renamed("mini-top-0", "p-mini", "open, renamed"),
+        )],
+    );
+    assert_eq!(batches(cx, &app).chat_syncs, after_child.chat_syncs + 1);
+    assert_eq!(
+        title(cx, &app, "mini-top-0").as_deref(),
+        Some("open, renamed")
+    );
+
+    // A thread that leaves the list may have been a child: the chat catches up.
+    let synced = batches(cx, &app).chat_syncs;
+    linked_batch(cx, &app, "mini", vec![removed(62, "mini-top-3")]);
+    assert_eq!(batches(cx, &app).chat_syncs, synced + 1);
+}
+
+#[gpui_kit::test]
+fn repeated_pairing_failures_back_off_exponentially_without_merging_or_drawing(
+    cx: &mut TestAppContext,
+) {
+    let app = mount_fleet(cx, small_fleet());
+    let (merges, before) = (counts(cx, &app), batches(cx, &app));
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        let started = now_ms();
+        let retry_at = cx
+            .update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.pairing_failed_for_test("nick-vm", "conn.pairing_outcome_unknown", cx)
+                })
+            })
+            .expect("the failure is recorded");
+        // Whole seconds: the clock moves a little between the two reads.
+        waits.push((retry_at - started + 500) / 1000);
+        let planner_wait = cx.read(|cx| app.read(cx).pair_wait_for_test("nick-vm"));
+        assert_eq!(
+            planner_wait,
+            Some(retry_at - conn_desktop::orbit::linked::LINKED_PAIRING_RETRY_MS),
+            "the planner holds the pairing back until the backoff ends"
+        );
+    }
+    assert_eq!(
+        waits,
+        vec![30, 60, 120, 240, 480, 960, 1800, 1800, 1800],
+        "doubling from 30 seconds, capped at 30 minutes"
+    );
+    assert_eq!(counts(cx, &app), merges, "a failure merges nothing");
+    assert_eq!(batches(cx, &app), before, "nor syncs or draws");
+
+    // The user's retry (a subagent click, the Settings switch) starts over.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_instance("nick-vm", true, cx);
+        });
+    });
+    let started = now_ms();
+    let retry_at = cx
+        .update(|cx| {
+            app.update(cx, |app, cx| {
+                app.pairing_failed_for_test("nick-vm", "conn.pairing_outcome_unknown", cx)
+            })
+        })
+        .expect("the failure is recorded");
+    assert_eq!((retry_at - started + 500) / 1000, 30);
+}
+
 /// One batch on Nick's fleet: how often it merges and how long it takes.
 #[gpui_kit::test]
 #[ignore = "bench: run with --release --ignored --nocapture"]

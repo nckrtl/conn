@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use conn_client::environments::{EnvironmentEvent, EnvironmentSet, EnvironmentTarget};
 use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
 use conn_desktop::orbit::linked::{
-    LinkedPlanInput, confirm_gone_environments, plan_linked_environments,
+    LINKED_PAIRING_RETRY_MS, LinkedPlanInput, confirm_gone_environments, plan_linked_environments,
 };
 use conn_desktop::orbit::{LinkedEnvironmentSettings, LinkedStore};
 use conn_state::ShellChange;
@@ -74,6 +74,67 @@ const WORK_DEMAND_DELAY: Duration = Duration::from_millis(300);
 /// seconds, waking a stopped Instance up to about a minute.
 const PENDING_CHILD_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// The shortest gap between two batches of linked events on the main thread. An event that
+/// arrives after a quiet spell applies at once; a flood waits out the rest of the gap, so all of
+/// it drains into one batch that merges, syncs and redraws once. Under one 30 Hz frame, so a
+/// streaming thread on screen still moves smoothly.
+const LINKED_BATCH_INTERVAL: Duration = Duration::from_millis(30);
+
+/// The wait before pairing an environment again after its first failed pairing. Each further
+/// failure doubles it, up to [`PAIR_BACKOFF_CAP_MS`]. A manual retry (a subagent click, the
+/// Settings switch), a new primary connection or a success starts over.
+const PAIR_BACKOFF_BASE_MS: i64 = 30 * 1000;
+/// The longest wait between two failed pairings of one environment.
+const PAIR_BACKOFF_CAP_MS: i64 = 30 * 60 * 1000;
+
+/// An environment whose pairing keeps failing: when it may be tried again, and what it last
+/// said, so a repeated failure is not logged every time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PairFailure {
+    /// Failed pairings in a row.
+    attempts: u32,
+    error: String,
+    /// When the next pairing may start, in epoch milliseconds.
+    retry_at_ms: i64,
+}
+
+/// How long to wait after the `attempts`-th failed pairing in a row.
+fn pair_backoff_ms(attempts: u32) -> i64 {
+    let doublings = attempts.saturating_sub(1).min(16);
+    PAIR_BACKOFF_BASE_MS
+        .saturating_mul(1_i64 << doublings)
+        .min(PAIR_BACKOFF_CAP_MS)
+}
+
+impl PairFailure {
+    /// Records one more failed pairing at `now_ms`. Returns the wait before the next one, and
+    /// whether to log this failure: the first one, a new error, and then only every doubling, so
+    /// an environment that keeps failing the same way logs a handful of lines, not one per try.
+    fn record(&mut self, error: &str, now_ms: i64) -> (i64, bool) {
+        self.attempts = self.attempts.saturating_add(1);
+        let new_error = self.error != error;
+        if new_error {
+            error.clone_into(&mut self.error);
+        }
+        let wait = pair_backoff_ms(self.attempts);
+        self.retry_at_ms = now_ms.saturating_add(wait);
+        (wait, new_error || self.attempts.is_power_of_two())
+    }
+}
+
+/// What a batch of linked events changed, gathered while it applies, so the batch catches up
+/// once and only with what changed.
+#[derive(Default)]
+struct LinkedBatch {
+    /// The shell changes, by environment.
+    changes: Vec<(String, ShellChange)>,
+    /// Something on screen changed beyond the thread list: the open thread's timeline, a
+    /// subagent of a loaded projection, an environment's connection.
+    shows: bool,
+    /// A thread came, went or was renamed: thread link chips may read another title.
+    titles_changed: bool,
+}
+
 /// A subagent the user opened while its environment was not connected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingChild {
@@ -116,6 +177,8 @@ pub(super) struct LinkedEnvironments {
     /// Environments a pairing is being minted for.
     pairing: HashSet<String>,
     pair_attempted_at_ms: HashMap<String, i64>,
+    /// Environments whose last pairings failed, for their backoff ([`PairFailure`]).
+    pair_failures: HashMap<String, PairFailure>,
     /// Where each linked environment answers, for the chat's per-environment draft key.
     urls: HashMap<String, String>,
     opened_thread: Option<OpenedThread>,
@@ -150,6 +213,19 @@ pub(super) struct LinkedEnvironments {
     primary_machine: Option<String>,
     /// How often the merged shell was rebuilt, for tests and the shell bench.
     merges: MergeCounts,
+    /// How linked event batches caught up, for tests.
+    batches: LinkedBatchCounts,
+}
+
+/// How linked event batches caught up with what they changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkedBatchCounts {
+    /// Batches applied.
+    pub(crate) batches: u64,
+    /// Batches that synced the chat and the right panel again.
+    pub(crate) chat_syncs: u64,
+    /// Batches that asked the window to draw again.
+    pub(crate) redraws: u64,
 }
 
 /// How the merged shell caught up with changes.
@@ -594,6 +670,7 @@ impl ConnApp {
             return;
         };
         self.linked.pair_attempted_at_ms.remove(environment);
+        self.linked.pair_failures.remove(environment);
         if let Some(instance_id) = target.instance_id()
             && !target.is_awake()
         {
@@ -1254,17 +1331,25 @@ impl ConnApp {
         }
     }
 
+    /// Applies one shell item of `owner`. Returns how its shell changed, and whether a thread
+    /// came, went or took another title. A thread update equal to the copy the shell holds
+    /// reports no change, so the merged shell, the chat and the window leave it alone.
     fn apply_linked_shell_item(
         &mut self,
         owner: &str,
         item: conn_state::ShellStreamItem,
-    ) -> Option<ShellChange> {
+    ) -> Option<(ShellChange, bool)> {
         self.reconcile_opened_thread(Some(owner), &item);
-        self.linked.shells.apply(owner, item)
+        let (changes, titles_changed) = self.linked_item_effect(owner, &item);
+        let mut change = self.linked.shells.apply(owner, item)?;
+        if !changes {
+            change.threads_changed.clear();
+        }
+        Some((change, changes && titles_changed))
     }
 
-    /// Test helper: one batch of `environment_id`'s shell items, applied as its connection's
-    /// batch loop applies them.
+    /// Test helper: one batch of `environment_id`'s shell items, applied and caught up with as
+    /// its connection's batch loop does ([`Self::finish_linked_batch`]).
     #[cfg(test)]
     pub(crate) fn apply_linked_shell_batch_for_test(
         &mut self,
@@ -1272,17 +1357,18 @@ impl ConnApp {
         items: Vec<conn_state::ShellStreamItem>,
         cx: &mut Context<'_, Self>,
     ) {
-        let changes = items
-            .into_iter()
-            .filter_map(|item| {
-                let change = self.apply_linked_shell_item(environment_id, item)?;
-                (change.projects_changed || !change.threads_changed.is_empty())
-                    .then(|| (environment_id.to_owned(), change))
-            })
-            .collect();
-        self.settle_linked_changes(changes, cx);
-        self.sync_chat(cx);
-        cx.notify();
+        let mut batch = LinkedBatch::default();
+        for item in items {
+            let Some((change, titles_changed)) = self.apply_linked_shell_item(environment_id, item)
+            else {
+                continue;
+            };
+            if change.projects_changed || !change.threads_changed.is_empty() {
+                batch.titles_changed |= titles_changed;
+                batch.changes.push((environment_id.to_owned(), change));
+            }
+        }
+        self.finish_linked_batch(batch, cx);
     }
 
     /// How often the merged shell was rebuilt or updated in place.
@@ -1698,6 +1784,8 @@ impl ConnApp {
         if !self.linked.settings.set_enabled(environment_id, enabled) {
             return;
         }
+        // The user's switch is a retry: a failed pairing does not hold it back.
+        self.linked.pair_failures.remove(environment_id);
         self.linked.save_settings();
         if enabled {
             self.linked.restore_cached(environment_id);
@@ -1735,6 +1823,7 @@ impl ConnApp {
         if !changed {
             return;
         }
+        self.linked.pair_failures.remove(server_id);
         self.linked.save_settings();
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);
@@ -2014,6 +2103,8 @@ impl ConnApp {
             }
         }
         self.linked.pairing.clear();
+        // Another primary connection is another route to Orbit: failed pairings start over.
+        self.linked.pair_failures.clear();
         self.linked.urls.clear();
         self.linked.machines.clear();
         self.linked.configs.clear();
@@ -2052,12 +2143,13 @@ impl ConnApp {
         let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
         let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
         let demand = self.linked_demand();
+        let pair_attempted_at_ms = self.pair_waits();
         let plan = plan_linked_environments(&LinkedPlanInput {
             targets: &targets,
             primary_id: Some(primary_id.as_str()),
             saved: &saved,
             held: &pairing_held,
-            pair_attempted_at_ms: &self.linked.pair_attempted_at_ms,
+            pair_attempted_at_ms: &pair_attempted_at_ms,
             instance_opt_in: &opt_in,
             disabled: &disabled,
             demand: Some(&demand),
@@ -2108,6 +2200,7 @@ impl ConnApp {
             self.linked.saved_at.remove(environment_id);
             self.linked.settings.disabled.remove(environment_id);
             self.linked.settings.instances.remove(environment_id);
+            self.linked.pair_failures.remove(environment_id);
             self.orbit.sessions.remove_bearer(environment_id);
             if let Some(store) = &self.linked.store {
                 store.remove_shell(environment_id);
@@ -2175,6 +2268,9 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let connected = matches!(status, ConnectionStatus::Connected);
+        if connected {
+            self.linked.pair_failures.remove(&environment_id);
+        }
         self.linked.statuses.insert(environment_id.clone(), status);
         if connected
             && let (Some(pending), Some((clicked, at))) =
@@ -2218,24 +2314,16 @@ impl ConnApp {
                 let ticket = match outcome {
                     Ok(Ok(ticket)) => ticket,
                     Ok(Err(err)) => {
-                        eprintln!("linked environment {label}: pairing failed: {err}");
-                        app.fail_pending_child_of(
-                            &environment_id,
-                            format!("Couldn’t connect to {label}: {err}"),
-                            cx,
-                        );
+                        app.pairing_failed(&environment_id, &label, &err.to_string(), cx);
                         return;
                     }
                     Err(err) => {
-                        eprintln!("linked environment {label}: pairing task failed: {err}");
-                        app.fail_pending_child_of(
-                            &environment_id,
-                            format!("Couldn’t connect to {label}: {err}"),
-                            cx,
-                        );
+                        let err = format!("the pairing task failed: {err}");
+                        app.pairing_failed(&environment_id, &label, &err, cx);
                         return;
                     }
                 };
+                app.linked.pair_failures.remove(&environment_id);
                 let Some(code) = ticket.pairing_code() else {
                     eprintln!("linked environment {label}: the pairing link has no code");
                     return;
@@ -2261,6 +2349,92 @@ impl ConnApp {
             });
         })
         .detach();
+    }
+
+    /// The pairing attempt times the planner waits on: each environment's last attempt, and for
+    /// one whose pairings keep failing, the time its backoff ends. The planner waits
+    /// [`LINKED_PAIRING_RETRY_MS`] after an attempt, so a backoff ending at `retry_at_ms` reads
+    /// as an attempt that long before it.
+    fn pair_waits(&self) -> HashMap<String, i64> {
+        let mut waits = self.linked.pair_attempted_at_ms.clone();
+        for (environment, failure) in &self.linked.pair_failures {
+            waits.insert(
+                environment.clone(),
+                failure.retry_at_ms.saturating_sub(LINKED_PAIRING_RETRY_MS),
+            );
+        }
+        waits
+    }
+
+    /// Notes a failed pairing of `environment_id`: backs off before the next one
+    /// ([`PairFailure`]), logs it unless it repeats the last failure, and ends a subagent open
+    /// that waited for it. Nothing else changes, so the window does not draw again.
+    fn pairing_failed(
+        &mut self,
+        environment_id: &str,
+        label: &str,
+        error: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let failure = self
+            .linked
+            .pair_failures
+            .entry(environment_id.to_owned())
+            .or_default();
+        let (wait_ms, log) = failure.record(error, now_ms());
+        let attempts = failure.attempts;
+        if log {
+            eprintln!(
+                "linked environment {label}: pairing failed: {error} (attempt {attempts}; next in {}s)",
+                wait_ms / 1000
+            );
+        }
+        self.fail_pending_child_of(
+            environment_id,
+            format!("Couldn’t connect to {label}: {error}"),
+            cx,
+        );
+        // Plan again once the wait is over; a fleet or profile refresh before then plans too,
+        // and the planner holds the pairing back until the wait ends.
+        let generation = self.connection_gen;
+        let environment = environment_id.to_owned();
+        let wait = Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |app, cx| {
+                let due = app
+                    .linked
+                    .pair_failures
+                    .get(&environment)
+                    .is_some_and(|failure| failure.attempts == attempts);
+                if app.connection_gen == generation && due {
+                    app.sync_linked_environments(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Test helper: a failed pairing of `environment_id`, as a mint that failed reports it.
+    /// Returns when the next pairing may start.
+    #[cfg(test)]
+    pub(crate) fn pairing_failed_for_test(
+        &mut self,
+        environment_id: &str,
+        error: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<i64> {
+        self.pairing_failed(environment_id, environment_id, error, cx);
+        self.linked
+            .pair_failures
+            .get(environment_id)
+            .map(|failure| failure.retry_at_ms)
+    }
+
+    /// Test helper: the pairing wait the planner reads for `environment_id`.
+    #[cfg(test)]
+    pub(crate) fn pair_wait_for_test(&self, environment_id: &str) -> Option<i64> {
+        self.pair_waits().get(environment_id).copied()
     }
 
     #[cfg(feature = "automation")]
@@ -2318,37 +2492,168 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         cx.spawn(async move |this, cx| {
+            let mut last_batch: Option<Instant> = None;
             while let Some(first) = events.recv().await {
+                // A flood of events from busy environments waits out the rest of the gap since
+                // the last batch, then drains into one batch, so the main thread merges, syncs
+                // and draws at most once per gap instead of once per wake.
+                if let Some(wait) = last_batch
+                    .map(|at| LINKED_BATCH_INTERVAL.saturating_sub(at.elapsed()))
+                    .filter(|wait| !wait.is_zero())
+                {
+                    cx.background_executor().timer(wait).await;
+                }
                 let mut batch = vec![first];
                 while let Ok(more) = events.try_recv() {
                     batch.push(more);
                 }
-                let alive = this.update(cx, |app, cx| {
-                    let shows = batch.iter().any(|event| app.event_shows(&event.event));
-                    let changes: Vec<(String, ShellChange)> = batch
-                        .into_iter()
-                        .filter_map(|event| app.apply_linked_event(event, cx))
-                        .collect();
-                    let shells_changed = !changes.is_empty();
-                    app.settle_linked_changes(changes, cx);
-                    app.schedule_linked_shell_save(cx);
-                    app.finish_event_batch(shows || shells_changed, cx);
-                });
+                let alive = this.update(cx, |app, cx| app.apply_linked_batch(batch, cx));
                 if alive.is_err() {
                     break;
                 }
+                last_batch = Some(Instant::now());
             }
         })
         .detach();
     }
 
-    /// Applies one event of a linked environment's connection. Returns how its shell changed, if
-    /// it did, with the environment.
+    /// Applies one batch of the linked connections' events, then catches up once with what it
+    /// changed ([`Self::finish_linked_batch`]).
+    pub(crate) fn apply_linked_batch(
+        &mut self,
+        events: Vec<EnvironmentEvent>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut batch = LinkedBatch::default();
+        for event in events {
+            self.apply_linked_event(event, &mut batch, cx);
+        }
+        self.finish_linked_batch(batch, cx);
+    }
+
+    /// Catches up with one batch of linked events, doing only what its changes need:
+    ///
+    /// - no shell change and nothing on screen: nothing, not even a redraw;
+    /// - shell changes that leave the open thread alone: the merged shell updates, the threads
+    ///   kept open follow ([`Self::sync_open_threads`], for the sidebar's agent parents), and the
+    ///   window draws again. The chat and the right panel are not synced again;
+    /// - a change to the open thread, its parent or children, the projects or the merge, or an
+    ///   event the window shows: the whole chat sync, as before.
+    fn finish_linked_batch(&mut self, batch: LinkedBatch, cx: &mut Context<'_, Self>) {
+        let LinkedBatch {
+            changes,
+            shows,
+            titles_changed,
+        } = batch;
+        self.linked.batches.batches += 1;
+        let shells_changed = !changes.is_empty();
+        let projects_changed = changes.iter().any(|(_, change)| change.projects_changed);
+        let changed_threads: Vec<String> = changes
+            .iter()
+            .flat_map(|(_, change)| change.threads_changed.iter().cloned())
+            .collect();
+        let full_merges = self.linked.merges.full;
+        self.settle_linked_changes(changes, cx);
+        self.schedule_linked_shell_save(cx);
+        let remerged = self.linked.merges.full != full_merges;
+        let chat = shows
+            || projects_changed
+            || remerged
+            || changed_threads
+                .iter()
+                .any(|id| self.linked_change_reaches_chat(id));
+        let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
+        if subagents_changed {
+            self.schedule_work_demand(cx);
+        }
+        if chat {
+            self.linked.batches.chat_syncs += 1;
+            self.linked.batches.redraws += 1;
+            self.sync_chat(cx);
+            cx.notify();
+            return;
+        }
+        if shells_changed {
+            if titles_changed {
+                self.sync_thread_directory(cx);
+            }
+            // A parent whose agents started or stopped elsewhere in the list opens or closes
+            // its projection for the sidebar's badges.
+            self.sync_open_threads(cx);
+            self.linked.batches.redraws += 1;
+            cx.notify();
+        } else if subagents_changed {
+            // A background parent can make another projection necessary even with the sidebar hidden.
+            self.sync_open_threads(cx);
+        }
+    }
+
+    /// Whether a change to the merged shell's thread `id` reaches the chat or the right panel:
+    /// it is the open thread, its parent, a child of it (its subagent cards and approvals), a
+    /// thread waiting to open, or it left the list (its parent can no longer be told).
+    fn linked_change_reaches_chat(&self, id: &str) -> bool {
+        let selected = self.layout.selected_thread_id.as_deref();
+        if selected == Some(id)
+            || self.pending_open_thread.as_deref() == Some(id)
+            || self.child_approvals.holds(id)
+        {
+            return true;
+        }
+        let Some(thread) = self.shell.find_thread(id) else {
+            return true;
+        };
+        let Some(selected) = selected else {
+            return false;
+        };
+        thread.lineage.parent_thread_id.as_deref() == Some(selected)
+            || self.shell.agent_parent_id(thread) == Some(selected)
+            || self.shell.find_thread(selected).is_some_and(|open| {
+                open.lineage.parent_thread_id.as_deref() == Some(id)
+                    || self.shell.agent_parent_id(open) == Some(id)
+            })
+    }
+
+    /// Test helper: how linked event batches caught up.
+    #[cfg(test)]
+    pub(crate) fn linked_batch_counts_for_test(&self) -> LinkedBatchCounts {
+        self.linked.batches
+    }
+
+    /// Whether applying `item` to `owner`'s shell would change what it lists: a thread update
+    /// equal to the copy it holds in the same place changes nothing. Returns whether it changes
+    /// anything, and whether a thread came, went or took another title.
+    fn linked_item_effect(&self, owner: &str, item: &conn_state::ShellStreamItem) -> (bool, bool) {
+        use conn_contract::OrchestrationV2ShellStreamItem as Item;
+        match item {
+            Item::ThreadUpdated(updated) => {
+                let Some(shell) = self.linked.shell_for_cache(owner) else {
+                    return (true, true);
+                };
+                let place = match updated.location {
+                    conn_contract::OrchestrationV2ShellStreamItemThreadRemovedLocation::Active => {
+                        &shell.threads
+                    }
+                    conn_contract::OrchestrationV2ShellStreamItemThreadRemovedLocation::Archive => {
+                        &shell.archived_threads
+                    }
+                };
+                match place.iter().find(|t| t.id == updated.thread.id) {
+                    Some(held) => (*held != updated.thread, held.title != updated.thread.title),
+                    None => (true, true),
+                }
+            }
+            Item::ThreadRemoved(_) | Item::Snapshot(_) => (true, true),
+            _ => (true, false),
+        }
+    }
+
+    /// Applies one event of a linked environment's connection into `batch`.
     fn apply_linked_event(
         &mut self,
         event: EnvironmentEvent,
+        batch: &mut LinkedBatch,
         cx: &mut Context<'_, Self>,
-    ) -> Option<(String, ShellChange)> {
+    ) {
         let EnvironmentEvent {
             environment_id,
             event,
@@ -2360,10 +2665,16 @@ impl ConnApp {
             .as_ref()
             .is_some_and(|set| set.contains(&environment_id))
         {
-            return None;
+            return;
+        }
+        if let ClientEvent::Thread { .. } = &event {
+            batch.shows |= self.event_shows(&event);
         }
         match event {
             ClientEvent::Status(status) => {
+                // Settings and the open thread's offline notice show the status; the same status
+                // again (a reconnect loop reporting Connecting each try) shows nothing new.
+                batch.shows |= self.linked.statuses.get(&environment_id) != Some(&status);
                 if !matches!(status, ConnectionStatus::Connected) {
                     self.linked_shell_synced(&environment_id, false);
                 }
@@ -2379,7 +2690,6 @@ impl ConnApp {
                     }
                 }
                 self.linked_status_changed(environment_id, status, cx);
-                None
             }
             ClientEvent::BearerIssued(token) => {
                 let url = self
@@ -2398,14 +2708,18 @@ impl ConnApp {
                     .sessions
                     .record_linked_bearer(environment_id, url, label, token);
                 self.orbit.persist_sessions();
-                None
+                batch.shows = true;
             }
             ClientEvent::Shell(item) => {
                 let synchronized = matches!(
                     item,
                     conn_contract::OrchestrationV2ShellStreamItem::Synchronized(_)
                 );
-                let change = self.apply_linked_shell_item(&environment_id, item)?;
+                let Some((change, titles_changed)) =
+                    self.apply_linked_shell_item(&environment_id, item)
+                else {
+                    return;
+                };
                 if synchronized {
                     self.linked_shell_synced(&environment_id, true);
                     self.schedule_kept(cx);
@@ -2420,10 +2734,11 @@ impl ConnApp {
                 }
                 let changed = change.projects_changed || !change.threads_changed.is_empty();
                 if !changed {
-                    return None;
+                    return;
                 }
+                batch.titles_changed |= titles_changed;
                 self.linked.dirty.insert(environment_id.clone());
-                Some((environment_id, change))
+                batch.changes.push((environment_id, change));
             }
             ClientEvent::Thread {
                 thread_id,
@@ -2434,14 +2749,13 @@ impl ConnApp {
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }
-                None
             }
             ClientEvent::ThreadStale {
                 thread_id,
                 generation,
             } => {
+                batch.shows |= self.thread_on_screen(&thread_id);
                 self.thread_stale(Some(&environment_id), &thread_id, generation);
-                None
             }
             ClientEvent::StreamEnded {
                 tag,
@@ -2451,14 +2765,16 @@ impl ConnApp {
             } => {
                 if tag == "orchestration.subscribeThread" {
                     if !self.is_current_thread_generation(Some(&environment_id), &key, generation) {
-                        return None;
+                        return;
                     }
                     if error
                         .as_deref()
                         .is_some_and(conn_cache::is_thread_not_found_error)
                     {
+                        // The thread may be the open one: what opens instead shows.
+                        batch.shows = true;
                         self.forget_missing_thread(Some(&environment_id), &key, generation);
-                        return None;
+                        return;
                     }
                     if self.keeps_stream(&key) {
                         // A refused stream stays down until the next connection: asking again at once
@@ -2471,14 +2787,15 @@ impl ConnApp {
                         }
                     }
                 }
-                None
             }
             ClientEvent::ServerConfig(event) => {
+                let mut machine_changed = false;
                 if let conn_contract::ServerConfigStreamEvent::Snapshot(snapshot) = &*event {
-                    match machine_kind(&snapshot.config) {
+                    let before = match machine_kind(&snapshot.config) {
                         Some(kind) => self.linked.machines.insert(environment_id.clone(), kind),
                         None => self.linked.machines.remove(&environment_id),
                     };
+                    machine_changed = before.as_ref() != self.linked.machines.get(&environment_id);
                 }
                 let config = self
                     .linked
@@ -2503,8 +2820,10 @@ impl ConnApp {
                 {
                     self.push_server_config(cx);
                 }
-                cx.notify();
-                None
+                // Settings shows the machine and the catalog; an unchanged config draws nothing.
+                if change.any() || machine_changed {
+                    cx.notify();
+                }
             }
             ClientEvent::PanelRequest(request) => {
                 if let Some(origin) = self.linked_connection(&environment_id) {
@@ -2515,9 +2834,9 @@ impl ConnApp {
                         cx,
                     );
                 }
-                None
+                batch.shows = true;
             }
-            ClientEvent::Annotations { .. } => None,
+            ClientEvent::Annotations { .. } => {}
         }
     }
 }
@@ -2528,6 +2847,39 @@ mod tests {
     use conn_state::environments::{LinkedShellSnapshot, LinkedShells};
 
     use super::*;
+
+    #[test]
+    fn a_failing_pairing_waits_twice_as_long_each_time_up_to_the_cap() {
+        let waits: Vec<i64> = (1..=10).map(pair_backoff_ms).collect();
+        assert_eq!(
+            waits,
+            vec![
+                30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000,
+                1_800_000, 1_800_000
+            ]
+        );
+        assert_eq!(pair_backoff_ms(u32::MAX), PAIR_BACKOFF_CAP_MS);
+    }
+
+    #[test]
+    fn a_repeated_pairing_failure_logs_only_on_each_doubling_or_a_new_error() {
+        let mut failure = PairFailure::default();
+        let logged: Vec<bool> = (0..9)
+            .map(|n| failure.record("conn.pairing_outcome_unknown", n * 1000).1)
+            .collect();
+        assert_eq!(
+            logged,
+            vec![true, true, false, true, false, false, false, true, false],
+            "attempts 1, 2, 4 and 8"
+        );
+        assert_eq!(failure.attempts, 9);
+        assert_eq!(failure.retry_at_ms, 8000 + PAIR_BACKOFF_CAP_MS);
+        let (_, logged) = failure.record(
+            "Automatic role convergence and Instance work share a Node",
+            9000,
+        );
+        assert!(logged, "another error logs");
+    }
 
     fn shell_with_a_thread() -> ShellState {
         let project: conn_state::ProjectShell = conn_contract::from_json(serde_json::json!({

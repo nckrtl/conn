@@ -543,12 +543,28 @@ export function startSavedRequestsSync(): void {
   track(loadActive());
 }
 
-// Settles pending saves and loads (tests).
+// Flush before the host releases the bridge, including edits made during the initial read.
 export async function savedRequestsIdle(): Promise<void> {
   while (pending.size > 0 || inFlight.size > 0) {
     flushSavedRequests();
     await Promise.allSettled(inFlight);
   }
+}
+
+export async function flushSavedRequestsOnClose(): Promise<boolean> {
+  // A prior save may have failed. Give each bound project's edits one last write.
+  for (const key of bindings.keys()) saveBinding(key);
+  await savedRequestsIdle();
+  for (const [ownerKey, projectId] of ownerProject) {
+    if (!projectId) continue;
+    const key = bindingKey(ownerKey, projectId);
+    const bucket = bucketOf(ownerKey, projectId);
+    if (bucket && isDirty(bucket, baselines.get(key) ?? EMPTY_BASELINE)) return false;
+  }
+  for (const [key, bucket] of parked) {
+    if (bindings.has(key) && isDirty(bucket, baselines.get(key) ?? EMPTY_BASELINE)) return false;
+  }
+  return true;
 }
 
 // Forgets bindings and stops syncing (tests).

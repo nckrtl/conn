@@ -6,7 +6,7 @@ Keep this file accurate. Update it whenever a milestone lands, a proof passes, o
 
 ## Thread-owned web panels
 
-Each thread keeps its own add-on pages, including the web API panel. Background tool calls and preview operations use the requesting thread’s page. Switching threads restores parked pages. Desktop keeps up to eight parked pages and protects pending calls until they finish. Closing an add-on tab releases its page and bridge. Saved API requests belong to the environment and project. The primary environment can read requests saved under the old project key.
+Each thread keeps its own add-on pages, including the web API panel. Background tool calls and preview operations use the requesting thread’s page. Switching threads restores parked pages. Desktop keeps up to eight parked pages and protects pending calls until they finish. Closing an add-on tab releases its page and bridge. On close, the API page flushes pending edits and Desktop waits up to two seconds for its acknowledgement. Saved API requests belong to the environment and project. The primary environment can read requests saved under the old project key.
 
 ## Orbit Panel development relay on panel-dev
 

@@ -711,7 +711,7 @@ impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
-        self.tab_closed();
+        self.detach_preview();
     }
 }
 
@@ -1022,8 +1022,42 @@ impl WebPanelHost {
         }
     }
 
-    pub(super) fn tab_closed(&mut self) {
-        self.bridge.take();
+    /// Remove agent control immediately. Only an API page with a saved-request store
+    /// keeps its surface and bridge until the page acknowledges its last write.
+    pub(super) fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
+        self.detach_preview();
+        let Some(bridge) = self.bridge.take() else {
+            return;
+        };
+        #[cfg(feature = "panel-api")]
+        if let Some(closing) = bridge.begin_requests_close()
+            && let Some(cdp) = self.tool_cdp(cx)
+        {
+            let flush = cdp.send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "window.__connPanel?.flushSavedRequests?.()",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            );
+            let surface = self.surface.clone();
+            let timeout = cx.background_executor().timer(Duration::from_secs(2));
+            cx.spawn(async move |_, _| {
+                match futures::future::select(flush, timeout).await {
+                    futures::future::Either::Left((Ok(reply), _))
+                        if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
+                    _ => log::warn!("API panel closed without acknowledging its saved requests"),
+                }
+                drop((surface, bridge, closing));
+            })
+            .detach();
+        }
+        #[cfg(not(feature = "panel-api"))]
+        let _ = (bridge, cx);
+    }
+
+    fn detach_preview(&mut self) {
         self.serving.send_replace(None);
         for (_, handle) in self.preview_handles.drain(..) {
             handle.set_control(None);
@@ -1307,6 +1341,86 @@ impl Render for WebPanelHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "panel-api")]
+    #[gpui_kit::test]
+    fn closing_api_keeps_page_until_save_acknowledgement_or_timeout(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::RightPanel;
+        use conn_state::{PanelSurface, RightPanelTab};
+
+        struct Page(tokio::sync::watch::Receiver<bool>);
+        impl Cdp for Page {
+            fn send(&self, method: &str, params: Value) -> conn_preview_driver::CdpFuture {
+                assert_eq!(method, "Runtime.evaluate");
+                assert!(
+                    params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("flushSavedRequests")
+                );
+                assert_eq!(params["awaitPromise"], true);
+                let mut acknowledged = self.0.clone();
+                Box::pin(async move {
+                    acknowledged
+                        .wait_for(|done| *done)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({"result": {"value": true}}))
+                })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                unreachable!("no preview attached")
+            }
+        }
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_kit_theme(&tokens, cx);
+        });
+        let store = tempfile::tempdir().unwrap();
+        for responds in [true, false] {
+            let (ack, waiting) = tokio::sync::watch::channel(false);
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context();
+                let mut config = WebPanelConfig::for_web_api("http://127.0.0.1:5182".into());
+                config.requests_store = Some(store.path().join("requests.json"));
+                panel.web_api = Some(cx.new(|cx| {
+                    let mut host = WebPanelHost::new(config, tokens.clone(), context, window, cx);
+                    host.test_page = Some(Arc::new(Page(waiting)));
+                    host
+                }));
+                panel
+            });
+            let surface = panel.update(cx, |panel, cx| {
+                let surface = panel.web_api.as_ref().unwrap().read(cx).surface.downgrade();
+                panel.close_surface(&PanelSurface::Kind(RightPanelTab::Api), cx);
+                assert!(panel.web_api.is_none());
+                surface
+            });
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_some(),
+                "keep the closing page alive for its write"
+            );
+            if responds {
+                ack.send(true).unwrap();
+            } else {
+                cx.executor().advance_clock(Duration::from_secs(2));
+            }
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_none(),
+                "release the page on acknowledgement or timeout"
+            );
+        }
+    }
 
     #[cfg(feature = "panel-api")]
     #[gpui_kit::test]

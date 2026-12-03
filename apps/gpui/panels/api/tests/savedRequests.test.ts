@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { buildRequestPayload, handleToolCall } from "../src/bridge";
+import { bootstrapConnPanel, buildRequestPayload, handleToolCall } from "../src/bridge";
 import { createDraft, DEFAULT_OWNER_KEY, useApiPanelStore } from "../src/store/apiStore";
 import {
   flushSavedRequests,
@@ -159,6 +159,47 @@ describe("saved requests", () => {
     stopSavedRequestsSync();
     globalThis.fetch = originalFetch;
     delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+  });
+
+  test("close immediately after an edit waits for the save, then a fresh page reads it", async () => {
+    const host = fakeHost();
+    const owner = "env:thread-1";
+    host.show("proj-a");
+    const mount = async () => {
+      Object.assign(globalThis, { window: { location: { search: "" } } });
+      bootstrapConnPanel();
+      const page = window.__connPanel!;
+      page.setContext({ ownerKey: owner, projectId: "proj-a" });
+      page.setBridge(BRIDGE);
+      await savedRequestsIdle();
+      return page;
+    };
+    try {
+      const first = await mount();
+      let release!: () => void;
+      host.postGate = new Promise((resolve) => (release = resolve));
+      let posted = false;
+      host.onPost = () => { posted = true; };
+      useApiPanelStore.getState().updateTab(owner, "req00002", { body: "last edit" });
+      let closed = false;
+      const closing = first.flushSavedRequests().then((saved) => {
+        closed = true;
+        return saved;
+      });
+      await Promise.resolve();
+      expect(posted).toBe(true);
+      expect(closed).toBe(false);
+      release();
+      expect(await closing).toBe(true);
+      stopSavedRequestsSync();
+      resetStore();
+      // Closing the old page also discards its session storage.
+      delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+      await mount();
+      expect(shown(owner).active?.body).toBe("last edit");
+    } finally {
+      delete (globalThis as { window?: unknown }).window;
+    }
   });
 
   test("an upgraded project's requests load, and an edit survives a reload", async () => {

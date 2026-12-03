@@ -73,6 +73,10 @@ pub(crate) struct WebBridgeConfig {
     pub(crate) requests_origin: Option<String>,
 }
 
+/// A newly opened API page must read after pages already closing on the same store.
+#[cfg(feature = "panel-api")]
+static CLOSING_REQUESTS: Mutex<Vec<(PathBuf, watch::Receiver<()>)>> = Mutex::new(Vec::new());
+
 /// The project whose saved requests a bridge may reach, as the host last set it.
 #[cfg_attr(
     not(feature = "panel-api"),
@@ -91,6 +95,8 @@ struct RequestsScope {
 )]
 #[derive(Clone)]
 struct RequestsAccess {
+    #[cfg(feature = "panel-api")]
+    preceding_closes: Vec<watch::Receiver<()>>,
     path: PathBuf,
     origin: String,
     scope: Arc<Mutex<RequestsScope>>,
@@ -188,6 +194,14 @@ impl WebBridge {
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
         let requests = config.requests_store.map(|path| RequestsAccess {
+            #[cfg(feature = "panel-api")]
+            preceding_closes: CLOSING_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(store, close)| store == &path && close.has_changed().is_ok())
+                .map(|(_, close)| close.clone())
+                .collect(),
             path,
             origin: config.requests_origin.unwrap_or(own_origin),
             scope: Arc::new(Mutex::new(RequestsScope::default())),
@@ -238,6 +252,16 @@ impl WebBridge {
             #[cfg(feature = "panel-api")]
             requests_access,
         })
+    }
+
+    #[cfg(feature = "panel-api")]
+    pub(super) fn begin_requests_close(&self) -> Option<watch::Sender<()>> {
+        let access = self.requests_access.as_ref()?;
+        let (done, receiver) = watch::channel(());
+        let mut active = CLOSING_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|(_, close)| close.has_changed().is_ok());
+        active.push((access.path.clone(), receiver));
+        Some(done)
     }
 
     /// Keep the page's project ID on the wire and resolve its storage key on the host.
@@ -1232,6 +1256,9 @@ async fn handle_requests(
         );
     }
     if is_get {
+        for close in &access.preceding_closes {
+            let _ = close.clone().changed().await;
+        }
         let (current, key) = {
             let scope = access
                 .scope
@@ -2125,6 +2152,43 @@ mod tests {
             result.is_ok(),
             "orbit.gateway bridge test failed: {result:?}"
         );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn reopened_api_reads_after_the_closing_page_saves() {
+        let temp = TempDir::new().unwrap();
+        let config = WebBridgeConfig {
+            requests_store: Some(temp.path().join("requests.json")),
+            ..Default::default()
+        };
+        let scope =
+            conn_api_client::store::ApiProjectScope::new("primary", "project", true).unwrap();
+        let open = || {
+            let bridge = WebBridge::start_with_config(config.clone()).unwrap();
+            bridge.set_requests_scope(Some(&scope));
+            bridge
+        };
+        let old = open();
+        let closing = old.begin_requests_close().unwrap();
+        let new = open();
+        crate::live::RT.block_on(async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            let read = client.get(format!("{}/api/requests", new.url())).bearer_auth(new.token()).send();
+            tokio::pin!(read);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err());
+            let project = serde_json::json!({
+                "requests": [{"id":"last","url":"https://last.test","method":"POST","headers":[],"body":"last edit"}],
+                "selectedId":"last"
+            });
+            client.post(format!("{}/api/requests", old.url()))
+                .bearer_auth(old.token())
+                .json(&serde_json::json!({"scope":"project","project":project}))
+                .send().await.unwrap().error_for_status().unwrap();
+            drop((old, closing));
+            let saved = read.await.unwrap().json::<serde_json::Value>().await.unwrap();
+            assert_eq!(saved["project"], project);
+        });
     }
 
     #[cfg(feature = "panel-api")]

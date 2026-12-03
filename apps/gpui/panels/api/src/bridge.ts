@@ -1,6 +1,6 @@
 import { newRowId } from "@/lib/utils";
 import { useApiPanelStore } from "@/store/apiStore";
-import { startSavedRequestsSync } from "@/store/savedRequests";
+import { flushSavedRequestsOnClose, startSavedRequestsSync } from "@/store/savedRequests";
 import type {
   ApiHeader,
   ApiHeaderInput,
@@ -59,6 +59,7 @@ export function bootstrapConnPanel(): void {
 
   // 2. Register window.__connPanel host API
   const api = {
+    flushSavedRequests: flushSavedRequestsOnClose,
     setContext(context: ConnPanelContext) {
       useApiPanelStore.getState().setContext(context);
       contextReceived?.();

@@ -1799,7 +1799,7 @@ impl RightPanel {
     ) {
         if let Some(pages) = self.parked_web_panels.get_mut(owner) {
             if let Some(host) = pages.remove(tab) {
-                host.update(cx, |page, _| page.tab_closed());
+                host.update(cx, |page, cx| page.tab_closed(cx));
             }
             if pages.is_empty() {
                 self.parked_web_panels.remove(owner);
@@ -2901,7 +2901,7 @@ impl RightPanel {
             _ => None,
         };
         if let Some(host) = host {
-            host.update(cx, |page, _| page.tab_closed());
+            host.update(cx, |page, cx| page.tab_closed(cx));
         }
     }
 

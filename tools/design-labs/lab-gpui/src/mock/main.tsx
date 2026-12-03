@@ -1,4 +1,5 @@
 import {
+  Fragment,
   lazy,
   Suspense,
   useEffect,
@@ -420,7 +421,7 @@ function DesktopLab() {
             )}
           </div>
           <div className="thread-list">
-            {matched.map((t) => {
+            {matched.map((t, index) => {
               // Idle subagents stay out of the list: only working or waiting ones show.
               const active = (t.subagents ?? []).filter((a) => a.status !== "idle");
               const open = (id: string) => {
@@ -428,7 +429,8 @@ function DesktopLab() {
                 if (innerWidth < 760) setSidebar(false);
               };
               return (
-                <div className="thread-group" key={t.id}>
+                <Fragment key={t.id}>
+                <div className="thread-group">
                   <button
                     className="thread-row"
                     aria-current={t.id === thread.id ? "page" : undefined}
@@ -457,7 +459,15 @@ function DesktopLab() {
                       )}
                     </span>
                     <span className="row-copy">
-                      <strong>{t.title}</strong>
+                      <span className="row-title">
+                        <strong>{t.title}</strong>
+                        {t.pinned && (
+                          <span className="pin-indicator" title="Unpin thread">
+                            <Icon name="pin" />
+                            <Icon name="unpin" />
+                          </span>
+                        )}
+                      </span>
                     </span>
                   </button>
                   {active.map((a) => (
@@ -474,13 +484,18 @@ function DesktopLab() {
                           data-status={a.status}
                           title={a.status === "working" ? "Working" : "Waiting on another subagent"}
                         >
-                          {a.status === "waiting" && <Icon name="clock" />}
+                          <Icon name={a.status === "waiting" ? "clock" : "circle-dot"} />
                         </span>
                       </span>
                       <span className="subagent-title">{a.title}</span>
                     </button>
                   ))}
                 </div>
+                {/* pinned-divider: a hairline between the Pinned and Active groups. */}
+                {t.pinned && !matched[index + 1]?.pinned && matched.length > index + 1 && (
+                  <div className="pinned-divider" role="separator" />
+                )}
+                </Fragment>
               );
             })}
             {!matched.length && <p className="empty">No matching threads</p>}
@@ -874,3 +889,4 @@ function Seam({
   );
 }
 createRoot(document.getElementById("root")!).render(<DesktopLab />);
+

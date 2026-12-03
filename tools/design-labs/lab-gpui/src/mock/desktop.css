@@ -354,7 +354,8 @@ dt {
   border: 0;
   border-block: 0.5px solid var(--line);
   border-right: 0.5px solid var(--line);
-  border-radius: 0 14px 14px 0;
+  /* Top corners 24px, like the sidebar card (concentric with the 32px pill toolbars); bottom 14px. */
+  border-radius: 0 24px 14px 0;
   overflow: hidden;
   flex: 1;
   display: flex;
@@ -1171,7 +1172,7 @@ dt {
 }
 .desktop[data-sidebar="false"] .chat-card {
   margin-left: 4px;
-  border-top-left-radius: 14px;
+  border-top-left-radius: 24px;
   border-bottom-left-radius: 14px;
 }
 .panel {

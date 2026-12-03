@@ -2535,6 +2535,7 @@ async fn annotation_tools_report_a_conflict_and_refuse_callers_outside_a_thread(
 
 mod delegate_worktree;
 mod feature_ports;
+mod membership;
 mod peers;
 mod shared_runtime;
 mod threads_handoff;

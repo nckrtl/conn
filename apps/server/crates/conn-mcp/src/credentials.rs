@@ -30,6 +30,8 @@ struct Record {
     caller: ThreadCaller,
     /// A shared provider process still holds the grants it was configured with.
     downgraded: bool,
+    /// The main thread's device access a downgrade took, so a promote can give it back.
+    main_device: Option<bool>,
     /// Both clocks, so idle time a frozen container's wall clock shows still counts.
     last_alive: Mark,
     /// Set when a request finds the token idle; only `touch` clears it.
@@ -71,6 +73,7 @@ impl Credentials {
             Record {
                 caller: caller.clone(),
                 downgraded: false,
+                main_device: None,
                 last_alive: Mark::now(),
                 expired: false,
             },
@@ -119,9 +122,25 @@ impl Credentials {
     pub(crate) fn mark_subagent(&mut self, thread_id: &str) {
         for record in self.records.values_mut() {
             if record.caller.thread_id == thread_id && !record.caller.subagent {
+                record.main_device = Some(record.caller.device);
                 record.caller.subagent = true;
                 record.caller.device = false;
                 record.downgraded = true;
+            }
+        }
+    }
+
+    /// Undoes [`Self::mark_subagent`] for a thread promoted back to a main thread: a credential
+    /// issued to the main thread gets its access back. One issued to a subagent session keeps
+    /// it; the thread's next turn opens a main thread's session instead.
+    pub(crate) fn restore_main(&mut self, thread_id: &str) {
+        for record in self.records.values_mut() {
+            if record.caller.thread_id == thread_id
+                && let Some(device) = record.main_device.take()
+            {
+                record.caller.subagent = false;
+                record.caller.device = device;
+                record.downgraded = false;
             }
         }
     }

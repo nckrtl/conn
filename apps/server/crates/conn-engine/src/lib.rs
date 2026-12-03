@@ -56,6 +56,7 @@ mod html_cleanup;
 mod js_date;
 mod limit_recovery;
 mod link_requests;
+mod membership;
 mod outbox;
 mod outline;
 mod output;
@@ -89,7 +90,7 @@ pub use engine::{
     CleanupThreads, CommandOutputTap, DEFAULT_IDLE_SESSION, EngineConfig, IdleTimeout,
     ProjectConfig, RuntimePolicyOverride, STORE_IN_USE, SqliteEngine,
 };
-pub use families::{delegated_task_result, monitor_runs};
+pub use families::{delegated_task_result, held_runs_hold_task, monitor_runs};
 pub use fold::{SearchField, field_holds_words, fold, fold_field, fold_search_query, match_fields};
 pub use guard::{
     CommitDecision, CommitGate, DispatchGuard, GuardRule, OwnedMessage, is_frozen_message,
@@ -765,6 +766,16 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Err(
             "Tasks in linked environments are not supported.".into(),
         )))
+    }
+
+    /// Subagent membership on this server (`thread.subagent.adopt`, `thread.subagent.promote`):
+    /// internal commands, so they never go through [`Engine::dispatch`]. `Err` carries the
+    /// refusal.
+    fn subagent_membership(
+        &self,
+        _command: Value,
+    ) -> BoxFuture<'_, Result<(), EngineError<Value>>> {
+        unsupported("adopting and promoting subagents")
     }
 
     /// `cancelDelegatedTask`: Stop for a task's child thread (`threadId`), recording the task

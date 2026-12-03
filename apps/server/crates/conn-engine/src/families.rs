@@ -37,7 +37,7 @@ fn reject<T>(message: impl Into<String>) -> Result<T, CommandError> {
 }
 
 /// `subagentThreadTitle`: the title or prompt, cut to 72 characters.
-fn child_title(title: Option<&str>, prompt: &str, parent_title: &str) -> String {
+pub(crate) fn child_title(title: Option<&str>, prompt: &str, parent_title: &str) -> String {
     let text = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -214,29 +214,32 @@ pub(crate) fn delegated_task_request(tx: &mut Tx<'_>, c: Value) -> Outcome {
 
 /// The parent's task rows for a child thread, when the thread is a delegated child.
 pub(crate) fn parent_task(tx: &Tx<'_>, child: &Value) -> StoreResult<Option<(String, Value)>> {
-    if child["lineage"]["relationshipToParent"] != "subagent" {
-        return Ok(None);
-    }
-    let (Some(parent_id), Some(node_id)) = (
-        child["lineage"]["parentThreadId"].as_str(),
-        child["forkedFrom"]["nodeId"].as_str(),
-    ) else {
+    let Some((parent_id, node_id)) = delegated_parent(child) else {
         return Ok(None);
     };
     Ok(tx
-        .entity(parent_id, "subagents", node_id)?
+        .entity(&parent_id, "subagents", &node_id)?
         .filter(|row| row["origin"] == "app_owned")
-        .map(|row| (parent_id.to_owned(), row)))
+        .map(|row| (parent_id, row)))
 }
 
-/// The parent of a delegated child thread, and its original task: the node it forked from.
-fn delegated_parent(child: &Value) -> Option<(String, String)> {
+/// The task a subagent thread's runs report to when they carry none of their own: the task
+/// that adopted it (`lineage.subagentTaskId`), else the node it was delegated from.
+pub(crate) fn original_task_id(child: &Value) -> Option<&str> {
+    child["lineage"]["subagentTaskId"]
+        .as_str()
+        .or_else(|| child["forkedFrom"]["nodeId"].as_str())
+}
+
+/// The current parent of a subagent thread, and its original task. The child's lineage is its
+/// current membership; the parent's `subagents` rows are only history.
+pub(crate) fn delegated_parent(child: &Value) -> Option<(String, String)> {
     if child["lineage"]["relationshipToParent"] != "subagent" {
         return None;
     }
     Some((
         child["lineage"]["parentThreadId"].as_str()?.to_owned(),
-        child["forkedFrom"]["nodeId"].as_str()?.to_owned(),
+        original_task_id(child)?.to_owned(),
     ))
 }
 
@@ -425,7 +428,7 @@ pub(crate) fn completion_undelivered(task: &Value) -> bool {
 }
 
 /// `isOrchestrationV2WorkActive` for a subagent row.
-fn work_active(row: &Value) -> bool {
+pub(crate) fn work_active(row: &Value) -> bool {
     matches!(
         row["status"].as_str(),
         Some("pending" | "running" | "waiting")
@@ -433,7 +436,7 @@ fn work_active(row: &Value) -> bool {
 }
 
 /// `subagentHoldsCompletion`: a subagent at work, or one whose result is still owed.
-fn subagent_holds_completion(row: &Value) -> bool {
+pub(crate) fn subagent_holds_completion(row: &Value) -> bool {
     work_active(row)
         || (row["status"] != "idle"
             && matches!(
@@ -443,7 +446,7 @@ fn subagent_holds_completion(row: &Value) -> bool {
 }
 
 /// `backgroundWorkHoldsCompletion`: unawaited commands and monitors do not hold.
-fn background_holds_completion(task: &Value) -> bool {
+pub(crate) fn background_holds_completion(task: &Value) -> bool {
     task["awaited"] == true || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
 }
 
@@ -494,15 +497,16 @@ pub(crate) fn finalize_tasks(tx: &mut Tx<'_>, child_id: &str) -> StoreResult<Vec
             .iter()
             .filter(|run| match run["delegatedTaskId"].as_str() {
                 Some(task) => task == id,
-                None => is_original,
+                None => is_original && row["adoptedAt"].is_null(),
             })
             .filter(|run| run["status"] != "rolled_back" && !monitor.contains(&run["id"]))
             .collect();
+        let holds = held_runs_hold_task(&row, &owned);
         let active = owned.iter().any(|run| {
             !TERMINAL.contains(&run["status"].as_str().unwrap_or_default())
-                && !(run["status"] == "queued" && run["queueHeld"] == true)
+                && (holds || !(run["status"] == "queued" && run["queueHeld"] == true))
         });
-        let result_run = if is_original {
+        let result_run = if is_original && row["adoptedAt"].is_null() {
             owned
                 .iter()
                 .filter(|run| {
@@ -540,6 +544,20 @@ pub(crate) fn finalize_tasks(tx: &mut Tx<'_>, child_id: &str) -> StoreResult<Vec
         effects.extend(publish(tx, &parent_id, child_id, row, &result_run)?);
     }
     Ok(effects)
+}
+
+/// Whether `task`'s held queued turns keep it open: an adopted task tracks the work the user
+/// held in its child, until a stop is recorded for it, by a cancel or Stop that reached the
+/// task (`cancelledRunId`) or a Stop that ended one of its turns. A stop holds the queue, so
+/// after one, held turns no longer count and the task publishes what its stopped turn left.
+/// Preparation can stop or fail before `startedAt` is set; cancelling a queued turn cannot.
+pub fn held_runs_hold_task(task: &Value, runs: &[&Value]) -> bool {
+    task["adoptedAt"].is_string()
+        && task["cancelledRunId"].is_null()
+        && !runs.iter().any(|run| {
+            matches!(run["status"].as_str(), Some("interrupted" | "failed"))
+                || (run["status"] == "cancelled" && !run["startedAt"].is_null())
+        })
 }
 
 /// `delegatedTaskResultRun` (`RestartBackgroundNote.ts:262`): a follow-up's latest run,
@@ -722,6 +740,14 @@ pub(crate) fn record_follow_up(tx: &mut Tx<'_>, m: &FollowUpSource<'_>) -> Store
         return Ok(());
     };
     if original["completedAt"].is_null() {
+        if original["adoptedAt"].is_string() {
+            run["delegatedTaskId"] = json!(original_id);
+            tx.append(
+                Draft::new(m.thread_id, "run.updated", run)
+                    .run(Some(m.run_id))
+                    .command(Some(m.command_id)),
+            )?;
+        }
         return Ok(());
     }
     if m.notification.is_some()
@@ -781,6 +807,9 @@ pub(crate) fn record_follow_up(tx: &mut Tx<'_>, m: &FollowUpSource<'_>) -> Store
     if let Some(map) = task.as_object_mut() {
         map.remove("cancelledRunId");
         map.remove("progress");
+        map.remove("adoptedAt");
+        map.remove("detachedAt");
+        map.remove("detachedRunOrdinal");
     }
     run["delegatedTaskId"] = json!(task_id);
     tx.append(
@@ -1150,7 +1179,7 @@ pub(crate) fn on_child_request(
 /// `always`), or the parent run it held back ended. A question the wait returned wakes too, as
 /// a queued message: answered before that run ends, the answer cancels it; unanswered, it
 /// reminds the parent once.
-fn wake_for_task_questions(
+pub(crate) fn wake_for_task_questions(
     tx: &mut Tx<'_>,
     parent_id: &str,
     task: &Value,
@@ -1323,7 +1352,11 @@ fn cancel_settled_question_wakes(
     Ok(effects)
 }
 
-fn cancel_wake_run(tx: &mut Tx<'_>, parent_id: &str, run: &Value) -> StoreResult<Vec<Effect>> {
+pub(crate) fn cancel_wake_run(
+    tx: &mut Tx<'_>,
+    parent_id: &str,
+    run: &Value,
+) -> StoreResult<Vec<Effect>> {
     let run_id = run["id"].as_str().unwrap_or_default();
     let cancel = commands::handler("queued-run.cancel").expect("queued-run.cancel");
     match cancel(
@@ -1434,6 +1467,12 @@ pub(crate) fn cancel_task(tx: &mut Tx<'_>, c: Value) -> Outcome {
     if row["childThreadId"] != child.as_str() {
         return reject(format!("Delegated task {task_id} does not run in {child}."));
     }
+    if !is_current_child(tx, &parent, &child)? {
+        return reject("The task's child is no longer a subagent of this parent.");
+    }
+    if !row["completedAt"].is_null() {
+        return Ok(vec![]);
+    }
     if let Some(refusal) = above_mode_limit(tx, &child, &c["modeLimit"], &mut vec![])? {
         return reject(refusal);
     }
@@ -1474,11 +1513,44 @@ fn above_mode_limit(
     limit: &Value,
     seen: &mut Vec<String>,
 ) -> StoreResult<Option<String>> {
-    use conn_support::modes::{interaction_rank, runtime_rank};
     if !limit.is_object() || seen.iter().any(|id| id == thread_id) {
         return Ok(None);
     }
     seen.push(thread_id.to_owned());
+    if let Some(refusal) = thread_mode_refusal(tx, thread_id, limit)? {
+        return Ok(Some(refusal));
+    }
+    for row in tx.entities(thread_id, "subagents")? {
+        if row["origin"] != "app_owned" {
+            continue;
+        }
+        if let Some(child) = row["childThreadId"].as_str()
+            && is_current_child(tx, thread_id, child)?
+            && let Some(refusal) = above_mode_limit(tx, child, limit, seen)?
+        {
+            return Ok(Some(refusal));
+        }
+    }
+    Ok(None)
+}
+
+fn is_current_child(tx: &Tx<'_>, parent: &str, child: &str) -> StoreResult<bool> {
+    Ok(tx.thread(child)?.is_some_and(|thread| {
+        thread["deletedAt"].is_null()
+            && thread["lineage"]["relationshipToParent"] == "subagent"
+            && thread["lineage"]["parentThreadId"] == parent
+    }))
+}
+
+pub(crate) fn thread_mode_refusal(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    limit: &Value,
+) -> StoreResult<Option<String>> {
+    use conn_support::modes::{interaction_rank, runtime_rank};
+    if !limit.is_object() {
+        return Ok(None);
+    }
     if let Some(thread) = tx.thread(thread_id)?.filter(|t| t["deletedAt"].is_null()) {
         let runtime = thread["runtimeMode"]
             .as_str()
@@ -1497,18 +1569,8 @@ fn above_mode_limit(
         };
         if let Some(code) = code {
             return Ok(Some(format!(
-                "{code}: Thread {thread_id} now runs in {runtime}/{interaction} mode, above this thread's; its user changed it while the task was being cancelled."
+                "{code}: Thread {thread_id} now runs in {runtime}/{interaction} mode, above this thread's; its user changed it before the operation committed."
             )));
-        }
-    }
-    for row in tx.entities(thread_id, "subagents")? {
-        if row["origin"] != "app_owned" {
-            continue;
-        }
-        if let Some(child) = row["childThreadId"].as_str()
-            && let Some(refusal) = above_mode_limit(tx, child, limit, seen)?
-        {
-            return Ok(Some(refusal));
         }
     }
     Ok(None)

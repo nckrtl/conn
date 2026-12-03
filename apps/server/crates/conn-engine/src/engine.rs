@@ -1562,6 +1562,10 @@ impl Inner {
             Some(crate::families::remote_complete as commands::Handler)
         } else if command_type == "delegated_task.remote.stop" {
             Some(crate::families::remote_stop as commands::Handler)
+        } else if command_type == "thread.subagent.adopt" {
+            Some(crate::membership::adopt as commands::Handler)
+        } else if command_type == "thread.subagent.promote" {
+            Some(crate::membership::promote as commands::Handler)
         } else if command_type == "delegated_task.cancel" {
             Some(crate::families::cancel_task as commands::Handler)
         } else if command_type == "thread.pull-request-watch.sync" {
@@ -2636,6 +2640,37 @@ impl Engine for SqliteEngine {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+        })
+    }
+
+    fn subagent_membership(&self, command: Value) -> BoxFuture<'_, Result<(), EngineError<Value>>> {
+        Box::pin(async move {
+            if !matches!(
+                command["type"].as_str(),
+                Some("thread.subagent.adopt" | "thread.subagent.promote")
+            ) {
+                return Err(EngineError::Rejected(
+                    json!({"message": "Not a subagent membership command."}),
+                ));
+            }
+            self.inner
+                .dispatch_value(command)
+                .await
+                .map(|_| ())
+                .map_err(|e| match e {
+                    DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                        let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
+                            let text = message.strip_prefix(code)?.strip_prefix(": ")?;
+                            Some(json!({"code": code, "message": text}))
+                        });
+                        EngineError::Rejected(
+                            refusal.unwrap_or_else(|| json!({"code": null, "message": message})),
+                        )
+                    }
+                    DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
+                        EngineError::Internal(message)
+                    }
+                })
         })
     }
 

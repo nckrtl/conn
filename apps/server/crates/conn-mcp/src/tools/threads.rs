@@ -67,6 +67,7 @@ pub(super) async fn accept_attachment(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let child = id.clone();
     // Complete the downgrade even if the peer disconnects after the database commit.
     tokio::spawn(async move {
+        let _serial = service.membership.lock().await;
         service.config.engine.remote_task(command).await?;
         service.lock_credentials().mark_subagent(&child);
         Ok::<(), String>(())

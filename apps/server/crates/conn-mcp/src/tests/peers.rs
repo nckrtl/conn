@@ -1760,7 +1760,7 @@ async fn attach_subagent_does_not_hide_write_failure_behind_a_finished_task() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn attach_subagent_is_hidden_from_outside_clients_and_when_links_are_off() {
+async fn attach_subagent_is_hidden_from_outside_clients_and_links_off_refuse_remote_threads() {
     for enabled in [false, true] {
         let f = fixture_full(
             &format!("attach-visible-{enabled}"),
@@ -1779,23 +1779,28 @@ async fn attach_subagent_is_hidden_from_outside_clients_and_when_links_are_off()
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|tool| tool["name"] == "attach_subagent")
+                .any(|tool| matches!(
+                    tool["name"].as_str(),
+                    Some("attach_subagent" | "detach_subagent")
+                ))
         );
         not_offered(&mut outside, "attach_subagent", args.clone()).await;
+        not_offered(&mut outside, "detach_subagent", json!({"threadId": "t"})).await;
         let parent = launch_as_swamp(&mut outside, "Parent", "hang", "auto", "default").await;
         until_provider_turn(&f, &parent).await;
         let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
         let list = agent.request("tools/list", json!({})).await;
-        assert_eq!(
+        // Offered with links off too: it adopts threads on this server.
+        assert!(
             list["result"]["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|tool| tool["name"] == "attach_subagent"),
-            enabled
+                .any(|tool| tool["name"] == "attach_subagent")
         );
         if !enabled {
-            not_offered(&mut agent, "attach_subagent", args).await;
+            let (code, message) = agent.failure("attach_subagent", args).await;
+            assert_eq!(code, "capability_denied", "{message}");
         }
     }
 }

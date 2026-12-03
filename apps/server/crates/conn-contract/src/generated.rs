@@ -2278,6 +2278,10 @@ pub struct OrchestrationV2AppThreadLineage {
     pub root_thread_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_chat: Option<bool>,
+    /// When an agent last adopted or promoted the thread (Conn). Set, the lineage alone says
+    /// whose subagent it is; unset, a parent's task history may still name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_changed_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

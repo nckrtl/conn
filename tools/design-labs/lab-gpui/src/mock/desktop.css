@@ -1994,6 +1994,10 @@ dt {
   display: block;
 }
 .status-badge[data-status="waiting"] .icon {
+  color: var(--muted);
+}
+/* Amber is reserved for questions. */
+.status-badge[data-status="question"] .icon {
   color: #dd9d49;
 }
 .status-badge[data-status="working"]::before {

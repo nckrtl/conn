@@ -531,6 +531,72 @@ fn a_second_send_while_the_first_waits_does_not_lose_a_refusal(cx: &mut TestAppC
     );
 }
 
+/// A refused annotation prompt puts Send back and nothing in a composer: the original thread's
+/// draft survives as typed, even when the user moved to another thread before the refusal.
+#[gpui_kit::test]
+fn a_refused_send_after_switching_threads_leaves_the_draft_alone(cx: &mut TestAppContext) {
+    const DRAFT: &str = "half-typed reply";
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Refuse(std::time::Duration::from_millis(400)),
+        vec![record("a", AnnotationStatus::Todo, false)],
+    );
+    let composer = mounted
+        .chat
+        .read_with(cx, |chat, _| chat.composer_for_test());
+    let draft = |cx: &mut TestAppContext| {
+        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx))
+    };
+    cx.update_window(mounted.window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test(DRAFT, window, cx);
+        });
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+
+    mounted.click(cx, "chat-annotations-banner-send");
+    wait_for(cx, &seen, &mut Vec::new(), |event| {
+        matches!(event, Seen::Dispatch(_))
+    });
+    // Away to another thread before the server refuses.
+    let open = |cx: &mut TestAppContext, thread_id: &str| {
+        mounted
+            .app
+            .update(cx, |app, cx| app.select_thread(thread_id, cx));
+        settle_timeline(cx, mounted.window);
+    };
+    open(cx, "thread-pinned");
+    for _ in 0..60 {
+        settle_timeline(cx, mounted.window);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        mounted
+            .app
+            .read_with(cx, |app, _| !app.annotation_sends_pending_for_test()),
+        "the refusal arrived"
+    );
+    assert_eq!(draft(cx), "", "the other thread's composer stays empty");
+    // The original thread's parked composer draft holds no generated prompt.
+    let parked = composer.read_with(cx, |composer, _| {
+        composer.parked_text_for_test(&format!("thread:{THREAD}"))
+    });
+    assert!(
+        parked.as_deref().is_none_or(|text| text == DRAFT),
+        "the parked draft is untouched: {parked:?}"
+    );
+
+    open(cx, THREAD);
+    assert_eq!(draft(cx), DRAFT, "the original draft survives unchanged");
+    assert_eq!(
+        mounted.banner(cx),
+        Some(AnnotationBanner::Waiting { waiting: 1 }),
+        "Send is back"
+    );
+    assert!(mounted.rendered(cx));
+}
+
 /// Tabs until the strip's `id` button has keyboard focus.
 fn tab_to(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     // Start outside the composer's text field, which keeps Tab for itself.

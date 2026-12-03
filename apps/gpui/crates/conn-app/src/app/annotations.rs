@@ -232,26 +232,27 @@ impl ConnApp {
     }
 
     /// The send of `text` to `thread_id` ended. When it was an annotation prompt that did not
-    /// reach the thread, its annotations wait to be sent again.
+    /// reach the thread, its annotations wait to be sent again. Returns whether it was one: the
+    /// prompt was never typed, so a failure must not put it in the thread's composer draft.
     pub(super) fn settle_annotation_send(
         &mut self,
         thread_id: &str,
         text: &str,
         sent: bool,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
         if self
             .annotation_sends
             .get(thread_id)
             .is_none_or(|send| send.prompt != text)
         {
-            return;
+            return false;
         }
         let Some(send) = self.annotation_sends.remove(thread_id) else {
-            return;
+            return false;
         };
         if sent {
-            return;
+            return true;
         }
         match send.previous {
             Some(previous) => self
@@ -260,6 +261,7 @@ impl ConnApp {
             None => self.annotation_last_sent.remove(thread_id),
         };
         self.push_annotation_banner(cx);
+        true
     }
 
     /// The connection and project of the followed queue, for `annotations.create` / `.remove`.

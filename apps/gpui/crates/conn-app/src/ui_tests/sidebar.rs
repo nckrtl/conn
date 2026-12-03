@@ -15,6 +15,73 @@ use super::{
 };
 
 #[gpui_kit::test]
+fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) {
+    use gpui_kit::size;
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (window, app) = mount_app(cx);
+    let mut shell = agent_sidebar_shell();
+    shell.projects = two_project_shell().projects;
+    shell
+        .threads
+        .retain(|t| matches!(t.id.as_str(), "cache" | "schema" | "active-cache"));
+    shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == "active-cache")
+        .unwrap()
+        .project_id = "proj-other".into();
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let search = window.find("sidebar-search").bounds();
+        let first = window
+            .find_by_label("Build Conn Server thread cache")
+            .bounds();
+        assert_eq!(first.top() - search.bottom(), px(16.0));
+
+        let last_pinned = window
+            .find_by_label("Write the cache schema migration")
+            .bounds();
+        let first_active = window
+            .find_by_label("GPUI offline cache production pass")
+            .bounds();
+        let scale = window.scale_factor();
+        let color = crate::theme::hsla_alpha(app.read(cx).tokens_for_test().sidebar_border, 0.20);
+        let line_size = size(first.size.width - px(20.0), px(1.0)).scale(scale);
+        let line = window
+            .painted_quads()
+            .into_iter()
+            .find(|q| q.bounds.size == line_size && q.background == color.into())
+            .expect("a solid 1px divider at 20% alpha")
+            .bounds;
+        assert_eq!(line.left(), (first.left() + px(10.0)).scale(scale));
+        assert_eq!(
+            line.top() - last_pinned.bottom().scale(scale),
+            px(16.0).scale(scale)
+        );
+        assert_eq!(
+            first_active.top().scale(scale) - line.bottom(),
+            px(16.0).scale(scale)
+        );
+    })
+    .expect("the window is open");
+
+    for (project, visible_row) in [
+        ("proj-parity", "Write the cache schema migration"),
+        ("proj-other", "GPUI offline cache production pass"),
+    ] {
+        cx.update(|cx| app.update(cx, |app, cx| app.select_workspace(Some(project.into()), cx)));
+        render_twice(cx, window);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.find_by_label(visible_row).visible());
+            assert!(window.find_all("pinned-divider").is_empty());
+        })
+        .expect("the window is open");
+    }
+}
+
+#[gpui_kit::test]
 fn opening_a_thread_the_project_filter_hides_widens_the_filter(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
@@ -669,6 +736,27 @@ pub(super) fn agent_sidebar_shell() -> ShellState {
             None,
             true,
         ),
+        (
+            "ios-cache",
+            "iOS offline cache, foreground sync",
+            "idle",
+            None,
+            false,
+        ),
+        (
+            "sync",
+            "Foreground sync on resume",
+            "running",
+            Some("ios-cache"),
+            false,
+        ),
+        (
+            "active-cache",
+            "GPUI offline cache production pass",
+            "idle",
+            None,
+            false,
+        ),
         ("idle", "Idle thread", "idle", None, false),
         ("failed", "Failed thread", "failed", None, false),
         ("done", "Completed thread", "completed", None, false),
@@ -679,14 +767,15 @@ pub(super) fn agent_sidebar_shell() -> ShellState {
             status,
             project_id: "proj-parity",
             activity_run_status: None,
-            pinned_at: (id == "cache").then_some("2026-11-22T12:00:00Z"),
+            pinned_at: matches!(id, "cache" | "ios-cache").then_some("2026-11-22T12:00:00Z"),
             settled_at: None,
             pending_kind: question.then_some("user_input"),
         });
         if let Some(parent) = parent {
-            t.lineage = from_json(json!({"parentThreadId": parent, "rootThreadId": "cache", "relationshipToParent": "subagent"})).unwrap();
+            let root = if parent == "review" { "cache" } else { parent };
+            t.lineage = from_json(json!({"parentThreadId": parent, "rootThreadId": root, "relationshipToParent": "subagent"})).unwrap();
         }
-        if id == "schema" {
+        if matches!(id, "schema" | "sync") {
             t.provider_instance_id = "codex".to_owned();
         }
         shell.threads.push(t);

@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Desktop sidebar and shell corners
+
+Working threads and subagents show a still blue circle-dot. The first row sits 16px below search. Badge rings show the row surface through a cutout in the project or provider icon. The 1px divider sits 16px from the nearest pinned and active rows and appears only when both sections have rows. Exposed shell cards use 24px top corners around the inset pill toolbars and 14px bottom corners.
+
 ## Orbit profile panel catalog
 
 Desktop loads hosted add-ons from the bound profile’s `panels` section. Its `previewUrl` takes precedence over `url`. Built-in rows configure the packaged panel. Unlisted local folders can still serve a bundled entry or a loopback URL. `panel_list_tools` reports each panel’s source and the applied section version in `panelsVersion`.

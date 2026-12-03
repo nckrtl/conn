@@ -682,17 +682,21 @@ impl DesktopTabRunner {
             (self.target.title(), self.lock().last_viewport)
         } else {
             let cdp = self.cdp()?;
-            let title = cdp
+            let title_reply = cdp
                 .send(
                     "Runtime.evaluate",
                     json!({"expression": "document.title", "returnByValue": true}),
                 )
-                .await
-                .map_err(OperationError::execution)?
-                .pointer("/result/value")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+                .await;
+            let title = match title_reply {
+                Ok(value) => value
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                Err(reason) if page::is_document_change(&reason) => self.target.title(),
+                Err(reason) => return Err(OperationError::execution(reason)),
+            };
             (title, Some(self.viewport().await?))
         };
         let url = self.target.url();

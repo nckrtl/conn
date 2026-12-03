@@ -247,6 +247,28 @@ async fn preview_requests_report_the_failed_cdp_send() {
 }
 
 #[tokio::test]
+async fn status_uses_the_cached_title_if_a_redirect_replaces_the_document() {
+    use PreviewAutomationOperation::{Navigate, Open, Status};
+    for operation in [Status, Navigate, Open] {
+        let page = FakePage::new(|method, params| {
+            if method == "Runtime.evaluate" && params["expression"] == "document.title" {
+                return Err("Inspected target navigated or closed".into());
+            }
+            page_script(|method, _| match method {
+                "Page.navigate" => Ok(json!({"loaderId": "loader"})),
+                "Runtime.evaluate" => Ok(json!({"result": {"value": true}})),
+                _ => Ok(json!({})),
+            })(method, params)
+        });
+        let response = runner(&page)
+            .respond(request(operation, json!({"url": "http://app.test/"})))
+            .await;
+        assert_eq!(result(&response)["title"], "Cached title");
+        assert_eq!(result(&response)["viewport"]["width"], 800);
+    }
+}
+
+#[tokio::test]
 async fn status_describes_the_hosted_tab_like_t3() {
     let page = FakePage::new(page_script(|_, _| Ok(json!({}))));
     let response = runner(&page)

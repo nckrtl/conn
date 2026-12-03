@@ -630,7 +630,8 @@ pub(crate) fn js_input(input: &Value) -> String {
     format!("JSON.parse({literal})")
 }
 
-const LOCATOR_JS: &str = r#"const raw=input.locator??input.selector;let selector=raw;if(selector?.startsWith('aria-ref=')){const match=/^aria-ref=t3-(\S+?)-((?:f\d+)?e\d+)$/.exec(selector);if(!match||match[1]!==globalThis.__connRefGeneration)throw Error('__conn_stale_ref');selector='aria-ref='+match[2];}const parsed=selector===undefined?null:injected.parseSelector(selector);const element=parsed===null?document.activeElement:injected.querySelector(parsed,document,true);"#;
+const PARSE_LOCATOR_JS: &str = r#"const raw=input.locator??input.selector;let selector=raw;if(selector?.startsWith('aria-ref=')){const match=/^aria-ref=t3-(\S+?)-((?:f\d+)?e\d+)$/.exec(selector);if(!match||match[1]!==globalThis.__connRefGeneration)throw Error('__conn_stale_ref');selector='aria-ref='+match[2];}const parsed=selector===undefined?null:injected.parseSelector(selector);"#;
+const RESOLVE_ELEMENT_JS: &str = "const element=parsed===null?document.activeElement:injected.querySelector(parsed,document,true);";
 
 /// The absolute upload paths in `input`.
 pub(crate) fn upload_paths(input: &Value) -> Result<&Vec<Value>, PageError> {
@@ -663,11 +664,11 @@ pub(crate) async fn action(
         return press(cdp, input).await;
     }
     if action == "scroll" {
-        utility(cdp, &format!("const input={input_json};{LOCATOR_JS}if(!element&&parsed)throw Error('The target element is not attached.');(parsed?element:window).scrollBy(input.deltaX??0,input.deltaY??0);return null;")).await?;
+        utility(cdp, &format!("const input={input_json};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}if(!element&&parsed)throw Error('The target element is not attached.');(parsed?element:window).scrollBy(input.deltaX??0,input.deltaY??0);return null;")).await?;
         return Ok(json!({}));
     }
     if action == "type" {
-        let result = utility(cdp, &format!("const input={input_json};{LOCATOR_JS}if(!element)throw Error('__conn_not_editable');const state=await injected.checkElementStates(element,['visible','enabled','editable']);if(state&&state!=='done')throw Error('__conn_not_editable');if(input.clear)return injected.fill(element,input.text);injected.focusNode(element,false);return 'needsinput';")).await?;
+        let result = utility(cdp, &format!("const input={input_json};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}if(!element)throw Error('__conn_not_editable');const state=await injected.checkElementStates(element,['visible','enabled','editable']);if(state&&state!=='done')throw Error('__conn_not_editable');if(input.clear)return injected.fill(element,input.text);injected.focusNode(element,false);return 'needsinput';")).await?;
         if result.as_str() == Some("needsinput") {
             cdp.send(
                 "Input.insertText",
@@ -682,11 +683,11 @@ pub(crate) async fn action(
         return Ok(json!({}));
     }
     if action == "select" {
-        return utility(cdp, &format!("const input={input_json};{LOCATOR_JS}if(!element||element.tagName!=='SELECT')throw Error('__conn_not_editable');const values=input.values.map(v=>{{const option=[...element.options].find(o=>o.value===v)??[...element.options].find(o=>o.label.trim()===v.trim());return {{value:option?.value??v}};}});const selected=injected.selectOptions(element,values);return {{selected}};")).await;
+        return utility(cdp, &format!("const input={input_json};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}if(!element||element.tagName!=='SELECT')throw Error('__conn_not_editable');const values=input.values.map(v=>{{const option=[...element.options].find(o=>o.value===v)??[...element.options].find(o=>o.label.trim()===v.trim());return {{value:option?.value??v}};}});const selected=injected.selectOptions(element,values);return {{selected}};")).await;
     }
     if action == "upload" {
         let paths = input.get("paths");
-        let node = utility(cdp, &format!("const input={input_json};{LOCATOR_JS}if(!element||element.tagName!=='INPUT'||element.type!=='file')throw Error('__conn_not_editable');element.setAttribute('data-conn-upload', 'active');return true;")).await?;
+        let node = utility(cdp, &format!("const input={input_json};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}if(!element||element.tagName!=='INPUT'||element.type!=='file')throw Error('__conn_not_editable');element.setAttribute('data-conn-upload', 'active');return true;")).await?;
         if node != true {
             return Err(PageError("The upload target is not available.".into()));
         }
@@ -749,7 +750,7 @@ async fn point(cdp: &dyn Cdp, input: &Value) -> Result<Value, PageError> {
     }
     let input = js_input(input);
     loop {
-        let result = utility(cdp, &format!("const input={input};{LOCATOR_JS}if(!element)throw Error('The target element is not attached.');const state=await injected.checkElementStates(element,['visible','stable','enabled']);if(state)throw Error('The target element is not ready.');element.scrollIntoView({{block:'center',inline:'center'}});const rect=element.getBoundingClientRect();const point={{x:Math.max(0,rect.x)+Math.min(rect.width,innerWidth-Math.max(0,rect.x))/2,y:Math.max(0,rect.y)+Math.min(rect.height,innerHeight-Math.max(0,rect.y))/2}};const hit=injected.expectHitTarget(point,element);if(hit!=='done')throw Error('The target element is obscured.');return point;")).await;
+        let result = utility(cdp, &format!("const input={input};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}if(!element)throw Error('The target element is not attached.');const state=await injected.checkElementStates(element,['visible','stable','enabled']);if(state)throw Error('The target element is not ready.');element.scrollIntoView({{block:'center',inline:'center'}});const rect=element.getBoundingClientRect();const point={{x:Math.max(0,rect.x)+Math.min(rect.width,innerWidth-Math.max(0,rect.x))/2,y:Math.max(0,rect.y)+Math.min(rect.height,innerHeight-Math.max(0,rect.y))/2}};const hit=injected.expectHitTarget(point,element);if(hit!=='done')throw Error('The target element is obscured.');return point;")).await;
         match result {
             Err(error) if error.0.contains("The target element is") => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -869,16 +870,20 @@ async fn dispatch_key(
     Ok(())
 }
 
+fn wait_condition(input: &Value) -> String {
+    let input = js_input(input);
+    format!(
+        "const input={input};{PARSE_LOCATOR_JS}return (parsed===null||injected.querySelectorAll(parsed,document).length===1)&&(input.text===undefined||(document.body?.innerText??'').includes(input.text))&&(input.urlIncludes===undefined||location.href.includes(input.urlIncludes));"
+    )
+}
+
 /// `PageOperations.waitFor`.
 pub(crate) async fn wait_for(cdp: &dyn Cdp, input: &Value) -> Result<Value, PageError> {
     let timeout = input
         .get("timeoutMs")
         .and_then(Value::as_u64)
         .unwrap_or(15_000);
-    let input = js_input(input);
-    let script = format!(
-        "const input={input};{LOCATOR_JS}return (parsed===null||injected.querySelectorAll(parsed,document).length>0)&&(input.text===undefined||(document.body?.innerText??'').includes(input.text))&&(input.urlIncludes===undefined||location.href.includes(input.urlIncludes));"
-    );
+    let script = wait_condition(input);
     let result = tokio::time::timeout(Duration::from_millis(timeout), async {
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -919,7 +924,7 @@ pub(crate) async fn target_timeout(cdp: &dyn Cdp, input: &Value) -> String {
     };
     let input = js_input(input);
     let script = format!(
-        "const input={input};{LOCATOR_JS}return injected.querySelectorAll(parsed,document).length;"
+        "const input={input};{PARSE_LOCATOR_JS}{RESOLVE_ELEMENT_JS}return injected.querySelectorAll(parsed,document).length;"
     );
     match tokio::time::timeout(Duration::from_millis(250), utility(cdp, &script)).await {
         Ok(Ok(value)) if value.as_u64() == Some(0) => format!(
@@ -1297,6 +1302,43 @@ mod tests {
   - heading \"Done\" [level=2] [ref=t3-g-e9] [box=1460,70,100,30]
   - button \"Ship it\" [ref=t3-g-e10] [box=1460,110,100,30]
   - button \"Restore\" [ref=t3-g-e12] [box=1810,110,100,30]"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_condition_retries_duplicate_matches_and_rejects_stale_refs() {
+        let predicate = wait_condition(&json!({"locator": "aria-ref=t3-generation-e1"}));
+        // Evaluate the actual predicate with macOS's built-in JavaScript engine.
+        let script = format!(
+            r#"
+            const document = {{}};
+            let count = 2;
+            const injected = {{
+                parseSelector: s => s,
+                querySelectorAll: s => s === 'aria-ref=e1' ? Array(count) : [],
+            }};
+            function poll() {{ {predicate} }}
+            globalThis.__connRefGeneration = 'generation';
+            if (poll() !== false) throw Error('ambiguous selector is still settling');
+            count = 0;
+            if (poll() !== false) throw Error('selector is missing');
+            count = 1;
+            if (poll() !== true) throw Error('unique match is ready');
+            globalThis.__connRefGeneration = 'next';
+            let error;
+            try {{ poll(); }} catch (e) {{ error = e.message; }}
+            if (error !== '__conn_stale_ref') throw Error('expected stale reference');
+        "#
+        );
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", &script])
+            .output()
+            .expect("run JavaScript");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

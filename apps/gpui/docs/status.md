@@ -6,7 +6,7 @@ Keep this file accurate. Update it whenever a milestone lands, a proof passes, o
 
 ## Desktop sidebar and shell corners
 
-Working threads and subagents show a still blue circle-dot. The first row sits 16px below search. The pinned divider has 16px of space above and below its 1px line. Exposed shell cards use 24px top corners around the inset pill toolbars and 14px bottom corners.
+Working threads and subagents show a still blue circle-dot. The first row sits 16px below search. Badge rings show the row surface through a cutout in the project or provider icon. The 1px divider sits 16px from the nearest pinned and active rows and appears only when both sections have rows. Exposed shell cards use 24px top corners around the inset pill toolbars and 14px bottom corners.
 
 ## Orbit profile panel catalog
 

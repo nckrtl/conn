@@ -56,6 +56,9 @@ use crate::theme::{hsla, hsla_alpha};
 const SIDEBAR_CONTENT_INSET_PX: f32 = 8.0;
 /// `--sidebar-row-content-inset: 0.625rem` (`10px`).
 const ROW_HORIZONTAL_INSET_PX: f32 = 10.0;
+const LIST_GAP_PX: f32 = 1.0;
+const THREAD_GROUP_MARGIN_PX: f32 = 5.0;
+const DIVIDER_ROW_GAP_PX: f32 = 16.0;
 /// Corner radius for sidebar icon controls.
 const ROW_RADIUS_PX: f32 = 8.0;
 /// `rounded-md` (`6px`) on the card settle button.
@@ -77,6 +80,8 @@ const HEADER_GROUP_BTN_PX: f32 = 24.0;
 const HEADER_GROUP_PADDING_PX: f32 = 3.0;
 /// `size-4` (`16px`) for `ProjectFavicon` / `ProjectMonogram` in thread rows.
 const ROW_FAVICON_PX: f32 = 16.0;
+const BADGE_RADIUS_PX: f32 = 6.5;
+const BADGE_CORNER_INSET_PX: f32 = 1.0;
 /// Gap between the favicon and the title. Conn web uses `gap-1.5` (`6px`); we add `2px` (#278).
 const CARD_ICON_TITLE_GAP_PX: f32 = 8.0;
 /// `text-sm` (`14px` / `20px`) for search field and thread row titles.
@@ -331,6 +336,7 @@ pub(crate) fn render_thread_sidebar(
 
     let mut search_box = div()
         .id("sidebar-search")
+        .test_support()
         .a11y(gpui_kit::Role::Search, "sidebar.search", "Search threads")
         .flex()
         .flex_row()
@@ -481,10 +487,12 @@ pub(crate) fn render_thread_sidebar(
     let mut thread_rows: Vec<gpui_kit::AnyElement> =
         Vec::with_capacity(pinned.len() + active.len() + drafts.rows.len() + 2);
     // The row of `thread`, whatever list it is in.
+    let scale_factor = window.scale_factor();
     let row_of = row_builder(|thread: &ThreadShell, row_key: usize, focus: RowFocus| {
         let (selected, is_renaming) = row_flags(thread);
         RowCtx {
             row_key,
+            scale_factor,
             thread,
             project: shell.project_for_thread(&thread.id, &thread.project_id),
             selected,
@@ -514,7 +522,7 @@ pub(crate) fn render_thread_sidebar(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .mb(px(5.0))
+            .mb(px(THREAD_GROUP_MARGIN_PX))
             .child(card);
         for (index, (agent, status)) in agents.children(&thread.id).iter().enumerate() {
             let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
@@ -601,7 +609,7 @@ pub(crate) fn render_thread_sidebar(
                     tokens,
                 ));
             }
-        } else if !pinned.is_empty() {
+        } else if !pinned.is_empty() && !active.is_empty() {
             // `pinned-divider`: a hairline between the Pinned and Active groups.
             thread_rows.push(
                 div()
@@ -609,7 +617,11 @@ pub(crate) fn render_thread_sidebar(
                     .test_support()
                     .w_full()
                     .px(px(ROW_HORIZONTAL_INSET_PX))
-                    .py(px(16.0))
+                    .flex_none()
+                    .pt(px(DIVIDER_ROW_GAP_PX
+                        - THREAD_GROUP_MARGIN_PX
+                        - LIST_GAP_PX))
+                    .pb(px(DIVIDER_ROW_GAP_PX - LIST_GAP_PX))
                     .child(div().h(px(1.0)).bg(hsla_alpha(tokens.sidebar_border, 0.20)))
                     .into_any_element(),
             );
@@ -659,7 +671,7 @@ pub(crate) fn render_thread_sidebar(
         // `TooltipScrollDismissArea`: scrolling the list closes the hover card.
         .on_scroll(cx.listener(|app, _, _, cx| app.dismiss_thread_hover(cx)))
         .p(px(SIDEBAR_CONTENT_INSET_PX))
-        .gap(px(1.0))
+        .gap(px(LIST_GAP_PX))
         .children(thread_rows);
 
     if no_matches {
@@ -1076,6 +1088,7 @@ pub(crate) fn middle_truncate(value: &str, max_chars: usize) -> String {
 /// Shared row context for [`render_thread_card`] and [`render_settled_row`].
 struct RowCtx<'a> {
     row_key: usize,
+    scale_factor: f32,
     thread: &'a ThreadShell,
     project: Option<&'a ProjectShell>,
     selected: bool,
@@ -1704,10 +1717,55 @@ fn row_surface(
         .when(matches!(row.drag, RowDrag::Held(_)), |s| s.shadow_lg())
 }
 
-fn row_mark(
+/// GPUI clips elements to rectangles. Clip the mark to the part outside the circular badge,
+/// joining adjacent scanlines of equal width so the uncut portion paints in one piece.
+fn clipped_row_mark<E: gpui_kit::IntoElement>(scale: f32, mark: impl Fn() -> E) -> gpui_kit::Div {
+    let side = (ROW_FAVICON_PX * scale).round() as i32;
+    let visible_width = |y: i32| {
+        let dy = (y as f32 + 0.5) / scale - BADGE_CORNER_INSET_PX;
+        if dy >= BADGE_RADIUS_PX {
+            return side;
+        }
+        let chord = (BADGE_RADIUS_PX.powi(2) - dy.powi(2)).sqrt();
+        ((ROW_FAVICON_PX - BADGE_CORNER_INSET_PX - chord) * scale).round() as i32
+    };
+    let mut clipped = div().relative().size(px(ROW_FAVICON_PX));
+    let mut top = 0;
+    while top < side {
+        let width = visible_width(top);
+        let mut bottom = top + 1;
+        while bottom < side && visible_width(bottom) == width {
+            bottom += 1;
+        }
+        let offset = px(top as f32 / scale);
+        clipped = clipped.child(
+            div()
+                .absolute()
+                .top(offset)
+                .left_0()
+                .w(px(width as f32 / scale))
+                .h(px((bottom - top) as f32 / scale))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(-offset)
+                        .left_0()
+                        .size(px(ROW_FAVICON_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(mark()),
+                ),
+        );
+        top = bottom;
+    }
+    clipped
+}
+
+fn row_mark<E: gpui_kit::IntoElement>(
     row: &RowCtx<'_>,
-    group: &SharedString,
-    mark: impl gpui_kit::IntoElement,
+    mark: impl Fn() -> E,
 ) -> gpui_kit::AnyElement {
     let tokens = row.tokens;
     let slot = div()
@@ -1717,8 +1775,7 @@ fn row_mark(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(16.0))
-        .child(mark);
+        .size(px(ROW_FAVICON_PX));
     #[cfg(test)]
     let slot = slot.test_support().a11y_group(
         format!("test.sidebar.mark.{}", row.thread.id),
@@ -1733,35 +1790,31 @@ fn row_mark(
         }
         Some(RowStatus::Input) => ("Question", "superhero/help.svg", tokens.warning),
         Some(RowStatus::Failed) => ("Failed", "superhero/error-circle.svg", tokens.destructive),
-        Some(RowStatus::Done) | None => return slot.into_any_element(),
+        Some(RowStatus::Done) | None => return slot.child(mark()).into_any_element(),
     };
     let icon = icons::concept(glyph, 10.0, hsla(color));
     #[cfg(test)]
     let icon = icon.id(glyph).test_support();
-    let (sidebar, _) = crate::panels::chrome::sidebar_status_dot_rings(tokens, false);
-    let (rest, hover) = row.surfaces();
-    slot.child(
-        div()
-            .id(("sidebar-status", row.row_key))
-            .test_support()
-            .a11y(
-                gpui_kit::Role::Image,
-                format!("sidebar.thread.{}.status", row.thread.id),
-                format!("{label}: {}", row.thread.title),
-            )
-            .absolute()
-            .top(px(-5.5))
-            .right(px(-5.5))
-            .size(px(13.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(sidebar.blend(rest))
-            .group_hover(group.clone(), move |s| s.bg(sidebar.blend(hover)))
-            .child(icon),
-    )
-    .into_any_element()
+    slot.child(clipped_row_mark(row.scale_factor, mark))
+        .child(
+            div()
+                .id(("sidebar-status", row.row_key))
+                .test_support()
+                .a11y(
+                    gpui_kit::Role::Image,
+                    format!("sidebar.thread.{}.status", row.thread.id),
+                    format!("{label}: {}", row.thread.title),
+                )
+                .absolute()
+                .top(px(BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX))
+                .right(px(BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX))
+                .size(px(2.0 * BADGE_RADIUS_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon),
+        )
+        .into_any_element()
 }
 
 fn render_subagent(
@@ -1770,7 +1823,6 @@ fn render_subagent(
     cx: &mut Context<'_, ConnApp>,
 ) -> gpui_kit::AnyElement {
     let t = row.thread;
-    let group = SharedString::from(format!("sidebar-agent-{}", t.id));
     let muted = hsla(row.tokens.sidebar_muted_foreground);
     let model =
         conn_state::SubagentModel::from_selection(&t.provider_instance_id, &t.model_selection);
@@ -1780,13 +1832,11 @@ fn render_subagent(
         Some(&model),
         row.catalog,
     );
-    let mark = row_mark(
-        row,
-        &group,
+    let mark = row_mark(row, || {
         div()
             .opacity(0.85)
-            .child(icons::provider_mark(&driver, 14.0, muted)),
-    );
+            .child(icons::provider_mark(&driver, 14.0, muted))
+    });
     let title = if row.is_renaming {
         render_rename_field(row.rename_input, cx)
     } else {
@@ -1810,7 +1860,6 @@ fn render_subagent(
             t.title.clone(),
         )
         .aria_selected(row.aria_selected())
-        .group(group)
         .relative()
         .flex()
         .items_center()
@@ -1877,11 +1926,9 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .h(px(TITLE_LINE_HEIGHT_PX))
         .min_w_0();
 
-    content = content.child(row_mark(
-        row,
-        &group,
-        thread_project_favicon(thread, row.project, tokens),
-    ));
+    content = content.child(row_mark(row, || {
+        thread_project_favicon(thread, row.project, tokens)
+    }));
 
     let title_el = if row.is_renaming {
         render_rename_field(row.rename_input, cx)
@@ -2010,16 +2057,13 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
     let muted = hsla(tokens.muted_foreground);
     let group = SharedString::from(format!("sidebar-row-{}", row.row_key));
 
-    let favicon = thread_project_favicon(thread, row.project, tokens);
     // GPUI has no grayscale filter; `opacity-40` carries the muted look and hover restores it.
-    let favicon_slot = row_mark(
-        row,
-        &group,
+    let favicon_slot = row_mark(row, || {
         div()
             .opacity(0.4)
             .group_hover(group.clone(), |s| s.opacity(1.0))
-            .child(favicon),
-    );
+            .child(thread_project_favicon(thread, row.project, tokens))
+    });
 
     let title_el = if row.is_renaming {
         render_rename_field(row.rename_input, cx)

@@ -374,13 +374,14 @@ impl ConnApp {
                 },
             }
         });
+        let owns_window_leading_edge = self.right_panel_maximized && !self.layout.sidebar_open;
         let header = render_panel_header(
             PanelHeaderProps {
                 open_tabs: &open_tabs,
                 browser_titles: &browser_titles,
                 active_tab: &active_surface,
                 maximized: self.right_panel_maximized,
-                owns_window_leading_edge: self.right_panel_maximized && !self.layout.sidebar_open,
+                owns_window_leading_edge,
                 panel_open: self.layout.right_panel_open,
                 add_menu_open: self.right_panel_add_menu_open,
                 available_tabs: &available_tabs,
@@ -459,7 +460,7 @@ impl ConnApp {
             &self.tokens,
             &self.geometry,
             CardJoin {
-                left: true,
+                left: !owns_window_leading_edge,
                 right: false,
             },
         )

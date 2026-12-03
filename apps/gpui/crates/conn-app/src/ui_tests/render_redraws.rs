@@ -253,6 +253,47 @@ fn a_working_thread_draws_thirty_frames_a_second_and_rebuilds_only_the_chat() {
 }
 
 #[test]
+fn status_badge_rings_show_the_row_through_project_and_provider_marks() {
+    let (mut ctx, window, _) = mount_thread_in(
+        "dark-ocean",
+        super::sidebar::agent_sidebar_shell(),
+        ThreadState::new("review"),
+    );
+    for hover in [false, true] {
+        let (scale, badges) = ctx
+            .update_window(window, |_, window, cx| {
+                if hover {
+                    let row = window
+                        .find_by_label("Write the cache schema migration")
+                        .bounds();
+                    window.pointer_move(row.center(), None, cx);
+                    window.render_frame(cx);
+                }
+                let badges = [
+                    "Waiting: Build Conn Server thread cache",
+                    "Working: Write the cache schema migration",
+                    "Waiting: Review cache invalidation",
+                ]
+                .map(|label| (label, window.find_by_label(label).bounds()));
+                (window.scale_factor(), badges)
+            })
+            .expect("the window is open");
+        let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
+        for (label, bounds) in badges {
+            let center = bounds.center();
+            let x = f32::from(center.x) * scale;
+            let y = f32::from(center.y) * scale;
+            // Sample the row in the gap between the badge and title.
+            let surface = screenshot.get_pixel((x + 7.5 * scale) as u32, y as u32);
+            for (dx, dy) in [(-4.0, 4.0), (4.0, -4.0)] {
+                let ring = screenshot.get_pixel((x + dx * scale) as u32, (y + dy * scale) as u32);
+                assert_eq!(ring, surface, "{label} ring at ({dx}, {dy}), hover={hover}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_sidebar_with_a_working_agent_does_not_keep_drawing_frames() {
     let (mut ctx, window, _app) = mount_thread_in(
         "dark-ocean",
@@ -469,6 +510,18 @@ fn render_agent_sidebar_screenshots() {
             ctx.capture_screenshot(window)
                 .expect("a screenshot with the right panel")
                 .save(dir.join(format!("native-panel-{name}.png")))
+                .expect("a saved PNG");
+
+            ctx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.toggle_sidebar(cx);
+                    app.toggle_right_panel_maximized(cx);
+                });
+            });
+            ctx.run_until_parked();
+            ctx.capture_screenshot(window)
+                .expect("a screenshot with only the right panel")
+                .save(dir.join(format!("native-maximized-{name}.png")))
                 .expect("a saved PNG");
         })
         .join()

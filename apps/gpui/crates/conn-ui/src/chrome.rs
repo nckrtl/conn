@@ -306,34 +306,6 @@ pub fn composite_over(overlay: conn_theme::Rgba, backdrop: conn_theme::Rgba) -> 
     )
 }
 
-/// Computes opaque `(rest_ring, hover_ring)` colors matching a sidebar row's composited surface
-/// so the `2px` status-dot cutout blends cleanly into the row in both translucent vibrancy mode
-/// (`shell_inner_fill.a < 1.0`) and opaque `reduce_transparency` mode (`shell_inner_fill.a == 1.0`).
-#[must_use]
-pub fn sidebar_status_dot_rings(tokens: &Tokens, selected: bool) -> (Hsla, Option<Hsla>) {
-    let vibrancy_backdrop = match tokens.appearance {
-        Appearance::Dark => conn_theme::Rgba::new(50.0 / 255.0, 50.0 / 255.0, 50.0 / 255.0, 1.0),
-        Appearance::Light => {
-            conn_theme::Rgba::new(238.0 / 255.0, 238.0 / 255.0, 238.0 / 255.0, 1.0)
-        }
-    };
-    let sidebar_base = composite_over(tokens.shell_inner_fill, vibrancy_backdrop);
-    if selected {
-        (
-            to_hsla(composite_over(tokens.sidebar_row_active, sidebar_base)),
-            None,
-        )
-    } else {
-        (
-            to_hsla(sidebar_base),
-            Some(to_hsla(composite_over(
-                tokens.sidebar_row_hover,
-                sidebar_base,
-            ))),
-        )
-    }
-}
-
 /// Renders Conn's `StatusDotBadge` corner overlay as two nested circles — an opaque `10px` cutout
 /// disc (`ring_color`) containing a centered `6px` status dot (`dot_color`) — so the `2px` cutout
 /// ring never bleeds `dot_color` underneath a GPUI border.
@@ -834,35 +806,6 @@ mod tests {
             remote_avatar_uri(Some(&same_name)).is_none(),
             "non-http(s) avatar URLs must be rejected"
         );
-    }
-
-    #[test]
-    fn sidebar_status_dot_rings_are_opaque_and_distinct_per_row_state() {
-        for theme in conn_theme::builtin_themes() {
-            let theme_id = &theme.id;
-            let tokens = conn_theme::Tokens::derive(&theme);
-            let (rest, hover) = super::sidebar_status_dot_rings(&tokens, false);
-            let hover = hover.expect("unselected sidebar row should define a hover ring");
-            let (selected, selected_hover) = super::sidebar_status_dot_rings(&tokens, true);
-            assert!(
-                selected_hover.is_none(),
-                "selected sidebar row keeps active ring on hover"
-            );
-            assert!(
-                (rest.a - 1.0).abs() < 1e-4
-                    && (hover.a - 1.0).abs() < 1e-4
-                    && (selected.a - 1.0).abs() < 1e-4,
-                "cutout rings must be 100% opaque to punch cleanly through the icon ({theme_id})"
-            );
-            assert_ne!(
-                rest, selected,
-                "selected row ring must match active row fill ({theme_id})"
-            );
-            assert_ne!(
-                rest, hover,
-                "hovered row ring must match hover row fill ({theme_id})"
-            );
-        }
     }
 }
 

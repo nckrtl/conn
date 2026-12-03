@@ -11,9 +11,9 @@ Every agent in `nckrtl/conn` follows this skill. When you find a new Conn build 
 
 ## Before you build
 
-1. Check free disk as its own command: `df -h /System/Volumes/Data` on macOS, `df -h .` on Linux. Under 40 GB free, do not start a build. Work from source, or wait.
-2. Count the Rust builders on the machine. Keep at most about **6** at once across all threads and agents. If a new pass would exceed the cap, start it source-first, or pause the lowest-priority builders first. A paused builder deletes its own target folder.
-3. Pick a target folder from the table below. Never point `CARGO_TARGET_DIR` at another checkout's private target.
+1. Pick a target folder from the table below. Never point `CARGO_TARGET_DIR` at another checkout's private target.
+2. Check free space on the volume that holds that target, as its own command: `df -h <target>`, or its nearest existing parent if the target does not exist yet. Do not assume the startup volume: on `mini`, `~/apps` lives on `/Volumes/Data`. Under 40 GB free, do not start a build. Work from source, or wait.
+3. Count the Rust builders on the machine. Keep at most about **6** at once across all threads and agents. If a new pass would exceed the cap, start it source-first, or pause the lowest-priority builders first. A paused builder deletes its own target folder.
 
 ## Where build output goes
 
@@ -48,13 +48,16 @@ To inspect local variables in `lldb`, raise `debug` for one crate locally while 
 
 ## Build discipline
 
-- Do not run local `--release` builds unless the task needs a release binary. A release build compiles a second, optimized copy of the whole dependency graph. Use `dev` or `dev-daily` locally and let CI build release artifacts. `apps/server/tools/check.sh` includes a release build by design; run it when its proof is needed, then delete that output if the target is yours.
-- Enable only the crate features you use. Do not use `--all-features` or add optional features you do not need: each pulls in more crates and another cache entry.
+- Do not run local `--release` builds unless the task needs a release binary. A release build compiles a second, optimized copy of the whole dependency graph. Use `dev` or `dev-daily` locally and let CI build release artifacts. `apps/server/tools/check.sh` includes a release build by design; run it when its proof is needed.
+- Enable only the crate features you use in discretionary local builds. Do not add `--all-features` or optional features you do not need: each pulls in more crates and another cache entry. Required checks are the exception: `apps/server/tools/check.sh` runs Clippy with `--all-features` on purpose, so run it as written.
 - Each feature or flag combination (check, clippy, test, hot reload, automation, FFI) keeps its own artifacts. Run focused commands (`-p <crate>`, a test filter) while you iterate.
 
 ## Cleanup
 
+- Clean release output you own as soon as it has served its purpose: right after publication succeeds (an install, upload or handoff of the binary), or right after the check that needed it (such as `apps/server/tools/check.sh`). Run `cargo clean --release` in your target, or delete that release folder.
+- When the task ends, remove the temporary release and review worktrees you created, with their private `target/` folders.
 - Delete your own worktree and its `target/` when the branch merges or the work goes idle. A paused or finished agent leaves no build output behind.
+- When you brief a worker that may build Rust, pass these rules in the brief: the builder cap, the disk check, the target choice and this cleanup, including release cleanup after publication.
 - Prefer targeted cleanup of your own target. Preview with `cargo clean --dry-run`.
   - `cargo clean -p <pkg>` removes one package's artifacts.
   - `cargo clean --release` removes only the release profile.
@@ -69,13 +72,13 @@ To inspect local variables in `lldb`, raise `debug` for one crate locally while 
 The launchd job `com.nckrtl.cargo-disk-guard` runs `~/.cache/conn-gpui/disk-guard.py` every 5 minutes. It logs to `~/.cache/conn-gpui/disk-guard.log`. It is the safety net, not a reason to skip cleanup. It:
 
 - finds Cargo target folders (marked by `CACHEDIR.TAG`) under `~/apps`, `~/.conn/headless/userdata/worktrees` and `~/.t3/headless/worktrees`;
-- works under each profile's `.cargo-lock` and skips a profile while a build holds it;
-- removes incremental session folders older than 30 minutes;
+- works under each profile's `.cargo-lock` with a non-blocking lock;
+- removes incremental session folders older than 30 minutes from idle profiles, and older than 90 minutes from profiles a build holds, at any free space;
 - caps each target folder at 40 GB, oldest artifacts first;
 - trims all targets, oldest first, while free space is under 100 GB, until 150 GB is free;
 - removes idle private folders under `~/apps/conn-gpui-dev/target/` (all locks free, unchanged for 20 minutes) when free space is under 60 GB, and keeps `debug`, `release` and `tmp`;
 - removes delegate worktrees under `~/.conn/headless/userdata/worktrees/conn` that are clean, pushed, unused by any process and untouched for 6 hours;
-- trims busy profiles only when free space falls under 40 GB.
+- trims other artifacts in busy profiles only when free space falls under 40 GB, and then only those untouched for 90 minutes.
 
 The guard protects the live dev target `~/apps/conn-gpui-dev/apps/gpui/target`: it trims it only under 40 GB free, apart from stale `dx` hot-patch archives. A trimmed artifact only makes Cargo rebuild it. If a trim breaks the live build, `touch ~/apps/conn-gpui-dev/apps/gpui/.t3/dev-hot.rebuild`; the supervisor stops the app and rebuilds. Do not start or run the guard yourself.
 

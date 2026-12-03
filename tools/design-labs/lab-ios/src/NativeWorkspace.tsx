@@ -283,7 +283,10 @@ export function NativeWorkspace({
                 : undefined
             }
             onOpenTask={openTask}
-            onBack={() => go("thread-list")}
+            onBack={() => {
+              if (window.history.state?.fromScreen === "thread-list") window.history.back();
+              else go("thread-list");
+            }}
             onSend={send}
             finishQuestion={(answer) => {
               if (answer) send(answer);

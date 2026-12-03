@@ -11,7 +11,7 @@
 
 use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDialogInfo, UiTask};
 use crate::context_menu::{self, ContextCommand, Entry, LinkTarget, MenuParams};
-use crate::frame::{DirtyRect, FrameStore};
+use crate::frame::FrameStore;
 use crate::load_error::{self, LoadError};
 use crate::menu::{
     self, Answer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, RawKind, RawMenuItem,
@@ -1798,7 +1798,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            dirty_rects: Option<&[cef::Rect]>,
+            _dirty_rects: Option<&[cef::Rect]>,
             buffer: *const u8,
             width: c_int,
             height: c_int,
@@ -1832,22 +1832,13 @@ wrap_render_handler! {
                 ));
             }
 
-            let dirty: Vec<DirtyRect> = dirty_rects
-                .unwrap_or_default()
-                .iter()
-                .map(|r| DirtyRect {
-                    x: r.x,
-                    y: r.y,
-                    width: r.width,
-                    height: r.height,
-                })
-                .collect();
             let next_gen = {
                 let Ok(mut frame) = self.shared.frame.lock() else {
                     return;
                 };
-                // While the host has not taken the stored frame, only the dirty rectangles change.
-                frame.paint(src, w, h, &dirty).0
+                // The whole frame, every time: the dirty rectangles are relative to Chromium's last
+                // capture, which may not be the last paint (see `frame.rs`).
+                frame.paint(src, w, h)
             };
 
             self.shared

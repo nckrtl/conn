@@ -19,6 +19,8 @@ struct StandIn {
     gone: bool,
     /// With `gone`, the first call waits at the barrier too.
     hold_first: bool,
+    /// A server from before `delegate_task_launch`: it has no such tool.
+    no_delegate_launch: bool,
     gone_calls: std::sync::atomic::AtomicUsize,
     /// Notified when a call reaches the barrier.
     waiting: tokio::sync::Notify,
@@ -105,6 +107,12 @@ impl Peers for StandIn {
         crate::lock(&self.calls).push(call.clone());
         Box::pin(async move {
             match call.tool.as_str() {
+                crate::remote_tasks::DELEGATE_LAUNCH if self.no_delegate_launch => {
+                    Err(PeerFailure {
+                        code: "invalid_request".into(),
+                        message: format!("Tool '{}' not found", call.tool),
+                    })
+                }
                 "conn_thread_read" | "conn_thread_accept_attachment" => {
                     Ok(read.unwrap_or_else(|| remote_read("first")))
                 }
@@ -690,17 +698,20 @@ async fn only_a_remote_task_names_its_parent_there() {
                 {"task": "there", "target": {"environmentId": "env-peer", "projectId": "p"}}}),
         )
         .await;
-    let launches: Vec<Value> = crate::lock(&peers.calls)
+    let launches: Vec<(String, Value)> = crate::lock(&peers.calls)
         .iter()
-        .filter(|call| call.tool == "conn_thread_launch")
-        .map(|call| Value::Object(call.arguments.clone()))
+        .filter(|call| call.tool.ends_with("launch"))
+        .map(|call| (call.tool.clone(), Value::Object(call.arguments.clone())))
         .collect();
     assert_eq!(launches.len(), 2, "{launches:?}");
+    assert_eq!(launches[0].0, "conn_thread_launch");
     assert!(
-        launches[0].get("delegatedFrom").is_none(),
+        launches[0].1.get("delegatedFrom").is_none(),
         "an agent's launch is top-level"
     );
-    assert_eq!(launches[1]["delegatedFrom"]["threadId"], parent.as_str());
+    // The task launches its child with the delegate tool, which keeps the parent there.
+    assert_eq!(launches[1].0, crate::remote_tasks::DELEGATE_LAUNCH);
+    assert_eq!(launches[1].1["delegatedFrom"]["threadId"], parent.as_str());
 
     // Here: the peer call a remote task makes keeps its parent; an agent in a thread that link
     // started (its `linkOrigin` inherited) launches a top-level thread here.
@@ -799,6 +810,157 @@ async fn only_a_remote_task_names_its_parent_there() {
             assert!(named.is_null(), "a device session named a parent: {named}");
         }
     }
+}
+
+/// `delegate_task_launch` is how another environment's `delegate_task` starts its child here.
+/// Every client that may start threads keeps the parent there: a peer link, an Orbit held
+/// session, and the one-time-token session Orbit pairs for another Node. An agent here, a
+/// read-only client, a parent here, or a parent other than the sender thread is refused, and
+/// the tool is never listed.
+#[tokio::test(flavor = "current_thread")]
+async fn a_delegate_launch_keeps_the_parent_there() {
+    let launch = crate::remote_tasks::DELEGATE_LAUNCH;
+    let f = fixture("delegate-launch");
+    let from = json!({"environmentId": "env-peer", "threadId": "parent-there", "title": "P"});
+    let model = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+    let args = |from: &Value| {
+        json!({"projectId": project_id(), "title": "task", "delegatedFrom": from,
+            "modelSelection": model})
+    };
+    let sender = Some(conn_mcp_sender("env-peer", "parent-there"));
+    let native = |orbit_held: bool| ClientCaller {
+        session_id: format!("native-{orbit_held}"),
+        max_runtime_mode: Some("full-access"),
+        scopes: Some(vec![
+            "orchestration:read".into(),
+            "orchestration:operate".into(),
+        ]),
+        orbit_held,
+        ..ClientCaller::default()
+    };
+    let Caller::Client(mut link) = linked("auto") else {
+        unreachable!()
+    };
+    link.sender_thread = sender.clone();
+    let mut held = native(true);
+    held.sender_thread = sender;
+    for (name, caller) in [
+        ("peer link", link),
+        ("orbit held", held),
+        ("one-time-token", native(false)),
+    ] {
+        let mut c = Client::open(&f.service, Caller::Client(caller)).await;
+        let listed = c.request("tools/list", json!({})).await;
+        assert!(
+            !listed.to_string().contains(launch),
+            "{name}: the tool is listed"
+        );
+        let task = c.ok(launch, args(&from)).await;
+        assert_eq!(
+            delegated_from(&f, task["threadId"].as_str().unwrap()).await,
+            from,
+            "{name}"
+        );
+        // The same session's user launch stays top-level, unless it is a link's.
+        let own = c.ok("conn_thread_launch", args(&from)).await;
+        let own = delegated_from(&f, own["threadId"].as_str().unwrap()).await;
+        assert_eq!(own.is_null(), name == "one-time-token", "{name}: {own}");
+    }
+
+    let mut device = Client::open(&f.service, Caller::Client(native(false))).await;
+    for bad in [
+        json!({"environmentId": "env-test", "threadId": "parent-here", "title": "P"}),
+        json!({"environmentId": "env-peer", "threadId": " ", "title": "P"}),
+        json!({"environmentId": "env-peer", "threadId": "t"}),
+    ] {
+        let (code, _) = device.failure(launch, args(&bad)).await;
+        assert_eq!(code, "invalid_request", "{bad}");
+    }
+    let Caller::Client(mut other) = linked("full-access") else {
+        unreachable!()
+    };
+    other.sender_thread = Some(conn_mcp_sender("env-peer", "another-thread"));
+    let (code, message) = Client::open(&f.service, Caller::Client(other))
+        .await
+        .failure(launch, args(&from))
+        .await;
+    assert_eq!(code, "invalid_request");
+    assert!(message.contains("calling thread"), "{message}");
+
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
+    until_provider_turn(&f, &parent).await;
+    for caller in [agent_of(&f, &parent), client(false)] {
+        let reply = Client::open(&f.service, caller)
+            .await
+            .request(
+                "tools/call",
+                json!({"name": launch, "arguments": args(&from)}),
+            )
+            .await;
+        assert_eq!(
+            reply["error"]["message"],
+            format!("Tool '{launch}' not found"),
+            "{reply}"
+        );
+    }
+}
+
+fn conn_mcp_sender(environment: &str, thread: &str) -> crate::peers::PeerSender {
+    crate::peers::PeerSender {
+        environment_id: environment.into(),
+        thread_id: thread.into(),
+        title: "P".into(),
+    }
+}
+
+/// A linked server from before `delegate_task_launch` cannot mark the child as a subagent, so
+/// `delegate_task` is refused with an upgrade message: it never falls back to a top-level
+/// launch there, and nothing is recorded here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_too_old_for_the_marker_refuses_the_task() {
+    let peers = Arc::new(StandIn {
+        enabled: true,
+        no_delegate_launch: true,
+        ..StandIn::default()
+    });
+    let f = fixture_full(
+        "peers-old-delegate",
+        None,
+        FakeProvider::new("claudeAgent"),
+        Some(peers.clone()),
+    );
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
+    until_provider_turn(&f, &parent).await;
+    let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+    let (code, message) = agent
+        .failure(
+            "delegate_task",
+            json!({"task": "there", "target": {"environmentId": "env-peer", "projectId": "p"}}),
+        )
+        .await;
+    assert_eq!(code, "capability_denied");
+    assert!(message.contains("Update Conn on Peer"), "{message}");
+    let tools: Vec<String> = crate::lock(&peers.calls)
+        .iter()
+        .map(|call| call.tool.clone())
+        .collect();
+    assert_eq!(tools, [crate::remote_tasks::DELEGATE_LAUNCH], "{tools:?}");
+    let projection = f
+        .service
+        .config
+        .engine
+        .get_thread_projection(conn_contract::ThreadId::from(parent.as_str()))
+        .await
+        .unwrap();
+    assert!(
+        projection["subagents"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty()),
+        "{}",
+        projection["subagents"]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

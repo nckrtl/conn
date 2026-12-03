@@ -756,8 +756,9 @@ An agent here can delegate to, and message, threads in another linked environmen
 (`OrbitEnvironmentLink.ts`).
 
 - **Delegation** (`conn-mcp/src/remote_tasks.rs`): `delegate_task` with `target.environmentId`
-  launches the child there with `conn_thread_launch` and `delegatedFrom`, then records the task
-  here without a child thread. Internal engine commands do the recording:
+  launches the child there with the peer-to-peer `delegate_task_launch` and `delegatedFrom`,
+  then records the task here without a child thread. A server from before that tool answers
+  "not found" before it starts anything, and the task fails with an upgrade message. Internal engine commands do the recording:
   `delegated_task.remote.request`, `.complete` and `.stop` (`Engine::remote_task`). They
   never reach client dispatch. Provider, model and modes inherit as in T3. The project there
   is matched by repository or named. `isolation: worktree` is refused there with T3's text
@@ -778,7 +779,9 @@ An agent here can delegate to, and message, threads in another linked environmen
   finished task's thread becomes a new task here. The send returns its `taskId`, and the task
   is completed the same way.
 - **`delegatedFrom`**: a thread that a link launches keeps the parent named in the launch
-  (thread and shell row). Only stamped work gets it, as in T3. An agent's local launch keeps
+  (thread and shell row). Only stamped work gets it, as in T3. `delegate_task_launch` keeps it
+  for any client that may start threads, the one-time-token session Orbit pairs for another
+  Node included, so a remote task's child lists under its parent there. An agent's local launch keeps
   it only when it names the agent's own thread on this server, so the child lists under it.
 - **Orbit link** (`conn-server/src/orbit_link.rs`): `conn-server environment link-orbit <id>
   [--access] [--gateway-url]`. As its own Node, the server asks the Gateway

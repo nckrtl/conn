@@ -256,7 +256,8 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
 - The peer's refusal keeps its own code; transport failures read "The linked environment
   stopped answering."
 - A local `conn_thread_launch` keeps `delegatedFrom` only for a linked client or an agent
-  naming its own thread in this environment. It requires string `environmentId`, `threadId`
+  naming its own thread in this environment (`delegate_task_launch`, below, is the remote
+  task's launch). It requires string `environmentId`, `threadId`
   and `title`, drops malformed metadata and removes extra fields. The engine validates the
   same shape before persisting `thread.created`, so shell and thread streams stay readable.
 - The fence (`linkOrigin.ts`): a peer link's launches carry its session as `linkOrigin`;
@@ -268,8 +269,14 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   `conn_environment_preferences_update` patches the settings; `conn_environment_read` reports them
   over T3's defaults (`src/preference-defaults.json`).
 - Remote delegation (`src/remote_tasks.rs`, T3's `RemoteDelegation.ts`): `delegate_task` with
-  `target.environmentId` launches the child there with `conn_thread_launch` (`delegatedFrom`
-  names the parent) and records the task here with the engine's internal
+  `target.environmentId` launches the child there with the peer-to-peer `delegate_task_launch`
+  (`src/delegate-launch.json`, never listed), whose `delegatedFrom` names the parent. There it
+  keeps that parent for any client that may start threads: a peer link, an Orbit held session,
+  or the one-time-token session Orbit pairs for another Node, which no field tells apart from a
+  device session. A parent in that environment, or one other than the sender thread a link
+  names, is refused. A server from before the tool answers "not found" before it starts
+  anything, and `delegate_task` fails with an upgrade message. It records the task here with
+  the engine's internal
   `delegated_task.remote.request` (no child thread). A follower per open task waits on the
   thread there (`conn_thread_wait`, `untilDelegatedWorkSettled`, 45 s steps raced against the
   task ending here), reads its last reply (`conn_thread_read`) and completes the task

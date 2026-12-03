@@ -1,8 +1,9 @@
 //! `delegate_task` to a linked environment, as T3's `RemoteDelegation.ts` does it. The task's
-//! child is an ordinary thread there, launched through the link with `delegatedFrom`; the
-//! parent here records the task like a local one (`delegated_task.remote.request`), without a
-//! child thread, and a follower completes it (`delegated_task.remote.complete`) when the thread
-//! there ends, so the parent wakes as it does for a local child.
+//! child is an ordinary thread there, launched through the link with `delegatedFrom`
+//! ([`DELEGATE_LAUNCH`]), so it shows there as this thread's subagent. The parent here records
+//! the task like a local one (`delegated_task.remote.request`), without a child thread, and a
+//! follower completes it (`delegated_task.remote.complete`) when the thread there ends, so the
+//! parent wakes as it does for a local child.
 //!
 //! A forwarded `conn_thread_send` that started or queued a run on the thread of one of the
 //! caller's finished remote tasks is a follow-up: that run is a new task here, whose id the
@@ -985,6 +986,28 @@ async fn resolve_project(
     }
 }
 
+/// The tool a remote `delegate_task` launches its child with: a peer-to-peer operation that
+/// keeps `delegatedFrom`, so the child shows as this thread's subagent there. Not offered to
+/// agents or in `tools/list`.
+pub(crate) const DELEGATE_LAUNCH: &str = "delegate_task_launch";
+
+/// A server from before [`DELEGATE_LAUNCH`] answers that it has no such tool, before it starts
+/// anything: it could only make the child a top-level thread, so the task is refused.
+fn too_old_for_subagents(error: ToolError, label: &str) -> ToolError {
+    match error {
+        ToolError::Failure {
+            code: "invalid_request",
+            message,
+        } if message == format!("Tool '{DELEGATE_LAUNCH}' not found") => fail(
+            "capability_denied",
+            format!(
+                "{label} runs a Conn version that cannot show a delegated task as this thread's subagent. Update Conn on {label}, then delegate again."
+            ),
+        ),
+        other => other,
+    }
+}
+
 /// `RemoteDelegation.delegate`: launches the child there and records the task here. Returns
 /// the task id.
 pub(crate) async fn delegate(
@@ -1126,9 +1149,6 @@ pub(crate) async fn delegate(
             "title": thread["title"],
         }),
     );
-    let launched = cx
-        .forward("conn_thread_launch", launch, environment.to_owned())
-        .await?;
     let label = match cx.config().peers.as_deref() {
         Some(peers) => peers
             .get(environment)
@@ -1139,6 +1159,10 @@ pub(crate) async fn delegate(
         None => None,
     }
     .unwrap_or_else(|| environment.to_owned());
+    let launched = cx
+        .forward(DELEGATE_LAUNCH, launch, environment.to_owned())
+        .await
+        .map_err(|error| too_old_for_subagents(error, &label))?;
     let child_thread = launched["threadId"].as_str().unwrap_or_default().to_owned();
     let mut remote = json!({
         "environmentId": environment,

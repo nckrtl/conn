@@ -118,6 +118,11 @@ pub(crate) fn offered_to(tool: &str, caller: &crate::Caller, links: bool, forge:
     if tool == "conn_thread_accept_attachment" {
         return matches!(caller, crate::Caller::Client(c) if c.names_remote_thread() && c.sender_thread.is_some());
     }
+    // Another environment's `delegate_task` launches its child here, as a client that may
+    // start threads: never an agent here.
+    if tool == crate::remote_tasks::DELEGATE_LAUNCH {
+        return matches!(caller, crate::Caller::Client(c) if c.max_runtime_mode.is_some());
+    }
     (forge || !FORGE_HIDDEN.lines().any(|name| name == tool))
         && (links || !crate::peers::hidden_while_links_off(tool))
         && match caller {
@@ -170,6 +175,9 @@ pub(crate) fn line(name: &str) -> Option<&'static str> {
     // A peer-to-peer operation. Its schema is used for calls and responses, never discovery.
     if name == "conn_thread_accept_attachment" {
         return Some(include_str!("accept-attachment.json").trim_end());
+    }
+    if name == crate::remote_tasks::DELEGATE_LAUNCH {
+        return Some(include_str!("delegate-launch.json").trim_end());
     }
     let prefix = format!("{{\"name\":{},", Value::String(name.to_owned()));
     lines().find(|line| line.starts_with(&prefix))

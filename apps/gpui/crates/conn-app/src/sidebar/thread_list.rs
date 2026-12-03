@@ -523,7 +523,9 @@ pub(crate) fn render_thread_sidebar(
             let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
             let mut row = row_of(agent, next_agent_key, focus);
             next_agent_key += 1;
-            row.status = Some(*status);
+            if !matches!(row.status, Some(RowStatus::Input | RowStatus::Approval)) {
+                row.status = Some(*status);
+            }
             group = group.child(render_subagent(&row, index == 0, cx));
         }
         group

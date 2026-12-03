@@ -746,6 +746,22 @@ fn active_direct_agents_have_rows_badges_and_independent_navigation(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn direct_agent_question_takes_priority_over_its_working_child(cx: &mut TestAppContext) {
+    let (window, app) = mount_app(cx);
+    let mut shell = agent_sidebar_shell();
+    let question = shell
+        .find_thread("question")
+        .unwrap()
+        .pending_runtime_request
+        .clone();
+    let agent = shell.threads.iter_mut().find(|t| t.id == "review").unwrap();
+    agent.pending_runtime_request = question;
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
+    render_twice(cx, window);
+    assert!(labelled(cx, window, "Question: Review cache invalidation"));
+}
+
+#[gpui_kit::test]
 fn native_agent_row_follows_its_parents_record_until_it_has_its_own_run(cx: &mut TestAppContext) {
     use conn_state::{SubagentRecord, ThreadState, TurnItemStatus};
 

@@ -2,11 +2,9 @@
 //!
 //! Follows `docs/design-spec.md` §1 and `apps/web/src/index.css`:
 //! - Outer shell inset: `4px` (`ShellGeometry::shell_inset_px`).
-//! - Inset card bottom corner radius: `14px` concentric with `18px` window radius
-//!   (`ShellGeometry::shell_corner_px`); top corner radius: `20px`
-//!   (`SHELL_TOP_CORNER_PX`), sitting `44px` below the window top to wrap the
-//!   top-right Thread Details card softly while keeping bottom corners concentric
-//!   with macOS's native `16pt` window corners.
+//! - Inset cards have 24px exposed top corners, concentric with the 32px pill
+//!   toolbars and their 8px inset. The 14px bottom corners stay concentric
+//!   with the 18px window radius (`ShellGeometry::shell_corner_px`).
 //! - Exposed card edges carry a `0.5px` `shell_inner_border`; joined panel
 //!   edges drop their border so the single `1px` two-tone divider owns the seam.
 //! - Full-height `1px` dividers paint `shell_divider_header` through the top
@@ -25,11 +23,8 @@ pub(crate) const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 90.0;
 pub(crate) const INNER_BORDER_PX: f32 = 0.5;
 /// Full-height seam divider width (`1px`).
 pub(crate) const DIVIDER_WIDTH_PX: f32 = 1.0;
-/// Top inner-shell corner radius (`20px`): inset cards start `44px` below the
-/// window top, so top corners can curve softly around the Thread Details card
-/// while bottom corners keep `ShellGeometry::shell_corner_px` (`14px`) to stay
-/// concentric with macOS's native `16pt` window corners.
-const SHELL_TOP_CORNER_PX: f32 = 20.0;
+/// Exposed top corners are 24px, concentric with the 32px pill toolbars and their 8px inset.
+const SHELL_TOP_CORNER_PX: f32 = 24.0;
 
 /// Which horizontal edges of an inset card join an adjacent panel across a
 /// `1px` two-tone seam divider.
@@ -42,7 +37,7 @@ pub(crate) struct CardJoin {
 }
 
 /// Builds a `shell-inner-panel` card: painted with `tokens.shell_inner_fill`,
-/// inset `4px` from exposed window edges, `20px` top / `14px` bottom corner
+/// inset `4px` from exposed window edges, `24px` top / `14px` bottom corner
 /// radii on unjoined sides, and a `0.5px` `tokens.shell_inner_border` on
 /// exposed edges only.
 #[must_use]

@@ -28,7 +28,7 @@ The desktop design lab lives in [tools/design-labs](../../tools/design-labs/lab-
 
 ## Prerequisites & commands
 
-Run these commands from `apps/gpui` in your own checkout on `nick-vm`.
+Run these commands from `apps/gpui` in your own checkout on Nick's Mac.
 
 ```sh
 # 1. Populate read-only references (.refs/threadbear, .refs/rune)

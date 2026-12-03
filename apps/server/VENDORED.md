@@ -9,5 +9,7 @@ The files are unchanged copies. The skills' `evals/` folders, the benchmark harn
 hosted MCP server (`mcp.beautifulrust.dev`) are left out: agents here need no outside service.
 
 `.agents/skills` is a link to `.claude/skills`, for agents that read the Agent Skills layout.
+`.claude/skills/rust-build-hygiene` is a link to the repo's own skill in `/.agents/skills`, not a
+vendored file.
 
 To update: copy the same paths from a newer commit and change the commit above.

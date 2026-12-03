@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use conn_state::{ShellState, ThreadState};
 use conn_theme::Tokens;
-use gpui_kit::test::{TestEventExt as _, TestQueryExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, HeadlessAppContext, Point, WindowBounds,
     WindowOptions, px, size,
@@ -73,6 +73,16 @@ fn mount_working_in(
     theme_id: &str,
     extra: usize,
 ) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnApp>) {
+    mount_thread_in(theme_id, busy_shell(extra), working_thread())
+}
+
+fn mount_thread_in(
+    theme_id: &str,
+    shell: ShellState,
+    mut thread: ThreadState,
+) -> (HeadlessAppContext, AnyWindowHandle, Entity<ConnApp>) {
+    // A loaded timeline keeps its loading spinner out of the frame measurements.
+    thread.synchronized = true;
     // `current_platform(true)` needs the main thread, which libtest does not give a test.
     let mut ctx = HeadlessAppContext::with_platform(
         std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -106,8 +116,8 @@ fn mount_working_in(
     });
     ctx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_shell(busy_shell(extra), cx);
-            app.set_thread_for_test(WORKING.to_owned(), working_thread(), cx);
+            app.set_shell(shell, cx);
+            app.set_thread_for_test(thread.thread_id.clone(), thread, cx);
         });
     });
     ctx.run_until_parked();
@@ -222,8 +232,7 @@ fn a_working_thread_draws_thirty_frames_a_second_and_rebuilds_only_the_chat() {
     let (mut ctx, window, _app) = mount_working(0);
     let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
     eprintln!("render_redraws: {drawn}");
-    // 30 shimmer frames a second; the sidebar clock and the "Working for" label add a frame now
-    // and then when they don't land on a shimmer frame.
+    // The elapsed-time label can update between shimmer frames.
     assert!(
         (55..=66).contains(&drawn.frames),
         "the shimmer animates at about 30 fps over 2 s: {drawn}"
@@ -232,7 +241,7 @@ fn a_working_thread_draws_thirty_frames_a_second_and_rebuilds_only_the_chat() {
         drawn.renders.chat >= 55,
         "the chat redraws its shimmer: {drawn}"
     );
-    // The sidebar's live clock ticks once a second; nothing else in it changes.
+    // A minute boundary may refresh relative ages.
     assert!(
         drawn.renders.sidebar <= 3,
         "shimmer frames reuse the sidebar: {drawn}"
@@ -240,6 +249,79 @@ fn a_working_thread_draws_thirty_frames_a_second_and_rebuilds_only_the_chat() {
     assert!(
         drawn.renders.header <= 1,
         "shimmer frames reuse the header: {drawn}"
+    );
+}
+
+#[test]
+fn status_badge_rings_show_the_row_through_project_and_provider_marks() {
+    let (mut ctx, window, _) = mount_thread_in(
+        "dark-ocean",
+        super::sidebar::agent_sidebar_shell(),
+        ThreadState::new("review"),
+    );
+    for hover in [false, true] {
+        let (scale, badges) = ctx
+            .update_window(window, |_, window, cx| {
+                if hover {
+                    let row = window
+                        .find_by_label("Write the cache schema migration")
+                        .bounds();
+                    window.pointer_move(row.center(), None, cx);
+                    window.render_frame(cx);
+                }
+                let badges = [
+                    "Waiting: Build Conn Server thread cache",
+                    "Working: Write the cache schema migration",
+                    "Waiting: Review cache invalidation",
+                ]
+                .map(|label| (label, window.find_by_label(label).bounds()));
+                (window.scale_factor(), badges)
+            })
+            .expect("the window is open");
+        let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
+        for (label, bounds) in badges {
+            let center = bounds.center();
+            let x = f32::from(center.x) * scale;
+            let y = f32::from(center.y) * scale;
+            // Sample the row in the gap between the badge and title.
+            let surface = screenshot.get_pixel((x + 7.5 * scale) as u32, y as u32);
+            for (dx, dy) in [(-4.0, 4.0), (4.0, -4.0)] {
+                let ring = screenshot.get_pixel((x + dx * scale) as u32, (y + dy * scale) as u32);
+                assert_eq!(ring, surface, "{label} ring at ({dx}, {dy}), hover={hover}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sidebar_with_a_working_agent_does_not_keep_drawing_frames() {
+    let (mut ctx, window, _app) = mount_thread_in(
+        "dark-ocean",
+        super::sidebar::agent_sidebar_shell(),
+        ThreadState::new("idle"),
+    );
+    ctx.update_window(window, |_, window, _| {
+        let icons = window.find_all("superhero/circle-dot.svg");
+        for label in [
+            "Working: Write the cache schema migration",
+            "Working: Foreground sync on resume",
+        ] {
+            let badge = window.find_by_label(label);
+            let icon = icons
+                .iter()
+                .find(|icon| icon.path().starts_with(badge.path()))
+                .expect("a circle-dot in the working badge");
+            assert!(icon.visible());
+            assert_eq!(icon.bounds().size, size(px(10.0), px(10.0)));
+        }
+    })
+    .expect("the window is open");
+
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    // Relative ages can refresh once if the sample crosses a minute boundary.
+    assert!(
+        drawn.frames <= 1,
+        "an idle chat with a working agent: {drawn}"
     );
 }
 
@@ -344,7 +426,6 @@ fn the_jump_numbers_reach_the_cached_sidebar(cx: &mut gpui_kit::TestAppContext) 
 #[test]
 #[ignore = "writes PNGs; set CONN_RENDER_SHOTS_DIR"]
 fn render_working_thread_screenshots() {
-    use gpui_kit::test::TestWindowExt as _;
     let Some(dir) = std::env::var_os("CONN_RENDER_SHOTS_DIR") else {
         return;
     };
@@ -388,7 +469,7 @@ fn render_working_thread_screenshots() {
     }
 }
 
-/// Offscreen evidence of the selected agent and its parent breadcrumb, at the lab's window bounds.
+/// Renders the selected agent and the exposed shell corners at the lab's window bounds.
 #[test]
 #[ignore = "writes PNGs; set CONN_RENDER_SHOTS_DIR"]
 fn render_agent_sidebar_screenshots() {
@@ -398,19 +479,49 @@ fn render_agent_sidebar_screenshots() {
     for (theme, name) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
         let dir = std::path::PathBuf::from(&dir);
         std::thread::spawn(move || {
-            let (mut ctx, window, app) = mount_working_in(theme, 0);
-            ctx.update(|cx| {
-                app.update(cx, |app, cx| {
-                    let mut shell = super::sidebar::agent_sidebar_shell();
-                    shell.threads[0].pinned_at = None;
-                    app.set_shell(shell, cx);
-                    app.select_thread("review", cx);
-                })
-            });
-            run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+            let (mut ctx, window, app) = mount_thread_in(
+                theme,
+                super::sidebar::agent_sidebar_shell(),
+                ThreadState::new("review"),
+            );
             ctx.capture_screenshot(window)
                 .expect("a screenshot")
                 .save(dir.join(format!("native-{name}.png")))
+                .expect("a saved PNG");
+
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.toggle_thread_details(window, cx));
+            })
+            .expect("the window is open");
+            ctx.run_until_parked();
+            ctx.capture_screenshot(window)
+                .expect("a screenshot with Thread Details")
+                .save(dir.join(format!("native-details-{name}.png")))
+                .expect("a saved PNG");
+
+            ctx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.toggle_thread_details(window, cx);
+                    app.select_right_panel_tab(conn_state::RightPanelTab::Files, cx);
+                });
+            })
+            .expect("the window is open");
+            ctx.run_until_parked();
+            ctx.capture_screenshot(window)
+                .expect("a screenshot with the right panel")
+                .save(dir.join(format!("native-panel-{name}.png")))
+                .expect("a saved PNG");
+
+            ctx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.toggle_sidebar(cx);
+                    app.toggle_right_panel_maximized(cx);
+                });
+            });
+            ctx.run_until_parked();
+            ctx.capture_screenshot(window)
+                .expect("a screenshot with only the right panel")
+                .save(dir.join(format!("native-maximized-{name}.png")))
                 .expect("a saved PNG");
         })
         .join()

@@ -561,9 +561,7 @@ impl ConnApp {
                 project_id,
                 annotations,
             } => {
-                if self.subscribed_annotation_project.as_deref() == Some(project_id.as_str()) {
-                    self.annotations = annotations;
-                }
+                self.apply_annotation_snapshot(None, &project_id, annotations);
             }
             ClientEvent::StreamEnded {
                 tag,

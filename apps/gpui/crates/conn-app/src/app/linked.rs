@@ -1409,6 +1409,30 @@ impl ConnApp {
         self.finish_linked_batch(batch, cx);
     }
 
+    /// Test helper: delivers `event` from the linked environment `environment_id`'s connection.
+    #[cfg(test)]
+    pub(crate) fn apply_linked_event_for_test(
+        &mut self,
+        environment_id: &str,
+        event: ClientEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // Tagged with the connection held now, so it applies as that connection's batch loop
+        // applies it; with none held it is dropped, as a dropped connection's event is.
+        let generation = self
+            .linked
+            .set
+            .as_ref()
+            .and_then(|set| set.generation(environment_id))
+            .unwrap_or(0);
+        let event = EnvironmentEvent {
+            environment_id: environment_id.to_owned(),
+            generation,
+            event,
+        };
+        self.apply_linked_batch(vec![event], cx);
+    }
+
     /// How often the merged shell was rebuilt or updated in place.
     #[cfg(test)]
     pub(super) fn merge_counts_for_test(&self) -> MergeCounts {
@@ -3107,7 +3131,21 @@ impl ConnApp {
                 }
                 batch.shows = true;
             }
-            ClientEvent::Annotations { .. } => {}
+            ClientEvent::Annotations {
+                project_id,
+                annotations,
+            } => {
+                // The composer's banner shows the followed project's queue, pushed on the chat
+                // sync: a snapshot the subscription took that changed the queue syncs it. One
+                // of another project or environment, or the same queue again, draws nothing.
+                if self.annotations == annotations {
+                    self.apply_annotation_snapshot(Some(&environment_id), &project_id, annotations);
+                } else {
+                    let snapshot = annotations.clone();
+                    self.apply_annotation_snapshot(Some(&environment_id), &project_id, annotations);
+                    batch.shows |= self.annotations == snapshot;
+                }
+            }
         }
     }
 }

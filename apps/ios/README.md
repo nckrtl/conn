@@ -1,8 +1,8 @@
 # Conn iPhone app
 
-`apps/ios` is the native SwiftUI app. It builds only in nick-vm; the VM rules in
-[AGENTS.md](../../AGENTS.md), "Build in nick-vm" (own checkout, own simulator, the GUI lock),
-apply too. Run from the repo root:
+`apps/ios` is the native SwiftUI app. Since 2026-11-26 it builds, tests and signs directly on
+Nick's Mac, not in nick-vm. The rules in [AGENTS.md](../../AGENTS.md), "Build and
+verification" (own checkout, own simulator, build hygiene), apply too. Run from the repo root:
 
 1. `apps/ios/scripts/ios-bindings.sh` builds the host `conn-ffi` library and generates the
    Swift bindings, C header and modulemap into `apps/ios/ConnCore/Generated/`.

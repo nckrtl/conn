@@ -238,6 +238,8 @@ impl ConnApp {
             let _ = this.update(cx, |app, cx| {
                 app.sends.finish(pending);
                 app.sync_pending_sends(cx);
+                let sent = matches!(outcome, SendOutcome::Sent);
+                let annotation_prompt = app.settle_annotation_send(&thread_id, &text, sent, cx);
                 let (message, keep_ids) = match outcome {
                     SendOutcome::Sent => return,
                     SendOutcome::Refused(message) => (message, false),
@@ -245,6 +247,16 @@ impl ConnApp {
                 };
                 eprintln!("send: dispatchCommand failed: {message}");
                 if app.connection_gen != generation {
+                    return;
+                }
+                if annotation_prompt {
+                    // Its annotations show Send again; the generated prompt stays out of the
+                    // thread's composer draft.
+                    if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
+                        app.chat
+                            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+                    }
+                    cx.notify();
                     return;
                 }
                 if keep_ids {

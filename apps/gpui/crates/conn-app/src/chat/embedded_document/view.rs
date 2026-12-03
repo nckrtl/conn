@@ -27,8 +27,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Corners, CursorStyle, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
     KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Task, Window,
-    canvas, div, px,
+    Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Task, TouchPhase,
+    Window, canvas, div, px,
 };
 use serde_json::Value;
 
@@ -106,6 +106,8 @@ pub(crate) struct IsolatedSurface {
     /// Cached CDP hit-tester for the live `BrowserView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
+    /// Sub-pixel trackpad scroll carried between wheel events.
+    wheel: conn_web::WheelAccumulator,
     last_bounds: Rc<Cell<Option<WebRect>>>,
     last_scale: Rc<Cell<f32>>,
     applied_size: Rc<Cell<Option<(i32, i32, u32)>>>,
@@ -222,6 +224,7 @@ impl IsolatedSurface {
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
+            wheel: conn_web::WheelAccumulator::default(),
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -279,6 +282,7 @@ impl IsolatedSurface {
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
+            wheel: conn_web::WheelAccumulator::default(),
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -723,20 +727,39 @@ impl IsolatedSurface {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
-        let (dx, dy) = match event.delta {
+        // A trackpad's fractions carry to the next event instead of rounding away.
+        let (dx, dy, precise) = match event.delta {
             ScrollDelta::Pixels(p) => {
-                (f32::from(p.x).round() as i32, f32::from(p.y).round() as i32)
+                let phase = match event.touch_phase {
+                    TouchPhase::Started => conn_web::WheelPhase::Began,
+                    TouchPhase::Moved => conn_web::WheelPhase::Changed,
+                    TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
+                };
+                let now = std::time::Instant::now();
+                let (dx, dy) = self
+                    .wheel
+                    .accumulate(f32::from(p.x), f32::from(p.y), phase, now);
+                (dx, dy, true)
             }
-            ScrollDelta::Lines(l) => (
-                (l.x * SCROLL_LINE_PX).round() as i32,
-                (l.y * SCROLL_LINE_PX).round() as i32,
-            ),
+            ScrollDelta::Lines(l) => {
+                self.wheel.reset();
+                (
+                    (l.x * SCROLL_LINE_PX).round() as i32,
+                    (l.y * SCROLL_LINE_PX).round() as i32,
+                    false,
+                )
+            }
         };
         if dx == 0 && dy == 0 {
             return;
         }
         if let Some(view) = self.view.borrow().as_ref() {
-            view.send_mouse_wheel(x, y, dx, dy, map_modifiers(event.modifiers, None, false));
+            let modifiers = map_modifiers(event.modifiers, None, false);
+            if precise {
+                view.send_precise_mouse_wheel(x, y, dx, dy, modifiers);
+            } else {
+                view.send_mouse_wheel(x, y, dx, dy, modifiers);
+            }
         }
     }
 

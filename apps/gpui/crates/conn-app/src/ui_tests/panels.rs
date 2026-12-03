@@ -670,6 +670,52 @@ fn render_disabled_primary_secret_card_screenshots() {
     }
 }
 
+#[gpui_kit::test]
+fn right_panel_rounds_its_leading_corner_only_at_the_window_edge(cx: &mut TestAppContext) {
+    use gpui_kit::px;
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_right_panel_tab(conn_state::RightPanelTab::Files, cx)
+        })
+    });
+    for (sidebar, maximized) in [(true, false), (false, false), (false, true), (true, true)] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                if app.layout().sidebar_open != sidebar {
+                    app.toggle_sidebar(cx);
+                }
+                if app.right_panel_state_for_test().0 != maximized {
+                    app.toggle_right_panel_maximized(cx);
+                }
+            })
+        });
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let scale = window.scale_factor();
+            let right_edge = (window.viewport_size().width - px(4.0)).scale(scale);
+            let fill = crate::theme::hsla(app.read(cx).tokens_for_test().shell_card);
+            let card = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.bounds.right() == right_edge
+                        && q.bounds.top() == px(44.0).scale(scale)
+                        && q.background == fill.into()
+                })
+                .expect("the right panel card");
+            let exposed = maximized && !sidebar;
+            assert_eq!(
+                card.corner_radii.top_left,
+                px(if exposed { 24.0 } else { 0.0 }).scale(scale)
+            );
+            assert_eq!(card.bounds.left() == px(4.0).scale(scale), exposed);
+            assert_eq!(card.corner_radii.top_right, px(24.0).scale(scale));
+        })
+        .expect("the window is open");
+    }
+}
+
 /// Each thread keeps its own right panel: tabs, open state, maximize, terminal drawer and
 /// width. They survive switching threads, and a restart through the saved file.
 #[gpui_kit::test]

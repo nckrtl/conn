@@ -31,6 +31,11 @@ impl ChatView {
         self.ready_tiles.get()
     }
 
+    /// Test helper: the annotation strip above the composer, if shown.
+    pub(crate) fn annotation_banner_for_test(&self) -> Option<super::AnnotationBanner> {
+        self.annotation_banner.clone()
+    }
+
     /// The neutral notice above the composer (`set_notice`), as shown on the open thread.
     pub(crate) fn notice_for_test(&self) -> Option<&str> {
         self.visible_notice()

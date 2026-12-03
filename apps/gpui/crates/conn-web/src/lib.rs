@@ -13,19 +13,23 @@ mod cdp;
 #[cfg(any(target_os = "macos", test))]
 mod context_menu;
 mod download;
+mod frame;
 mod load_error;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
 mod popup;
 mod trace;
+mod wheel;
 
 pub use cdp::{
     CdpEventListener, CdpHandle, CdpReply, DialogChangeListener, FileChooserInfo, JsDialogInfo,
 };
+pub use frame::{DEFAULT_FRAME_RATE, MAX_FRAME_RATE, frame_rate_for_refresh_interval};
 pub use load_error::{LoadError, net_error_name};
 pub use popup::NewTabRequest;
 pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace};
+pub use wheel::{WheelAccumulator, WheelPhase};
 
 pub use menu::{
     Answer as MenuAnswer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, MenuEntry,
@@ -797,6 +801,48 @@ impl BrowserView {
         }
     }
 
+    /// Moves the latest BGRA frame out, without a copy, if its generation is strictly greater
+    /// than `last_generation`. Use it for the frame a host is about to draw.
+    ///
+    /// The view keeps no copy: until CEF paints again, [`Self::frame_if_newer`] and
+    /// [`Self::latest_frame`] return `None`, so a host that takes frames serves captures from
+    /// the frame it drew.
+    #[must_use]
+    pub fn take_frame_if_newer(&self, last_generation: u64) -> Option<FrameSnapshot> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.take_frame_if_newer(last_generation)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = last_generation;
+            None
+        }
+    }
+
+    /// Counts changes to the page's title, address, loading and history state and load error.
+    /// The frame callback ([`Self::on_frame`]) also fires for these; a host compares this
+    /// number to tell them from a new frame.
+    #[must_use]
+    pub fn page_state_generation(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.page_state_generation()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    /// Sets the most frames per second CEF paints; see [`frame_rate_for_refresh_interval`].
+    pub fn set_frame_rate(&self, frames_per_second: i32) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_frame_rate(frames_per_second);
+        #[cfg(not(target_os = "macos"))]
+        let _ = frames_per_second;
+    }
+
     /// Returns the cursor style currently requested by the page.
     #[must_use]
     pub fn cursor(&self) -> CursorKind {
@@ -1060,6 +1106,23 @@ impl BrowserView {
         #[cfg(target_os = "macos")]
         self.inner
             .send_mouse_wheel(x, y, delta_x, delta_y, modifiers);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (x, y, delta_x, delta_y, modifiers);
+    }
+
+    /// Forwards precise pixel deltas from a trackpad or Magic Mouse, in logical viewport points.
+    /// Chromium applies them as they come instead of animating each one as a wheel tick.
+    pub fn send_precise_mouse_wheel(
+        &self,
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        modifiers: Modifiers,
+    ) {
+        #[cfg(target_os = "macos")]
+        self.inner
+            .send_precise_mouse_wheel(x, y, delta_x, delta_y, modifiers);
         #[cfg(not(target_os = "macos"))]
         let _ = (x, y, delta_x, delta_y, modifiers);
     }

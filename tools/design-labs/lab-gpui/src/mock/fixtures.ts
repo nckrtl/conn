@@ -13,6 +13,8 @@ export interface Thread {
   mark?: string | undefined;
   group?: string;
   subagents?: Subagent[] | undefined;
+  /** Pinned threads sit above the pinned divider. */
+  pinned?: boolean;
   /** The thread asks you a question; its badge is the amber question circle. */
   question?: boolean;
   /** Set on a subagent thread: the thread that started it. */
@@ -249,6 +251,7 @@ const capturedThreads: Thread[] = referenceSidebar.map(
     group: id === "agent-smoke" ? "General" : project,
     subagents: subagentsByThread[id],
     ...(id === "zed" ? { question: true } : {}),
+    ...(id === "server-cache" || id === "ios-cache" ? { pinned: true } : {}),
   }),
 );
 export const delegationThread = threads.find((t) => t.id === "delegation-smoke")!;

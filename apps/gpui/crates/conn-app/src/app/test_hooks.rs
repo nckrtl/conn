@@ -174,6 +174,60 @@ impl ConnApp {
         self.right_panel.read(cx).browser_target(id, cx)
     }
 
+    /// Test helper: makes `records` the queue of `project_id` on the open thread's environment
+    /// (as an `annotations.subscribe` snapshot would) and syncs the chat.
+    pub(crate) fn set_annotations_for_test(
+        &mut self,
+        project_id: &str,
+        records: Vec<conn_state::AnnotationRecord>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // Follow the open thread's queue, then take the snapshot as its connection would.
+        self.sync_chat(cx);
+        let environment = self.context_environment();
+        self.apply_annotation_snapshot(environment.as_deref(), project_id, records);
+        self.sync_chat(cx);
+        cx.notify();
+    }
+
+    /// Test helper: flips Watch for the open thread, as the Browser popover's switch does.
+    pub(crate) fn toggle_annotation_watch_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.handle_annotation_action(
+            crate::panels::annotations::AnnotationAction::ToggleWatch,
+            cx,
+        );
+    }
+
+    /// Test helper: whether an annotation prompt still waits for the server's answer.
+    #[must_use]
+    pub(crate) fn annotation_sends_pending_for_test(&self) -> bool {
+        !self.annotation_sends.is_empty()
+    }
+
+    /// Test helper: runs an annotation action, as the Browser popover or overlay does.
+    pub(crate) fn annotation_action_for_test(
+        &mut self,
+        action: crate::panels::annotations::AnnotationAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_annotation_action(action, cx);
+    }
+
+    /// Test helper: whether Watch is on for `thread_id`.
+    #[must_use]
+    pub(crate) fn annotation_watching_for_test(&self, thread_id: &str) -> bool {
+        self.annotation_watching_threads.contains(thread_id)
+    }
+
+    /// Test helper: the waiting ids last sent to `thread_id`.
+    #[must_use]
+    pub(crate) fn annotation_last_sent_for_test(&self, thread_id: &str) -> Vec<String> {
+        self.annotation_last_sent
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Test helper: injects a synthetic [`ThreadState`], selects it, and syncs the chat timeline.
     pub(crate) fn set_thread_for_test(
         &mut self,

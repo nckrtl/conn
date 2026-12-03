@@ -89,6 +89,7 @@ mod worktree_setup;
 /// size it decoded at.
 type ThumbKey = (Option<String>, String, thumb_cache::TargetPx);
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -406,6 +407,9 @@ pub(crate) struct ChatView {
     timeline_bounds: Rc<std::cell::Cell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
     /// True while a left-button drag started inside the chat timeline is in progress.
     selection_drag_active: bool,
+    /// Set while the selection auto-scroll dispatches its own pointer move, so that move
+    /// extends the selection without being taken for the user's pointer.
+    synthetic_autoscroll_move: Rc<Cell<bool>>,
     /// Current per-tick vertical scroll delta (px) while drag-selecting near a viewport edge.
     selection_autoscroll_delta: Option<f32>,
     /// Last clamped pointer position inside the visible timeline for selection extension ticks.
@@ -696,6 +700,7 @@ impl ChatView {
             composer_height_applied: 0.0,
             timeline_bounds: Rc::new(std::cell::Cell::new(None)),
             selection_drag_active: false,
+            synthetic_autoscroll_move: Rc::new(Cell::new(false)),
             selection_autoscroll_delta: None,
             selection_autoscroll_pos: None,
             selection_autoscroll_task: None,
@@ -1142,6 +1147,7 @@ impl ChatView {
         }
 
         let window_handle = window.window_handle();
+        let synthetic = Rc::clone(&self.synthetic_autoscroll_move);
         let task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -1169,11 +1175,52 @@ impl ChatView {
                         pressed_button: Some(gpui_kit::MouseButton::Left),
                         modifiers: gpui_kit::Modifiers::default(),
                     });
+                    synthetic.set(true);
                     let _ = window.dispatch_event(input, cx);
+                    synthetic.set(false);
                 });
             }
         });
         self.selection_autoscroll_task = Some(task);
+    }
+
+    /// Follows the pointer while a transcript selection drag is armed, wherever the pointer is
+    /// in the window: over the composer and the other surfaces floating over the timeline, and
+    /// outside the chat. A window-level listener, as the seam drags use (`app/render.rs`).
+    pub(super) fn render_selection_drag_pointer(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        gpui_kit::canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let moves = view.clone();
+                window.on_mouse_event(
+                    move |event: &gpui_kit::MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui_kit::DispatchPhase::Capture || cx.has_active_drag() {
+                            return;
+                        }
+                        let _ = moves.update(cx, |view, cx| {
+                            // The auto-scroll's own move only extends the selection; the speed
+                            // follows the user's pointer.
+                            if view.selection_drag_active && !view.synthetic_autoscroll_move.get() {
+                                view.update_selection_autoscroll(event, window, cx);
+                            }
+                        });
+                    },
+                );
+                let ups = view;
+                window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Capture
+                        || event.button != gpui_kit::MouseButton::Left
+                    {
+                        return;
+                    }
+                    let _ = ups.update(cx, |view, _| view.stop_selection_autoscroll());
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
 
     pub(super) fn stop_selection_autoscroll(&mut self) {

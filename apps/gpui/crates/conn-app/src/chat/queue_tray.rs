@@ -917,8 +917,8 @@ impl ChatView {
             list = list.child(self.render_pending_send_row(index, pending));
         }
 
-        let tray = div()
-            .id("chat-queue-tray")
+        // The tray floats over the timeline; a press on it (a row drag) is its own.
+        let tray = super::selection::owns_presses(div().id("chat-queue-tray"))
             .a11y_group("chat.queue", "Queued messages")
             .relative()
             // Narrower than the composer: a card peeking out from behind it.

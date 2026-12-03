@@ -998,3 +998,47 @@ async fn a_drag_and_the_menu_send_queued_run_reorder_to_the_server_in_that_order
         "the server gets the moves in the order they were made, each naming the run it goes before"
     );
 }
+
+/// A press and drag on a queued row is the tray's: it arms no transcript selection drag, and the
+/// row drag still reorders.
+#[gpui_kit::test]
+fn a_row_drag_in_the_tray_is_not_a_transcript_selection(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
+    let (from, to) = cx
+        .update_window(mounted.window, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find("chat-queue-row-0-q-1").bounds().center(),
+                window.find("chat-queue-row-2-q-3").bounds().center(),
+            )
+        })
+        .expect("mounted window");
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, gpui_kit::MouseButton::Left, cx);
+        window.pointer_move(
+            point(from.x + px(4.0), from.y + px(6.0)),
+            Some(gpui_kit::MouseButton::Left),
+            cx,
+        );
+    })
+    .expect("mounted window");
+    assert!(
+        !mounted
+            .chat
+            .read_with(cx, |chat, _| chat.selection_drag_active_for_test()),
+        "a press on the tray is the tray's"
+    );
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.pointer_move(to, Some(gpui_kit::MouseButton::Left), cx);
+        window.pointer_up(to, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted.take_events(),
+        vec![reorder("run-q-1", Some("run-q-3"))],
+        "the row drag still reorders"
+    );
+}

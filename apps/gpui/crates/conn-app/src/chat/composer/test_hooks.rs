@@ -125,4 +125,34 @@ impl Composer {
             .count();
         (self.attachment_previews.len(), ready)
     }
+
+    /// The textarea's selection, as UTF-8 byte offsets.
+    #[must_use]
+    pub(crate) fn selected_range_for_test(&self, cx: &App) -> std::ops::Range<usize> {
+        self.textarea.read(cx).selected_range()
+    }
+
+    /// Where the textarea laid out its text (scrolled origin) and its visible box, last frame.
+    #[must_use]
+    pub(crate) fn textarea_bounds_for_test(
+        &self,
+        cx: &App,
+    ) -> (
+        Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+        gpui_kit::Bounds<gpui_kit::Pixels>,
+    ) {
+        let input = self.textarea.read(cx);
+        (input.text_bounds(), input.input_bounds())
+    }
+
+    /// Replaces the draft text as a restore does, with the caret at the end.
+    pub(crate) fn set_text_for_test(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.textarea
+            .update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+    }
 }

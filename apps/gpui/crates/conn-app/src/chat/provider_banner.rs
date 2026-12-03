@@ -205,8 +205,8 @@ impl ChatView {
             "Dismiss provider error"
         };
         Some(
-            div()
-                .id("chat-provider-banner")
+            // The banner floats over the timeline; a press on it is its own.
+            super::selection::owns_presses(div().id("chat-provider-banner"))
                 .a11y_group(ax("banner"), banner.title)
                 .flex()
                 .flex_row()

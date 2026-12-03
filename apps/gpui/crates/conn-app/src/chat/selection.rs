@@ -112,6 +112,25 @@ impl SelectionScope {
     }
 }
 
+/// Makes every press on `element` the element's own. A surface that floats over the timeline
+/// (the composer, the request stack, the queue tray, the banners) uses it, so a press on the
+/// surface neither starts a selection of the transcript text behind it nor arms the timeline's
+/// selection drag and its edge auto-scroll.
+///
+/// It marks the press as `gpui-base` text inputs do (`GlobalState::suppress_text_selection`).
+/// The mark lasts for one press; the window's selection layer clears it before each press. The
+/// surface stays hit-testable as before: drops, scrolling and the shell's own press handlers
+/// still reach it and what is behind it.
+pub(crate) fn owns_presses<E: gpui_kit::InteractiveElement>(element: E) -> E {
+    element.on_any_mouse_down(|_, _, cx| gpui_kit::base::GlobalState::suppress_text_selection(cx))
+}
+
+/// Whether a surface or a text input took the current press (see [`owns_presses`]).
+pub(crate) fn press_is_owned(cx: &App) -> bool {
+    cx.try_global::<gpui_kit::base::GlobalState>()
+        .is_some_and(|_| gpui_kit::base::GlobalState::is_text_selection_suppressed(cx))
+}
+
 /// Clears the window's text selection when `event` is a plain Escape and a selection exists.
 /// Returns whether it did, so the key is not used twice.
 pub(crate) fn clear_on_escape(

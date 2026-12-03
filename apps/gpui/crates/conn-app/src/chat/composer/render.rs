@@ -829,9 +829,14 @@ impl Render for Composer {
                     ),
             );
 
-        let mut root = div()
-            .id("chat-composer-root")
-            .a11y(gpui_kit::Role::Form, "composer.root", "Message composer")
+        // The composer floats over the timeline: a press anywhere on it (the prompt, its padding,
+        // the footer, the context strip) is the composer's, never a transcript selection's.
+        let root = super::super::selection::owns_presses(div().id("chat-composer-root").a11y(
+            gpui_kit::Role::Form,
+            "composer.root",
+            "Message composer",
+        ));
+        let mut root = root
             .relative()
             .w_full()
             .on_drop(

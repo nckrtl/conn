@@ -436,7 +436,7 @@ pub(crate) fn work_active(row: &Value) -> bool {
 }
 
 /// `subagentHoldsCompletion`: a subagent at work, or one whose result is still owed.
-fn subagent_holds_completion(row: &Value) -> bool {
+pub(crate) fn subagent_holds_completion(row: &Value) -> bool {
     work_active(row)
         || (row["status"] != "idle"
             && matches!(
@@ -446,7 +446,7 @@ fn subagent_holds_completion(row: &Value) -> bool {
 }
 
 /// `backgroundWorkHoldsCompletion`: unawaited commands and monitors do not hold.
-fn background_holds_completion(task: &Value) -> bool {
+pub(crate) fn background_holds_completion(task: &Value) -> bool {
     task["awaited"] == true || matches!(task["kind"].as_str(), Some("subagent" | "background_task"))
 }
 
@@ -497,15 +497,16 @@ pub(crate) fn finalize_tasks(tx: &mut Tx<'_>, child_id: &str) -> StoreResult<Vec
             .iter()
             .filter(|run| match run["delegatedTaskId"].as_str() {
                 Some(task) => task == id,
-                None => is_original,
+                None => is_original && row["adoptedAt"].is_null(),
             })
             .filter(|run| run["status"] != "rolled_back" && !monitor.contains(&run["id"]))
             .collect();
         let active = owned.iter().any(|run| {
             !TERMINAL.contains(&run["status"].as_str().unwrap_or_default())
-                && !(run["status"] == "queued" && run["queueHeld"] == true)
+                && (row["adoptedAt"].is_string()
+                    || !(run["status"] == "queued" && run["queueHeld"] == true))
         });
-        let result_run = if is_original {
+        let result_run = if is_original && row["adoptedAt"].is_null() {
             owned
                 .iter()
                 .filter(|run| {
@@ -725,6 +726,14 @@ pub(crate) fn record_follow_up(tx: &mut Tx<'_>, m: &FollowUpSource<'_>) -> Store
         return Ok(());
     };
     if original["completedAt"].is_null() {
+        if original["adoptedAt"].is_string() {
+            run["delegatedTaskId"] = json!(original_id);
+            tx.append(
+                Draft::new(m.thread_id, "run.updated", run)
+                    .run(Some(m.run_id))
+                    .command(Some(m.command_id)),
+            )?;
+        }
         return Ok(());
     }
     if m.notification.is_some()
@@ -1441,6 +1450,12 @@ pub(crate) fn cancel_task(tx: &mut Tx<'_>, c: Value) -> Outcome {
     if row["childThreadId"] != child.as_str() {
         return reject(format!("Delegated task {task_id} does not run in {child}."));
     }
+    if !is_current_child(tx, &parent, &child)? {
+        return reject("The task's child is no longer a subagent of this parent.");
+    }
+    if !row["completedAt"].is_null() {
+        return Ok(vec![]);
+    }
     if let Some(refusal) = above_mode_limit(tx, &child, &c["modeLimit"], &mut vec![])? {
         return reject(refusal);
     }
@@ -1481,11 +1496,44 @@ fn above_mode_limit(
     limit: &Value,
     seen: &mut Vec<String>,
 ) -> StoreResult<Option<String>> {
-    use conn_support::modes::{interaction_rank, runtime_rank};
     if !limit.is_object() || seen.iter().any(|id| id == thread_id) {
         return Ok(None);
     }
     seen.push(thread_id.to_owned());
+    if let Some(refusal) = thread_mode_refusal(tx, thread_id, limit)? {
+        return Ok(Some(refusal));
+    }
+    for row in tx.entities(thread_id, "subagents")? {
+        if row["origin"] != "app_owned" {
+            continue;
+        }
+        if let Some(child) = row["childThreadId"].as_str()
+            && is_current_child(tx, thread_id, child)?
+            && let Some(refusal) = above_mode_limit(tx, child, limit, seen)?
+        {
+            return Ok(Some(refusal));
+        }
+    }
+    Ok(None)
+}
+
+fn is_current_child(tx: &Tx<'_>, parent: &str, child: &str) -> StoreResult<bool> {
+    Ok(tx.thread(child)?.is_some_and(|thread| {
+        thread["deletedAt"].is_null()
+            && thread["lineage"]["relationshipToParent"] == "subagent"
+            && thread["lineage"]["parentThreadId"] == parent
+    }))
+}
+
+pub(crate) fn thread_mode_refusal(
+    tx: &Tx<'_>,
+    thread_id: &str,
+    limit: &Value,
+) -> StoreResult<Option<String>> {
+    use conn_support::modes::{interaction_rank, runtime_rank};
+    if !limit.is_object() {
+        return Ok(None);
+    }
     if let Some(thread) = tx.thread(thread_id)?.filter(|t| t["deletedAt"].is_null()) {
         let runtime = thread["runtimeMode"]
             .as_str()
@@ -1504,18 +1552,8 @@ fn above_mode_limit(
         };
         if let Some(code) = code {
             return Ok(Some(format!(
-                "{code}: Thread {thread_id} now runs in {runtime}/{interaction} mode, above this thread's; its user changed it while the task was being cancelled."
+                "{code}: Thread {thread_id} now runs in {runtime}/{interaction} mode, above this thread's; its user changed it before the operation committed."
             )));
-        }
-    }
-    for row in tx.entities(thread_id, "subagents")? {
-        if row["origin"] != "app_owned" {
-            continue;
-        }
-        if let Some(child) = row["childThreadId"].as_str()
-            && let Some(refusal) = above_mode_limit(tx, child, limit, seen)?
-        {
-            return Ok(Some(refusal));
         }
     }
     Ok(None)

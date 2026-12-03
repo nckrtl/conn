@@ -173,11 +173,19 @@ fn thread_arg(args: &Args) -> Result<&str, ToolError> {
 }
 
 /// The engine's refusal of a membership change, as a tool failure.
-fn membership_refusal(message: String) -> ToolError {
-    if message.contains("does not exist") {
-        fail("thread_not_found", message)
-    } else {
-        fail("invalid_request", message)
+fn membership_refusal(error: conn_engine::EngineError<Value>) -> ToolError {
+    let error = match error {
+        conn_engine::EngineError::Internal(message) => return super::internal(message),
+        conn_engine::EngineError::Rejected(error) => error,
+    };
+    let message = error["message"].as_str().unwrap_or_default();
+    match error["code"].as_str() {
+        Some("runtime_mode_escalation_denied") => fail("runtime_mode_escalation_denied", message),
+        Some("interaction_mode_escalation_denied") => {
+            fail("interaction_mode_escalation_denied", message)
+        }
+        _ if message.contains("does not exist") => fail("thread_not_found", message),
+        _ => fail("invalid_request", message),
     }
 }
 
@@ -186,7 +194,14 @@ fn membership_refusal(message: String) -> ToolError {
 /// task its work reports to.
 async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolError> {
     let child = thread_arg(args)?;
-    cx.writes_threads(&[Some(child)]).await?;
+    let before = cx.projection(child).await?;
+    let lineage = &before["thread"]["lineage"];
+    let previous = (lineage["relationshipToParent"] == "subagent")
+        .then(|| lineage["parentThreadId"].as_str())
+        .flatten();
+    let limits = cx
+        .writes_threads(&[Some(child), Some(parent), previous])
+        .await?;
     cx.assert_not_linked("use this environment's links").await?;
     let key = Cx::request_key(args);
     let mut command = json!({
@@ -194,6 +209,9 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
         "commandId": cx.stable_id("command", "subagent-adopt", &key),
         "threadId": child,
         "parentThreadId": parent,
+        "expectedParentThreadId": previous,
+        "callerThreadId": cx.caller_thread_id(),
+        "modeLimit": {"runtimeMode": limits.runtime_mode, "interactionMode": limits.interaction_mode},
     });
     for field in ["title", "task"] {
         if let Some(value) = str_arg(args, field)
@@ -203,16 +221,15 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
             command[field] = json!(value);
         }
     }
-    change_membership(cx, child, command).await?;
-    let thread = cx.projection(child).await?;
-    let lineage = &thread["thread"]["lineage"];
+    let (_, thread) = change_membership(cx, child, command).await?;
+    let lineage = &thread["lineage"];
     if lineage["relationshipToParent"] != "subagent" || lineage["parentThreadId"] != parent {
         return Err(fail(
             "orchestration_error",
             format!("Thread {child} is no longer a subagent of this thread."),
         ));
     }
-    original_task(&thread["thread"])
+    original_task(&thread)
         .map(str::to_owned)
         .ok_or_else(|| fail("orchestration_error", "The subagent has no task."))
 }
@@ -223,7 +240,11 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
 /// retry, a replayed receipt, a no-op) leaves the credential alone. Changes run one at a time,
 /// so the lineage read after the dispatch is the one it wrote, and it completes even if the
 /// caller disconnects.
-async fn change_membership(cx: &Cx<'_>, child: &str, command: Value) -> Result<(), ToolError> {
+async fn change_membership(
+    cx: &Cx<'_>,
+    child: &str,
+    command: Value,
+) -> Result<(Value, Value), ToolError> {
     let service = cx.service.clone();
     let child = child.to_owned();
     tokio::spawn(async move {
@@ -235,24 +256,23 @@ async fn change_membership(cx: &Cx<'_>, child: &str, command: Value) -> Result<(
                 engine
                     .get_thread_projection(thread.as_str().into())
                     .await
-                    .ok()
                     .map(|p| p["thread"].clone())
+                    .map_err(|e| {
+                        conn_engine::EngineError::Internal(format!("Reading membership: {e:?}"))
+                    })
             }
         };
-        let before = lineage(&child).await.map(|t| t["lineage"].clone());
+        let before = lineage(&child).await?;
         engine.subagent_membership(command).await?;
-        let Some(after) = lineage(&child).await else {
-            return Ok(());
-        };
-        if before.as_ref() == Some(&after["lineage"]) {
-            return Ok(());
+        let after = lineage(&child).await?;
+        if before["lineage"] != after["lineage"] {
+            if after["lineage"]["relationshipToParent"] == "subagent" {
+                service.lock_credentials().mark_subagent(&child);
+            } else if !after["delegatedFrom"].is_object() {
+                service.lock_credentials().restore_main(&child);
+            }
         }
-        if after["lineage"]["relationshipToParent"] == "subagent" {
-            service.lock_credentials().mark_subagent(&child);
-        } else if !after["delegatedFrom"].is_object() {
-            service.lock_credentials().restore_main(&child);
-        }
-        Ok::<(), String>(())
+        Ok::<_, conn_engine::EngineError<Value>>((before, after))
     })
     .await
     .map_err(|e| super::internal(e.to_string()))?
@@ -272,7 +292,6 @@ fn original_task(thread: &Value) -> Option<&str> {
 pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.require_thread("detach_subagent")?;
     let child = thread_arg(args)?;
-    cx.writing_caller().await?;
     cx.assert_not_linked("use this environment's links").await?;
     let before = cx.projection(child).await?;
     let lineage = &before["thread"]["lineage"];
@@ -281,11 +300,15 @@ pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         Value::Null
     };
+    let limits = cx.writes_threads(&[Some(child), previous.as_str()]).await?;
     let key = Cx::request_key(args);
     let mut command = json!({
         "type": "thread.subagent.promote",
         "commandId": cx.stable_id("command", "subagent-promote", &key),
         "threadId": child,
+        "expectedParentThreadId": previous,
+        "callerThreadId": cx.caller_thread_id(),
+        "modeLimit": {"runtimeMode": limits.runtime_mode, "interactionMode": limits.interaction_mode},
     });
     if let Some(parent) = str_arg(args, "parentThreadId")
         .map(str::trim)
@@ -293,9 +316,12 @@ pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     {
         command["parentThreadId"] = json!(parent);
     }
-    change_membership(cx, child, command).await?;
-    let after = cx.projection(child).await?;
-    let thread = &after["thread"];
+    let (before, thread) = change_membership(cx, child, command).await?;
+    let previous = if before["lineage"]["relationshipToParent"] == "subagent" {
+        before["lineage"]["parentThreadId"].clone()
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "threadId": child,
         "promoted": thread["lineage"]["relationshipToParent"] != "subagent",
@@ -724,7 +750,9 @@ pub(super) async fn cancel(cx: &Cx<'_>, args: &Args) -> ToolResult {
         return crate::remote_tasks::cancel(cx, &caller.thread_id, &row, args).await;
     }
     let current = read_task(cx, &caller.thread_id, task_id, false, Acknowledge::Never).await?;
-    if TERMINAL.contains(&current["status"].as_str().unwrap_or_default()) {
+    if current["status"] == "idle"
+        || TERMINAL.contains(&current["status"].as_str().unwrap_or_default())
+    {
         return Ok(json!({"taskId": task_id, "status": current["status"]}));
     }
     let child_id = current["childThreadId"]
@@ -837,14 +865,27 @@ async fn assert_stoppable(cx: &Cx<'_>, limit: &Value, thread: &str) -> Result<()
         if projection["thread"]["deletedAt"].is_null() {
             cx.within_limits(&limits, &projection["thread"])?;
         }
-        pending.extend(
-            projection["subagents"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|row| row["origin"] == "app_owned")
-                .filter_map(|row| row["childThreadId"].as_str().map(str::to_owned)),
-        );
+        for row in projection["subagents"].as_array().into_iter().flatten() {
+            if row["origin"] != "app_owned" || row["remoteChild"].is_object() {
+                continue;
+            }
+            if let Some(id) = row["childThreadId"].as_str() {
+                match cx.projection(id).await {
+                    Ok(child)
+                        if child["thread"]["lineage"]["relationshipToParent"] == "subagent"
+                            && child["thread"]["lineage"]["parentThreadId"] == thread =>
+                    {
+                        pending.push(id.to_owned())
+                    }
+                    Ok(_)
+                    | Err(ToolError::Failure {
+                        code: "thread_not_found",
+                        ..
+                    }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         seen.push(thread);
     }
     Ok(())
@@ -917,7 +958,9 @@ async fn read_task(
     if child["thread"]["lineage"]["parentThreadId"] != parent && !detached {
         return Err(not_found());
     }
-    let original = !detached && original_task(&child["thread"]) == Some(task_id);
+    let original = row["adoptedAt"].is_null()
+        && (original_task(&child["thread"]) == Some(task_id)
+            || (detached && child["thread"]["forkedFrom"]["nodeId"] == task_id));
     // A turn that only answers a monitor update is no task's work (`delegatedTaskProgress`).
     let monitor =
         conn_engine::monitor_runs(child["messages"].as_array().map_or(&[], Vec::as_slice));
@@ -925,6 +968,12 @@ async fn read_task(
         .as_array()
         .map(|r| {
             r.iter()
+                .filter(|run| {
+                    !detached
+                        || row["detachedRunOrdinal"]
+                            .as_u64()
+                            .is_none_or(|last| run["ordinal"].as_u64().unwrap_or(0) <= last)
+                })
                 .filter(|run| match run["delegatedTaskId"].as_str() {
                     Some(task) => task == task_id,
                     None => original,
@@ -939,9 +988,11 @@ async fn read_task(
     // The engine publishes the row once the task's work settled (`finalizeAppOwnedSubagent`).
     let published = !row["completedAt"].is_null()
         && TERMINAL.contains(&row["status"].as_str().unwrap_or_default());
-    let active = runs
-        .iter()
-        .any(|run| view::is_live(run) && !(run["status"] == "queued" && run["queueHeld"] == true));
+    let active = runs.iter().any(|run| {
+        view::is_live(run)
+            && (row["adoptedAt"].is_string()
+                || !(run["status"] == "queued" && run["queueHeld"] == true))
+    });
     let ran = runs.iter().any(|run| !view::is_live(run));
     let (status, work_state) = if published {
         (task_status(Some(&row)), "result_available")
@@ -974,8 +1025,9 @@ async fn read_task(
         .as_array()
         .map(|r| r.iter().filter(|r| r["status"] == "pending").collect())
         .unwrap_or_default();
-    let has_question = !terminal && requests.iter().any(|r| r["kind"] == "user_input");
-    let approval = (!terminal)
+    let settled = terminal || status == "idle";
+    let has_question = !settled && requests.iter().any(|r| r["kind"] == "user_input");
+    let approval = (!settled)
         .then(|| requests.iter().find(|r| r["kind"] != "user_input"))
         .flatten()
         .map(|request| {
@@ -988,16 +1040,24 @@ async fn read_task(
                 );
             json!({"requestId": request["id"], "kind": request["kind"], "runId": run_id})
         });
-    let selection = latest.map_or(&child["thread"]["modelSelection"], |r| &r["modelSelection"]);
+    let selection = latest.map_or(
+        if detached {
+            &row["modelSelection"]
+        } else {
+            &child["thread"]["modelSelection"]
+        },
+        |r| &r["modelSelection"],
+    );
     let title = child["thread"]["title"].as_str().unwrap_or_default();
-    let pending_runs = child["runs"].as_array().is_some_and(|all| {
-        all.iter().any(|r| {
-            view::is_live(r)
-                && !(r["status"] == "queued" && r["queueHeld"] == true)
-                && r["ordinal"].as_u64() > first.and_then(|f| f["ordinal"].as_u64())
-        })
-    });
-    let ends_wait = terminal || has_question || approval.is_some();
+    let pending_runs = !detached
+        && child["runs"].as_array().is_some_and(|all| {
+            all.iter().any(|r| {
+                view::is_live(r)
+                    && !(r["status"] == "queued" && r["queueHeld"] == true)
+                    && r["ordinal"].as_u64() > first.and_then(|f| f["ordinal"].as_u64())
+            })
+        });
+    let ends_wait = settled || has_question || approval.is_some();
     let mut result = json!({
         "taskId": task_id,
         "childThreadId": child_id,

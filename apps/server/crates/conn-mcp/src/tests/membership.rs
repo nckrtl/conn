@@ -548,6 +548,322 @@ async fn a_promoted_delegate_runs_its_next_turn_as_a_main_thread() {
     f.service.config.engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn idle_adoption_excludes_old_runs_and_cancel_leaves_followups_running() {
+    let f = fixture("membership-idle-cancel");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = idle(&mut operator, "Worker").await;
+    let task = agent
+        .ok("attach_subagent", json!({"threadId": child}))
+        .await;
+    assert_eq!(task["status"], "idle");
+    assert!(task.get("next").is_none(), "{task}");
+    assert!(task["childRunId"].is_null(), "{task}");
+    assert!(task["latestTerminalRunId"].is_null(), "{task}");
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": child, "message": "hang"}),
+        )
+        .await;
+    until_provider_turn(&f, &child).await;
+    let cancelled = agent
+        .ok("task_cancel", json!({"taskId": task["taskId"]}))
+        .await;
+    assert_eq!(cancelled["status"], "idle");
+    f.service.config.engine.cancel_delegated_task(json!({
+        "commandId": "idle-cancel-write", "parentThreadId": parent, "threadId": child,
+        "taskId": task["taskId"], "modeLimit": {"runtimeMode":"auto","interactionMode":"default"}
+    })).await.unwrap();
+    assert!(
+        projection_of(&f, &child).await["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"] == "running")
+    );
+    agent
+        .ok("detach_subagent", json!({"threadId": child}))
+        .await;
+    let history = agent
+        .ok("task_status", json!({"taskId": task["taskId"]}))
+        .await;
+    assert_eq!(history["status"], "idle");
+    assert!(history.get("next").is_none());
+    assert!(history["latestTerminalRunId"].is_null());
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completed_task_history_survives_moves_and_roots_follow_live_descendants() {
+    let f = fixture("membership-roots-history");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = running(&f, &mut operator, "Child").await;
+    let mut child_agent = Client::open(&f.service, agent_of(&f, &child)).await;
+    let grandchild = child_agent
+        .ok("delegate_task", json!({"task":"hello","mode":"wait"}))
+        .await;
+    let grandchild_id = grandchild["childThreadId"].as_str().unwrap();
+    let task = agent.ok("attach_subagent", json!({"threadId":child})).await;
+    for id in [&child, grandchild_id] {
+        assert_eq!(
+            projection_of(&f, id).await["thread"]["lineage"]["rootThreadId"],
+            parent
+        );
+    }
+    finish(&mut operator, &child).await;
+    let finished = agent
+        .ok("task_status", json!({"taskId":task["taskId"]}))
+        .await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    agent.ok("detach_subagent", json!({"threadId":child})).await;
+    for id in [&child, grandchild_id] {
+        assert_eq!(
+            projection_of(&f, id).await["thread"]["lineage"]["rootThreadId"],
+            child
+        );
+    }
+    let second = running(&f, &mut operator, "Second").await;
+    let mut second_agent = Client::open(&f.service, agent_of(&f, &second)).await;
+    second_agent
+        .ok("attach_subagent", json!({"threadId":child}))
+        .await;
+    let history = agent
+        .ok("task_status", json!({"taskId":task["taskId"]}))
+        .await;
+    assert_eq!(history["summary"], finished["summary"]);
+    assert_eq!(history["status"], "completed");
+    for id in [&child, grandchild_id] {
+        assert_eq!(
+            projection_of(&f, id).await["thread"]["lineage"]["rootThreadId"],
+            second
+        );
+    }
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adopting_a_child_waiting_on_grandchildren_keeps_the_task_open() {
+    let f = fixture("membership-waiting");
+    let (old_parent, mut operator, mut old_agent) = parent_with_agent(&f).await;
+    let first = old_agent.ok("delegate_task", json!({"task":"hang"})).await;
+    let child = first["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, child).await;
+    let mut child_agent = Client::open(&f.service, agent_of(&f, child)).await;
+    let grandchild = child_agent
+        .ok("delegate_task", json!({"task":"hang"}))
+        .await;
+    let grandchild_id = grandchild["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, grandchild_id).await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId":child,"message":"waiting","mode":"steer"}),
+        )
+        .await;
+    operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId":child,"runId":first["childRunId"],"timeoutMs":5000}),
+        )
+        .await;
+    let new_parent = running(&f, &mut operator, "New parent").await;
+    let mut new_agent = Client::open(&f.service, agent_of(&f, &new_parent)).await;
+    let task = new_agent
+        .ok("attach_subagent", json!({"threadId":child}))
+        .await;
+    assert_eq!(task["workState"], "waiting_for_children", "{task}");
+    assert!(row(&f, &new_parent, &task["taskId"]).await["completedAt"].is_null());
+    finish(&mut operator, grandchild_id).await;
+    let settled = operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId":child,"untilDelegatedWorkSettled":true,"timeoutMs":5000}),
+        )
+        .await;
+    assert_eq!(settled["timedOut"], false, "{settled}");
+    let done = row(&f, &new_parent, &task["taskId"]).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(woken_for(&f, &new_parent, &task["taskId"]).await);
+    assert!(!woken_for(&f, &old_parent, &first["taskId"]).await);
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adoption_keeps_held_queue_work_bound_until_resume() {
+    let f = fixture("membership-held-queue");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = running(&f, &mut operator, "Child").await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId":child,"message":"queued work","mode":"queue"}),
+        )
+        .await;
+    dispatch(
+        &f,
+        json!({"type":"thread.stop","commandId":"hold-child","threadId":child}),
+    )
+    .await;
+    operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId":child,"timeoutMs":5000}),
+        )
+        .await;
+    let queued = projection_of(&f, &child).await["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["status"] == "queued" && r["queueHeld"] == true)
+        .unwrap()
+        .clone();
+    let task = agent.ok("attach_subagent", json!({"threadId":child})).await;
+    assert_ne!(task["status"], "idle", "{task}");
+    assert!(
+        task["latestTerminalRunId"].is_null(),
+        "old interrupted run is not adopted: {task}"
+    );
+    assert_eq!(task["childRunId"], queued["id"]);
+    assert!(row(&f, &parent, &task["taskId"]).await["completedAt"].is_null());
+    dispatch(
+        &f,
+        json!({"type":"queue.resume","commandId":"resume-child","threadId":child}),
+    )
+    .await;
+    let settled = operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId":child,"untilDelegatedWorkSettled":true,"timeoutMs":5000}),
+        )
+        .await;
+    assert_eq!(settled["timedOut"], false, "{settled}");
+    let done = row(&f, &parent, &task["taskId"]).await;
+    assert_eq!(done["result"], "echo: queued work", "{done}");
+    assert!(woken_for(&f, &parent, &task["taskId"]).await);
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn membership_checks_child_and_displaced_parent_modes_in_tools_and_transaction() {
+    let f = fixture("membership-mode-limits");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = running(&f, &mut operator, "Child").await;
+    let high = launch_as_swamp(&mut operator, "High", "hang", "full-access", "default").await;
+    until_provider_turn(&f, &high).await;
+    let mut high_agent = Client::open(&f.service, agent_of(&f, &high)).await;
+    high_agent
+        .ok("attach_subagent", json!({"threadId":child}))
+        .await;
+    for (tool, target) in [
+        ("attach_subagent", &child),
+        ("detach_subagent", &child),
+        ("detach_subagent", &high),
+    ] {
+        let (code, message) = agent.failure(tool, json!({"threadId":target})).await;
+        assert_eq!(code, "runtime_mode_escalation_denied", "{tool}: {message}");
+    }
+    for kind in ["adopt", "promote"] {
+        let rejected = f
+            .service
+            .config
+            .engine
+            .subagent_membership(json!({
+                "type":format!("thread.subagent.{kind}"), "commandId":format!("stale-{kind}"),
+                "threadId":child, "parentThreadId": if kind == "adopt" { &parent } else { &high },
+                "modeLimit":{"runtimeMode":"auto","interactionMode":"default"}
+            }))
+            .await;
+        let Err(conn_engine::EngineError::Rejected(error)) = rejected else {
+            panic!("{rejected:?}");
+        };
+        assert_eq!(error["code"], "runtime_mode_escalation_denied", "{error}");
+    }
+    assert_eq!(parent_of(&f, &child).await.as_deref(), Some(high.as_str()));
+    // A changed parent between the tool read and commit fails instead of reporting the wrong parent.
+    let changed = f
+        .service
+        .config
+        .engine
+        .subagent_membership(json!({
+            "type":"thread.subagent.promote","commandId":"stale-parent","threadId":child,
+            "expectedParentThreadId": parent
+        }))
+        .await;
+    assert!(matches!(
+        changed,
+        Err(conn_engine::EngineError::Rejected(_))
+    ));
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_ignores_promoted_descendants_and_rechecks_live_membership() {
+    let f = fixture("membership-cancel-live");
+    let (parent, _operator, mut agent) = parent_with_agent(&f).await;
+    let task = agent.ok("delegate_task", json!({"task":"hang"})).await;
+    let child = task["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, child).await;
+    let mut child_agent = Client::open(&f.service, agent_of(&f, child)).await;
+    let grandchild = child_agent
+        .ok("delegate_task", json!({"task":"hang"}))
+        .await;
+    let grandchild_id = grandchild["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, grandchild_id).await;
+    child_agent
+        .ok("detach_subagent", json!({"threadId":grandchild_id}))
+        .await;
+    dispatch(&f, json!({"type":"thread.runtime-mode.set","commandId":"raise-promoted","threadId":grandchild_id,"runtimeMode":"full-access"})).await;
+    // Both the tool's traversal and the transaction's traversal must skip historical rows.
+    agent
+        .ok("task_cancel", json!({"taskId":task["taskId"]}))
+        .await;
+    assert!(
+        projection_of(&f, grandchild_id).await["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"] == "running")
+    );
+    agent.ok("detach_subagent", json!({"threadId":child})).await;
+    let rejected = f.service.config.engine.cancel_delegated_task(json!({
+        "commandId":"stale-cancel","parentThreadId":parent,"threadId":child,"taskId":task["taskId"],
+        "modeLimit":{"runtimeMode":"auto","interactionMode":"default"}
+    })).await;
+    assert!(matches!(
+        rejected,
+        Err(conn_engine::EngineError::Rejected(_))
+    ));
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn archived_and_provider_native_children_cannot_change_membership() {
+    let f = fixture("membership-ineligible");
+    let (_parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = idle(&mut operator, "Archived").await;
+    dispatch(
+        &f,
+        json!({"type":"thread.archive","commandId":"archive-child","threadId":child}),
+    )
+    .await;
+    for tool in ["attach_subagent", "detach_subagent"] {
+        let (code, message) = agent.failure(tool, json!({"threadId":child})).await;
+        assert_eq!(code, "invalid_request", "{message}");
+        assert!(message.contains("archived"), "{message}");
+    }
+    let child = idle(&mut operator, "Native").await;
+    // Native children are provider projections, not threads made by delegate_task.
+    let db = rusqlite::Connection::open(f.dir.join("engine.sqlite")).unwrap();
+    db.execute("UPDATE threads SET thread = json_set(thread, '$.creationSource', 'provider') WHERE id = ?1", [&child]).unwrap();
+    for tool in ["attach_subagent", "detach_subagent"] {
+        let (code, message) = agent.failure(tool, json!({"threadId":child})).await;
+        assert_eq!(code, "invalid_request", "{message}");
+        assert!(message.contains("Provider-native"), "{message}");
+    }
+    f.service.config.engine.shutdown().await;
+}
+
 /// A delayed retry of an adoption that already took effect replays its receipt and changes
 /// nothing: once the child was promoted since, its live credential keeps main-thread access.
 #[tokio::test(flavor = "current_thread")]
@@ -585,5 +901,157 @@ async fn a_replayed_adoption_after_a_promote_leaves_main_thread_access() {
     assert_eq!(parent_of(&f, &child).await, None);
     let kept = caller();
     assert!(!kept.subagent && kept.device, "{kept:?}");
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adoption_fails_closed_when_the_ancestor_walk_reaches_its_limit() {
+    let f = fixture("membership-depth-limit");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = idle(&mut operator, "Ancestor").await;
+    // An imported ancestry chain deeper than the bounded walk, ending at the proposed child.
+    let mut template = projection_of(&f, &child).await["thread"].clone();
+    let mut db = rusqlite::Connection::open(f.dir.join("engine.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    for i in 0..256 {
+        let id = format!("deep-{i}");
+        template["id"] = json!(id);
+        template["lineage"]["relationshipToParent"] = json!("subagent");
+        template["lineage"]["parentThreadId"] = if i == 255 {
+            json!(child)
+        } else {
+            json!(format!("deep-{}", i + 1))
+        };
+        tx.execute(
+            "INSERT INTO threads (id, project_id, activity_at, thread) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                id,
+                template["projectId"].as_str().unwrap(),
+                "2026-12-03T00:00:00Z",
+                template.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    tx.execute("UPDATE threads SET thread = json_set(thread, '$.lineage.relationshipToParent', 'subagent', '$.lineage.parentThreadId', 'deep-0') WHERE id = ?1", [&parent]).unwrap();
+    tx.commit().unwrap();
+    let (code, message) = agent
+        .failure("attach_subagent", json!({"threadId":child}))
+        .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(message.contains("too deep"), "{message}");
+    assert_eq!(parent_of(&f, &child).await, None);
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_provider_native_task_row_also_prevents_membership_changes() {
+    let f = fixture("membership-native-origin");
+    let (parent, _operator, mut agent) = parent_with_agent(&f).await;
+    let task = agent
+        .ok("delegate_task", json!({"task":"hello","mode":"wait"}))
+        .await;
+    let child = task["childThreadId"].as_str().unwrap();
+    let db = rusqlite::Connection::open(f.dir.join("engine.sqlite")).unwrap();
+    db.execute("UPDATE entities SET body = json_set(body, '$.origin', 'provider_native') WHERE thread_id = ?1 AND kind = 'subagents' AND id = ?2", rusqlite::params![parent, task["taskId"].as_str().unwrap()]).unwrap();
+    for tool in ["attach_subagent", "detach_subagent"] {
+        let (code, message) = agent.failure(tool, json!({"threadId":child})).await;
+        assert_eq!(code, "invalid_request", "{message}");
+        assert!(message.contains("Provider-native"), "{message}");
+    }
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adopting_a_monitor_only_turn_is_idle_and_does_not_owe_a_result() {
+    let f = fixture("membership-monitor-only");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = idle(&mut operator, "Monitored").await;
+    dispatch(&f, monitor_update(&child, "monitor-adopt", "hang")).await;
+    until_provider_turn(&f, &child).await;
+    let task = agent.ok("attach_subagent", json!({"threadId":child})).await;
+    assert_eq!(task["status"], "idle", "{task}");
+    assert!(task["childRunId"].is_null());
+    assert!(task.get("next").is_none());
+    finish(&mut operator, &child).await;
+    assert!(!woken_for(&f, &parent, &task["taskId"]).await);
+    assert_eq!(row(&f, &parent, &task["taskId"]).await["status"], "idle");
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_promoted_delegates_new_main_runs_do_not_change_its_task_history() {
+    let f = fixture("membership-detached-history");
+    let (_parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let task = agent
+        .ok("delegate_task", json!({"task":"original","mode":"wait"}))
+        .await;
+    let child = task["childThreadId"].as_str().unwrap();
+    agent.ok("detach_subagent", json!({"threadId":child})).await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId":child,"message":"hang"}),
+        )
+        .await;
+    until_provider_turn(&f, child).await;
+    let running = agent
+        .ok("task_status", json!({"taskId":task["taskId"]}))
+        .await;
+    assert_eq!(running["hasPendingChildRuns"], false, "{running}");
+    finish(&mut operator, child).await;
+    let history = agent
+        .ok("task_status", json!({"taskId":task["taskId"]}))
+        .await;
+    for key in [
+        "childRunId",
+        "latestTerminalRunId",
+        "latestTerminalStatus",
+        "summary",
+        "model",
+        "options",
+    ] {
+        assert_eq!(history[key], task[key], "{key}: {history}");
+    }
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn forks_and_side_chats_follow_roots_and_participate_in_cycle_and_mode_checks() {
+    let f = fixture("membership-fork-lineage");
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = running(&f, &mut operator, "Source").await;
+    let fork = running(&f, &mut operator, "Fork").await;
+    let side = idle(&mut operator, "Side chat").await;
+    let db = rusqlite::Connection::open(f.dir.join("engine.sqlite")).unwrap();
+    for (id, up, relation) in [(&fork, &child, "fork"), (&side, &fork, "side_chat")] {
+        db.execute("UPDATE threads SET thread = json_set(thread, '$.lineage.parentThreadId', ?2, '$.lineage.relationshipToParent', ?3, '$.lineage.rootThreadId', ?4) WHERE id = ?1", rusqlite::params![id, up, relation, child]).unwrap();
+    }
+    let mut fork_agent = Client::open(&f.service, agent_of(&f, &fork)).await;
+    let (code, message) = fork_agent
+        .failure("attach_subagent", json!({"threadId":child}))
+        .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(message.contains("ancestor"), "{message}");
+    agent.ok("attach_subagent", json!({"threadId":child})).await;
+    for id in [&child, &fork, &side] {
+        assert_eq!(
+            projection_of(&f, id).await["thread"]["lineage"]["rootThreadId"],
+            parent
+        );
+    }
+    agent.ok("detach_subagent", json!({"threadId":child})).await;
+    for id in [&child, &fork, &side] {
+        assert_eq!(
+            projection_of(&f, id).await["thread"]["lineage"]["rootThreadId"],
+            child
+        );
+    }
+    dispatch(&f, json!({"type":"thread.runtime-mode.set","commandId":"raise-fork","threadId":fork,"runtimeMode":"full-access"})).await;
+    let (code, message) = agent
+        .failure("attach_subagent", json!({"threadId":child}))
+        .await;
+    assert_eq!(code, "runtime_mode_escalation_denied", "{message}");
+    assert_eq!(parent_of(&f, &child).await, None);
     f.service.config.engine.shutdown().await;
 }

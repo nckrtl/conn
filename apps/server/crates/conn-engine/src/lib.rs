@@ -771,10 +771,11 @@ pub trait Engine: Send + Sync {
     /// Subagent membership on this server (`thread.subagent.adopt`, `thread.subagent.promote`):
     /// internal commands, so they never go through [`Engine::dispatch`]. `Err` carries the
     /// refusal.
-    fn subagent_membership(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(std::future::ready(Err(
-            "Adopting and promoting subagents is not supported.".into(),
-        )))
+    fn subagent_membership(
+        &self,
+        _command: Value,
+    ) -> BoxFuture<'_, Result<(), EngineError<Value>>> {
+        unsupported("adopting and promoting subagents")
     }
 
     /// `cancelDelegatedTask`: Stop for a task's child thread (`threadId`), recording the task

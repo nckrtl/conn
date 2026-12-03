@@ -30,9 +30,89 @@ fn current_parent(thread: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// A run that still works for its task: live, and not a queued run the user holds.
-fn working(run: &Value) -> bool {
-    commands::is_live(run) && !(run["status"] == "queued" && run["queueHeld"] == true)
+/// Membership changes must validate the current rows in the same transaction as the write.
+fn validate_child(tx: &Tx<'_>, child: &Value) -> Result<(), CommandError> {
+    if !child["deletedAt"].is_null() || !child["archivedAt"].is_null() {
+        return reject("An archived or deleted thread cannot change subagent membership.");
+    }
+    let native_row = if let Some(parent) = current_parent(child) {
+        tx.entities(parent, "subagents")?
+            .iter()
+            .any(|row| row["childThreadId"] == child["id"] && row["origin"] == "provider_native")
+    } else {
+        false
+    };
+    if child["creationSource"] == "provider" || child["origin"] == "provider_native" || native_row {
+        return reject("Provider-native subagents cannot change membership.");
+    }
+    Ok(())
+}
+
+fn check_limits(
+    tx: &Tx<'_>,
+    c: &Value,
+    child: &Value,
+    parent: Option<&str>,
+) -> Result<(), CommandError> {
+    let previous = current_parent(child);
+    if c.get("expectedParentThreadId").is_some() && c["expectedParentThreadId"].as_str() != previous
+    {
+        return reject("The child's parent changed; retry the membership change.");
+    }
+    let caller = c["callerThreadId"]
+        .as_str()
+        .map(|id| tx.thread(id))
+        .transpose()?
+        .flatten();
+    for limit in [Some(&c["modeLimit"]), caller.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for id in [child["id"].as_str(), parent, previous]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(refusal) = families::thread_mode_refusal(tx, id, limit)? {
+                return reject(refusal);
+            }
+        }
+        let mut pending = vec![child["id"].as_str().unwrap_or_default().to_owned()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(refusal) = families::thread_mode_refusal(tx, &id, limit)? {
+                return reject(refusal);
+            }
+            for descendant in tx.threads_where("lineage.parentThreadId", &id)? {
+                if let Some(id) = descendant["id"].as_str() {
+                    pending.push(id.to_owned());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Roots follow current membership, including descendants; historical task rows are ignored.
+fn update_roots(tx: &mut Tx<'_>, child: &str, root: &str) -> Result<(), CommandError> {
+    let mut pending = vec![child.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        for thread in tx.threads_where("lineage.parentThreadId", &id)? {
+            if let Some(child) = thread["id"].as_str() {
+                pending.push(child.to_owned());
+            }
+        }
+        commands::patch_thread(tx, &id, "thread.metadata-updated", true, |thread, _| {
+            thread["lineage"]["rootThreadId"] = json!(root);
+        })?;
+    }
+    Ok(())
 }
 
 /// `thread.subagent.adopt` (internal): `threadId` becomes a subagent of `parentThreadId`. A
@@ -49,9 +129,12 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
     }
     let child = commands::live_thread(tx, &child_id)?;
     let parent = commands::live_thread(tx, &parent_id)?;
-    if !child["deletedAt"].is_null() {
-        return reject(format!("Thread {child_id} was deleted."));
-    }
+    validate_child(tx, &child)?;
+    check_limits(tx, &c, &child, Some(&parent_id))?;
+    let root = parent["lineage"]["rootThreadId"]
+        .as_str()
+        .unwrap_or(&parent_id)
+        .to_owned();
     if !parent["deletedAt"].is_null() || !parent["archivedAt"].is_null() {
         return reject(format!("Thread {parent_id} is archived or deleted."));
     }
@@ -71,19 +154,19 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
     // Adopting an ancestor would make the parent its own descendant.
     let mut seen = vec![parent_id.clone()];
     let mut at = parent;
-    while let Some(up) = current_parent(&at).map(str::to_owned) {
+    while let Some(up) = at["lineage"]["parentThreadId"].as_str().map(str::to_owned) {
         if up == child_id {
             return reject(format!(
                 "Thread {child_id} is an ancestor of {parent_id}; adopting it would make a cycle."
             ));
         }
         if seen.contains(&up) || seen.len() >= MAX_DEPTH {
-            break;
+            return reject("Cannot verify ancestry: the parent chain is cyclic or too deep.");
         }
         seen.push(up.clone());
         match tx.thread(&up)? {
             Some(thread) => at = thread,
-            None => break,
+            None => return reject("Cannot verify ancestry: an ancestor is missing."),
         }
     }
 
@@ -100,7 +183,34 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let task_id = families::task_node_id(&command_id);
     let now = tx.now().to_owned();
     let runs = tx.entities(&child_id, "runs")?;
-    let live: Vec<Value> = runs.iter().filter(|run| working(run)).cloned().collect();
+    let monitor = crate::monitor_runs(&tx.entities(&child_id, "messages")?);
+    // Held runs still belong to this adoption. Finished turns with outstanding child or
+    // background work must also stay wired until that work returns.
+    let subagents = tx.entities(&child_id, "subagents")?;
+    let background: Vec<Value> = tx
+        .entities(&child_id, "providerThreads")?
+        .iter()
+        .flat_map(|thread| {
+            thread["pendingBackgroundTasks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let live: Vec<Value> = runs
+        .iter()
+        .filter(|run| !monitor.contains(&run["id"]))
+        .filter(|run| {
+            commands::is_live(run)
+                || subagents.iter().any(|task| {
+                    task["runId"] == run["id"] && families::subagent_holds_completion(task)
+                })
+                || background.iter().any(|task| {
+                    task["runId"] == run["id"] && families::background_holds_completion(task)
+                })
+        })
+        .cloned()
+        .collect();
     // A task in progress reports the child's current work; an idle child's later runs report
     // as follow-up tasks of this one, as a finished delegated task's do.
     let status = if live.is_empty() {
@@ -154,7 +264,7 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
         "model": model["model"], "modelSelection": model, "status": status,
         "completionWake": "always",
         "completionDelivery": {"state": if idle { "disposed" } else { "pending" }, "observedByRunId": null},
-        "result": null, "startedAt": now,
+        "result": null, "startedAt": now, "adoptedAt": now,
         "completedAt": if idle { json!(now) } else { Value::Null }, "updatedAt": now,
     });
     let run_ref = owner_id.as_ref().and_then(Value::as_str).map(str::to_owned);
@@ -220,6 +330,7 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
             thread["lineage"]["subagentTaskId"] = json!(task_id);
         },
     )?;
+    update_roots(tx, &child_id, &root)?;
     // A question the child already waits on reaches its new parent.
     if !idle {
         effects.extend(families::wake_for_task_questions(tx, &parent_id, &row)?);
@@ -233,6 +344,8 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
 pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let child_id = c["threadId"].as_str().unwrap_or_default().to_owned();
     let child = commands::live_thread(tx, &child_id)?;
+    validate_child(tx, &child)?;
+    check_limits(tx, &c, &child, None)?;
     if child["lineage"]["sideChat"] == true {
         return reject(format!(
             "Thread {child_id} is a side chat; it cannot become a main thread."
@@ -268,6 +381,7 @@ pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
             }
         },
     )?;
+    update_roots(tx, &child_id, &child_id)?;
     Ok(effects)
 }
 
@@ -283,6 +397,12 @@ fn detach(
 ) -> StoreResult<Vec<Effect>> {
     let now = tx.now().to_owned();
     let mut task_ids: Vec<Value> = vec![];
+    let last_run = tx
+        .entities(child_id, "runs")?
+        .iter()
+        .filter_map(|run| run["ordinal"].as_u64())
+        .max()
+        .unwrap_or(0);
     for mut row in tx.entities(parent_id, "subagents")? {
         if row["origin"] != "app_owned"
             || row["childThreadId"] != child_id
@@ -296,9 +416,11 @@ fn detach(
             row["completionDelivery"]["state"].as_str(),
             Some("pending" | "claimed")
         );
-        if !open && !owes_wake {
+        if !open && !owes_wake && row["detachedAt"].is_string() {
             continue;
         }
+        row["detachedAt"] = json!(now);
+        row["detachedRunOrdinal"] = json!(last_run);
         let node_id = row["id"].as_str().unwrap_or_default().to_owned();
         let run = row["runId"].as_str().map(str::to_owned);
         row["completionDelivery"] = json!({
@@ -310,7 +432,6 @@ fn detach(
             row["status"] = json!("interrupted");
             row["result"] = json!(format!("{note} Its work continues there."));
             row["completedAt"] = json!(now);
-            row["detachedAt"] = json!(now);
         }
         let draft = |event_type, payload| {
             Draft::new(parent_id, event_type, payload)

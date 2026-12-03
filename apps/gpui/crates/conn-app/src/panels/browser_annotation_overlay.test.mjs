@@ -244,6 +244,8 @@ const PAGES = {
   #lead[data-long] { transition: height 14s linear; }
   #lead[data-mixed] { animation: conn-test-fade 1s infinite, conn-test-grow 2s linear forwards; }
   #amb-target[data-pulse]::before { content: ""; animation: conn-test-fade 1s infinite; }
+  #lead[data-slow] { animation: conn-test-grow 2s linear forwards; }
+  #lead[data-paused] { animation-play-state: paused; }
   #amb { left: 600px; top: 400px; width: 160px; height: 40px; }
 </style></head><body>
 <x-scroller></x-scroller>
@@ -1831,5 +1833,66 @@ test("scrolls during a transition share one frame, and an end or cancel flushes 
     await pinAt(page, target.px, target.cy, "the pin after the cancelled transition");
     await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the cancel");
     assert.equal((await watched(page)).maxReflows, 1, "at most one pending re-render");
+  }, "/edge"),
+);
+
+test("a paused animation leaves the overlay idle, and the pin follows it again when it resumes", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "paused pin");
+    await sleep(500);
+    const lead = 'document.getElementById("lead")';
+    const followed = async (what) => {
+      const now = await pinOn(page, "#shift-target", target.px);
+      assert.ok(now.box.cy > target.cy + 2 && now.box.cy < target.cy + 58, `${what}: the animation is under way`);
+      assert.ok(now.on, `${what}: the pin is on the element: ${JSON.stringify(now.pins)}`);
+    };
+    // Paused, the element stands still and no frame is requested.
+    const idleWhilePaused = async (what) => {
+      await page.until(async () => (await watched(page)).frames === 0, `${what}: no pending frame`);
+      const before = await page.rect("#shift-target");
+      await sleep(300);
+      const after = await page.rect("#shift-target");
+      near(after.cy, before.cy, `${what}: the element stands still`);
+      assert.equal((await watched(page)).frames, 0, `${what}: still no pending frame`);
+    };
+
+    await page.evaluate(`${lead}.setAttribute("data-slow", "")`);
+    await sleep(300);
+    await followed("running");
+
+    await page.evaluate(`${lead}.setAttribute("data-paused", "")`);
+    await idleWhilePaused("paused by CSS");
+    await page.evaluate(`${lead}.removeAttribute("data-paused")`);
+    await sleep(300);
+    await followed("resumed by CSS");
+
+    await page.evaluate(`${lead}.getAnimations()[0].pause()`);
+    await idleWhilePaused("paused by script");
+    await page.evaluate(`${lead}.getAnimations()[0].play()`);
+    await sleep(450);
+    await followed("resumed by script");
+
+    await pinAt(page, target.px, target.cy + 60, "the pin at the animation's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+  }, "/edge"),
+);
+
+test("a pin hides while its element inherits visibility: hidden", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#amb-target", "visibility pin");
+    await page.evaluate('document.getElementById("amb").style.visibility = "hidden"');
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin to hide with its parent");
+    // A child that sets visibility: visible shows again inside a hidden parent.
+    await page.evaluate('document.getElementById("amb-target").style.visibility = "visible"');
+    await pinAt(page, target.px, target.cy, "the pin of the visible child");
+    await page.evaluate('document.getElementById("amb-target").style.visibility = "collapse"');
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin to hide with visibility: collapse");
+    await page.evaluate('document.getElementById("amb-target").style.visibility = ""; document.getElementById("amb").style.visibility = ""');
+    await pinAt(page, target.px, target.cy, "the pin to come back");
   }, "/edge"),
 );

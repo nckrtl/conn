@@ -28,7 +28,7 @@
   `translate`, `rotate`, `scale`, `perspective`, `filter`, `backdrop-filter`, `contain`, `will-change` or
   `container-type`), which clips it again.
   The viewport clips last. A clipped pin hides, and so does the pin of an element that is in the page
-  but not rendered. A new annotation stores `metadata.connAnchor = { v: 1, selector, fx, fy }`, merged into any
+  but not rendered, or whose own or inherited `visibility` is `hidden` or `collapse`. A new annotation stores `metadata.connAnchor = { v: 1, selector, fx, fy }`, merged into any
   `metadata` the page's hook returns. `selector` is a unique `#id`, `[data-testid]` or `tag:nth-of-type` path;
   selectors of open shadow roots are joined by ` >>> `. `fx` and `fy` are the clicked point within the element's
   box, from 0 to 1. On load the overlay finds the element again by the selector, and finds it again when the page
@@ -41,8 +41,10 @@
   element. While a CSS transition or a finite animation runs outside the overlay, the scheduler asks for the next
   frame, and the end or cancel event flushes once more. An animation counts as infinite only when its own entry in
   the `animation-name` and `animation-iteration-count` lists of its element or pseudo-element says so. An entry
-  lives as long as its own Web Animation runs, so a long transition is followed to the end, and one that finished,
-  paused or left the page is dropped. Each render records the elements it positions, and `connReflowSync`
+  lives as long as its own Web Animation runs or is paused, so a long transition is followed to the end and one that
+  finished or left the page is dropped. While all tracked motion is paused, no frame is requested: a resume through
+  styles is a mutation and schedules a render at once, and paused entries are checked every 250ms for a resume by
+  script (`play()`), which fires no event. Each render records the elements it positions, and `connReflowSync`
   watches exactly those: a cancelled draft or a removed pin is unobserved, and nothing is watched while no
   anchored pin or draft is shown (annotate mode off, for example).
   Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's

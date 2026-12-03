@@ -75,10 +75,21 @@ if [[ "$1" == "-e" ]]; then
     [[ "${STUB_SWAP_FAILS:-0}" != "1" ]] || exit 1
     # Once, just before the rename and after the script's last check: another folder takes the
     # destination's place.
-    if [[ "${STUB_SWAP_RACE:-0}" == "1" && ! -e "$STUB_DEST.raced-away" ]]; then
+    if [[ "${STUB_SWAP_RACE:-0}" != "0" && ! -e "$STUB_DEST.raced-away" ]]; then
       mv "$STUB_DEST" "$STUB_DEST.raced-away"
       mkdir "$STUB_DEST"
       : > "$STUB_DEST/keep"
+    elif [[ "${STUB_SWAP_RACE:-0}" == "2" && ! -e "$STUB_DEST.raced-again" ]]; then
+      # And once more, just before the exchange that puts that folder back.
+      mv "$STUB_DEST" "$STUB_DEST.raced-again"
+      mkdir "$STUB_DEST"
+      : > "$STUB_DEST/keep2"
+    fi
+    # The exchange happens, then the script is told to stop before it has looked at the result.
+    if [[ "${STUB_SWAP_INTERRUPT:-0}" == "1" ]]; then
+      "$REAL_BUN" "$@" || exit 1
+      kill -TERM "$PPID"
+      exit 0
     fi
   fi
   exec "$REAL_BUN" "$@"
@@ -297,6 +308,42 @@ $repo|unset|unset|build --profile dev-daily -p conn-browser-panel-spike -p conn-
   [[ "$(ls -A "$raced")" == "keep" ]] || fail "replaced during install: the folder was not put back: $(ls -A "$raced" 2>&1)"
   [[ -z "$(leftovers "$repo/out")" ]] || fail "replaced during install: staging folder left behind"
   unchanged "replaced during install"
+
+  # A second folder takes the destination just before the first one is put back. The exchange
+  # then displaces that second folder into staging: staging is kept, never deleted.
+  raced="$repo/out/Raced-twice.app"
+  cp -R "$dest" "$raced"
+  if run_daily "$repo" "$raced" STUB_SWAP_RACE=2; then
+    fail "replaced twice: dev-daily.sh succeeded"
+  fi
+  kept="$(leftovers "$repo/out")"
+  if [[ -z "$kept" || ! -f "$kept/Raced-twice.app/keep2" ]]; then
+    fail "replaced twice: the displaced folder was deleted: $(cat "$repo/out.log")"
+  elif ! grep -q "replaced twice during the install; what the last exchange displaced is kept at $kept/Raced-twice.app" "$repo/out.log"; then
+    fail "replaced twice: the message does not name the kept folder: $(cat "$repo/out.log")"
+  fi
+  [[ "$(ls -A "$raced")" == "keep" ]] || fail "replaced twice: the first folder was not put back: $(ls -A "$raced" 2>&1)"
+  [[ -z "$kept" ]] || rm -rf "$kept"
+
+  # The script is interrupted right after the exchange, before it has identified what it
+  # displaced: staging, here holding the previous bundle, is kept.
+  raced="$repo/out/Interrupted.app"
+  cp -R "$dest" "$raced"
+  status=0
+  run_daily "$repo" "$raced" STUB_SWAP_INTERRUPT=1 || status=$?
+  [[ "$status" == "143" ]] || fail "interrupted: exit status $status, not 143: $(cat "$repo/out.log")"
+  kept="$(leftovers "$repo/out")"
+  if [[ -z "$kept" ]]; then
+    fail "interrupted: staging was deleted before its content was identified"
+  else
+    diff -r "$repo/before.app" "$kept/Interrupted.app" > "$repo/diff.log" 2>&1 \
+      || fail "interrupted: the displaced bundle changed: $(cat "$repo/diff.log")"
+    grep -q "stopped during the install; $kept is kept" "$repo/out.log" \
+      || fail "interrupted: the message does not name the kept folder: $(cat "$repo/out.log")"
+    rm -rf "$kept"
+  fi
+  codesign --verify --deep --strict "$raced" 2> /dev/null \
+    || fail "interrupted: the destination is not a complete bundle"
 
   # A relative CARGO_TARGET_DIR means apps/gpui/<dir>, also when the script is called from
   # another folder that holds an older build under the same relative path.

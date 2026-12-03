@@ -26,7 +26,9 @@
 # Everything is built, signed and verified in a staging folder beside the destination, then
 # exchanged with it in one atomic rename. A failed run leaves the installed app as it was. Only
 # the folder that was checked before the build is replaced: if the destination changed during
-# the build, the install stops and what is there stays. A
+# the build, the install stops and what is there stays. Once the exchange has started, a run
+# that stops before it has identified what it displaced keeps its staging folder
+# (`.conn-dev-daily.*` beside the destination) and says so. A
 # running app keeps running the old binary, but its old bundle folder is gone; restart it.
 #
 # Environment:
@@ -193,7 +195,18 @@ fi
 
 # Stage beside the destination: the exchange below needs both on one volume.
 STAGING="$(mktemp -d "$DEST_PARENT/.conn-dev-daily.XXXXXX")"
-trap 'rm -rf "$STAGING"' EXIT
+# Until the exchange below starts, the staging folder holds only what this script built, and any
+# exit removes it. From then on it may hold a folder that was at $DEST, and it is removed only
+# once that folder is proven to be one this script may delete.
+STAGING_IS_OURS=1
+cleanup() {
+  if [[ "$STAGING_IS_OURS" == "1" ]]; then
+    rm -rf "$STAGING"
+  elif [[ -d "$STAGING" ]]; then
+    echo "dev-daily: stopped during the install; $STAGING is kept" >&2
+  fi
+}
+trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
@@ -264,29 +277,47 @@ rename_bundle() {
   ' "$1" "$2" "$3" < /dev/null
 }
 
+# Removes the staging folder when its bundle path holds exactly the folder <identity>, as a
+# real folder. Otherwise it leaves everything and fails.
+remove_staging_holding() {
+  [[ ! -L "$APP" && -d "$APP" && "$(folder_identity "$APP")" == "$1" ]] || return 1
+  rm -rf "$STAGING"
+}
+
 # The build took minutes, and $DEST may have changed since it was checked. Only the folder
 # checked then is ever replaced, and nothing is replaced when nothing was there.
 if [[ -z "$REPLACES" ]]; then
+  # Nothing can be displaced into staging here, so the EXIT cleanup stays on.
   rename_bundle create "$APP" "$DEST" \
     || die "could not install $DEST: something is there that was not before the build; it is unchanged"
+  rm -rf "$STAGING"
 else
   REFUSAL="$(replace_refusal)"
   [[ -z "$REFUSAL" ]] || die "$DEST changed during the build: it $REFUSAL; it is unchanged"
   [[ "$(folder_identity "$DEST")" == "$REPLACES" ]] \
     || die "$DEST was replaced by another folder during the build; it is unchanged"
-  rename_bundle exchange "$APP" "$DEST" || die "could not install $DEST; it is unchanged"
-  # The staged path now holds what was at $DEST. If that is not the folder checked above, it was
-  # replaced in the instant before the exchange: put it back rather than delete it.
-  if [[ "$(folder_identity "$APP")" != "$REPLACES" ]]; then
-    if ! rename_bundle exchange "$APP" "$DEST"; then
-      trap - EXIT
-      die "$DEST was replaced by another folder during the install and could not be put back; it is at $APP"
-    fi
+  STAGED="$(folder_identity "$APP")"
+  [[ -n "$STAGED" ]] || die "could not identify the staged bundle"
+  # The exchange moves whatever is at $DEST into staging. No exit, interrupt included, removes
+  # staging from here on; each branch below removes it only after it has identified its content.
+  STAGING_IS_OURS=0
+  if ! rename_bundle exchange "$APP" "$DEST"; then
+    remove_staging_holding "$STAGED" \
+      || die "could not install $DEST, and $APP is no longer the staged bundle; $STAGING is kept"
+    die "could not install $DEST; it is unchanged"
+  fi
+  # The staged path now holds what was at $DEST. The checked folder is deleted. Anything else was
+  # put at $DEST in the instant before the exchange: it goes back, and staging is removed only
+  # when the staged bundle came back in its place.
+  if ! remove_staging_holding "$REPLACES"; then
+    rename_bundle exchange "$APP" "$DEST" \
+      || die "$DEST was replaced by another folder during the install and could not be put back; it is kept at $APP"
+    remove_staging_holding "$STAGED" \
+      || die "$DEST was replaced twice during the install; what the last exchange displaced is kept at $APP"
     die "$DEST was replaced by another folder during the install; it is unchanged"
   fi
 fi
-# After an exchange the staging folder holds the previous bundle.
-rm -rf "$STAGING"
+STAGING_IS_OURS=1
 trap - EXIT
 
 echo "dev-daily: installed $DEST (${GIT_SHA:-unknown commit})" >&2

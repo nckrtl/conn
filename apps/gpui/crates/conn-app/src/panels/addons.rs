@@ -1937,22 +1937,42 @@ mod tests {
         ]})).unwrap();
         let addons = load_profile_addons(Some(&section), &section.orbit_descriptors());
         assert_eq!(addons.len(), 4);
-        for (id, url, grant) in [
-            ("preview", "https://preview.orbit", true),
-            ("dev", "http://localhost:5173", true),
-            ("both", "https://public.example", false),
-            ("fallback", "http://localhost:5173", true),
+        for (id, default_url, external_url, grant) in [
+            (
+                "preview",
+                "https://preview.orbit",
+                "https://preview.orbit",
+                true,
+            ),
+            (
+                "dev",
+                "http://localhost:5173",
+                "http://localhost:5173",
+                true,
+            ),
+            (
+                "both",
+                "http://localhost:5173",
+                "https://public.example",
+                false,
+            ),
+            (
+                "fallback",
+                "http://localhost:5173",
+                "http://localhost:5173",
+                true,
+            ),
         ] {
             let addon = find_addon(id, &addons).unwrap();
-            assert_eq!(addon.default_url().as_deref(), Some(url));
+            assert_eq!(addon.default_url().as_deref(), Some(default_url));
             let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
-            assert_eq!(config.external_url.as_deref(), Some(url));
+            assert_eq!(config.external_url.as_deref(), Some(external_url));
             assert_eq!(bridge_caps(&config).contains(gateway), grant);
             assert_eq!(
                 config
                     .bridge_config()
                     .allowed_origins
-                    .contains(&origin_of_url(url).unwrap()),
+                    .contains(&origin_of_url(external_url).unwrap()),
                 grant
             );
         }

@@ -709,6 +709,48 @@ pub(super) async fn launch_thread(cx: &Cx<'_>, input: Value) -> ToolResult {
     }
 }
 
+/// `delegate_task_launch`: another environment's `delegate_task` starts its child here, so the
+/// thread keeps `delegatedFrom` and shows under that parent's subagents, never in the main list.
+/// Only a client that may start threads may use it: a peer link, an Orbit held session, or the
+/// session Orbit pairs for another Node (a one-time-token session, which no field tells apart
+/// from a device's). Such a session may already start and organize any thread here; the
+/// marker changes only where clients list this one. `conn_thread_launch` still drops
+/// `delegatedFrom` for those callers that do not name a remote thread.
+pub(super) async fn delegate_launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
+    let Caller::Client(client) = cx.caller else {
+        return Err(fail(
+            "capability_denied",
+            "Only another environment's delegate_task launches a thread this way.",
+        ));
+    };
+    // A read-only client gets the access refusal, never a doubt about this server's version.
+    cx.writing_caller().await?;
+    let from = args
+        .get("delegatedFrom")
+        .and_then(|from| from_json::<OrchestrationV2LinkedSender>(from.clone()).ok())
+        .filter(|from| {
+            !from.environment_id.trim().is_empty()
+                && !from.thread_id.trim().is_empty()
+                && from.environment_id != cx.config().environment_id
+        })
+        .ok_or_else(|| {
+            fail(
+                "invalid_request",
+                "delegatedFrom must name the parent thread in another environment.",
+            )
+        })?;
+    // A link or held session says which thread it calls for; the parent must be that one.
+    if let Some(sender) = &client.sender_thread
+        && (sender.environment_id != from.environment_id || sender.thread_id != from.thread_id)
+    {
+        return Err(fail(
+            "invalid_request",
+            "delegatedFrom must name the calling thread.",
+        ));
+    }
+    launch(cx, args).await
+}
+
 pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let limits = cx.writing_caller().await?;
     let own = cx.caller_projection().await?;
@@ -823,7 +865,8 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     if let Some(origin) = cx.link_origin().await? {
         input["linkOrigin"] = origin;
     }
-    // `call` kept it only for a link's own client or an agent naming its own thread here.
+    // `call` kept it only for a link's own client, an agent naming its own thread here, or
+    // another environment's `delegate_task` ([`delegate_launch`]).
     if let Some(from) = args
         .get("delegatedFrom")
         .filter(|from| from.is_object())

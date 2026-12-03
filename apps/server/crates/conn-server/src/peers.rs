@@ -4610,3 +4610,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "peers_delegate_tests.rs"]
+mod delegate_tests;

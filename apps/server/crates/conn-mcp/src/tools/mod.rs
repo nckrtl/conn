@@ -369,6 +369,7 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
         "conn_thread_read" => threads::read(cx, &args).await,
         "conn_thread_search" => threads::search(cx, &args).await,
         "conn_thread_launch" => threads::launch(cx, &args).await,
+        crate::remote_tasks::DELEGATE_LAUNCH => threads::delegate_launch(cx, &args).await,
         "conn_thread_send" => threads::send(cx, &args).await,
         "conn_thread_wait" => threads::wait(cx, &args).await,
         "conn_thread_interrupt" => threads::interrupt(cx, &args).await,

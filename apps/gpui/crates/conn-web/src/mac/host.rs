@@ -76,9 +76,30 @@ fn prepare_helpers() -> Result<(Layout, (std::path::PathBuf, std::path::PathBuf)
     Ok((layout, helpers))
 }
 
+/// Refuses the first `dlopen("Chromium Embedded Framework")` unless
+/// [`crate::register_early_malloc_zone`] verified `DelegatingDefaultZoneForPartitionAlloc`
+/// at `malloc_zones[0]`.
+fn ensure_early_zone_verified_for_dlopen() -> Result<(), WebError> {
+    if super::loader_support::is_loaded() || super::early_zone::is_verified_at_slot_zero() {
+        return Ok(());
+    }
+    let status = super::early_zone::status();
+    let why = format!(
+        "refusing CEF dlopen: early malloc-zone registration was not verified at malloc_zones[0] (status={status:?})"
+    );
+    tracing::warn!(status = ?status, "{why}");
+    eprintln!("[conn-web] {why}");
+    super::view::trace(&why);
+    Err(WebError::Runtime(why))
+}
+
 /// Maps the CEF framework into the process (`dlopen`). Idempotent and thread-safe, so it can run
 /// on a background thread ahead of [`start`], whose own load then finds the library mapped.
+///
+/// Refuses to perform `dlopen` unless [`crate::register_early_malloc_zone`] verified
+/// `DelegatingDefaultZoneForPartitionAlloc` at `malloc_zones[0]`.
 pub(crate) fn preload_framework() -> Result<(), WebError> {
+    ensure_early_zone_verified_for_dlopen()?;
     let archive = archive::current_archive().ok_or(WebError::Unsupported(
         "CEF is not supported on this platform",
     ))?;
@@ -90,6 +111,7 @@ pub(crate) fn preload_framework() -> Result<(), WebError> {
 }
 
 fn load_framework(layout: &Layout) -> Result<(), WebError> {
+    ensure_early_zone_verified_for_dlopen()?;
     let framework_binary = layout.framework_binary();
     let binary_cstr =
         CString::new(framework_binary.to_string_lossy().into_owned()).map_err(|_| {
@@ -152,12 +174,24 @@ fn log_sigchld(before: Option<libc::sighandler_t>, after: Option<libc::sighandle
     super::view::trace(&line);
 }
 
+fn is_main_thread() -> bool {
+    // SAFETY: `pthread_main_np` is a thread-safe macOS POSIX query returning 1 on the main thread,
+    // 0 on any worker thread, and -1 before thread initialization completes.
+    unsafe { libc::pthread_main_np() == 1 }
+}
+
 /// Starts CEF on the main thread (at most once per process).
 ///
 /// Call [`prepare`] and [`preload_framework`] on a background thread first: this then spends its
 /// main-thread time only on `execute_process`, the settings, and the timer that runs
 /// `cef_initialize`.
 pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
+    if !is_main_thread() {
+        return Err(WebError::Runtime(
+            "WebRuntime::start() must be called on the macOS main thread".into(),
+        ));
+    }
+
     match state() {
         WebRuntimeState::Starting | WebRuntimeState::Running => return Ok(()),
         WebRuntimeState::Failed(why) if INITIALIZE_CALLED.load(Ordering::Acquire) => {
@@ -167,6 +201,8 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         | WebRuntimeState::Downloading { .. }
         | WebRuntimeState::Failed(_) => {}
     }
+
+    ensure_early_zone_verified_for_dlopen()?;
 
     let began = std::time::Instant::now();
     let (layout, (runtime_bundle, helper_exe)) = timed("start: helpers current?", prepare_helpers)?;
@@ -331,5 +367,40 @@ wrap_browser_process_handler! {
             super::view::trace("on_context_initialized: runtime Running");
             set_state(WebRuntimeState::Running);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_off_main_thread_returns_error_without_stranding_state() {
+        let before = state();
+        let handle = std::thread::Builder::new()
+            .name("conn-web-off-main-start-test".into())
+            .spawn(|| start(StartOptions::default()));
+        let Ok(handle) = handle else {
+            panic!("failed to spawn worker thread for main-thread guard test");
+        };
+        let result = handle.join();
+        match result {
+            Ok(Err(WebError::Runtime(message))) => {
+                assert!(
+                    message.contains("main thread"),
+                    "error message should explain the main-thread requirement: {message}"
+                );
+            }
+            other => {
+                panic!(
+                    "expected WebError::Runtime when calling start() off main thread, got {other:?}"
+                );
+            }
+        }
+        assert_eq!(
+            state(),
+            before,
+            "calling start() off the main thread must not mutate runtime state"
+        );
     }
 }

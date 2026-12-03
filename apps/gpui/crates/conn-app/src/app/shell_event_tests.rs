@@ -762,6 +762,145 @@ fn an_event_of_a_replaced_connection_is_dropped_when_its_batch_applies(cx: &mut 
     };
     cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![connected], cx)));
     assert!(cx.read(|cx| app.read(cx).linked_connected_for_test("env-x")));
+
+    // A primary switch drops the whole set while the old pump holds a batch: the new set
+    // connects env-x again, and the old 401 arrives after.
+    let old_owner = cx.read(|cx| app.read(cx).linked_pump_owner_for_test());
+    let old_generation = generation(cx).expect("env-x is held");
+    let stale = || conn_client::environments::EnvironmentEvent {
+        environment_id: "env-x".to_owned(),
+        generation: old_generation,
+        event: ClientEvent::Status(conn_client::ConnectionStatus::Failed(
+            "401 Unauthorized".to_owned(),
+        )),
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connection_gen = app.connection_gen.wrapping_add(1);
+            app.reset_linked_environments();
+            app.connect_linked_for_test("env-x", silent_config(), cx);
+            app.orbit.sessions.record_linked_bearer(
+                "env-x",
+                "http://127.0.0.1:9",
+                "env-x",
+                "switched-token",
+            );
+        });
+    });
+    let switched = generation(cx).expect("env-x is held again");
+    assert_ne!(
+        switched, old_generation,
+        "a new set never reuses a generation"
+    );
+    assert_ne!(
+        cx.read(|cx| app.read(cx).linked_pump_owner_for_test()),
+        old_owner
+    );
+    let goes_on = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_pumped_linked_batch(old_owner, vec![stale()], cx)
+        })
+    });
+    assert!(!goes_on, "the old pump stops without applying its batch");
+    // Even straight to the new set, the old connection's generation is not current.
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![stale()], cx)));
+    assert_eq!(generation(cx), Some(switched), "the new connection stays");
+    assert_eq!(
+        cx.read(|cx| {
+            app.read(cx)
+                .orbit
+                .sessions
+                .bearer_for("env-x")
+                .map(str::to_owned)
+        }),
+        Some("switched-token".to_owned()),
+        "and keeps its bearer"
+    );
+}
+
+/// A server config snapshot that reports `environment_id` for its server.
+fn config_event(environment_id: &str) -> ClientEvent {
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+    ))
+    .expect("the server config fixture is JSON");
+    snapshot["config"]["environment"]["environmentId"] = json!(environment_id);
+    ClientEvent::ServerConfig(Box::new(
+        from_json(snapshot).expect("the server config fixture decodes"),
+    ))
+}
+
+#[gpui_kit::test]
+fn a_config_that_names_a_waiting_tasks_parent_syncs_the_open_parent(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    // The parent lives on `a`. Its task on `c` already waits for an approval and names the
+    // parent's server by the id `a`'s config reports, which has not arrived yet. Meanwhile `b`
+    // (a copied state home) reports that id too, so it names `b` until `a` reports it: two
+    // environments with one id resolve to the first by id.
+    let parent = |cx: &mut TestAppContext| {
+        let mut shell = ShellState::default();
+        shell.apply(snapshot(
+            "p-a",
+            vec![thread_json(
+                "thread-a",
+                "p-a",
+                None,
+                Run::Running,
+                None,
+                now_ms(),
+            )],
+        ));
+        let _ = cx;
+        shell
+    };
+    let mut task = thread_json("thread-task", "p-c", None, Run::Running, None, now_ms());
+    task["activeRunId"] = json!("run-task");
+    task["activityRunStatus"] = json!("running");
+    task["delegatedFrom"] = json!({
+        "environmentId": "a-config", "threadId": "thread-a", "title": "Parent"
+    });
+    task["pendingRuntimeRequest"] = json!({
+        "id": "req-task", "kind": "command",
+        "createdAt": "2026-11-22T15:00:00.000Z", "blocking": true,
+    });
+    let mut tasks = ShellState::default();
+    tasks.apply(snapshot("p-c", vec![task]));
+    let a_shell = parent(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.server_url = Some(PRIMARY.to_owned());
+            app.set_linked_config_for_test("b", crate::ui_tests::server_config_of("a-config"));
+            let mut b_shell = ShellState::default();
+            b_shell.apply(snapshot("p-b", Vec::new()));
+            app.add_linked_shell_for_test("b", "b", b_shell, cx);
+            app.connect_linked_for_test("a", silent_config(), cx);
+            app.add_linked_shell_for_test("a", "a", a_shell, cx);
+            app.add_linked_shell_for_test("c", "c", tasks, cx);
+            app.layout.selected_thread_id = Some("thread-a".to_owned());
+            app.sync_chat(cx);
+        });
+    });
+    let holds =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).child_approvals.holds("thread-task"));
+    assert!(!holds(cx), "the id the task names is `b`'s for now");
+
+    // Only `a`'s config arrives: it names the id, the merge ties the task to the open parent.
+    let generation = cx
+        .read(|cx| app.read(cx).linked_generation_for_test("a"))
+        .expect("a is held");
+    let config = conn_client::environments::EnvironmentEvent {
+        environment_id: "a".to_owned(),
+        generation,
+        event: config_event("a-config"),
+    };
+    let before = batches(cx, &app);
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![config], cx)));
+    assert_eq!(batches(cx, &app).chat_syncs, before.chat_syncs + 1);
+    assert!(
+        holds(cx),
+        "the open parent subscribes to its task's approval"
+    );
 }
 
 /// The title the chat's thread link chips show for `id`.

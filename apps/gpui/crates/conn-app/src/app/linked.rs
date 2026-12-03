@@ -78,7 +78,12 @@ const PENDING_CHILD_TIMEOUT: Duration = Duration::from_secs(90);
 /// arrives after a quiet spell applies at once; a flood waits out the rest of the gap, so all of
 /// it drains into one batch that merges, syncs and redraws once. Under one 30 Hz frame, so a
 /// streaming thread on screen still moves smoothly.
+#[cfg(not(test))]
 const LINKED_BATCH_INTERVAL: Duration = Duration::from_millis(30);
+/// Tests apply every batch at once: their executor's timers wait on a clock only a test moves,
+/// while the gap is measured on the wall clock, so a wait could hold a batch for good.
+#[cfg(test)]
+const LINKED_BATCH_INTERVAL: Duration = Duration::ZERO;
 
 /// The wait before pairing an environment again after its first failed pairing. Each further
 /// failure doubles it, up to [`PAIR_BACKOFF_CAP_MS`]. A manual retry (a subagent click, the
@@ -133,6 +138,16 @@ struct LinkedBatch {
     shows: bool,
     /// A thread came, went or was renamed: thread link chips may read another title.
     titles_changed: bool,
+    /// How many full merges had run when the batch started applying.
+    full_merges_before: u64,
+}
+
+/// What a linked event pump serves: the primary connection and the [`EnvironmentSet`] it was
+/// started for. A batch it holds across its wait applies only while both are still current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkedPumpOwner {
+    connection_gen: u64,
+    set_epoch: u64,
 }
 
 /// A subagent the user opened while its environment was not connected.
@@ -220,6 +235,8 @@ pub(super) struct LinkedEnvironments {
     directory: Option<DirectoryKey>,
     /// How often the thread link directory was scanned, for tests.
     directory_scans: u64,
+    /// Counts the [`EnvironmentSet`]s made, so a pump of a replaced set stops.
+    set_epoch: u64,
 }
 
 /// What the thread link directory was built from, besides the rows' titles: a change to any of
@@ -1375,7 +1392,10 @@ impl ConnApp {
         items: Vec<conn_state::ShellStreamItem>,
         cx: &mut Context<'_, Self>,
     ) {
-        let mut batch = LinkedBatch::default();
+        let mut batch = LinkedBatch {
+            full_merges_before: self.linked.merges.full,
+            ..LinkedBatch::default()
+        };
         for item in items {
             let Some((change, titles_changed)) = self.apply_linked_shell_item(environment_id, item)
             else {
@@ -2515,7 +2535,9 @@ impl ConnApp {
         if self.linked.set.is_none() {
             let (set, events) = EnvironmentSet::new(crate::live::RT.handle());
             self.linked.set = Some(set);
-            self.pump_linked_events(events, cx);
+            self.linked.set_epoch += 1;
+            let owner = self.linked_pump_owner();
+            self.pump_linked_events(events, owner, cx);
         }
         self.linked
             .urls
@@ -2536,9 +2558,40 @@ impl ConnApp {
         self.start_engine(&environment_id, connection, cx);
     }
 
+    /// Which primary connection and which [`EnvironmentSet`] a pump serves now.
+    fn linked_pump_owner(&self) -> LinkedPumpOwner {
+        LinkedPumpOwner {
+            connection_gen: self.connection_gen,
+            set_epoch: self.linked.set_epoch,
+        }
+    }
+
+    /// Test helper: the owner a pump started now would carry.
+    #[cfg(test)]
+    pub(crate) fn linked_pump_owner_for_test(&self) -> LinkedPumpOwner {
+        self.linked_pump_owner()
+    }
+
+    /// Applies a batch a pump of `owner` drained, unless the primary connection switched or the
+    /// set it served was replaced since: then the batch, held across the pump's wait, belongs to
+    /// connections that are gone, and the pump stops. Returns whether the pump goes on.
+    pub(crate) fn apply_pumped_linked_batch(
+        &mut self,
+        owner: LinkedPumpOwner,
+        events: Vec<EnvironmentEvent>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if owner != self.linked_pump_owner() {
+            return false;
+        }
+        self.apply_linked_batch(events, cx);
+        true
+    }
+
     fn pump_linked_events(
         &mut self,
         mut events: tokio::sync::mpsc::Receiver<EnvironmentEvent>,
+        owner: LinkedPumpOwner,
         cx: &mut Context<'_, Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -2557,8 +2610,12 @@ impl ConnApp {
                 while let Ok(more) = events.try_recv() {
                     batch.push(more);
                 }
-                let alive = this.update(cx, |app, cx| app.apply_linked_batch(batch, cx));
-                if alive.is_err() {
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.apply_pumped_linked_batch(owner, batch, cx)
+                    })
+                    .unwrap_or(false);
+                if !alive {
                     break;
                 }
                 last_batch = Some(Instant::now());
@@ -2574,7 +2631,10 @@ impl ConnApp {
         events: Vec<EnvironmentEvent>,
         cx: &mut Context<'_, Self>,
     ) {
-        let mut batch = LinkedBatch::default();
+        let mut batch = LinkedBatch {
+            full_merges_before: self.linked.merges.full,
+            ..LinkedBatch::default()
+        };
         for event in events {
             self.apply_linked_event(event, &mut batch, cx);
         }
@@ -2594,6 +2654,7 @@ impl ConnApp {
             changes,
             shows,
             titles_changed,
+            full_merges_before,
         } = batch;
         self.linked.batches.batches += 1;
         let shells_changed = !changes.is_empty();
@@ -2602,10 +2663,11 @@ impl ConnApp {
             .iter()
             .flat_map(|(_, change)| change.threads_changed.iter().cloned())
             .collect();
-        let full_merges = self.linked.merges.full;
         self.settle_linked_changes(changes, cx);
         self.schedule_linked_shell_save(cx);
-        let remerged = self.linked.merges.full != full_merges;
+        // Counted from before the events applied: a server config naming a new environment id
+        // merges again while it applies, and can move which descendants ask the open thread.
+        let remerged = self.linked.merges.full != full_merges_before;
         if titles_changed || remerged {
             self.invalidate_thread_directory();
         }

@@ -9,6 +9,7 @@
 //! connection (the iPhone app) never needs this module.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -51,9 +52,11 @@ pub struct EnvironmentSet {
     rt: tokio::runtime::Handle,
     tx: mpsc::Sender<EnvironmentEvent>,
     entries: HashMap<String, Entry>,
-    /// The generation the last connection took.
-    generation: u64,
 }
+
+/// The generation the next connection takes, across every [`EnvironmentSet`]: a set that
+/// replaces another never hands out a generation an event of the old one still carries.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl std::fmt::Debug for EnvironmentSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,7 +76,6 @@ impl EnvironmentSet {
                 rt: rt.clone(),
                 tx,
                 entries: HashMap::new(),
-                generation: 0,
             },
             rx,
         )
@@ -83,8 +85,7 @@ impl EnvironmentSet {
     /// set already holds for that environment is closed and replaced (a renewed credential).
     pub fn connect(&mut self, target: EnvironmentTarget) -> Connection {
         self.disconnect(&target.environment_id);
-        self.generation += 1;
-        let generation = self.generation;
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let (connection, events) = Connection::start(target.config, &self.rt);
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
@@ -311,5 +312,13 @@ mod tests {
         assert!(!set.disconnect("mini"));
         assert!(set.connection("mini").is_none());
         assert!(set.contains("nick-vm"));
+
+        // A set that replaces this one never reuses a generation.
+        let (mut next, _events) = EnvironmentSet::new(rt.handle());
+        next.connect(target("mini", "mini"));
+        let third = next.generation("mini").expect("mini is held");
+        assert!(third > second, "generations keep counting across sets");
+        assert!(!next.is_current("mini", first));
+        assert!(!next.is_current("mini", second));
     }
 }

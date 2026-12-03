@@ -607,6 +607,7 @@ async fn navigate_sends_the_normalized_url_and_waits_for_dom_content() {
     let page = FakePage::new(page_script(|method, _| match method {
         "Page.enable" => Ok(json!({})),
         "Page.navigate" => Ok(json!({"frameId": "frame", "loaderId": "loader"})),
+        "Runtime.evaluate" => Ok(json!({"result": {"value": false}})),
         _ => Ok(json!({})),
     }));
     let runner = runner(&page);
@@ -636,6 +637,82 @@ async fn navigate_sends_the_normalized_url_and_waits_for_dom_content() {
         .find(|(method, _)| method == "Page.navigate")
         .expect("navigated");
     assert_eq!(navigate.1["url"], "http://localhost:5173/app");
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_poll_retries_a_redirect_and_reports_a_lost_host() {
+    for operation in [
+        PreviewAutomationOperation::Navigate,
+        PreviewAutomationOperation::Open,
+    ] {
+        let reason = "CEF browser host is unavailable for CDP.";
+        let polls = Mutex::new(
+            [
+                Err("Execution context was destroyed."),
+                Ok(false),
+                Err(reason),
+            ]
+            .into_iter(),
+        );
+        let page = FakePage::new(page_script(move |method, _| match method {
+            "Page.navigate" => Ok(json!({"loaderId": "loader"})),
+            "Runtime.evaluate" => polls
+                .lock()
+                .unwrap()
+                .next()
+                .expect("polled again after losing host")
+                .map(|ready| json!({"result": {"value": ready}}))
+                .map_err(str::to_owned),
+            _ => Ok(json!({})),
+        }));
+        let error = runner(&page)
+            .execute(&request(operation, json!({"url": "http://app.test/"})))
+            .await
+            .expect_err("the host disappeared before DOMContentLoaded");
+        assert_eq!(error.tag, "PreviewAutomationExecutionError");
+        assert_eq!(error.message, reason);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_for_retries_document_changes_and_stops_on_a_failed_send() {
+    let reason = "CEF rejected the DevTools message.";
+    let frames = Mutex::new(
+        [
+            Ok(()),
+            Ok(()),
+            Err("No frame for given id found"),
+            Err(reason),
+        ]
+        .into_iter(),
+    );
+    let page = FakePage::new(move |method, params| {
+        if method == "Page.getFrameTree" {
+            // The first lookup reads secrets before waitFor starts polling.
+            frames
+                .lock()
+                .unwrap()
+                .next()
+                .expect("polled again after rejected send")
+                .map_err(str::to_owned)?;
+        }
+        if params["expression"]
+            .as_str()
+            .is_some_and(|s| s.contains("urlIncludes"))
+        {
+            return Ok(json!({"result": {"value": false}}));
+        }
+        page_script(|_, _| Ok(json!({})))(method, params)
+    });
+    let error = runner(&page)
+        .execute(&request(
+            PreviewAutomationOperation::WaitFor,
+            json!({"text": "Ready"}),
+        ))
+        .await
+        .expect_err("the frame lookup failed");
+    assert_eq!(error.tag, "PreviewAutomationExecutionError");
+    assert_eq!(error.message, reason);
 }
 
 #[tokio::test]

@@ -16,6 +16,22 @@ fn err(error: impl ToString) -> PageError {
     PageError(error.to_string())
 }
 
+const MISSING_FRAME: &str = "The page changed while capturing its snapshot. Take another snapshot.";
+const MISSING_CONTEXT: &str = "The preview page has no execution context.";
+
+/// Chromium can replace the frame or its JavaScript context between polling calls.
+pub(crate) fn is_document_change(message: &str) -> bool {
+    matches!(
+        message.trim_end_matches('.'),
+        "Execution context was destroyed"
+            | "Cannot find context with specified id"
+            | "Cannot find default execution context"
+            | "No frame for given id found"
+            | "Frame with the given id was not found"
+            | "Inspected target navigated or closed"
+    ) || matches!(message, MISSING_FRAME | MISSING_CONTEXT)
+}
+
 /// Runs `body` in the page's utility world, where Playwright's `injected` script lives.
 pub(crate) async fn utility(cdp: &dyn Cdp, body: &str) -> Result<Value, PageError> {
     let tree = cdp
@@ -25,11 +41,7 @@ pub(crate) async fn utility(cdp: &dyn Cdp, body: &str) -> Result<Value, PageErro
     let frame = tree
         .pointer("/frameTree/frame/id")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            PageError(
-                "The page changed while capturing its snapshot. Take another snapshot.".into(),
-            )
-        })?;
+        .ok_or_else(|| PageError(MISSING_FRAME.into()))?;
     let world = cdp
         .send(
             "Page.createIsolatedWorld",
@@ -40,7 +52,7 @@ pub(crate) async fn utility(cdp: &dyn Cdp, body: &str) -> Result<Value, PageErro
     let context = world
         .get("executionContextId")
         .and_then(Value::as_u64)
-        .ok_or_else(|| PageError("The preview page has no execution context.".into()))?;
+        .ok_or_else(|| PageError(MISSING_CONTEXT.into()))?;
     let present = cdp
         .send(
             "Runtime.evaluate",
@@ -873,9 +885,15 @@ pub(crate) async fn wait_for(cdp: &dyn Cdp, input: &Value) -> Result<Value, Page
         loop {
             interval.tick().await;
             match utility(cdp, &script).await {
-                Ok(value) if value == true => return Ok(json!({})),
-                Err(error) if error.0.contains("__conn_stale_ref") => return Err(error),
-                _ => {}
+                Ok(Value::Bool(true)) => return Ok(json!({})),
+                Ok(Value::Bool(false)) => {}
+                Ok(_) => {
+                    return Err(PageError(
+                        "The wait condition did not return a boolean.".into(),
+                    ));
+                }
+                Err(error) if is_document_change(&error.0) => {}
+                Err(error) => return Err(error),
             }
         }
     })

@@ -356,7 +356,8 @@ var connAnchorKey = "connAnchor",
   // Running CSS transitions and finite animations outside the overlay: element -> key -> entry.
   connReflowMotionTypes = ["transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"],
   connReflowMoving = new Map(),
-  connReflowMotionRoots = new Set();
+  connReflowMotionRoots = new Set(),
+  connReflowFonts = null;
 function connAnchorScope(el) {
   for (let node = el; node; node = Ru(node))
     if (node !== connTopHost && connTopMatches(node, connTopSelector) && connTopShown(node)) return node;
@@ -789,6 +790,18 @@ function connReflowMotion(event) {
   }
   connReflow();
 }
+// An image, video or iframe that loads, or a web font that arrives, can move elements without a
+// mutation or a size change of anything watched. `load` does not bubble or leave a shadow root, so
+// it is captured on the document and on each watched shadow root.
+function connReflowLoaded(event) {
+  let host = connHostEl(),
+    target = event.target;
+  if (host && target instanceof Node && (target === host || host.contains(target))) return;
+  connReflow();
+}
+function connReflowFontsLoaded() {
+  connReflow();
+}
 function connReflowMotionIdle() {
   connReflowMoving.clear();
   if (connReflowPausedTimer) window.clearTimeout(connReflowPausedTimer);
@@ -840,10 +853,22 @@ function connReflowSync() {
   }
   let motionRoots = active ? new Set([document, ...layoutRoots]) : new Set();
   for (let root of connReflowMotionRoots)
-    if (!motionRoots.has(root)) for (let type of connReflowMotionTypes) root.removeEventListener(type, connReflowMotion, true);
+    if (!motionRoots.has(root)) {
+      for (let type of connReflowMotionTypes) root.removeEventListener(type, connReflowMotion, true);
+      root.removeEventListener("load", connReflowLoaded, true);
+    }
   for (let root of motionRoots)
-    if (!connReflowMotionRoots.has(root)) for (let type of connReflowMotionTypes) root.addEventListener(type, connReflowMotion, true);
+    if (!connReflowMotionRoots.has(root)) {
+      for (let type of connReflowMotionTypes) root.addEventListener(type, connReflowMotion, true);
+      root.addEventListener("load", connReflowLoaded, true);
+    }
   connReflowMotionRoots = motionRoots;
+  let fonts = active ? document.fonts ?? null : null;
+  if (connReflowFonts !== fonts) {
+    connReflowFonts?.removeEventListener("loadingdone", connReflowFontsLoaded);
+    fonts?.addEventListener("loadingdone", connReflowFontsLoaded);
+    connReflowFonts = fonts;
+  }
   if (!active) connReflowMotionIdle();
 }
 function connReflowStart() {

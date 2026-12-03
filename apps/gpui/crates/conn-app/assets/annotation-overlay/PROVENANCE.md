@@ -36,7 +36,8 @@
   Stored `x` and `y` stay the fallback when there is no anchor or no element.
   One scheduler (`connReflow`) re-renders pins at most once per frame. It runs on captured scrolls of the window
   and of the shadow roots on an anchored element's path, resizes, a `ResizeObserver` on the page and anchored
-  elements, and a `MutationObserver` on the page that ignores the overlay's own host. The observer also watches the
+  elements, a `MutationObserver` on the page that ignores the overlay's own host, and captured `load` events (an
+  image, video or iframe that loads) and `document.fonts` `loadingdone`, which move elements without a mutation. The observer also watches the
   reachable shadow roots on the stored selector path of a pin whose element is missing, so the pin returns with the
   element. While a CSS transition or a finite animation runs outside the overlay, the scheduler asks for the next
   frame, and the end or cancel event flushes once more. An animation counts as infinite only when its own entry in

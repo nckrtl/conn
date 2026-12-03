@@ -266,6 +266,16 @@ const PAGES = {
   });
 </script>
 </body></html>`,
+  // A scroll pane whose image arrives late, above the target.
+  "/media": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #pane { position: absolute; left: 100px; top: 100px; width: 400px; height: 300px; overflow: auto; }
+  #pane img { display: block; }
+  #pane .lead { height: 100px; }
+  #pane .filler { height: 1600px; }
+</style></head><body>
+<div id="pane"><img src="/held.svg" alt=""><div class="lead"></div><button id="in-media" class="target">In media</button><div class="filler"></div></div>
+</body></html>`,
   // A full-screen \`position: fixed\` app shell whose main pane scrolls.
   "/shell": `<!doctype html>
 <html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
@@ -386,6 +396,14 @@ let chrome;
 let cdp;
 let server;
 let origin;
+const held = [];
+const HELD_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="70"><rect width="100" height="70" fill="#ddd"/></svg>';
+function releaseHeld() {
+  for (const response of held.splice(0)) {
+    response.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store" });
+    response.end(HELD_SVG);
+  }
+}
 let profile;
 
 const chromeRuns = () => !!chrome && chrome.exitCode === null && chrome.signalCode === null;
@@ -397,8 +415,14 @@ process.on("exit", () => {
 before(async () => {
   if (skip) return;
   server = createServer((request, response) => {
+    const path = new URL(request.url, "http://localhost").pathname;
+    // An image that arrives only when a test releases it.
+    if (path === "/held.svg") {
+      held.push(response);
+      return;
+    }
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(PAGES[new URL(request.url, "http://localhost").pathname] ?? FIXTURE);
+    response.end(PAGES[path] ?? FIXTURE);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
@@ -451,6 +475,7 @@ after(async () => {
     await exited;
     clearTimeout(force);
   }
+  releaseHeld();
   await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
   if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
@@ -458,7 +483,8 @@ after(async () => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Opens the fixture with the bridge and the overlay loaded, and annotate mode off.
-async function openPage(path = "/") {
+// `untilReady` waits for DOMContentLoaded instead of load, for a page whose images are held.
+async function openPage(path = "/", { untilReady = false } = {}) {
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
   const send = (method, params) => cdp.send(method, params, sessionId);
@@ -509,7 +535,8 @@ async function openPage(path = "/") {
   const navigate = async () => {
     const loaded = new Promise((resolve) => {
       const onLoad = (message) => {
-        if (message.sessionId !== sessionId || message.method !== "Page.loadEventFired") return;
+        const event = untilReady ? "Page.domContentEventFired" : "Page.loadEventFired";
+        if (message.sessionId !== sessionId || message.method !== event) return;
         cdp.listeners.delete(onLoad);
         resolve();
       };
@@ -690,8 +717,8 @@ async function annotate(page, selector, comment, dx = 0) {
   return { target, sent, state: pinned, pin: pinned.pins.find(onTarget) };
 }
 
-async function withPage(run, path) {
-  const page = await openPage(path);
+async function withPage(run, path, options) {
+  const page = await openPage(path, options);
   try {
     await run(page);
     assert.deepEqual(page.errors, [], "no page errors");
@@ -1466,7 +1493,7 @@ const WATCH = `(() => {
   };
   // Pending animation frames, the most of them that re-render pins at once (frames that the
   // overlay's \`connReflow*\` functions request), and the overlay's transition and animation listeners.
-  const frames = new Set(), reflows = new Set(), motion = new Set();
+  const frames = new Set(), reflows = new Set(), motion = new Set(), loads = new Set();
   const reflowCaller = /at connReflow/;
   let maxReflows = 0;
   window.__watchReset = () => (maxReflows = reflows.size);
@@ -1490,16 +1517,19 @@ const WATCH = `(() => {
   const [add2, remove2] = [E.addEventListener, E.removeEventListener];
   E.addEventListener = function (type, listener, options) {
     if (listener && listener.name === "connReflowMotion") motion.add(this);
+    if (listener && /^connReflow(Loaded|FontsLoaded)$/.test(listener.name)) loads.add(this);
     return add2.call(this, type, listener, options);
   };
   E.removeEventListener = function (type, listener, options) {
     if (listener && listener.name === "connReflowMotion") motion.delete(this);
+    if (listener && /^connReflow(Loaded|FontsLoaded)$/.test(listener.name)) loads.delete(this);
     return remove2.call(this, type, listener, options);
   };
   window.__watch = () => ({
     frames: frames.size,
     maxReflows,
     motion: motion.size,
+    loads: loads.size,
     targets: [...ro.values()].flatMap((set) => [...set]).map((el) => el.id || el.className || el.localName),
     observers: ro.size,
     layout: mo.size,
@@ -1895,4 +1925,37 @@ test("a pin hides while its element inherits visibility: hidden", { skip }, () =
     await page.evaluate('document.getElementById("amb-target").style.visibility = ""; document.getElementById("amb").style.visibility = ""');
     await pinAt(page, target.px, target.cy, "the pin to come back");
   }, "/edge"),
+);
+
+test("an image that loads above the element in a scroll pane moves its pin", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-media", "media pin");
+    await sleep(300);
+    near((await page.rect("#in-media")).cy, target.cy, "the image has not arrived yet");
+    const listening = await watched(page);
+    assert.ok(listening.loads >= 2, `load and font listeners while a pin is shown: ${listening.loads}`);
+    const mutated = await page.evaluate(`(() => {
+      window.mutations = 0;
+      new MutationObserver((records) => (window.mutations += records.length)).observe(document.documentElement, {
+        subtree: true, childList: true, attributes: true, characterData: true,
+      });
+      return true;
+    })()`);
+    assert.ok(mutated);
+
+    releaseHeld();
+    const moved = await page.until(async () => {
+      const now = await page.rect("#in-media");
+      return Math.abs(now.cy - (target.cy + 70)) <= 1.5 ? now : null;
+    }, "the image to push the element down");
+    assert.equal(await page.evaluate("window.mutations"), 0, "the image loaded without a DOM mutation");
+    assert.equal(moved.height, target.height, "the element keeps its size");
+    await pinAt(page, target.px, moved.cy, "the pin on the pushed element");
+
+    await page.setMode(false);
+    await page.until(async () => (await watched(page)).loads === 0, "load and font listeners released when annotate mode ends");
+  }, "/media", { untilReady: true }),
 );

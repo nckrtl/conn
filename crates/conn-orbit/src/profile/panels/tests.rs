@@ -89,6 +89,84 @@ fn preview_only_and_dev_only_panels_survive_a_profile_round_trip() {
 }
 
 #[test]
+fn dev_only_panels_keep_their_default_when_switching_and_resetting_previews() {
+    let dev_url = "http://localhost:5173";
+    let preview_url = "https://preview.orbit";
+    for url in [None, Some(Value::Null), Some(json!("")), Some(json!("   "))] {
+        for reset in [None, Some(dev_url.into()), Some("   ".into())] {
+            let mut wire = json!({"schema":2,"items":[{
+                "id":"dev","driver":"orbit",
+                "dev":{"url":dev_url,"command":"bun dev"}
+            }]});
+            if let Some(url) = &url {
+                wire["items"][0]["url"] = url.clone();
+            }
+            let mut section = parse_profile_panels(&wire).unwrap();
+            let initial = section.orbit_descriptors().remove(0);
+            assert_eq!(initial.url, dev_url);
+            assert_eq!(initial.preview_url, None);
+            assert!(!initial.is_preview_active());
+
+            section
+                .edit(
+                    "dev",
+                    &ProfilePanelEdit::PreviewUrl(Some(preview_url.into())),
+                )
+                .unwrap();
+            let active = section.orbit_descriptors().remove(0);
+            // `url` supplies the desktop's defaultUrl even while a preview is active.
+            assert_eq!(active.url, dev_url);
+            assert_eq!(active.preview_url.as_deref(), Some(preview_url));
+            assert_eq!(active.effective_url(), preview_url);
+            assert!(active.is_preview_active());
+
+            section
+                .edit("dev", &ProfilePanelEdit::PreviewUrl(reset))
+                .unwrap();
+            let encoded = profile_panels_to_wire(&section).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(encoded.get()).unwrap(), wire);
+            let decoded = ProfilePanelsSection::from_json(encoded.get()).unwrap();
+            let restored = decoded.orbit_descriptors().remove(0);
+            assert_eq!(restored.url, dev_url);
+            assert_eq!(restored.preview_url, None);
+            assert_eq!(restored.effective_url(), dev_url);
+            assert!(!restored.is_preview_active());
+        }
+    }
+}
+
+#[test]
+fn preview_only_panels_keep_their_route_on_empty_or_invalid_edits() {
+    let wire = r#"{"schema":2,"items":[{"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit"}]}"#;
+    let mut section = ProfilePanelsSection::from_json(wire).unwrap();
+    for reset in [None, Some("".into()), Some("   ".into())] {
+        assert!(matches!(
+            section.edit("preview", &ProfilePanelEdit::PreviewUrl(reset)),
+            Ok(PanelUpdate::Unchanged)
+        ));
+        assert_eq!(profile_panels_to_wire(&section).unwrap().get(), wire);
+    }
+    for invalid_url in ["not a URL", "http://remote.test", "file:///tmp/panel"] {
+        assert!(matches!(
+            section.edit(
+                "preview",
+                &ProfilePanelEdit::PreviewUrl(Some(invalid_url.into()))
+            ),
+            Err(error) if error == invalid("panels item previewUrl")
+        ));
+        assert_eq!(profile_panels_to_wire(&section).unwrap().get(), wire);
+        assert!(matches!(
+            section.items().next(),
+            Some(ProfilePanelRow::Known(_))
+        ));
+        assert_eq!(
+            section.orbit_descriptors()[0].effective_url(),
+            "https://preview.orbit"
+        );
+    }
+}
+
+#[test]
 fn invalid_rows_survive_and_limits_do_not_truncate() {
     let rows = json!([{"id":"legacy","url":"https://default.test"},{"id":"Bad","driver":"builtin"},
         {"id":"no-url","driver":"orbit"},{"driver":"builtin"},{"id":"w","driver":"builtin","order":0.5}]);

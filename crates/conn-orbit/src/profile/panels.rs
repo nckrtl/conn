@@ -70,7 +70,7 @@ impl PanelDriver {
                     .as_ref()
                     .and_then(|dev| dev.get("url"))
                     .and_then(Value::as_str);
-                [preview_url.as_deref(), dev_url]
+                [dev_url, preview_url.as_deref()]
                     .into_iter()
                     .flatten()
                     .map(str::trim)
@@ -295,9 +295,23 @@ impl ProfilePanelsSection {
             return Err(invalid("panels item driver"));
         };
         let (key, mut value) = edit.field(&item.driver)?;
+        if key == "previewUrl" && value == Some(Value::Null) {
+            value = None;
+        }
         if key == "previewUrl"
-            && let PanelDriver::Orbit { url: Some(url), .. } = &item.driver
-            && value.as_ref().and_then(Value::as_str) == Some(url.trim())
+            && let PanelDriver::Orbit { url, dev, .. } = &item.driver
+            && let Some(default_url) = url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .or_else(|| {
+                    dev.as_ref()
+                        .and_then(|dev| dev.get("url"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|url| is_valid_panel_url(url))
+                })
+            && value.as_ref().and_then(Value::as_str) == Some(default_url)
         {
             value = None;
         }
@@ -309,6 +323,15 @@ impl ProfilePanelsSection {
             *preview_url = None;
             if item.driver.configured_url().is_none() {
                 return Ok(PanelUpdate::Unchanged);
+            }
+        }
+        if key == "previewUrl"
+            && let Some(Value::String(next)) = &value
+            && let PanelDriver::Orbit { preview_url, .. } = &mut item.driver
+        {
+            *preview_url = Some(next.clone());
+            if item.driver.configured_url().is_none() {
+                return Err(invalid("panels item previewUrl"));
             }
         }
         replace_field(row, key, value)?;

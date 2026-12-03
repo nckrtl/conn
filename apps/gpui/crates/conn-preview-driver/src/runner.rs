@@ -682,19 +682,21 @@ impl DesktopTabRunner {
             (self.target.title(), self.lock().last_viewport)
         } else {
             let cdp = self.cdp()?;
-            let title = cdp
+            let title_reply = cdp
                 .send(
                     "Runtime.evaluate",
                     json!({"expression": "document.title", "returnByValue": true}),
                 )
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/result/value")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
+                .await;
+            let title = match title_reply {
+                Ok(value) => value
+                    .pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                Err(reason) if page::is_document_change(&reason) => self.target.title(),
+                Err(reason) => return Err(OperationError::execution(reason)),
+            };
             (title, Some(self.viewport().await?))
         };
         let url = self.target.url();
@@ -1028,7 +1030,9 @@ impl DesktopTabRunner {
                 }
             }))
         };
-        let _ = cdp.send("Page.enable", json!({})).await;
+        cdp.send("Page.enable", json!({}))
+            .await
+            .map_err(OperationError::execution)?;
         let result = cdp
             .send("Page.navigate", json!({"url": url}))
             .await
@@ -1050,13 +1054,13 @@ impl DesktopTabRunner {
             loop {
                 let notified = loaded.notified();
                 if flag.load(Ordering::Acquire) {
-                    return;
+                    return Ok(());
                 }
                 tokio::select! {
                     () = notified => {}
                     _ = poll.tick() => {
-                        if document_ready(cdp).await {
-                            return;
+                        if document_ready(cdp).await? {
+                            return Ok(());
                         }
                     }
                 }
@@ -1068,24 +1072,31 @@ impl DesktopTabRunner {
                 format!("page.goto: Timeout {timeout}ms exceeded."),
                 None,
             )
-        })
+        })?
     }
 }
 
 /// Whether the current document's DOMContentLoaded handlers have run. `Page.navigate` answers
 /// once the new document commits, so this reads the new page, never the one it replaced.
-async fn document_ready(cdp: &dyn Cdp) -> bool {
-    cdp.send(
+async fn document_ready(cdp: &dyn Cdp) -> Result<bool, OperationError> {
+    let reply = cdp.send(
         "Runtime.evaluate",
         json!({
             "expression": "(performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd ?? 0) > 0",
             "returnByValue": true,
         }),
     )
-    .await
-    .ok()
-    .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
-    .unwrap_or(false)
+    .await;
+    match reply {
+        Ok(value) => value
+            .pointer("/result/value")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                OperationError::execution("The browser could not read document readiness.")
+            }),
+        Err(reason) if page::is_document_change(&reason) => Ok(false),
+        Err(reason) => Err(OperationError::execution(reason)),
+    }
 }
 
 /// The address a `navigate` loads: its `url`, else a `target` of kind `url`.

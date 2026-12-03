@@ -9,7 +9,7 @@
     reason = "cef-rs `wrap_client!` generates a constructor with one argument per handler"
 )]
 
-use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDialogInfo};
+use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDialogInfo, UiTask};
 use crate::context_menu::{self, ContextCommand, Entry, LinkTarget, MenuParams};
 use crate::load_error::{self, LoadError};
 use crate::menu::{
@@ -44,14 +44,26 @@ pub(crate) type OpenTabSlot = Arc<Mutex<Option<OpenTabCallback>>>;
 pub(crate) type NavigationOriginSlot = Arc<Mutex<Option<String>>>;
 
 /// Ref-counted CEF `Browser` handle marshaled onto `ThreadId::UI` for CDP dispatch.
-#[derive(Clone)]
 struct SendBrowser(Browser);
 
 // SAFETY: CEF's `cef_browser_t` uses atomic reference counting (`AddRef`/`Release`), and every
 // method call on `self.0` is guarded to execute exclusively on `ThreadId::UI` via `post_task`.
 unsafe impl Send for SendBrowser {}
-// SAFETY: `SendBrowser` is only cloned (atomic refcount bump) or invoked on `ThreadId::UI`.
+// SAFETY: The shared handle only accesses the browser on `ThreadId::UI`.
 unsafe impl Sync for SendBrowser {}
+
+impl SendBrowser {
+    fn send_cdp(&self, bytes: &[u8]) -> Result<(), &'static str> {
+        let host = self
+            .0
+            .host()
+            .ok_or("CEF browser host is unavailable for CDP.")?;
+        if host.send_dev_tools_message(Some(bytes)) == 0 {
+            return Err("CEF rejected the DevTools message.");
+        }
+        Ok(())
+    }
+}
 
 /// CEF `JsdialogCallback` wrapper answered exclusively on `ThreadId::UI`.
 struct SendJsDialogCallback(JsdialogCallback);
@@ -77,7 +89,7 @@ struct PendingFileChooser {
 
 wrap_task! {
     struct UiClosureTask {
-        func: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        func: Arc<Mutex<Option<UiTask>>>,
     }
 
     impl Task {
@@ -90,12 +102,13 @@ wrap_task! {
     }
 }
 
-fn run_on_ui_thread(func: impl FnOnce() + Send + 'static) {
+fn run_on_ui_thread(func: UiTask) -> bool {
     if currently_on(ThreadId::UI) == 1 {
         func();
+        true
     } else {
-        let mut task = UiClosureTask::new(Arc::new(Mutex::new(Some(Box::new(func)))));
-        let _ = post_task(ThreadId::UI, Some(&mut task));
+        let mut task = UiClosureTask::new(Arc::new(Mutex::new(Some(func))));
+        post_task(ThreadId::UI, Some(&mut task)) != 0
     }
 }
 
@@ -236,10 +249,10 @@ impl MacPageControl {
             return false;
         };
         let text = prompt_text.map(str::to_owned);
-        run_on_ui_thread(move || {
+        run_on_ui_thread(Box::new(move || {
             let input = text.as_deref().map(CefString::from);
             pending.callback.0.cont(i32::from(accept), input.as_ref());
-        });
+        }));
         self.shared.notify_dialog_change();
         true
     }
@@ -269,7 +282,7 @@ impl MacPageControl {
             return false;
         };
         let owned_paths = paths.to_vec();
-        run_on_ui_thread(move || {
+        run_on_ui_thread(Box::new(move || {
             if owned_paths.is_empty() {
                 pending.callback.0.cancel();
             } else {
@@ -279,7 +292,7 @@ impl MacPageControl {
                 }
                 pending.callback.0.cont(Some(&mut list));
             }
-        });
+        }));
         self.shared.notify_dialog_change();
         true
     }
@@ -407,15 +420,8 @@ impl MacBrowserView {
         let send_browser = SendBrowser(browser.clone());
         let cdp_handle = CdpHandle::new(
             cdp_core.clone(),
-            Arc::new(move |bytes| {
-                let browser = send_browser.clone();
-                run_on_ui_thread(move || {
-                    if let Some(host) = browser.0.host() {
-                        let _ = host.send_dev_tools_message(Some(bytes.as_slice()));
-                    }
-                });
-                Ok(())
-            }),
+            run_on_ui_thread,
+            Arc::new(move |bytes| send_browser.send_cdp(bytes)),
         );
 
         Ok(Self {
@@ -869,7 +875,7 @@ impl MacBrowserView {
             return;
         }
         if let Ok(mut core) = self.cdp_core.lock() {
-            core.fail_all("Browser view closed.");
+            core.close();
         }
         let _ = self.cdp_registration.borrow_mut().take();
         if let Some(pending) = self
@@ -879,7 +885,7 @@ impl MacBrowserView {
             .ok()
             .and_then(|mut slot| slot.take())
         {
-            run_on_ui_thread(move || pending.callback.0.cont(0, None));
+            run_on_ui_thread(Box::new(move || pending.callback.0.cont(0, None)));
         }
         if let Some(pending) = self
             .shared
@@ -888,7 +894,7 @@ impl MacBrowserView {
             .ok()
             .and_then(|mut slot| slot.take())
         {
-            run_on_ui_thread(move || pending.callback.0.cancel());
+            run_on_ui_thread(Box::new(move || pending.callback.0.cancel()));
         }
         if let Ok(mut slot) = self.shared.on_frame.lock() {
             slot.take();
@@ -1152,7 +1158,8 @@ wrap_dev_tools_message_observer! {
 
         fn on_dev_tools_agent_detached(&self, _browser: Option<&mut Browser>) {
             if let Ok(mut core) = self.cdp.lock() {
-                core.fail_all("DevTools agent detached.");
+                // CEF reattaches the agent on the next send to this browser.
+                core.fail_pending("DevTools agent detached.");
             }
         }
     }

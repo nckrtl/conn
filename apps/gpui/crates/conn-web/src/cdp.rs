@@ -31,8 +31,11 @@ pub type CdpEventListener = Arc<dyn Fn(&str, &Value) + Send + Sync + 'static>;
 /// Callback invoked when a JS dialog or file chooser state changes.
 pub type DialogChangeListener = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Sender hook implemented by the platform backend to push raw CDP JSON bytes onto CEF's UI thread.
-pub(crate) type CdpDispatch = Arc<dyn Fn(Vec<u8>) -> Result<(), String> + Send + Sync + 'static>;
+/// Work to run on the browser UI thread.
+pub(crate) type UiTask = Box<dyn FnOnce() + Send>;
+
+/// Sends a CDP message from the UI thread.
+pub(crate) type CdpDispatch = Arc<dyn Fn(&[u8]) -> Result<(), &'static str> + Send + Sync>;
 
 /// Shared state tracking pending CDP replies and event listeners for one [`crate::BrowserView`].
 pub(crate) struct CdpCore {
@@ -91,11 +94,15 @@ impl CdpCore {
     }
 
     /// Fails all pending CDP calls (called on detach or view close).
-    pub(crate) fn fail_all(&mut self, reason: &str) {
-        self.closed = true;
+    pub(crate) fn fail_pending(&mut self, reason: &str) {
         for (_, reply) in self.pending.drain() {
             reply(Err(reason.to_owned()));
         }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.closed = true;
+        self.fail_pending("Browser view closed.");
     }
 }
 
@@ -106,6 +113,7 @@ impl CdpCore {
 #[derive(Clone)]
 pub struct CdpHandle {
     core: Arc<Mutex<CdpCore>>,
+    run_on_ui: fn(UiTask) -> bool,
     dispatch: CdpDispatch,
 }
 
@@ -116,8 +124,16 @@ impl fmt::Debug for CdpHandle {
 }
 
 impl CdpHandle {
-    pub(crate) fn new(core: Arc<Mutex<CdpCore>>, dispatch: CdpDispatch) -> Self {
-        Self { core, dispatch }
+    pub(crate) fn new(
+        core: Arc<Mutex<CdpCore>>,
+        run_on_ui: fn(UiTask) -> bool,
+        dispatch: CdpDispatch,
+    ) -> Self {
+        Self {
+            core,
+            run_on_ui,
+            dispatch,
+        }
     }
 
     /// Sends one CDP command (`method`, `params`) and delivers its result to `reply`.
@@ -144,19 +160,38 @@ impl CdpHandle {
         let bytes = match serde_json::to_vec(&payload) {
             Ok(b) => b,
             Err(err) => {
-                if let Ok(mut core) = self.core.lock()
-                    && let Some(cb) = core.pending.remove(&id)
-                {
-                    cb(Err(format!("Failed to encode CDP message: {err}")));
-                }
+                self.fail_request(id, format!("Failed to encode CDP message: {err}"));
                 return;
             }
         };
-        if let Err(err) = (self.dispatch)(bytes)
-            && let Ok(mut core) = self.core.lock()
-            && let Some(cb) = core.pending.remove(&id)
-        {
-            cb(Err(err));
+        let handle = self.clone();
+        let accepted = (self.run_on_ui)(Box::new(move || {
+            // A detach or close may have failed this request while its UI task was queued.
+            if handle
+                .core
+                .lock()
+                .is_ok_and(|core| core.pending.contains_key(&id))
+                && let Err(reason) = (handle.dispatch)(&bytes)
+            {
+                handle.fail_request(id, reason.to_owned());
+            }
+        }));
+        if !accepted {
+            self.fail_request(
+                id,
+                "CEF could not post the CDP task to the UI thread.".to_owned(),
+            );
+        }
+    }
+
+    fn fail_request(&self, id: i32, reason: String) {
+        let reply = self
+            .core
+            .lock()
+            .ok()
+            .and_then(|mut core| core.pending.remove(&id));
+        if let Some(reply) = reply {
+            reply(Err(reason));
         }
     }
 
@@ -185,6 +220,128 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn run_now(task: UiTask) -> bool {
+        task();
+        true
+    }
+
+    fn send(handle: &CdpHandle) -> std::sync::mpsc::Receiver<Result<Value, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        handle.send(
+            "Page.getLayoutMetrics",
+            serde_json::json!({}),
+            Box::new(move |result| {
+                tx.send(result).expect("receiver");
+            }),
+        );
+        rx
+    }
+
+    #[test]
+    fn rejected_ui_task_completes_the_request_without_sending() {
+        let core = Arc::new(Mutex::new(CdpCore::default()));
+        let handle = CdpHandle::new(
+            core.clone(),
+            |_| false,
+            Arc::new(|_| panic!("task was rejected")),
+        );
+        let reply = send(&handle);
+        assert!(core.lock().expect("lock").pending.is_empty());
+        assert_eq!(
+            reply.try_recv().expect("immediate reply"),
+            Err("CEF could not post the CDP task to the UI thread.".into())
+        );
+    }
+
+    #[test]
+    fn send_failure_completes_only_the_failed_request() {
+        for reason in [
+            "CEF browser host is unavailable for CDP.",
+            "CEF rejected the DevTools message.",
+        ] {
+            let core = Arc::new(Mutex::new(CdpCore::default()));
+            let calls = AtomicUsize::new(0);
+            let handle = CdpHandle::new(
+                core.clone(),
+                run_now,
+                Arc::new(move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        Err(reason)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
+            let first = send(&handle);
+            assert_eq!(
+                send(&handle).try_recv().expect("immediate reply"),
+                Err(reason.into())
+            );
+            let third = send(&handle);
+            let mut core = core.lock().expect("lock");
+            assert!(!core.pending.contains_key(&2));
+            core.on_message(br#"{"id":1,"result":"first"}"#);
+            core.on_message(br#"{"id":3,"result":"third"}"#);
+            assert_eq!(
+                first.try_recv().expect("first reply"),
+                Ok(Value::from("first"))
+            );
+            assert_eq!(
+                third.try_recv().expect("next reply"),
+                Ok(Value::from("third"))
+            );
+        }
+    }
+
+    #[test]
+    fn detach_fails_queued_calls_and_allows_the_next_send_until_close() {
+        thread_local! {
+            static QUEUED: std::cell::Cell<Option<UiTask>> = const { std::cell::Cell::new(None) };
+        }
+        let core = Arc::new(Mutex::new(CdpCore::default()));
+        let handle = CdpHandle::new(
+            core.clone(),
+            |task| {
+                QUEUED.set(Some(task));
+                true
+            },
+            Arc::new(|bytes| {
+                let message: Value = serde_json::from_slice(bytes).expect("CDP message");
+                assert_eq!(
+                    message["id"], 2,
+                    "only the request after detach should reach CEF"
+                );
+                Ok(())
+            }),
+        );
+        let interrupted = send(&handle);
+        core.lock()
+            .expect("lock")
+            .fail_pending("DevTools agent detached.");
+        assert_eq!(
+            interrupted.try_recv().expect("detach reply"),
+            Err("DevTools agent detached.".into())
+        );
+        QUEUED.take().expect("queued before detach")();
+
+        let next = send(&handle);
+        QUEUED.take().expect("queued after detach")();
+        core.lock()
+            .expect("lock")
+            .on_message(br#"{"id":2,"result":"ok"}"#);
+        assert_eq!(
+            next.try_recv().expect("reply after detach"),
+            Ok(Value::from("ok"))
+        );
+
+        core.lock().expect("lock").close();
+        assert_eq!(
+            send(&handle).try_recv().expect("close reply"),
+            Err("Browser view is closed.".into())
+        );
+        assert!(QUEUED.take().is_none());
+    }
+
     #[test]
     fn cdp_core_routes_results_errors_and_events() {
         let core = Arc::new(Mutex::new(CdpCore::default()));
@@ -192,8 +349,9 @@ mod tests {
         let sent_clone = sent.clone();
         let handle = CdpHandle::new(
             core.clone(),
+            run_now,
             Arc::new(move |bytes| {
-                sent_clone.lock().expect("lock").push(bytes);
+                sent_clone.lock().expect("lock").push(bytes.to_vec());
                 Ok(())
             }),
         );

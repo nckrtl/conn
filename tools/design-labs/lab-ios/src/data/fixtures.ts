@@ -126,6 +126,8 @@ const TLS_RENEWAL_TASK: TaskCardData = {
   dot: "waiting",
 };
 
+export const IDLE_THREADS_AGENT_KEY = "list-idle-threads";
+
 export const FEED_THREAD: LabThread = {
   key: "stalled-threads",
   title: "Map Stalled Orbit Threads and PRs",
@@ -502,7 +504,7 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     diff: { added: 17, removed: 0 },
     subagents: [
       { key: "stalled-scan", title: "Scan open PRs for stalled checks", provider: "codex", state: "working" },
-      { key: "stalled-threads", title: "List threads idle for a day", provider: "claudeAgent", state: "waiting" },
+      { key: IDLE_THREADS_AGENT_KEY, title: "List threads idle for a day", provider: "claudeAgent", state: "waiting" },
     ],
   },
   {

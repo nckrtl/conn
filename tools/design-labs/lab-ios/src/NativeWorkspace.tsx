@@ -15,6 +15,7 @@ import {
   APPROVAL_THREAD,
   TASKS,
   FEED_THREAD,
+  IDLE_THREADS_AGENT_KEY,
   LIST_THREADS,
   QUESTION_SCENARIOS,
   WORKING_THREADS,
@@ -53,7 +54,11 @@ export function usePhoneFixtures() {
             Array.isArray(t.entries),
         )
       )
-        return saved;
+        return saved.map((thread: LabThread) =>
+          thread.key === FEED_THREAD.key && thread.parentTitle
+            ? { ...thread, key: IDLE_THREADS_AGENT_KEY }
+            : thread,
+        );
     } catch {
       /* Use the bundled fixtures if the local preview cache is unavailable. */
     }

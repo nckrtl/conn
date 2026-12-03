@@ -2770,6 +2770,40 @@ impl ConnApp {
         wanted.len() != open.len() || wanted.iter().any(|id| !open.contains(id.as_str()))
     }
 
+    /// Whether `environment`'s provider catalog feeds the open chat: it is the open thread's
+    /// environment, or one a subagent card of the open thread reads its child's driver from,
+    /// by the rules [`Self::subagent_children`] applies.
+    fn environment_feeds_open_chat(&self, environment: &str) -> bool {
+        if self.context_environment().as_deref() == Some(environment) {
+            return true;
+        }
+        let Some(selected) = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .filter(|_| self.draft.is_none())
+        else {
+            return false;
+        };
+        let Some(thread) = self.thread(selected) else {
+            return false;
+        };
+        let primary = self.primary_environment_id();
+        let parent_environment = self.linked_environment_of_thread(selected);
+        let feeds = std::cell::Cell::new(false);
+        crate::chat::subagent_children(thread, |_, remote_environment| {
+            let wanted = match remote_environment {
+                Some(remote) => (remote != primary).then_some(remote),
+                None => parent_environment,
+            };
+            if wanted == Some(environment) {
+                feeds.set(true);
+            }
+            None
+        });
+        feeds.get()
+    }
+
     /// Marks the thread link directory stale: a thread came, went, took another title or moved
     /// to another environment.
     pub(super) fn invalidate_thread_directory(&mut self) {
@@ -3051,6 +3085,11 @@ impl ConnApp {
                     && self.context_environment().as_deref() == Some(environment_id.as_str())
                 {
                     self.push_server_config(cx);
+                }
+                // The open chat's subagent cards read their drivers from the catalog of each
+                // child's environment, cached at the last chat sync: a change there syncs it.
+                if change.any() && self.environment_feeds_open_chat(&environment_id) {
+                    batch.shows = true;
                 }
                 // Settings shows the machine and the catalog; an unchanged config draws nothing.
                 if change.any() || machine_changed {

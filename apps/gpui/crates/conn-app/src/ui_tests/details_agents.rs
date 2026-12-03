@@ -435,6 +435,18 @@ fn config_listing(
     driver: &str,
     slug: &str,
 ) -> std::sync::Arc<conn_state::providers::ServerConfigState> {
+    let mut state = conn_state::providers::ServerConfigState::new();
+    state.apply(config_listing_event(environment, instance, driver, slug));
+    std::sync::Arc::new(state)
+}
+
+/// The server config snapshot [`config_listing`] applies.
+fn config_listing_event(
+    environment: &str,
+    instance: &str,
+    driver: &str,
+    slug: &str,
+) -> conn_contract::ServerConfigStreamEvent {
     let mut snapshot: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
     ))
@@ -446,11 +458,72 @@ fn config_listing(
         "checkedAt": "2026-11-27T00:00:00Z",
         "models": [{ "slug": slug, "name": slug, "isCustom": false }],
     }]);
-    let event: conn_contract::ServerConfigStreamEvent =
-        conn_contract::from_json(snapshot).expect("the server config fixture decodes");
-    let mut state = conn_state::providers::ServerConfigState::new();
-    state.apply(event);
-    std::sync::Arc::new(state)
+    conn_contract::from_json(snapshot).expect("the server config fixture decodes")
+}
+
+#[gpui_kit::test]
+fn a_remote_childs_catalog_update_alone_refreshes_its_card_in_the_open_parent(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell(false), cx);
+            // The child runs on `mini`, which has not listed its providers yet.
+            app.connect_linked_for_test(
+                "mini",
+                conn_client::ServerConfig {
+                    http_base_url: url::Url::parse("http://127.0.0.1:9").expect("a url"),
+                    credential: conn_client::Credential::Bearer("test-token".to_owned()),
+                },
+                cx,
+            );
+            let mut mini = linked_mini_shell("/work/mini", "Mini diagnostics");
+            for thread in &mut mini.threads {
+                thread.provider_instance_id = "work".to_owned();
+                thread.model_selection.model = serde_json::Value::String("sol-1".to_owned());
+            }
+            app.add_linked_shell_for_test("mini", "nick", mini, cx);
+            app.set_thread_for_test(PARENT.to_owned(), parent_thread(true, false), cx);
+        });
+    });
+    let driver = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            app.read(cx)
+                .chat_for_test()
+                .read(cx)
+                .subagent_driver_for_test("sub-remote")
+        })
+    };
+    let config = |cx: &mut TestAppContext, (instance, driver, slug): (&str, &str, &str)| {
+        let generation = cx
+            .read(|cx| app.read(cx).linked_generation_for_test("mini"))
+            .expect("mini is held");
+        let event = conn_client::environments::EnvironmentEvent {
+            environment_id: "mini".to_owned(),
+            generation,
+            event: conn_client::ClientEvent::ServerConfig(Box::new(config_listing_event(
+                "mini", instance, driver, slug,
+            ))),
+        };
+        cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![event], cx)));
+    };
+    // `mini` reports its id with a catalog that lists neither the child's instance nor its model.
+    config(cx, ("other", "claudeAgent", "frontier-2"));
+    assert_eq!(
+        driver(cx),
+        None,
+        "no catalog names the child's instance yet"
+    );
+
+    // Only `mini`'s provider catalog changes: same id, no merge, nothing else in the batch.
+    config(cx, ("work", "codex", "sol-1"));
+    assert_eq!(
+        driver(cx).as_deref(),
+        Some("codex"),
+        "the open parent's card reads the child's driver from the new catalog"
+    );
 }
 
 /// The remote child of [`parent_thread`] with role `role` and parent record `record`, its thread

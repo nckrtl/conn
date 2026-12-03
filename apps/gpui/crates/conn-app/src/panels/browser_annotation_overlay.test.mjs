@@ -61,6 +61,14 @@ const FIXTURE = `<!doctype html>
   #tip { margin: 0; inset: auto; left: 0; top: 0; width: 900px; height: 700px; padding: 0; border: 0; background: #fff; }
   .portal { position: fixed; inset: 0; z-index: 2147483647; background: rgb(0 0 0 / 0.5); }
   .panel { position: absolute; left: 200px; top: 150px; width: 500px; height: 400px; background: #fff; }
+  #veiled { visibility: hidden; width: 420px; height: 300px; background: transparent; }
+  #veiled .inner { visibility: visible; height: 100%; background: #fff; }
+  #clip { width: 20px; height: 20px; overflow: hidden; }
+  #wrapped { width: 420px; height: 300px; }
+  #late { position: fixed; left: 200px; top: 150px; width: 500px; height: 400px; background: #fff; }
+  #side { position: fixed; left: 0; top: 560px; width: 300px; height: 130px; background: #fff; }
+  #side .target { margin: 20px; }
+  html.tinted ::backdrop { background: rgb(255 0 0 / 0.6); }
 </style>
 </head>
 <body>
@@ -71,6 +79,8 @@ const FIXTURE = `<!doctype html>
 <div id="pop" popover><button id="in-popover" class="target">In popover</button></div>
 <div id="tip" popover="manual"></div>
 <x-modal id="shadow-modal"></x-modal>
+<dialog id="veiled"><div class="inner"><button id="in-veiled" class="target">In veiled</button></div></dialog>
+<div id="clip"><dialog id="wrapped"></dialog></div>
 <div id="spacer"></div>
 <script>
   window.keys = [];
@@ -110,6 +120,54 @@ const FIXTURE = `<!doctype html>
     document.addEventListener("pointerdown", dismiss, true);
   };
 
+  // A script modal whose only dismiss handlers listen on the modal itself, in the bubble phase:
+  // a press outside the panel, by target or by position, closes it.
+  window.openBubble = () => {
+    const modal = document.createElement("div");
+    modal.id = "bubble";
+    modal.className = "portal";
+    modal.style.zIndex = "1000";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.innerHTML = '<div class="panel"><button id="in-bubble" class="target">In bubble</button></div>';
+    document.body.appendChild(modal);
+    const panel = modal.firstElementChild;
+    const dismiss = (event) => {
+      const box = panel.getBoundingClientRect();
+      const inside =
+        event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+      if (!panel.contains(event.target) || !inside) modal.remove();
+    };
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) modal.addEventListener(type, dismiss);
+  };
+
+  // A script modal that is in the page before it opens: hidden, transparent or inert.
+  window.mountLate = (how) => {
+    const modal = document.createElement("div");
+    modal.id = "late";
+    modal.setAttribute("role", "dialog");
+    modal.innerHTML = '<button id="in-late" class="target">In late</button>';
+    if (how === "inert") modal.inert = true;
+    else if (how === "visibility") modal.style.visibility = "hidden";
+    else modal.style.opacity = "0";
+    document.body.appendChild(modal);
+  };
+  window.openLate = () => {
+    const modal = document.getElementById("late");
+    modal.inert = false;
+    modal.style.visibility = "";
+    modal.style.opacity = "";
+  };
+
+  // A second script dialog, outside any native dialog that is open.
+  window.openSide = () => {
+    const side = document.createElement("div");
+    side.id = "side";
+    side.setAttribute("role", "dialog");
+    side.innerHTML = '<button id="in-side" class="target">In side</button>';
+    document.body.appendChild(side);
+  };
+
   customElements.define(
     "x-modal",
     class extends HTMLElement {
@@ -120,6 +178,12 @@ const FIXTURE = `<!doctype html>
       }
       open() {
         this.shadowRoot.querySelector("dialog").showModal();
+      }
+      close() {
+        this.shadowRoot.querySelector("dialog").close();
+      }
+      drop() {
+        this.shadowRoot.querySelector("dialog").remove();
       }
     },
   );
@@ -198,6 +262,14 @@ class Cdp {
     this.nextId = 0;
     this.pending = new Map();
     this.listeners = new Set();
+    // A lost connection must fail the calls that wait for an answer, not hang them.
+    const fail = (reason) => {
+      this.closed = reason;
+      for (const entry of this.pending.values()) entry.reject(new Error(`${entry.method}: ${reason}`));
+      this.pending.clear();
+    };
+    socket.addEventListener("close", () => fail("the DevTools connection closed"));
+    socket.addEventListener("error", () => fail("the DevTools connection failed"));
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
       if (message.id === undefined) {
@@ -213,6 +285,7 @@ class Cdp {
   }
 
   send(method, params = {}, sessionId) {
+    if (this.closed) return Promise.reject(new Error(`${method}: ${this.closed}`));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, method });
@@ -226,6 +299,12 @@ let cdp;
 let server;
 let origin;
 let profile;
+
+const chromeRuns = () => !!chrome && chrome.exitCode === null && chrome.signalCode === null;
+// A run that is interrupted or crashes must not leave Chrome behind.
+process.on("exit", () => {
+  if (chromeRuns()) chrome.kill("SIGKILL");
+});
 
 before(async () => {
   if (skip) return;
@@ -262,7 +341,10 @@ before(async () => {
       clearTimeout(timer);
       resolve(match[1]);
     });
-    chrome.once("exit", (code) => reject(new Error(`Chrome exited with ${code}: ${log}`)));
+    chrome.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited with ${code}: ${log}`));
+    });
   });
   const socket = new WebSocket(endpoint);
   await new Promise((resolve, reject) => {
@@ -274,10 +356,12 @@ before(async () => {
 
 after(async () => {
   cdp?.socket.close();
-  if (chrome && chrome.exitCode === null) {
+  if (chromeRuns()) {
     const exited = new Promise((resolve) => chrome.once("exit", resolve));
     chrome.kill();
+    const force = setTimeout(() => chromeRuns() && chrome.kill("SIGKILL"), 3_000);
     await exited;
+    clearTimeout(force);
   }
   await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
   if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -733,10 +817,14 @@ test("an element that enters the Top Layer later does not cover the overlay", { 
     await hover(page, "#page-target");
     // A manual popover over the whole view does not hold the host; the host re-enters the Top Layer above it.
     await page.evaluate('document.getElementById("tip").showPopover()');
-    await sleep(200);
+    await page.until(
+      async () =>
+        (await page.evaluate('document.getElementById("tip").matches(":popover-open")')) &&
+        (await page.onTop(450, 350)),
+      "the overlay to return above the newer popover",
+    );
     const state = await page.state();
     assert.deepEqual([state.parent, state.open], ["body", true]);
-    assert.equal(await page.onTop(450, 350), true, "the overlay is above the newer popover");
   }),
 );
 
@@ -772,6 +860,139 @@ test("a modal <dialog> inside a shadow root", { skip }, () =>
     const { sent, state } = await annotate(page, "#in-shadow", "shadow comment");
     assert.match(sent.element, /In shadow/);
     assert.equal(state.parent, "dialog");
+
+    // `close` and `toggle` do not leave the shadow root, and the document's observer does not
+    // see into it. The host must still leave the closed dialog.
+    await page.evaluate('document.getElementById("shadow-modal").close()');
+    await page.until(async () => (await page.state())?.parent === "body", "the host to leave the closed dialog");
+    await annotate(page, "#page-target", "after the shadow dialog closed");
+
+    await page.evaluate('document.getElementById("shadow-modal").open()');
+    await hover(page, "#in-shadow", 50);
+    assert.equal((await page.state()).parent, "dialog");
+    await page.evaluate('document.getElementById("shadow-modal").drop()');
+    await page.until(async () => (await page.state())?.parent === "body", "the host to leave the removed dialog");
+    await annotate(page, "#page-target", "after the shadow dialog was removed", 50);
+  }),
+);
+
+test("a native dialog that closes hands the host to a script dialog that stays open", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(async () => (await page.state())?.parent === "native", "the host to move into the dialog");
+    // The script dialog opens later, so it leads, but the modal dialog makes it inert.
+    await page.evaluate("window.openSide()");
+    await annotate(page, "#in-dialog", "while both are open");
+    assert.equal((await page.state()).parent, "native", "an inert holder does not get the host");
+
+    await page.evaluate('document.getElementById("native").close()');
+    await page.until(async () => (await page.state())?.parent === "side", "the host to move into the open dialog");
+    const { state } = await annotate(page, "#in-side", "after the native dialog closed");
+    assert.equal(state.parent, "side");
+  }),
+);
+
+test("a native dialog that closes hands the host to a popover that stays open", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(async () => (await page.state())?.parent === "native", "the host to move into the dialog");
+    await page.evaluate('document.getElementById("pop").showPopover()');
+    await page.until(
+      async () => (await page.evaluate('document.getElementById("pop").matches(":popover-open")')) && (await page.state()),
+      "the popover",
+    );
+    await page.evaluate('document.getElementById("native").close()');
+    await page.until(async () => (await page.state())?.parent === "pop", "the host to move into the open popover");
+    await annotate(page, "#in-popover", "after the native dialog closed");
+    assert.equal(await page.evaluate('document.getElementById("pop").matches(":popover-open")'), true);
+  }),
+);
+
+for (const how of ["visibility", "opacity", "inert"]) {
+  test(`a script dialog mounted with ${how} off holds the host only once it opens`, { skip }, () =>
+    withPage(async (page) => {
+      await page.evaluate(`window.mountLate(${JSON.stringify(how)})`);
+      await page.inject();
+      await page.setMode(true);
+      const { state } = await annotate(page, "#page-target", "before it opens");
+      assert.equal(state.parent, "body", "a dialog that is not open does not hold the host");
+
+      await page.evaluate("window.openLate()");
+      await page.until(async () => (await page.state())?.parent === "late", "the host to move into the opened dialog");
+      const opened = await annotate(page, "#in-late", "after it opened");
+      assert.equal(opened.state.parent, "late");
+    }),
+  );
+}
+
+test("presses on the composer and on a pin do not reach a modal's own dismiss handlers", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate("window.openBubble()");
+    const open = () => page.evaluate('!!document.getElementById("bubble")');
+    const target = await hover(page, "#in-bubble");
+    await page.click(target.cx, target.cy);
+    const opened = await page.until(async () => {
+      const now = await page.state();
+      return now.composer ? now : null;
+    }, "the composer");
+    assert.equal(opened.parent, "bubble");
+    // The composer is wider than the gap to the panel's edge, so its left end is outside the panel.
+    const panel = await page.rect("#bubble .panel");
+    const outside = opened.composer.x + 5;
+    assert.ok(outside < panel.x, "the press lands outside the panel");
+    await page.click(outside, opened.composer.cy);
+    await page.type("bubble comment");
+    assert.equal((await page.state()).value, "bubble comment");
+    assert.equal(await open(), true, "a press on the composer left the modal open");
+    await page.key("Enter", "Enter", 13, "\r");
+    await page.until(() => page.submitted.length === 1, "the submitted annotation");
+    const pinned = await page.until(async () => {
+      const now = await page.state();
+      return now.pins.length === 1 && !now.composer ? now : null;
+    }, "the pin");
+
+    await page.click(pinned.pins[0].cx, pinned.pins[0].cy);
+    await page.until(async () => (await page.state()).value === "bubble comment", "the pin's comment");
+    assert.equal(await open(), true, "a press on the pin left the modal open");
+    assert.equal((await page.state()).parent, "bubble");
+  }),
+);
+
+test("a modal dialog that is hidden around a visible panel", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("veiled").showModal()');
+    const { state } = await annotate(page, "#in-veiled", "veiled comment");
+    assert.equal(state.parent, "veiled");
+  }),
+);
+
+test("page ::backdrop styles do not paint a backdrop for the overlay", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate('document.documentElement.classList.add("tinted")');
+    await page.inject();
+    await page.setMode(true);
+    await hover(page, "#page-target");
+    assert.deepEqual(await page.pixel(600, 400), [255, 255, 255], "the page keeps its own colour");
+  }),
+);
+
+test("a pin on the modal itself ignores clipping above the modal", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("wrapped").showModal()');
+    const { state } = await annotate(page, "#wrapped", "on the dialog");
+    assert.equal(state.parent, "wrapped");
+    near(state.pins[0].cx, 450, "pin x");
+    near(state.pins[0].cy, 350, "pin y");
   }),
 );
 

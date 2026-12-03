@@ -14,7 +14,10 @@
   It re-enters the Top Layer when another element enters it, and it moves into the topmost open modal
   (`dialog:modal`, an open `popover="auto"`, `[aria-modal="true"]`, `[role="dialog"]`, `[role="alertdialog"]`):
   a `showModal()` dialog makes everything outside it inert, a popover light-dismisses on a press outside it, and
-  script modals trap focus. Otherwise the host stays a plain layer in `<body>`.
+  script modals trap focus. A modal that is hidden, transparent or inert does not count as open. Otherwise the
+  host stays a plain layer in `<body>`. Shadow roots that hold a modal are watched too. The host stops its own
+  key, pointer, mouse and click events in the bubble phase, so page shortcuts and a modal's dismiss handlers do
+  not act on them.
   Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
 ## Bridge contract expected by `inject.js`

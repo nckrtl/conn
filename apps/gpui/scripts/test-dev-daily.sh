@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks dev-daily.sh in a scratch tree: it installs a real, verifiable bundle at CONN_APP_DEST,
 # replaces an installed one, and leaves the destination as it was when a build fails, when
-# `__eh_frame` is too large, when the destination is a symlink or another app, or when the
-# install itself fails. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
+# `__eh_frame` is too large, when the destination is a symlink, another app or a folder without
+# a bundle id, or when the install itself fails. A relative CARGO_TARGET_DIR is read against
+# apps/gpui wherever the script is called from. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
 # stub bun's `-e` scripts run on the real pinned Bun); codesign is the real one, signing ad hoc.
 # Needs macOS and Bun 1.4.3 (set CONN_BUN).
 set -euo pipefail
@@ -41,15 +42,20 @@ setup() {
   # real codesign can sign it. STUB_CARGO_FAIL names the package whose build fails.
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
-echo "$PWD|${CONN_GIT_SHA-unset}|$*" >> "$STUB_CARGO_LOG"
+echo "$PWD|${CONN_GIT_SHA-unset}|${CARGO_TARGET_DIR-unset}|$*" >> "$STUB_CARGO_LOG"
+# As cargo does: a relative CARGO_TARGET_DIR is read against the folder cargo runs in.
+target="${CARGO_TARGET_DIR:-$PWD/target}"
+[[ "$target" == /* ]] || target="$PWD/$target"
 case " $* " in
-  *" -p conn-app "*) package=conn-app; out="$PWD/target/dev-daily/conn-app" ;;
-  *" -p conn-browser-panel-spike "*) package=browser; out="$PWD/target/debug/conn-browser-panel" ;;
+  *" -p conn-app "*) package=conn-app; outs=(conn-app) ;;
+  *" -p conn-browser-panel-spike -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
   *) exit 2 ;;
 esac
 [[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
-mkdir -p "$(dirname "$out")"
-cp /usr/bin/true "$out"
+mkdir -p "$target/dev-daily"
+for out in "${outs[@]}"; do
+  cp /usr/bin/true "$target/dev-daily/$out"
+done
 STUB
   cat > "$repo/stubs/size" <<'STUB'
 #!/usr/bin/env bash
@@ -73,6 +79,8 @@ STUB
 }
 
 # run_daily <repo> <dest> [VAR=value ...] [-- script args]: output lands in <repo>/out.log.
+# Runs from $RUN_CWD when set.
+RUN_CWD=""
 run_daily() {
   local repo="$1" dest="$2"
   shift 2
@@ -82,11 +90,14 @@ run_daily() {
     shift
   done
   [[ $# -eq 0 ]] || shift
+  (
+  cd "${RUN_CWD:-$PWD}"
   env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_DEV_ENTITLEMENTS \
     -u CONN_GPUI_EXTRA_FEATURES PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
     STUB_BUN_VERSION="$PINNED_BUN" STUB_EH_FRAME=1000 STUB_DEST="$dest" \
     CONN_DEV_SIGNING_IDENTITY=- CONN_APP_DEST="$dest" ${extra[@]+"${extra[@]}"} \
     "$repo/apps/gpui/scripts/dev-daily.sh" "$@" > "$repo/out.log" 2>&1
+  )
 }
 
 leftovers() {
@@ -101,7 +112,8 @@ if ! run_daily "$repo" "$dest"; then
 else
   [[ -d "$dest" && ! -L "$dest" ]] || fail "install: $dest is not a real folder"
   [[ "$(tail -n 1 "$repo/out.log")" == "$dest" ]] || fail "install: last line is not the bundle path"
-  for file in MacOS/conn-app MacOS/conn-browser-panel Resources/icon.icns Info.plist \
+  for file in MacOS/conn-app MacOS/conn-browser-panel MacOS/conn-database-helper \
+    Resources/icon.icns Info.plist \
     Resources/panels/panel-one/conn-panel.json Resources/panels/panel-one/dist/index.html; do
     [[ -f "$dest/Contents/$file" ]] || fail "install: missing Contents/$file"
   done
@@ -109,14 +121,24 @@ else
   [[ "$(plist CFBundleIdentifier)" == "com.nckrtl.conn.dev" ]] || fail "install: wrong bundle id"
   [[ "$(plist CFBundleName)" == "Conn" ]] || fail "install: wrong bundle name"
   [[ "$(plist CFBundleIconFile)" == "icon.icns" ]] || fail "install: wrong icon file"
+  # macOS hands `conn-dev://` links to the app that declares the scheme.
+  [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" == "conn-dev" ]] \
+    || fail "install: Info.plist does not declare the conn-dev URL scheme"
+  [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "com.nckrtl.conn.dev" ]] \
+    || fail "install: wrong URL type name"
   codesign --verify --deep --strict "$dest" 2> "$repo/verify.log" \
     || fail "install: the bundle does not verify: $(cat "$repo/verify.log")"
-  signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p')"
+  signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p' || true)"
   [[ "$signed_id" == "com.nckrtl.conn.dev" ]] || fail "install: signed as '$signed_id'"
+  for pair in conn-browser-panel:browser-panel conn-database-helper:database-helper; do
+    signed_id="$(codesign -dv "$dest/Contents/MacOS/${pair%%:*}" 2>&1 | sed -n 's/^Identifier=//p' || true)"
+    [[ "$signed_id" == "com.nckrtl.conn.dev.${pair#*:}" ]] \
+      || fail "install: ${pair%%:*} signed as '$signed_id'"
+  done
   [[ -z "$(leftovers "$repo/out")" ]] || fail "install: staging folder left behind"
   # The scratch tree is no git checkout, so there is no commit to pass to the build.
-  want="$repo/apps/gpui|unset|build --profile dev-daily -p conn-app
-$repo|unset|build -p conn-browser-panel-spike"
+  want="$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-app
+$repo|unset|unset|build --profile dev-daily -p conn-browser-panel-spike -p conn-database --bin conn-browser-panel --bin conn-database-helper"
   [[ "$(cat "$repo/cargo.log")" == "$want" ]] || fail "install: unexpected cargo calls: $(cat "$repo/cargo.log")"
 
   # A second install replaces the bundle whole: nothing of the old one stays.
@@ -139,7 +161,7 @@ $repo|unset|build -p conn-browser-panel-spike"
       || fail "$1: the installed bundle changed: $(cat "$repo/diff.log")"
     [[ -z "$(leftovers "$repo/out")" ]] || fail "$1: staging folder left behind"
   }
-  for package in conn-app browser; do
+  for package in conn-app helpers; do
     if run_daily "$repo" "$dest" "STUB_CARGO_FAIL=$package"; then
       fail "failed $package build: dev-daily.sh succeeded"
     fi
@@ -180,13 +202,55 @@ $repo|unset|build -p conn-browser-panel-spike"
   [[ "$(wc -l < "$repo/cargo.log")" == "$calls" ]] || fail "symlink: built before refusing"
   unchanged "symlink"
 
-  # A folder that is not an app bundle is never replaced.
-  mkdir "$repo/out/Data.app"
+  # Only a bundle that states this exact id is replaced. A folder without Info.plist, a bundle
+  # whose Info.plist has no id and one with an empty id are all refused before anything builds.
+  mkdir -p "$repo/out/Data.app" "$repo/out/NoId.app/Contents" "$repo/out/EmptyId.app/Contents" \
+    "$repo/out/Empty.app"
   : > "$repo/out/Data.app/keep"
-  if run_daily "$repo" "$repo/out/Data.app"; then
-    fail "not a bundle: dev-daily.sh replaced a plain folder"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleName</key><string>Mine</string></dict></plist>\n' \
+    > "$repo/out/NoId.app/Contents/Info.plist"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string></string></dict></plist>\n' \
+    > "$repo/out/EmptyId.app/Contents/Info.plist"
+  for name in Data NoId EmptyId Empty; do
+    other="$repo/out/$name.app"
+    rm -rf "$repo/other-before.app"
+    cp -R "$other" "$repo/other-before.app"
+    calls="$(wc -l < "$repo/cargo.log")"
+    if run_daily "$repo" "$other"; then
+      fail "$name.app: dev-daily.sh replaced a folder that does not state the bundle id"
+    elif ! grep -q "has no bundle id" "$repo/out.log"; then
+      fail "$name.app: no clear message: $(cat "$repo/out.log")"
+    fi
+    diff -r "$repo/other-before.app" "$other" > "$repo/diff.log" 2>&1 \
+      || fail "$name.app: the folder changed: $(cat "$repo/diff.log")"
+    [[ "$(wc -l < "$repo/cargo.log")" == "$calls" ]] || fail "$name.app: built before refusing"
+  done
+  unchanged "no bundle id"
+
+  # A relative CARGO_TARGET_DIR means apps/gpui/<dir>, also when the script is called from
+  # another folder that holds an older build under the same relative path.
+  mkdir -p "$repo/elsewhere/rel-target/dev-daily"
+  for binary in conn-app conn-database-helper conn-browser-panel; do
+    cp /bin/echo "$repo/elsewhere/rel-target/dev-daily/$binary"
+  done
+  : > "$repo/cargo.log"
+  RUN_CWD="$repo/elsewhere"
+  if ! run_daily "$repo" "$repo/out/Rel.app" CARGO_TARGET_DIR=rel-target; then
+    fail "relative target dir: dev-daily.sh failed: $(cat "$repo/out.log")"
+  else
+    for binary in conn-app conn-database-helper conn-browser-panel; do
+      # The stale binaries are copies of /bin/echo; the built ones print nothing.
+      [[ -z "$("$repo/out/Rel.app/Contents/MacOS/$binary" stale)" ]] \
+        || fail "relative target dir: installed the stale $binary from the caller's folder"
+    done
+    [[ -x "$repo/apps/gpui/rel-target/dev-daily/conn-app" ]] \
+      || fail "relative target dir: conn-app was not built under apps/gpui/rel-target"
+    [[ -d "$repo/apps/gpui/rel-target/dev-daily/bundled-panels" ]] \
+      || fail "relative target dir: panels were not staged under apps/gpui/rel-target"
+    [[ "$(cut -d'|' -f3 "$repo/cargo.log" | sort -u)" == "$repo/apps/gpui/rel-target" ]] \
+      || fail "relative target dir: cargo did not get one absolute target dir: $(cat "$repo/cargo.log")"
   fi
-  [[ -f "$repo/out/Data.app/keep" ]] || fail "not a bundle: the folder's file is gone"
+  RUN_CWD=""
 fi
 
 if [[ "$FAILURES" -gt 0 ]]; then

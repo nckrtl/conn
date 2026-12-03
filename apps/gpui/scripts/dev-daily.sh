@@ -19,8 +19,9 @@
 # The bundle matches the one `dev-hot.sh` installs: name `Conn`, id `com.nckrtl.conn.dev`,
 # `icon.icns`, the web panels in `Contents/Resources/panels`, signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
-# `conn-browser-panel` beside the app binary, so the app needs no checkout to find it. CEF and
-# its helper apps are not bundled: the app installs them under Application Support on first use.
+# `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
+# checkout to find them, and declares the `conn-dev://` URL scheme. CEF and its helper apps are
+# not bundled: the app installs them under Application Support on first use.
 #
 # Everything is built, signed and verified in a staging folder beside the destination, then
 # exchanged with it in one atomic rename. A failed run leaves the installed app as it was. A
@@ -28,11 +29,13 @@
 #
 # Environment:
 #   CONN_APP_DEST             bundle to install (default /Applications/Conn.app). Point it at a
-#                             scratch path such as /tmp/ConnDailyTest.app to try the script.
+#                             scratch path such as /tmp/ConnDailyTest.app to try the script. What
+#                             is there is replaced only when its Info.plist states this bundle id.
 #   CONN_DEV_SIGNING_IDENTITY signing identity; `-` signs ad hoc. Default: the team's Developer ID.
 #   CONN_DEV_ENTITLEMENTS     entitlements file to sign with (default: none, as dev-hot.sh).
-#   CONN_BUNDLE_ID, CONN_APPLE_TEAM_ID, CONN_BUN, CONN_GPUI_EXTRA_FEATURES, CARGO_TARGET_DIR
+#   CONN_BUNDLE_ID, CONN_APPLE_TEAM_ID, CONN_BUN, CONN_GPUI_EXTRA_FEATURES
 #                             as in dev-hot.sh, bundle-app.sh and stage-panels.sh.
+#   CARGO_TARGET_DIR          a relative path is read against apps/gpui, not the caller's folder.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,21 +67,36 @@ done
 
 [[ "$(uname -s)" == "Darwin" ]] || die "builds a macOS app bundle; run it on a Mac"
 [[ "$DEST" == /* && "$DEST" == *.app ]] || die "CONN_APP_DEST must be an absolute path ending in .app (got '$DEST')"
-# A link here is what breaks the sandbox extension and Chromium's signature check.
+# A link is not ours to replace, and an app started through one is what fails the sandbox
+# extension and Chromium's signature check. `/Applications/Conn.app` itself is a real folder;
+# `dev-hot.sh`'s link sits in `target/dx` and points at it.
 [[ ! -L "$DEST" ]] || die "$DEST is a symlink; remove the link so a real bundle can take its place"
 [[ ! -e "$DEST" || -d "$DEST" ]] || die "$DEST exists and is not a folder"
-# Never replace another app that holds the name. Only read the id of a plist that exists:
-# PlistBuddy prints "File Doesn't Exist, Will Create…" on stdout for a missing one.
-if [[ -f "$DEST/Contents/Info.plist" ]]; then
-  INSTALLED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
-  if [[ -n "$INSTALLED_ID" && "$INSTALLED_ID" != "$BUNDLE_ID" ]]; then
+[[ -n "$BUNDLE_ID" ]] || die "CONN_BUNDLE_ID is empty"
+# Replace only a bundle that states this exact id; anything else that holds the name stays. Only
+# read the id of a plist that exists: PlistBuddy prints "File Doesn't Exist, Will Create…" on
+# stdout for a missing one.
+if [[ -e "$DEST" ]]; then
+  INSTALLED_ID=""
+  if [[ -f "$DEST/Contents/Info.plist" ]]; then
+    INSTALLED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
+  fi
+  if [[ -z "$INSTALLED_ID" ]]; then
+    die "$DEST has no bundle id, so it is not known to be $BUNDLE_ID; move it away or set CONN_APP_DEST"
+  elif [[ "$INSTALLED_ID" != "$BUNDLE_ID" ]]; then
     die "$DEST is $INSTALLED_ID, not $BUNDLE_ID; rename it or set CONN_APP_DEST"
   fi
-elif [[ -d "$DEST" && -n "$(ls -A "$DEST")" ]]; then
-  die "$DEST is not an app bundle; refusing to replace it"
 fi
 DEST_PARENT="$(dirname "$DEST")"
 [[ -d "$DEST_PARENT" && -w "$DEST_PARENT" ]] || die "cannot write to $DEST_PARENT"
+
+# Cargo reads a relative CARGO_TARGET_DIR against the folder it runs in, and the builds below run
+# in two folders. Anchor it at apps/gpui once, so every build and every lookup uses one folder
+# wherever this script is called from.
+if [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
+  export CARGO_TARGET_DIR="$ROOT/$CARGO_TARGET_DIR"
+fi
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
 # Build every prerequisite before anything is staged, so a failed build changes nothing.
 GIT_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)"
@@ -97,7 +115,6 @@ else
 fi
 (cd "$ROOT" && "${APP_BUILD[@]}") || die "failed to build conn-app ($PROFILE)"
 unset CONN_GIT_SHA
-TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 BIN="$TARGET_DIR/$PROFILE/conn-app"
 [[ -x "$BIN" ]] || die "missing $BIN after building it"
 
@@ -108,20 +125,21 @@ if (( EH_FRAME_BYTES >= EH_FRAME_LIMIT )); then
 fi
 echo "dev-daily: conn-app $(stat -f %z "$BIN") bytes, __eh_frame $EH_FRAME_BYTES bytes (limit $EH_FRAME_LIMIT)" >&2
 
-# The declarative browser's out-of-process child lives in the repo-root workspace, which has no
-# `dev-daily` profile; `dev-hot.sh` runs the same debug build.
-(cd "$REPO_ROOT" && cargo build -p conn-browser-panel-spike) || die "failed to build conn-browser-panel"
-BROWSER_PANEL_BIN=""
-for candidate in \
-  ${CARGO_TARGET_DIR:+"$CARGO_TARGET_DIR/debug/conn-browser-panel"} \
-  "$REPO_ROOT/target/debug/conn-browser-panel" \
-  "$ROOT/target/debug/conn-browser-panel"; do
-  if [[ -x "$candidate" ]]; then
-    BROWSER_PANEL_BIN="$candidate"
-    break
-  fi
+# The app's two out-of-process children: the declarative browser panel, and the helper the
+# Database panel runs its queries in. The app looks for each beside its own binary, then in a
+# checkout's `target`, which an app started from the Dock does not have. Both are members of the
+# repo-root workspace only (from apps/gpui the helper's `runner` feature is off and Cargo takes
+# no features for a package outside the workspace), so they build there, with that workspace's
+# own `dev-daily` profile.
+(cd "$REPO_ROOT" && cargo build --profile "$PROFILE" -p conn-browser-panel-spike -p conn-database \
+  --bin conn-browser-panel --bin conn-database-helper) \
+  || die "failed to build conn-browser-panel and conn-database-helper ($PROFILE)"
+HELPER_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$PROFILE"
+BROWSER_PANEL_BIN="$HELPER_DIR/conn-browser-panel"
+DATABASE_HELPER_BIN="$HELPER_DIR/conn-database-helper"
+for helper in "$BROWSER_PANEL_BIN" "$DATABASE_HELPER_BIN"; do
+  [[ -x "$helper" ]] || die "missing $helper after building it"
 done
-[[ -n "$BROWSER_PANEL_BIN" ]] || die "missing conn-browser-panel after building it"
 
 PANEL_CACHE="$TARGET_DIR/$PROFILE/bundled-panels"
 "$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
@@ -155,10 +173,12 @@ APP="$STAGING/$(basename "$DEST")"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
+cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
 "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$APP/Contents/Resources/panels"
 # The keys and values of the bundle `dev-hot.sh` installs (dx's Info.plist after the codesign
-# wrapper's edits), so macOS, Vault and the Dock see the same app.
+# wrapper's edits), so macOS, Vault and the Dock see the same app, plus the `conn-dev://` scheme
+# as `bundle-app.sh` declares it for this bundle id, so macOS hands those links to this app.
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -174,6 +194,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>${BUNDLE_ID}</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>conn-dev</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
@@ -186,6 +216,7 @@ if [[ -n "${CONN_DEV_ENTITLEMENTS:-}" && -f "${CONN_DEV_ENTITLEMENTS}" ]]; then
   SIGN_ARGS+=(--entitlements "$CONN_DEV_ENTITLEMENTS")
 fi
 codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.browser-panel" "$APP/Contents/MacOS/conn-browser-panel"
+codesign "${SIGN_ARGS[@]}" --identifier "${BUNDLE_ID}.database-helper" "$APP/Contents/MacOS/conn-database-helper"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-app"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --deep --strict "$APP" || die "the staged bundle does not verify; $DEST is unchanged"

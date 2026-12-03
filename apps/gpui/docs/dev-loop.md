@@ -23,7 +23,9 @@ hot-patch UI.
 - `dev-hot.sh` starts the app through `target/dx/.../ConnApp.app`, a symlink to
   `/Applications/Conn.app`. macOS then logs `sandbox_extension_issue_file_to_process` failures and
   Chromium's signature check fails with -67030 (`errSecCSInfoPlistFailed`). `dev-daily.sh` installs
-  a real folder and runs the binary from its real path.
+  a real folder and runs the binary from its real path. No migration step is needed:
+  `/Applications/Conn.app` is already a real folder, and the link in `target/dx` only points at
+  it. `dev-daily.sh` refuses a destination that is itself a symlink.
 - At the `dev` profile's opt-level 0, `conn-app` has a `__eh_frame` of about 34 MiB. Apple's arm64
   unwinder addresses that section with 24 bits, so frames past 16 MiB cannot unwind and
   `catch_unwind` fails. `dev-daily` uses opt-level 1, which gave 13.6 MiB on 2026-12-03. The
@@ -36,6 +38,12 @@ scripts/dev-daily.sh          # build, stage, sign, install; prints the bundle p
 scripts/dev-daily.sh --run    # the same, then runs the app in the foreground
 CONN_APP_DEST=/tmp/ConnDailyTest.app scripts/dev-daily.sh   # try it without touching the installed app
 ```
+
+The bundle holds `conn-app`, `conn-browser-panel` and `conn-database-helper`, so the browser and
+Database panels work when the app starts from the Dock, and it declares the `conn-dev://` URL
+scheme. The two helpers are members of the repo-root workspace only, so they build there with the
+`dev-daily` profile in the root `Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
+bundle id `com.nckrtl.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
 
 The bundle is built, signed and verified beside the destination and exchanged with it in one
 atomic rename, so a failed run leaves the installed app as it was. An app that is running keeps

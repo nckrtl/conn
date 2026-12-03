@@ -158,9 +158,12 @@ impl ChatView {
                     .child(description)
             }));
 
-        let action = div()
-            .id(button_id)
+        let ring = crate::sidebar::tree::focus_ring(tokens);
+        // Focusable, so Tab reaches it and Enter or Space presses it (a keyboard click).
+        let action = gpui_kit::TestSupportExt::test_support(div().id(button_id))
             .a11y_button(ax_id, ax_label)
+            .track_focus(&self.annotation_banner_focus)
+            .focus_visible(move |s| s.shadow(vec![ring]))
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -175,7 +178,6 @@ impl ChatView {
                 cx.emit(event.clone());
             }))
             .child(label);
-        let action = gpui_kit::TestSupportExt::test_support(action);
 
         // The strip floats over the timeline; a press on it (or Send / Stop) is its own.
         let strip = super::selection::owns_presses(div().id("chat-annotations-banner"))

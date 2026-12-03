@@ -42,10 +42,8 @@ impl ConnApp {
         self.ended_threads.clear();
         self.reset_child_approvals();
         self.reset_speculative();
-        self.subscribed_annotation_project = None;
+        self.reset_annotations();
         self.files_subscription = None;
-        self.annotations.clear();
-        self.annotation_last_sent.clear();
         self.layout.selected_thread_id = None;
         self.layout.selected_project_id = None;
         // Drafts belong to their environment; this connection ends any launch in flight.

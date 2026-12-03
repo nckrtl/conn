@@ -1285,6 +1285,23 @@ impl ConnApp {
         cx.notify();
     }
 
+    /// Test helper: delivers `event` from the linked environment `environment_id`'s connection.
+    #[cfg(test)]
+    pub(crate) fn apply_linked_event_for_test(
+        &mut self,
+        environment_id: &str,
+        event: ClientEvent,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let event = EnvironmentEvent {
+            environment_id: environment_id.to_owned(),
+            event,
+        };
+        let changes: Vec<_> = self.apply_linked_event(event, cx).into_iter().collect();
+        self.settle_linked_changes(changes, cx);
+        self.finish_event_batch(true, cx);
+    }
+
     /// How often the merged shell was rebuilt or updated in place.
     #[cfg(test)]
     pub(super) fn merge_counts_for_test(&self) -> MergeCounts {
@@ -2517,7 +2534,13 @@ impl ConnApp {
                 }
                 None
             }
-            ClientEvent::Annotations { .. } => None,
+            ClientEvent::Annotations {
+                project_id,
+                annotations,
+            } => {
+                self.apply_annotation_snapshot(Some(&environment_id), &project_id, annotations);
+                None
+            }
         }
     }
 }

@@ -344,6 +344,8 @@ pub(crate) struct ChatView {
     provider_refreshing: bool,
     /// The open thread's annotation strip above the composer (`set_annotation_banner`).
     annotation_banner: Option<annotation_banner::AnnotationBanner>,
+    /// The annotation strip's Send / Stop button: a Tab stop.
+    annotation_banner_focus: gpui_kit::FocusHandle,
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -662,6 +664,7 @@ impl ChatView {
             dismissed_provider_banners: HashSet::new(),
             provider_refreshing: false,
             annotation_banner: None,
+            annotation_banner_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             thread_id: None,
             thread_title: None,
             synchronized: true,

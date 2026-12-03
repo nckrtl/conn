@@ -86,6 +86,7 @@ impl ConnApp {
             Ok(command) => command,
             Err(e) => {
                 eprintln!("send: could not build message.dispatch: {e}");
+                self.settle_annotation_send(&thread_id, &text, false, cx);
                 self.chat.update(cx, |chat, cx| {
                     chat.set_error(Some(format!("Could not build message: {e}")), cx);
                 });

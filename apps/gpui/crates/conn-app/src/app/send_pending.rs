@@ -238,6 +238,8 @@ impl ConnApp {
             let _ = this.update(cx, |app, cx| {
                 app.sends.finish(pending);
                 app.sync_pending_sends(cx);
+                let sent = matches!(outcome, SendOutcome::Sent);
+                app.settle_annotation_send(&thread_id, &text, sent, cx);
                 let (message, keep_ids) = match outcome {
                     SendOutcome::Sent => return,
                     SendOutcome::Refused(message) => (message, false),

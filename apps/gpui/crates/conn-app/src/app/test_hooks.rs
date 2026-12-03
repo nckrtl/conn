@@ -174,16 +174,18 @@ impl ConnApp {
         self.right_panel.read(cx).browser_target(id, cx)
     }
 
-    /// Test helper: makes `records` the queue of the subscribed `project_id` (as an
-    /// `annotations.subscribe` snapshot would) and syncs the chat.
+    /// Test helper: makes `records` the queue of `project_id` on the open thread's environment
+    /// (as an `annotations.subscribe` snapshot would) and syncs the chat.
     pub(crate) fn set_annotations_for_test(
         &mut self,
         project_id: &str,
         records: Vec<conn_state::AnnotationRecord>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.subscribed_annotation_project = Some(project_id.to_owned());
-        self.annotations = records;
+        // Follow the open thread's queue, then take the snapshot as its connection would.
+        self.sync_chat(cx);
+        let environment = self.context_environment();
+        self.apply_annotation_snapshot(environment.as_deref(), project_id, records);
         self.sync_chat(cx);
         cx.notify();
     }
@@ -194,6 +196,12 @@ impl ConnApp {
             crate::panels::annotations::AnnotationAction::ToggleWatch,
             cx,
         );
+    }
+
+    /// Test helper: whether an annotation prompt still waits for the server's answer.
+    #[must_use]
+    pub(crate) fn annotation_sends_pending_for_test(&self) -> bool {
+        !self.annotation_sends.is_empty()
     }
 
     /// Test helper: whether Watch is on for `thread_id`.

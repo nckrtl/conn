@@ -87,6 +87,13 @@ struct PendingChild {
     generation: u64,
 }
 
+/// A thread opened by an environment-qualified link or launch before its shell row arrives.
+struct OpenedThread {
+    id: String,
+    /// None selects the primary connection.
+    linked_environment: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct LinkedEnvironments {
     shells: LinkedShells,
@@ -111,8 +118,7 @@ pub(super) struct LinkedEnvironments {
     pair_attempted_at_ms: HashMap<String, i64>,
     /// Where each linked environment answers, for the chat's per-environment draft key.
     urls: HashMap<String, String>,
-    /// A child opened from its parent before the linked shell lists it.
-    opened_child: Option<(String, String)>,
+    opened_thread: Option<OpenedThread>,
     /// A subagent clicked while its environment was not connected: it opens once that
     /// environment connects (`open_remote_child`).
     pending_child: Option<PendingChild>,
@@ -359,23 +365,86 @@ impl ConnApp {
 
     /// The environment a thread of the merged list lives on; `None` is the primary one.
     pub(crate) fn linked_environment_of_thread(&self, thread_id: &str) -> Option<&str> {
+        if let Some(opened) = &self.linked.opened_thread
+            && opened.id == thread_id
+        {
+            return opened.linked_environment.as_deref();
+        }
         let origins = self.linked.origins();
         if origins.is_linked_thread(thread_id) {
             return Some(origins.environment_of_thread(thread_id));
         }
-        self.linked
-            .opened_child
-            .as_ref()
-            .filter(|(child, _)| child == thread_id && self.shell.find_thread(thread_id).is_none())
-            .map(|(_, environment)| environment.as_str())
-            .or_else(|| {
-                // The Tasks panel's agent page, on a machine other than the primary one.
-                self.task_agent_environment(thread_id)
-                    .filter(|environment| {
-                        *environment != self.primary_environment_id()
-                            && self.shell.find_thread(thread_id).is_none()
-                    })
+        // The Tasks panel's agent page, on a machine other than the primary one.
+        self.task_agent_environment(thread_id)
+            .filter(|environment| {
+                *environment != self.primary_environment_id()
+                    && self.shell.find_thread(thread_id).is_none()
             })
+    }
+
+    pub(super) fn opened_before_shell(&self, id: &str) -> bool {
+        self.linked
+            .opened_thread
+            .as_ref()
+            .is_some_and(|open| open.id == id)
+    }
+
+    /// Keep a link's owner until its row arrives, the owner refuses it, or navigation moves on.
+    pub(super) fn leave_unlisted_thread(&mut self, next: Option<&str>) {
+        self.linked
+            .opened_thread
+            .take_if(|open| Some(open.id.as_str()) != next);
+    }
+
+    pub(super) fn forget_unlisted_thread(&mut self, env: Option<&str>, id: &str) {
+        if self.opened_before_shell(id) && self.thread_env(id) == env {
+            self.linked.opened_thread = None;
+            self.layout
+                .selected_thread_id
+                .take_if(|selected| selected == id);
+        }
+    }
+
+    /// Only the owner can confirm or remove this row. Its paged snapshot can omit a live thread.
+    pub(super) fn reconcile_opened_thread(
+        &mut self,
+        owner: Option<&str>,
+        item: &conn_state::ShellStreamItem,
+    ) {
+        use conn_state::ShellStreamItem;
+        let Some(open) = self
+            .linked
+            .opened_thread
+            .as_ref()
+            .filter(|open| open.linked_environment.as_deref() == owner)
+        else {
+            return;
+        };
+        let deleted = match item {
+            ShellStreamItem::ThreadRemoved(r) if r.thread_id == open.id => true,
+            ShellStreamItem::ThreadUpdated(u) if u.thread.id == open.id => {
+                u.thread.deleted_at.is_some()
+            }
+            ShellStreamItem::Snapshot(s) => {
+                let Some(row) = s
+                    .snapshot
+                    .threads
+                    .iter()
+                    .chain(&s.snapshot.archived_threads)
+                    .find(|row| row.id == open.id)
+                else {
+                    return;
+                };
+                row.deleted_at.is_some()
+            }
+            _ => return,
+        };
+        if deleted {
+            self.layout
+                .selected_thread_id
+                .take_if(|selected| selected == &open.id);
+        }
+        self.linked.opened_thread = None;
     }
 
     pub(crate) fn open_remote_child(
@@ -433,8 +502,14 @@ impl ConnApp {
             return;
         }
         self.clear_pending_child(cx);
-        self.linked.opened_child =
-            (environment != primary).then(|| (child.to_owned(), environment.to_owned()));
+        self.linked.opened_thread = self
+            .shell
+            .find_thread(child)
+            .is_none()
+            .then(|| OpenedThread {
+                id: child.to_owned(),
+                linked_environment: (environment != primary).then(|| environment.to_owned()),
+            });
         self.select_thread(child, cx);
     }
 
@@ -710,7 +785,10 @@ impl ConnApp {
             return;
         }
         if let Some(environment) = self.linked_environment_of_project(project_id) {
-            self.linked.opened_child = Some((thread_id.to_owned(), environment.to_owned()));
+            self.linked.opened_thread = Some(OpenedThread {
+                id: thread_id.to_owned(),
+                linked_environment: Some(environment.to_owned()),
+            });
         }
     }
 
@@ -1162,6 +1240,15 @@ impl ConnApp {
         }
     }
 
+    fn apply_linked_shell_item(
+        &mut self,
+        owner: &str,
+        item: conn_state::ShellStreamItem,
+    ) -> Option<ShellChange> {
+        self.reconcile_opened_thread(Some(owner), &item);
+        self.linked.shells.apply(owner, item)
+    }
+
     /// Test helper: one batch of `environment_id`'s shell items, applied as its connection's
     /// batch loop applies them.
     #[cfg(test)]
@@ -1174,7 +1261,7 @@ impl ConnApp {
         let changes = items
             .into_iter()
             .filter_map(|item| {
-                let change = self.linked.shells.apply(environment_id, item)?;
+                let change = self.apply_linked_shell_item(environment_id, item)?;
                 (change.projects_changed || !change.threads_changed.is_empty())
                     .then(|| (environment_id.to_owned(), change))
             })
@@ -1908,7 +1995,7 @@ impl ConnApp {
         self.linked.set = None;
         self.linked.shells = LinkedShells::default();
         self.linked.origins = Origins::default();
-        self.linked.opened_child = None;
+        self.linked.opened_thread = None;
         self.linked.opened_scratch = None;
         self.linked.statuses.clear();
         self.linked.dirty.clear();
@@ -2312,7 +2399,7 @@ impl ConnApp {
                     item,
                     conn_contract::OrchestrationV2ShellStreamItem::Synchronized(_)
                 );
-                let change = self.linked.shells.apply(&environment_id, item)?;
+                let change = self.apply_linked_shell_item(&environment_id, item)?;
                 if synchronized {
                     self.linked_shell_synced(&environment_id, true);
                     self.schedule_kept(cx);

@@ -1631,7 +1631,18 @@ impl<'a> SidebarAgents<'a> {
                 ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
                 _ => true,
             };
-            let status = if can_wait && working_for.contains(child.id.as_str()) {
+            let has_working_child = || {
+                working_for.contains(child.id.as_str())
+                    || projection(&child.id).is_some_and(|thread| {
+                        thread.current_subagents().any(|record| {
+                            ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
+                                && record.remote_child.as_ref().is_some_and(|(_, remote_id)| {
+                                    shell.find_thread(remote_id).is_none()
+                                })
+                        })
+                    })
+            };
+            let status = if can_wait && has_working_child() {
                 RowStatus::Waiting
             } else if working {
                 RowStatus::Working

@@ -197,6 +197,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.layout.selected_project_id = Some(session.project_id.clone());
+        self.leave_unlisted_thread(None);
         self.layout.selected_thread_id = None;
         let frozen = self.sidebar_row_of_opening_draft(&session, cx);
         self.drafts.set_frozen_active(frozen);
@@ -739,8 +740,8 @@ impl ConnApp {
                         if was_open {
                             app.layout.selected_project_id = Some(project_id.clone());
                             app.layout.selected_thread_id = Some(final_thread_id.clone());
+                            app.record_launched_thread(&final_thread_id, &project_id);
                         }
-                        app.record_launched_thread(&final_thread_id, &project_id);
                         app.ended_threads.remove(&final_thread_id);
                         app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
                         app.sync_chat(cx);

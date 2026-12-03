@@ -134,22 +134,6 @@ impl PanelSurface {
         }
     }
 
-    /// Whether a thread without a project may show it (see [`RightPanelTab::needs_project`]).
-    #[must_use]
-    pub fn needs_project(&self) -> bool {
-        self.kind().needs_project()
-    }
-
-    /// The surface a thread without a project shows in place of this one: itself, or Tasks.
-    #[must_use]
-    pub fn without_project(self) -> Self {
-        if self.needs_project() {
-            Self::Kind(RightPanelTab::Tasks)
-        } else {
-            self
-        }
-    }
-
     /// The file path of a file surface.
     #[must_use]
     pub fn file_path(&self) -> Option<&str> {
@@ -167,7 +151,9 @@ impl PanelSurface {
 }
 
 impl RightPanelTab {
-    /// Surfaces in the order of Conn's add-surface (`+`) menu.
+    /// Surfaces in the order of Conn's add-surface (`+`) menu. Every built-in surface works in
+    /// every thread, with or without a project: Files browses the folder the agent runs in, and
+    /// a No project thread has one too (Nick, 2026-12-03). Only an add-on can ask for a project.
     pub const MENU_ORDER: [Self; 11] = [
         Self::Browser,
         Self::Api,
@@ -181,25 +167,6 @@ impl RightPanelTab {
         Self::LinkedItems,
         Self::Device,
     ];
-
-    /// Whether the surface belongs to a project, so a thread without one never offers it: the
-    /// Files tree. MCP and API work in every thread (Nick, 2026-11-30): their servers and requests
-    /// are the app's, not a project's. A single file opened from a chat link shows on any thread,
-    /// as in Conn's web app.
-    #[must_use]
-    pub const fn needs_project(&self) -> bool {
-        matches!(self, Self::Files)
-    }
-
-    /// The kind that shows in place of this one on a thread without a project: Tasks.
-    #[must_use]
-    pub fn without_project(self) -> Self {
-        if self.needs_project() {
-            Self::Tasks
-        } else {
-            self
-        }
-    }
 
     /// The surface's single-key shortcut in the add-surface menu.
     #[must_use]

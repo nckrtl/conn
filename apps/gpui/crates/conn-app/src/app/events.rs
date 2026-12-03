@@ -35,14 +35,6 @@ impl ConnApp {
             self.save_thread_panels(cx);
         }
         self.sync_preview_host(cx);
-        if self
-            .right_panel_tabs
-            .settle(self.shown_thread_has_project())
-        {
-            // The active tab needed a project this thread lacks, so Tasks shows instead.
-            self.layout.right_panel_tab = self.right_panel_surface().kind();
-            self.save_thread_panels(cx);
-        }
         self.refresh_selected_outline(cx);
         self.sync_chat_environment(cx);
         self.sync_thread_directory(cx);
@@ -77,7 +69,8 @@ impl ConnApp {
                     .as_ref()
                     .and_then(|d| owner_shell.project(&d.project_id))
                     .map(|p| p.workspace_root.clone())
-            });
+            })
+            .or_else(|| self.scratch_root_of_shown(linked_environment.as_deref()));
         let perf_open = if self.perf_open_pending_chat {
             self.perf_open_pending_chat = false;
             self.perf_open.clone()
@@ -137,16 +130,15 @@ impl ConnApp {
         let terminal_target = self.terminal_target(terminal_thread.as_deref(), root.clone());
         let terminal_connection = self.context_connection();
         // Files reads a linked thread's files on its own machine, like its terminal, and never
-        // falls back to this Mac's server. Other threads read over the primary connection.
-        let files_connection = match self.context_environment() {
-            Some(_) => Some(terminal_connection.clone()),
-            None => self.connection.clone().map(Some),
+        // falls back to this Mac's server. Other threads read over the primary connection. With
+        // no connection yet it reads nothing and says it is connecting.
+        let files_connection = match &linked_environment {
+            Some(_) => terminal_connection.clone(),
+            None => self.connection.clone(),
         };
         let (history_key, history_hostname) = self.browser_history_context(project_id.as_deref());
         self.right_panel.update(cx, |panel, cx| {
-            if let Some(connection) = files_connection {
-                panel.set_files_connection(connection, cx);
-            }
+            panel.set_files_connection(files_connection, cx);
             panel.set_terminal_target(terminal_target, terminal_connection, cx);
             panel.set_environment(environment_id, cx);
             panel.set_browser_history_context(history_key, history_hostname, cx);

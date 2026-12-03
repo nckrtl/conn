@@ -54,6 +54,10 @@ use gpui_kit::component::input::{
 const PREVIEW_TOP_PAD_PX: f32 = 12.0;
 /// What the preview says when a linked file is not on the thread's machine.
 const FILE_NOT_FOUND: &str = "This file does not exist.";
+/// The tree's status lines while it has no folder to list (see `unavailable_status`).
+const NO_THREAD: &str = "Open a thread to browse its files.";
+const NO_FOLDER_YET: &str = "Waiting for this thread's folder\u{2026}";
+const CONNECTING: &str = "Connecting to this thread's server\u{2026}";
 /// Width of the fade at a breadcrumb trail edge that has more crumbs beyond it.
 const CRUMB_FADE_PX: f32 = 14.0;
 const TREE_ROW_HEIGHT_PX: f32 = 28.0;
@@ -362,12 +366,15 @@ impl FilesPanel {
         self.thread_id = thread_id;
     }
 
+    /// Reads files over `connection` from now on. The folder may be known already: a thread on
+    /// another machine shows before that machine's connection is up, so the tree loads here too.
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         self.connection = connection;
         self.context_generation = self.context_generation.wrapping_add(1);
         self.tree.clear();
         self.tree_error = None;
         self.reset_preview(cx);
+        self.load_directory(String::new(), cx);
         cx.notify();
     }
 
@@ -383,6 +390,18 @@ impl FilesPanel {
             PreviewState::Error { path, message } => Some((path.clone(), message.clone())),
             _ => None,
         }
+    }
+
+    /// Test helper: the folder the tree lists, the paths of its rows, and the line it shows
+    /// while it has no folder to list.
+    #[doc(hidden)]
+    pub fn tree_for_test(&self) -> (Option<&str>, Vec<String>, Option<&'static str>) {
+        let rows = self.tree.visible_rows();
+        (
+            self.workspace_root.as_deref(),
+            rows.into_iter().map(|row| row.path).collect(),
+            self.unavailable_status(),
+        )
     }
 
     /// Test helper: shows `directories` (each folder's entries) under `root`, with the
@@ -579,6 +598,25 @@ impl FilesPanel {
             });
         }));
         cx.notify();
+    }
+
+    /// Why the tree has nothing to list yet, if so. Files shows on every thread, so the only
+    /// reasons are no thread, a thread whose folder the server has not named yet, and a folder
+    /// whose server is not connected yet.
+    fn unavailable_status(&self) -> Option<&'static str> {
+        if self.workspace_root.is_none() {
+            return Some(if self.thread.is_some() {
+                NO_FOLDER_YET
+            } else {
+                NO_THREAD
+            });
+        }
+        // A listed folder, a load under way and a load that failed each say more.
+        let waiting = self.connection.is_none()
+            && !self.tree.has_loaded("")
+            && !self.tree.is_root_loading()
+            && self.tree_error.is_none();
+        waiting.then_some(CONNECTING)
     }
 
     /// The project's name for the root crumb: the workspace folder's name.
@@ -1554,8 +1592,8 @@ impl FilesPanel {
             .pt(px(if beside_file { 0.0 } else { 8.0 }));
 
         // Status lines sit where a top-level row's name sits.
-        if self.workspace_root.is_none() {
-            return col.child(tree_status("Open a project to browse files.", muted));
+        if let Some(status) = self.unavailable_status() {
+            return col.child(tree_status(status, muted));
         }
         if self.tree.is_root_loading() && !self.tree.has_loaded("") {
             return col.child(tree_status("Loading files\u{2026}", muted));
@@ -2925,6 +2963,21 @@ mod tests {
                 "error",
                 Box::new(|f| f.tree_error = Some("Could not read the folder.".into())),
             ),
+            (
+                "files-tree-status",
+                "no thread",
+                Box::new(|f| f.workspace_root = None),
+            ),
+            (
+                "files-tree-status",
+                "no folder yet",
+                Box::new(|f| {
+                    f.workspace_root = None;
+                    f.thread = Some("thread-1".into());
+                }),
+            ),
+            // `tree_panel` has no connection and this tree has not loaded.
+            ("files-tree-status", "connecting", Box::new(|_| {})),
         ];
         for (id, name, setup) in states {
             let window = tree_panel(cx, false, setup);
@@ -2936,6 +2989,61 @@ mod tests {
                 assert_eq!(status.size.width, row.size.width, "{name}");
             })
             .unwrap();
+        }
+    }
+
+    /// Files shows on every thread, with or without a project, so its tree never asks for a
+    /// project. It says why it has nothing to list only when there is no thread, no folder for
+    /// the thread yet, or no connection to the folder's server yet.
+    #[gpui_kit::test]
+    fn the_tree_says_what_it_waits_for_and_never_asks_for_a_project(cx: &mut TestAppContext) {
+        let status = |cx: &mut TestAppContext, setup: fn(&mut FilesPanel)| {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+                let (_, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut files = FilesPanel::new(tokens, None, window, cx);
+                        setup(&mut files);
+                        files
+                    })
+                })
+                .unwrap();
+                files.read(cx).tree_for_test().2
+            })
+        };
+        assert_eq!(status(cx, |_| {}), Some(NO_THREAD));
+        assert_eq!(
+            status(cx, |f| {
+                f.workspace_root = None;
+                f.thread = Some("thread-1".into());
+            }),
+            Some(NO_FOLDER_YET)
+        );
+        // A folder is known (a No project thread's scratch folder is one), but not its server.
+        assert_eq!(
+            status(cx, |f| f.workspace_root = Some("/home/orbit".into())),
+            Some(CONNECTING)
+        );
+        // A listed folder shows its rows whatever the connection does next.
+        assert_eq!(
+            status(cx, |f| {
+                f.workspace_root = Some("/home/orbit".into());
+                f.tree
+                    .set_directory_entries("", vec![file_entry("AGENTS.md")]);
+            }),
+            None
+        );
+        // A failed load keeps its own line and its retry.
+        assert_eq!(
+            status(cx, |f| {
+                f.workspace_root = Some("/home/orbit".into());
+                f.tree_error = Some("Could not read the folder.".into());
+            }),
+            None
+        );
+        for line in [NO_THREAD, NO_FOLDER_YET, CONNECTING] {
+            assert!(!line.to_lowercase().contains("project"), "{line}");
         }
     }
 

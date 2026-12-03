@@ -138,13 +138,31 @@ fn a_background_database_query_waits_for_its_thread_and_connections(cx: &mut Tes
     );
 }
 
-/// A thread without a project (General) has no Files: the `+` menu and the tab strip leave it
-/// out and a request to open it opens Tasks instead. MCP, API and Database work in every thread
-/// (Nick, 2026-11-30). A single file (a chat link) still opens, as in Conn's web app.
+/// The folder the Files tree lists, and the line it shows while it has nothing to list.
+fn files_tree(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<ConnApp>,
+) -> (Option<String>, Option<&'static str>) {
+    cx.read(|cx| {
+        let files = app
+            .read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .files_for_test();
+        let (root, _, status) = files.read(cx).tree_for_test();
+        (root.map(str::to_owned), status)
+    })
+}
+
+/// A thread without a project (General) has Files like every thread: the launcher (`Open a
+/// surface`), the `+` menu and the tab strip offer it, every way in opens it, and it lists the
+/// folder the agent runs in, the server's scratch folder (Nick, 2026-12-03). Before, Files was
+/// left out of both lists and a request to open it opened Tasks, so Nick could not read a
+/// No project thread's `AGENTS.md`. MCP, API and Database work in every thread too.
 #[gpui_kit::test]
-fn a_thread_without_a_project_offers_no_files_and_opens_tasks_instead(cx: &mut TestAppContext) {
+fn a_thread_without_a_project_offers_files_and_lists_its_folder(cx: &mut TestAppContext) {
     use conn_state::{PanelSurface, RightPanelTab};
-    let tasks = PanelSurface::Kind(RightPanelTab::Tasks);
+    let files = PanelSurface::Kind(RightPanelTab::Files);
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -154,65 +172,80 @@ fn a_thread_without_a_project_offers_no_files_and_opens_tasks_instead(cx: &mut T
         })
     });
     render_frames(cx, window);
-    let project_gated = [RightPanelTab::Files];
-    let everywhere = [
-        #[cfg(feature = "panel-mcp")]
-        RightPanelTab::Mcp,
-        #[cfg(feature = "panel-api")]
-        RightPanelTab::Api,
-    ];
-    cx.update(|cx| {
-        let (offered, _) = app.read(cx).offered_and_visible_tabs_for_test();
-        for tab in &project_gated {
-            assert!(offered.contains(tab), "a project thread offers {tab:?}");
-        }
-    });
+    let offered_with_a_project = cx.read(|cx| app.read(cx).offered_and_visible_tabs_for_test().0);
+    assert!(offered_with_a_project.contains(&RightPanelTab::Files));
 
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
     render_frames(cx, window);
     cx.update(|cx| {
         let (offered, _) = app.read(cx).offered_and_visible_tabs_for_test();
-        for tab in &project_gated {
-            assert!(!offered.contains(tab), "General does not offer {tab:?}");
-        }
-        for tab in &everywhere {
-            assert!(offered.contains(tab), "General offers {tab:?}");
-        }
-        #[cfg(feature = "panel-database")]
-        assert!(offered.contains(&RightPanelTab::Database));
-        assert!(offered.contains(&RightPanelTab::Tasks));
+        assert_eq!(
+            offered, offered_with_a_project,
+            "General offers what a project thread offers, Files included"
+        );
     });
-    // Every way in to Files: the menu and its keys, and the palette and agent requests (select).
-    for open in 0..2 {
+    assert_eq!(
+        RightPanelTab::from_menu_shortcut("f"),
+        Some(RightPanelTab::Files)
+    );
+
+    // The empty panel lists Files, and its row opens the tree.
+    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("right-panel-launcher-files").is_some(),
+            "`Open a surface` lists Files on a thread without a project"
+        );
+        window.click("right-panel-launcher-files", cx);
+        window.render_frame(cx);
+    });
+    let shows_files = |cx: &mut TestAppContext, way: &str| {
         cx.update(|cx| {
-            app.update(cx, |app, cx| match open {
-                0 => app.add_right_panel_tab(RightPanelTab::Files, cx),
-                _ => app.select_right_panel_tab(RightPanelTab::Files, cx),
+            let app = app.read(cx);
+            assert_eq!(app.right_panel_tabs().active(), Some(&files), "{way}");
+            assert_eq!(app.layout().right_panel_tab, RightPanelTab::Files, "{way}");
+            assert!(app.layout().right_panel_open, "{way}");
+            let (_, visible) = app.offered_and_visible_tabs_for_test();
+            assert!(visible.contains(&files), "{way}: the strip shows the tab");
+        });
+    };
+    shows_files(cx, "the launcher");
+    // It lists the folder the agent sits in: the scratch project's root.
+    let (root, _) = files_tree(cx, &app);
+    assert_eq!(root.as_deref(), Some("/tmp/orbit-parity"));
+
+    // The `+` menu lists it too.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_right_panel_tab(RightPanelTab::Tasks, cx);
+            app.open_right_panel_add_menu_for_test(cx);
+        })
+    });
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("right-panel-add-Files", cx);
+        window.render_frame(cx);
+    });
+    shows_files(cx, "the + menu");
+
+    // The other ways in: the menu's `F` key (add), and the header's `Open in Files`, the
+    // command palette and an agent's `panel_open` (select).
+    for way in ["add", "select"] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.add_right_panel_tab(RightPanelTab::Tasks, cx);
+                match way {
+                    "add" => app.add_right_panel_tab(RightPanelTab::Files, cx),
+                    _ => app.select_right_panel_tab(RightPanelTab::Files, cx),
+                }
             })
         });
         render_frames(cx, window);
-        cx.update(|cx| {
-            let app = app.read(cx);
-            assert_eq!(app.right_panel_tabs().active(), Some(&tasks), "way {open}");
-            assert_eq!(app.layout().right_panel_tab, RightPanelTab::Tasks);
-            assert!(app.layout().right_panel_open);
-            let (_, visible) = app.offered_and_visible_tabs_for_test();
-            assert_eq!(visible, std::slice::from_ref(&tasks));
-        });
+        shows_files(cx, way);
     }
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.add_right_panel_tab(RightPanelTab::Database, cx)
-        })
-    });
-    cx.update(|cx| {
-        let app = app.read(cx);
-        assert_eq!(
-            app.right_panel_tabs().active(),
-            Some(&PanelSurface::Kind(RightPanelTab::Database))
-        );
-    });
-    let file = PanelSurface::File("a.rs".into());
+    // A single file (a chat link) opens as before.
+    let file = PanelSurface::File("AGENTS.md".into());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_right_panel_surface(file.clone(), cx)
@@ -222,11 +255,69 @@ fn a_thread_without_a_project_offers_no_files_and_opens_tasks_instead(cx: &mut T
     cx.update(|cx| assert_eq!(app.read(cx).right_panel_tabs().active(), Some(&file)));
 }
 
-/// An agent's `files_reveal` and `files_selection` on a thread without a project get an error at
-/// once. Files is swapped for Tasks there, so no Files view would ever answer, and the agent
-/// would wait out the server's 15 s. A thread with a project is answered as before.
+/// An agent's `panel_open` for Files on a No project thread opens Files there, on screen or
+/// waiting in that thread's panel. Before, both opened Tasks.
 #[gpui_kit::test]
-fn files_tools_on_a_thread_without_a_project_fail_at_once(cx: &mut TestAppContext) {
+fn an_agent_opens_files_on_a_thread_without_a_project(cx: &mut TestAppContext) {
+    use conn_state::{PanelSurface, RightPanelTab};
+    let files = PanelSurface::Kind(RightPanelTab::Files);
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_scratch_project_for_test(Some("proj-other"));
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+        })
+    });
+    render_frames(cx, window);
+    let request = || {
+        panel_request(json!({
+            "requestId": "req-open-files",
+            "threadId": "thread-other",
+            "panel": "files",
+            "focusWindow": false,
+        }))
+    };
+    // The user is on another thread: Files waits in the No project thread's panel.
+    let mut answer = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_files_action_for_test(request(), None, None, cx)
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+    let response = answer.try_recv().expect("answered");
+    assert!(response.panel.ok, "{:?}", response.panel.error);
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+    render_frames(cx, window);
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.right_panel_tabs().active(), Some(&files));
+        assert!(app.offered_and_visible_tabs_for_test().1.contains(&files));
+    });
+    // The user is on the thread: it opens at once.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_right_panel_tab(RightPanelTab::Tasks, cx)
+        })
+    });
+    let mut answer = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_files_action_for_test(request(), None, None, cx)
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+    let response = answer.try_recv().expect("answered");
+    assert!(response.panel.ok, "{:?}", response.panel.error);
+    cx.update(|cx| assert_eq!(app.read(cx).right_panel_tabs().active(), Some(&files)));
+}
+
+/// An agent's `files_selection` and `files_reveal` work on a thread without a project as on
+/// any thread: that thread has a Files view to answer. Before, both were refused with "Files
+/// isn't available on threads without a project."
+#[gpui_kit::test]
+fn files_tools_work_on_a_thread_without_a_project(cx: &mut TestAppContext) {
     use conn_contract::source::{FilesAction, SourceLines};
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -235,14 +326,6 @@ fn files_tools_on_a_thread_without_a_project_fail_at_once(cx: &mut TestAppContex
             app.learn_primary_environment_for_test("env-a", cx);
         })
     });
-    let reveal = || FilesAction::Reveal {
-        path: "src/lib.rs".to_owned(),
-        lines: SourceLines {
-            start_line: 1,
-            end_line: 2,
-        },
-        excerpt: "fn main() {}".to_owned(),
-    };
     let ask = |cx: &mut TestAppContext, thread: &str, action: FilesAction| {
         let request = panel_request(json!({
             "requestId": "req-files",
@@ -256,46 +339,57 @@ fn files_tools_on_a_thread_without_a_project_fail_at_once(cx: &mut TestAppContex
             })
         })
     };
-    // The no-project thread is on screen: the case that used to hang.
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
     render_frames(cx, window);
-    for action in [reveal(), FilesAction::Selection] {
-        let mut answer = ask(cx, "thread-other", action);
+    for thread in ["thread-other", "thread-selected"] {
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread(thread, cx)));
+        render_frames(cx, window);
+        let mut answer = ask(cx, thread, FilesAction::Selection);
         render_frames(cx, window);
         cx.run_until_parked();
-        let response = answer
-            .try_recv()
-            .expect("answered without waiting on a Files view");
-        assert!(!response.panel.ok);
-        assert_eq!(
-            response.panel.error.as_deref(),
-            Some("Files isn't available on threads without a project.")
+        let response = answer.try_recv().expect("answered");
+        assert!(response.panel.ok, "{thread}: {:?}", response.panel.error);
+        assert!(
+            response.selection.is_none(),
+            "{thread}: nothing is selected"
         );
-        assert!(response.selection.is_none());
     }
-    // Not on screen: the same error, not "the active thread changed".
-    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    // A reveal on the No project thread reaches its Files view: the file tab opens there.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
     render_frames(cx, window);
-    let mut answer = ask(cx, "thread-other", reveal());
+    let _pending = ask(
+        cx,
+        "thread-other",
+        FilesAction::Reveal {
+            path: "AGENTS.md".to_owned(),
+            lines: SourceLines {
+                start_line: 1,
+                end_line: 2,
+            },
+            excerpt: "# Agents".to_owned(),
+        },
+    );
+    render_frames(cx, window);
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).right_panel_tabs().active(),
+            Some(&conn_state::PanelSurface::File("AGENTS.md".to_owned()))
+        );
+    });
+    // A request for a thread that is not on screen is still told so.
+    let mut answer = ask(cx, "thread-selected", FilesAction::Selection);
     cx.run_until_parked();
     let response = answer.try_recv().expect("answered at once");
     assert_eq!(
         response.panel.error.as_deref(),
-        Some("Files isn't available on threads without a project.")
+        Some("The active thread changed.")
     );
-    // A thread with a project still reads its selection.
-    let mut answer = ask(cx, "thread-selected", FilesAction::Selection);
-    render_frames(cx, window);
-    cx.run_until_parked();
-    let response = answer.try_recv().expect("answered");
-    assert!(response.panel.ok, "{:?}", response.panel.error);
-    assert!(response.selection.is_none());
 }
 
-/// Tabs a thread's project made available stay open when the thread has none, hidden, and the
-/// panel shows Tasks, so they are back if the thread gets a project again.
+/// A thread keeps its Files tab, shown and active, when its project turns out to be the
+/// server's No project. Before, the tab hid and Tasks showed.
 #[gpui_kit::test]
-fn project_tabs_hide_without_a_project_and_come_back_with_one(cx: &mut TestAppContext) {
+fn files_stays_when_a_threads_project_is_the_no_project(cx: &mut TestAppContext) {
     use conn_state::{PanelSurface, RightPanelTab};
     let files = PanelSurface::Kind(RightPanelTab::Files);
     let (window, app) = mount_two_thread_app(cx);
@@ -309,29 +403,23 @@ fn project_tabs_hide_without_a_project_and_come_back_with_one(cx: &mut TestAppCo
         })
     });
     render_frames(cx, window);
-    cx.update(|cx| {
-        app.update(cx, |app, _| {
-            app.set_scratch_project_for_test(Some("proj-parity"))
-        })
-    });
-    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
-    render_frames(cx, window);
-    cx.update(|cx| {
-        let app = app.read(cx);
-        let (_, visible) = app.offered_and_visible_tabs_for_test();
-        assert!(!visible.contains(&files));
-        assert!(app.right_panel_tabs().tabs().contains(&files));
-        assert_eq!(
-            app.right_panel_tabs().active(),
-            Some(&PanelSurface::Kind(RightPanelTab::Tasks))
-        );
-    });
-    cx.update(|cx| app.update(cx, |app, _| app.set_scratch_project_for_test(None)));
-    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
-    cx.update(|cx| {
-        let (_, visible) = app.read(cx).offered_and_visible_tabs_for_test();
-        assert!(visible.contains(&files));
-    });
+    for scratch in [Some("proj-parity"), None] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_scratch_project_for_test(scratch);
+                app.select_thread("thread-selected", cx);
+            })
+        });
+        render_frames(cx, window);
+        cx.update(|cx| {
+            let app = app.read(cx);
+            let (offered, visible) = app.offered_and_visible_tabs_for_test();
+            assert!(offered.contains(&RightPanelTab::Files), "{scratch:?}");
+            assert!(visible.contains(&files), "{scratch:?}");
+            assert_eq!(app.right_panel_tabs().active(), Some(&files), "{scratch:?}");
+            assert_eq!(app.layout().right_panel_tab, RightPanelTab::Files);
+        });
+    }
 }
 
 /// Renders the right panel's header and `+` menu offscreen for a thread with a project and one

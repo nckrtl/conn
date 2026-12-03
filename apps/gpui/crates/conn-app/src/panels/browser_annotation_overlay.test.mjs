@@ -220,6 +220,38 @@ const PAGES = {
   });
 </script>
 </body></html>`,
+  // Edge cases, one per area of the viewport.
+  "/edge": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  .box { position: absolute; }
+  .box .target { margin: 0; }
+  x-scroller { position: absolute; left: 40px; top: 40px; width: 260px; height: 200px; }
+  #axis { left: 340px; top: 40px; width: 200px; height: 30px; overflow-x: clip; overflow-y: visible; }
+  #axis .target { margin: 20px 0 0 20px; }
+  #held { left: 600px; top: 40px; width: 260px; height: 200px; overflow: auto; transform: translate(0, 0); }
+  #held .filler { height: 800px; }
+  #held .target { position: fixed; left: 20px; top: 60px; }
+  #shift { left: 40px; top: 360px; width: 300px; height: 300px; }
+  #lead { height: 20px; }
+  #amb { left: 600px; top: 400px; width: 160px; height: 40px; }
+</style></head><body>
+<x-scroller></x-scroller>
+<div id="axis" class="box"><button id="axis-target" class="target">Axis</button></div>
+<div id="held" class="box"><div class="filler"></div><button id="held-target" class="target">Held</button></div>
+<div id="shift" class="box"><div id="lead"></div><button id="shift-target" class="target">Shift</button></div>
+<div id="amb" class="box"><button id="amb-target" class="target">Ambiguous</button></div>
+<script>
+  customElements.define("x-scroller", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        '<div class="pane" style="height:200px;overflow:auto"><div style="height:60px"></div>' +
+        '<button class="shadow-target" style="display:block;width:160px;height:40px;margin:0 40px;border:0;background:#fff">In shadow pane</button>' +
+        '<div style="height:800px"></div></div>';
+    }
+  });
+</script>
+</body></html>`,
   // A full-screen \`position: fixed\` app shell whose main pane scrolls.
   "/shell": `<!doctype html>
 <html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
@@ -1378,5 +1410,191 @@ test("a pin whose element is gone falls back to its stored position", { skip }, 
     await page.inject();
     await page.setMode(true);
     await pinAt(page, target.px, target.cy, "the pin at its stored position with a broken selector");
+  }, "/pane"),
+);
+
+// Records what the overlay watches: ResizeObserver targets, the layout MutationObserver (the one
+// that watches character data), and capture `scroll` listeners on shadow roots.
+const WATCH = `(() => {
+  const ro = new Map(), mo = new Set(), scroll = new Set();
+  const R = ResizeObserver.prototype, M = MutationObserver.prototype, E = EventTarget.prototype;
+  const [observe, unobserve, disconnect] = [R.observe, R.unobserve, R.disconnect];
+  R.observe = function (target, ...rest) {
+    if (!ro.has(this)) ro.set(this, new Set());
+    ro.get(this).add(target);
+    return observe.call(this, target, ...rest);
+  };
+  R.unobserve = function (target) {
+    ro.get(this)?.delete(target);
+    return unobserve.call(this, target);
+  };
+  R.disconnect = function () {
+    ro.delete(this);
+    return disconnect.call(this);
+  };
+  const [mObserve, mDisconnect] = [M.observe, M.disconnect];
+  M.observe = function (target, options) {
+    if (options && options.characterData === true) mo.add(this);
+    return mObserve.call(this, target, options);
+  };
+  M.disconnect = function () {
+    mo.delete(this);
+    return mDisconnect.call(this);
+  };
+  const [add, remove] = [E.addEventListener, E.removeEventListener];
+  E.addEventListener = function (type, listener, options) {
+    if (this instanceof ShadowRoot && type === "scroll") scroll.add(this);
+    return add.call(this, type, listener, options);
+  };
+  E.removeEventListener = function (type, listener, options) {
+    if (this instanceof ShadowRoot && type === "scroll") scroll.delete(this);
+    return remove.call(this, type, listener, options);
+  };
+  window.__watch = () => ({
+    targets: [...ro.values()].flatMap((set) => [...set]).map((el) => el.id || el.className || el.localName),
+    observers: ro.size,
+    layout: mo.size,
+    shadowScroll: scroll.size,
+  });
+})()`;
+const watched = (page) => page.evaluate("window.__watch()");
+
+test("a pin follows scrolling inside an open shadow root", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, ".shadow-target", "shadow pane pin");
+    const scrollShadow = (top) =>
+      page.evaluate(`document.querySelector("x-scroller").shadowRoot.querySelector(".pane").scrollTop = ${top}`);
+    await scrollShadow(30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the shadow pane");
+    await scrollShadow(0);
+    await pinAt(page, target.px, target.cy, "the pin to come back with the shadow pane");
+  }, "/edge"),
+);
+
+test("clipping on one axis does not hide a pin past the other axis", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#axis-target", "axis pin");
+    const box = await page.rect("#axis");
+    assert.ok(target.cy > box.y + box.height, "the pin point is below the box, which clips only x");
+    await page.evaluate('window.dispatchEvent(new Event("resize"))');
+    await sleep(150);
+    await pinAt(page, target.px, target.cy, "the pin to stay after a re-render");
+  }, "/edge"),
+);
+
+test("a fixed element in a transformed scroll pane is clipped by that pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#held-target", "held pin");
+    await scrollPane(page, "#held", 30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the fixed element in the pane");
+    await scrollPane(page, "#held", 100);
+    const moved = await page.rect("#held-target");
+    const pane = await page.rect("#held");
+    assert.ok(moved.cy < pane.y && moved.cy > 0, "the element is above the pane, inside the viewport");
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+  }, "/edge"),
+);
+
+test("a layout shift that moves the element moves its pin", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "shift pin");
+    // Let the submit reply and its re-render settle, so only the shift itself can move the pin.
+    await sleep(500);
+    const size = await page.evaluate("[document.body.offsetHeight, document.documentElement.scrollHeight].join()");
+    await page.evaluate('document.getElementById("lead").style.height = "80px"');
+    const moved = await page.rect("#shift-target");
+    near(moved.cy, target.cy + 60, "the element moved");
+    assert.equal(
+      await page.evaluate("[document.body.offsetHeight, document.documentElement.scrollHeight].join()"),
+      size,
+      "the page keeps its size",
+    );
+    await pinAt(page, target.px, moved.cy, "the pin to follow the layout shift");
+  }, "/edge"),
+);
+
+test("a selector that matches more than one element after a reload falls back to the stored position", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, "#amb-target", "ambiguous pin");
+    assert.equal(sent.metadata?.connAnchor?.selector, "#amb-target");
+
+    await page.reload();
+    // A second element with the same id, first in document order, somewhere else.
+    await page.evaluate(`(() => {
+      const twin = document.createElement("button");
+      twin.id = "amb-target";
+      twin.style.cssText = "position:absolute;left:400px;top:600px;width:160px;height:40px;margin:0;border:0";
+      document.body.insertBefore(twin, document.body.firstChild);
+    })()`);
+    const twin = await page.evaluate('(() => { const r = document.querySelector("#amb-target").getBoundingClientRect(); return { cx: r.x + r.width / 2, cy: r.y + r.height / 2 }; })()');
+    assert.ok(Math.abs(twin.cy - target.cy) > 100, "the first match is elsewhere");
+    await page.inject();
+    await page.setMode(true);
+    const state = await pinAt(page, target.px, target.cy, "the pin at its stored position");
+    assert.ok(
+      !state.pins.some((pin) => Math.abs(pin.cy - twin.cy) <= 30),
+      "no pin on the other element with the same selector",
+    );
+  }, "/edge"),
+);
+
+test("the overlay releases what it watches when drafts close, pins go and annotate mode ends", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    let now = await watched(page);
+    assert.deepEqual([now.observers, now.layout, now.shadowScroll], [0, 0, 0], "nothing is watched before a pin exists");
+
+    await page.setMode(true);
+    await annotate(page, "#in-pane", "watched pin");
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return w.targets.includes("in-pane") && w.layout === 1 ? w : null;
+    }, "the pin's element to be watched");
+    assert.equal(now.shadowScroll, 0);
+
+    // A draft in a shadow root watches its element and root until it closes.
+    const card = await hover(page, ".card-button");
+    await page.click(card.px, card.cy);
+    await page.until(async () => (await page.state()).composer, "the composer");
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.targets.includes("card-button") && w.shadowScroll === 1;
+    }, "the draft's element and shadow root to be watched");
+    await page.key("Escape", "Escape", 27);
+    await page.until(async () => !(await page.state()).composer, "Escape to close the composer");
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return !w.targets.includes("card-button") && w.shadowScroll === 0 ? w : null;
+    }, "the cancelled draft to be released");
+    assert.ok(now.targets.includes("in-pane"), "the pin is still watched");
+
+    // A resolved annotation's pin goes, and with it everything the overlay watched.
+    page.submitted[0].status = "resolved";
+    await page.evaluate("window.__connAnnotationsChanged()");
+    await page.until(async () => (await page.state()).pins.length === 0, "the resolved pin to go");
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.observers === 0 && w.layout === 0 && w.shadowScroll === 0;
+    }, "the pruned pin to be released");
+
+    // Annotate mode ends: nothing to position, nothing watched.
+    await annotate(page, "#right", "second pin");
+    await page.until(async () => (await watched(page)).targets.includes("right"), "the new pin to be watched");
+    await page.setMode(false);
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.observers === 0 && w.layout === 0 && w.shadowScroll === 0;
+    }, "everything to be released when annotate mode ends");
   }, "/pane"),
 );

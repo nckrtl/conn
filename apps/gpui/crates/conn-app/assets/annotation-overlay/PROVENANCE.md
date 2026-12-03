@@ -21,15 +21,23 @@
   Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 - **Pins anchored to their element** (the readable `connAnchor*` and `connReflow*` block, plus the call sites in the
   pin, draft and edit code). Every pin follows the element it was made on, not only pins inside modals: through
-  inner scroll containers, fixed and sticky shells, viewport resizes and modals. The walk over clipping ancestors
-  (`overflow` `hidden`, `clip`, `scroll` or `auto`) stops at a modal, a Top Layer element or a `position: fixed`
-  element, and the viewport clips last. A clipped pin hides, and so does the pin of an element that is in the page
+  inner scroll containers (also inside open shadow roots), fixed and sticky shells, viewport resizes, layout shifts
+  and modals. The walk over clipping ancestors follows the flat tree and clips each axis by its own computed
+  `overflow-x` or `overflow-y` (`hidden`, `clip`, `scroll` or `auto`). It stops at a modal or a Top Layer element.
+  A `position: fixed` element skips ancestors up to the one that holds fixed descendants (`transform`,
+  `perspective`, `filter`, `backdrop-filter`, `contain`, `will-change` or `container-type`), which clips it again.
+  The viewport clips last. A clipped pin hides, and so does the pin of an element that is in the page
   but not rendered. A new annotation stores `metadata.connAnchor = { v: 1, selector, fx, fy }`, merged into any
   `metadata` the page's hook returns. `selector` is a unique `#id`, `[data-testid]` or `tag:nth-of-type` path;
   selectors of open shadow roots are joined by ` >>> `. `fx` and `fy` are the clicked point within the element's
   box, from 0 to 1. On load the overlay finds the element again by the selector, and finds it again when the page
-  re-renders it. Stored `x` and `y` stay the fallback when there is no anchor or no element. Scrolls (captured),
-  resizes and a `ResizeObserver` on the page and anchored elements re-render pins at most once per frame.
+  re-renders it. Each selector segment must match exactly one element; an ambiguous selector finds no element.
+  Stored `x` and `y` stay the fallback when there is no anchor or no element.
+  Pins re-render at most once per frame on captured scrolls of the window and of the shadow roots on an anchored
+  element's path, resizes, a `ResizeObserver` on the page and anchored elements, and a `MutationObserver` on the
+  page that ignores the overlay's own host. Each render records the elements it positions, and `connReflowSync`
+  watches exactly those: a cancelled draft or a removed pin is unobserved, and nothing is watched while no
+  anchored pin or draft is shown (annotate mode off, for example).
   Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's
   metadata list hides `connAnchor`. Conn Server keeps `metadata` in the annotation payload, so no contract changed.
   Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).

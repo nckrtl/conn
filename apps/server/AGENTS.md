@@ -108,10 +108,11 @@ shutdown. Follow it byte for byte where a provider can see it.
   flag or `--ignored`.
 - **Build and disk hygiene.** Follow
   [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo`
-  run: check free disk first, run at most about 6 Rust builders per machine, and set
-  `CARGO_INCREMENTAL=0` for a private target. Build `--release` only when a check needs it,
-  such as `tools/check.sh`. Delete your own target and worktree when done, and never clear a
-  shared one. Update the skill in a PR when you find a new build or disk pitfall.
+  run: check free disk against the host's floor, stay within the host's concurrency cap, and
+  set `CARGO_INCREMENTAL=0` for one-shot check, clippy and test runs. Build `--release` only
+  through `tools/check.sh` or release scripts, then run `cargo clean --release`. Remove your
+  own target and worktree when your branch merges or you go idle, and never clear a shared
+  one. Update the skill in a PR when you find a new build or disk pitfall.
 - Stop every process you start, by PID. Never `killall` or `pkill`.
 - Never read or change the working tree of a shared Conn checkout. Work in your own checkout
   or worktree. Give the audit a dedicated upstream checkout for its temporary adapter tests.

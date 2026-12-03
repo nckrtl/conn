@@ -106,12 +106,16 @@ large_enum_variant = "allow"
 [profile.dev]
 # Keep GPUI + dependencies snappy while iterating on workspace crates.
 opt-level = 0
+# File and line in backtraces and the debugger, without full debuginfo in `target`.
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
-# Full debuginfo for every dependency made `target` grow past 140 GB. Line tables keep
-# backtraces and file:line in the debugger; workspace crates keep full debuginfo.
-debug = "line-tables-only"
+# Full debuginfo for every dependency made `target` grow past 140 GB. No debuginfo keeps
+# it small; backtraces still name the functions. `dev-daily` keeps line tables (below).
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = false
 
 # Optimize wire decoding and state reducers even in dev/hot-reload builds so large
 # thread snapshots decode at full speed while conn-app stays opt-level = 0 for fast hot-patches.
@@ -135,6 +139,10 @@ debug = "line-tables-only"
 # A `debug_assert!` in `gpui-pre` must not abort the daily app; `dev`, tests and CI keep them on.
 debug-assertions = false
 overflow-checks = true
+
+[profile.dev-daily.package."*"]
+# Crash reports from the daily app keep file and line for dependency frames.
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3

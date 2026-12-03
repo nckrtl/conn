@@ -84,10 +84,15 @@ large_futures = "warn"
 type_complexity = "allow"
 large_enum_variant = "allow"
 
-[profile.dev.package."*"]
-# Dependencies keep line tables only: backtraces and debugger file:line still work, and
-# `target` stays far smaller. Workspace crates keep full debuginfo.
+[profile.dev]
+# File and line in backtraces and the debugger, without full debuginfo in `target`.
+# Set `debug = true` temporarily when `lldb` needs local variables.
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# No debuginfo for dependencies keeps `target` small. Backtraces still name their functions.
+# Set `debug = true` temporarily when `lldb` needs local variables.
+debug = false
 
 # The helper binaries inside Nick's daily `/Applications/Conn.app` (`conn-browser-panel`,
 # `conn-database-helper`), built by `apps/gpui/scripts/dev-daily.sh`. The same settings as the
@@ -98,3 +103,7 @@ opt-level = 1
 debug = "line-tables-only"
 debug-assertions = false
 overflow-checks = true
+
+[profile.dev-daily.package."*"]
+# Crash reports from the daily app keep file and line for dependency frames.
+debug = "line-tables-only"

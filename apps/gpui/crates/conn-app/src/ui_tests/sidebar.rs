@@ -744,3 +744,101 @@ fn active_direct_agents_have_rows_badges_and_independent_navigation(cx: &mut Tes
     );
     assert_eq!(open_thread(cx, &app).as_deref(), Some("cache"));
 }
+
+#[gpui_kit::test]
+fn native_agent_row_follows_its_parents_record_until_it_has_its_own_run(cx: &mut TestAppContext) {
+    use conn_state::{SubagentRecord, ThreadState, TurnItemStatus};
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let mut shell = agent_sidebar_shell();
+    shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == "cache")
+        .unwrap()
+        .active_run_id = Some("run-1".into());
+    shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == "bench")
+        .unwrap()
+        .latest_run_id = None;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+            assert!(
+                app.thread_open_for_test("cache"),
+                "the sidebar needs the active parent's projection"
+            );
+        })
+    });
+    let mut parent = ThreadState::new("cache");
+    for child in ["bench", "finished"] {
+        let id = format!("task-{child}");
+        parent.subagents.insert(
+            id.clone(),
+            SubagentRecord {
+                id,
+                run_id: Some("run-1".into()),
+                title: child.into(),
+                status: TurnItemStatus::Running,
+                provider_instance_id: "codex".into(),
+                child_thread_id: Some(child.into()),
+                remote_child: None,
+                workflow: false,
+                started_at: None,
+                updated_at: "2026-11-22T15:00:00Z".into(),
+                completed_at: None,
+            },
+        );
+    }
+    for (status, visible) in [
+        (TurnItemStatus::Running, true),
+        (TurnItemStatus::Completed, false),
+    ] {
+        parent.subagents.get_mut("task-bench").unwrap().status = status;
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_thread_for_test("cache".into(), parent.clone(), cx);
+                app.select_thread("idle", cx);
+            })
+        });
+        render_twice(cx, window);
+        assert_eq!(
+            labelled(cx, window, "Working: Benchmark cold start"),
+            visible
+        );
+        assert!(!sidebar_rows(cx, &app).iter().any(|id| id == "finished"));
+    }
+}
+
+#[gpui_kit::test]
+fn completed_agent_row_waits_while_its_subagent_is_working(cx: &mut TestAppContext) {
+    let (window, app) = mount_app(cx);
+    let mut shell = agent_sidebar_shell();
+    let review = shell.threads.iter_mut().find(|t| t.id == "review").unwrap();
+    review.status = conn_contract::OrchestrationV2ShellThreadStatus::Completed;
+    review.pending_background_tasks = Some(Some(vec![
+        from_json(json!({
+            "kind": "subagent", "taskId": "task-coverage", "childThreadId": "grandchild"
+        }))
+        .unwrap(),
+    ]));
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell.clone(), cx)));
+    render_twice(cx, window);
+    assert!(labelled(cx, window, "Waiting: Review cache invalidation"));
+    assert!(!sidebar_rows(cx, &app).iter().any(|id| id == "grandchild"));
+
+    shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == "grandchild")
+        .unwrap()
+        .status = conn_contract::OrchestrationV2ShellThreadStatus::Completed;
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
+    render_twice(cx, window);
+    assert!(!sidebar_rows(cx, &app).iter().any(|id| id == "review"));
+}

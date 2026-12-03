@@ -184,6 +184,7 @@ pub(crate) struct SearchMarks<'a> {
 #[must_use]
 pub(crate) fn render_thread_sidebar(
     shell: &ShellState,
+    agents: &SidebarAgents<'_>,
     layout: &LayoutState,
     workspaces: &[OrbitWorkspace],
     active_workspace: Option<&str>,
@@ -410,7 +411,6 @@ pub(crate) fn render_thread_sidebar(
     // Flat list of threads, scoped to `active_workspace` (either an Orbit workspace or a
     // direct project filter) and live sidebar search when set.
     let now_secs = current_unix_secs();
-    let agents = SidebarAgents::new(shell);
     let open_id = layout.selected_thread_id.as_deref();
     let ancestor = open_id.and_then(|id| shell.listed_ancestor(id)).or(open_id);
     let selected_id = open_id
@@ -1594,35 +1594,44 @@ fn render_pin_indicator(
 pub(crate) struct SidebarAgents<'a>(HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>);
 
 impl<'a> SidebarAgents<'a> {
-    pub(crate) fn new(shell: &'a ShellState) -> Self {
-        use conn_state::thread_details::{ThreadAgentState, shell_thread_live};
+    pub(crate) fn new<'p>(
+        shell: &'a ShellState,
+        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+    ) -> Self {
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
+        use conn_state::thread_details::ThreadAgentState;
+
         let children: Vec<_> = shell
             .every_thread()
             .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
-            .filter_map(|t| Some((shell.agent_parent_id(t)?, t)))
-            .collect();
-        let working = |t: &ThreadShell| {
-            let state = ThreadAgentState::from_shell(t.status);
-            shell_thread_live(t)
-                && (state == ThreadAgentState::Running
+            .filter_map(|child| {
+                let parent = shell.agent_parent_id(child)?;
+                let state = ThreadAgentState::for_child(child, projection(parent));
+                let working = (state == ThreadAgentState::Running
                     || (state == ThreadAgentState::Idle
-                        && matches!(t.activity_run_status, Some(Some(_)))))
-        };
+                        && matches!(child.activity_run_status, Some(Some(_)))))
+                    && child
+                        .pending_runtime_request
+                        .as_ref()
+                        .is_none_or(|r| r.kind == RequestKind::AuthRefresh);
+                Some((parent, child, state, working))
+            })
+            .collect();
         let working_for: HashSet<_> = children
             .iter()
-            .filter(|(_, t)| working(t))
-            .map(|(parent, _)| *parent)
+            .filter(|(_, _, _, working)| *working)
+            .map(|(parent, _, _, _)| *parent)
             .collect();
         let mut agents = Self(HashMap::new());
-        for (parent, child) in children {
-            let state = ThreadAgentState::from_shell(child.status);
-            let status = if working_for.contains(child.id.as_str())
-                && !matches!(state, ThreadAgentState::Stopped | ThreadAgentState::Failed)
-                && (state != ThreadAgentState::Done
-                    || conn_state::sidebar_rows::parks_at_idle(child))
-            {
+        for (parent, child, state, working) in children {
+            let can_wait = match state {
+                ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
+                ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
+                _ => true,
+            };
+            let status = if can_wait && working_for.contains(child.id.as_str()) {
                 RowStatus::Waiting
-            } else if working(child) {
+            } else if working {
                 RowStatus::Working
             } else {
                 continue;

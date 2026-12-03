@@ -592,6 +592,7 @@ impl ConnApp {
             ))
             .child(render_thread_sidebar(
                 &self.shell,
+                &crate::sidebar::thread_list::SidebarAgents::new(&self.shell, |id| self.thread(id)),
                 &self.layout,
                 &self.orbit.workspaces,
                 self.active_workspace.as_deref(),

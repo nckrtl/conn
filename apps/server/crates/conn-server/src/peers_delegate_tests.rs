@@ -290,7 +290,12 @@ fn gateway(environment: String, url: String, token: String) -> OrbitAccess {
 
 /// Stores a full-access peer link to `there` whose token is `token`, as a link's pairing does.
 async fn store_link(peers: &Arc<PeerLinks>, there: &Server, token: &str) {
-    let (id, url) = (there.id(), there.url.clone());
+    store_link_with(peers, there, token, "full-access").await;
+}
+
+/// [`store_link`] at `access`.
+async fn store_link_with(peers: &Arc<PeerLinks>, there: &Server, token: &str, access: &str) {
+    let (id, url, access) = (there.id(), there.url.clone(), access.to_owned());
     let now = now_ms();
     peers
         .change(move |rows| {
@@ -299,7 +304,7 @@ async fn store_link(peers: &Arc<PeerLinks>, there: &Server, token: &str) {
                 secret_name: "peer-link-delegate".into(),
                 label: "There".into(),
                 urls: vec![url],
-                access: "full-access".into(),
+                access,
                 linked_at_ms: now,
                 expires_at_ms: now + 60 * 60 * 1000,
                 last_reached_at_ms: None,
@@ -343,6 +348,35 @@ async fn a_peer_link_delegate_is_a_subagent_there() {
     store_link(&here.peers, &there, &link.token).await;
     let (parent, token) = here.running_thread().await;
     assert_child_is_a_subagent(&here, &token, &parent, &there).await;
+}
+
+/// A read-only peer link to a server that has the delegate launch: the task is refused for the
+/// link's access, never with the upgrade message, and nothing starts there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_link_is_refused_for_access_not_version() {
+    let there = Server::start("ro-there", "There", None).await;
+    let link = there
+        .auth()
+        .issue_mcp_client_session(
+            "Here",
+            "read-only",
+            true,
+            ClientInfo::default(),
+            auth::MCP_CLIENT_SESSION_TTL_MS,
+        )
+        .unwrap();
+    let here = Server::start("ro-here", "Here", None).await;
+    store_link_with(&here.peers, &there, &link.token, "read-only").await;
+    let (_, token) = here.running_thread().await;
+    let before = there.engine.shell_snapshot().await.unwrap()["threads"].clone();
+    let (code, message) = refusal(&here.delegate(&token, &there).await);
+    assert_eq!(code, "capability_denied", "{message}");
+    assert!(!message.contains("Update Conn"), "{message}");
+    assert_eq!(
+        there.engine.shell_snapshot().await.unwrap()["threads"],
+        before,
+        "a thread started there"
+    );
 }
 
 /// (b) Orbit's held session (`orbitHeld`), read from the Gateway by the real resolver: for an

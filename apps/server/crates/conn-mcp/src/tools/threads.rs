@@ -711,7 +711,7 @@ pub(super) async fn launch_thread(cx: &Cx<'_>, input: Value) -> ToolResult {
 
 /// `delegate_task_launch`: another environment's `delegate_task` starts its child here, so the
 /// thread keeps `delegatedFrom` and shows under that parent's subagents, never in the main list.
-/// Only a client that may start threads calls it: a peer link, an Orbit held session, or the
+/// Only a client that may start threads may use it: a peer link, an Orbit held session, or the
 /// session Orbit pairs for another Node (a one-time-token session, which no field tells apart
 /// from a device's). Such a session may already start and organize any thread here; the
 /// marker changes only where clients list this one. `conn_thread_launch` still drops
@@ -723,6 +723,8 @@ pub(super) async fn delegate_launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "Only another environment's delegate_task launches a thread this way.",
         ));
     };
+    // A read-only client gets the access refusal, never a doubt about this server's version.
+    cx.writing_caller().await?;
     let from = args
         .get("delegatedFrom")
         .and_then(|from| from_json::<OrchestrationV2LinkedSender>(from.clone()).ok())

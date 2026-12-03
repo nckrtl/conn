@@ -441,14 +441,17 @@ impl ConnApp {
                 if parent.is_some()
                     && t.archived_at.is_none()
                     && t.deleted_at.is_none()
-                    && t.pending_background_tasks
-                        .as_ref()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|tasks| {
-                            tasks
-                                .iter()
-                                .any(|task| matches!(task, BackgroundTask::Subagent(_)))
-                        })
+                    && ((t.subagent_count.unwrap_or_default() > 0
+                        && (t.active_run_id.is_some()
+                            || conn_state::thread_details::shell_thread_live(t)))
+                        || t.pending_background_tasks
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .is_some_and(|tasks| {
+                                tasks
+                                    .iter()
+                                    .any(|task| matches!(task, BackgroundTask::Subagent(_)))
+                            }))
                 {
                     return true;
                 }

@@ -910,6 +910,15 @@ fn nested_native_agent_opens_its_projection_and_waits_for_its_child(cx: &mut Tes
 
 #[gpui_kit::test]
 fn completed_agent_waits_for_a_remote_child_before_its_shell_arrives(cx: &mut TestAppContext) {
+    verify_remote_child_wait(cx, false);
+}
+
+#[gpui_kit::test]
+fn active_agent_waits_for_a_remote_child_before_its_shell_arrives(cx: &mut TestAppContext) {
+    verify_remote_child_wait(cx, true);
+}
+
+fn verify_remote_child_wait(cx: &mut TestAppContext, active: bool) {
     use conn_state::{ThreadState, TurnItemStatus};
 
     cx.executor().allow_parking();
@@ -925,6 +934,11 @@ fn completed_agent_waits_for_a_remote_child_before_its_shell_arrives(cx: &mut Te
         }))
         .unwrap(),
     ]));
+    if active {
+        review.status = conn_contract::OrchestrationV2ShellThreadStatus::Running;
+        review.subagent_count = Some(1);
+        review.pending_background_tasks = Some(Some(Vec::new()));
+    }
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(shell, cx);
@@ -959,7 +973,7 @@ fn completed_agent_waits_for_a_remote_child_before_its_shell_arrives(cx: &mut Te
             waiting
         );
         let rows = sidebar_rows(cx, &app);
-        assert_eq!(rows.iter().any(|id| id == "review"), waiting);
+        assert_eq!(rows.iter().any(|id| id == "review"), active || waiting);
         assert!(!rows.iter().any(|id| id == "grandchild"));
     }
 }

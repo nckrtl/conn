@@ -2,7 +2,9 @@
 //! promote a subagent back to a main thread, any number of times.
 //!
 //! The child's lineage is its current membership: `relationshipToParent: "subagent"`,
-//! `parentThreadId`, and `subagentTaskId`, the parent's task row that its runs report to. The
+//! `parentThreadId`, and `subagentTaskId`, the parent's task row that its runs report to.
+//! `membershipChangedAt` marks a lineage an adopt or promote wrote, so clients trust it over
+//! the parent's history; a child without it may still be listed from that history. The
 //! parent's `subagents` rows, nodes and turn items are task history: they stay when the child
 //! leaves, closed so they never wake the parent. Clients list a thread's subagents by the
 //! children whose lineage names it, so a promoted child leaves the panel and returns to the main
@@ -211,7 +213,8 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
         &child_id,
         "thread.metadata-updated",
         true,
-        |thread, _| {
+        |thread, now| {
+            thread["lineage"]["membershipChangedAt"] = json!(now);
             thread["lineage"]["parentThreadId"] = json!(parent_id);
             thread["lineage"]["relationshipToParent"] = json!("subagent");
             thread["lineage"]["subagentTaskId"] = json!(task_id);
@@ -256,7 +259,8 @@ pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
         &child_id,
         "thread.metadata-updated",
         true,
-        |thread, _| {
+        |thread, now| {
+            thread["lineage"]["membershipChangedAt"] = json!(now);
             thread["lineage"]["parentThreadId"] = Value::Null;
             thread["lineage"]["relationshipToParent"] = Value::Null;
             if let Some(lineage) = thread["lineage"].as_object_mut() {

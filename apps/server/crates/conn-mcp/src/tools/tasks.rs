@@ -203,10 +203,18 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
             command[field] = json!(value);
         }
     }
-    cx.engine()
-        .subagent_membership(command)
-        .await
-        .map_err(membership_refusal)?;
+    // As a remote attachment: the child's live credential loses main-thread access once the
+    // adoption commits, even if this caller disconnects first.
+    let service = cx.service.clone();
+    let adopted = child.to_owned();
+    tokio::spawn(async move {
+        service.config.engine.subagent_membership(command).await?;
+        service.lock_credentials().mark_subagent(&adopted);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| super::internal(e.to_string()))?
+    .map_err(membership_refusal)?;
     let thread = cx.projection(child).await?;
     let lineage = &thread["thread"]["lineage"];
     if lineage["relationshipToParent"] != "subagent" || lineage["parentThreadId"] != parent {
@@ -254,10 +262,25 @@ pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     {
         command["parentThreadId"] = json!(parent);
     }
-    cx.engine()
-        .subagent_membership(command)
-        .await
-        .map_err(membership_refusal)?;
+    let service = cx.service.clone();
+    let promoted = child.to_owned();
+    tokio::spawn(async move {
+        service.config.engine.subagent_membership(command).await?;
+        if let Ok(thread) = service
+            .config
+            .engine
+            .get_thread_projection(promoted.as_str().into())
+            .await
+            && thread["thread"]["lineage"]["relationshipToParent"] != "subagent"
+            && !thread["thread"]["delegatedFrom"].is_object()
+        {
+            service.lock_credentials().restore_main(&promoted);
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| super::internal(e.to_string()))?
+    .map_err(membership_refusal)?;
     let after = cx.projection(child).await?;
     let thread = &after["thread"];
     Ok(json!({

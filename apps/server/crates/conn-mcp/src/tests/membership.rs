@@ -429,3 +429,121 @@ async fn an_adopted_running_child_wakes_its_new_parent_after_a_restart() {
         "interrupted"
     );
 }
+
+/// Adoption takes main-thread access from the child's live credential at once, as a remote
+/// attachment does. Promotion gives it back without interrupting the running turn, and the
+/// child's later turns run as a main thread.
+#[tokio::test(flavor = "current_thread")]
+async fn adoption_downgrades_the_live_credential_and_promotion_restores_it_for_the_next_turn() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full("membership-credential", Some(host.clone()), fake, None);
+    host.0.set(f.service.clone()).ok().unwrap();
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    // The child's session opens last, so the provider holds its servers.
+    let child = running(&f, &mut operator, "Worker").await;
+    let bearer = || {
+        crate::lock(&servers)[0].headers[0]
+            .1
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_owned()
+    };
+    let original = bearer();
+    let caller = |token: &str| f.service.resolve_thread_token(token).unwrap();
+    assert_eq!(caller(&original).thread_id, child);
+    assert!(!caller(&original).subagent && caller(&original).device);
+
+    agent
+        .ok("attach_subagent", json!({"threadId": child}))
+        .await;
+    let downgraded = caller(&original);
+    assert!(downgraded.subagent && !downgraded.device);
+    let mut child_agent = Client::open(&f.service, Caller::Thread(downgraded)).await;
+    assert_eq!(
+        rpc_error(&mut child_agent, "device_open", json!({}))
+            .await
+            .1,
+        "Only main threads can use the Conn Desktop. Ask your parent agent to do this."
+    );
+    let lineage = projection_of(&f, &child).await["thread"]["lineage"].clone();
+    assert!(lineage["membershipChangedAt"].is_string(), "{lineage}");
+
+    agent
+        .ok("detach_subagent", json!({"threadId": child}))
+        .await;
+    assert_eq!(parent_of(&f, &child).await, None);
+    let lineage = projection_of(&f, &child).await["thread"]["lineage"].clone();
+    assert!(lineage["membershipChangedAt"].is_string(), "{lineage}");
+    // The live credential is a main thread's again; the promote did not interrupt the turn.
+    let restored = caller(&original);
+    assert!(!restored.subagent && restored.device);
+    assert!(
+        projection_of(&f, &child).await["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|run| run["status"] == "running")
+    );
+    finish(&mut operator, &child).await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": child, "message": "hang"}),
+        )
+        .await;
+    until_provider_turn(&f, &child).await;
+    let next = bearer();
+    let restored = caller(&next);
+    assert_eq!(restored.thread_id, child);
+    assert!(!restored.subagent && restored.device);
+    assert!(crate::lock(&servers)[0].device_tools);
+    let _ = parent;
+    f.service.config.engine.shutdown().await;
+}
+
+/// A delegated child's session runs as a subagent. Promoted mid-turn, it keeps that turn; its
+/// next turn opens a main thread's session.
+#[tokio::test(flavor = "current_thread")]
+async fn a_promoted_delegate_runs_its_next_turn_as_a_main_thread() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full("membership-promote-session", Some(host.clone()), fake, None);
+    host.0.set(f.service.clone()).ok().unwrap();
+    let (_parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let task = agent.ok("delegate_task", json!({"task": "hang"})).await;
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    until_provider_turn(&f, &child).await;
+    let bearer = || {
+        crate::lock(&servers)[0].headers[0]
+            .1
+            .strip_prefix("Bearer ")
+            .unwrap()
+            .to_owned()
+    };
+    let caller = |token: &str| f.service.resolve_thread_token(token).unwrap();
+    let first = bearer();
+    assert!(caller(&first).subagent && !caller(&first).device);
+
+    agent
+        .ok("detach_subagent", json!({"threadId": child}))
+        .await;
+    // The running turn keeps its session.
+    assert!(caller(&first).subagent);
+    finish(&mut operator, &child).await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": child, "message": "hang"}),
+        )
+        .await;
+    until_provider_turn(&f, &child).await;
+    let next = bearer();
+    assert_ne!(next, first, "the next turn opens a main thread's session");
+    let main = caller(&next);
+    assert_eq!(main.thread_id, child);
+    assert!(!main.subagent && main.device);
+    f.service.config.engine.shutdown().await;
+}

@@ -477,13 +477,15 @@ fn shell_agent(child: &ThreadShell, timeline: Option<&ThreadState>, now_secs: i6
     }
 }
 
-/// Whether the panel of `parent_id` lists `child`, a loaded thread its history names: the
-/// child's lineage is its current membership, so a child promoted to a main thread or moved to
-/// another parent leaves this panel while the parent's timeline keeps its task.
+/// Whether the panel of `parent_id` lists `child`, a loaded thread its history names. A child
+/// an agent adopted or promoted (`membershipChangedAt`) goes by its lineage alone, so once
+/// promoted or moved it leaves this panel while the parent's timeline keeps its task. Any other
+/// child the history names stays listed, as one whose shell row has no `parentThreadId`.
 fn is_current_child(child: &ThreadShell, parent_id: &str) -> bool {
     child.deleted_at.is_none()
         && child.lineage.side_chat != Some(true)
-        && child.lineage.parent_thread_id.as_deref() == Some(parent_id)
+        && (child.lineage.membership_changed_at.is_none()
+            || child.lineage.parent_thread_id.as_deref() == Some(parent_id))
 }
 
 /// Children the timeline lists but the shell does not: `delegate_task` children on another
@@ -849,20 +851,30 @@ mod tests {
         assert_eq!(keys, ["sub"]);
     }
 
-    /// The child's lineage is its current membership. A promoted child leaves its old parent's
-    /// panel and returns to the main list, though the parent's timeline and records still name
-    /// its task; adopted again, or moved to another parent, it follows its lineage.
+    /// A child the parent's history names stays in its panel without a `parentThreadId`, unless
+    /// an agent adopted or promoted it: then its lineage decides. A promoted child leaves the old
+    /// parent's panel and returns to the main list; adopted again, or moved, it follows its
+    /// lineage.
     #[test]
-    fn a_promoted_child_leaves_its_old_parents_panel_and_returns_to_the_list() {
+    fn a_promoted_or_moved_child_leaves_its_old_parents_panel_and_a_legacy_child_stays() {
+        const CHANGED: &str = "2026-12-01T12:30:00Z";
         let subagent_of = |parent: &'static str| {
             move |t: &mut Value| {
                 t["lineage"]["parentThreadId"] = json!(parent);
                 t["lineage"]["relationshipToParent"] = json!("subagent");
+                t["lineage"]["membershipChangedAt"] = json!(CHANGED);
             }
         };
         let promoted = |t: &mut Value| {
             t["lineage"]["parentThreadId"] = Value::Null;
             t["lineage"]["relationshipToParent"] = Value::Null;
+            t["lineage"]["membershipChangedAt"] = json!(CHANGED);
+        };
+        // A child no agent adopted or promoted, whose shell row names no parent (a legacy or
+        // older delegated child): the parent's history still lists it.
+        let legacy = |t: &mut Value| {
+            t["lineage"]["parentThreadId"] = Value::Null;
+            t["lineage"]["relationshipToParent"] = json!("subagent");
         };
         let parent = thread("parent", "p", |_| {});
         let other = thread("other", "p", |_| {});
@@ -916,6 +928,11 @@ mod tests {
             let child = shell.find_thread("child").expect("child");
             (shell.is_listed(child), ShellState::is_child(child))
         };
+
+        let shell = shell_with(thread("child", "p", legacy));
+        assert_eq!(panel(&shell, &parent, Some(&timeline)), ["child"]);
+        assert!(panel(&shell, &other, None).is_empty());
+        assert_eq!(listed(&shell), (false, true));
 
         // Adopted: under the parent, out of the list.
         let shell = shell_with(thread("child", "p", subagent_of("parent")));

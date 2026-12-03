@@ -1123,11 +1123,13 @@ impl Inner {
                         .into(),
                 );
             }
-            let newly_attached = !live.subagent && is_subagent(&context.thread);
-            if (context.fresh || newly_attached) && live.has_background_work() {
+            // Adopted or promoted since the session opened: the next turn gets the
+            // credential of its new role.
+            let role_changed = live.subagent != is_subagent(&context.thread);
+            if (context.fresh || role_changed) && live.has_background_work() {
                 lock(&self.live).remove(thread_id);
                 lock(&self.detached).push((thread_id.to_owned(), live));
-            } else if newly_attached
+            } else if role_changed
                 || changed_policy
                 || live.instance != instance
                 || context.fresh

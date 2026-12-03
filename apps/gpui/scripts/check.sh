@@ -13,6 +13,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> cargo test --workspace"
 cargo test --workspace
 
+# Drives the annotation overlay in headless Chrome; the tests skip themselves when Chrome is missing.
+echo "==> annotation overlay browser tests"
+if command -v node >/dev/null 2>&1; then
+  node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs
+else
+  echo "skipped: node is not installed"
+fi
+
 # The shared GPUI-free core (conn-client, conn-state, conn-theme, conn-orbit, conn-ffi) is its own
 # workspace at the repo root.
 cd "$ROOT/../.."

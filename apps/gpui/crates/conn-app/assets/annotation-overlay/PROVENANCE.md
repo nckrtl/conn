@@ -6,6 +6,17 @@
   `93dda184da382af9cd06062da11bbdcbe9e4ec5e` (#169). Its PR branch built it at `52495101c64f`.
 - **Original source:** [annotation-overlay at the pre-cleanup revision](https://github.com/nckrtl/conn/tree/6a1f49065cd0d27d6806525b80e785b5e90f14e2/packages/annotation-overlay).
 
+## Hand-written changes since the last build
+
+- **Top Layer placement and pins inside modals** (the readable `connTop*` and `connAnchor*` block before the mount
+  code, plus the call sites that use it). While annotate mode is on, a draft is open or a comment is finishing, the
+  host is a `popover="manual"` in the Top Layer, so it paints above every `z-index`, `<dialog>` and `[popover]`.
+  It re-enters the Top Layer when another element enters it, and it moves into the topmost open modal
+  (`dialog:modal`, an open `popover="auto"`, `[aria-modal="true"]`, `[role="dialog"]`, `[role="alertdialog"]`):
+  a `showModal()` dialog makes everything outside it inert, a popover light-dismisses on a press outside it, and
+  script modals trap focus. Otherwise the host stays a plain layer in `<body>`.
+  Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
+
 ## Bridge contract expected by `inject.js`
 
 Provided by `crates/conn-app/src/panels/browser_overlay_bridge.js` over CEF's suppressed `__CONN_OVERLAY_RPC__:` console bridge:

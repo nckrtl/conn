@@ -1,0 +1,804 @@
+// Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals.
+// Run with `node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` from `apps/gpui`.
+//
+// The tests drive a real headless Chrome over the DevTools protocol, because the Top Layer, modal
+// inertness and popover light dismiss only exist in a browser and only react to trusted input.
+// Each page loads the real `browser_overlay_bridge.js` and `inject.js` in the order
+// `BrowserPanel::ensure_overlay_injected` uses; the test answers the bridge's RPC as Conn does.
+// Needs Node 22 or later and Chrome or Chromium. `CONN_OVERLAY_TEST_CHROME` names the binary.
+// Without a browser the tests are skipped.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after, before } from "node:test";
+import { inflateSync } from "node:zlib";
+
+const PREFIX = "__CONN_OVERLAY_RPC__:";
+const bridgeSource = readFileSync(new URL("./browser_overlay_bridge.js", import.meta.url), "utf8");
+const overlaySource = readFileSync(
+  new URL("../../assets/annotation-overlay/inject.js", import.meta.url),
+  "utf8",
+);
+const CONFIGURE =
+  'window.__CONN_GPUI_OVERLAY_BRIDGE__?.configure({ floatingControl: false, dictation: { provider: "host", autoStart: true, stopOnNextElement: true } });';
+const PIXEL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const VIEW = { width: 900, height: 700 };
+
+const chromePath = [
+  process.env.CONN_OVERLAY_TEST_CHROME,
+  process.env.CHROME_PATH,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+].find((path) => path && existsSync(path));
+const skip =
+  !chromePath || typeof WebSocket !== "function"
+    ? "needs Chrome or Chromium (set CONN_OVERLAY_TEST_CHROME) and Node 22 or later"
+    : false;
+
+// The page under annotation. Every modal has a white panel, so a screenshot shows what paints on it.
+const FIXTURE = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font: 14px sans-serif; background: #fff; }
+  button { font: inherit; }
+  .target { display: block; width: 160px; height: 40px; margin: 40px; padding: 0; border: 0; background: #fff; }
+  #spacer { height: 2400px; }
+  dialog { padding: 0; border: 0; background: #fff; }
+  #native { width: 500px; height: 400px; }
+  #native .body { height: 100%; overflow: auto; }
+  #native .filler { height: 1600px; }
+  #moved { width: 420px; height: 300px; margin: 0; left: 50%; top: 50%; transform: translate(-50%, -50%); overflow: hidden; opacity: 0.99; }
+  #pop { width: 440px; height: 320px; padding: 0; border: 0; background: #fff; }
+  #tip { margin: 0; inset: auto; left: 0; top: 0; width: 900px; height: 700px; padding: 0; border: 0; background: #fff; }
+  .portal { position: fixed; inset: 0; z-index: 2147483647; background: rgb(0 0 0 / 0.5); }
+  .panel { position: absolute; left: 200px; top: 150px; width: 500px; height: 400px; background: #fff; }
+</style>
+</head>
+<body>
+<button id="page-target" class="target">Page target</button>
+<dialog id="native"><div class="body"><button id="in-dialog" class="target">In dialog</button><div class="filler"></div></div></dialog>
+<dialog id="second"><button id="in-second" class="target">In second</button></dialog>
+<dialog id="moved"><button id="in-moved" class="target">In moved</button></dialog>
+<div id="pop" popover><button id="in-popover" class="target">In popover</button></div>
+<div id="tip" popover="manual"></div>
+<x-modal id="shadow-modal"></x-modal>
+<div id="spacer"></div>
+<script>
+  window.keys = [];
+  window.addEventListener("keydown", (event) => window.keys.push(event.key));
+
+  // A portal with the highest z-index, appended to the body like a React portal.
+  window.openPortal = () => {
+    const portal = document.createElement("div");
+    portal.id = "portal";
+    portal.className = "portal";
+    portal.innerHTML = '<div class="panel"><button id="in-portal" class="target">In portal</button></div>';
+    document.body.appendChild(portal);
+  };
+
+  // A script modal as Radix, Headless UI and Base UI build one: the rest of the page is inert,
+  // focus that leaves the modal is pulled back, and a press outside the modal closes it.
+  window.openTrap = () => {
+    const modal = document.createElement("div");
+    modal.id = "trap";
+    modal.className = "portal";
+    modal.style.zIndex = "1000";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.innerHTML = '<div class="panel"><button id="in-trap" class="target">In trap</button></div>';
+    for (const sibling of document.body.children) sibling.setAttribute("inert", "");
+    document.body.appendChild(modal);
+    const trap = (event) => {
+      if (!modal.contains(event.target)) modal.querySelector("button").focus();
+    };
+    const dismiss = (event) => {
+      if (modal.contains(event.target)) return;
+      modal.remove();
+      document.removeEventListener("focusin", trap, true);
+      document.removeEventListener("pointerdown", dismiss, true);
+    };
+    document.addEventListener("focusin", trap, true);
+    document.addEventListener("pointerdown", dismiss, true);
+  };
+
+  customElements.define(
+    "x-modal",
+    class extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: "open" }).innerHTML =
+          '<dialog style="width:420px;height:300px;padding:0;border:0;background:#fff"><button id="in-shadow" style="display:block;width:160px;height:40px;margin:40px;border:0;background:#fff">In shadow</button></dialog>';
+      }
+      open() {
+        this.shadowRoot.querySelector("dialog").showModal();
+      }
+    },
+  );
+</script>
+</body>
+</html>`;
+
+// Helpers the tests call inside the page. They find the host wherever the overlay moved it.
+const HELPERS = `(() => {
+  const walk = (root, visit) => {
+    for (const el of root.querySelectorAll("*")) {
+      if (visit(el)) return el;
+      if (el.shadowRoot) {
+        const found = walk(el.shadowRoot, visit);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const host = () => walk(document, (el) => el.id === "conn-annotation-host");
+  const box = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
+  };
+  const deepest = (x, y) => {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  window.__t = {
+    rect: (selector) => box(walk(document, (el) => el.matches(selector))),
+    state() {
+      const h = host();
+      const root = h && h.shadowRoot;
+      if (!root) return null;
+      const parent = h.parentNode;
+      const textarea = root.querySelector("textarea");
+      return {
+        parent: parent ? parent.id || parent.nodeName.toLowerCase() : null,
+        open: h.matches(":popover-open"),
+        inert: h.hasAttribute("inert"),
+        host: box(h),
+        highlights: [...root.querySelectorAll("[data-annotation-highlight]")].map(box),
+        composer: box(textarea),
+        value: textarea ? textarea.value : null,
+        typing: !!textarea && root.activeElement === textarea,
+        plus: box(root.querySelector("[data-annotation-plus]")),
+        pins: [...root.querySelectorAll("[data-annotation-marker]")].map(box),
+      };
+    },
+    // True when the overlay is the topmost hit target at (x, y) and takes input there. An overlay
+    // under a modal, or made inert by one, fails this.
+    onTop(x, y) {
+      const root = host().shadowRoot;
+      const probe = document.createElement("div");
+      probe.style.cssText =
+        "position:fixed;width:2px;height:2px;pointer-events:auto;z-index:2147483647;left:" + (x - 1) + "px;top:" + (y - 1) + "px";
+      root.appendChild(probe);
+      try {
+        return deepest(x, y) === probe;
+      } finally {
+        probe.remove();
+      }
+    },
+  };
+})()`;
+
+class Cdp {
+  constructor(socket) {
+    this.socket = socket;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.listeners = new Set();
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(event.data);
+      if (message.id === undefined) {
+        for (const listener of this.listeners) listener(message);
+        return;
+      }
+      const entry = this.pending.get(message.id);
+      this.pending.delete(message.id);
+      if (!entry) return;
+      if (message.error) entry.reject(new Error(`${entry.method}: ${message.error.message}`));
+      else entry.resolve(message.result);
+    });
+  }
+
+  send(method, params = {}, sessionId) {
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.socket.send(JSON.stringify({ id, method, params, sessionId }));
+    });
+  }
+}
+
+let chrome;
+let cdp;
+let server;
+let origin;
+let profile;
+
+before(async () => {
+  if (skip) return;
+  server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(FIXTURE);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  origin = `http://127.0.0.1:${server.address().port}`;
+
+  profile = mkdtempSync(join(tmpdir(), "conn-overlay-test-"));
+  chrome = spawn(
+    chromePath,
+    [
+      "--headless=new",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--hide-scrollbars",
+      `--window-size=${VIEW.width},${VIEW.height}`,
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] },
+  );
+  const endpoint = await new Promise((resolve, reject) => {
+    let log = "";
+    const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log}`)), 20_000);
+    chrome.stderr.on("data", (chunk) => {
+      log += chunk;
+      const match = /DevTools listening on (ws:\/\/\S+)/.exec(log);
+      if (!match) return;
+      clearTimeout(timer);
+      resolve(match[1]);
+    });
+    chrome.once("exit", (code) => reject(new Error(`Chrome exited with ${code}: ${log}`)));
+  });
+  const socket = new WebSocket(endpoint);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve, { once: true });
+    socket.addEventListener("error", () => reject(new Error("No DevTools connection")), { once: true });
+  });
+  cdp = new Cdp(socket);
+});
+
+after(async () => {
+  cdp?.socket.close();
+  if (chrome && chrome.exitCode === null) {
+    const exited = new Promise((resolve) => chrome.once("exit", resolve));
+    chrome.kill();
+    await exited;
+  }
+  await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
+  if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Opens the fixture with the bridge and the overlay loaded, and annotate mode off.
+async function openPage() {
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+  const send = (method, params) => cdp.send(method, params, sessionId);
+  const submitted = [];
+  const errors = [];
+
+  const evaluate = async (expression) => {
+    const result = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (result.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    }
+    return result.result.value;
+  };
+
+  // Conn's side of the bridge: annotations are stored, dictation is not available.
+  const answer = (message) => {
+    if (message.type !== "rpc") return;
+    let value = null;
+    if (message.op === "list") value = submitted;
+    else if (message.op === "capture") value = PIXEL;
+    else if (message.op === "dictation" || message.op === "dictationSession") value = false;
+    else if (message.op === "submit") {
+      value = { ...message.payload, revision: 1, source: "browser" };
+      submitted.push(value);
+    }
+    evaluate(
+      `window.__CONN_OVERLAY_REPLY__(${JSON.stringify(message.requestId)}, true, ${JSON.stringify(value)})`,
+    ).catch(() => {});
+  };
+  const listener = (message) => {
+    if (message.sessionId !== sessionId) return;
+    if (message.method === "Runtime.exceptionThrown") {
+      errors.push(
+        message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text,
+      );
+    }
+    if (message.method !== "Runtime.consoleAPICalled") return;
+    const text = message.params.args?.[0]?.value;
+    if (typeof text === "string" && text.startsWith(PREFIX)) answer(JSON.parse(text.slice(PREFIX.length)));
+  };
+  cdp.listeners.add(listener);
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Emulation.setDeviceMetricsOverride", { ...VIEW, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const loaded = new Promise((resolve) => {
+    const onLoad = (message) => {
+      if (message.sessionId !== sessionId || message.method !== "Page.loadEventFired") return;
+      cdp.listeners.delete(onLoad);
+      resolve();
+    };
+    cdp.listeners.add(onLoad);
+  });
+  await send("Page.navigate", { url: `${origin}/` });
+  await loaded;
+  await send("Page.bringToFront");
+  await evaluate(HELPERS);
+
+  const mouse = (type, x, y, extra = {}) =>
+    send("Input.dispatchMouseEvent", { type, x, y, button: "none", ...extra });
+  const page = {
+    submitted,
+    errors,
+    evaluate,
+    state: () => evaluate("window.__t.state()"),
+    rect: (selector) => evaluate(`window.__t.rect(${JSON.stringify(selector)})`),
+    onTop: (x, y) => evaluate(`window.__t.onTop(${x}, ${y})`),
+    move: (x, y) => mouse("mouseMoved", x, y),
+    async click(x, y) {
+      await mouse("mouseMoved", x, y);
+      await mouse("mousePressed", x, y, { button: "left", buttons: 1, clickCount: 1 });
+      await mouse("mouseReleased", x, y, { button: "left", clickCount: 1 });
+    },
+    wheel: (x, y, deltaY) => mouse("mouseWheel", x, y, { deltaX: 0, deltaY }),
+    type: (text) => send("Input.insertText", { text }),
+    async key(key, code, keyCode, text) {
+      const event = { key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
+      await send("Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        ...event,
+        ...(text ? { text } : {}),
+      });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+    },
+    // Waits until `read` returns something truthy and returns it.
+    async until(read, what) {
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        const value = await read();
+        if (value) return value;
+        if (Date.now() > deadline)
+          throw new Error(`Timed out waiting for ${what}; state: ${JSON.stringify(await page.state())}`);
+        await sleep(25);
+      }
+    },
+    // Injects as `BrowserPanel::ensure_overlay_injected` does.
+    async inject() {
+      await evaluate(bridgeSource);
+      await evaluate(CONFIGURE);
+      await evaluate(overlaySource);
+      await evaluate("window.__CONN_GPUI_OVERLAY_BRIDGE__?.attachModeSync();");
+      await page.until(async () => (await page.state()) !== null, "the overlay host");
+    },
+    setMode: (active) => evaluate(`window.__CONN_GPUI_OVERLAY_BRIDGE__.setMode(${active})`),
+    // The colour of one screenshot pixel, as [red, green, blue].
+    async pixel(x, y) {
+      const { data } = await send("Page.captureScreenshot", { format: "png" });
+      return decodePng(Buffer.from(data, "base64"))(Math.round(x), Math.round(y));
+    },
+    async close() {
+      cdp.listeners.delete(listener);
+      await cdp.send("Target.closeTarget", { targetId });
+    },
+  };
+  return page;
+}
+
+// Decodes an 8-bit RGB or RGBA PNG and returns a pixel reader.
+function decodePng(png) {
+  let offset = 8;
+  let width = 0;
+  let channels = 0;
+  const chunks = [];
+  while (offset < png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("latin1", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      assert.equal(data[8], 8, "8-bit PNG");
+      channels = data[9] === 6 ? 4 : 3;
+      assert.ok(data[9] === 6 || data[9] === 2, "RGB or RGBA PNG");
+    } else if (type === "IDAT") chunks.push(data);
+    offset += 12 + length;
+  }
+  const raw = inflateSync(Buffer.concat(chunks));
+  const stride = width * channels;
+  const rows = [];
+  let previous = Buffer.alloc(stride);
+  for (let at = 0; at < raw.length; at += stride + 1) {
+    const filter = raw[at];
+    const row = Buffer.from(raw.subarray(at + 1, at + 1 + stride));
+    for (let i = 0; i < stride; i++) {
+      const left = i >= channels ? row[i - channels] : 0;
+      const up = previous[i];
+      const upLeft = i >= channels ? previous[i - channels] : 0;
+      let predicted = 0;
+      if (filter === 1) predicted = left;
+      else if (filter === 2) predicted = up;
+      else if (filter === 3) predicted = (left + up) >> 1;
+      else if (filter === 4) {
+        const p = left + up - upLeft;
+        const a = Math.abs(p - left);
+        const b = Math.abs(p - up);
+        const c = Math.abs(p - upLeft);
+        predicted = a <= b && a <= c ? left : b <= c ? up : upLeft;
+      }
+      row[i] = (row[i] + predicted) & 0xff;
+    }
+    rows.push(row);
+    previous = row;
+  }
+  return (x, y) => [...rows[y].subarray(x * channels, x * channels + 3)];
+}
+
+const near = (actual, expected, what) =>
+  assert.ok(Math.abs(actual - expected) <= 1.5, `${what}: expected about ${expected}, got ${actual}`);
+
+function sameBox(actual, expected, what) {
+  assert.ok(actual, `${what} is shown`);
+  for (const side of ["x", "y", "width", "height"]) near(actual[side], expected[side], `${what} ${side}`);
+}
+
+// Hovers the element, `dx` pixels right of its centre: the highlight frames it and paints on top
+// of whatever holds it. Returns the element's box and the hovered point.
+async function hover(page, selector, dx = 0) {
+  const target = await page.rect(selector);
+  assert.ok(target, `${selector} is in the page`);
+  target.px = target.cx + dx;
+  await page.move(target.px, target.cy);
+  const state = await page.until(async () => {
+    const now = await page.state();
+    return now.highlights.length > 0 && Math.abs(now.highlights[0].x - target.x) <= 1.5 ? now : null;
+  }, `the hover highlight on ${selector}`);
+  sameBox(state.highlights[0], target, "hover highlight");
+  sameBox(state.host, { x: 0, y: 0, ...VIEW }, "host");
+  assert.equal(await page.onTop(target.px, target.cy), true, `the overlay is on top at ${selector}`);
+  // The fixture's targets and panels are white, so only the highlight border can colour this pixel.
+  const [red, green, blue] = await page.pixel(target.x + 1, target.cy);
+  assert.ok(red < 250 || green < 250 || blue < 250, `the highlight border paints over ${selector}`);
+  assert.equal(state.open, true, "the host is in the Top Layer");
+  return target;
+}
+
+// Selects the element, types a comment with real input and submits it.
+async function annotate(page, selector, comment, dx = 0) {
+  const count = page.submitted.length;
+  const target = await hover(page, selector, dx);
+  await page.click(target.px, target.cy);
+  const opened = await page.until(async () => {
+    const now = await page.state();
+    return now.composer ? now : null;
+  }, "the comment composer");
+  assert.equal(await page.onTop(opened.composer.cx, opened.composer.cy), true, "the composer is on top");
+  await page.click(opened.composer.cx, opened.composer.cy);
+  await page.type(comment);
+  const typed = await page.state();
+  assert.equal(typed.value, comment, "the composer takes the typed comment");
+  assert.equal(typed.typing, true, "the composer keeps the focus");
+  await page.key("Enter", "Enter", 13, "\r");
+  await page.until(() => page.submitted.length === count + 1, "the submitted annotation");
+  const sent = page.submitted[count];
+  assert.equal(sent.comment, comment);
+  const pinned = await page.until(async () => {
+    const now = await page.state();
+    return now.pins.length === count + 1 && !now.composer ? now : null;
+  }, "the pin of the new annotation");
+  return { target, sent, state: pinned };
+}
+
+async function withPage(run) {
+  const page = await openPage();
+  try {
+    await run(page);
+    assert.deepEqual(page.errors, [], "no page errors");
+  } finally {
+    await page.close();
+  }
+}
+
+test("a normal page: the host leaves the Top Layer when annotate mode ends", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    let state = await page.state();
+    assert.deepEqual([state.parent, state.open], ["body", false], "idle: a plain layer in the body");
+
+    assert.equal(await page.setMode(true), true);
+    const { sent, state: after } = await annotate(page, "#page-target", "page comment");
+    assert.match(sent.element, /Page target/);
+    assert.equal(after.parent, "body");
+
+    // A page pin stores document coordinates and follows the window scroll.
+    const before = after.pins[0];
+    await page.evaluate("window.scrollTo(0, 30)");
+    state = await page.until(async () => {
+      const now = await page.state();
+      return now.pins[0] && Math.abs(now.pins[0].cy - (before.cy - 30)) <= 1.5 ? now : null;
+    }, "the pin to follow the window scroll");
+    near(state.pins[0].cx, before.cx, "pin x");
+
+    assert.equal(await page.setMode(false), false);
+    state = await page.until(async () => {
+      const now = await page.state();
+      return now.open ? null : now;
+    }, "the host to leave the Top Layer");
+    assert.equal(state.parent, "body");
+    assert.deepEqual(state.pins, []);
+  }),
+);
+
+test("a <dialog> opened with showModal() before the overlay mounts", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.inject();
+    await page.setMode(true);
+    const { sent, state } = await annotate(page, "#in-dialog", "dialog first");
+    assert.match(sent.element, /In dialog/);
+    assert.equal(
+      state.parent,
+      "native",
+      "the host sits in the modal, which makes the rest of the page inert",
+    );
+    assert.equal(await page.evaluate('document.getElementById("native").open'), true);
+  }),
+);
+
+test("a <dialog> opened with showModal() after the overlay mounts", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await hover(page, "#page-target");
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(
+      async () => (await page.state())?.parent === "native",
+      "the host to move into the dialog",
+    );
+    await annotate(page, "#in-dialog", "dialog later");
+
+    // A second modal on top makes the first one inert, so the host moves again.
+    await page.evaluate('document.getElementById("second").showModal()');
+    await page.until(
+      async () => (await page.state())?.parent === "second",
+      "the host to move into the top dialog",
+    );
+    await annotate(page, "#in-second", "second dialog");
+
+    await page.evaluate('document.getElementById("second").close()');
+    await page.until(
+      async () => (await page.state())?.parent === "native",
+      "the host to return to the first dialog",
+    );
+    await hover(page, "#in-dialog", 50);
+
+    await page.evaluate('document.getElementById("native").close()');
+    await page.until(async () => (await page.state())?.parent === "body", "the host to return to the body");
+    await annotate(page, "#page-target", "page after dialogs", 50);
+  }),
+);
+
+test("a dialog the page removes takes the host out of the page; the overlay recovers", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(
+      async () => (await page.state())?.parent === "native",
+      "the host to move into the dialog",
+    );
+    await page.evaluate('document.getElementById("native").remove()');
+    await page.until(async () => (await page.state())?.parent === "body", "the host to return to the body");
+    await annotate(page, "#page-target", "after removal");
+  }),
+);
+
+test("a dialog with a transform and clipping does not move or clip the overlay", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("moved").showModal()');
+    const { state } = await annotate(page, "#in-moved", "moved dialog");
+    assert.equal(state.parent, "moved");
+  }),
+);
+
+test("a pin inside a scrolling modal follows its element", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    const { state } = await annotate(page, "#in-dialog", "scrolling pin");
+    const pin = state.pins[0];
+
+    const scrollTo = (top) => page.evaluate(`document.querySelector("#native .body").scrollTop = ${top}`);
+    await scrollTo(30);
+    const moved = await page.until(async () => {
+      const now = await page.state();
+      return now.pins[0] && Math.abs(now.pins[0].cy - (pin.cy - 30)) <= 1.5 ? now : null;
+    }, "the pin to follow the modal scroll");
+    near(moved.pins[0].cx, pin.cx, "pin x");
+
+    // Scrolled out of the modal's view, the pin must not float over the page behind the modal.
+    await scrollTo(600);
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+    await scrollTo(0);
+    const back = await page.until(async () => {
+      const now = await page.state();
+      return now.pins[0] ? now : null;
+    }, "the pin to return");
+    near(back.pins[0].cy, pin.cy, "pin y");
+
+    // The open composer and its marker follow the element too.
+    const target = await page.rect("#in-dialog");
+    await page.click(target.cx + 40, target.cy);
+    const opened = await page.until(async () => {
+      const now = await page.state();
+      return now.composer && now.plus ? now : null;
+    }, "the composer");
+    await scrollTo(20);
+    const followed = await page.until(async () => {
+      const now = await page.state();
+      return now.plus && Math.abs(now.plus.cy - (opened.plus.cy - 20)) <= 1.5 ? now : null;
+    }, "the draft marker to follow the modal scroll");
+    near(followed.composer.y, opened.composer.y - 20, "composer y");
+    sameBox(followed.highlights.at(-1), await page.rect("#in-dialog"), "selection highlight");
+  }),
+);
+
+test("editing a pin inside a scrolled modal keeps the pin on its element", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    const { state } = await annotate(page, "#in-dialog", "first");
+    await page.evaluate('document.querySelector("#native .body").scrollTop = 25');
+    const scrolled = await page.until(async () => {
+      const now = await page.state();
+      return now.pins[0] && Math.abs(now.pins[0].cy - (state.pins[0].cy - 25)) <= 1.5 ? now : null;
+    }, "the pin to follow the modal scroll");
+
+    // A press on the pin opens its comment; the highlight frames the element where it is now.
+    await page.click(scrolled.pins[0].cx, scrolled.pins[0].cy);
+    const editing = await page.until(async () => {
+      const now = await page.state();
+      return now.composer && now.value === "first" ? now : null;
+    }, "the composer with the stored comment");
+    sameBox(editing.highlights.at(-1), await page.rect("#in-dialog"), "selection highlight");
+    await page.click(editing.composer.cx, editing.composer.cy);
+    await page.key("End", "End", 35);
+    await page.type(" edited");
+    await page.key("Enter", "Enter", 13, "\r");
+    await page.until(() => page.submitted.length === 2, "the edited annotation");
+    assert.equal(page.submitted[1].comment, "first edited");
+    assert.equal(page.submitted[1].id, page.submitted[0].id);
+    const after = await page.until(async () => {
+      const now = await page.state();
+      return now.pins.length === 1 && !now.composer ? now : null;
+    }, "the pin after the edit");
+    near(after.pins[0].cy, scrolled.pins[0].cy, "pin y");
+    near(after.pins[0].cx, scrolled.pins[0].cx, "pin x");
+  }),
+);
+
+test("a [popover] modal stays open while its elements are annotated", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("pop").showPopover()');
+    const { sent, state } = await annotate(page, "#in-popover", "popover comment");
+    assert.match(sent.element, /In popover/);
+    assert.equal(
+      state.parent,
+      "pop",
+      "the host sits in the popover, so a press on the composer is not a press outside it",
+    );
+    assert.equal(await page.evaluate('document.getElementById("pop").matches(":popover-open")'), true);
+  }),
+);
+
+test("a [popover] modal opened before the overlay mounts", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate('document.getElementById("pop").showPopover()');
+    await page.inject();
+    await page.setMode(true);
+    await annotate(page, "#in-popover", "popover first");
+    assert.equal(await page.evaluate('document.getElementById("pop").matches(":popover-open")'), true);
+  }),
+);
+
+test("an element that enters the Top Layer later does not cover the overlay", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await hover(page, "#page-target");
+    // A manual popover over the whole view does not hold the host; the host re-enters the Top Layer above it.
+    await page.evaluate('document.getElementById("tip").showPopover()');
+    await sleep(200);
+    const state = await page.state();
+    assert.deepEqual([state.parent, state.open], ["body", true]);
+    assert.equal(await page.onTop(450, 350), true, "the overlay is above the newer popover");
+  }),
+);
+
+test("a portal modal with the highest z-index, appended after the overlay mounts", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate("window.openPortal()");
+    const { sent, state } = await annotate(page, "#in-portal", "portal comment");
+    assert.match(sent.element, /In portal/);
+    assert.equal(state.parent, "body");
+  }),
+);
+
+test("a script modal that traps focus, closes on outside presses and makes the page inert", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await hover(page, "#page-target");
+    await page.evaluate("window.openTrap()");
+    const { state } = await annotate(page, "#in-trap", "trap comment");
+    assert.equal(state.parent, "trap");
+    assert.equal(state.inert, false);
+    assert.equal(await page.evaluate('!!document.getElementById("trap")'), true, "the modal is still open");
+  }),
+);
+
+test("a modal <dialog> inside a shadow root", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("shadow-modal").open()');
+    const { sent, state } = await annotate(page, "#in-shadow", "shadow comment");
+    assert.match(sent.element, /In shadow/);
+    assert.equal(state.parent, "dialog");
+  }),
+);
+
+test("keys typed in the composer do not reach page shortcuts or close the modal", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    const target = await hover(page, "#in-dialog");
+    await page.click(target.cx, target.cy);
+    const opened = await page.until(async () => {
+      const now = await page.state();
+      return now.composer ? now : null;
+    }, "the composer");
+    await page.click(opened.composer.cx, opened.composer.cy);
+    await page.evaluate("window.keys.length = 0");
+    await page.key("a", "KeyA", 65, "a");
+    await page.key("ArrowLeft", "ArrowLeft", 37);
+    assert.equal((await page.state()).value, "a");
+    assert.deepEqual(await page.evaluate("window.keys"), [], "the page saw no key from the composer");
+
+    await page.key("Escape", "Escape", 27);
+    await page.until(async () => !(await page.state()).composer, "Escape to close the composer");
+    assert.equal(
+      await page.evaluate('document.getElementById("native").open'),
+      true,
+      "Escape left the dialog open",
+    );
+  }),
+);

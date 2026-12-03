@@ -110,8 +110,8 @@ shutdown. Follow it byte for byte where a provider can see it.
   [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo`
   run: check free disk against the host's floor, stay within the host's concurrency cap, and
   set `CARGO_INCREMENTAL=0` for one-shot check, clippy and test runs. Build `--release` only
-  through `tools/check.sh` or release scripts, then run `cargo clean --release`. Remove your
-  own target and worktree when your branch merges or you go idle, and never clear a shared
+  through `tools/check.sh` or release scripts, then run `cargo clean --release` only on a
+  private target you own, never on a shared `CARGO_TARGET_DIR`. Remove your own target and worktree when your branch merges or you go idle, and never clear a shared
   one. Update the skill in a PR when you find a new build or disk pitfall.
 - Stop every process you start, by PID. Never `killall` or `pkill`.
 - Never read or change the working tree of a shared Conn checkout. Work in your own checkout

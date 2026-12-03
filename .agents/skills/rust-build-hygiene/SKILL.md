@@ -56,17 +56,17 @@ To inspect local variables in `lldb`, raise `debug` for one crate locally while 
 
 ## Build discipline
 
-- Do not run `--release` builds outside `tools/check.sh` and the release scripts. A release build compiles a second, optimized copy of the whole dependency graph. Use `dev` or `dev-daily` locally and let CI build release artifacts. Run `cargo clean --release` afterwards.
+- Do not run `--release` builds outside `tools/check.sh` and the release scripts. A release build compiles a second, optimized copy of the whole dependency graph. Use `dev` or `dev-daily` locally and let CI build release artifacts. Afterwards, run `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`.
 - Enable only the crate features you use in discretionary local builds. Do not add `--all-features` or optional features you do not need: each pulls in more crates and another cache entry. Required checks are the exception: `apps/server/tools/check.sh` runs Clippy with `--all-features` on purpose, so run it as written.
 - Each feature or flag combination (check, clippy, test, hot reload, automation, FFI) keeps its own artifacts. Run focused commands (`-p <crate>`, a test filter) while you iterate.
 
 ## Cleanup
 
-- Clean release output you own as soon as it has served its purpose: right after publication succeeds (an install, upload or handoff of the binary), or right after the check that needed it (such as `apps/server/tools/check.sh`). Run `cargo clean --release` in your target, or delete that release folder.
+- Clean release output you own as soon as it has served its purpose: right after publication succeeds (an install, upload or handoff of the binary), or right after the check that needed it (such as `apps/server/tools/check.sh`). In a private target you own, run `cargo clean --release` or delete that release folder. In a shared target, leave release output to its owner and the host's disk guard.
 - When the task ends, remove the temporary release and review worktrees you created, with their private `target/` folders.
 - Remove your own worktree and its `target/` when your branch merges or you go idle. A paused or finished agent leaves no build output behind.
 - When you brief a worker that may build Rust, pass these rules in the brief: the host's concurrency cap, the disk check, the target choice and this cleanup, including release cleanup after publication.
-- Prefer targeted cleanup of your own target. Preview with `cargo clean --dry-run`.
+- Prefer targeted cleanup of your own private target. Every `cargo clean` form acts on the whole `CARGO_TARGET_DIR`, including other builds' artifacts in a shared one, so never run it against a shared target. Preview with `cargo clean --dry-run`.
   - `cargo clean -p <pkg>` removes one package's artifacts.
   - `cargo clean --release` removes only the release profile.
   - `cargo clean --workspace` removes your workspace crates and keeps dependencies.

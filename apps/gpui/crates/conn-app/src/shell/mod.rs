@@ -10,8 +10,10 @@
 //! - Full-height `1px` dividers paint `shell_divider_header` through the top
 //!   `44px` header band and `shell_divider` below.
 
+use std::{cell::Cell, rc::Rc};
+
 use conn_theme::{ShellGeometry, Tokens};
-use gpui_kit::{Div, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{Anchor, Bounds, Corners, Div, ParentElement as _, Pixels, Styled as _, div, px};
 
 use crate::theme::hsla;
 
@@ -36,6 +38,53 @@ pub(crate) struct CardJoin {
     pub(crate) right: bool,
 }
 
+impl CardJoin {
+    pub(crate) fn corners(self, geometry: &ShellGeometry) -> Corners<Pixels> {
+        let top = px(SHELL_TOP_CORNER_PX);
+        let bottom = px(geometry.shell_corner_px);
+        Corners {
+            top_left: if self.left { Pixels::ZERO } else { top },
+            bottom_left: if self.left { Pixels::ZERO } else { bottom },
+            top_right: if self.right { Pixels::ZERO } else { top },
+            bottom_right: if self.right { Pixels::ZERO } else { bottom },
+        }
+    }
+}
+
+/// The shell measures the card content during layout. CEF frames touching its corners
+/// use the same radii, even when a toolbar or footer separates one edge from the card.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CardClip(Rc<Cell<CardContent>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CardContent {
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+}
+
+impl CardClip {
+    pub(crate) fn set(&self, bounds: Bounds<Pixels>, corners: Corners<Pixels>) {
+        self.0.set(CardContent { bounds, corners });
+    }
+
+    pub(crate) fn frame_corners(&self, frame: Bounds<Pixels>) -> Corners<Pixels> {
+        let card = self.0.get();
+        let radius = |corner| {
+            if frame.corner(corner) == card.bounds.corner(corner) {
+                card.corners.corner(corner)
+            } else {
+                Pixels::ZERO
+            }
+        };
+        Corners {
+            top_left: radius(Anchor::TopLeft),
+            top_right: radius(Anchor::TopRight),
+            bottom_left: radius(Anchor::BottomLeft),
+            bottom_right: radius(Anchor::BottomRight),
+        }
+    }
+}
+
 /// Builds a `shell-inner-panel` card: painted with `tokens.shell_inner_fill`,
 /// inset `4px` from exposed window edges, `24px` top / `14px` bottom corner
 /// radii on unjoined sides, and a `0.5px` `tokens.shell_inner_border` on
@@ -43,8 +92,7 @@ pub(crate) struct CardJoin {
 #[must_use]
 pub(crate) fn inset_card(tokens: &Tokens, geometry: &ShellGeometry, join: CardJoin) -> Div {
     let inset = px(geometry.shell_inset_px);
-    let top_corner = px(SHELL_TOP_CORNER_PX);
-    let bottom_corner = px(geometry.shell_corner_px);
+    let corners = join.corners(geometry);
     let border = px(INNER_BORDER_PX);
 
     let mut card = div()
@@ -59,26 +107,22 @@ pub(crate) fn inset_card(tokens: &Tokens, geometry: &ShellGeometry, join: CardJo
         .mb(inset)
         .border_color(hsla(tokens.shell_inner_border))
         .border_t(border)
-        .border_b(border);
+        .border_b(border)
+        .rounded_tl(corners.top_left)
+        .rounded_tr(corners.top_right)
+        .rounded_bl(corners.bottom_left)
+        .rounded_br(corners.bottom_right);
 
     if join.left {
         card = card.border_l(px(0.0));
     } else {
-        card = card
-            .ml(inset)
-            .border_l(border)
-            .rounded_tl(top_corner)
-            .rounded_bl(bottom_corner);
+        card = card.ml(inset).border_l(border);
     }
 
     if join.right {
         card = card.border_r(px(0.0));
     } else {
-        card = card
-            .mr(inset)
-            .border_r(border)
-            .rounded_tr(top_corner)
-            .rounded_br(bottom_corner);
+        card = card.mr(inset).border_r(border);
     }
 
     card
@@ -103,4 +147,39 @@ pub(crate) fn two_tone_divider(tokens: &Tokens, geometry: &ShellGeometry) -> Div
                 .bg(hsla(tokens.shell_divider_header)),
         )
         .child(div().w_full().flex_1().bg(hsla(tokens.shell_divider)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::point;
+
+    #[test]
+    fn a_browser_toolbar_or_footer_keeps_its_join_with_the_frame_square() {
+        let card = Bounds::from_corners(point(px(4.0), px(44.0)), point(px(804.0), px(644.0)));
+        let corners = CardJoin::default().corners(&ShellGeometry::default());
+        let clip = CardClip::default();
+        clip.set(card, corners);
+
+        let below_toolbar =
+            Bounds::from_corners(card.origin + point(px(0.0), px(44.0)), card.bottom_right());
+        assert_eq!(
+            clip.frame_corners(below_toolbar),
+            Corners {
+                bottom_left: corners.bottom_left,
+                bottom_right: corners.bottom_right,
+                ..Default::default()
+            }
+        );
+        let above_footer =
+            Bounds::from_corners(card.origin, card.bottom_right() - point(px(0.0), px(32.0)));
+        assert_eq!(
+            clip.frame_corners(above_footer),
+            Corners {
+                top_left: corners.top_left,
+                top_right: corners.top_right,
+                ..Default::default()
+            }
+        );
+    }
 }

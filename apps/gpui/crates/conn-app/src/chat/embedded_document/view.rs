@@ -92,7 +92,7 @@ pub(crate) struct IsolatedSurface {
     tokens: Tokens,
     ax_id: SharedString,
     ax_label: SharedString,
-    corner_radius_px: f32,
+    panel_clip: Option<crate::shell::CardClip>,
     prefix: String,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
@@ -215,7 +215,7 @@ impl IsolatedSurface {
             tokens,
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
-            corner_radius_px: crate::chat::card_face::CARD_BODY_RADIUS_PX,
+            panel_clip: None,
             prefix,
             page_url,
             _page_server: page_server,
@@ -254,12 +254,12 @@ impl IsolatedSurface {
         surface
     }
 
-    /// Creates an offscreen CEF surface that loads `page_url` directly (no [`LocalPage`] server,
-    /// flush square corners) for web-hosted right panels.
+    /// Loads a web panel’s URL directly and clips its frames to the enclosing shell card.
     pub(crate) fn new_url(
         page_url: String,
         ax_id: impl Into<SharedString>,
         ax_label: impl Into<SharedString>,
+        card_clip: crate::shell::CardClip,
         tokens: Tokens,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -273,7 +273,7 @@ impl IsolatedSurface {
             tokens,
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
-            corner_radius_px: 0.0,
+            panel_clip: Some(card_clip),
             prefix: String::new(),
             page_url,
             _page_server: None,
@@ -626,6 +626,16 @@ impl IsolatedSurface {
         });
     }
 
+    #[cfg(all(test, target_os = "macos", feature = "panel-api"))]
+    pub(crate) fn set_frame_for_test(
+        &mut self,
+        frame: Option<Arc<RenderImage>>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.rendered_frame = frame.map(|image| (1, image));
+        cx.notify();
+    }
+
     /// Pulls a new BGRA frame from CEF only when its generation advances.
     fn refresh_frame(&mut self, cx: &mut Context<'_, Self>) {
         let last_gen = self
@@ -841,7 +851,7 @@ impl Render for IsolatedSurface {
         let visible = self.visible.clone();
         let applied_size = self.applied_size.clone();
         let applied_hidden = self.applied_hidden.clone();
-        let corner_radius_px = self.corner_radius_px;
+        let panel_clip = self.panel_clip.clone();
 
         let page_canvas = canvas(
             move |bounds, window, cx| {
@@ -904,7 +914,10 @@ impl Render for IsolatedSurface {
                     let _ = window.paint_image(
                         bounds,
                         bounds,
-                        Corners::all(px(corner_radius_px)),
+                        panel_clip.as_ref().map_or_else(
+                            || Corners::all(px(crate::chat::card_face::CARD_BODY_RADIUS_PX)),
+                            |clip| clip.frame_corners(bounds),
+                        ),
                         image.clone(),
                         0,
                         false,

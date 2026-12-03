@@ -682,6 +682,7 @@ impl WebPanelHost {
         config: WebPanelConfig,
         tokens: Tokens,
         context: WebPanelContext,
+        card_clip: crate::shell::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -718,6 +719,7 @@ impl WebPanelHost {
                 surface_url,
                 ax_id,
                 label.clone(),
+                card_clip,
                 tokens.clone(),
                 window,
                 cx,
@@ -906,6 +908,11 @@ impl WebPanelHost {
             title: self.preview_title.clone(),
             ..PageFacts::default()
         })
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "panel-api"))]
+    pub(crate) fn surface_for_test(&self) -> &Entity<IsolatedSurface> {
+        &self.surface
     }
 
     #[cfg(test)]
@@ -1343,7 +1350,14 @@ mod tests {
                 assert!(config.requests_store.is_some());
                 config.requests_store = Some(store.path().join("requests.json"));
                 let host = cx.new(|cx| {
-                    let mut host = WebPanelHost::new(config, tokens.clone(), context, window, cx);
+                    let mut host = WebPanelHost::new(
+                        config,
+                        tokens.clone(),
+                        context,
+                        panel.card_clip.clone(),
+                        window,
+                        cx,
+                    );
                     host.test_page = Some(Arc::new(Page(waiting)));
                     host
                 });
@@ -1409,6 +1423,7 @@ mod tests {
                         },
                         tokens.clone(),
                         context,
+                        panel.card_clip.clone(),
                         window,
                         cx,
                     )

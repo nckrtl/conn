@@ -670,6 +670,23 @@ fn render_disabled_primary_secret_card_screenshots() {
     }
 }
 
+fn right_panel_card(window: &gpui_kit::Window, app: &ConnApp) -> gpui_kit::Quad {
+    use gpui_kit::px;
+    let geometry = conn_theme::ShellGeometry::default();
+    let scale = window.scale_factor();
+    let right = (window.viewport_size().width - px(geometry.shell_inset_px)).scale(scale);
+    let fill = crate::theme::hsla(app.tokens_for_test().shell_card);
+    window
+        .painted_quads()
+        .into_iter()
+        .find(|quad| {
+            quad.bounds.right() == right
+                && quad.bounds.top() == px(geometry.header_height_px).scale(scale)
+                && quad.background == fill.into()
+        })
+        .expect("the right panel card")
+}
+
 #[gpui_kit::test]
 fn right_panel_rounds_its_leading_corner_only_at_the_window_edge(cx: &mut TestAppContext) {
     use gpui_kit::px;
@@ -693,17 +710,7 @@ fn right_panel_rounds_its_leading_corner_only_at_the_window_edge(cx: &mut TestAp
         render_frames(cx, window);
         cx.update_window(window, |_, window, cx| {
             let scale = window.scale_factor();
-            let right_edge = (window.viewport_size().width - px(4.0)).scale(scale);
-            let fill = crate::theme::hsla(app.read(cx).tokens_for_test().shell_card);
-            let card = window
-                .painted_quads()
-                .into_iter()
-                .find(|q| {
-                    q.bounds.right() == right_edge
-                        && q.bounds.top() == px(44.0).scale(scale)
-                        && q.background == fill.into()
-                })
-                .expect("the right panel card");
+            let card = right_panel_card(window, app.read(cx));
             let exposed = maximized && !sidebar;
             assert_eq!(
                 card.corner_radii.top_left,
@@ -713,6 +720,122 @@ fn right_panel_rounds_its_leading_corner_only_at_the_window_edge(cx: &mut TestAp
             assert_eq!(card.corner_radii.top_right, px(24.0).scale(scale));
         })
         .expect("the window is open");
+    }
+}
+
+/// A loaded add-on frame fills its tab right up to the shell card's exposed curves.
+#[cfg(all(target_os = "macos", feature = "panel-api"))]
+#[test]
+fn loaded_web_frame_follows_the_right_panel_card_corners() {
+    use crate::panels::addons::{
+        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
+    };
+    use crate::panels::shots;
+    use gpui_kit::{RenderImage, px};
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let mut ctx = headless_shot_context();
+    let theme = conn_theme::theme_by_id("dark-ocean").unwrap();
+    let tokens = conn_theme::Tokens::derive(&theme);
+    let (window, app) = shots::open(
+        &mut ctx,
+        &tokens.clone(),
+        (1100.0, 420.0),
+        move |window, cx| ConnApp::new(theme.id, tokens, None, window, cx),
+    );
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+            app.add_right_panel_tab(
+                conn_state::RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()),
+                cx,
+            );
+        })
+    });
+    ctx.run_until_parked();
+    ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    let surface = ctx.update(|cx| {
+        let app = app.read(cx);
+        let owner = app.panel_owner_for_test("thread-selected");
+        app.right_panel_for_test()
+            .read(cx)
+            .owner_addon_host_for_test(&owner, API_CLIENT_ADDON_ID)
+            .expect("mounted API add-on")
+            .read(cx)
+            .surface_for_test()
+            .clone()
+    });
+
+    let frame_color = image::Rgba([255, 0, 255, 255]);
+    let frame = Arc::new(RenderImage::new(vec![image::Frame::new(
+        image::RgbaImage::from_pixel(1100, 420, frame_color),
+    )]));
+    for (sidebar, maximized) in [(false, true), (true, true), (true, false), (false, false)] {
+        ctx.update(|cx| {
+            app.update(cx, |app, cx| {
+                if app.layout().sidebar_open != sidebar {
+                    app.toggle_sidebar(cx);
+                }
+                if app.right_panel_state_for_test().0 != maximized {
+                    app.toggle_right_panel_maximized(cx);
+                }
+            });
+            surface.update(cx, |surface, cx| surface.set_frame_for_test(None, cx));
+        });
+        ctx.run_until_parked();
+        let (bounds, scale) = ctx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                (right_panel_card(w, app.read(cx)).bounds, w.scale_factor())
+            })
+            .unwrap();
+        let empty = ctx.capture_screenshot(window).unwrap();
+        ctx.update(|cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_frame_for_test(Some(frame.clone()), cx)
+            })
+        });
+        ctx.run_until_parked();
+        ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .unwrap();
+        let loaded = ctx.capture_screenshot(window).unwrap();
+        for left in [true, false] {
+            for top in [true, false] {
+                // Both radii cut off 2px. Only the larger top radius cuts off 6px.
+                // At 10px even the rounded top corner must show the frame.
+                for inset in [2.0, 6.0, 10.0] {
+                    let offset = px(inset).scale(scale);
+                    let x = if left {
+                        bounds.left() + offset
+                    } else {
+                        bounds.right() - offset
+                    };
+                    let y = if top {
+                        bounds.top() + offset
+                    } else {
+                        bounds.bottom() - offset
+                    };
+                    let (x, y) = (x.as_f32() as u32, y.as_f32() as u32);
+                    let exposed = !left || (!sidebar && maximized);
+                    let outside = exposed && (inset == 2.0 || (top && inset == 6.0));
+                    let expected = if outside {
+                        *empty.get_pixel(x, y)
+                    } else {
+                        frame_color
+                    };
+                    assert_eq!(
+                        *loaded.get_pixel(x, y),
+                        expected,
+                        "sidebar={sidebar} maximized={maximized} left={left} top={top} inset={inset}"
+                    );
+                }
+            }
+        }
     }
 }
 

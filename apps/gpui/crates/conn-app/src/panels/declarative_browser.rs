@@ -358,6 +358,7 @@ impl Drop for ChildSession {
 
 /// Native GPUI host for the out-of-process declarative browser panel.
 pub(crate) struct DeclarativeBrowserPanel {
+    card_clip: crate::shell::CardClip,
     tokens: Tokens,
     connection: Option<Connection>,
     environment_id: Option<String>,
@@ -412,15 +413,17 @@ impl DeclarativeBrowserPanel {
     pub(crate) fn new(
         tokens: Tokens,
         connection: Option<Connection>,
+        card_clip: crate::shell::CardClip,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::new_with_binary(tokens, connection, None, cx)
+        Self::new_with_binary(tokens, connection, card_clip, None, cx)
     }
 
     fn new_with_binary(
         tokens: Tokens,
         connection: Option<Connection>,
+        card_clip: crate::shell::CardClip,
         binary_override: Option<PathBuf>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -430,6 +433,7 @@ impl DeclarativeBrowserPanel {
         let watcher = start_mtime_watcher(cx);
 
         let mut panel = Self {
+            card_clip,
             tokens,
             connection,
             environment_id: None,
@@ -672,7 +676,8 @@ impl DeclarativeBrowserPanel {
     ) -> Entity<BrowserPanel> {
         let tokens = self.tokens.clone();
         let connection = self.connection.clone();
-        let browser = cx.new(|cx| BrowserPanel::new(tokens, connection, window, cx));
+        let browser =
+            cx.new(|cx| BrowserPanel::new(tokens, connection, self.card_clip.clone(), window, cx));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -2763,6 +2768,7 @@ mod tests {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
                             None,
+                            Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,
                         )
@@ -2982,6 +2988,7 @@ mod tests {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
                             None,
+                            Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,
                         )
@@ -3197,6 +3204,7 @@ mod tests {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
                             None,
+                            Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,
                         )

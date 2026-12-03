@@ -291,6 +291,7 @@ pub(crate) enum AgentPanelDispatch {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 pub struct RightPanel {
+    pub(crate) card_clip: crate::shell::CardClip,
     tokens: Tokens,
     tab: RightPanelTab,
     tabs: RightPanelTabs,
@@ -489,6 +490,7 @@ impl RightPanel {
             .detach();
 
         Self {
+            card_clip: Default::default(),
             tokens,
             tab: RightPanelTab::Files,
             tabs: {
@@ -630,7 +632,13 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let connection = self.connection.clone();
         let panel = cx.new(|cx| {
-            declarative_browser::DeclarativeBrowserPanel::new(tokens, connection, window, cx)
+            declarative_browser::DeclarativeBrowserPanel::new(
+                tokens,
+                connection,
+                self.card_clip.clone(),
+                window,
+                cx,
+            )
         });
         cx.subscribe_in(
             &panel,
@@ -804,7 +812,8 @@ impl RightPanel {
         }
         let tokens = self.tokens.clone();
         let connection = self.connection.clone();
-        let browser = cx.new(|cx| BrowserPanel::new(tokens, connection, window, cx));
+        let browser =
+            cx.new(|cx| BrowserPanel::new(tokens, connection, self.card_clip.clone(), window, cx));
         cx.subscribe(
             &browser,
             |_, _, action: &annotations::AnnotationAction, cx| {
@@ -1491,7 +1500,16 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
-        let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
+        let host = cx.new(|cx| {
+            web_panel::WebPanelHost::new(
+                config,
+                tokens,
+                context,
+                self.card_clip.clone(),
+                window,
+                cx,
+            )
+        });
         let visible = self.surface_visible
             && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
         let serving = self.addon_serving_tab(id);
@@ -1689,7 +1707,14 @@ impl RightPanel {
             host.clone()
         } else {
             let host = cx.new(|cx| {
-                web_panel::WebPanelHost::new(config, self.tokens.clone(), context, window, cx)
+                web_panel::WebPanelHost::new(
+                    config,
+                    self.tokens.clone(),
+                    context,
+                    self.card_clip.clone(),
+                    window,
+                    cx,
+                )
             });
             host.update(cx, |page, cx| {
                 page.set_visible(false, cx);

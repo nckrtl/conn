@@ -786,6 +786,12 @@ async fn adoption_keeps_held_queue_work_bound_until_resume() {
             json!({"threadId":child,"message":"queued work","mode":"queue"}),
         )
         .await;
+    operator
+        .ok(
+            "conn_thread_send",
+            json!({"threadId":child,"message":"drop this","mode":"queue"}),
+        )
+        .await;
     dispatch(
         &f,
         json!({"type":"thread.stop","commandId":"hold-child","threadId":child}),
@@ -812,6 +818,24 @@ async fn adoption_keeps_held_queue_work_bound_until_resume() {
     );
     assert_eq!(task["childRunId"], queued["id"]);
     assert!(row(&f, &parent, &task["taskId"]).await["completedAt"].is_null());
+    let dropped = projection_of(&f, &child).await["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .max_by_key(|r| r["ordinal"].as_u64())
+        .unwrap()
+        .clone();
+    dispatch(
+        &f,
+        json!({"type":"run.interrupt", "commandId":"drop-held",
+        "threadId":child, "runId":dropped["id"]}),
+    )
+    .await;
+    assert!(row(&f, &parent, &task["taskId"]).await["completedAt"].is_null());
+    let waiting = agent
+        .ok("task_status", json!({"taskId":task["taskId"]}))
+        .await;
+    assert_eq!(waiting["workState"], "working", "{waiting}");
     dispatch(
         &f,
         json!({"type":"queue.resume","commandId":"resume-child","threadId":child}),
@@ -1159,4 +1183,82 @@ async fn forks_and_side_chats_follow_roots_and_participate_in_cycle_checks() {
         Some(parent.as_str())
     );
     f.service.config.engine.shutdown().await;
+}
+
+/// Preparation has no startedAt. A direct Stop or preparation failure still closes the
+/// adopted task, without waiting on its held queue or mistaking a dropped queued run for work.
+#[tokio::test(flavor = "current_thread")]
+async fn an_adopted_preparation_ends_with_held_queue_work() {
+    for failure in [false, true] {
+        let f = fixture("membership-preparation-end");
+        let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+        let child = idle(&mut operator, "Preparing").await;
+        dispatch(
+            &f,
+            json!({
+                "type":"message.dispatch", "commandId":"prepare", "threadId":child,
+                "messageId":"message:prepare", "text":"work", "attachments":[],
+                "dispatchMode":{"type":"defer_start", "workspaceStrategy":{
+                    "type":"worktree", "baseRef":"HEAD", "startFromOrigin":false
+                }}, "createdBy":"user", "creationSource":"web"
+            }),
+        )
+        .await;
+        for text in ["held work", "dropped work"] {
+            operator
+                .ok(
+                    "conn_thread_send",
+                    json!({"threadId":child,"message":text,"mode":"queue"}),
+                )
+                .await;
+        }
+        let task = agent.ok("attach_subagent", json!({"threadId":child})).await;
+        let before = projection_of(&f, &child).await;
+        let runs = before["runs"].as_array().unwrap();
+        let preparing = runs.iter().find(|r| r["status"] == "preparing").unwrap();
+        assert!(preparing["startedAt"].is_null());
+        let dropped = runs.iter().max_by_key(|r| r["ordinal"].as_u64()).unwrap();
+        dispatch(
+            &f,
+            json!({"type":"run.interrupt", "commandId":"drop-queued",
+            "threadId":child, "runId":dropped["id"]}),
+        )
+        .await;
+        // Cancelling a queued turn must not publish a result for the active preparation.
+        assert!(row(&f, &parent, &task["taskId"]).await["completedAt"].is_null());
+        if failure {
+            let db = rusqlite::Connection::open(f.dir.join("engine.sqlite")).unwrap();
+            db.execute("UPDATE entities SET body = json_set(body, '$.queueHeld', json('true')) WHERE thread_id = ?1 AND kind = 'runs' AND json_extract(body, '$.status') = 'queued'", [&child]).unwrap();
+            drop(db);
+            dispatch(&f, json!({"type":"prepared-run.fail", "commandId":"fail-prepare",
+                "threadId":child, "runId":preparing["id"],
+                "failure":{"class":"validation_error", "message":"Setup failed", "code":null, "retryable":false}
+            })).await;
+        } else {
+            dispatch(
+                &f,
+                json!({"type":"thread.stop", "commandId":"stop-prepare", "threadId":child}),
+            )
+            .await;
+        }
+        let expected = if failure { "failed" } else { "interrupted" };
+        let after = projection_of(&f, &child).await;
+        assert!(
+            after["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["status"] == "queued" && r["queueHeld"] == true)
+        );
+        let done = row(&f, &parent, &task["taskId"]).await;
+        assert_eq!(done["status"], expected, "{done}");
+        assert!(done["completedAt"].is_string(), "{done}");
+        let status = agent
+            .ok("task_status", json!({"taskId":task["taskId"]}))
+            .await;
+        assert_eq!(status["workState"], "result_available", "{status}");
+        assert_eq!(status["hasPendingChildRuns"], false, "{status}");
+        assert_eq!(status["status"], expected, "{status}");
+        f.service.config.engine.shutdown().await;
+    }
 }

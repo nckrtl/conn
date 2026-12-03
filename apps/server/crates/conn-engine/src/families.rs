@@ -550,12 +550,13 @@ pub(crate) fn finalize_tasks(tx: &mut Tx<'_>, child_id: &str) -> StoreResult<Vec
 /// held in its child, until a stop is recorded for it, by a cancel or Stop that reached the
 /// task (`cancelledRunId`) or a Stop that ended one of its turns. A stop holds the queue, so
 /// after one, held turns no longer count and the task publishes what its stopped turn left.
+/// Preparation can stop or fail before `startedAt` is set; cancelling a queued turn cannot.
 pub fn held_runs_hold_task(task: &Value, runs: &[&Value]) -> bool {
     task["adoptedAt"].is_string()
         && task["cancelledRunId"].is_null()
         && !runs.iter().any(|run| {
-            matches!(run["status"].as_str(), Some("interrupted" | "cancelled"))
-                && !run["startedAt"].is_null()
+            matches!(run["status"].as_str(), Some("interrupted" | "failed"))
+                || (run["status"] == "cancelled" && !run["startedAt"].is_null())
         })
 }
 

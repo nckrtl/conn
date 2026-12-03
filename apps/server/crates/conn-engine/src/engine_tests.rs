@@ -28,6 +28,9 @@ mod provider_sessions;
 #[path = "engine_tests/steer_fallback.rs"]
 mod steer_fallback;
 
+#[path = "engine_tests/membership.rs"]
+mod membership;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

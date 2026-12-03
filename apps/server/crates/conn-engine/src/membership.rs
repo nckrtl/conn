@@ -32,11 +32,32 @@ fn current_parent(thread: &Value) -> Option<&str> {
 
 /// Membership changes validate the current rows in the same transaction as the write. Any
 /// agent may adopt or promote: membership grants no control, and the tools that control runs
-/// (send, interrupt, cancel) check modes themselves. An archived child stays archived and a
-/// provider-native child keeps its provider's task row; only a deleted one cannot change.
-fn validate_child(child: &Value) -> Result<(), CommandError> {
+/// (send, interrupt, cancel) check modes themselves. An archived child stays archived and an
+/// idle provider-native child keeps its provider's task row. Active native work cannot move:
+/// its provider owns its completion, outside the engine runs that adoption tracks.
+fn validate_child(tx: &Tx<'_>, child: &Value) -> Result<(), CommandError> {
     if !child["deletedAt"].is_null() {
         return reject("A deleted thread cannot change subagent membership.");
+    }
+    let child_id = child["id"].as_str().unwrap_or_default();
+    let native_task_active = if let Some(parent) = current_parent(child) {
+        tx.entities_where(parent, "subagents", "childThreadId", child_id)?
+            .iter()
+            .any(|task| task["origin"] == "provider_native" && families::work_active(task))
+    } else {
+        false
+    };
+    let runless_node_active = tx.entities(child_id, "nodes")?.iter().any(|node| {
+        node["runId"].is_null() && node["kind"] == "root_turn" && families::work_active(node)
+    });
+    let runless_turn_active = tx
+        .entities(child_id, "providerTurns")?
+        .iter()
+        .any(|turn| turn["runAttemptId"].is_null() && families::work_active(turn));
+    if native_task_active || runless_node_active || runless_turn_active {
+        return reject(
+            "An active provider-native child cannot change subagent membership; wait for its work to finish.",
+        );
     }
     Ok(())
 }
@@ -86,7 +107,7 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
     }
     let child = commands::live_thread(tx, &child_id)?;
     let parent = commands::live_thread(tx, &parent_id)?;
-    validate_child(&child)?;
+    validate_child(tx, &child)?;
     check_expected_parent(&c, &child)?;
     let root = parent["lineage"]["rootThreadId"]
         .as_str()
@@ -301,7 +322,7 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
 pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let child_id = c["threadId"].as_str().unwrap_or_default().to_owned();
     let child = commands::live_thread(tx, &child_id)?;
-    validate_child(&child)?;
+    validate_child(tx, &child)?;
     check_expected_parent(&c, &child)?;
     if child["lineage"]["sideChat"] == true {
         return reject(format!(

@@ -174,6 +174,8 @@ fn stop_requested(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<bool
         return Ok(false);
     };
     let settled = !task["result"].is_null()
+        || !task["completedAt"].is_null()
+        || task["status"] == "idle"
         || crate::families::TERMINAL.contains(&task["status"].as_str().unwrap_or("failed"));
     Ok(!settled && commands::interrupt_request(tx, &parent_id, task_run)?.is_some())
 }

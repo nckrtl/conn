@@ -988,11 +988,9 @@ async fn read_task(
     // The engine publishes the row once the task's work settled (`finalizeAppOwnedSubagent`).
     let published = !row["completedAt"].is_null()
         && TERMINAL.contains(&row["status"].as_str().unwrap_or_default());
-    let active = runs.iter().any(|run| {
-        view::is_live(run)
-            && (row["adoptedAt"].is_string()
-                || !(run["status"] == "queued" && run["queueHeld"] == true))
-    });
+    let active = runs
+        .iter()
+        .any(|run| view::is_live(run) && !(run["status"] == "queued" && run["queueHeld"] == true));
     let ran = runs.iter().any(|run| !view::is_live(run));
     let (status, work_state) = if published {
         (task_status(Some(&row)), "result_available")

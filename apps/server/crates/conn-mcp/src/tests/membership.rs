@@ -201,6 +201,9 @@ async fn adopt_and_promote_repeat_idempotently_and_survive_a_restart() {
         .find(|row| row["prompt"] == "follow up")
         .expect("a follow-up task");
     assert_eq!(follow_up["result"], "echo: follow up", "{follow_up}");
+    for field in ["adoptedAt", "detachedAt", "detachedRunOrdinal"] {
+        assert!(follow_up.get(field).is_none(), "{field}: {follow_up}");
+    }
 }
 
 /// A running child adopted by a second parent moves: the first parent's task closes and is
@@ -687,6 +690,89 @@ async fn adopting_a_child_waiting_on_grandchildren_keeps_the_task_open() {
     assert!(woken_for(&f, &new_parent, &task["taskId"]).await);
     assert!(!woken_for(&f, &old_parent, &first["taskId"]).await);
     f.service.config.engine.shutdown().await;
+}
+
+/// Stop holds the queued turn, but the adopted task must publish the running turn's
+/// interruption whether Stop targets the child directly or cascades from its parent.
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_an_adopted_child_with_queued_work_finalizes_the_task() {
+    for stop_parent in [false, true] {
+        let f = fixture("membership-stop-adopted-queue");
+        let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+        let child = running(&f, &mut operator, "Child").await;
+        operator
+            .ok(
+                "conn_thread_send",
+                json!({"threadId":child,"message":"queued work","mode":"queue"}),
+            )
+            .await;
+        let task = agent.ok("attach_subagent", json!({"threadId":child})).await;
+        assert_eq!(task["workState"], "working", "{task}");
+        let before = projection_of(&f, &child).await;
+        let runs = before["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(
+            runs.iter()
+                .all(|run| run["delegatedTaskId"] == task["taskId"])
+        );
+        assert!(runs.iter().any(|run| run["status"] == "running"));
+        assert!(
+            runs.iter()
+                .any(|run| run["status"] == "queued" && run["queueHeld"] != true)
+        );
+
+        dispatch(
+            &f,
+            json!({"type":"thread.stop","commandId":"stop-adopted",
+                "threadId":if stop_parent { &parent } else { &child }}),
+        )
+        .await;
+        let waited = operator
+            .ok(
+                "conn_thread_wait",
+                json!({"threadId":child,"runId":task["childRunId"],"timeoutMs":5000}),
+            )
+            .await;
+        assert_eq!(waited["timedOut"], false, "{waited}");
+        let after = projection_of(&f, &child).await;
+        let runs = after["runs"].as_array().unwrap();
+        assert!(runs.iter().any(|run| run["status"] == "interrupted"));
+        assert!(
+            runs.iter()
+                .any(|run| run["status"] == "queued" && run["queueHeld"] == true)
+        );
+        let done = row(&f, &parent, &task["taskId"]).await;
+        assert_eq!(
+            done["status"], "interrupted",
+            "stop_parent={stop_parent}: {done}"
+        );
+        assert!(done["completedAt"].is_string(), "{done}");
+        // Stop revokes the parent's active caller; read the result from its next turn.
+        if stop_parent {
+            let stopped = operator
+                .ok(
+                    "conn_thread_wait",
+                    json!({"threadId":parent,"timeoutMs":5000}),
+                )
+                .await;
+            assert_eq!(stopped["timedOut"], false, "{stopped}");
+            operator
+                .ok(
+                    "conn_thread_send",
+                    json!({"threadId":parent,"message":"hang","mode":"queue"}),
+                )
+                .await;
+            until_provider_turn(&f, &parent).await;
+            agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        }
+        let status = agent
+            .ok("task_status", json!({"taskId":task["taskId"]}))
+            .await;
+        assert_eq!(status["status"], "interrupted", "{status}");
+        assert_eq!(status["workState"], "result_available", "{status}");
+        assert_eq!(status["hasPendingChildRuns"], false, "{status}");
+        f.service.config.engine.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

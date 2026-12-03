@@ -503,8 +503,7 @@ pub(crate) fn finalize_tasks(tx: &mut Tx<'_>, child_id: &str) -> StoreResult<Vec
             .collect();
         let active = owned.iter().any(|run| {
             !TERMINAL.contains(&run["status"].as_str().unwrap_or_default())
-                && (row["adoptedAt"].is_string()
-                    || !(run["status"] == "queued" && run["queueHeld"] == true))
+                && !(run["status"] == "queued" && run["queueHeld"] == true)
         });
         let result_run = if is_original && row["adoptedAt"].is_null() {
             owned
@@ -793,6 +792,9 @@ pub(crate) fn record_follow_up(tx: &mut Tx<'_>, m: &FollowUpSource<'_>) -> Store
     if let Some(map) = task.as_object_mut() {
         map.remove("cancelledRunId");
         map.remove("progress");
+        map.remove("adoptedAt");
+        map.remove("detachedAt");
+        map.remove("detachedRunOrdinal");
     }
     run["delegatedTaskId"] = json!(task_id);
     tx.append(

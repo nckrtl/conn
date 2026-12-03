@@ -414,25 +414,46 @@ impl ConnApp {
         }
     }
 
-    /// Native children without a run need their parent's projection while its turn or
-    /// background subagents are active, even if a different thread is selected.
+    /// Projections the sidebar needs for native agents without runs and remote agents
+    /// whose environment has not listed them yet.
     fn sidebar_agent_parents(&self) -> impl Iterator<Item = &str> {
+        use conn_contract::OrchestrationV2PendingBackgroundTask as BackgroundTask;
+        use conn_state::thread_details::ThreadAgentState;
+
         let parents: HashSet<_> = self
             .shell
             .every_thread()
             .filter(|t| {
                 t.deleted_at.is_none()
                     && t.archived_at.is_none()
-                    && conn_state::thread_details::ThreadAgentState::needs_parent_record(t)
+                    && ThreadAgentState::needs_parent_record(t)
             })
             .filter_map(|t| self.shell.agent_parent_id(t))
             .collect();
         self.shell
             .every_thread()
-            .filter(move |t| {
+            .filter(move |&t| {
+                let parent = self.shell.agent_parent_id(t);
+                if parent.is_some()
+                    && t.archived_at.is_none()
+                    && t.deleted_at.is_none()
+                    && t.pending_background_tasks
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|tasks| {
+                            tasks
+                                .iter()
+                                .any(|task| matches!(task, BackgroundTask::Subagent(_)))
+                        })
+                {
+                    return true;
+                }
                 parents.contains(t.id.as_str())
                     && (t.active_run_id.is_some()
                         || conn_state::thread_details::shell_thread_live(t)
+                        || parent.is_some_and(|parent| {
+                            ThreadAgentState::for_child(t, self.thread(parent)).is_live()
+                        })
                         || self.thread(&t.id).is_some_and(|projection| {
                             projection
                                 .current_subagents()

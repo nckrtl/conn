@@ -761,9 +761,25 @@ fn direct_agent_question_takes_priority_over_its_working_child(cx: &mut TestAppC
     assert!(labelled(cx, window, "Question: Review cache invalidation"));
 }
 
+fn running_agent_record(child: &str) -> conn_state::SubagentRecord {
+    conn_state::SubagentRecord {
+        id: format!("task-{child}"),
+        run_id: Some("run-1".into()),
+        title: child.into(),
+        status: conn_state::TurnItemStatus::Running,
+        provider_instance_id: "codex".into(),
+        child_thread_id: Some(child.into()),
+        remote_child: None,
+        workflow: false,
+        started_at: None,
+        updated_at: "2026-11-22T15:00:00Z".into(),
+        completed_at: None,
+    }
+}
+
 #[gpui_kit::test]
 fn native_agent_row_follows_its_parents_record_until_it_has_its_own_run(cx: &mut TestAppContext) {
-    use conn_state::{SubagentRecord, ThreadState, TurnItemStatus};
+    use conn_state::{ThreadState, TurnItemStatus};
 
     cx.executor().allow_parking();
     let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
@@ -793,23 +809,8 @@ fn native_agent_row_follows_its_parents_record_until_it_has_its_own_run(cx: &mut
     });
     let mut parent = ThreadState::new("cache");
     for child in ["bench", "finished"] {
-        let id = format!("task-{child}");
-        parent.subagents.insert(
-            id.clone(),
-            SubagentRecord {
-                id,
-                run_id: Some("run-1".into()),
-                title: child.into(),
-                status: TurnItemStatus::Running,
-                provider_instance_id: "codex".into(),
-                child_thread_id: Some(child.into()),
-                remote_child: None,
-                workflow: false,
-                started_at: None,
-                updated_at: "2026-11-22T15:00:00Z".into(),
-                completed_at: None,
-            },
-        );
+        let record = running_agent_record(child);
+        parent.subagents.insert(record.id.clone(), record);
     }
     for (status, visible) in [
         (TurnItemStatus::Running, true),
@@ -857,4 +858,108 @@ fn completed_agent_row_waits_while_its_subagent_is_working(cx: &mut TestAppConte
     cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
     render_twice(cx, window);
     assert!(!sidebar_rows(cx, &app).iter().any(|id| id == "review"));
+}
+
+#[gpui_kit::test]
+fn nested_native_agent_opens_its_projection_and_waits_for_its_child(cx: &mut TestAppContext) {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    use conn_state::ThreadState;
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let mut shell = agent_sidebar_shell();
+    for thread in &mut shell.threads {
+        match thread.id.as_str() {
+            "cache" => thread.active_run_id = Some("run-1".into()),
+            "review" | "grandchild" => {
+                thread.provider_instance_id = "codex".into();
+                thread.status = Status::Idle;
+                thread.latest_run_id = None;
+            }
+            _ => {}
+        }
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+            assert!(app.thread_open_for_test("cache"));
+            assert!(!app.thread_open_for_test("review"));
+            let mut root = ThreadState::new("cache");
+            let agent = running_agent_record("review");
+            root.subagents.insert(agent.id.clone(), agent);
+            app.set_thread_for_test("cache".into(), root, cx);
+            app.select_thread("idle", cx);
+            assert!(
+                app.thread_open_for_test("review"),
+                "the root record makes the direct agent live"
+            );
+
+            let mut review = ThreadState::new("review");
+            let child = running_agent_record("grandchild");
+            review.subagents.insert(child.id.clone(), child);
+            app.set_thread_for_test("review".into(), review, cx);
+            app.select_thread("idle", cx);
+        })
+    });
+    render_twice(cx, window);
+    assert!(labelled(cx, window, "Waiting: Review cache invalidation"));
+    assert!(!sidebar_rows(cx, &app).iter().any(|id| id == "grandchild"));
+}
+
+#[gpui_kit::test]
+fn completed_agent_waits_for_a_remote_child_before_its_shell_arrives(cx: &mut TestAppContext) {
+    use conn_state::{ThreadState, TurnItemStatus};
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let mut shell = agent_sidebar_shell();
+    shell.threads.retain(|t| t.id != "grandchild");
+    let review = shell.threads.iter_mut().find(|t| t.id == "review").unwrap();
+    review.status = conn_contract::OrchestrationV2ShellThreadStatus::Completed;
+    review.pending_background_tasks = Some(Some(vec![
+        from_json(json!({
+            "kind": "subagent", "taskId": "task-grandchild", "childThreadId": "grandchild"
+        }))
+        .unwrap(),
+    ]));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+            assert!(
+                app.thread_open_for_test("review"),
+                "the pending subagent needs its projection"
+            );
+        })
+    });
+    let mut record = running_agent_record("grandchild");
+    record.child_thread_id = None;
+    record.remote_child = Some(("env-remote".into(), "grandchild".into()));
+    for (status, waiting) in [
+        (TurnItemStatus::Running, true),
+        (TurnItemStatus::Completed, false),
+    ] {
+        let mut projection = ThreadState::new("review");
+        record.status = status;
+        projection
+            .subagents
+            .insert(record.id.clone(), record.clone());
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_thread_for_test("review".into(), projection, cx);
+                app.select_thread("idle", cx);
+            })
+        });
+        render_twice(cx, window);
+        assert_eq!(
+            labelled(cx, window, "Waiting: Review cache invalidation"),
+            waiting
+        );
+        let rows = sidebar_rows(cx, &app);
+        assert_eq!(rows.iter().any(|id| id == "review"), waiting);
+        assert!(!rows.iter().any(|id| id == "grandchild"));
+    }
 }

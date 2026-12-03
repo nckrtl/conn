@@ -223,10 +223,6 @@ fn draft_workspace_strategy(draft: &DraftThreadState) -> serde_json::Value {
 pub(crate) const PRIMARY_NOT_READY: &str =
     "Conn is still connecting to this server, so it did not open the panel. Try again in a moment.";
 
-/// Why an agent's Files request (`files_reveal`, `files_selection`) did not run on a thread
-/// without a project: that thread has no Files panel to reveal in or read a selection from.
-const NO_PROJECT_FILES: &str = "Files isn't available on threads without a project.";
-
 /// The connection an agent's panel request came from.
 pub(super) enum PanelOrigin {
     Primary,

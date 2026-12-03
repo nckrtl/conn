@@ -104,6 +104,8 @@ pub(crate) struct IsolatedSurface {
     last_release: Option<Point<Pixels>>,
     #[cfg(test)]
     last_move: Option<(Point<Pixels>, bool)>,
+    #[cfg(test)]
+    sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<BrowserView>>>,
     /// Optional Annotator surface identity `(id, label)` published while this surface is visible.
     annotator_surface: Option<(String, String)>,
@@ -228,6 +230,8 @@ impl IsolatedSurface {
             last_release: None,
             #[cfg(test)]
             last_move: None,
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
@@ -290,6 +294,8 @@ impl IsolatedSurface {
             last_release: None,
             #[cfg(test)]
             last_move: None,
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
@@ -678,11 +684,31 @@ impl IsolatedSurface {
         }
     }
 
+    /// The page point under `position`. A captured drag or release past the page's top or left
+    /// edge keeps its negative offset, so drag controls and selection autoscroll follow it.
     fn local_coords(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
         let bounds = self.last_bounds.get()?;
         let x = (f32::from(position.x) - bounds.x).round() as i32;
         let y = (f32::from(position.y) - bounds.y).round() as i32;
-        Some((x.max(0), y.max(0)))
+        Some((x, y))
+    }
+
+    /// Records a pointer event as the page receives it, view or not.
+    fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
+        #[cfg(test)]
+        self.sent_pointer.push((_kind, _x, _y));
+    }
+
+    /// The pointer events sent to the page, in page coordinates.
+    #[cfg(test)]
+    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+        &self.sent_pointer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+        let bounds = self.last_bounds.get()?;
+        Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
 }
 
@@ -700,6 +726,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("down", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.set_focus(true);
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
@@ -721,6 +748,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("up", x, y);
         #[cfg(test)]
         {
             self.last_release = Some(event.position);
@@ -741,6 +769,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
+        self.note_sent("move", x, y);
         #[cfg(test)]
         {
             self.last_move = Some((event.position, leave));

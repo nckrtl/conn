@@ -349,6 +349,8 @@ pub(crate) struct BrowserPanel {
     /// Fields the Vault fill path put into the page, in order.
     #[cfg(test)]
     filled: RefCell<Vec<VaultLoginField>>,
+    #[cfg(test)]
+    sent_pointer: Vec<(&'static str, i32, i32)>,
 }
 
 impl EventEmitter<AnnotationAction> for BrowserPanel {}
@@ -518,6 +520,8 @@ impl BrowserPanel {
             overlay_injections: Cell::new(0),
             #[cfg(test)]
             filled: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
         }
         .with_reported_title()
     }
@@ -2697,11 +2701,31 @@ impl BrowserPanel {
         })
     }
 
+    /// The page point under `position`. A captured drag or release past the page's top or left
+    /// edge keeps its negative offset, so drag controls and selection autoscroll follow it.
     fn local_coords(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
         let bounds = self.last_bounds.get()?;
         let x = (f32::from(position.x) - bounds.x).round() as i32;
         let y = (f32::from(position.y) - bounds.y).round() as i32;
-        Some((x.max(0), y.max(0)))
+        Some((x, y))
+    }
+
+    /// Records a pointer event as the page receives it, view or not.
+    fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
+        #[cfg(test)]
+        self.sent_pointer.push((_kind, _x, _y));
+    }
+
+    /// The pointer events sent to the page, in page coordinates.
+    #[cfg(test)]
+    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+        &self.sent_pointer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+        let bounds = self.last_bounds.get()?;
+        Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
 }
 
@@ -2725,6 +2749,7 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("down", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.set_focus(true);
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
@@ -2745,6 +2770,7 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("up", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
             view.send_mouse_up(
@@ -2761,6 +2787,7 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
+        self.note_sent("move", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.send_mouse_move(
                 x,

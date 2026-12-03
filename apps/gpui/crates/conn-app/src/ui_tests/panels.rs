@@ -925,6 +925,136 @@ fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
     );
 }
 
+/// Presses at `from`, drags past the page to `to`, and releases there.
+fn drag_out_of_page(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+) {
+    use gpui_kit::test::TestEventExt as _;
+    let button = gpui_kit::MouseButton::Left;
+    cx.update_window(window, |_, w, cx| {
+        w.pointer_move(from, None, cx);
+        w.pointer_down(from, button, cx);
+        w.pointer_move(to, Some(button), cx);
+        w.pointer_up(to, button, cx);
+        w.render_frame(cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
+/// The pointer events a drag from 30px inside the page to 20px past its left edge, then 20px
+/// past its top edge, sends the page, in page coordinates.
+fn drags_past_the_page_edges(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    origin: gpui_kit::Point<gpui_kit::Pixels>,
+    sent: impl Fn(&mut TestAppContext) -> Vec<(&'static str, i32, i32)>,
+) {
+    use gpui_kit::{point, px};
+    let before = sent(cx).len();
+    drag_out_of_page(
+        cx,
+        window,
+        origin + point(px(30.0), px(60.0)),
+        origin + point(px(-20.0), px(60.0)),
+    );
+    drag_out_of_page(
+        cx,
+        window,
+        origin + point(px(60.0), px(30.0)),
+        origin + point(px(60.0), px(-20.0)),
+    );
+    let drags: Vec<_> = sent(cx).into_iter().skip(before).collect();
+    for (end, start) in [((-20, 60), (30, 60)), ((60, -20), (60, 30))] {
+        let down = drags
+            .iter()
+            .position(|event| *event == ("down", start.0, start.1))
+            .unwrap_or_else(|| panic!("the press at {start:?} reached the page: {drags:?}"));
+        let rest = &drags[down..];
+        assert!(
+            rest.contains(&("move", end.0, end.1)),
+            "the drag past the edge reaches the page at {end:?}: {drags:?}"
+        );
+        assert!(
+            rest.contains(&("up", end.0, end.1)),
+            "the release past the edge reaches the page at {end:?}: {drags:?}"
+        );
+    }
+}
+
+/// A drag that leaves the API add-on's page past its left or top edge keeps reporting where the
+/// pointer is, negative offsets included.
+#[cfg(feature = "panel-api")]
+#[gpui_kit::test]
+fn an_addon_drag_past_the_page_edge_keeps_its_signed_position(cx: &mut TestAppContext) {
+    use crate::panels::addons::{
+        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+            app.add_right_panel_tab(
+                conn_state::RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()),
+                cx,
+            );
+        })
+    });
+    render_frames(cx, window);
+    let surface = cx.update(|cx| {
+        let app = app.read(cx);
+        let owner = app.panel_owner_for_test("thread-selected");
+        app.right_panel_for_test()
+            .read(cx)
+            .owner_addon_host_for_test(&owner, API_CLIENT_ADDON_ID)
+            .expect("mounted API add-on")
+            .read(cx)
+            .surface_for_test()
+            .clone()
+    });
+    let origin = cx
+        .read(|cx| surface.read(cx).page_origin_for_test())
+        .expect("the page was laid out");
+    drags_past_the_page_edges(cx, window, origin, |cx| {
+        cx.read(|cx| surface.read(cx).sent_pointer_for_test().to_vec())
+    });
+}
+
+/// A drag that leaves the Browser panel's page past its left or top edge keeps reporting where
+/// the pointer is, negative offsets included.
+#[gpui_kit::test]
+fn a_browser_drag_past_the_page_edge_keeps_its_signed_position(cx: &mut TestAppContext) {
+    let _browser_mode = crate::panels::set_test_declarative_browser_enabled(Some(false));
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.open_browser_tab("https://drag.example/".into(), false, cx);
+        })
+    });
+    render_frames(cx, window);
+    let page = cx
+        .update(|cx| {
+            let app = app.read(cx);
+            let id = app.right_panel_tabs().browser_ids().last()?;
+            app.browser_weak_for_test(id, cx)?.upgrade()
+        })
+        .expect("the shown tab has a browser");
+    let origin = cx
+        .read(|cx| page.read(cx).page_origin_for_test())
+        .expect("the page was laid out");
+    drags_past_the_page_edges(cx, window, origin, |cx| {
+        cx.read(|cx| page.read(cx).sent_pointer_for_test().to_vec())
+    });
+}
+
 /// Each thread keeps its own right panel: tabs, open state, maximize, terminal drawer and
 /// width. They survive switching threads, and a restart through the saved file.
 #[gpui_kit::test]

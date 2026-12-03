@@ -24,7 +24,9 @@
 # not bundled: the app installs them under Application Support on first use.
 #
 # Everything is built, signed and verified in a staging folder beside the destination, then
-# exchanged with it in one atomic rename. A failed run leaves the installed app as it was. A
+# exchanged with it in one atomic rename. A failed run leaves the installed app as it was. Only
+# the folder that was checked before the build is replaced: if the destination changed during
+# the build, the install stops and what is there stays. A
 # running app keeps running the old binary, but its old bundle folder is gone; restart it.
 #
 # Environment:
@@ -67,25 +69,51 @@ done
 
 [[ "$(uname -s)" == "Darwin" ]] || die "builds a macOS app bundle; run it on a Mac"
 [[ "$DEST" == /* && "$DEST" == *.app ]] || die "CONN_APP_DEST must be an absolute path ending in .app (got '$DEST')"
-# A link is not ours to replace, and an app started through one is what fails the sandbox
-# extension and Chromium's signature check. `/Applications/Conn.app` itself is a real folder;
-# `dev-hot.sh`'s link sits in `target/dx` and points at it.
-[[ ! -L "$DEST" ]] || die "$DEST is a symlink; remove the link so a real bundle can take its place"
-[[ ! -e "$DEST" || -d "$DEST" ]] || die "$DEST exists and is not a folder"
 [[ -n "$BUNDLE_ID" ]] || die "CONN_BUNDLE_ID is empty"
-# Replace only a bundle that states this exact id; anything else that holds the name stays. Only
-# read the id of a plist that exists: PlistBuddy prints "File Doesn't Exist, Will Create…" on
-# stdout for a missing one.
-if [[ -e "$DEST" ]]; then
-  INSTALLED_ID=""
+
+# Says why what is at $DEST must not be replaced; prints nothing for a real folder whose
+# Info.plist states exactly $BUNDLE_ID.
+# - A link is not ours to replace, and an app started through one is what fails the sandbox
+#   extension and Chromium's signature check. `/Applications/Conn.app` itself is a real folder;
+#   `dev-hot.sh`'s link sits in `target/dx` and points at it.
+# - Anything else that holds the name stays. Only the id of a plist that exists is read:
+#   PlistBuddy prints "File Doesn't Exist, Will Create…" on stdout for a missing one.
+replace_refusal() {
+  local id=""
+  if [[ -L "$DEST" ]]; then
+    echo "is a symlink; remove the link so a real bundle can take its place"
+    return
+  elif [[ ! -e "$DEST" ]]; then
+    echo "is gone"
+    return
+  elif [[ ! -d "$DEST" ]]; then
+    echo "exists and is not a folder"
+    return
+  fi
   if [[ -f "$DEST/Contents/Info.plist" ]]; then
-    INSTALLED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
+    id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$DEST/Contents/Info.plist" 2>/dev/null || true)"
   fi
-  if [[ -z "$INSTALLED_ID" ]]; then
-    die "$DEST has no bundle id, so it is not known to be $BUNDLE_ID; move it away or set CONN_APP_DEST"
-  elif [[ "$INSTALLED_ID" != "$BUNDLE_ID" ]]; then
-    die "$DEST is $INSTALLED_ID, not $BUNDLE_ID; rename it or set CONN_APP_DEST"
+  if [[ -z "$id" ]]; then
+    echo "has no bundle id, so it is not known to be $BUNDLE_ID; move it away or set CONN_APP_DEST"
+  elif [[ "$id" != "$BUNDLE_ID" ]]; then
+    echo "is $id, not $BUNDLE_ID; rename it or set CONN_APP_DEST"
   fi
+}
+
+# Device and inode: which folder a path names, whatever its contents.
+folder_identity() {
+  stat -f '%d:%i' "$1" 2>/dev/null || true
+}
+
+# What is at $DEST now decides how the install below may put the new bundle there. Empty means
+# nothing is there, and the install must not replace anything. Otherwise it is the one folder,
+# checked here, that the install may replace.
+REPLACES=""
+if [[ -e "$DEST" || -L "$DEST" ]]; then
+  REFUSAL="$(replace_refusal)"
+  [[ -z "$REFUSAL" ]] || die "$DEST $REFUSAL"
+  REPLACES="$(folder_identity "$DEST")"
+  [[ -n "$REPLACES" ]] || die "could not identify the folder at $DEST"
 fi
 DEST_PARENT="$(dirname "$DEST")"
 [[ -d "$DEST_PARENT" && -w "$DEST_PARENT" ]] || die "cannot write to $DEST_PARENT"
@@ -221,21 +249,43 @@ codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-a
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --deep --strict "$APP" || die "the staged bundle does not verify; $DEST is unchanged"
 
-# Atomically puts the staged bundle at $DEST (`renameatx_np`: RENAME_SWAP when $DEST exists, else
-# RENAME_EXCL), the way stage-panels.sh publishes panels. On failure $DEST is untouched. After an
-# exchange the staging folder holds the previous bundle, which the EXIT trap removes.
-"$BUN_BIN" -e '
-  const { dlopen, FFIType } = require("bun:ffi");
-  const fs = require("fs");
-  const [from, to] = process.argv.slice(-2);
-  const { symbols } = dlopen("libSystem.B.dylib", {
-    renameatx_np: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
-  });
-  let exists = true;
-  try { fs.lstatSync(to); } catch { exists = false; }
-  const c = (p) => Buffer.from(`${p}\0`);
-  if (symbols.renameatx_np(-2, c(from), -2, c(to), exists ? 2 : 4) !== 0) { console.error(`renameatx_np failed for ${to}`); process.exit(1); }
-' "$APP" "$DEST" < /dev/null || die "could not install $DEST; it is unchanged"
+# rename_bundle create|exchange <from> <to>: one atomic `renameatx_np`, the way stage-panels.sh
+# publishes panels. `create` (RENAME_EXCL) fails when anything is at <to>; `exchange`
+# (RENAME_SWAP) makes the two trade places. On failure both are untouched.
+rename_bundle() {
+  "$BUN_BIN" -e '
+    const { dlopen, FFIType } = require("bun:ffi");
+    const [mode, from, to] = process.argv.slice(-3);
+    const { symbols } = dlopen("libSystem.B.dylib", {
+      renameatx_np: { args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
+    });
+    const c = (p) => Buffer.from(`${p}\0`);
+    if (symbols.renameatx_np(-2, c(from), -2, c(to), mode === "exchange" ? 2 : 4) !== 0) { console.error(`renameatx_np failed for ${to}`); process.exit(1); }
+  ' "$1" "$2" "$3" < /dev/null
+}
+
+# The build took minutes, and $DEST may have changed since it was checked. Only the folder
+# checked then is ever replaced, and nothing is replaced when nothing was there.
+if [[ -z "$REPLACES" ]]; then
+  rename_bundle create "$APP" "$DEST" \
+    || die "could not install $DEST: something is there that was not before the build; it is unchanged"
+else
+  REFUSAL="$(replace_refusal)"
+  [[ -z "$REFUSAL" ]] || die "$DEST changed during the build: it $REFUSAL; it is unchanged"
+  [[ "$(folder_identity "$DEST")" == "$REPLACES" ]] \
+    || die "$DEST was replaced by another folder during the build; it is unchanged"
+  rename_bundle exchange "$APP" "$DEST" || die "could not install $DEST; it is unchanged"
+  # The staged path now holds what was at $DEST. If that is not the folder checked above, it was
+  # replaced in the instant before the exchange: put it back rather than delete it.
+  if [[ "$(folder_identity "$APP")" != "$REPLACES" ]]; then
+    if ! rename_bundle exchange "$APP" "$DEST"; then
+      trap - EXIT
+      die "$DEST was replaced by another folder during the install and could not be put back; it is at $APP"
+    fi
+    die "$DEST was replaced by another folder during the install; it is unchanged"
+  fi
+fi
+# After an exchange the staging folder holds the previous bundle.
 rm -rf "$STAGING"
 trap - EXIT
 

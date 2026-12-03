@@ -2,8 +2,9 @@
 # Checks dev-daily.sh in a scratch tree: it installs a real, verifiable bundle at CONN_APP_DEST,
 # replaces an installed one, and leaves the destination as it was when a build fails, when
 # `__eh_frame` is too large, when the destination is a symlink, another app or a folder without
-# a bundle id, or when the install itself fails. A relative CARGO_TARGET_DIR is read against
-# apps/gpui wherever the script is called from. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
+# a bundle id, or when the install itself fails. What appears at the destination during the
+# build, or replaces the bundle that was checked, is never replaced or deleted. A relative
+# CARGO_TARGET_DIR is read against apps/gpui wherever the script is called from. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
 # stub bun's `-e` scripts run on the real pinned Bun); codesign is the real one, signing ad hoc.
 # Needs macOS and Bun 1.4.3 (set CONN_BUN).
 set -euo pipefail
@@ -39,7 +40,9 @@ setup() {
     > "$repo/apps/gpui/panels/one/conn-panel.json"
   printf 'apps/gpui/panels/one\n' > "$repo/apps/gpui/panels/bundled-panels.txt"
   # Stub cargo: records its args and cwd and writes a real Mach-O where the build would, so the
-  # real codesign can sign it. STUB_CARGO_FAIL names the package whose build fails.
+  # real codesign can sign it. STUB_CARGO_FAIL names the package whose build fails. The conn-app
+  # build first runs $STUB_DURING_BUILD, which stands in for whatever changes the destination
+  # while the real build runs.
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$PWD|${CONN_GIT_SHA-unset}|${CARGO_TARGET_DIR-unset}|$*" >> "$STUB_CARGO_LOG"
@@ -52,6 +55,9 @@ case " $* " in
   *) exit 2 ;;
 esac
 [[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
+if [[ "$package" == conn-app && -n "${STUB_DURING_BUILD:-}" ]]; then
+  eval "$STUB_DURING_BUILD"
+fi
 mkdir -p "$target/dev-daily"
 for out in "${outs[@]}"; do
   cp /usr/bin/true "$target/dev-daily/$out"
@@ -65,7 +71,16 @@ STUB
 #!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
 if [[ "$1" == "-e" ]]; then
-  [[ "${STUB_SWAP_FAILS:-0}" == "1" && "$2" == *renameatx_np* && "$*" == *"$STUB_DEST" ]] && exit 1
+  if [[ "$2" == *renameatx_np* && "$*" == *"$STUB_DEST" ]]; then
+    [[ "${STUB_SWAP_FAILS:-0}" != "1" ]] || exit 1
+    # Once, just before the rename and after the script's last check: another folder takes the
+    # destination's place.
+    if [[ "${STUB_SWAP_RACE:-0}" == "1" && ! -e "$STUB_DEST.raced-away" ]]; then
+      mv "$STUB_DEST" "$STUB_DEST.raced-away"
+      mkdir "$STUB_DEST"
+      : > "$STUB_DEST/keep"
+    fi
+  fi
   exec "$REAL_BUN" "$@"
 fi
 if [[ "$*" == "run build" ]]; then
@@ -226,6 +241,62 @@ $repo|unset|unset|build --profile dev-daily -p conn-browser-panel-spike -p conn-
     [[ "$(wc -l < "$repo/cargo.log")" == "$calls" ]] || fail "$name.app: built before refusing"
   done
   unchanged "no bundle id"
+
+  # The build takes minutes. Whatever is at the destination after it is replaced only when it is
+  # the very folder that was checked before it.
+  # Nothing was there, and a folder appears during the build: it stays, with its contents.
+  appeared="$repo/out/Appeared.app"
+  if run_daily "$repo" "$appeared" "STUB_DURING_BUILD=mkdir '$appeared' && : > '$appeared/keep'"; then
+    fail "appeared during build: dev-daily.sh installed over a folder it never checked"
+  elif ! grep -q "something is there that was not before the build" "$repo/out.log"; then
+    fail "appeared during build: no clear message: $(cat "$repo/out.log")"
+  fi
+  [[ "$(ls -A "$appeared")" == "keep" ]] || fail "appeared during build: the folder changed: $(ls -A "$appeared")"
+  [[ -z "$(leftovers "$repo/out")" ]] || fail "appeared during build: staging folder left behind"
+  # The same with an empty folder, which a plain rename would silently replace.
+  appeared="$repo/out/AppearedEmpty.app"
+  if run_daily "$repo" "$appeared" "STUB_DURING_BUILD=mkdir '$appeared'"; then
+    fail "empty folder appeared during build: dev-daily.sh replaced it"
+  fi
+  [[ -d "$appeared" && -z "$(ls -A "$appeared")" ]] || fail "empty folder appeared during build: it changed"
+
+  # An installed bundle is replaced during the build: by a folder without the bundle id, by a
+  # symlink, and by another copy of the same app (same id, another folder). None is touched.
+  for case in unowned symlink copy; do
+    raced="$repo/out/Raced-$case.app"
+    cp -R "$dest" "$raced"
+    case "$case" in
+      unowned) during="mv '$raced' '$raced.first' && mkdir '$raced' && : > '$raced/keep'" ;;
+      symlink) during="mv '$raced' '$raced.first' && ln -s '$raced.first' '$raced'" ;;
+      copy) during="mv '$raced' '$raced.first' && cp -R '$raced.first' '$raced' && : > '$raced/Contents/Resources/keep'" ;;
+    esac
+    if run_daily "$repo" "$raced" "STUB_DURING_BUILD=$during"; then
+      fail "replaced during build ($case): dev-daily.sh installed over a folder it never checked"
+    elif ! grep -Eq "changed during the build|was replaced by another folder during the build" "$repo/out.log"; then
+      fail "replaced during build ($case): no clear message: $(cat "$repo/out.log")"
+    fi
+    case "$case" in
+      unowned) [[ "$(ls -A "$raced")" == "keep" ]] || fail "replaced during build ($case): the folder changed" ;;
+      symlink) [[ -L "$raced" ]] || fail "replaced during build ($case): the link is gone" ;;
+      copy) [[ -f "$raced/Contents/Resources/keep" ]] || fail "replaced during build ($case): the other copy was replaced" ;;
+    esac
+    diff -r "$repo/before.app" "$raced.first" > "$repo/diff.log" 2>&1 \
+      || fail "replaced during build ($case): the first bundle changed: $(cat "$repo/diff.log")"
+    [[ -z "$(leftovers "$repo/out")" ]] || fail "replaced during build ($case): staging folder left behind"
+  done
+
+  # The destination is replaced after the last check, in the instant before the exchange. The
+  # exchange then moves a folder nobody checked into staging; it must go back, not be deleted.
+  raced="$repo/out/Raced-late.app"
+  cp -R "$dest" "$raced"
+  if run_daily "$repo" "$raced" STUB_SWAP_RACE=1; then
+    fail "replaced during install: dev-daily.sh deleted a folder it never checked"
+  elif ! grep -q "was replaced by another folder during the install; it is unchanged" "$repo/out.log"; then
+    fail "replaced during install: no clear message: $(cat "$repo/out.log")"
+  fi
+  [[ "$(ls -A "$raced")" == "keep" ]] || fail "replaced during install: the folder was not put back: $(ls -A "$raced" 2>&1)"
+  [[ -z "$(leftovers "$repo/out")" ]] || fail "replaced during install: staging folder left behind"
+  unchanged "replaced during install"
 
   # A relative CARGO_TARGET_DIR means apps/gpui/<dir>, also when the script is called from
   # another folder that holds an older build under the same relative path.

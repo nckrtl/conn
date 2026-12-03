@@ -55,6 +55,10 @@ pub enum ProfileError {
     InvalidResponse { path: String },
     #[error("Orbit profile settings conflicted with a newer version.")]
     VersionConflict,
+    #[error(
+        "Set a usable url or dev.url before switching this panel away from its only preview URL."
+    )]
+    PreviewOnlyRoute,
     #[error("This Orbit Gateway does not support profile section sync yet.")]
     Unsupported,
     #[error("{message}")]
@@ -75,7 +79,7 @@ impl ProfileError {
             Self::Unreachable(_) => OrbitErrorReason::Unreachable,
             Self::InvalidResponse { .. } => OrbitErrorReason::InvalidResponse,
             Self::VersionConflict => OrbitErrorReason::VersionConflict,
-            Self::Unsupported => OrbitErrorReason::Unsupported,
+            Self::Unsupported | Self::PreviewOnlyRoute => OrbitErrorReason::Unsupported,
             Self::Gateway { code, status, .. } => match (*status, code.as_str()) {
                 (403, "peer.identity_unknown") => OrbitErrorReason::NotANode,
                 (403, "node_access.required") => OrbitErrorReason::AccessRequired,

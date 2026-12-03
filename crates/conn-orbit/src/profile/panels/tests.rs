@@ -167,6 +167,92 @@ fn preview_only_panels_keep_their_route_on_empty_or_invalid_edits() {
 }
 
 #[test]
+fn reset_uses_the_first_loadable_default_even_when_a_preview_is_active() {
+    let dev = "http://localhost:5173";
+    let preview = "https://preview.orbit";
+    for (url, default) in [
+        (None, dev),
+        (Some("http://panel.internal"), dev),
+        (Some("https://default.orbit"), "https://default.orbit"),
+    ] {
+        let mut row = json!({"id":"radar","driver":"orbit","previewUrl":preview,"dev":{"url":dev}});
+        if let Some(url) = url {
+            row["url"] = json!(url);
+        }
+        let mut section = parse_profile_panels(&json!({"schema":2,"items":[row]})).unwrap();
+        let panel = &section.orbit_descriptors()[0];
+        assert_eq!(panel.url, default);
+        assert_eq!(panel.effective_url(), preview);
+        assert!(panel.is_preview_active());
+
+        section
+            .edit("radar", &ProfilePanelEdit::PreviewUrl(None))
+            .unwrap();
+        let panel = &section.orbit_descriptors()[0];
+        assert_eq!(panel.effective_url(), default);
+        assert!(!panel.is_preview_active());
+        row.as_object_mut().unwrap().remove("previewUrl");
+        let saved: Value =
+            serde_json::from_str(profile_panels_to_wire(&section).unwrap().get()).unwrap();
+        assert_eq!(saved["items"][0], row);
+    }
+}
+
+#[tokio::test]
+async fn switching_then_resetting_a_preview_only_panel_keeps_its_original_route() {
+    let store = Gateway::new();
+    let wire = r#"{"schema":2,"items":[{"driver":"orbit","id":"radar","previewUrl":"https://preview.orbit"}]}"#;
+    store.0.lock().unwrap().section = wire.into();
+    let client = OrbitProfileClient::new(store.clone());
+    let switch = client
+        .set_panel_preview_url(7, "radar", Some("https://other.orbit".into()))
+        .await;
+    assert_eq!(switch, Err(ProfileError::PreviewOnlyRoute));
+
+    let saved = client
+        .set_panel_preview_url(7, "radar", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let section = saved.profile_panels().unwrap().unwrap();
+    assert_eq!(
+        section.orbit_descriptors()[0].effective_url(),
+        "https://preview.orbit"
+    );
+    assert_eq!(profile_panels_to_wire(&section).unwrap().get(), wire);
+    assert_eq!(
+        store.0.lock().unwrap().calls,
+        [GatewayMethod::Get, GatewayMethod::Get]
+    );
+}
+
+#[tokio::test]
+async fn descriptor_edits_preserve_the_only_preview_and_can_repair_an_unusable_url() {
+    let store = Gateway::new();
+    let client = OrbitProfileClient::new(store.clone());
+    let wire = json!({"schema":2,"items":[
+        {"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit"},
+        {"id":"repair","driver":"orbit","url":"http://panel.internal"}
+    ]});
+    store.0.lock().unwrap().section = wire.to_string();
+    let mut panel = decode_panel(&json!({
+        "id":"preview","name":"preview","url":"https://preview.orbit","previewUrl":"https://other.orbit"
+    })).unwrap();
+    assert_eq!(
+        client.upsert_profile_panel(7, panel.clone()).await,
+        Err(ProfileError::PreviewOnlyRoute)
+    );
+    panel.id = "repair".into();
+    panel.name = "Repair".into();
+    let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();
+    assert_eq!(saved.document["panels"]["items"][0], wire["items"][0]);
+    assert_eq!(
+        saved.profile_panels().unwrap().unwrap().orbit_descriptors()[1],
+        panel
+    );
+}
+
+#[test]
 fn invalid_rows_survive_and_limits_do_not_truncate() {
     let rows = json!([{"id":"legacy","url":"https://default.test"},{"id":"Bad","driver":"builtin"},
         {"id":"no-url","driver":"orbit"},{"driver":"builtin"},{"id":"w","driver":"builtin","order":0.5}]);

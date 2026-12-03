@@ -1921,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn url_less_profile_panels_use_the_resolved_origin_in_the_menu_and_bridge() {
+    fn profile_panels_report_the_reset_destination_and_grant_the_bridge_on_the_active_route() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let _bundled = set_test_bundled_panels_dir(None);
@@ -1932,47 +1932,40 @@ mod tests {
             {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
             {"id":"both","driver":"orbit","previewUrl":"https://public.example","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
             {"id":"fallback","driver":"orbit","previewUrl":"http://public.example","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
+            {"id":"bad-default","driver":"orbit","url":"http://panel.internal","previewUrl":"https://preview.orbit","capabilities":[gateway]},
+            {"id":"bad-default-and-preview","driver":"orbit","url":"http://panel.internal","previewUrl":"http://preview.internal","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
             {"id":"insecure","driver":"orbit","dev":{"url":"http://public.example"}},
             {"id":"empty","driver":"orbit"}
         ]})).unwrap();
         let addons = load_profile_addons(Some(&section), &section.orbit_descriptors());
-        assert_eq!(addons.len(), 4);
-        for (id, default_url, external_url, grant) in [
-            (
-                "preview",
-                "https://preview.orbit",
-                "https://preview.orbit",
-                true,
-            ),
-            (
-                "dev",
-                "http://localhost:5173",
-                "http://localhost:5173",
-                true,
-            ),
-            (
-                "both",
-                "http://localhost:5173",
-                "https://public.example",
-                false,
-            ),
-            (
-                "fallback",
-                "http://localhost:5173",
-                "http://localhost:5173",
-                true,
-            ),
+        let catalog = build_tool_catalog(&addons, None);
+        assert_eq!(catalog.len(), 6);
+        let dev = "http://localhost:5173";
+        let preview = "https://preview.orbit";
+        for (id, default, active, grant) in [
+            ("preview", preview, preview, true),
+            ("dev", dev, dev, true),
+            ("both", dev, "https://public.example", false),
+            ("fallback", dev, dev, true),
+            ("bad-default", preview, preview, true),
+            ("bad-default-and-preview", dev, dev, true),
         ] {
             let addon = find_addon(id, &addons).unwrap();
-            assert_eq!(addon.default_url().as_deref(), Some(default_url));
+            let entry = catalog.iter().find(|entry| entry.id == id).unwrap();
+            assert_eq!(entry.default_url.as_deref(), Some(default));
+            assert_eq!(entry.url.as_deref(), Some(active));
+            assert_eq!(
+                entry.preview_url.as_deref(),
+                (active != default).then_some(active)
+            );
             let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
-            assert_eq!(config.external_url.as_deref(), Some(external_url));
+            assert_eq!(config.external_url.as_deref(), Some(active));
             assert_eq!(bridge_caps(&config).contains(gateway), grant);
             assert_eq!(
                 config
                     .bridge_config()
                     .allowed_origins
-                    .contains(&origin_of_url(external_url).unwrap()),
+                    .contains(&origin_of_url(active).unwrap()),
                 grant
             );
         }

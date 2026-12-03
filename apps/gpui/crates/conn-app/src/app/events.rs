@@ -414,7 +414,13 @@ impl ConnApp {
         {
             self.pending_open_thread = None;
             self.select_thread(pending_id, cx);
-        } else if self.layout.selected_thread_id.is_none()
+        } else {
+            self.select_initial_thread();
+        }
+    }
+
+    pub(super) fn select_initial_thread(&mut self) {
+        if self.layout.selected_thread_id.is_none()
             && self.draft.is_none()
             // A saved list's order is the last launch's: open the newest thread only once the
             // server's list says which one that is now.

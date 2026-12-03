@@ -403,6 +403,22 @@ impl ConnApp {
         }
     }
 
+    /// The owner was switched off or confirmed gone. Its rows have left the merged shell.
+    fn forget_unlisted_thread_on(&mut self, environment: &str) -> bool {
+        let Some(open) = self
+            .linked
+            .opened_thread
+            .take_if(|open| open.linked_environment.as_deref() == Some(environment))
+        else {
+            return false;
+        };
+        if self.layout.selected_thread_id.as_ref() == Some(&open.id) {
+            self.layout.selected_thread_id = None;
+            self.select_initial_thread();
+        }
+        true
+    }
+
     /// Only the owner can confirm or remove this row. Its paged snapshot can omit a live thread.
     pub(super) fn reconcile_opened_thread(
         &mut self,
@@ -1694,6 +1710,9 @@ impl ConnApp {
             self.linked.shells.remove(environment_id);
         }
         self.remerge_linked_shells();
+        if !enabled {
+            self.forget_unlisted_thread_on(environment_id);
+        }
         self.sync_linked_environments(cx);
         self.sync_chat(cx);
         self.refresh_settings_orbit_info(cx);
@@ -2137,6 +2156,11 @@ impl ConnApp {
         }
         if changed {
             self.remerge_linked_shells();
+        }
+        for environment_id in &verdict.gone {
+            changed |= self.forget_unlisted_thread_on(environment_id);
+        }
+        if changed {
             self.sync_chat(cx);
             cx.notify();
         }

@@ -35,9 +35,9 @@ use gpui_kit::{
     ParentElement, Render, Styled, Subscription, Transformation, Window, div, percentage, px,
 };
 use gpui_kit::{
-    Corners, CursorStyle, FocusHandle, KeyDownEvent, KeyUpEvent, Modifiers as GpuiModifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, Task, TouchPhase, canvas,
+    CursorStyle, FocusHandle, KeyDownEvent, KeyUpEvent, Modifiers as GpuiModifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollEvent, Task, TouchPhase, canvas,
 };
 
 use super::annotations::{
@@ -241,6 +241,7 @@ pub(crate) struct BrowserChromeSnapshot {
 /// Browser right-panel surface with navigation toolbar, soft URL field, and
 /// on-demand CEF offscreen-rendered view.
 pub(crate) struct BrowserPanel {
+    card_clip: crate::shell::CardClip,
     tokens: Tokens,
     connection: Option<Connection>,
     project_id: Option<String>,
@@ -372,6 +373,7 @@ impl BrowserPanel {
     pub(crate) fn new(
         tokens: Tokens,
         connection: Option<Connection>,
+        card_clip: crate::shell::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -444,6 +446,7 @@ impl BrowserPanel {
         });
 
         Self {
+            card_clip,
             tokens,
             connection,
             project_id: None,
@@ -3650,6 +3653,7 @@ impl Render for BrowserPanel {
             let applied_hidden = self.applied_hidden.clone();
             let applied_frame_rate = self.applied_frame_rate.clone();
 
+            let card_clip = self.card_clip.clone();
             let page_canvas = canvas(
                 move |bounds, window, cx| {
                     let scale = window.scale_factor().max(1.0);
@@ -3718,7 +3722,7 @@ impl Render for BrowserPanel {
                         let _ = window.paint_image(
                             bounds,
                             bounds,
-                            Corners::default(),
+                            card_clip.frame_corners(bounds),
                             image.clone(),
                             0,
                             false,

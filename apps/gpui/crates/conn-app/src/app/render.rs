@@ -456,15 +456,19 @@ impl ConnApp {
         // Matches real Conn (`RightPanelTabs.tsx`): right-panel cards paint opaque `--shell-card`
         // (`[--background:var(--shell-card)]`), preserving crisp contrast against the lighter
         // glossy outer shell.
-        let card = inset_card(
-            &self.tokens,
-            &self.geometry,
-            CardJoin {
-                left: !owns_window_leading_edge,
-                right: false,
-            },
-        )
-        .bg(hsla(self.tokens.shell_card));
+        let join = CardJoin {
+            left: !owns_window_leading_edge,
+            right: false,
+        };
+        let corners = join.corners(&self.geometry);
+        let clip = self.right_panel.read(cx).card_clip.clone();
+        let card = inset_card(&self.tokens, &self.geometry, join)
+            .bg(hsla(self.tokens.shell_card))
+            .on_children_prepainted(move |children, _, _| {
+                if let [content] = children.as_slice() {
+                    clip.set(*content, corners);
+                }
+            });
         let card = if self.right_panel_shows_launcher() {
             card.child(crate::panels::header::render_panel_launcher(
                 &self.tokens,

@@ -16,8 +16,10 @@
 //
 // Calling `conn_cef_register_early_malloc_zone()` at single-threaded startup
 // moves `DefaultMallocZone` off slot 0 before any worker threads exist and
-// installs this delegating zone in slot 0, forwarding all operations to the
-// saved original `DefaultMallocZone` pointer.
+// installs this delegating zone in slot 0. Allocation, free and ownership
+// queries forward to the saved original `DefaultMallocZone` pointer.
+// Enumeration, statistics, pressure relief and fork locks are no-ops, because
+// libmalloc already reaches the real zone through `malloc_zones[1..]`.
 
 #include <AvailabilityVersions.h>
 #include <dispatch/dispatch.h>
@@ -50,13 +52,31 @@ static _Atomic int32_t g_registration_status = CONN_EARLY_ZONE_UNREGISTERED;
 // `malloc_zones[0]` and would infinitely recurse).
 static malloc_zone_t *g_default_zone = NULL;
 
+// Ownership queries (`size`, `claimed_address`) forward to the real zone.
+//
+// Chromium's own delegating zone answers 0 here. That is not safe for this
+// process: `malloc_default_zone()` returns a virtual zone whose callbacks
+// dispatch straight to `malloc_zones[0]` and never walk `malloc_zones[1..]`.
+// A caller that asks the default zone directly, such as
+// `malloc_default_zone()->size(malloc_default_zone(), ptr)`, then reads 0 for
+// a live allocation. Bundled SQLite built with zone malloc does exactly that
+// in `sqlite3MemSize`; a 0 there made `rehash()` index a hash table with
+// `h % 0` and crashed every `sqlite3_open` inside `sqlite3Fts5Init`.
+//
+// Forwarding is safe across the CEF `dlopen`. `g_delegating_zone` is static
+// and `delegating_destroy` is a no-op, so a thread that picked this zone just
+// before CEF unregistered it still reaches valid callbacks. `g_default_zone`
+// stays registered the whole time, so every pointer keeps exactly one real
+// owner, and `free()` takes the first zone that claims a pointer, so nothing
+// is freed twice.
+//
+// After the `dlopen`, slot 0 is `PartitionAlloc`, whose `size()` returns 0
+// for pointers it does not own. This zone cannot fix that. The root
+// `.cargo/config.toml` builds bundled SQLite with `SQLITE_WITHOUT_ZONEMALLOC`
+// so that SQLite never asks slot 0 for a size.
 static size_t delegating_size(malloc_zone_t *zone, const void *ptr) {
   (void)zone;
-  (void)ptr;
-  // Return 0 (matching Chromium's `early_zone_registration_apple.cc`) so
-  // `malloc_zone_from_ptr` skips this delegating wrapper and resolves through
-  // the real `g_default_zone` remaining in `malloc_zones[1..]`.
-  return 0;
+  return g_default_zone->size(g_default_zone, ptr);
 }
 
 static void *delegating_malloc(malloc_zone_t *zone, size_t size) {
@@ -124,11 +144,13 @@ static size_t delegating_pressure_relief(malloc_zone_t *zone, size_t goal) {
 
 static boolean_t delegating_claimed_address(malloc_zone_t *zone, void *ptr) {
   (void)zone;
-  (void)ptr;
-  // Return false (matching Chromium's `early_zone_registration_apple.cc`) so
-  // ownership queries resolve through the real `g_default_zone`, while avoiding
-  // a NULL callback pointer on `version >= 10` zones.
-  return false;
+  // Forward for the same reason as `delegating_size`. A pure query, so it
+  // cannot double-count or double-lock. libmalloc treats a zone without this
+  // callback as claiming every address, so do the same.
+  if (g_default_zone->version < 10 || g_default_zone->claimed_address == NULL) {
+    return true;
+  }
+  return g_default_zone->claimed_address(g_default_zone, ptr);
 }
 
 static void delegating_try_free_default(malloc_zone_t *zone, void *ptr) {

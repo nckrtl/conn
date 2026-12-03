@@ -11,6 +11,7 @@ on:
       - crates/**
       - Cargo.toml
       - Cargo.lock
+      - .cargo/config.toml
       - rust-toolchain.toml
       - clippy.toml
       - rustfmt.toml
@@ -150,11 +151,11 @@ jobs:
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
           apps/gpui/scripts/check.sh
 
-      - name: Run early_malloc_zone integration test
+      - name: Run early_malloc_zone and sqlite_across_cef integration tests
         run: |
           export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
-          cargo test --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone
+          cargo test --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone --test sqlite_across_cef
 
   checks:
     name: Conn GPUI checks

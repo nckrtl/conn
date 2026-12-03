@@ -1,0 +1,17 @@
+# Applies to every Cargo build started inside this repository: the shared crates, `apps/gpui`,
+# `apps/ios` and `apps/server` (whose own `.cargo/config.toml` merges with this one).
+
+[env]
+# Build bundled SQLite (`libsqlite3-sys`) without Apple zone malloc.
+#
+# With zone malloc, SQLite allocates through `malloc_default_zone()` and reads allocation sizes
+# with `zone->size(zone, ptr)`. That call goes straight to `malloc_zones[0]`. The desktop app
+# loads CEF after startup, and CEF then puts `PartitionAlloc` in slot 0. `PartitionAlloc` answers
+# 0 for every pointer it did not allocate, so SQLite reads size 0 for its own live allocations
+# made before the load. A statement being prepared at that moment then loops forever in
+# `growOpArray`, and a hash table being resized divides by zero in `rehash`.
+#
+# Without zone malloc, SQLite uses plain `malloc`/`realloc`/`free` and stores each size in its
+# own 8-byte header, which is its default path on Linux. The flag changes nothing on non-Apple
+# targets. `apps/gpui/crates/conn-web/tests/sqlite_across_cef.rs` fails if the flag is lost.
+LIBSQLITE3_FLAGS = "-DSQLITE_WITHOUT_ZONEMALLOC"

@@ -387,3 +387,33 @@ fn render_working_thread_screenshots() {
         .expect("the screenshot thread finishes");
     }
 }
+
+/// Offscreen evidence of the selected agent and its parent breadcrumb, at the lab's window bounds.
+#[test]
+#[ignore = "writes PNGs; set CONN_RENDER_SHOTS_DIR"]
+fn render_agent_sidebar_screenshots() {
+    let Some(dir) = std::env::var_os("CONN_RENDER_SHOTS_DIR") else {
+        return;
+    };
+    for (theme, name) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        let dir = std::path::PathBuf::from(&dir);
+        std::thread::spawn(move || {
+            let (mut ctx, window, app) = mount_working_in(theme, 0);
+            ctx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    let mut shell = super::sidebar::agent_sidebar_shell();
+                    shell.threads[0].pinned_at = None;
+                    app.set_shell(shell, cx);
+                    app.select_thread("review", cx);
+                })
+            });
+            run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+            ctx.capture_screenshot(window)
+                .expect("a screenshot")
+                .save(dir.join(format!("native-{name}.png")))
+                .expect("a saved PNG");
+        })
+        .join()
+        .expect("the screenshot thread finishes");
+    }
+}

@@ -113,7 +113,16 @@ impl<'a> ThreadRecord<'a> {
         }
     }
 
-    fn lineage(self) -> &'a Lineage {
+    #[must_use]
+    pub fn title(self) -> &'a str {
+        record_field!(self, title)
+    }
+
+    pub(crate) fn delegated_from(self) -> Option<&'a conn_contract::OrchestrationV2LinkedSender> {
+        record_field!(self, delegated_from).as_ref()
+    }
+
+    pub(crate) fn lineage(self) -> &'a Lineage {
         record_field!(self, lineage)
     }
 

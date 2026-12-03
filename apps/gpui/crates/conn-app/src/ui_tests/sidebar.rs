@@ -128,7 +128,7 @@ fn files_dropped_on_a_thread_row_open_that_thread(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_open_subagent_keeps_its_parents_row_current_for_the_walk(cx: &mut TestAppContext) {
+fn the_thread_shortcuts_walk_an_open_subagent_in_place(cx: &mut TestAppContext) {
     let (window, app) = mount_kitchen_sink(cx);
     let mut shell = kitchen_sink_shell();
     let mut subagent = make_thread_shell(ThreadSeedSpec {
@@ -153,21 +153,15 @@ fn an_open_subagent_keeps_its_parents_row_current_for_the_walk(cx: &mut TestAppC
     });
     render_twice(cx, window);
     let order = cx.read(|cx| app.read(cx).traversal_ids_for_test());
-    assert!(
-        !order.iter().any(|id| id == "thread-subagent"),
-        "a subagent has no row of its own"
-    );
-    let parent = order
+    let child = order
         .iter()
-        .position(|id| id == "thread-waiting")
-        .unwrap_or(0);
-
+        .position(|id| id == "thread-subagent")
+        .expect("visible child");
+    assert_eq!(&order[child - 1], "thread-waiting");
+    press(cx, window, "cmd-shift-[");
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-waiting"));
     press(cx, window, "cmd-shift-]");
-    assert_eq!(
-        open_thread(cx, &app).as_deref(),
-        order.get(parent + 1).map(String::as_str),
-        "⌘⇧] walks on from the parent's row"
-    );
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-subagent"));
 }
 
 /// The kitchen sink with `count` older settled threads, newest first (`Older settled 00`...).
@@ -597,4 +591,156 @@ fn hovering_the_settle_button_highlights_only_its_icon(cx: &mut TestAppContext) 
             window.render_frame(cx);
         }
     });
+}
+
+/// The lab's cache migration group, including children that must stay off the sidebar.
+pub(super) fn agent_sidebar_shell() -> ShellState {
+    let mut shell = kitchen_sink_shell();
+    shell.projects[0].title = "conn".to_owned();
+    shell.threads.clear();
+    for (id, title, status, parent, question) in [
+        (
+            "cache",
+            "Build Conn Server thread cache",
+            "idle",
+            None,
+            false,
+        ),
+        (
+            "schema",
+            "Write the cache schema migration",
+            "running",
+            Some("cache"),
+            false,
+        ),
+        (
+            "review",
+            "Review cache invalidation",
+            "waiting",
+            Some("cache"),
+            false,
+        ),
+        (
+            "grandchild",
+            "Check invalidation coverage",
+            "running",
+            Some("review"),
+            false,
+        ),
+        (
+            "bench",
+            "Benchmark cold start",
+            "idle",
+            Some("cache"),
+            false,
+        ),
+        (
+            "finished",
+            "Completed agent",
+            "completed",
+            Some("cache"),
+            false,
+        ),
+        (
+            "failed-agent",
+            "Failed agent",
+            "failed",
+            Some("cache"),
+            false,
+        ),
+        (
+            "stopped",
+            "Stopped agent",
+            "interrupted",
+            Some("cache"),
+            false,
+        ),
+        (
+            "server-wait",
+            "Agent waiting for input",
+            "waiting",
+            Some("cache"),
+            false,
+        ),
+        (
+            "question",
+            "Link Mini with its Overview",
+            "waiting",
+            None,
+            true,
+        ),
+        ("idle", "Idle thread", "idle", None, false),
+        ("failed", "Failed thread", "failed", None, false),
+        ("done", "Completed thread", "completed", None, false),
+    ] {
+        let mut t = make_thread_shell(ThreadSeedSpec {
+            id,
+            title,
+            status,
+            project_id: "proj-parity",
+            activity_run_status: None,
+            pinned_at: (id == "cache").then_some("2026-11-22T12:00:00Z"),
+            settled_at: None,
+            pending_kind: question.then_some("user_input"),
+        });
+        if let Some(parent) = parent {
+            t.lineage = from_json(json!({"parentThreadId": parent, "rootThreadId": "cache", "relationshipToParent": "subagent"})).unwrap();
+        }
+        if id == "schema" {
+            t.provider_instance_id = "codex".to_owned();
+        }
+        shell.threads.push(t);
+    }
+    shell
+}
+
+#[gpui_kit::test]
+fn active_direct_agents_have_rows_badges_and_independent_navigation(cx: &mut TestAppContext) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(agent_sidebar_shell(), cx)));
+    render_twice(cx, window);
+    let rows = sidebar_rows(cx, &app);
+    assert_eq!(&rows[..3], ["cache", "schema", "review"]);
+    for id in ["schema", "review"] {
+        assert_eq!(rows.iter().filter(|row| row.as_str() == id).count(), 1);
+    }
+    for id in [
+        "grandchild",
+        "bench",
+        "finished",
+        "failed-agent",
+        "stopped",
+        "server-wait",
+    ] {
+        assert!(!rows.iter().any(|row| row == id), "{id} has no row");
+    }
+    for label in [
+        "Waiting: Build Conn Server thread cache",
+        "Working: Write the cache schema migration",
+        "Waiting: Review cache invalidation",
+        "Question: Link Mini with its Overview",
+        "Failed: Failed thread",
+    ] {
+        assert!(labelled(cx, window, label), "missing badge {label}");
+    }
+    for title in ["Idle thread", "Completed thread"] {
+        assert!(labelled(cx, window, title));
+        for badge in ["Working", "Waiting", "Question", "Failed", "Done"] {
+            assert!(!labelled(cx, window, &format!("{badge}: {title}")));
+        }
+    }
+
+    focus_sidebar_row(cx, window, &app, "cache");
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("schema"));
+    click_row(cx, window, "Review cache invalidation", MouseButton::Left);
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("review"));
+    click_row(
+        cx,
+        window,
+        "Open parent thread: Build Conn Server thread cache",
+        MouseButton::Left,
+    );
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("cache"));
 }

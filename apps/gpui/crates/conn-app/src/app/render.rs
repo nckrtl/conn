@@ -131,6 +131,11 @@ impl ConnApp {
     pub(crate) fn render_header_region(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
         render_chat_header(
             &ChatHeaderProps {
+                timeline: self
+                    .layout
+                    .selected_thread_id
+                    .as_deref()
+                    .and_then(|id| self.thread(id)),
                 shell: &self.shell,
                 layout: &self.layout,
                 draft_project_id: self.draft.as_ref().map(|d| d.project_id.as_str()),
@@ -572,7 +577,6 @@ impl ConnApp {
         let hover_environment_label = self.hover_environment_label(hover_open_for);
         let hover_server_config = self.active_server_config();
         let machine_icons = self.linked.machine_icons();
-        let scratch_projects = self.scratch_project_ids();
         div()
             .flex()
             .flex_row()
@@ -642,11 +646,11 @@ impl ConnApp {
                     catalog: hover_server_config.catalog(),
                     origins: Some(self.linked.origins()),
                     machine_icons: &machine_icons,
-                    scratch_projects: &scratch_projects,
                     primary_machine_icon: self.primary_machine_icon(),
                     rect: self.thread_hover.row_rect(),
                 },
                 &mut self.sidebar_tree,
+                &self.regions.spinners.read(cx).clone(),
                 &self.tokens,
                 &self.geometry,
                 window,
@@ -826,6 +830,7 @@ impl Render for ConnApp {
             let width = crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
+                .child(self.regions.spinners.clone())
                 .child(self.render_seam(false, viewport_w, cx));
         }
 

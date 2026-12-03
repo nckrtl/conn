@@ -14,8 +14,8 @@ use conn_state::{
     ThreadStep, TreeStep, UNDO_FAILED_NEW_CONTENT, UndoAction, UndoShortcutScene, adjacent_thread,
     draft_has_content, first_enabled, is_modifier_key, is_undo_key, jump_target, menu_key,
     menu_step, row_click, row_key, row_kind, search_highlight_index, search_key_unless_composing,
-    search_step, shows_jump_hints, thread_jump_key, thread_traversal_key, traversal_order,
-    tree_key, tree_step, undo_failure_text, undo_shortcut_applies,
+    search_step, shows_jump_hints, thread_jump_key, thread_traversal_key, tree_key, tree_step,
+    undo_failure_text, undo_shortcut_applies,
 };
 use gpui_kit::{
     Context, EntityInputHandler as _, Focusable as _, KeyDownEvent, KeystrokeEvent, Modifiers,
@@ -816,7 +816,12 @@ impl ConnApp {
             return false;
         }
         let order = self.thread_traversal_ids();
-        let open = self.open_row_thread();
+        let open = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .filter(|id| order.iter().any(|key| key == id))
+            .or_else(|| self.open_row_thread());
         let Some(target) = adjacent_thread(&order, open, step).map(str::to_owned) else {
             return false;
         };
@@ -1086,18 +1091,24 @@ impl ConnApp {
             &[],
             pending,
         );
-        fn ids<'a>(threads: &[&'a conn_state::ThreadShell]) -> Vec<&'a str> {
-            threads.iter().map(|thread| thread.id.as_str()).collect()
-        }
+        let agents = crate::sidebar::thread_list::SidebarAgents::new(&self.shell);
         let shelf = self.settled_shelf_rows();
-        let shelf: Vec<&str> = shelf.iter().map(String::as_str).collect();
-        traversal_order(
-            &ids(&pinned),
-            &ids(&active),
-            &shelf,
-            true,
-            self.open_row_thread(),
-        )
+        let mut order = Vec::new();
+        for id in pinned
+            .into_iter()
+            .chain(active)
+            .map(|t| t.id.as_str())
+            .chain(shelf.iter().map(String::as_str))
+        {
+            order.push(id.to_owned());
+            order.extend(
+                agents
+                    .children(id)
+                    .iter()
+                    .map(|(agent, _)| agent.id.clone()),
+            );
+        }
+        order
     }
 
     /// The thread was deleted here: its unsent input goes with it (`clearComposerDraftForThread`

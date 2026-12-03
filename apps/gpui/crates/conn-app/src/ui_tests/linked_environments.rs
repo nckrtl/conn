@@ -140,7 +140,7 @@ fn remote_child_opens_from_its_parent_card_without_a_sidebar_row(cx: &mut TestAp
         w.pointer_down(card, MouseButton::Left, cx);
         w.pointer_up(card, MouseButton::Left, cx);
         w.render_frame(cx);
-        assert!(w.try_find_by_label("Thread favicon: thread-mini").is_none());
+        assert!(w.try_find_by_label("Thread mark: thread-mini").is_none());
     })
     .unwrap();
     assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-mini"));
@@ -315,7 +315,7 @@ fn a_switched_away_primary_does_not_lend_its_configured_id_to_the_new_one(cx: &m
 }
 
 #[gpui_kit::test]
-fn a_scratch_thread_on_another_machine_names_its_machine_on_the_meta_line(cx: &mut TestAppContext) {
+fn a_linked_scratch_thread_shows_its_title_without_machine_metadata(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -331,16 +331,8 @@ fn a_scratch_thread_on_another_machine_names_its_machine_on_the_meta_line(cx: &m
     });
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        // Conn's `scratchMachineLabel`: the scratch project's thread has no branch, so the
-        // meta line says which machine it is on instead.
-        let machine = window.find_by_label("Machine mini");
-        let row = window.find_by_label("Quick question");
-        assert!(row.bounds().contains(&machine.bounds().center()));
-        // It names the machine once: the title line carries no second icon.
-        assert!(
-            window.try_find_by_label("Environment mini").is_none(),
-            "a scratch row shows the machine label, not the icon"
-        );
+        assert!(window.try_find_by_label("Quick question").is_some());
+        assert!(window.try_find_by_label("Machine mini").is_none());
     });
 }
 

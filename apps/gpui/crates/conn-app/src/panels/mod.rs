@@ -2298,10 +2298,11 @@ impl RightPanel {
         }
     }
 
-    /// Updates the live `conn-server` connection across every server-backed right-panel surface.
+    /// Updates the live `conn-server` connection across every server-backed right-panel surface
+    /// but Files. Files takes its connection with its folder, in [`Self::set_context`]: a
+    /// connection set here, before the folder follows, would list the last thread's folder on
+    /// the new server.
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
-        self.files
-            .update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
@@ -2454,10 +2455,15 @@ impl RightPanel {
     }
 
     /// Updates the active project, workspace root, and thread context.
+    ///
+    /// `files_connection` is the connection of the environment the shown thread lives on, so a
+    /// linked thread reads its files from its own machine. Files gets it together with the
+    /// folder, in one step.
     pub fn set_context(
         &mut self,
         project_id: Option<String>,
         workspace_root: Option<String>,
+        files_connection: Option<Connection>,
         thread_id: Option<String>,
         thread_shell: Option<&conn_state::ThreadShell>,
         cx: &mut Context<'_, Self>,
@@ -2476,10 +2482,11 @@ impl RightPanel {
             mcp.update(cx, |p, cx| p.set_project(key, root, cx));
         }
         self.project_id = project_id;
+        self.files.update(cx, |files, cx| {
+            files.set_source(files_connection, workspace_root.clone(), cx);
+        });
         if self.workspace_root != workspace_root {
             self.workspace_root = workspace_root.clone();
-            self.files
-                .update(cx, |p, cx| p.set_workspace_root(workspace_root.clone(), cx));
             if let Some(diff) = &self.diff {
                 diff.update(cx, |p, cx| p.set_workspace_root(workspace_root.clone(), cx));
             }
@@ -2752,24 +2759,6 @@ impl RightPanel {
     pub fn reveal_folder(&mut self, folder: String, cx: &mut Context<'_, Self>) {
         self.files
             .update(cx, |files, cx| files.reveal_folder(folder, cx));
-    }
-
-    /// Gives the Files panel the connection of the environment the shown thread lives on, so a
-    /// linked thread reads its files from its own machine. The same connection changes nothing.
-    pub fn set_files_connection(
-        &mut self,
-        connection: Option<Connection>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let same = match (self.files.read(cx).connection(), &connection) {
-            (Some(current), Some(next)) => current.same_connection(next),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            self.files
-                .update(cx, |files, cx| files.set_connection(connection, cx));
-        }
     }
 
     /// Shows the file at `path` (project-relative) as its own surface, as Conn's `file` tab.

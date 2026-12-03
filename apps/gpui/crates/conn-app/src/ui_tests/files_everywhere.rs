@@ -1,5 +1,6 @@
 //! Files shows on every thread and lists the folder the agent runs in, on the thread's own
-//! server: a No project thread on another machine (`agent`'s `/home/orbit`) included.
+//! server: a No project thread on another machine (`agent`'s `/home/orbit`) included. A folder
+//! is a path on one server, so no server is ever asked for another server's path.
 
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    kitchen_sink_shell, linked_mini_shell, mount_app, mount_app_with_server, render_frames,
+    kitchen_sink_shell, linked_mini_shell, mount_app, mount_app_with_server, panel_request,
+    render_frames,
 };
 use crate::app::ConnApp;
 
@@ -22,10 +24,13 @@ type Requests = std::sync::mpsc::Receiver<(String, Value)>;
 /// The folder `agent` runs its No project threads in (`--scratch-dir`).
 const AGENT_HOME: &str = "/home/orbit";
 const THREAD_TITLE: &str = "Orchestrator-Only Work Routing";
+/// What each server's folders hold, so the tree's rows say which server listed them.
+const PRIMARY_FILES: &[&str] = &["README.md"];
+const AGENT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
-/// A loopback server whose every folder holds `AGENTS.md` and `CLAUDE.md`. It reports each
-/// `projects.*` file request and leaves every other request unanswered.
-fn spawn_files_server() -> (url::Url, Requests) {
+/// A loopback server whose every folder holds `files`. It reports each `projects.*` file
+/// request and leaves every other request unanswered.
+fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
     let (tx, rx) = std::sync::mpsc::channel();
     let addr = crate::live::RT.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -46,10 +51,10 @@ fn spawn_files_server() -> (url::Url, Requests) {
                             };
                             let answer = match req.tag.as_str() {
                                 "projects.listEntries" => json!({
-                                    "entries": [
-                                        {"path": "AGENTS.md", "kind": "file"},
-                                        {"path": "CLAUDE.md", "kind": "file"},
-                                    ],
+                                    "entries": files
+                                        .iter()
+                                        .map(|path| json!({"path": path, "kind": "file"}))
+                                        .collect::<Vec<_>>(),
                                     "truncated": false,
                                 }),
                                 "projects.readFile" => json!({
@@ -116,12 +121,30 @@ fn wait_for_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>, rows: &[&str]) 
     panic!("the tree never listed {rows:?}: {:?}", tree(cx, app));
 }
 
-/// Every file request `requests` heard so far.
+/// Runs the app a while longer, so a request that should not be sent would have arrived.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..25 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
+/// Every file request `requests` heard since the last call.
 fn heard(requests: &Requests) -> Vec<(String, Value)> {
     std::iter::from_fn(|| requests.try_recv().ok()).collect()
 }
 
-/// The id the merged thread list gives the linked No project thread.
+/// The folder of every `projects.listEntries` that `requests` heard since the last call.
+fn listed(requests: &Requests) -> Vec<String> {
+    heard(requests)
+        .into_iter()
+        .filter(|(tag, _)| tag == "projects.listEntries")
+        .map(|(_, payload)| payload["cwd"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The id the merged thread list gives the linked thread.
 fn linked_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
     cx.read(|cx| {
         app.read(cx)
@@ -134,37 +157,40 @@ fn linked_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
     })
 }
 
-/// Lists `agent`'s No project thread (in `/home/orbit`, no Git repository) and shows it.
-fn show_agents_no_project_thread(
-    cx: &mut TestAppContext,
-    window: AnyWindowHandle,
-    app: &Entity<ConnApp>,
-) -> String {
+/// Lists `agent`'s No project thread, which runs in `folder` (no Git repository).
+fn list_agents_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, folder: &str) -> String {
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.add_linked_shell_for_test(
                 "agent",
                 "agent",
-                linked_mini_shell(AGENT_HOME, THREAD_TITLE),
+                linked_mini_shell(folder, THREAD_TITLE),
                 cx,
             );
-            app.set_linked_scratch_root_for_test("agent", AGENT_HOME);
+            app.set_linked_scratch_root_for_test("agent", folder);
         })
     });
-    let thread = linked_thread(cx, app);
+    linked_thread(cx, app)
+}
+
+/// Lists `agent`'s No project thread in `/home/orbit` and shows it.
+fn show_agents_no_project_thread(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+) -> String {
+    let thread = list_agents_thread(cx, app, AGENT_HOME);
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread(&thread, cx)));
     render_frames(cx, window);
     thread
 }
 
-/// Nick's report: a `No project` thread on `agent`, sitting in `/home/orbit`. `Open a surface`
-/// lists Files, and Files lists that folder on `agent` itself, so `AGENTS.md` opens. The
-/// primary server (this Mac) is never asked for another machine's folder.
-#[gpui_kit::test]
-fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let (primary_url, primary_requests) = spawn_files_server();
-    let (agent_url, agent_requests) = spawn_files_server();
+/// Mounts the app on this Mac's server (`nick`), with `agent` linked.
+fn mount_with_agent(
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<ConnApp>, Requests, Requests) {
+    let (primary_url, primary_requests) = spawn_files_server(PRIMARY_FILES);
+    let (agent_url, agent_requests) = spawn_files_server(AGENT_FILES);
     let (window, app) = mount_app_with_server(
         cx,
         Some(crate::live::StartupServer {
@@ -179,6 +205,16 @@ fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mu
             app.connect_linked_for_test("agent", config(agent_url), cx);
         })
     });
+    (window, app, primary_requests, agent_requests)
+}
+
+/// Nick's report: a `No project` thread on `agent`, sitting in `/home/orbit`. `Open a surface`
+/// lists Files, and Files lists that folder on `agent` itself, so `AGENTS.md` opens. The
+/// primary server (this Mac) is never asked for another machine's folder.
+#[gpui_kit::test]
+fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, agent_requests) = mount_with_agent(cx);
     let thread = show_agents_no_project_thread(cx, window, &app);
     assert_eq!(
         cx.read(|cx| app.read(cx).thread_environment_for_test(&thread)),
@@ -205,16 +241,15 @@ fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mu
             Some(&PanelSurface::Kind(RightPanelTab::Files))
         );
     });
-    wait_for_rows(cx, &app, &["AGENTS.md", "CLAUDE.md"]);
+    wait_for_rows(cx, &app, AGENT_FILES);
+    settle(cx);
     let (root, _, status) = tree(cx, &app);
     assert_eq!(root.as_deref(), Some(AGENT_HOME));
     assert_eq!(status, None);
-    let listed = heard(&agent_requests);
-    assert!(
-        listed
-            .iter()
-            .any(|(tag, payload)| tag == "projects.listEntries" && payload["cwd"] == AGENT_HOME),
-        "agent lists its own folder: {listed:?}"
+    assert_eq!(
+        listed(&agent_requests),
+        [AGENT_HOME],
+        "agent lists its own folder, once"
     );
 
     // `AGENTS.md` opens from the tree, read on `agent`.
@@ -253,16 +288,92 @@ fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mu
     );
 }
 
+/// Shows a thread on this Mac's server, then `agent`'s thread, then the first again. Each
+/// switch lists the shown thread's folder once, on its own server, and neither server hears
+/// the other's path. `agent_folder` is `agent`'s folder; `None` gives it the very path the
+/// local thread has, which the new server must still list itself.
+fn switch_between_servers(cx: &mut TestAppContext, agent_folder: Option<&str>) {
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, agent_requests) = mount_with_agent(cx);
+
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    render_frames(cx, window);
+    wait_for_rows(cx, &app, PRIMARY_FILES);
+    settle(cx);
+    let local_folder = tree(cx, &app).0.expect("the local thread has a folder");
+    assert_ne!(local_folder, AGENT_HOME);
+    assert_eq!(listed(&primary_requests), [local_folder.as_str()]);
+    assert!(listed(&agent_requests).is_empty());
+
+    let agent_folder = agent_folder.unwrap_or(&local_folder).to_owned();
+    let agent_thread = list_agents_thread(cx, &app, &agent_folder);
+    settle(cx);
+    assert!(
+        listed(&primary_requests).is_empty() && listed(&agent_requests).is_empty(),
+        "listing another server's threads lists no folder"
+    );
+
+    for round in 0..2 {
+        // To `agent`: its server lists its folder, once. This Mac's server hears nothing.
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread(&agent_thread, cx)));
+        render_frames(cx, window);
+        wait_for_rows(cx, &app, AGENT_FILES);
+        settle(cx);
+        assert_eq!(tree(cx, &app).0.as_deref(), Some(agent_folder.as_str()));
+        assert_eq!(
+            listed(&agent_requests),
+            [agent_folder.as_str()],
+            "round {round}: agent lists its folder once"
+        );
+        assert!(
+            listed(&primary_requests).is_empty(),
+            "round {round}: this Mac's server is not asked while agent's thread shows"
+        );
+
+        // Back to this Mac: its server lists the local folder, once. `agent` hears nothing.
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+        render_frames(cx, window);
+        wait_for_rows(cx, &app, PRIMARY_FILES);
+        settle(cx);
+        assert_eq!(tree(cx, &app).0.as_deref(), Some(local_folder.as_str()));
+        assert_eq!(
+            listed(&primary_requests),
+            [local_folder.as_str()],
+            "round {round}: this Mac's server lists its folder once"
+        );
+        assert!(
+            listed(&agent_requests).is_empty(),
+            "round {round}: agent is not asked while the local thread shows"
+        );
+    }
+}
+
+/// Local thread, then `agent`'s `/home/orbit`, then back: one listing per switch, each on the
+/// right server. Before, the connection changed ahead of the folder, so `agent` was asked for
+/// this Mac's path and this Mac for `/home/orbit`.
+#[gpui_kit::test]
+fn switching_servers_never_asks_one_for_the_others_folder(cx: &mut TestAppContext) {
+    switch_between_servers(cx, Some(AGENT_HOME));
+}
+
+/// Two servers can hold the same path (a checkout at the same place on both machines). The
+/// folder does not change on the switch, but its server does, so the tree lists it again on
+/// the new server. Before, the tree was cleared and stayed empty.
+#[gpui_kit::test]
+fn switching_servers_with_the_same_folder_path_lists_it_on_the_new_server(cx: &mut TestAppContext) {
+    switch_between_servers(cx, None);
+}
+
 /// A thread on another server shows before that server is connected. Files says it is
-/// connecting, then lists the folder once the connection is there. Before, the tree stayed
-/// empty: a new connection cleared it and nothing loaded it again.
+/// connecting, then lists the folder once the connection is there, through the connection's
+/// own events: nobody selects the thread again. Before, the tree stayed empty.
 #[gpui_kit::test]
 fn files_lists_the_folder_once_the_threads_server_connects(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (agent_url, agent_requests) = spawn_files_server();
+    let (agent_url, agent_requests) = spawn_files_server(AGENT_FILES);
     let (window, app) = mount_app(cx);
     cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
-    let thread = show_agents_no_project_thread(cx, window, &app);
+    show_agents_no_project_thread(cx, window, &app);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_right_panel_tab(RightPanelTab::Files, cx)
@@ -278,14 +389,88 @@ fn files_lists_the_folder_once_the_threads_server_connects(cx: &mut TestAppConte
     );
     assert!(heard(&agent_requests).is_empty());
 
+    // Only the connection starts. Its status events reach the app and sync the panel.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.connect_linked_for_test("agent", config(agent_url), cx);
-            app.select_thread(&thread, cx);
         })
     });
-    wait_for_rows(cx, &app, &["AGENTS.md", "CLAUDE.md"]);
+    wait_for_rows(cx, &app, AGENT_FILES);
+    settle(cx);
+    assert!(cx.read(|cx| app.read(cx).linked_connected_for_test("agent")));
     assert_eq!(tree(cx, &app).2, None);
+    assert_eq!(
+        listed(&agent_requests),
+        [AGENT_HOME],
+        "the folder is listed once, when the connection arrives"
+    );
+}
+
+/// An agent's `files_reveal` on a connected No project thread succeeds end to end: Files
+/// opens the file on the thread's server, finds the lines and answers `ok`.
+#[gpui_kit::test]
+fn an_agents_files_reveal_succeeds_on_a_connected_no_project_thread(cx: &mut TestAppContext) {
+    use conn_contract::source::{FilesAction, SourceLines};
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, agent_requests) = mount_with_agent(cx);
+    let thread = show_agents_no_project_thread(cx, window, &app);
+    wait_for_rows(cx, &app, AGENT_FILES);
+
+    let request = panel_request(json!({
+        "requestId": "req-reveal",
+        "threadId": thread,
+        "panel": "files",
+        "focusWindow": false,
+    }));
+    let mut answer = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_files_action_for_test(
+                request,
+                Some(FilesAction::Reveal {
+                    path: "AGENTS.md".to_owned(),
+                    lines: SourceLines {
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    excerpt: "# Agents".to_owned(),
+                }),
+                Some("agent"),
+                cx,
+            )
+        })
+    });
+    let mut response = None;
+    for _ in 0..300 {
+        render_frames(cx, window);
+        if let Ok(reply) = answer.try_recv() {
+            response = Some(reply);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let response = response.expect("the reveal is answered");
+    assert!(response.panel.ok, "{:?}", response.panel.error);
+    assert_eq!(response.panel.error, None);
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).right_panel_tabs().active(),
+            Some(&PanelSurface::File("AGENTS.md".to_owned()))
+        );
+    });
+    let read = heard(&agent_requests);
+    assert!(
+        read.iter().any(|(tag, payload)| tag == "projects.readFile"
+            && payload["cwd"] == AGENT_HOME
+            && payload["relativePath"] == "AGENTS.md"),
+        "agent reads the file: {read:?}"
+    );
+    let primary = heard(&primary_requests);
+    assert!(
+        primary
+            .iter()
+            .all(|(_, payload)| payload["cwd"] != AGENT_HOME),
+        "this Mac's server is never asked for agent's folder: {primary:?}"
+    );
 }
 
 /// A new No project thread is a draft on the server's scratch project, which the shell lists

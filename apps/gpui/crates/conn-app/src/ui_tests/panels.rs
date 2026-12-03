@@ -313,12 +313,13 @@ fn an_agent_opens_files_on_a_thread_without_a_project(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(app.read(cx).right_panel_tabs().active(), Some(&files)));
 }
 
-/// An agent's `files_selection` and `files_reveal` work on a thread without a project as on
-/// any thread: that thread has a Files view to answer. Before, both were refused with "Files
-/// isn't available on threads without a project."
+/// An agent's `files_selection` works on a thread without a project as on any thread: that
+/// thread has a Files view to answer. Before, it was refused with "Files isn't available on
+/// threads without a project." `files_reveal` needs a server to read the file from; see
+/// `an_agents_files_reveal_succeeds_on_a_connected_no_project_thread`.
 #[gpui_kit::test]
-fn files_tools_work_on_a_thread_without_a_project(cx: &mut TestAppContext) {
-    use conn_contract::source::{FilesAction, SourceLines};
+fn files_selection_works_on_a_thread_without_a_project(cx: &mut TestAppContext) {
+    use conn_contract::source::FilesAction;
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -354,30 +355,9 @@ fn files_tools_work_on_a_thread_without_a_project(cx: &mut TestAppContext) {
             "{thread}: nothing is selected"
         );
     }
-    // A reveal on the No project thread reaches its Files view: the file tab opens there.
-    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
-    render_frames(cx, window);
-    let _pending = ask(
-        cx,
-        "thread-other",
-        FilesAction::Reveal {
-            path: "AGENTS.md".to_owned(),
-            lines: SourceLines {
-                start_line: 1,
-                end_line: 2,
-            },
-            excerpt: "# Agents".to_owned(),
-        },
-    );
-    render_frames(cx, window);
-    cx.update(|cx| {
-        assert_eq!(
-            app.read(cx).right_panel_tabs().active(),
-            Some(&conn_state::PanelSurface::File("AGENTS.md".to_owned()))
-        );
-    });
-    // A request for a thread that is not on screen is still told so.
-    let mut answer = ask(cx, "thread-selected", FilesAction::Selection);
+    // A request for a thread that is not on screen is still told so: the project thread
+    // shows now, and the No project thread asks.
+    let mut answer = ask(cx, "thread-other", FilesAction::Selection);
     cx.run_until_parked();
     let response = answer.try_recv().expect("answered at once");
     assert_eq!(

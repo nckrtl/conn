@@ -324,8 +324,9 @@ pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) available_tabs: &'a [RightPanelTab],
     /// Discovered web-panel add-ons offered in the add menu and used for add-on tab labels/icons.
     pub(crate) addons: &'a [PanelAddon],
-    /// The thread has a project. Without one the add menu and launcher leave out the surfaces
-    /// that need one (Files and project-only add-ons) instead of dimming them.
+    /// The thread has a project. Without one the add menu and launcher leave out the add-ons
+    /// that need one (`needsProject`) instead of dimming them. Every built-in surface, Files
+    /// included, is listed either way.
     pub(crate) has_project: bool,
     /// The machine the shown thread's terminal runs on; the Terminal tab reads `Terminal · name`.
     pub(crate) terminal_machine: Option<&'a str>,

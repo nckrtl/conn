@@ -366,21 +366,46 @@ impl FilesPanel {
         self.thread_id = thread_id;
     }
 
-    /// Reads files over `connection` from now on. The folder may be known already: a thread on
-    /// another machine shows before that machine's connection is up, so the tree loads here too.
-    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
+    /// Lists `workspace_root` over `connection` from now on. The two always change together: a
+    /// folder is a path on one server, so a load with the new connection and the old folder (or
+    /// the reverse) would ask a server for another server's path.
+    ///
+    /// The same connection and folder change nothing: the tree and an open file stay. Anything
+    /// else drops what was shown and asked for, and lists the folder once when both are known.
+    /// A thread on another machine can show before that machine's connection is up; the folder
+    /// is listed when the connection arrives.
+    pub fn set_source(
+        &mut self,
+        connection: Option<Connection>,
+        workspace_root: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let same_connection = match (&self.connection, &connection) {
+            (Some(current), Some(next)) => current.same_connection(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_connection && self.workspace_root == workspace_root {
+            return;
+        }
         self.connection = connection;
+        self.workspace_root = workspace_root;
+        // An answer to a question asked of the old server or folder must not land here.
         self.context_generation = self.context_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.menu_generation = self.menu_generation.wrapping_add(1);
+        self.crumb_menu = None;
+        self.search_pending = false;
+        self.search_error = None;
         self.tree.clear();
         self.tree_error = None;
         self.reset_preview(cx);
         self.load_directory(String::new(), cx);
+        // The filter the user typed still applies to the new folder.
+        if !self.tree.query().trim().is_empty() {
+            self.schedule_search(cx);
+        }
         cx.notify();
-    }
-
-    /// The connection the panel reads files over.
-    pub fn connection(&self) -> Option<&Connection> {
-        self.connection.as_ref()
     }
 
     /// Test helper: the error the preview shows, with its path.
@@ -502,25 +527,6 @@ impl FilesPanel {
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens;
-        cx.notify();
-    }
-
-    pub fn set_workspace_root(
-        &mut self,
-        workspace_root: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.workspace_root == workspace_root {
-            return;
-        }
-        self.workspace_root = workspace_root;
-        self.context_generation = self.context_generation.wrapping_add(1);
-        self.tree.clear();
-        self.tree_error = None;
-        self.reset_preview(cx);
-        if self.workspace_root.is_some() {
-            self.load_directory(String::new(), cx);
-        }
         cx.notify();
     }
 
@@ -3045,6 +3051,92 @@ mod tests {
         for line in [NO_THREAD, NO_FOLDER_YET, CONNECTING] {
             assert!(!line.to_lowercase().contains("project"), "{line}");
         }
+    }
+
+    /// The same connection and folder again change nothing: the tree and the open file stay.
+    /// A new folder (or connection) drops them, and with them everything asked of the old one:
+    /// a search, a breadcrumb menu and a failed load cannot land on the new folder.
+    #[gpui_kit::test]
+    fn a_new_source_drops_what_the_old_one_showed_and_the_same_source_keeps_it(
+        cx: &mut TestAppContext,
+    ) {
+        let files = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+            let (_, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| FilesPanel::new(tokens, None, window, cx))
+            })
+            .unwrap();
+            files
+        });
+        let show = |files: &mut FilesPanel| {
+            files
+                .tree
+                .set_directory_entries("", vec![file_entry("AGENTS.md")]);
+            files.preview = PreviewState::Loaded {
+                path: "AGENTS.md".into(),
+                raw_contents: "# Agents\n".into(),
+                truncated: false,
+            };
+            files.crumb_menu = Some(CrumbMenu {
+                root: String::new(),
+                directory: String::new(),
+                position: Point::default(),
+                load: MenuLoad::Loading,
+            });
+            files.search_pending = true;
+            files.search_error = Some("search failed".into());
+            files.tree_error = Some("Could not read the folder.".into());
+        };
+        cx.update(|cx| {
+            files.update(cx, |files, cx| {
+                files.set_source(None, Some("/home/orbit".into()), cx);
+                show(files);
+                let generations = (
+                    files.context_generation,
+                    files.search_generation,
+                    files.menu_generation,
+                    files.preview_generation,
+                );
+
+                // The same source: nothing moves.
+                files.set_source(None, Some("/home/orbit".into()), cx);
+                assert_eq!(files.tree_for_test().1, ["AGENTS.md"]);
+                assert_eq!(files.preview.path(), Some("AGENTS.md"));
+                assert!(files.crumb_menu.is_some());
+                assert_eq!(
+                    generations,
+                    (
+                        files.context_generation,
+                        files.search_generation,
+                        files.menu_generation,
+                        files.preview_generation,
+                    )
+                );
+
+                // Another folder: all of it goes, and every old answer is out of date.
+                files.set_source(None, Some("/Users/nick/apps/conn".into()), cx);
+                assert_eq!(
+                    files.tree_for_test(),
+                    (Some("/Users/nick/apps/conn"), Vec::new(), Some(CONNECTING))
+                );
+                assert_eq!(files.preview.path(), None);
+                assert!(files.crumb_menu.is_none());
+                assert!(!files.search_pending);
+                assert_eq!(files.search_error, None);
+                assert_eq!(files.tree_error, None);
+                assert_ne!(generations.0, files.context_generation);
+                assert_ne!(generations.1, files.search_generation);
+                assert_ne!(generations.2, files.menu_generation);
+                assert_ne!(generations.3, files.preview_generation);
+
+                // No folder at all is a new source too.
+                show(files);
+                files.set_source(None, None, cx);
+                assert_eq!(files.tree_for_test(), (None, Vec::new(), Some(NO_THREAD)));
+                assert!(files.crumb_menu.is_none());
+            });
+        });
     }
 
     /// The explorer column beside an open file has no divider under its toolbar and no padding

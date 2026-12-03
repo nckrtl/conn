@@ -131,14 +131,14 @@ impl ConnApp {
         let terminal_connection = self.context_connection();
         // Files reads a linked thread's files on its own machine, like its terminal, and never
         // falls back to this Mac's server. Other threads read over the primary connection. With
-        // no connection yet it reads nothing and says it is connecting.
+        // no connection yet it reads nothing and says it is connecting. It reaches Files with the
+        // folder, in one step, so neither server is ever asked for the other's path.
         let files_connection = match &linked_environment {
             Some(_) => terminal_connection.clone(),
             None => self.connection.clone(),
         };
         let (history_key, history_hostname) = self.browser_history_context(project_id.as_deref());
         self.right_panel.update(cx, |panel, cx| {
-            panel.set_files_connection(files_connection, cx);
             panel.set_terminal_target(terminal_target, terminal_connection, cx);
             panel.set_environment(environment_id, cx);
             panel.set_browser_history_context(history_key, history_hostname, cx);
@@ -148,7 +148,14 @@ impl ConnApp {
             let newly_bound_general = panel.set_mcp_editor_scope(mcp_editor_scope);
             #[cfg(feature = "panel-api")]
             panel.set_api_scope(requests_scope, cx);
-            panel.set_context(project_id.clone(), panel_root, thread_id, shell_thread, cx);
+            panel.set_context(
+                project_id.clone(),
+                panel_root,
+                files_connection,
+                thread_id,
+                shell_thread,
+                cx,
+            );
             panel.show_surface(&surface, surface_visible, cx);
             #[cfg(feature = "panel-mcp")]
             if newly_bound_general {

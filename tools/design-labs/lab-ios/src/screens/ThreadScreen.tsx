@@ -99,7 +99,12 @@ export function ThreadScreen({
       <div className="m-thread-chat" inert={review !== null}>
         <GlassHeader
           title={feed.title}
-          subtitle={[feed.project, feed.branch].filter(Boolean).join(" · ")}
+          // A subagent shows its parent thread in front of it: "project / parent".
+          subtitle={
+            feed.parentTitle
+              ? `${feed.project} / ${feed.parentTitle}`
+              : [feed.project, feed.branch].filter(Boolean).join(" · ")
+          }
           leading={<GlassButton label="Back" icon="chevron-left" onClick={onBack} />}
           trailing={
             <GlassButton

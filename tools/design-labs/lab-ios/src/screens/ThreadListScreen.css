@@ -103,3 +103,70 @@
   height: 1px;
   background: var(--color-border);
 }
+
+/* Subagents under their thread (lab-gpui decision, 2026-12-03). Each is its own 44pt row, as tall
+   as a thread row, 2pt apart. The title column starts 36pt in (4 inset + 20 favicon + 12 gap). */
+.m-thread-group {
+  margin-bottom: 4px;
+}
+.m-thread-group > .m-row {
+  margin-bottom: 0;
+}
+.m-subagent {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% - 16px);
+  height: 44px;
+  margin: 2px 8px 0;
+  padding: 0 8px 0 36px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--color-foreground-muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+.m-subagent:active {
+  background: var(--m-hl6);
+}
+.m-subagent-mark {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+.m-subagent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Branches under the favicon (its centre is 14pt from the row edge), 8pt rounded elbows. Each
+   overlaps the one above past its corner so the trunk stays unbroken; the first starts 9pt below
+   the favicon. */
+.m-subagent::after {
+  content: "";
+  position: absolute;
+  left: 13.5px;
+  top: -32px;
+  width: 12px;
+  height: 54px;
+  box-sizing: border-box;
+  border-left: 1px solid color-mix(in srgb, var(--color-foreground-muted) 35%, var(--color-screen));
+  border-bottom: 1px solid color-mix(in srgb, var(--color-foreground-muted) 35%, var(--color-screen));
+  border-bottom-left-radius: 8px;
+  pointer-events: none;
+}
+.m-row + .m-subagent::after {
+  top: -5px;
+  height: 27px;
+}

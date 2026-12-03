@@ -217,6 +217,36 @@ fn result(response: &PreviewAutomationResponse) -> &Value {
 }
 
 #[tokio::test]
+async fn preview_requests_report_the_failed_cdp_send() {
+    use PreviewAutomationOperation::{Navigate, Open, Snapshot, Status};
+    let reason = "CEF browser host is unavailable for CDP.";
+    for (operation, failed_method) in [
+        (Status, "Runtime.evaluate"),
+        (Snapshot, "Runtime.evaluate"),
+        (Navigate, "Page.enable"),
+        (Open, "Page.enable"),
+    ] {
+        let page = FakePage::new(move |method, params| {
+            if method == failed_method {
+                return Err(reason.to_owned());
+            }
+            page_script(|_, _| Ok(json!({})))(method, params)
+        });
+        let error = runner(&page)
+            .respond(request(operation, json!({"url": "http://app.test/"})))
+            .await
+            .error
+            .expect("failed request");
+        assert_eq!(error.tag, "PreviewAutomationExecutionError");
+        assert_eq!(error.detail, Some(Some(json!({"reason": reason}))));
+        assert_eq!(
+            page.methods().last().map(String::as_str),
+            Some(failed_method)
+        );
+    }
+}
+
+#[tokio::test]
 async fn status_describes_the_hosted_tab_like_t3() {
     let page = FakePage::new(page_script(|_, _| Ok(json!({}))));
     let response = runner(&page)

@@ -688,13 +688,11 @@ impl DesktopTabRunner {
                     json!({"expression": "document.title", "returnByValue": true}),
                 )
                 .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/result/value")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
+                .map_err(OperationError::execution)?
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             (title, Some(self.viewport().await?))
         };
         let url = self.target.url();
@@ -1028,7 +1026,9 @@ impl DesktopTabRunner {
                 }
             }))
         };
-        let _ = cdp.send("Page.enable", json!({})).await;
+        cdp.send("Page.enable", json!({}))
+            .await
+            .map_err(OperationError::execution)?;
         let result = cdp
             .send("Page.navigate", json!({"url": url}))
             .await

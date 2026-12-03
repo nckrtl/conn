@@ -1,6 +1,7 @@
 //! Conn chat card view: messages timeline, collapsible thinking/tool rows,
 //! working indicator, empty state, and bottom composer.
 
+mod annotation_banner;
 mod approval_state;
 mod artifact_template;
 mod attachment_thumb;
@@ -56,6 +57,9 @@ mod provider_banner;
 mod question_logic;
 mod question_panel;
 mod queue_tray;
+#[cfg(test)]
+pub(crate) use self::annotation_banner::AnnotationBanner;
+pub(crate) use self::annotation_banner::annotation_banner;
 pub(crate) use self::queue_tray::PendingSendRow;
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
@@ -282,6 +286,10 @@ pub(crate) enum ChatEvent {
     Branch(composer::BranchAction),
     /// `Open provider setup` for an instance (the status banner, the model picker).
     OpenProviderSetup(String),
+    /// `Send` on the annotation strip: send the waiting annotations to the thread.
+    SendWaitingAnnotations,
+    /// `Stop` on the annotation strip: turn the thread's Watch off.
+    StopWatchingAnnotations,
     /// Start a new thread from the empty state CTA.
     StartNewThread,
     /// Open Settings → Connections from the empty/offline state.
@@ -334,6 +342,8 @@ pub(crate) struct ChatView {
     /// Banner keys the user dismissed this session.
     dismissed_provider_banners: HashSet<String>,
     provider_refreshing: bool,
+    /// The open thread's annotation strip above the composer (`set_annotation_banner`).
+    annotation_banner: Option<annotation_banner::AnnotationBanner>,
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -651,6 +661,7 @@ impl ChatView {
             environment_key: None,
             dismissed_provider_banners: HashSet::new(),
             provider_refreshing: false,
+            annotation_banner: None,
             thread_id: None,
             thread_title: None,
             synchronized: true,

@@ -680,6 +680,15 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenProviderSetup(instance_id) => {
                     app.open_provider_setup(instance_id, window, cx);
                 }
+                crate::chat::ChatEvent::SendWaitingAnnotations => {
+                    app.handle_annotation_action(
+                        crate::panels::annotations::AnnotationAction::SendWaiting,
+                        cx,
+                    );
+                }
+                crate::chat::ChatEvent::StopWatchingAnnotations => {
+                    app.stop_watching_annotations(cx);
+                }
                 crate::chat::ChatEvent::StartNewThread => {
                     app.start_general_draft(Some(window), cx).detach();
                 }

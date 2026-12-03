@@ -38,6 +38,43 @@ impl ConnApp {
         });
 
         self.maybe_auto_send_annotations(cx);
+        self.push_annotation_banner(project_id.is_some(), cx);
+    }
+
+    /// Hands the open thread's annotation strip to the chat: hidden without a thread or project,
+    /// so switching threads never leaves the previous thread's strip behind.
+    fn push_annotation_banner(&mut self, has_project: bool, cx: &mut Context<'_, Self>) {
+        let banner = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .filter(|_| has_project && self.draft.is_none())
+            .and_then(|thread_id| {
+                let watching = self.annotation_watching_threads.contains(thread_id);
+                let last_sent = self
+                    .annotation_last_sent
+                    .get(thread_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                crate::chat::annotation_banner(watching, None, &self.annotations, last_sent)
+            });
+        self.chat
+            .update(cx, |chat, cx| chat.set_annotation_banner(banner, cx));
+    }
+
+    /// `Stop` on the chat's annotation strip: turns Watch off for the open thread.
+    pub(super) fn stop_watching_annotations(&mut self, cx: &mut Context<'_, Self>) {
+        let watching = self
+            .layout
+            .selected_thread_id
+            .as_deref()
+            .is_some_and(|id| self.annotation_watching_threads.contains(id));
+        if watching {
+            self.handle_annotation_action(
+                crate::panels::annotations::AnnotationAction::ToggleWatch,
+                cx,
+            );
+        }
     }
 
     pub(super) fn maybe_auto_send_annotations(&mut self, cx: &mut Context<'_, Self>) {
@@ -148,6 +185,8 @@ impl ConnApp {
                 }
                 let prompt = conn_state::build_annotation_prompt(&self.annotations);
                 self.send_prompt(prompt, cx);
+                let has_project = self.subscribed_annotation_project.is_some();
+                self.push_annotation_banner(has_project, cx);
             }
             AnnotationAction::ToggleWatch => {
                 let Some(thread_id) = self.layout.selected_thread_id.clone() else {

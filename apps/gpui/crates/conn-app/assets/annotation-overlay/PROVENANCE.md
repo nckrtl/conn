@@ -34,12 +34,15 @@
   box, from 0 to 1. On load the overlay finds the element again by the selector, and finds it again when the page
   re-renders it. Each selector segment must match exactly one element; an ambiguous selector finds no element.
   Stored `x` and `y` stay the fallback when there is no anchor or no element.
-  Pins re-render at most once per frame on captured scrolls of the window and of the shadow roots on an anchored
-  element's path, resizes, a `ResizeObserver` on the page and anchored elements, and a `MutationObserver` on the
-  page that ignores the overlay's own host. The observer also watches the reachable shadow roots on the stored
-  selector path of a pin whose element is missing, so the pin returns with the element. While a CSS transition or
-  a finite animation runs outside the overlay, pins re-render every frame and once more when it ends; infinite
-  animations are left out and an entry older than 10 seconds is dropped, so the frame loop always stops. Each render records the elements it positions, and `connReflowSync`
+  One scheduler (`connReflow`) re-renders pins at most once per frame. It runs on captured scrolls of the window
+  and of the shadow roots on an anchored element's path, resizes, a `ResizeObserver` on the page and anchored
+  elements, and a `MutationObserver` on the page that ignores the overlay's own host. The observer also watches the
+  reachable shadow roots on the stored selector path of a pin whose element is missing, so the pin returns with the
+  element. While a CSS transition or a finite animation runs outside the overlay, the scheduler asks for the next
+  frame, and the end or cancel event flushes once more. An animation counts as infinite only when its own entry in
+  the `animation-name` and `animation-iteration-count` lists of its element or pseudo-element says so. An entry
+  lives as long as its own Web Animation runs, so a long transition is followed to the end, and one that finished,
+  paused or left the page is dropped. Each render records the elements it positions, and `connReflowSync`
   watches exactly those: a cancelled draft or a removed pin is unobserved, and nothing is watched while no
   anchored pin or draft is shown (annotate mode off, for example).
   Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's

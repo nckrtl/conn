@@ -337,7 +337,8 @@ function connTopStop() {
 var connAnchorKey = "connAnchor",
   connAnchorShadow = " >>> ",
   connAnchorMisses = new Map(),
-  connReflowPending = false,
+  connReflowFrame = 0,
+  connReflowTimer = 0,
   connReflowOn = false,
   // What the current render positions: anchored elements, and whether any pin needs watching.
   connReflowUsed = new Set(),
@@ -350,10 +351,9 @@ var connAnchorKey = "connAnchor",
   // Shadow roots on the stored path of a pin whose element is missing: watched until it returns.
   connReflowSeek = new Set(),
   connReflowLayoutRoots = new Set(),
-  // Running CSS transitions and finite animations outside the overlay: element -> name -> start.
+  // Running CSS transitions and finite animations outside the overlay: element -> key -> entry.
   connReflowMotionTypes = ["transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"],
   connReflowMoving = new Map(),
-  connReflowMotionFrame = 0,
   connReflowMotionRoots = new Set();
 function connAnchorScope(el) {
   for (let node = el; node; node = Ru(node))
@@ -650,23 +650,30 @@ function connDraftLive(draft) {
   return connAnchorPoint(anchor, true) || null;
 }
 // ── Repositioning ─────────────────────────────────────────────────────────────────────────────
-// Pins re-render at most once per frame on captured scrolls of the window and of the shadow roots
-// that hold anchored elements, resizes, size changes of the page or an anchored element, and page
-// mutations that can move one. Each render records what it positions (`connReflowBegin`, then
-// `connAnchorPoint`), and `connReflowSync` watches exactly that: released elements are unobserved,
-// and nothing is watched while the overlay positions no anchored pin or draft.
+// Pins re-render on captured scrolls of the window and of the shadow roots that hold anchored
+// elements, resizes, size changes of the page or an anchored element, page mutations that can move
+// one, and every frame while a CSS transition or finite animation runs. One scheduler serves them
+// all, so the overlay re-renders at most once per frame. Each render records what it positions
+// (`connReflowBegin`, then `connAnchorPoint`), and `connReflowSync` watches exactly that: released
+// elements are unobserved, and nothing is watched while the overlay positions no anchored pin or draft.
 function connReflow() {
-  if (connReflowPending) return;
-  connReflowPending = true;
-  let run = () => {
-      if (!connReflowPending) return;
-      connReflowPending = false;
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(timer);
-      Md.value += 1;
-    },
-    frame = window.requestAnimationFrame(run),
-    timer = window.setTimeout(run, 100);
+  if (connReflowFrame) return;
+  connReflowFrame = window.requestAnimationFrame(connReflowRun);
+  // A page in the background gets no frames; the timer still lets the render run.
+  connReflowTimer = window.setTimeout(connReflowRun, 100);
+}
+function connReflowRun() {
+  if (!connReflowFrame) return;
+  connReflowCancel();
+  connReflowPrune();
+  Md.value += 1;
+  // Running motion asks for the next frame; once it ends, the scheduler goes idle.
+  if (connReflowMoving.size) connReflow();
+}
+function connReflowCancel() {
+  if (connReflowFrame) window.cancelAnimationFrame(connReflowFrame);
+  if (connReflowTimer) window.clearTimeout(connReflowTimer);
+  connReflowFrame = connReflowTimer = 0;
 }
 function connReflowScroll() {
   connReflow();
@@ -690,47 +697,72 @@ function connReflowBegin() {
   connReflowNeed = false;
 }
 // A transition or animation moves elements over many frames, while its style change is one
-// mutation. Pins re-render every frame while one runs outside the overlay, and once more when it
-// ends. Infinite animations are left out, and an entry older than 10 seconds is dropped, so the
-// frame loop always stops.
-function connReflowMotionName(event) {
-  let name = event.type.startsWith("transition") ? "t:" + event.propertyName : "a:" + event.animationName;
-  return name + ":" + (event.pseudoElement || "");
+// mutation. An entry per running transition or finite animation outside the overlay keeps the
+// scheduler running every frame, and its end or cancel event flushes once more. An entry lives as
+// long as its own animation runs (Web Animations), so a long one is followed to the end, and one
+// that finished, paused or left the page without an event is dropped.
+function connReflowMotionKey(entry) {
+  return (entry.transition ? "t:" : "a:") + entry.name + ":" + entry.pseudo;
+}
+function connReflowMotionEntry(event) {
+  let transition = event.type.startsWith("transition");
+  return { transition, name: transition ? event.propertyName : event.animationName, pseudo: event.pseudoElement || "" };
+}
+// True when this event's own animation repeats without end. The longhand lists line up by index,
+// and a shorter list repeats.
+function connReflowInfinite(event) {
+  try {
+    let style = window.getComputedStyle(event.target, event.pseudoElement || null),
+      names = style.animationName.split(",").map((name) => name.trim()),
+      counts = style.animationIterationCount.split(",").map((count) => count.trim()),
+      index = names.indexOf(event.animationName);
+    return index >= 0 && counts.length > 0 && counts[index % counts.length] === "infinite";
+  } catch {
+    return false;
+  }
+}
+function connReflowAlive(el, entry) {
+  if (!el.isConnected) return false;
+  if (typeof el.getAnimations != "function") return true;
+  try {
+    for (let animation of el.getAnimations({ subtree: true })) {
+      let effect = animation.effect;
+      if (!effect || effect.target !== el || (effect.pseudoElement || "") !== entry.pseudo) continue;
+      if ((entry.transition ? animation.transitionProperty : animation.animationName) !== entry.name) continue;
+      return animation.playState === "running";
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+function connReflowPrune() {
+  for (let [el, entries] of connReflowMoving) {
+    for (let [key, entry] of entries) connReflowAlive(el, entry) || entries.delete(key);
+    if (!entries.size) connReflowMoving.delete(el);
+  }
 }
 function connReflowMotion(event) {
   let el = event.target,
     host = connHostEl();
   if (!(el instanceof Element) || (host && (el === host || host.contains(el)))) return;
-  let name = connReflowMotionName(event);
+  let entry = connReflowMotionEntry(event),
+    key = connReflowMotionKey(entry);
   if (event.type === "transitionrun" || event.type === "animationstart") {
-    if (event.type === "animationstart" && /infinite/.test(window.getComputedStyle(el).animationIterationCount)) return;
-    let names = connReflowMoving.get(el);
-    if (!names) connReflowMoving.set(el, (names = new Map()));
-    names.set(name, performance.now());
-    if (!connReflowMotionFrame) connReflowMotionFrame = window.requestAnimationFrame(connReflowMotionTick);
-    return;
-  }
-  let names = connReflowMoving.get(el);
-  if (names) {
-    names.delete(name);
-    if (!names.size) connReflowMoving.delete(el);
+    if (event.type === "animationstart" && connReflowInfinite(event)) return;
+    let entries = connReflowMoving.get(el);
+    if (!entries) connReflowMoving.set(el, (entries = new Map()));
+    entries.set(key, entry);
+  } else {
+    let entries = connReflowMoving.get(el);
+    if (entries) {
+      entries.delete(key);
+      if (!entries.size) connReflowMoving.delete(el);
+    }
   }
   connReflow();
 }
-function connReflowMotionTick() {
-  connReflowMotionFrame = 0;
-  let now = performance.now();
-  for (let [el, names] of connReflowMoving) {
-    for (let [name, started] of names) if (!el.isConnected || now - started > 10000) names.delete(name);
-    if (!names.size) connReflowMoving.delete(el);
-  }
-  if (!connReflowMoving.size) return;
-  Md.value += 1;
-  connReflowMotionFrame = window.requestAnimationFrame(connReflowMotionTick);
-}
 function connReflowMotionIdle() {
-  if (connReflowMotionFrame) window.cancelAnimationFrame(connReflowMotionFrame);
-  connReflowMotionFrame = 0;
   connReflowMoving.clear();
 }
 function connReflowSync() {
@@ -790,7 +822,7 @@ function connReflowStart() {
 }
 function connReflowStop() {
   connReflowOn = false;
-  connReflowPending = false;
+  connReflowCancel();
   connReflowBegin();
   connReflowSync();
 }

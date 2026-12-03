@@ -236,6 +236,14 @@ const PAGES = {
   #slid .target { position: fixed; left: 20px; top: 60px; }
   #shift { left: 40px; top: 360px; width: 300px; height: 300px; }
   #lead { height: 20px; }
+  /* Motion set by data attributes, which the overlay's modal watcher ignores. */
+  @keyframes conn-test-fade { from { opacity: 1; } to { opacity: 0.9; } }
+  @keyframes conn-test-grow { from { height: 20px; } to { height: 80px; } }
+  #lead[data-tall] { height: 80px; }
+  #lead[data-ease] { transition: height 450ms linear; }
+  #lead[data-long] { transition: height 14s linear; }
+  #lead[data-mixed] { animation: conn-test-fade 1s infinite, conn-test-grow 2s linear forwards; }
+  #amb-target[data-pulse]::before { content: ""; animation: conn-test-fade 1s infinite; }
   #amb { left: 600px; top: 400px; width: 160px; height: 40px; }
 </style></head><body>
 <x-scroller></x-scroller>
@@ -1454,19 +1462,27 @@ const WATCH = `(() => {
     if (this instanceof ShadowRoot && type === "scroll") scroll.delete(this);
     return remove.call(this, type, listener, options);
   };
-  // Pending animation frames, and the overlay's transition and animation listeners.
-  const frames = new Set(), motion = new Set();
+  // Pending animation frames, the most of them that re-render pins at once (frames that the
+  // overlay's \`connReflow*\` functions request), and the overlay's transition and animation listeners.
+  const frames = new Set(), reflows = new Set(), motion = new Set();
+  const reflowCaller = /at connReflow/;
+  let maxReflows = 0;
+  window.__watchReset = () => (maxReflows = reflows.size);
   const [raf, caf] = [window.requestAnimationFrame, window.cancelAnimationFrame];
   window.requestAnimationFrame = function (callback) {
     const id = raf.call(window, (time) => {
       frames.delete(id);
+      reflows.delete(id);
       callback(time);
     });
     frames.add(id);
+    if (reflowCaller.test(new Error().stack)) reflows.add(id);
+    maxReflows = Math.max(maxReflows, reflows.size);
     return id;
   };
   window.cancelAnimationFrame = function (id) {
     frames.delete(id);
+    reflows.delete(id);
     return caf.call(window, id);
   };
   const [add2, remove2] = [E.addEventListener, E.removeEventListener];
@@ -1480,6 +1496,7 @@ const WATCH = `(() => {
   };
   window.__watch = () => ({
     frames: frames.size,
+    maxReflows,
     motion: motion.size,
     targets: [...ro.values()].flatMap((set) => [...set]).map((el) => el.id || el.className || el.localName),
     observers: ro.size,
@@ -1699,5 +1716,120 @@ test("a pin follows its element through a CSS transition, then the overlay goes 
       const w = await watched(page);
       return w.frames === 0 && w.motion === 0 && w.layout === 0 && w.observers === 0 ? w : null;
     }, "everything to be released when annotate mode ends");
+  }, "/edge"),
+);
+
+// True when a pin sits on the element's current centre, read once.
+async function pinOn(page, selector, x) {
+  const box = await page.rect(selector);
+  const state = await page.state();
+  return {
+    box,
+    on: state.pins.some((pin) => Math.abs(pin.cx - x) <= 1.5 && Math.abs(pin.cy - box.cy) <= 1.5),
+    pins: state.pins,
+  };
+}
+
+test("a finite animation is followed on an element that also has an infinite one", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "mixed pin");
+    await sleep(500);
+    await page.evaluate('document.getElementById("lead").setAttribute("data-mixed", "")');
+    // Half way through the 2s animation: only a frame loop keeps the pin on the element.
+    await sleep(1_000);
+    const now = await pinOn(page, "#shift-target", target.px);
+    assert.ok(now.box.cy > target.cy + 15 && now.box.cy < target.cy + 45, "the finite animation is half way");
+    assert.ok(now.on, `the pin follows the element during the animation: ${JSON.stringify(now.pins)}`);
+    await pinAt(page, target.px, target.cy + 60, "the pin at the animation's end");
+  }, "/edge"),
+);
+
+test("an infinite ::before animation starts no frame loop", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    await annotate(page, "#amb-target", "pulse pin");
+    await sleep(300);
+    await page.evaluate('document.getElementById("amb-target").setAttribute("data-pulse", "")');
+    // Within 2 seconds, six samples in a row with no pending frame.
+    let quiet = 0;
+    for (const deadline = Date.now() + 2_000; quiet < 6; await sleep(50)) {
+      quiet = (await watched(page)).frames === 0 ? quiet + 1 : 0;
+      assert.ok(Date.now() < deadline, "the overlay keeps requesting frames for an infinite animation");
+    }
+  }, "/edge"),
+);
+
+test("a transition longer than 10 seconds is followed to its end", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "long pin");
+    await sleep(500);
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.setAttribute("data-long", "");
+      lead.offsetHeight;
+      lead.setAttribute("data-tall", "");
+    })()`);
+    await sleep(100);
+    // Eleven seconds pass on the page clock, and the transition jumps to 11.5s of its 14s.
+    await page.evaluate(`(() => {
+      const now = performance.now.bind(performance);
+      window.realNow = now;
+      performance.now = () => now() + 11_000;
+      document.getElementById("lead").getAnimations()[0].currentTime = 11_500;
+    })()`);
+    const lead = await page.evaluate('document.getElementById("lead").getBoundingClientRect().height');
+    near(lead, 20 + (60 * 11.5) / 14, "the transition is at 11.5s");
+    await sleep(200);
+    let now = await pinOn(page, "#shift-target", target.px);
+    assert.ok(now.on, `the pin follows the long transition at 11.5s: ${JSON.stringify(now.pins)}`);
+    assert.ok((await watched(page)).frames > 0, "the transition is still followed");
+
+    await page.evaluate('document.getElementById("lead").getAnimations()[0].finish(); performance.now = window.realNow;');
+    await pinAt(page, target.px, target.cy + 60, "the pin at the transition's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+  }, "/edge"),
+);
+
+test("scrolls during a transition share one frame, and an end or cancel flushes and goes idle", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "overlap pin");
+    await sleep(500);
+    await page.until(async () => (await watched(page)).frames === 0, "an idle overlay");
+    await page.evaluate("window.__watchReset()");
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.setAttribute("data-ease", "");
+      lead.offsetHeight;
+      lead.setAttribute("data-tall", "");
+    })()`);
+    for (let step = 1; step <= 10; step++) {
+      await scrollPane(page, "#held", step * 5);
+      await sleep(30);
+    }
+    await sleep(400);
+    await pinAt(page, target.px, target.cy + 60, "the pin at the transition's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+    assert.equal((await watched(page)).maxReflows, 1, "at most one pending re-render while scrolls and motion overlap");
+
+    // A transition cancelled half way: the element jumps to its end and the pin follows.
+    await page.evaluate("window.__watchReset()");
+    await page.evaluate('document.getElementById("lead").removeAttribute("data-tall")');
+    await sleep(150);
+    const halfway = await page.rect("#shift-target");
+    assert.ok(halfway.cy > target.cy + 5 && halfway.cy < target.cy + 55, "the transition back is running");
+    await page.evaluate('document.getElementById("lead").removeAttribute("data-ease")');
+    await pinAt(page, target.px, target.cy, "the pin after the cancelled transition");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the cancel");
+    assert.equal((await watched(page)).maxReflows, 1, "at most one pending re-render");
   }, "/edge"),
 );

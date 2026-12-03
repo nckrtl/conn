@@ -696,6 +696,27 @@ test("a dialog the page removes takes the host out of the page; the overlay reco
   }),
 );
 
+test("removing only the host from an open modal schedules recovery without input", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(
+      async () => (await page.state())?.parent === "native" && await page.onTop(450, 350),
+      "the overlay inside the dialog",
+    );
+    await page.evaluate('document.getElementById("conn-annotation-host").remove()');
+    await page.until(
+      async () => {
+        const state = await page.state();
+        return state?.parent === "native" && state.open && await page.onTop(450, 350);
+      },
+      "the removed host to recover inside the dialog without input",
+    );
+    await annotate(page, "#in-dialog", "after host removal");
+  }),
+);
+
 test("a dialog with a transform and clipping does not move or clip the overlay", { skip }, () =>
   withPage(async (page) => {
     await page.inject();
@@ -828,6 +849,27 @@ test("an element that enters the Top Layer later does not cover the overlay", { 
   }),
 );
 
+async function hostTogglesForEvent(page, id, type) {
+  return page.evaluate(`(async () => {
+    const host = document.getElementById("conn-annotation-host");
+    const calls = { hidePopover: 0, showPopover: 0 };
+    const originals = { hidePopover: host.hidePopover, showPopover: host.showPopover };
+    for (const name of Object.keys(originals)) {
+      host[name] = function (...args) {
+        calls[name]++;
+        return originals[name].apply(this, args);
+      };
+    }
+    try {
+      document.getElementById(${JSON.stringify(id)}).dispatchEvent(new Event(${JSON.stringify(type)}, { bubbles: true }));
+      for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame);
+      return calls;
+    } finally {
+      for (const name of Object.keys(originals)) host[name] = originals[name];
+    }
+  })()`);
+}
+
 for (const type of ["transitionend", "animationend"]) {
   test(`a lower stacked script modal's ${type} preserves the upper host placement`, { skip }, () =>
     withPage(async (page) => {
@@ -837,19 +879,31 @@ for (const type of ["transitionend", "animationend"]) {
       await page.until(async () => (await page.state())?.parent === "late", "the lower modal to hold the host");
       await page.evaluate("window.openSide()");
       await page.until(async () => (await page.state())?.parent === "side", "the upper modal to hold the host");
-      const changes = await page.evaluate(`(async () => {
-        const host = document.getElementById("conn-annotation-host");
-        let toggles = 0;
-        host.addEventListener("beforetoggle", () => toggles++);
-        document.getElementById("late").dispatchEvent(new Event("${type}", { bubbles: true }));
-        for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame);
-        return toggles;
-      })()`);
+      const changes = await hostTogglesForEvent(page, "late", type);
       assert.equal((await page.state()).parent, "side", "the upper modal keeps the host");
-      assert.equal(changes, 0, "an unchanged stack does not hide and re-show the host");
+      assert.deepEqual(changes, { hidePopover: 0, showPopover: 0 }, "an unchanged stack does not hide and re-show the host");
       assert.equal(await page.onTop(450, 350), true);
     }),
   );
+
+  for (const [id, open, selector] of [["native", "showModal", "dialog:modal"], ["pop", "showPopover", ":popover-open"]]) {
+    test(`a ${selector} modal's ${type} does not re-toggle the host`, { skip }, () =>
+      withPage(async (page) => {
+        await page.inject();
+        await page.setMode(true);
+        await page.evaluate(`document.getElementById("${id}").${open}()`);
+        await page.until(
+          async () => (await page.state())?.parent === id && await page.onTop(450, 350),
+          "the overlay inside the Top Layer modal",
+        );
+        assert.equal(await page.evaluate(`document.getElementById("${id}").matches("${selector}")`), true);
+        const changes = await hostTogglesForEvent(page, id, type);
+        assert.deepEqual(changes, { hidePopover: 0, showPopover: 0 }, "an unchanged Top Layer does not re-toggle the host");
+        assert.equal((await page.state()).parent, id);
+        assert.equal(await page.onTop(450, 350), true);
+      }),
+    );
+  }
 }
 
 test("failed placement candidates settle until an undiscovered shadow modal is found", { skip }, () =>

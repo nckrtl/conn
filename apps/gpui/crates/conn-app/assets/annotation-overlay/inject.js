@@ -228,7 +228,12 @@ function connTopMutated(records) {
   let host = connTopHost,
     other = false;
   for (let record of records) {
-    if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node === host))
+    if (
+      record.type === "childList" &&
+      host.isConnected &&
+      host.parentNode === connTopParent &&
+      [...record.addedNodes, ...record.removedNodes].every((node) => node === host)
+    )
       continue;
     if (record.target !== host) other = true;
     else if (record.attributeName === "inert" && host.hasAttribute("inert")) host.removeAttribute("inert");
@@ -321,6 +326,7 @@ function connTopStop() {
   connTopHolders = [];
   connTopHost = connTopParent = null;
   connTopWanted = connTopPending = false;
+  connTopConfirmed = false;
 }
 // ── Pins inside a modal ───────────────────────────────────────────────────────────────────────
 // A pin stores page coordinates, so it cannot follow an element that scrolls inside a modal. An

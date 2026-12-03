@@ -461,15 +461,17 @@ pub(crate) struct ConnApp {
     perf_open_pending_chat: bool,
     /// `sync.shell_current` not yet logged for this connection.
     perf_shell_pending: bool,
-    /// Project id currently subscribed to `annotations.subscribe` on `self.connection`.
-    subscribed_annotation_project: Option<String>,
+    /// The project queue followed over `annotations.subscribe`, on the open thread's environment.
+    annotation_subscription: Option<annotations::AnnotationSubscription>,
     files_subscription: Option<FilesSubscription>,
-    /// Live annotations queue for `subscribed_annotation_project`.
+    /// Live annotations queue for `annotation_subscription`.
     annotations: Vec<conn_state::AnnotationRecord>,
     /// Threads with automatic annotation Watch enabled.
     annotation_watching_threads: HashSet<String>,
     /// Waiting annotation ids already sent to each thread (prevents Watch re-send loops).
     annotation_last_sent: HashMap<String, Vec<String>>,
+    /// Annotation prompts on their way, by thread (see [`annotations::AnnotationSend`]).
+    annotation_sends: HashMap<String, annotations::AnnotationSend>,
 }
 
 impl std::fmt::Debug for ConnApp {
@@ -679,6 +681,15 @@ impl ConnApp {
                 }
                 crate::chat::ChatEvent::OpenProviderSetup(instance_id) => {
                     app.open_provider_setup(instance_id, window, cx);
+                }
+                crate::chat::ChatEvent::SendWaitingAnnotations => {
+                    app.handle_annotation_action(
+                        crate::panels::annotations::AnnotationAction::SendWaiting,
+                        cx,
+                    );
+                }
+                crate::chat::ChatEvent::StopWatchingAnnotations => {
+                    app.stop_watching_annotations(cx);
                 }
                 crate::chat::ChatEvent::StartNewThread => {
                     app.start_general_draft(Some(window), cx).detach();
@@ -946,11 +957,12 @@ impl ConnApp {
             perf_open: None,
             perf_open_pending_chat: false,
             perf_shell_pending: true,
-            subscribed_annotation_project: None,
+            annotation_subscription: None,
             files_subscription: None,
             annotations: Vec::new(),
             annotation_watching_threads: HashSet::new(),
             annotation_last_sent: HashMap::new(),
+            annotation_sends: HashMap::new(),
         };
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);

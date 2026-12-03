@@ -183,7 +183,7 @@ impl ConnApp {
     }
 
     /// Sends the orchestrator prompt for the waiting annotations `ids` to `thread_id` and marks
-    /// them sent. Without a connection nothing is marked, so they stay waiting. With `retry`, a
+    /// them sent, unless one is still on its way to that thread. Without a connection nothing is marked, so they stay waiting. With `retry`, a
     /// send the server refuses or never answers marks them unsent again.
     fn dispatch_annotations(
         &mut self,
@@ -192,6 +192,12 @@ impl ConnApp {
         retry: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        // One annotation prompt at a time per thread: a second Send (the Browser popover still
+        // offers it) while the first waits for the server would overwrite what a refusal puts
+        // back, and both prompts carry the same annotations.
+        if self.annotation_sends.contains_key(&thread_id) {
+            return;
+        }
         let Some(connection) = self.context_connection() else {
             if retry {
                 self.chat.update(cx, |chat, cx| {

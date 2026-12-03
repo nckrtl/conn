@@ -204,6 +204,15 @@ impl ConnApp {
         !self.annotation_sends.is_empty()
     }
 
+    /// Test helper: runs an annotation action, as the Browser popover or overlay does.
+    pub(crate) fn annotation_action_for_test(
+        &mut self,
+        action: crate::panels::annotations::AnnotationAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_annotation_action(action, cx);
+    }
+
     /// Test helper: whether Watch is on for `thread_id`.
     #[must_use]
     pub(crate) fn annotation_watching_for_test(&self, thread_id: &str) -> bool {

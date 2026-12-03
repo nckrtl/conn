@@ -188,20 +188,38 @@ fn without_a_connection_send_keeps_the_annotations_waiting(cx: &mut TestAppConte
     );
 }
 
-/// A loopback `conn-server` that reports every `orchestration.dispatchCommand` payload and
-/// answers it with success, or with a refusal when `refuse` is set. It also reports request tags.
-fn spawn_dispatch_server(
-    refuse: bool,
-) -> (
-    url::Url,
-    std::sync::mpsc::Receiver<String>,
-    std::sync::mpsc::Receiver<serde_json::Value>,
-) {
+/// What a loopback server heard from the app.
+#[derive(Clone, Debug, PartialEq)]
+enum Seen {
+    /// Any request, by tag.
+    Tag(String),
+    /// An `orchestration.dispatchCommand` payload.
+    Dispatch(serde_json::Value),
+    /// `annotations.subscribe` for a project.
+    Subscribe(String),
+    /// An interrupt that ends a project's `annotations.subscribe` stream.
+    Cancel(String),
+    /// `annotations.create` for a project.
+    Create(String),
+    /// `annotations.remove` for a project.
+    Remove(String),
+}
+
+/// How a loopback server answers `orchestration.dispatchCommand`.
+#[derive(Clone, Copy)]
+enum DispatchReply {
+    Accept,
+    /// A refusal, after `delay`.
+    Refuse(std::time::Duration),
+}
+
+/// A loopback `conn-server` that reports what it hears and answers commands and annotation
+/// calls; annotation streams stay open without items.
+fn spawn_mock_server(reply: DispatchReply) -> (url::Url, std::sync::mpsc::Receiver<Seen>) {
     use futures::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::Message;
 
-    let (tags_tx, tags_rx) = std::sync::mpsc::channel::<String>();
-    let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Seen>();
     let addr = crate::live::RT.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -209,36 +227,83 @@ fn spawn_dispatch_server(
         let addr = listener.local_addr().expect("a listener address");
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let tags_tx = tags_tx.clone();
-                let dispatch_tx = dispatch_tx.clone();
+                let seen = seen_tx.clone();
                 tokio::spawn(async move {
-                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
                     };
-                    while let Some(Ok(Message::Text(text))) = ws.next().await {
-                        for frame in conn_ws::decode_client_message(&text).unwrap_or_default() {
-                            let conn_ws::FromClient::Request(req) = frame else {
-                                continue;
-                            };
-                            if req.tag == "orchestration.dispatchCommand" {
-                                let _ = dispatch_tx.send(req.payload);
-                                let exit = if refuse {
-                                    conn_ws::Exit::fail(serde_json::json!({
-                                        "_tag": "OrchestrationDispatchCommandError",
-                                        "message": "thread is archived",
-                                    }))
-                                } else {
-                                    conn_ws::Exit::success(serde_json::json!({"sequence": 1}))
-                                };
-                                let reply = conn_ws::FromServer::Exit {
-                                    request_id: req.id,
-                                    exit,
-                                };
-                                ws.send(Message::Text(conn_ws::encode_server_frame(&reply).into()))
-                                    .await
-                                    .expect("answer the command");
+                    let (mut sink, mut stream) = ws.split();
+                    let (out_tx, mut out_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<conn_ws::FromServer>();
+                    tokio::spawn(async move {
+                        while let Some(frame) = out_rx.recv().await {
+                            let text = conn_ws::encode_server_frame(&frame);
+                            if sink.send(Message::Text(text.into())).await.is_err() {
+                                return;
                             }
-                            let _ = tags_tx.send(req.tag);
+                        }
+                    });
+                    let mut streams = std::collections::HashMap::new();
+                    while let Some(Ok(Message::Text(text))) = stream.next().await {
+                        for frame in conn_ws::decode_client_message(&text).unwrap_or_default() {
+                            let req = match frame {
+                                conn_ws::FromClient::Request(req) => req,
+                                conn_ws::FromClient::Interrupt { request_id } => {
+                                    if let Some(project) = streams.remove(&request_id) {
+                                        let _ = seen.send(Seen::Cancel(project));
+                                    }
+                                    continue;
+                                }
+                                _ => continue,
+                            };
+                            let _ = seen.send(Seen::Tag(req.tag.clone()));
+                            let project = req.payload["projectId"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            let ok = |request_id, value| conn_ws::FromServer::Exit {
+                                request_id,
+                                exit: conn_ws::Exit::success(value),
+                            };
+                            match req.tag.as_str() {
+                                "orchestration.dispatchCommand" => {
+                                    let _ = seen.send(Seen::Dispatch(req.payload));
+                                    match reply {
+                                        DispatchReply::Accept => {
+                                            let _ = out_tx.send(ok(
+                                                req.id,
+                                                serde_json::json!({"sequence": 1}),
+                                            ));
+                                        }
+                                        DispatchReply::Refuse(delay) => {
+                                            let out_tx = out_tx.clone();
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(delay).await;
+                                                let _ = out_tx.send(conn_ws::FromServer::Exit {
+                                                    request_id: req.id,
+                                                    exit: conn_ws::Exit::fail(serde_json::json!({
+                                                        "_tag": "OrchestrationDispatchCommandError",
+                                                        "message": "thread is archived",
+                                                    })),
+                                                });
+                                            });
+                                        }
+                                    }
+                                }
+                                "annotations.subscribe" => {
+                                    let _ = seen.send(Seen::Subscribe(project.clone()));
+                                    streams.insert(req.id, project);
+                                }
+                                "annotations.create" => {
+                                    let _ = seen.send(Seen::Create(project));
+                                    let _ = out_tx.send(ok(req.id, serde_json::json!({})));
+                                }
+                                "annotations.remove" => {
+                                    let _ = seen.send(Seen::Remove(project));
+                                    let _ = out_tx.send(ok(req.id, serde_json::json!({})));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 });
@@ -248,35 +313,65 @@ fn spawn_dispatch_server(
     });
     (
         url::Url::parse(&format!("http://{addr}")).expect("a loopback URL"),
-        tags_rx,
-        dispatch_rx,
+        seen_rx,
     )
+}
+
+fn server_config(http_base_url: url::Url) -> conn_client::ServerConfig {
+    conn_client::ServerConfig {
+        http_base_url,
+        credential: conn_client::Credential::Bearer("test-token".to_owned()),
+    }
+}
+
+/// Waits until the server hears something `matches` accepts, and returns it. Everything heard
+/// on the way lands in `log`.
+fn wait_for(
+    cx: &mut TestAppContext,
+    seen: &std::sync::mpsc::Receiver<Seen>,
+    log: &mut Vec<Seen>,
+    mut matches: impl FnMut(&Seen) -> bool,
+) -> Seen {
+    for _ in 0..400 {
+        cx.run_until_parked();
+        match seen.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(event) => {
+                log.push(event.clone());
+                if matches(&event) {
+                    return event;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(err) => panic!("the server stopped hearing the app: {err}"),
+        }
+    }
+    panic!("the server never heard the expected request; it heard {log:?}");
+}
+
+/// Moves whatever the server heard by now into `log`.
+fn drain(seen: &std::sync::mpsc::Receiver<Seen>, log: &mut Vec<Seen>) {
+    log.extend(seen.try_iter());
 }
 
 /// The kitchen sink against a loopback server, with `records` in `thread-selected`'s queue.
 fn mount_with_server(
     cx: &mut TestAppContext,
-    refuse: bool,
+    reply: DispatchReply,
     records: Vec<AnnotationRecord>,
-) -> (Mounted, std::sync::mpsc::Receiver<serde_json::Value>) {
+) -> (Mounted, std::sync::mpsc::Receiver<Seen>) {
     cx.executor().allow_parking();
-    let (http_base_url, tags, dispatched) = spawn_dispatch_server(refuse);
+    let (http_base_url, seen) = spawn_mock_server(reply);
     let (window, app) = super::mount_app_with_server(
         cx,
         Some(crate::live::StartupServer {
-            config: conn_client::ServerConfig {
-                http_base_url,
-                credential: conn_client::Credential::Bearer("test-token".to_owned()),
-            },
+            config: server_config(http_base_url),
             label: None,
             orbit_server_id: None,
         }),
     );
-    while tags
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("a request from the app")
-        != "subscribeServerConfig"
-    {}
+    wait_for(cx, &seen, &mut Vec::new(), |event| {
+        *event == Seen::Tag("subscribeServerConfig".to_owned())
+    });
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
@@ -287,23 +382,20 @@ fn mount_with_server(
     settle_timeline(cx, window);
     let mounted = Mounted { window, app, chat };
     mounted.set_queue(cx, records);
-    (mounted, dispatched)
+    (mounted, seen)
 }
 
 /// The next `orchestration.dispatchCommand` payload the server heard.
 fn next_dispatch(
     cx: &mut TestAppContext,
-    dispatched: &std::sync::mpsc::Receiver<serde_json::Value>,
+    seen: &std::sync::mpsc::Receiver<Seen>,
 ) -> serde_json::Value {
-    for _ in 0..200 {
-        cx.run_until_parked();
-        match dispatched.recv_timeout(std::time::Duration::from_millis(25)) {
-            Ok(command) => return command,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(err) => panic!("the server stopped hearing commands: {err}"),
-        }
+    match wait_for(cx, seen, &mut Vec::new(), |event| {
+        matches!(event, Seen::Dispatch(_))
+    }) {
+        Seen::Dispatch(command) => command,
+        other => unreachable!("waited for a dispatch, got {other:?}"),
     }
-    panic!("no command reached the server");
 }
 
 /// Lets the app take the server's answer, until `done` holds.
@@ -330,7 +422,7 @@ fn message_text(command: &serde_json::Value) -> String {
 fn send_dispatches_the_annotation_prompt_and_hides_the_strip(cx: &mut TestAppContext) {
     let (mounted, dispatched) = mount_with_server(
         cx,
-        false,
+        DispatchReply::Accept,
         vec![
             record("a", AnnotationStatus::Todo, false),
             record("b", AnnotationStatus::Todo, false),
@@ -364,8 +456,11 @@ fn send_dispatches_the_annotation_prompt_and_hides_the_strip(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn a_refused_send_keeps_the_annotations_waiting(cx: &mut TestAppContext) {
-    let (mounted, dispatched) =
-        mount_with_server(cx, true, vec![record("a", AnnotationStatus::Todo, false)]);
+    let (mounted, dispatched) = mount_with_server(
+        cx,
+        DispatchReply::Refuse(std::time::Duration::ZERO),
+        vec![record("a", AnnotationStatus::Todo, false)],
+    );
     mounted.click(cx, "chat-annotations-banner-send");
     let command = next_dispatch(cx, &dispatched);
     assert!(message_text(&command).contains("1 annotation is waiting"));
@@ -384,6 +479,56 @@ fn a_refused_send_keeps_the_annotations_waiting(cx: &mut TestAppContext) {
             .is_empty()
     );
     assert!(mounted.rendered(cx));
+}
+
+/// A second Send while the first waits for the server (the Browser popover still offers it)
+/// starts no second prompt, so a refusal of the first puts the annotations back for good.
+#[gpui_kit::test]
+fn a_second_send_while_the_first_waits_does_not_lose_a_refusal(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Refuse(std::time::Duration::from_millis(400)),
+        vec![record("a", AnnotationStatus::Todo, false)],
+    );
+    mounted.click(cx, "chat-annotations-banner-send");
+    assert_eq!(mounted.banner(cx), None, "the strip waits for the server");
+    let mut log = Vec::new();
+    wait_for(cx, &seen, &mut log, |event| {
+        matches!(event, Seen::Dispatch(_))
+    });
+    // The popover's Send, while the first prompt is still unanswered.
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            crate::panels::annotations::AnnotationAction::SendWaiting,
+            cx,
+        );
+    });
+    assert!(
+        settle_until(cx, &mounted, |cx| mounted.banner(cx).is_some()),
+        "Send comes back once the server refuses"
+    );
+    // Long enough for a second refusal, had a second prompt gone out.
+    for _ in 0..60 {
+        settle_timeline(cx, mounted.window);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drain(&seen, &mut log);
+    let dispatches = log
+        .iter()
+        .filter(|event| matches!(event, Seen::Dispatch(_)))
+        .count();
+    assert_eq!(dispatches, 1, "one prompt at a time: {log:?}");
+    assert_eq!(
+        mounted.banner(cx),
+        Some(AnnotationBanner::Waiting { waiting: 1 })
+    );
+    assert!(mounted.rendered(cx), "Send stays after the refusal");
+    assert!(
+        mounted
+            .app
+            .read_with(cx, |app, _| app.annotation_last_sent_for_test(THREAD))
+            .is_empty()
+    );
 }
 
 /// Tabs until the strip's `id` button has keyboard focus.
@@ -572,12 +717,8 @@ fn a_press_on_the_strip_is_not_a_transcript_selection(cx: &mut TestAppContext) {
     .expect("mounted window");
 }
 
-/// A linked environment's thread shows its own server's queue, never the primary's, even when
-/// both environments have a project with the same id.
-#[gpui_kit::test]
-fn each_environment_shows_its_own_queue_for_a_shared_project_id(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let mounted = mount(cx);
+/// mini's shell: a project with the primary's project id, and its thread `thread-mini`.
+fn mini_shell() -> conn_state::ShellState {
     let project: conn_state::ProjectShell = conn_contract::from_json(serde_json::json!({
         "id": PROJECT, "title": "Parity on mini", "workspaceRoot": "/Users/mini/parity",
         "defaultModelSelection": null, "scripts": [],
@@ -603,6 +744,16 @@ fn each_environment_shows_its_own_queue_for_a_shared_project_id(cx: &mut TestApp
     let mut mini =
         conn_state::ShellState::from_parts(vec![project], vec![thread], Vec::new(), Some(9));
     mini.synchronized = true;
+    mini
+}
+
+/// A linked environment's thread shows its own server's queue, never the primary's, even when
+/// both environments have a project with the same id.
+#[gpui_kit::test]
+fn each_environment_shows_its_own_queue_for_a_shared_project_id(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mounted = mount(cx);
+    let mini = mini_shell();
     mounted.app.update(cx, |app, cx| {
         app.add_linked_shell_for_test("mini", "mini", mini, cx);
         app.connect_linked_for_test(
@@ -675,4 +826,124 @@ fn each_environment_shows_its_own_queue_for_a_shared_project_id(cx: &mut TestApp
     assert_eq!(mounted.banner(cx), waiting(1));
     linked(cx, vec![record("m1", AnnotationStatus::Todo, false)]);
     assert_eq!(mounted.banner(cx), waiting(1));
+}
+
+fn select_mini(cx: &mut TestAppContext, mounted: &Mounted) {
+    mounted.app.update(cx, |app, cx| {
+        app.set_thread_for_test(
+            "thread-mini".to_owned(),
+            conn_state::ThreadState::new("thread-mini"),
+            cx,
+        );
+    });
+    settle_timeline(cx, mounted.window);
+}
+
+/// Annotates, and then removes the annotation, as the Browser overlay and popover do. Each call
+/// is waited for on `server`, so their order on the wire is fixed.
+fn create_and_remove(
+    cx: &mut TestAppContext,
+    mounted: &Mounted,
+    server: &std::sync::mpsc::Receiver<Seen>,
+    log: &mut Vec<Seen>,
+) {
+    use crate::panels::annotations::AnnotationAction;
+    let capture: conn_contract::AnnotationCapture = conn_contract::from_json(serde_json::json!({
+        "id": "capture-1", "comment": "Tighten the header", "timestamp": 1.0
+    }))
+    .expect("a capture decodes");
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(AnnotationAction::Create(capture), cx);
+    });
+    wait_for(cx, server, log, |e| *e == Seen::Create(PROJECT.to_owned()));
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            AnnotationAction::Remove {
+                ids: vec!["capture-1".to_owned()],
+            },
+            cx,
+        );
+    });
+    wait_for(cx, server, log, |e| *e == Seen::Remove(PROJECT.to_owned()));
+}
+
+/// The annotation traffic among what a server heard.
+fn annotation_traffic(log: &[Seen]) -> Vec<Seen> {
+    log.iter()
+        .filter(|event| !matches!(event, Seen::Tag(_) | Seen::Dispatch(_)))
+        .cloned()
+        .collect()
+}
+
+/// Two environments with the same project id: the queue follows, and annotations are created and
+/// removed on, the server of the open thread's environment only.
+#[gpui_kit::test]
+fn annotation_calls_go_to_the_open_threads_environment_for_a_shared_project_id(
+    cx: &mut TestAppContext,
+) {
+    let (mounted, primary) = mount_with_server(cx, DispatchReply::Accept, Vec::new());
+    let (mini_url, mini) = spawn_mock_server(DispatchReply::Accept);
+    mounted.app.update(cx, |app, cx| {
+        app.add_linked_shell_for_test("mini", "mini", mini_shell(), cx);
+        app.connect_linked_for_test("mini", server_config(mini_url), cx);
+    });
+    let (mut on_primary, mut on_mini) = (Vec::new(), Vec::new());
+    let project = PROJECT.to_owned();
+
+    // The primary thread follows, and writes to, the primary server.
+    wait_for(cx, &primary, &mut on_primary, |e| {
+        *e == Seen::Subscribe(project.clone())
+    });
+    on_primary.clear();
+    create_and_remove(cx, &mounted, &primary, &mut on_primary);
+
+    // mini's thread: the primary stream ends, mini's starts, and the calls go to mini.
+    select_mini(cx, &mounted);
+    wait_for(cx, &primary, &mut on_primary, |e| {
+        *e == Seen::Cancel(project.clone())
+    });
+    wait_for(cx, &mini, &mut on_mini, |e| {
+        *e == Seen::Subscribe(project.clone())
+    });
+    create_and_remove(cx, &mounted, &mini, &mut on_mini);
+
+    // Back on the primary thread.
+    mounted.select(cx, THREAD);
+    wait_for(cx, &mini, &mut on_mini, |e| {
+        *e == Seen::Cancel(project.clone())
+    });
+    wait_for(cx, &primary, &mut on_primary, |e| {
+        *e == Seen::Subscribe(project.clone())
+    });
+    create_and_remove(cx, &mounted, &primary, &mut on_primary);
+
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drain(&primary, &mut on_primary);
+    drain(&mini, &mut on_mini);
+    let p = |make: fn(String) -> Seen| make(PROJECT.to_owned());
+    assert_eq!(
+        annotation_traffic(&on_primary),
+        vec![
+            p(Seen::Create),
+            p(Seen::Remove),
+            p(Seen::Cancel),
+            p(Seen::Subscribe),
+            p(Seen::Create),
+            p(Seen::Remove),
+        ],
+        "the primary server hears only its own thread's annotation calls"
+    );
+    assert_eq!(
+        annotation_traffic(&on_mini),
+        vec![
+            p(Seen::Subscribe),
+            p(Seen::Create),
+            p(Seen::Remove),
+            p(Seen::Cancel),
+        ],
+        "mini hears only its own thread's annotation calls"
+    );
 }

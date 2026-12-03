@@ -25,7 +25,7 @@ import {
   type ListSubagent,
 } from "./data/fixtures";
 import { demoThread, listRow, demoFilingProject } from "./data/iosDemo";
-import type { LabUrlState } from "./urlState";
+import { PHONE_THREADS_STORAGE_KEY, type LabUrlState } from "./urlState";
 
 const TaskDetailScreen = lazy(() => import("./screens/TaskDetailScreen"));
 const PullRequestDetailScreen = lazy(() => import("./screens/PullRequestDetailScreen"));
@@ -38,10 +38,9 @@ export function usePhoneFixtures() {
     paired: true,
     linked: false,
   });
-  const storageKey = "conn.ios-lab.threads.v1";
   const [threads, setThreads] = useState<LabThread[]>(() => {
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+      const saved: unknown = JSON.parse(localStorage.getItem(PHONE_THREADS_STORAGE_KEY) ?? "[]");
       if (
         Array.isArray(saved) &&
         saved.length &&
@@ -68,7 +67,7 @@ export function usePhoneFixtures() {
     const next = [t, ...threads.filter((v) => v.key !== t.key)];
     setThreads(next);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
+      localStorage.setItem(PHONE_THREADS_STORAGE_KEY, JSON.stringify(next));
     } catch {
       /* Changes are still available for the current preview. */
     }

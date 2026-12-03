@@ -1,5 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { FEED_THREAD, IDLE_THREADS_AGENT_KEY } from "./data/fixtures";
+
+export const PHONE_THREADS_STORAGE_KEY = "conn.ios-lab.threads.v1";
+
+function restoredThreadKey(key: string): string {
+  if (key !== FEED_THREAD.key) return key;
+  try {
+    const saved = JSON.parse(localStorage.getItem(PHONE_THREADS_STORAGE_KEY) ?? "[]");
+    if (Array.isArray(saved) && saved.some((t) => t?.key === key && t.parentTitle))
+      return IDLE_THREADS_AGENT_KEY;
+  } catch {
+    // Without a saved child, the shared legacy key identifies the feed.
+  }
+  return key;
+}
+
 export const SCREENS = {
   settings: { label: "Settings", states: ["current", "proposed"] },
   "thread-approval": {
@@ -135,7 +151,7 @@ function read(): LabUrlState {
           : "saved",
     file: resolved === "pr-detail" && state === "code" ? (route.get("file") ?? "") : "",
     item: route.get("item") ?? "",
-    thread: route.get("thread") ?? "",
+    thread: restoredThreadKey(route.get("thread") ?? ""),
     theme:
       theme === "light" || theme === "both" || theme === "dark-mono" || theme === "dark-ocean"
         ? theme
@@ -204,6 +220,12 @@ export function useLabUrlState() {
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Remember the open workspace route across launches of the preview.
   useEffect(() => {
+    const url = new URL(window.location.href);
+    if (state.screen === "thread" && state.thread === IDLE_THREADS_AGENT_KEY &&
+        url.searchParams.get("thread") === FEED_THREAD.key) {
+      url.searchParams.set("thread", state.thread);
+      window.history.replaceState(window.history.state, "", url);
+    }
     if (state.launch !== "workspace" && state.launch !== "offline") return;
     const route = new URLSearchParams({
       screen: state.screen,

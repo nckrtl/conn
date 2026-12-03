@@ -19,6 +19,20 @@
   key, pointer, mouse and click events in the bubble phase, so page shortcuts and a modal's dismiss handlers do
   not act on them.
   Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
+- **Pins anchored to their element** (the readable `connAnchor*` and `connReflow*` block, plus the call sites in the
+  pin, draft and edit code). Every pin follows the element it was made on, not only pins inside modals: through
+  inner scroll containers, fixed and sticky shells, viewport resizes and modals. The walk over clipping ancestors
+  (`overflow` `hidden`, `clip`, `scroll` or `auto`) stops at a modal, a Top Layer element or a `position: fixed`
+  element, and the viewport clips last. A clipped pin hides, and so does the pin of an element that is in the page
+  but not rendered. A new annotation stores `metadata.connAnchor = { v: 1, selector, fx, fy }`, merged into any
+  `metadata` the page's hook returns. `selector` is a unique `#id`, `[data-testid]` or `tag:nth-of-type` path;
+  selectors of open shadow roots are joined by ` >>> `. `fx` and `fy` are the clicked point within the element's
+  box, from 0 to 1. On load the overlay finds the element again by the selector, and finds it again when the page
+  re-renders it. Stored `x` and `y` stay the fallback when there is no anchor or no element. Scrolls (captured),
+  resizes and a `ResizeObserver` on the page and anchored elements re-render pins at most once per frame.
+  Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's
+  metadata list hides `connAnchor`. Conn Server keeps `metadata` in the annotation payload, so no contract changed.
+  Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
 ## Bridge contract expected by `inject.js`
 

@@ -1,4 +1,5 @@
-// Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals.
+// Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals and
+// keeps pins on their elements.
 // Run with `node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` from `apps/gpui`.
 //
 // The tests drive a real headless Chrome over the DevTools protocol, because the Top Layer, modal
@@ -191,6 +192,47 @@ const FIXTURE = `<!doctype html>
 </body>
 </html>`;
 
+// Pages for pins that follow their element outside modals.
+const ANCHOR_STYLE = `
+  html, body { margin: 0; height: 100%; font: 14px sans-serif; background: #fff; }
+  button { font: inherit; }
+  .target { display: block; width: 160px; height: 40px; margin: 40px; padding: 0; border: 0; background: #fff; }`;
+const PAGES = {
+  // A page that never scrolls: an inner pane scrolls instead, so \`window.scrollY\` stays 0.
+  "/pane": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #pane { position: absolute; left: 100px; top: 100px; width: 400px; height: 300px; overflow: auto; }
+  #pane .lead { height: 100px; }
+  #pane .filler { height: 1600px; }
+  #right { position: absolute; right: 40px; top: 520px; width: 200px; height: 40px; margin: 0; }
+  x-card { position: absolute; left: 560px; top: 100px; width: 300px; height: 200px; }
+</style></head><body>
+<div id="pane"><div class="lead"></div><button id="in-pane" class="target">In pane</button><div class="filler"></div></div>
+<button id="right" class="target">Right</button>
+<x-card></x-card>
+<script>
+  customElements.define("x-card", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        '<div><span></span><button class="card-button" style="display:block;width:160px;height:40px;margin:40px;border:0;background:#fff">In card</button></div>';
+    }
+  });
+</script>
+</body></html>`,
+  // A full-screen \`position: fixed\` app shell whose main pane scrolls.
+  "/shell": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #shell { position: fixed; inset: 0; }
+  #shell header { height: 60px; }
+  #shell main { position: absolute; top: 60px; left: 0; right: 0; bottom: 0; overflow-y: auto; }
+  #shell .lead { height: 200px; }
+  #shell .filler { height: 2000px; }
+</style></head><body>
+<div id="shell"><header></header><main><div class="lead"></div><section><p>Text</p><button class="target shell-target">In shell</button></section><div class="filler"></div></main></div>
+</body></html>`,
+};
+
 // Helpers the tests call inside the page. They find the host wherever the overlay moved it.
 const HELPERS = `(() => {
   const walk = (root, visit) => {
@@ -308,9 +350,9 @@ process.on("exit", () => {
 
 before(async () => {
   if (skip) return;
-  server = createServer((_request, response) => {
+  server = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(FIXTURE);
+    response.end(PAGES[new URL(request.url, "http://localhost").pathname] ?? FIXTURE);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
@@ -370,7 +412,7 @@ after(async () => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Opens the fixture with the bridge and the overlay loaded, and annotate mode off.
-async function openPage() {
+async function openPage(path = "/") {
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
   const send = (method, params) => cdp.send(method, params, sessionId);
@@ -417,18 +459,22 @@ async function openPage() {
   await send("Runtime.enable");
   await send("Emulation.setDeviceMetricsOverride", { ...VIEW, deviceScaleFactor: 1, mobile: false });
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  const loaded = new Promise((resolve) => {
-    const onLoad = (message) => {
-      if (message.sessionId !== sessionId || message.method !== "Page.loadEventFired") return;
-      cdp.listeners.delete(onLoad);
-      resolve();
-    };
-    cdp.listeners.add(onLoad);
-  });
-  await send("Page.navigate", { url: `${origin}/` });
-  await loaded;
-  await send("Page.bringToFront");
-  await evaluate(HELPERS);
+  // Loads the page with the helpers and without the overlay. Stored annotations stay.
+  const navigate = async () => {
+    const loaded = new Promise((resolve) => {
+      const onLoad = (message) => {
+        if (message.sessionId !== sessionId || message.method !== "Page.loadEventFired") return;
+        cdp.listeners.delete(onLoad);
+        resolve();
+      };
+      cdp.listeners.add(onLoad);
+    });
+    await send("Page.navigate", { url: `${origin}${path}` });
+    await loaded;
+    await send("Page.bringToFront");
+    await evaluate(HELPERS);
+  };
+  await navigate();
 
   const mouse = (type, x, y, extra = {}) =>
     send("Input.dispatchMouseEvent", { type, x, y, button: "none", ...extra });
@@ -436,6 +482,10 @@ async function openPage() {
     submitted,
     errors,
     evaluate,
+    send,
+    reload: navigate,
+    resize: (width, height = VIEW.height) =>
+      send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }),
     state: () => evaluate("window.__t.state()"),
     rect: (selector) => evaluate(`window.__t.rect(${JSON.stringify(selector)})`),
     onTop: (x, y) => evaluate(`window.__t.onTop(${x}, ${y})`),
@@ -585,15 +635,17 @@ async function annotate(page, selector, comment, dx = 0) {
   await page.until(() => page.submitted.length === count + 1, "the submitted annotation");
   const sent = page.submitted[count];
   assert.equal(sent.comment, comment);
+  // Pins of elements that are no longer rendered, in a closed modal for example, are hidden.
+  const onTarget = (pin) => Math.abs(pin.cx - target.px) <= 1.5 && Math.abs(pin.cy - target.cy) <= 1.5;
   const pinned = await page.until(async () => {
     const now = await page.state();
-    return now.pins.length === count + 1 && !now.composer ? now : null;
+    return !now.composer && now.pins.length <= count + 1 && now.pins.some(onTarget) ? now : null;
   }, "the pin of the new annotation");
-  return { target, sent, state: pinned };
+  return { target, sent, state: pinned, pin: pinned.pins.find(onTarget) };
 }
 
-async function withPage(run) {
-  const page = await openPage();
+async function withPage(run, path) {
+  const page = await openPage(path);
   try {
     await run(page);
     assert.deepEqual(page.errors, [], "no page errors");
@@ -1196,4 +1248,135 @@ test("keys typed in the composer do not reach page shortcuts or close the modal"
       "Escape left the dialog open",
     );
   }),
+);
+
+// ── Pins anchored to their element outside modals ─────────────────────────────────────────────
+
+const scrollPane = (page, selector, top) =>
+  page.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollTop = ${top}`);
+
+// Waits for a pin at (x, y) and returns the state.
+const pinAt = (page, x, y, what) =>
+  page.until(async () => {
+    const now = await page.state();
+    return now.pins.some((pin) => Math.abs(pin.cx - x) <= 1.5 && Math.abs(pin.cy - y) <= 1.5) ? now : null;
+  }, what);
+
+test("a pin in an inner scroll container follows its element and hides outside the container", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, "#in-pane", "pane pin");
+    assert.equal(await page.evaluate("window.scrollY"), 0, "the window does not scroll");
+    assert.equal(sent.metadata?.connAnchor?.selector, "#in-pane", "the anchor is stored with the annotation");
+    assert.ok(sent.metadata.connAnchor.fx >= 0 && sent.metadata.connAnchor.fx <= 1, "fx is relative");
+
+    await scrollPane(page, "#pane", 50);
+    await pinAt(page, target.px, target.cy - 50, "the pin to follow the pane scroll");
+
+    // Still inside the viewport, but above the pane's visible box.
+    await scrollPane(page, "#pane", 190);
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+
+    await scrollPane(page, "#pane", 0);
+    await pinAt(page, target.px, target.cy, "the pin to come back");
+  }, "/pane"),
+);
+
+test("a pin in a fixed app shell follows its scrolling pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, ".shell-target", "shell pin");
+    const selector = sent.metadata?.connAnchor?.selector;
+    assert.ok(selector, "the anchor has a selector");
+    assert.equal(
+      await page.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent`),
+      "In shell",
+      `the selector ${selector} finds the element`,
+    );
+
+    await scrollPane(page, "#shell main", 100);
+    const moved = await page.rect(".shell-target");
+    near(moved.cy, target.cy - 100, "the element scrolled");
+    await pinAt(page, target.px, moved.cy, "the pin to follow the shell's pane");
+
+    await scrollPane(page, "#shell main", 400);
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin above the pane to hide");
+  }, "/shell"),
+);
+
+test("a pin stays on its element when the viewport width changes", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#right", "right pin");
+    await page.resize(600);
+    const moved = await page.until(async () => {
+      const now = await page.rect("#right");
+      return Math.abs(now.cx - (target.cx - 300)) <= 1.5 ? now : null;
+    }, "the element to move with the right edge");
+    await pinAt(page, moved.cx, moved.cy, "the pin to follow the element");
+    await page.resize(VIEW.width);
+    await pinAt(page, target.px, target.cy, "the pin to return with the element");
+  }, "/pane"),
+);
+
+test("a reloaded page puts pins back on their elements, also inside a shadow root", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const pane = await annotate(page, "#in-pane", "pane before reload");
+    const card = await annotate(page, ".card-button", "card before reload");
+    assert.equal(card.sent.metadata?.connAnchor?.selector, "body > x-card >>> div > button");
+
+    await page.reload();
+    // Scrolled before the overlay loads: stored page coordinates would put the pin 50px too low.
+    await scrollPane(page, "#pane", 50);
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, pane.target.px, pane.target.cy - 50, "the pane pin on its element");
+    await pinAt(page, card.target.px, card.target.cy, "the card pin on its element");
+
+    await scrollPane(page, "#pane", 0);
+    await pinAt(page, pane.target.px, pane.target.cy, "the restored pin to follow the pane scroll");
+  }, "/pane"),
+);
+
+test("a pin stays anchored after annotate mode ends", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-pane", "mode pin");
+    assert.equal(await page.setMode(false), false);
+    await page.until(async () => (await page.state()).pins.length === 0, "the pins to hide with annotate mode");
+    await scrollPane(page, "#pane", 50);
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy - 50, "the pin on its scrolled element");
+  }, "/pane"),
+);
+
+test("a pin whose element is gone falls back to its stored position", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-pane", "gone pin");
+    await scrollPane(page, "#pane", 50);
+    await pinAt(page, target.px, target.cy - 50, "the pin to follow the pane scroll");
+    await page.evaluate('document.getElementById("in-pane").remove()');
+    await pinAt(page, target.px, target.cy, "the pin at its stored position");
+
+    // After a reload: an element that is missing, and a stored selector that is not valid.
+    await page.reload();
+    await page.evaluate('document.getElementById("in-pane").remove()');
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy, "the pin at its stored position after a reload");
+
+    page.submitted[0].metadata.connAnchor.selector = "::not-valid((";
+    await page.reload();
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy, "the pin at its stored position with a broken selector");
+  }, "/pane"),
 );

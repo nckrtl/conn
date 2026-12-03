@@ -15,13 +15,14 @@ Conn’s macOS app uses GPUI, the shared client core in `crates/`, and Conn Serv
 
 ## Build and run safety
 
-Build and run native Apple clients in `nick-vm`. Follow the shared VM rules in the root `AGENTS.md`.
+Since 2026-11-26, build, test and sign the desktop app directly on Nick's Mac, not in `nick-vm`. Follow the build rules in the root `AGENTS.md`.
 
 1. **Own checkout / worktree.** Work in your own worktree of `nckrtl/conn` when multiple agents run concurrently. Run `apps/gpui/scripts/sync-refs.sh` (or symlink `.refs` from another checkout) in any fresh worktree before you need Threadbear or Rune.
-2. **Own build folder.** Keep Cargo target output in a git-ignored folder inside your checkout (default `target/` or `CARGO_TARGET_DIR`). Never clear shared caches or another checkout's build folder.
-3. **Own processes.** Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
-4. **One GUI verification at a time.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
-5. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot when a test needs real data.
+2. **Build folder.** [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) says which target to use. In a shared target, touch your changed sources before each build and check that the test count includes your new tests. A private target (your checkout's `target/` or a `CARGO_TARGET_DIR` of your own) builds with `CARGO_INCREMENTAL=0`, and you remove it when your branch merges or you go idle. Keep `CACHEDIR.TAG` when you seed a target by copying. Never clear shared caches or another checkout's build folder.
+3. **Build and disk hygiene.** Follow `rust-build-hygiene` before any `cargo` run: check free disk against the host's floor, stay within the host's concurrency cap, and run `--release` only through release scripts, then `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`. Change `dev`/`dev-daily` profiles only centrally, and keep `conn-app`'s `__eh_frame` under 16 MiB ([dev loop](docs/dev-loop.md)). Update the skill in a PR when you find a new build or disk pitfall.
+4. **Own processes.** Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
+5. **One GUI verification at a time.** Only the orchestrator launches `conn-app` windows or captures screenshots, so concurrent sub-agents do not fight over window focus.
+6. Run Conn Server with a disposable `--state-dir`. Use a read-only snapshot when a test needs real data.
 
 Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit tab close; switching tabs alone keeps them alive.
 
@@ -59,7 +60,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 
 ## Rust & GPUI rules
 
-- Follow the vendored BeautifulRust skills in `.claude/skills/` (`rust-best-practices`, `rust-review`, `rust-port`).
+- Follow the vendored BeautifulRust skills in `.claude/skills/` (`rust-best-practices`, `rust-review`, `rust-port`) and the repo's `rust-build-hygiene` skill.
 - Pin `gpui-kit = "=0.9.0"` (matching `.refs/threadbear`). Upgrade only intentionally in a dedicated commit.
 - If a `gpui-kit`, `gpui-base`, or `gpui-pre` limitation blocks pixel-for-pixel macOS parity, check `.refs/threadbear/desktop/vendor/` first—Threadbear has already solved several of these. Document any vendored patch in `Cargo.toml`.
 - No `unwrap()` in production code; handle errors or document invariants cleanly.

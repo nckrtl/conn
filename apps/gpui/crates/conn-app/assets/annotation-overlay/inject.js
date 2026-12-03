@@ -64,6 +64,7 @@ var connTopSelector = 'dialog:modal,:popover-open,[aria-modal="true"],[role="dia
   connTopRoots = new Set(),
   connTopHolders = [],
   connTopParent = null,
+  connTopConfirmed = false,
   connTopObserver = null,
   connTopPending = false,
   connTopBusy = false,
@@ -164,6 +165,7 @@ function connTopPlace() {
       if (host.parentNode !== body) body.appendChild(host);
       connTopHolders = [];
       connTopParent = null;
+      connTopConfirmed = false;
       return;
     }
     let scan = connTopScan(),
@@ -180,7 +182,7 @@ function connTopPlace() {
       holders.length === connTopHolders.length &&
       holders.every((el, index) => el === connTopHolders[index]) &&
       (connTopOpen(host) || typeof host.showPopover != "function") &&
-      connTopInteractive(host) !== false
+      (!connTopConfirmed || connTopInteractive(host) !== false)
     )
       return;
     let focused = host.shadowRoot?.activeElement ?? null,
@@ -190,6 +192,8 @@ function connTopPlace() {
         parent = candidate;
         break;
       }
+    // A failed fallback stands too, until the modal list changes or a shadow modal is discovered.
+    connTopConfirmed = Boolean(parent);
     if (!parent) {
       parent = body;
       connTopRaise(host, body);
@@ -219,11 +223,13 @@ function connTopSchedule() {
 function connTopCheck() {
   if (connTopWanted) connTopPlace();
 }
-// The host's own changes (its opacity during a capture, a popover toggle) need no scan.
+// The host's own changes (capture opacity, popover toggles and reparenting) need no scan.
 function connTopMutated(records) {
   let host = connTopHost,
     other = false;
   for (let record of records) {
+    if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node === host))
+      continue;
     if (record.target !== host) other = true;
     else if (record.attributeName === "inert" && host.hasAttribute("inert")) host.removeAttribute("inert");
   }
@@ -233,7 +239,8 @@ function connTopLayerChanged(event) {
   if (event.target === connTopHost) return;
   // Closing and re-opening in one task can coalesce toggle events without a scan of the closed
   // state. Forget the old entry order so the next scan raises the host above the re-opened layer.
-  connTopSeen.delete(event.target);
+  if (event.type === "beforetoggle" || event.type === "toggle" || event.type === "close")
+    connTopSeen.delete(event.target);
   connTopSchedule();
 }
 // The document's observer and listeners do not reach into a shadow root, and `toggle` and `close`

@@ -828,6 +828,63 @@ test("an element that enters the Top Layer later does not cover the overlay", { 
   }),
 );
 
+for (const type of ["transitionend", "animationend"]) {
+  test(`a lower stacked script modal's ${type} preserves the upper host placement`, { skip }, () =>
+    withPage(async (page) => {
+      await page.inject();
+      await page.setMode(true);
+      await page.evaluate('window.mountLate("visibility"); window.openLate()');
+      await page.until(async () => (await page.state())?.parent === "late", "the lower modal to hold the host");
+      await page.evaluate("window.openSide()");
+      await page.until(async () => (await page.state())?.parent === "side", "the upper modal to hold the host");
+      const changes = await page.evaluate(`(async () => {
+        const host = document.getElementById("conn-annotation-host");
+        let toggles = 0;
+        host.addEventListener("beforetoggle", () => toggles++);
+        document.getElementById("late").dispatchEvent(new Event("${type}", { bubbles: true }));
+        for (let frame = 0; frame < 4; frame++) await new Promise(requestAnimationFrame);
+        return toggles;
+      })()`);
+      assert.equal((await page.state()).parent, "side", "the upper modal keeps the host");
+      assert.equal(changes, 0, "an unchanged stack does not hide and re-show the host");
+      assert.equal(await page.onTop(450, 350), true);
+    }),
+  );
+}
+
+test("failed placement candidates settle until an undiscovered shadow modal is found", { skip }, () =>
+  withPage(async (page) => {
+    // The document dialog is visible, but the unhovered shadow dialog makes every known holder inert.
+    await page.evaluate('window.openSide(); document.getElementById("shadow-modal").open()');
+    await page.inject();
+    await page.setMode(true);
+    await page.until(async () => (await page.state())?.open, "the fallback host to open");
+    assert.equal((await page.state()).parent, "body");
+    assert.equal(await page.onTop(1, 1), false, "the unknown modal blocks fallback input");
+    const moves = await page.evaluate(`(async () => {
+      const host = document.getElementById("conn-annotation-host");
+      let moves = 0;
+      const observer = new MutationObserver(records => {
+        for (const record of records) if ([...record.addedNodes].includes(host)) moves++;
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      for (let frame = 0; frame < 8; frame++) await new Promise(requestAnimationFrame);
+      const idle = moves;
+      // Independent page events must also leave the failed, unchanged placement settled.
+      for (let frame = 0; frame < 4; frame++) {
+        document.body.dispatchEvent(new Event("transitionend", { bubbles: true }));
+        await new Promise(requestAnimationFrame);
+      }
+      observer.disconnect();
+      return { idle, afterEvents: moves };
+    })()`);
+    assert.deepEqual(moves, { idle: 0, afterEvents: 0 }, "failed candidates are not retried every frame");
+    await hover(page, "#in-shadow");
+    assert.equal((await page.state()).parent, "dialog", "discovering the modal retries placement");
+    assert.equal(await page.onTop(450, 350), true);
+  }),
+);
+
 test("a same-tick popover re-open raises the overlay again", { skip }, () =>
   withPage(async (page) => {
     await page.inject();

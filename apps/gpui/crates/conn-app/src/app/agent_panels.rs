@@ -187,19 +187,15 @@ impl ConnApp {
         {
             let catalog = this.update(cx, |app, cx| {
                 let addons = app.reload_panel_addons(cx);
-                #[cfg(feature = "panel-api")]
-                let include_web_api = crate::panels::addons::routes_to_configured_web_api(
-                    crate::panels::addons::LEGACY_API_PANEL_ID,
-                    &addons,
-                );
-                #[cfg(not(feature = "panel-api"))]
-                let include_web_api = false;
-                let panels = crate::panels::addons::build_tool_catalog(
-                    &addons,
-                    include_web_api,
-                    request.addon_id.as_deref(),
-                );
-                serde_json::json!({ "panels": panels })
+                let panels =
+                    crate::panels::addons::build_tool_catalog(&addons, request.addon_id.as_deref());
+                let version = app
+                    .orbit
+                    .snapshot
+                    .panels_meta
+                    .as_ref()
+                    .map(|meta| meta.version);
+                serde_json::json!({ "panels": panels, "panelsVersion": version })
             });
             match catalog {
                 Ok(value) => resp.addon_result = Some(value),
@@ -841,8 +837,6 @@ impl ConnApp {
         } else {
             project_id
         };
-        #[cfg(not(feature = "panel-mcp"))]
-        let _ = addon_id;
         // Match the foreground panel context: remote roots are valid metadata for web
         // panels. Only MCP's local editor must omit a linked or non-project workspace.
         let workspace_root = thread.worktree_path.clone().or(project_root);
@@ -864,6 +858,8 @@ impl ConnApp {
                 thread_id: Some(owner.thread.clone()),
                 project_id,
                 workspace_root,
+                settings: crate::panels::addons::find_addon(addon_id, &self.panel_addons)
+                    .and_then(|a| a.manifest.settings.clone()),
             },
             has_project,
         })
@@ -876,24 +872,8 @@ impl ConnApp {
         has_project: bool,
         cx: &mut Context<'_, Self>,
     ) -> Result<conn_state::RightPanelTab, String> {
-        #[cfg(feature = "panel-api")]
-        if crate::panels::addons::routes_to_configured_web_api(addon_id, &self.panel_addons) {
-            let entry = crate::panels::addons::builtin_web_api_catalog_entry();
-            if !entry.tools.iter().any(|t| t.name == tool_name) {
-                return Err(format_unknown_addon_tool(addon_id, tool_name, &entry.tools));
-            }
-            return Ok(conn_state::RightPanelTab::Api);
-        }
-
         let addon = self.resolve_panel_addon(addon_id, Some(tool_name), cx);
         let Some(addon) = addon else {
-            #[cfg(feature = "panel-api")]
-            if addon_id == crate::panels::addons::LEGACY_API_PANEL_ID {
-                return Err(
-                    "The API panel is not installed in this build (set CONN_WEB_PANEL_API_URL to use a web API panel)."
-                        .to_owned(),
-                );
-            }
             return Err(format!("Add-on panel '{addon_id}' is not installed."));
         };
 

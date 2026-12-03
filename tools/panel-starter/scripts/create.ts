@@ -48,7 +48,6 @@ NodeFS.cpSync(starter, target, {
   filter: (source) => !SKIPPED.has(NodePath.relative(starter, source)),
 });
 
-const envVar = `CONN_WEB_PANEL_${id.toUpperCase().replaceAll("-", "_")}_URL`;
 const htmlEscape = (text: string) => text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
 // Each anchor is replaced with the name escaped for its own file format, so any display name
@@ -67,7 +66,7 @@ const edits: Record<string, [anchor: string, replacement: string][]> = {
   "index.html": [[`<title>${STARTER_NAME}</title>`, `<title>${htmlEscape(name)}</title>`]],
   "README.md": [
     [`# ${STARTER_NAME}\n`, `# ${name.replace(/\s+/g, " ")}\n`],
-    ["CONN_WEB_PANEL_STARTER_PANEL_URL", envVar],
+    ["`<id>`", `\`${id}\``],
     ["~/.conn/panels/<id>", `~/.conn/panels/${id}`],
   ],
 };
@@ -98,8 +97,6 @@ Created ${name} (${id}) in ${target}
   bun run dev        # standalone at http://127.0.0.1:5190
   bun run verify     # typecheck, tests, build, browser test
 
-Embedded with hot reload: keep bun run dev running and start Conn with
-  ${envVar}=http://127.0.0.1:5190
-
-Install it in Conn by placing or linking the folder at ~/.conn/panels/${id} and running bun run build.
+For hot reload, set previewUrl on the Orbit profile panel ${id} to http://127.0.0.1:5190.
+For an unlisted local panel, link the folder at ~/.conn/panels/${id} and run bun run build.
 `);

@@ -37,14 +37,6 @@ impl ConnApp {
         cx.notify();
     }
 
-    pub(crate) fn apply_orbit_panels_for_test(
-        &mut self,
-        panels: Vec<conn_desktop::orbit::OrbitPanelDescriptor>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.apply_orbit_panels(panels, cx);
-    }
-
     pub(crate) fn apply_orbit_profile_fetch_for_test(
         &mut self,
         result: crate::orbit_sync::OrbitFetchResult,

@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Orbit profile panel catalog
+
+Desktop loads hosted add-ons from the bound profile’s `panels` section. Its `previewUrl` takes precedence over `url`. Built-in rows configure the packaged panel. Unlisted local folders can still serve a bundled entry or a loopback URL. `panel_list_tools` reports each panel’s source and the applied section version in `panelsVersion`.
+
 ## Thread-owned web panels
 
 Each thread keeps its own add-on pages, including the web API panel. Background tool calls and preview operations use the requesting thread’s page. Switching threads restores parked pages. Desktop keeps up to eight parked pages and protects pending calls until they finish. Closing an add-on tab releases its page and bridge. On close, the API page flushes pending edits and Desktop waits up to two seconds for its acknowledgement. Saved API requests belong to the environment and project. The primary environment can read requests saved under the old project key.

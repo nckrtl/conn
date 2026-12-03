@@ -1,26 +1,17 @@
-//! Manifest schema, scanner, and dynamic Orbit panel merger for Conn web-panel add-ons.
-//!
-//! Local add-ons live under `~/.conn/panels/<dir>/` (or `$CONN_PANELS_DIR/<dir>/`) and declare a
-//! `conn-panel.json` manifest describing their identity, UI metadata, optional static `entry`,
-//! optional `devUrl` or remote `url`, bridge capabilities, and agent tool schemas. Dynamic Orbit
-//! panels discovered from `GET /api/v1/conn/panels` (or `CONN_ORBIT_PANEL_URL`) merge seamlessly
-//! into the same list, with local `~/.conn/panels/<id>` overrides taking precedence.
+//! Builds the Desktop web-panel catalog from the Orbit profile, app bundle, and local-only panels.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
+use conn_desktop::orbit::profile::{PanelDriver, ProfilePanelRow, ProfilePanelsSection};
 use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};
 use url::Host;
 
 /// Environment variable overriding the default `~/.conn/panels` scan root.
 pub(crate) const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
-
-/// Optional environment variable exposing an Orbit remote panel immediately for local testing,
-/// even before Orbit Gateway deploys `GET /api/v1/conn/panels`.
-pub(crate) const ORBIT_PANEL_URL_ENV: &str = "CONN_ORBIT_PANEL_URL";
 
 /// Manifest filename expected inside each add-on folder.
 pub(crate) const MANIFEST_FILENAME: &str = "conn-panel.json";
@@ -67,6 +58,10 @@ pub(crate) struct PanelAddonManifest {
     pub(crate) orbit_project: Option<String>,
     #[serde(default)]
     pub(crate) dev_url: Option<String>,
+    #[serde(skip)]
+    pub(crate) settings: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(skip)]
+    pub(crate) order: Option<i64>,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
     #[serde(default)]
@@ -81,12 +76,11 @@ pub(crate) struct PanelAddon {
     /// Canonical root directory of this add-on on disk (`None` for remote/Orbit panels).
     pub(crate) root_dir: Option<PathBuf>,
     /// Validated relative entry path normalized with forward slashes (e.g. `"dist/index.html"`),
-    /// or `None` when the panel loads solely from `devUrl` or `url`.
+    /// or `None` when the panel loads from a loopback or profile URL.
     pub(crate) entry_rel_path: Option<String>,
-    /// Advertised by Orbit rather than installed locally. A synced panel holds no bridge grant
-    /// unless the user configured its URL locally (`CONN_ORBIT_PANEL_URL`).
+    /// Loaded from the Orbit profile.
     pub(crate) synced: bool,
-    /// Ships in the app bundle's `Resources/panels`, the lowest-priority source.
+    /// Ships in the app bundle’s Resources/panels.
     pub(crate) bundled: bool,
 }
 
@@ -97,26 +91,9 @@ impl PanelAddon {
         addon_icon_path(self.manifest.icon.as_deref())
     }
 
-    /// Returns `CONN_WEB_PANEL_<UPPER_ID>_URL` if set and non-empty in the environment.
-    #[must_use]
-    pub(crate) fn env_url_override(&self) -> Option<String> {
-        let own = env_url_override_for_id(&self.manifest.id);
-        // The bundled API Client stands in for API everywhere, so it carries API's dev URL too.
-        #[cfg(feature = "panel-api")]
-        if own.is_none() && self.bundled && self.manifest.id == API_CLIENT_ADDON_ID {
-            return super::web_panel::configured_api_panel_url();
-        }
-        own
-    }
-
-    /// Returns the panel's canonical default URL (`manifest.devUrl`, else `manifest.url`),
-    /// unaffected by active `previewUrl` overrides.
     #[must_use]
     pub(crate) fn default_url(&self) -> Option<String> {
-        self.manifest
-            .dev_url
-            .clone()
-            .or_else(|| self.manifest.url.clone())
+        self.manifest.url.clone()
     }
 
     /// Returns the active preview/feature-instance route URL when set and distinct from the
@@ -153,29 +130,35 @@ impl PanelAddon {
     #[must_use]
     pub(crate) fn same_host(&self, next: &Self) -> bool {
         self.external_url() == next.external_url()
+            && self.bundled == next.bundled
+            && self.manifest.settings == next.manifest.settings
             && self.bridge_capabilities() == next.bridge_capabilities()
             && self.root_dir == next.root_dir
             && self.entry_rel_path == next.entry_rel_path
     }
 
-    /// The URL the user configured for this panel on this Mac: `CONN_WEB_PANEL_<UPPER_ID>_URL`, else
-    /// `manifest.devUrl`, else `manifest.url`. `None` means the bundled `entry` is served by the
-    /// local bridge. Routes (`previewUrl` from `panel_set_route`, the header switcher, the profile
-    /// or the manifest) never count as configured.
-    #[must_use]
-    pub(crate) fn configured_url(&self) -> Option<String> {
-        self.env_url_override().or_else(|| self.default_url())
-    }
-
-    /// The declared bridge capabilities this panel may use at its active URL. They hold only at
-    /// the origin of [`Self::configured_url`]: a route to any other origin, loopback included,
-    /// loads without a bridge, and a route back to the configured origin gets it again.
+    /// Profile panels may use only the scoped Gateway capability on a trusted active URL.
     #[must_use]
     pub(crate) fn bridge_capabilities(&self) -> Vec<String> {
         if self.manifest.capabilities.is_empty() {
             return Vec::new();
         }
-        let at_configured_origin = match (self.external_url(), self.configured_url()) {
+        if self.synced {
+            return if self
+                .external_url()
+                .is_some_and(|url| is_loopback_url(&url) || is_orbit_hosted_panel_url(&url))
+                && self
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == super::web_bridge::CAPABILITY_ORBIT_GATEWAY)
+            {
+                vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()]
+            } else {
+                Vec::new()
+            };
+        }
+        let at_configured_origin = match (self.external_url(), self.default_url()) {
             (None, None) => true,
             (Some(active), Some(configured)) => origin_of_url(&active).is_some_and(|origin| {
                 origin_of_url(&configured).as_deref() == Some(origin.as_str())
@@ -204,43 +187,13 @@ impl PanelAddon {
         }
     }
 
-    /// Returns the active external URL (`CONN_WEB_PANEL_<UPPER_ID>_URL`, else `manifest.previewUrl`,
-    /// else `manifest.devUrl`, else `manifest.url`), or `None` when the add-on should be served
-    /// from `WebBridge`'s loopback static file server.
     #[must_use]
     pub(crate) fn external_url(&self) -> Option<String> {
-        self.env_url_override()
-            .or_else(|| self.manifest.preview_url.clone())
-            .or_else(|| self.manifest.dev_url.clone())
-            .or_else(|| self.manifest.url.clone())
+        self.manifest
+            .preview_url
+            .clone()
+            .or_else(|| self.default_url())
     }
-}
-
-/// Returns the environment variable name for overriding an add-on's URL:
-/// `CONN_WEB_PANEL_<UPPER_ID>_URL` (with `-` replaced by `_`).
-#[must_use]
-pub(crate) fn env_url_var_name(id: &str) -> String {
-    let upper: String = id
-        .chars()
-        .map(|ch| {
-            if ch == '-' {
-                '_'
-            } else {
-                ch.to_ascii_uppercase()
-            }
-        })
-        .collect();
-    format!("CONN_WEB_PANEL_{upper}_URL")
-}
-
-/// Reads `CONN_WEB_PANEL_<UPPER_ID>_URL` when set and non-empty.
-#[must_use]
-pub(crate) fn env_url_override_for_id(id: &str) -> Option<String> {
-    let var = env_url_var_name(id);
-    std::env::var(&var)
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|trimmed| !trimmed.is_empty())
 }
 
 /// Validates an Orbit Project slug against `^[a-z0-9][a-z0-9-]{0,99}$`.
@@ -332,56 +285,7 @@ pub(crate) fn origin_of_url(raw: &str) -> Option<String> {
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
-/// Validates a loopback-only `devUrl`: must be an HTTP loopback URL (`127.0.0.1`, `localhost`, or
-/// `[::1]`) with no embedded credentials.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "kept as a strict loopback helper alongside is_valid_dev_url"
-    )
-)]
-#[must_use]
-pub(crate) fn is_valid_loopback_dev_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if parsed.scheme() != "http" {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    is_loopback_host(parsed.host())
-}
-
-/// Validates a manifest `devUrl`: allows HTTP loopback (`127.0.0.1`, `localhost`, `[::1]`) plus
-/// local Orbit/Laravel dev hosts (`http(s)://*.test` and `https://*.orbit`), with no embedded
-/// credentials.
-#[must_use]
-pub(crate) fn is_valid_dev_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    match parsed.scheme() {
-        "http" => is_loopback_host(parsed.host()) || has_domain_suffix(parsed.host(), ".test"),
-        "https" => {
-            has_domain_suffix(parsed.host(), ".test") || has_domain_suffix(parsed.host(), ".orbit")
-        }
-        _ => false,
-    }
-}
-
-/// Validates a remote panel `url` (manifest `url`, Orbit-advertised `url`, or
-/// `CONN_ORBIT_PANEL_URL`): allows `https://...` (including `.orbit`, `.test`, or standard HTTPS
-/// domains) and loopback `http://127.0.0.1:...` / `http://localhost:...` / `http://[::1]:...`,
-/// rejecting `javascript:`, `file:`, `data:`, embedded credentials, and non-loopback plain
-/// `http://`.
+/// Validates a profile panel route.
 #[must_use]
 pub(crate) fn is_valid_panel_url(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -535,7 +439,7 @@ fn validate_entry_path(
 }
 
 /// Loads and validates one add-on directory containing `conn-panel.json`.
-pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
+fn load_addon_dir(addon_dir: &Path, bundled: bool) -> Result<PanelAddon, String> {
     let canonical_root = fs::canonicalize(addon_dir)
         .map_err(|err| format!("cannot canonicalize {}: {err}", addon_dir.display()))?;
     let manifest_path = canonical_root.join(MANIFEST_FILENAME);
@@ -556,27 +460,23 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
     }
     manifest.name = trimmed_name.to_owned();
 
-    if let Some(dev_url) = manifest.dev_url.as_mut() {
-        let trimmed = dev_url.trim().to_owned();
-        if trimmed.is_empty() {
-            manifest.dev_url = None;
-        } else if !is_valid_dev_url(&trimmed) {
-            return Err(format!(
-                "add-on `{}` devUrl `{trimmed}` must be an http:// loopback, http(s)://*.test, or https://*.orbit URL",
-                manifest.id
-            ));
-        } else {
-            *dev_url = trimmed;
-        }
+    // Older local-only panels (including gateway-migration) declare just a loopback devUrl.
+    // It may supply their sole route, but never overrides an entry or a profile URL.
+    if !bundled
+        && manifest.entry.is_none()
+        && manifest.url.is_none()
+        && manifest.preview_url.is_none()
+    {
+        manifest.url = manifest.dev_url.take().filter(|url| is_loopback_url(url));
     }
 
     if let Some(panel_url) = manifest.url.as_mut() {
         let trimmed = panel_url.trim().to_owned();
         if trimmed.is_empty() {
             manifest.url = None;
-        } else if !is_valid_panel_url(&trimmed) {
+        } else if !is_loopback_url(&trimmed) {
             return Err(format!(
-                "add-on `{}` url `{trimmed}` must be an https:// or loopback http:// URL",
+                "add-on `{}` url `{trimmed}` must be a loopback HTTP(S) URL",
                 manifest.id
             ));
         } else {
@@ -588,9 +488,9 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
         let trimmed = preview_url.trim().to_owned();
         if trimmed.is_empty() {
             manifest.preview_url = None;
-        } else if !is_valid_panel_url(&trimmed) {
+        } else if !is_loopback_url(&trimmed) {
             return Err(format!(
-                "add-on `{}` previewUrl `{trimmed}` must be an https:// or loopback http:// URL",
+                "add-on `{}` previewUrl `{trimmed}` must be a loopback HTTP(S) URL",
                 manifest.id
             ));
         } else {
@@ -621,21 +521,14 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
         }
     }
 
-    if manifest.entry.is_none()
-        && manifest.dev_url.is_none()
-        && manifest.url.is_none()
-        && manifest.preview_url.is_none()
-    {
+    if manifest.entry.is_none() && manifest.url.is_none() && manifest.preview_url.is_none() {
         return Err(format!(
-            "add-on `{}` must declare at least one of `entry`, `devUrl`, or `url`",
+            "add-on `{}` must declare an entry or a loopback URL",
             manifest.id
         ));
     }
 
-    let allow_missing_entry = manifest.dev_url.is_some()
-        || manifest.url.is_some()
-        || manifest.preview_url.is_some()
-        || env_url_override_for_id(&manifest.id).is_some();
+    let allow_missing_entry = manifest.url.is_some() || manifest.preview_url.is_some();
     let entry_rel_path = match manifest.entry.as_deref() {
         Some(raw_entry) => Some(validate_entry_path(
             &canonical_root,
@@ -650,7 +543,7 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
         root_dir: Some(canonical_root),
         entry_rel_path,
         synced: false,
-        bundled: false,
+        bundled,
     })
 }
 
@@ -658,8 +551,6 @@ pub(crate) fn load_addon_dir(addon_dir: &Path) -> Result<PanelAddon, String> {
 std::thread_local! {
     static TEST_PANELS_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_BUNDLED_PANELS_DIR: std::cell::RefCell<Option<Option<PathBuf>>> =
-        const { std::cell::RefCell::new(None) };
-    static TEST_ORBIT_PANEL_URL: std::cell::RefCell<Option<Option<String>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -704,67 +595,17 @@ pub(crate) fn set_test_bundled_panels_dir(dir: Option<PathBuf>) -> TestBundledPa
     TestBundledPanelsDirGuard { previous }
 }
 
-/// Thread-local override for [`configured_orbit_panel_url`] in tests so parallel tests never race
-/// on process-wide `CONN_ORBIT_PANEL_URL`.
-#[cfg(test)]
-pub(crate) struct TestOrbitPanelUrlGuard {
-    previous: Option<Option<String>>,
-}
-
-#[cfg(test)]
-impl Drop for TestOrbitPanelUrlGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        TEST_ORBIT_PANEL_URL.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_orbit_panel_url(url: Option<String>) -> TestOrbitPanelUrlGuard {
-    let previous = TEST_ORBIT_PANEL_URL.with(|slot| slot.borrow_mut().replace(url));
-    TestOrbitPanelUrlGuard { previous }
-}
-
-/// Returns the validated `CONN_ORBIT_PANEL_URL` override when set and valid.
-#[must_use]
-pub(crate) fn configured_orbit_panel_url() -> Option<String> {
-    let raw = {
-        #[cfg(test)]
-        if let Some(overridden) = TEST_ORBIT_PANEL_URL.with(|slot| slot.borrow().clone()) {
-            overridden
-        } else {
-            std::env::var(ORBIT_PANEL_URL_ENV).ok()
-        }
-        #[cfg(not(test))]
-        {
-            std::env::var(ORBIT_PANEL_URL_ENV).ok()
-        }
-    };
-    let trimmed = raw?.trim().to_owned();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if !is_valid_panel_url(&trimmed) {
-        log::warn!(
-            "ignoring invalid {ORBIT_PANEL_URL_ENV} `{trimmed}` (expected https:// or loopback http://)"
-        );
-        return None;
-    }
-    Some(trimmed)
-}
-
-/// Validates and converts an Orbit-advertised [`OrbitPanelDescriptor`] into a [`PanelAddon`].
-///
-/// Remote Orbit panels never receive local [`WebBridge`](super::web_bridge::WebBridge)
-/// capabilities.
+/// Validates a profile panel before mounting its page.
 pub(crate) fn addon_from_orbit_panel(
     descriptor: &OrbitPanelDescriptor,
 ) -> Result<PanelAddon, String> {
     let id = descriptor.id.trim();
-    if !is_valid_addon_id(id) {
-        return Err(format!(
-            "invalid Orbit panel id `{id}` (expected ^[a-z0-9][a-z0-9-]{{0,47}}$)"
-        ));
+    if !(1..=64).contains(&id.len())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!("invalid profile panel id `{id}`"));
     }
     let name = descriptor.name.trim();
     if name.is_empty() {
@@ -824,9 +665,6 @@ pub(crate) fn addon_from_orbit_panel(
         })
         .collect();
 
-    // The profile cannot grant bridge capabilities (#543): any writer of the profile could
-    // otherwise hand this Mac's Gateway authority to any page. `descriptor.capabilities` is ignored;
-    // only a URL configured on this Mac gets a grant (see `merge_addons`).
     Ok(PanelAddon {
         manifest: PanelAddonManifest {
             id: id.to_owned(),
@@ -838,7 +676,9 @@ pub(crate) fn addon_from_orbit_panel(
             preview_url,
             orbit_project,
             dev_url: None,
-            capabilities: Vec::new(),
+            settings: None,
+            order: None,
+            capabilities: descriptor.capabilities.clone(),
             tools,
         },
         root_dir: None,
@@ -846,76 +686,6 @@ pub(crate) fn addon_from_orbit_panel(
         synced: true,
         bundled: false,
     })
-}
-
-/// Merges local `~/.conn/panels/` add-ons with dynamic Orbit-advertised panels (plus any
-/// `CONN_ORBIT_PANEL_URL` override).
-///
-/// Local `~/.conn/panels/<id>` manifests take precedence over Orbit panels with the same `id` so
-/// developers can run a local fork seamlessly.
-#[must_use]
-pub(crate) fn merge_addons(
-    local: Vec<PanelAddon>,
-    orbit_panels: &[OrbitPanelDescriptor],
-) -> Vec<PanelAddon> {
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut merged: Vec<PanelAddon> = Vec::with_capacity(local.len() + orbit_panels.len() + 1);
-    for addon in local {
-        if seen_ids.insert(addon.manifest.id.clone()) {
-            merged.push(addon);
-        }
-    }
-
-    let mut effective_orbit: Vec<OrbitPanelDescriptor> = orbit_panels
-        .iter()
-        .filter(|panel| panel.supports_platform(OrbitPanelPlatform::Desktop))
-        .cloned()
-        .collect();
-    let env_orbit_url = configured_orbit_panel_url();
-    if let Some(override_url) = env_orbit_url.clone() {
-        if let Some(existing) = effective_orbit.iter_mut().find(|p| p.id.trim() == "orbit") {
-            existing.url = override_url;
-        } else {
-            effective_orbit.push(OrbitPanelDescriptor {
-                id: "orbit".to_owned(),
-                name: "Orbit".to_owned(),
-                icon: Some("orbit".to_owned()),
-                url: override_url,
-                preview_url: None,
-                orbit_project: None,
-                needs_project: false,
-                platforms: Vec::new(),
-                capabilities: Vec::new(),
-                tools: Vec::new(),
-            });
-        }
-    }
-
-    for descriptor in &effective_orbit {
-        match addon_from_orbit_panel(descriptor) {
-            Ok(mut addon) => {
-                if !seen_ids.insert(addon.manifest.id.clone()) {
-                    continue;
-                }
-                // `CONN_ORBIT_PANEL_URL` is set by the user on this Mac, so that URL (and only its
-                // origin, see `PanelAddon::bridge_capabilities`) gets the scoped Gateway bridge.
-                if addon.manifest.id == "orbit"
-                    && env_orbit_url.is_some()
-                    && addon.manifest.url == env_orbit_url
-                {
-                    addon.manifest.capabilities =
-                        vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()];
-                }
-                merged.push(addon);
-            }
-            Err(err) => {
-                log::warn!("skipping invalid Orbit panel descriptor: {err}");
-            }
-        }
-    }
-
-    merged.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
-    merged
 }
 
 /// Resolves the panels directory from `CONN_PANELS_DIR` or `~/.conn/panels`.
@@ -964,55 +734,11 @@ pub(crate) fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
     bundled_panels_dir_for(exe).filter(|dir| dir.is_dir())
 }
 
-/// Adds bundled add-ons whose id no user-local, `CONN_PANELS_DIR` or Orbit profile panel already
-/// claims, so those overrides always win over what ships in the app — except for the privileged
-/// official `mcp-addon` panel, where the app bundle's copy always wins so a user or profile copy
-/// never shadows it.
-#[must_use]
-pub(crate) fn merge_bundled_addons(
-    mut merged: Vec<PanelAddon>,
-    bundled: Vec<PanelAddon>,
-) -> Vec<PanelAddon> {
-    let privileged_ids: HashSet<String> = bundled
-        .iter()
-        .filter(|addon| addon.manifest.id == "mcp-addon")
-        .map(|addon| addon.manifest.id.clone())
-        .collect();
-    if !privileged_ids.is_empty() {
-        merged.retain(|addon| {
-            if privileged_ids.contains(&addon.manifest.id) {
-                log::warn!(
-                    "skipping panel add-on `{}`: the app bundles a privileged panel with that id",
-                    addon.manifest.id
-                );
-                false
-            } else {
-                true
-            }
-        });
-    }
-    let mut seen: HashSet<String> = merged.iter().map(|a| a.manifest.id.clone()).collect();
-    let before = merged.len();
-    merged.extend(
-        bundled
-            .into_iter()
-            .filter(|addon| seen.insert(addon.manifest.id.clone())),
-    );
-    if merged.len() != before || !privileged_ids.is_empty() {
-        merged.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
-    }
-    merged
-}
-
 fn scan_bundled_addons() -> Vec<PanelAddon> {
     let Some(dir) = bundled_panels_dir().and_then(|path| path.canonicalize().ok()) else {
         return Vec::new();
     };
-    let mut addons = scan_addons_in(&dir);
-    for addon in &mut addons {
-        addon.bundled = addon.root_dir.as_deref().and_then(Path::parent) == Some(dir.as_path());
-    }
-    addons
+    scan_addons_in(&dir, true)
 }
 
 /// [`mcp_addon_route`] for the merged `addons`, reading the disk only when no installed MCP
@@ -1024,8 +750,7 @@ pub(crate) fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_
     mcp_addon_route(addons, installed_in_list || mcp_package_on_disk())
 }
 
-/// Whether an MCP add-on package is installed in the user's panels folder or the app bundle,
-/// whether or not a profile panel shadows it in the merged list.
+/// Whether the app bundle contains an MCP package, including one with a damaged entry.
 #[must_use]
 pub(crate) fn mcp_package_on_disk() -> bool {
     let bundled = bundled_panels_dir();
@@ -1036,14 +761,11 @@ pub(crate) fn mcp_package_on_disk() -> bool {
     {
         return true;
     }
-    [default_panels_dir(), bundled]
-        .into_iter()
-        .flatten()
-        .any(|dir| {
-            scan_addons_in(&dir)
-                .iter()
-                .any(|addon| addon.manifest.id == MCP_ADDON_ID)
-        })
+    bundled.is_some_and(|dir| {
+        scan_addons_in(&dir, true)
+            .iter()
+            .any(|addon| addon.manifest.id == MCP_ADDON_ID)
+    })
 }
 
 /// Maps an agent's legacy `api` panel id to the API Client add-on unless a panel claims `api`.
@@ -1065,30 +787,20 @@ pub(crate) fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a P
 }
 
 /// Whether a cached lookup must be rescanned before it is trusted: a miss, a tool the panel does not
-/// declare, or the bundled fallback answering, which a newly installed panel would outrank.
+/// declare.
 #[must_use]
 pub(crate) fn addon_lookup_may_be_stale(
     found: Option<&PanelAddon>,
     tool_name: Option<&str>,
 ) -> bool {
     found.is_none_or(|addon| {
-        addon.bundled
-            || tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
+        tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
     })
-}
-
-/// Whether `id` names the opt-in `CONN_WEB_PANEL_API_URL` panel: the legacy `api` id with no API
-/// Client add-on to carry that URL.
-#[cfg(feature = "panel-api")]
-#[must_use]
-pub(crate) fn routes_to_configured_web_api(id: &str, addons: &[PanelAddon]) -> bool {
-    resolve_addon_id(id, addons) == LEGACY_API_PANEL_ID
-        && super::web_panel::configured_api_panel_url().is_some()
 }
 
 /// Scans `panels_dir/*/conn-panel.json`, logging and skipping invalid manifests cleanly.
 #[must_use]
-pub(crate) fn scan_addons_in(panels_dir: &Path) -> Vec<PanelAddon> {
+pub(crate) fn scan_addons_in(panels_dir: &Path, bundled: bool) -> Vec<PanelAddon> {
     let entries = match fs::read_dir(panels_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -1111,8 +823,11 @@ pub(crate) fn scan_addons_in(panels_dir: &Path) -> Vec<PanelAddon> {
     let mut seen_ids = HashSet::new();
     let mut loaded = Vec::new();
     for dir in subdirs {
-        match load_addon_dir(&dir) {
+        match load_addon_dir(&dir, bundled) {
             Ok(addon) => {
+                if bundled && addon.root_dir.as_deref().and_then(Path::parent) != Some(panels_dir) {
+                    continue;
+                }
                 if !seen_ids.insert(addon.manifest.id.clone()) {
                     log::warn!(
                         "skipping duplicate panel add-on id `{}` in {}",
@@ -1136,7 +851,7 @@ pub(crate) fn scan_addons_in(panels_dir: &Path) -> Vec<PanelAddon> {
 #[must_use]
 pub(crate) fn scan_default_addons() -> Vec<PanelAddon> {
     default_panels_dir()
-        .map(|dir| scan_addons_in(&dir))
+        .map(|dir| scan_addons_in(&dir, false))
         .unwrap_or_default()
 }
 
@@ -1152,11 +867,14 @@ pub(crate) fn apply_route_overrides(
         return;
     }
     for addon in addons {
+        if addon.synced || addon.bundled {
+            continue;
+        }
         let Some(entry) = overrides.get(&addon.manifest.id) else {
             continue;
         };
         match entry {
-            Some(url) if is_valid_panel_url(url) => {
+            Some(url) if is_loopback_url(url) => {
                 // A route never carries the bridge grant to its origin; see
                 // `PanelAddon::bridge_capabilities`.
                 let trimmed = url.trim().to_owned();
@@ -1174,44 +892,92 @@ pub(crate) fn apply_route_overrides(
     }
 }
 
-/// Live-scans installed web-panel add-ons from `CONN_PANELS_DIR` or `~/.conn/panels`, merges
-/// any Orbit-discovered panels (plus `CONN_ORBIT_PANEL_URL` when configured) and the app
-/// bundle's own panels, and applies runtime route overrides.
-#[must_use]
-pub(crate) fn load_addons_with_orbit_and_overrides(
-    orbit_panels: &[OrbitPanelDescriptor],
-    route_overrides: &HashMap<String, Option<String>>,
+/// Bundled panels own their code and identity. Any profile row reserves its id against local folders.
+pub(crate) fn load_profile_addons(
+    section: Option<&ProfilePanelsSection>,
+    descriptors: &[OrbitPanelDescriptor],
 ) -> Vec<PanelAddon> {
-    let mut merged = load_addons_with_orbit(orbit_panels);
-    apply_route_overrides(&mut merged, route_overrides);
-    merged
-}
-
-/// Live-scans installed web-panel add-ons from `CONN_PANELS_DIR` or `~/.conn/panels`, merges
-/// Orbit-discovered panels (plus `CONN_ORBIT_PANEL_URL`), then the app bundle's own panels.
-#[must_use]
-pub(crate) fn load_addons_with_orbit(orbit_panels: &[OrbitPanelDescriptor]) -> Vec<PanelAddon> {
-    let bundled = scan_bundled_addons();
-    let mut local = scan_default_addons();
-    if bundled
+    let mut addons = scan_bundled_addons();
+    let mut reserved: HashSet<_> = addons
         .iter()
-        .any(|addon| addon.manifest.id == MCP_ADDON_ID)
-    {
-        local.retain(|addon| addon.manifest.id != MCP_ADDON_ID);
+        .map(|addon| addon.manifest.id.clone())
+        .collect();
+    let mut items = HashMap::new();
+    for row in section.into_iter().flat_map(ProfilePanelsSection::items) {
+        match row {
+            ProfilePanelRow::Known(item) => {
+                reserved.insert(item.id.clone());
+                items.entry(item.id.clone()).or_insert(item);
+            }
+            ProfilePanelRow::Unknown(raw) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.get())
+                    && let Some(id) = value.get("id").and_then(|v| v.as_str())
+                {
+                    reserved.insert(id.to_owned());
+                }
+            }
+        }
     }
-    merge_bundled_addons(merge_addons(local, orbit_panels), bundled)
+
+    for descriptor in descriptors {
+        reserved.insert(descriptor.id.clone());
+        if descriptor.supports_platform(OrbitPanelPlatform::Desktop)
+            && !addons
+                .iter()
+                .any(|addon| addon.manifest.id == descriptor.id)
+        {
+            match addon_from_orbit_panel(descriptor) {
+                Ok(addon) => addons.push(addon),
+                Err(err) => log::warn!("skipping invalid profile panel: {err}"),
+            }
+        }
+    }
+    addons.retain_mut(|addon| {
+        if let Some(item) = items.get(&addon.manifest.id) {
+            if addon.bundled && !matches!(item.driver, PanelDriver::Builtin) {
+                return true;
+            }
+            if !item.enabled {
+                return false;
+            }
+            if let Some(name) = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                addon.manifest.name = name.to_owned();
+            }
+            addon.manifest.needs_project = item.needs_project;
+            addon.manifest.settings.clone_from(&item.settings);
+            addon.manifest.order = item.order;
+        }
+        true
+    });
+    addons.extend(
+        scan_default_addons()
+            .into_iter()
+            .filter(|addon| !reserved.contains(&addon.manifest.id)),
+    );
+    addons.sort_by(|a, b| {
+        a.manifest
+            .order
+            .unwrap_or(i64::MAX)
+            .cmp(&b.manifest.order.unwrap_or(i64::MAX))
+            .then_with(|| a.manifest.id.cmp(&b.manifest.id))
+    });
+    addons
 }
 
-/// [`load_addons_with_orbit`] without Orbit profile panels.
-#[must_use]
 pub(crate) fn load_addons() -> Vec<PanelAddon> {
-    load_addons_with_orbit(&[])
+    load_profile_addons(None, &[])
 }
 
 /// One panel's entry in the `panel_list_tools` catalog returned to agents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PanelToolCatalogEntry {
+    pub(crate) source: String,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) needs_project: bool,
@@ -1226,63 +992,26 @@ pub(crate) struct PanelToolCatalogEntry {
     pub(crate) tools: Vec<PanelAddonTool>,
 }
 
-/// Canonical manifest for the built-in web API panel (`apps/gpui/panels/api/conn-panel.json`).
-#[cfg(feature = "panel-api")]
-const BUILTIN_WEB_API_MANIFEST_JSON: &str = include_str!("../../../../panels/api/conn-panel.json");
-
-/// Returns the tool catalog entry for the opt-in `CONN_WEB_PANEL_API_URL` panel (`id: "api"`).
-#[cfg(feature = "panel-api")]
-#[must_use]
-pub(crate) fn builtin_web_api_catalog_entry() -> PanelToolCatalogEntry {
-    let url = super::web_panel::configured_api_panel_url();
-    match serde_json::from_str::<PanelAddonManifest>(BUILTIN_WEB_API_MANIFEST_JSON) {
-        Ok(manifest) => PanelToolCatalogEntry {
-            id: "api".to_owned(),
-            name: manifest.name,
-            needs_project: manifest.needs_project,
-            url: url.clone(),
-            default_url: url,
-            preview_url: None,
-            orbit_project: manifest.orbit_project,
-            tools: manifest.tools,
-        },
-        Err(err) => {
-            log::warn!("failed to parse built-in web API panel manifest: {err}");
-            PanelToolCatalogEntry {
-                id: "api".to_owned(),
-                name: "API".to_owned(),
-                needs_project: false,
-                url: url.clone(),
-                default_url: url,
-                preview_url: None,
-                orbit_project: None,
-                tools: Vec::new(),
-            }
-        }
-    }
-}
-
-/// Builds the live tool catalog from discovered add-ons plus the opt-in `CONN_WEB_PANEL_API_URL`
-/// `"api"` web panel when active, optionally filtered to one `panel_id`.
-#[must_use]
+/// Returns the effective add-on catalog in profile order.
 pub(crate) fn build_tool_catalog(
     addons: &[PanelAddon],
-    include_web_api: bool,
     filter_id: Option<&str>,
 ) -> Vec<PanelToolCatalogEntry> {
+    let filter = filter_id.map(|id| resolve_addon_id(id, addons));
     let mut entries = Vec::new();
-    #[cfg(feature = "panel-api")]
-    if include_web_api {
-        entries.push(builtin_web_api_catalog_entry());
-    }
-    #[cfg(not(feature = "panel-api"))]
-    let _ = include_web_api;
-
-    for addon in addons {
-        if include_web_api && addon.manifest.id == "api" {
-            continue;
-        }
+    for addon in addons
+        .iter()
+        .filter(|addon| filter.is_none_or(|id| addon.manifest.id == id))
+    {
         entries.push(PanelToolCatalogEntry {
+            source: if addon.bundled {
+                "builtin"
+            } else if addon.synced {
+                "orbit"
+            } else {
+                "local"
+            }
+            .into(),
             id: addon.manifest.id.clone(),
             name: addon.manifest.name.clone(),
             needs_project: addon.manifest.needs_project,
@@ -1292,14 +1021,6 @@ pub(crate) fn build_tool_catalog(
             orbit_project: addon.orbit_project().map(str::to_owned),
             tools: addon.manifest.tools.clone(),
         });
-    }
-    if let Some(filter) = filter_id {
-        let filter = if include_web_api {
-            filter
-        } else {
-            resolve_addon_id(filter, addons)
-        };
-        entries.retain(|entry| entry.id == filter);
     }
     entries
 }
@@ -1331,7 +1052,7 @@ pub(crate) enum McpAddonRoute<'a> {
 }
 
 /// `addons` is the merged list, where a profile panel with the MCP id shadows the packaged one
-/// (`merge_bundled_addons`); `package_on_disk` says whether an MCP package is installed anyway
+/// after a damaged bundle fails to load. `package_on_disk` says whether a package is installed
 /// ([`mcp_package_on_disk`]). Only with neither is the route [`McpAddonRoute::Absent`]: an
 /// installed package that is shadowed, routed elsewhere or incomplete fails closed instead of
 /// falling back to the native panel.
@@ -1431,6 +1152,20 @@ pub(crate) fn apply_mcp_addon_result(
 }
 
 #[cfg(test)]
+pub(crate) fn stage_bundled_api_client(resources: &Path) -> PathBuf {
+    let panels = resources.join("panels");
+    let dir = panels.join(API_CLIENT_ADDON_ID);
+    fs::create_dir_all(dir.join("dist")).expect("create API fixture");
+    fs::write(
+        dir.join(MANIFEST_FILENAME),
+        include_str!("../../../../panels/api/conn-panel.json"),
+    )
+    .expect("manifest");
+    fs::write(dir.join("dist/index.html"), "<!doctype html>").expect("entry");
+    panels
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::AssetSource as _;
@@ -1450,7 +1185,7 @@ mod tests {
         let addon_dir = dir.path().join(id);
         write_file(&addon_dir.join(MANIFEST_FILENAME), manifest);
         write_file(&addon_dir.join("dist/index.html"), "<!doctype html>");
-        let addon = load_addon_dir(&addon_dir).expect("the manifest loads");
+        let addon = load_addon_dir(&addon_dir, false).expect("the manifest loads");
         (dir, addon)
     }
 
@@ -1468,11 +1203,6 @@ mod tests {
                 "orbit",
                 include_str!("fixtures/orbit/conn-panel.json"),
                 false,
-            ),
-            (
-                "radar",
-                include_str!("fixtures/radar/conn-panel.json"),
-                true,
             ),
         ] {
             let (_dir, addon) = installed_addon(id, manifest);
@@ -1501,32 +1231,6 @@ mod tests {
         assert!(!is_valid_addon_id("has space"));
         assert!(!is_valid_addon_id("a/b"));
         assert!(!is_valid_addon_id(&"a".repeat(49)));
-    }
-
-    #[test]
-    fn loopback_dev_url_validation_accepts_only_local_http() {
-        assert!(is_valid_loopback_dev_url("http://127.0.0.1:5181"));
-        assert!(is_valid_loopback_dev_url("http://localhost:5181/panel"));
-        assert!(is_valid_loopback_dev_url("http://[::1]:5181"));
-        assert!(is_valid_loopback_dev_url("http://localhost"));
-
-        assert!(!is_valid_loopback_dev_url("https://localhost:5181"));
-        assert!(!is_valid_loopback_dev_url("http://example.com:5181"));
-        assert!(!is_valid_loopback_dev_url("http://localhost.evil.com:5181"));
-        assert!(!is_valid_loopback_dev_url(
-            "http://user:pass@localhost:5181"
-        ));
-        assert!(!is_valid_loopback_dev_url("file:///etc/passwd"));
-        assert!(!is_valid_loopback_dev_url("javascript:alert(1)"));
-    }
-
-    #[test]
-    fn env_url_var_name_uppercases_and_converts_dashes() {
-        assert_eq!(
-            env_url_var_name("api-addon"),
-            "CONN_WEB_PANEL_API_ADDON_URL"
-        );
-        assert_eq!(env_url_var_name("notes"), "CONN_WEB_PANEL_NOTES_URL");
     }
 
     #[test]
@@ -1637,7 +1341,7 @@ mod tests {
     fn scan_addons_ignores_missing_directory() {
         let temp = TempDir::new().expect("tempdir");
         let missing = temp.path().join("does-not-exist");
-        assert!(scan_addons_in(&missing).is_empty());
+        assert!(scan_addons_in(&missing, false).is_empty());
     }
 
     #[test]
@@ -1666,7 +1370,7 @@ mod tests {
             }"#,
         );
 
-        // Valid devUrl add-on (entry file not yet built)
+        // A missing entry no longer loads from devUrl.
         let dev_dir = temp.path().join("dev-panel");
         write_file(
             &dev_dir.join(MANIFEST_FILENAME),
@@ -1691,7 +1395,7 @@ mod tests {
             }"#,
         );
 
-        // Invalid: remote devUrl
+        // A built entry ignores the obsolete devUrl.
         let remote_dir = temp.path().join("evil-devurl");
         write_file(&remote_dir.join("index.html"), "<html></html>");
         write_file(
@@ -1720,7 +1424,7 @@ mod tests {
         let bad_json_dir = temp.path().join("bad-json");
         write_file(&bad_json_dir.join(MANIFEST_FILENAME), "{ not json");
 
-        let addons = scan_addons_in(temp.path());
+        let addons = scan_addons_in(temp.path(), false);
         assert_eq!(addons.len(), 2, "only the two valid add-ons should load");
         assert_eq!(addons[0].manifest.id, "api-addon");
         assert_eq!(addons[0].manifest.name, "API");
@@ -1731,13 +1435,8 @@ mod tests {
         assert_eq!(addons[0].manifest.tools.len(), 1);
         assert_eq!(addons[0].manifest.tools[0].name, "api_request");
 
-        assert_eq!(addons[1].manifest.id, "dev-panel");
-        assert_eq!(addons[1].icon_path(), "superhero/ai.svg");
-        assert!(addons[1].manifest.needs_project);
-        assert_eq!(
-            addons[1].manifest.dev_url.as_deref(),
-            Some("http://127.0.0.1:5199")
-        );
+        assert_eq!(addons[1].manifest.id, "evil-devurl");
+        assert_eq!(addons[1].external_url(), None);
     }
 
     #[cfg(unix)]
@@ -1761,7 +1460,7 @@ mod tests {
             }"#,
         );
 
-        let addons = scan_addons_in(&temp.path().join("panels"));
+        let addons = scan_addons_in(&temp.path().join("panels"), false);
         assert!(
             addons.is_empty(),
             "symlink escaping add-on root must be rejected"
@@ -1786,16 +1485,6 @@ mod tests {
         );
     }
 
-    fn stage_bundled_api_client(resources: &Path) -> PathBuf {
-        let panels = resources.join("panels");
-        let dir = panels.join(API_CLIENT_ADDON_ID);
-        let canonical = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../panels/api");
-        let manifest = fs::read_to_string(canonical.join(MANIFEST_FILENAME)).expect("manifest");
-        write_file(&dir.join(MANIFEST_FILENAME), &manifest);
-        write_file(&dir.join("dist/index.html"), "<!doctype html>");
-        panels
-    }
-
     #[test]
     fn bundled_panels_dir_sits_in_the_app_bundle_resources() {
         let temp = TempDir::new().expect("tempdir");
@@ -1816,9 +1505,8 @@ mod tests {
         let _user = set_test_panels_dir(temp.path().join("empty-profile"));
         let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
         let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
-        let _orbit = set_test_orbit_panel_url(None);
 
-        let addons = load_addons_with_orbit(&[]);
+        let addons = load_addons();
         assert_eq!(addons.len(), 1);
         let api = &addons[0];
         assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
@@ -1838,7 +1526,7 @@ mod tests {
             resolve_addon_id(LEGACY_API_PANEL_ID, &addons),
             API_CLIENT_ADDON_ID
         );
-        let catalog = build_tool_catalog(&addons, false, Some(LEGACY_API_PANEL_ID));
+        let catalog = build_tool_catalog(&addons, Some(LEGACY_API_PANEL_ID));
         assert_eq!(catalog.len(), 1, "agents' `api` id lists the API Client");
         assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
         assert_eq!(catalog[0].url, None);
@@ -1851,164 +1539,6 @@ mod tests {
                 .is_some(),
             "the bundled API Client reaches the saved requests"
         );
-    }
-
-    #[test]
-    fn user_and_profile_panels_override_the_bundled_api_client() {
-        let temp = TempDir::new().expect("tempdir");
-        let user = temp.path().join("profile");
-        write_file(
-            &user.join("my-api/conn-panel.json"),
-            r#"{ "id": "api-addon", "name": "My API", "devUrl": "http://127.0.0.1:5181" }"#,
-        );
-        let _user = set_test_panels_dir(user);
-        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
-        let _bundled = set_test_bundled_panels_dir(Some(bundled));
-        let _orbit = set_test_orbit_panel_url(None);
-
-        let addons = load_addons_with_orbit(&[]);
-        assert_eq!(addons.len(), 1, "one API Client, the user's");
-        assert_eq!(addons[0].manifest.name, "My API");
-        assert_eq!(
-            addons[0].external_url().as_deref(),
-            Some("http://127.0.0.1:5181")
-        );
-
-        // An Orbit profile panel with the same id also outranks what ships in the app.
-        let mut profile = gateway_panel("https://api.orbit", None);
-        profile.id = API_CLIENT_ADDON_ID.to_owned();
-        let merged =
-            merge_bundled_addons(merge_addons(Vec::new(), &[profile]), scan_bundled_addons());
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].manifest.url.as_deref(), Some("https://api.orbit"));
-        // Overrides keep working but never reach the saved requests.
-        for addon in [&addons[0], &merged[0]] {
-            let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
-            assert!(
-                config.bridge_config().requests_store.is_none(),
-                "{}",
-                addon.manifest.name
-            );
-        }
-
-        // A panel that already answers to `api` keeps that id for agents.
-        let mut legacy_api = local_panel(None, &["api.send"]);
-        legacy_api.manifest.id = LEGACY_API_PANEL_ID.to_owned();
-        let both = merge_bundled_addons(vec![legacy_api], scan_bundled_addons());
-        assert_eq!(
-            resolve_addon_id(LEGACY_API_PANEL_ID, &both),
-            LEGACY_API_PANEL_ID
-        );
-    }
-
-    #[cfg(feature = "panel-api")]
-    #[test]
-    fn the_api_dev_url_alias_and_new_installs_reach_one_api_client() {
-        let temp = TempDir::new().expect("tempdir");
-        let user = temp.path().join("profile");
-        let _user = set_test_panels_dir(user.clone());
-        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
-        let _bundled = set_test_bundled_panels_dir(Some(bundled));
-        let _orbit = set_test_orbit_panel_url(None);
-        let _api_url =
-            super::super::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
-
-        // The API dev URL points the one bundled API Client at the dev server for every entry.
-        let addons = load_addons_with_orbit(&[]);
-        let api = find_addon(LEGACY_API_PANEL_ID, &addons).expect("api alias");
-        assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
-        assert!(
-            !api.manifest.needs_project,
-            "projectless threads reach it too"
-        );
-        assert_eq!(api.external_url().as_deref(), Some("http://127.0.0.1:5181"));
-        assert!(!routes_to_configured_web_api(LEGACY_API_PANEL_ID, &addons));
-        let catalog = build_tool_catalog(&addons, false, Some(LEGACY_API_PANEL_ID));
-        assert_eq!(catalog.len(), 1);
-        assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
-        assert!(
-            routes_to_configured_web_api(LEGACY_API_PANEL_ID, &[]),
-            "without the bundle the dev URL keeps the native web panel"
-        );
-
-        // The bundled fallback never answers from cache alone, so a panel installed after startup
-        // wins on the first direct call by either id, and keeps its own URL.
-        assert!(addon_lookup_may_be_stale(Some(api), Some("api_request")));
-        write_file(
-            &user.join("mine/conn-panel.json"),
-            r#"{ "id": "api-addon", "name": "My API", "devUrl": "http://127.0.0.1:5199",
-                 "tools": [{ "name": "my_tool", "description": "Mine",
-                             "inputSchema": { "type": "object" } }] }"#,
-        );
-        let rescanned = load_addons_with_orbit(&[]);
-        for id in [LEGACY_API_PANEL_ID, API_CLIENT_ADDON_ID] {
-            let mine = find_addon(id, &rescanned).expect("installed");
-            assert_eq!(mine.manifest.name, "My API", "{id}");
-            assert_eq!(
-                mine.external_url().as_deref(),
-                Some("http://127.0.0.1:5199")
-            );
-            assert!(
-                !addon_lookup_may_be_stale(Some(mine), Some("my_tool")),
-                "{id}"
-            );
-            assert!(
-                addon_lookup_may_be_stale(Some(mine), Some("unknown")),
-                "{id}"
-            );
-        }
-        assert!(addon_lookup_may_be_stale(None, None));
-    }
-
-    #[test]
-    fn build_tool_catalog_merges_addons_web_api_and_filters() {
-        let temp = TempDir::new().expect("tempdir");
-        let notes_dir = temp.path().join("notes");
-        write_file(&notes_dir.join("dist/index.html"), "<!doctype html>");
-        write_file(
-            &notes_dir.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "notes",
-                "name": "Notes",
-                "needsProject": true,
-                "entry": "dist/index.html",
-                "tools": [
-                    {
-                        "name": "notes_add",
-                        "description": "Add a note",
-                        "inputSchema": { "type": "object", "required": ["text"] }
-                    }
-                ]
-            }"#,
-        );
-        let addons = scan_addons_in(temp.path());
-
-        let without_api = build_tool_catalog(&addons, false, None);
-        assert_eq!(without_api.len(), 1, "only discovered add-ons included");
-        assert_eq!(without_api[0].id, "notes", "notes add-on id preserved");
-        assert!(without_api[0].needs_project, "needsProject preserved");
-        assert_eq!(
-            without_api[0].tools[0].name, "notes_add",
-            "tool schema preserved"
-        );
-
-        #[cfg(feature = "panel-api")]
-        {
-            let with_api = build_tool_catalog(&addons, true, None);
-            assert_eq!(
-                with_api.len(),
-                2,
-                "built-in web API entry included alongside add-ons"
-            );
-            assert_eq!(with_api[0].id, "api", "web API entry uses id api");
-            assert!(
-                with_api[0].tools.iter().any(|t| t.name == "api_request"),
-                "web API entry exposes api_request schema"
-            );
-            let only_api = build_tool_catalog(&addons, true, Some("api"));
-            assert_eq!(only_api.len(), 1, "panelId filter narrows catalog");
-            assert_eq!(only_api[0].id, "api", "filtered entry matches api");
-        }
     }
 
     #[test]
@@ -2028,94 +1558,6 @@ mod tests {
         assert!(!is_valid_panel_url("data:text/html,<h1>hi</h1>"));
         assert!(!is_valid_panel_url("https://user:pass@orbit.test"));
         assert!(!is_valid_panel_url("ftp://example.com"));
-    }
-
-    #[test]
-    fn dev_url_validation_allows_loopback_dot_test_and_https_dot_orbit() {
-        assert!(is_valid_dev_url("http://127.0.0.1:5181"));
-        assert!(is_valid_dev_url("http://localhost:5181"));
-        assert!(is_valid_dev_url("http://[::1]:5181"));
-        assert!(is_valid_dev_url("http://orbit.test"));
-        assert!(is_valid_dev_url("https://orbit.test"));
-        assert!(is_valid_dev_url("https://app.orbit.test/panels"));
-        assert!(is_valid_dev_url("https://console.orbit"));
-
-        assert!(!is_valid_dev_url("https://evil.example.com"));
-        assert!(!is_valid_dev_url("http://console.orbit"));
-        assert!(!is_valid_dev_url("http://example.com:5181"));
-        assert!(!is_valid_dev_url("https://.test"));
-        assert!(!is_valid_dev_url("https://.orbit"));
-        assert!(!is_valid_dev_url("https://user:pass@orbit.test"));
-        assert!(!is_valid_dev_url("file:///etc/passwd"));
-        assert!(!is_valid_dev_url("javascript:alert(1)"));
-    }
-
-    #[test]
-    fn scan_addons_supports_url_only_and_orbit_dev_url_and_requires_source() {
-        let temp = TempDir::new().expect("tempdir");
-
-        // Valid URL-only manifest (no entry)
-        let url_only = temp.path().join("remote-orbit");
-        write_file(
-            &url_only.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "remote-orbit",
-                "name": "Remote Orbit",
-                "icon": "orbit",
-                "url": "https://orbit.test"
-            }"#,
-        );
-
-        // Valid devUrl-only manifest targeting https://*.orbit
-        let orbit_dev = temp.path().join("orbit-dev");
-        write_file(
-            &orbit_dev.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "orbit-dev",
-                "name": "Orbit Dev",
-                "icon": "server",
-                "devUrl": "https://console.orbit"
-            }"#,
-        );
-
-        // Invalid: none of entry, devUrl, or url
-        let empty_source = temp.path().join("no-source");
-        write_file(
-            &empty_source.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "no-source",
-                "name": "No Source"
-            }"#,
-        );
-
-        // Invalid: non-loopback plain http:// url
-        let bad_url = temp.path().join("bad-url");
-        write_file(
-            &bad_url.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "bad-url",
-                "name": "Bad URL",
-                "url": "http://example.com"
-            }"#,
-        );
-
-        let addons = scan_addons_in(temp.path());
-        assert_eq!(addons.len(), 2, "only the two valid URL manifests load");
-        assert_eq!(addons[0].manifest.id, "orbit-dev");
-        assert_eq!(addons[0].icon_path(), "superhero/server.svg");
-        assert_eq!(
-            addons[0].external_url().as_deref(),
-            Some("https://console.orbit")
-        );
-        assert_eq!(addons[0].entry_rel_path, None);
-
-        assert_eq!(addons[1].manifest.id, "remote-orbit");
-        assert_eq!(addons[1].icon_path(), "brand/orbit.svg");
-        assert_eq!(
-            addons[1].external_url().as_deref(),
-            Some("https://orbit.test")
-        );
-        assert_eq!(addons[1].entry_rel_path, None);
     }
 
     fn gateway_panel(url: &str, preview: Option<&str>) -> OrbitPanelDescriptor {
@@ -2145,6 +1587,8 @@ mod tests {
                 preview_url: None,
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
+                settings: None,
+                order: None,
                 capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
                 tools: Vec::new(),
             },
@@ -2253,7 +1697,6 @@ mod tests {
         )
         .expect("manifest");
         let _user = set_test_panels_dir(temp.path().join("user-panels"));
-        let _orbit = set_test_orbit_panel_url(None);
         let profile = OrbitPanelDescriptor {
             id: MCP_ADDON_ID.to_owned(),
             name: "MCP".to_owned(),
@@ -2267,7 +1710,7 @@ mod tests {
             tools: Vec::new(),
         };
         let route = |orbit: &[OrbitPanelDescriptor]| {
-            let addons = load_addons_with_orbit(orbit);
+            let addons = load_profile_addons(None, orbit);
             let on_disk = mcp_package_on_disk();
             match mcp_addon_route(&addons, on_disk) {
                 McpAddonRoute::Absent => "absent".to_owned(),
@@ -2417,94 +1860,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_synced_panels_get_no_bridge() {
-        let _env_guard = set_test_orbit_panel_url(None);
-        for (url, preview) in [
-            ("https://orbit.test", None),
-            (
-                "https://orbit.test",
-                Some("https://feature.orbit-panel.test"),
-            ),
-            ("https://gateway.orbit", None),
-            ("http://127.0.0.1:5173", None),
-        ] {
-            let addon = addon_from_orbit_panel(&gateway_panel(url, preview)).expect("valid panel");
-            assert!(addon.synced);
-            assert!(
-                addon.manifest.capabilities.is_empty(),
-                "{url}: the profile cannot grant orbit.gateway"
-            );
-            let config = super::super::web_panel::WebPanelConfig::for_addon(&addon);
-            assert!(!config.needs_bridge(), "{url}: no bridge");
-            assert!(config.remote_bridge_origin().is_none());
-            assert!(config.bridge_config().allowed_origins.is_empty());
-            let (_, attach) = config.resolve_target_url(Some(("http://127.0.0.1:1", "tok")));
-            assert!(!attach, "{url}: no credentials");
-        }
-
-        let merged = merge_addons(Vec::new(), &[gateway_panel("https://orbit.test", None)]);
-        assert!(merged[0].manifest.capabilities.is_empty());
-        assert!(merged[0].bridge_capabilities().is_empty());
-    }
-
-    #[test]
-    fn locally_configured_panel_keeps_its_bridge_only_at_its_configured_origin() {
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
-        let local = local_panel(Some("https://orbit-panel.test"), &[gateway, "api.send"]);
-
-        // Configured origin: the scoped Gateway bridge, never api.send.
-        let (_, config) = routed(&local, None);
-        assert!(config.needs_bridge());
-        assert_eq!(
-            config.remote_bridge_origin().as_deref(),
-            Some("https://orbit-panel.test")
-        );
-        assert_eq!(bridge_caps(&config), HashSet::from([gateway.to_owned()]));
-
-        // An agent's `panel_set_route` to another origin: the page loads, the bridge stays home.
-        for route in [
-            "https://other.project.test",
-            "https://feature.orbit-panel.test",
-            "https://orbit-panel.test:8443",
-            "https://gateway.orbit",
-            "http://127.0.0.1:5173",
-            "http://localhost:4173/app",
-        ] {
-            let (addon, config) = routed(&local, Some(route));
-            assert_eq!(
-                addon.external_url().as_deref(),
-                Some(route),
-                "{route} loads"
-            );
-            assert!(addon.bridge_capabilities().is_empty(), "{route}: no grant");
-            assert!(!config.needs_bridge(), "{route}: no bridge");
-            assert!(bridge_caps(&config).is_empty(), "{route}: no capability");
-            assert!(
-                config.remote_bridge_origin().is_none(),
-                "{route}: no origin"
-            );
-            assert!(
-                config.bridge_config().allowed_origins.is_empty(),
-                "{route}: no CORS origin"
-            );
-            let (target, attach) = config.resolve_target_url(Some(("http://127.0.0.1:1", "tok")));
-            assert!(!attach, "{route}: no setBridge");
-            assert!(!target.contains("token="), "{route}: no token in the URL");
-        }
-
-        // A route back to the configured origin (any path) restores the bridge, as does a reset.
-        for route in [
-            Some("https://orbit-panel.test"),
-            Some("https://orbit-panel.test/x"),
-            None,
-        ] {
-            let (_, config) = routed(&local, route);
-            assert!(config.needs_bridge(), "{route:?}: bridge restored");
-            assert_eq!(bridge_caps(&config), HashSet::from([gateway.to_owned()]));
-        }
-    }
-
-    #[test]
     fn loopback_routes_do_not_escalate_to_declared_capabilities() {
         let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
 
@@ -2533,44 +1888,10 @@ mod tests {
     }
 
     #[test]
-    fn env_configured_orbit_panel_holds_the_bridge_only_at_its_env_url() {
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
-        let env_url = "https://panel-dev.orbit-panel.test:5173";
-        let _env_guard = set_test_orbit_panel_url(Some(env_url.to_owned()));
-
-        // No profile panel: the synthetic env panel gets the scoped bridge.
-        let merged = merge_addons(Vec::new(), &[]);
-        assert_eq!(merged[0].bridge_capabilities(), vec![gateway.to_owned()]);
-
-        // The profile's panel takes the env URL, but its own grant and route don't count.
-        let merged = merge_addons(
-            Vec::new(),
-            &[gateway_panel(
-                "https://orbit.test",
-                Some("https://feature.orbit-panel.test"),
-            )],
-        );
-        let orbit = &merged[0];
-        assert_eq!(orbit.configured_url().as_deref(), Some(env_url));
-        assert_eq!(
-            orbit.external_url().as_deref(),
-            Some("https://feature.orbit-panel.test")
-        );
-        assert!(
-            orbit.bridge_capabilities().is_empty(),
-            "profile route: no bridge"
-        );
-        let (_, home) = routed(orbit, None);
-        assert_eq!(bridge_caps(&home), HashSet::from([gateway.to_owned()]));
-        let (_, away) = routed(orbit, Some("https://other.project.test"));
-        assert!(bridge_caps(&away).is_empty(), "agent route: no bridge");
-    }
-
-    #[test]
     fn a_route_change_remounts_the_panel() {
         let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
-        let local = local_panel(Some("https://orbit-panel.test"), &[gateway]);
-        let (away, _) = routed(&local, Some("https://other.project.test"));
+        let local = local_panel(Some("http://localhost:5190"), &[gateway]);
+        let (away, _) = routed(&local, Some("http://localhost:5191"));
         let (home, _) = routed(&away, None);
         assert!(
             !local.same_host(&away),
@@ -2587,9 +1908,9 @@ mod tests {
         // A rescan moves the configured origin while the panel stays on its route: the grant
         // goes, so the panel remounts, and its script policy follows the new bridge.
         let mut routed_home = local;
-        routed_home.manifest.preview_url = Some("https://orbit-panel.test/route".to_owned());
+        routed_home.manifest.preview_url = Some("http://localhost:5190/route".to_owned());
         let mut moved = routed_home.clone();
-        moved.manifest.url = Some("https://moved.orbit-panel.test".to_owned());
+        moved.manifest.url = Some("http://localhost:5192".to_owned());
         assert_eq!(routed_home.external_url(), moved.external_url());
         assert_eq!(routed_home.bridge_capabilities(), vec![gateway.to_owned()]);
         assert!(moved.bridge_capabilities().is_empty());
@@ -2602,126 +1923,140 @@ mod tests {
     }
 
     #[test]
-    fn merge_addons_combines_orbit_panels_with_local_override_and_env_override() {
-        let _env_guard = set_test_orbit_panel_url(None);
-        let temp = TempDir::new().expect("tempdir");
+    fn only_the_declared_gateway_bridge_follows_trusted_profile_routes() {
+        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        for (route, granted) in [
+            ("http://127.0.0.1:5199", true),
+            ("https://localhost:5199", true),
+            ("https://preview.orbit", true),
+            ("https://orbit-panel.test", true),
+            ("https://orbit.test.example.com", false),
+        ] {
+            let mut row = gateway_panel("https://orbit-panel.test", Some(route));
+            row.capabilities
+                .extend(["api.send".into(), "mcp.call".into()]);
+            let addon = addon_from_orbit_panel(&row).unwrap();
+            let config = super::super::web_panel::WebPanelConfig::for_addon(&addon);
+            assert_eq!(config.needs_bridge(), granted);
+            assert_eq!(
+                config
+                    .bridge_config()
+                    .allowed_origins
+                    .contains(&origin_of_url(route).unwrap()),
+                granted
+            );
+            assert_eq!(
+                config.bridge_config().capabilities,
+                if granted {
+                    HashSet::from([gateway.to_owned()])
+                } else {
+                    HashSet::new()
+                }
+            );
+            assert_eq!(config.external_url.as_deref(), Some(route));
+            assert_eq!(addon.preview_policy(None).scripts, !granted);
+            row.capabilities.retain(|cap| cap != gateway);
+            let config = super::super::web_panel::WebPanelConfig::for_addon(
+                &addon_from_orbit_panel(&row).unwrap(),
+            );
+            assert!(!config.needs_bridge());
+        }
+    }
 
-        // Local fork overriding `orbit` + another local add-on `notes`
-        let notes_dir = temp.path().join("notes");
-        write_file(&notes_dir.join("dist/index.html"), "<!doctype html>");
+    #[test]
+    fn profile_owns_panel_ids_and_customizes_packaged_panels_without_replacing_code() {
+        use serde_json::json;
+        let temp = TempDir::new().unwrap();
+        let user = temp.path().join("user");
+        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
+        let mcp = bundled.join(MCP_ADDON_ID);
         write_file(
-            &notes_dir.join(MANIFEST_FILENAME),
-            r#"{ "id": "notes", "name": "Notes", "entry": "dist/index.html" }"#,
+            &mcp.join(MANIFEST_FILENAME),
+            include_str!("../../../../panels/mcp/conn-panel.json"),
         );
-        let local_only_notes = scan_addons_in(temp.path());
-
-        let remote_panels = vec![
-            OrbitPanelDescriptor {
-                id: "orbit".to_owned(),
-                name: "Orbit".to_owned(),
-                icon: Some("server".to_owned()),
-                url: "https://orbit.test".to_owned(),
-                preview_url: None,
-                orbit_project: Some("orbit-panel".to_owned()),
-                needs_project: false,
-                platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
-                capabilities: Vec::new(),
-                tools: vec![conn_desktop::orbit::OrbitPanelTool {
-                    name: "orbit_navigate".to_owned(),
-                    description: "Navigate Orbit".to_owned(),
-                    input_schema: serde_json::json!({ "type": "object" }),
-                }],
-            },
-            OrbitPanelDescriptor {
-                id: "phone-only".to_owned(),
-                name: "Phone Only".to_owned(),
-                icon: Some("phone".to_owned()),
-                url: "https://mobile.orbit".to_owned(),
-                preview_url: None,
-                orbit_project: None,
-                needs_project: false,
-                platforms: vec![OrbitPanelPlatform::Mobile],
-                capabilities: Vec::new(),
-                tools: Vec::new(),
-            },
-            OrbitPanelDescriptor {
-                id: "bad-remote".to_owned(),
-                name: "Unsafe".to_owned(),
-                icon: None,
-                url: "javascript:alert(1)".to_owned(),
-                preview_url: None,
-                orbit_project: None,
-                needs_project: false,
-                platforms: Vec::new(),
-                capabilities: Vec::new(),
-                tools: Vec::new(),
-            },
-        ];
-
-        // 1. Without a local `orbit` fork, the Orbit-advertised panel merges cleanly.
-        let merged = merge_addons(local_only_notes, &remote_panels);
-        assert_eq!(
-            merged.len(),
-            2,
-            "valid Orbit panel merges alongside local notes"
-        );
-        let orbit = merged
-            .iter()
-            .find(|a| a.manifest.id == "orbit")
-            .expect("orbit panel present");
-        assert_eq!(orbit.manifest.name, "Orbit");
-        assert_eq!(orbit.external_url().as_deref(), Some("https://orbit.test"));
-        assert_eq!(orbit.root_dir, None);
-        assert!(orbit.manifest.capabilities.is_empty());
-        assert_eq!(orbit.manifest.tools.len(), 1);
-        assert_eq!(orbit.manifest.tools[0].name, "orbit_navigate");
-
-        // 2. Adding a local `~/.conn/panels/orbit` overrides the remote Orbit panel.
-        let local_orbit_dir = temp.path().join("orbit");
-        write_file(&local_orbit_dir.join("dist/index.html"), "<!doctype html>");
+        write_file(&mcp.join("dist/index.html"), "<!doctype html>");
+        let _bundled = set_test_bundled_panels_dir(Some(bundled));
+        let _user = set_test_panels_dir(user.clone());
+        for id in [
+            "orbit",
+            "radar",
+            "disabled",
+            "unknown",
+            "broken",
+            "api-addon",
+            "gateway-migration",
+        ] {
+            write_file(
+                &user.join(id).join(MANIFEST_FILENAME),
+                &json!({"id":id,"name":"Local","devUrl":"http://127.0.0.1:5189"}).to_string(),
+            );
+        }
         write_file(
-            &local_orbit_dir.join(MANIFEST_FILENAME),
-            r#"{
-                "id": "orbit",
-                "name": "Orbit Local Fork",
-                "icon": "orbit",
-                "entry": "dist/index.html",
-                "devUrl": "http://127.0.0.1:5190"
-            }"#,
+            &user.join("unlisted-hosted").join(MANIFEST_FILENAME),
+            r#"{"id":"unlisted-hosted","name":"Hosted","url":"https://hosted.test"}"#,
         );
-        let local_with_override = scan_addons_in(temp.path());
-        let overridden = merge_addons(local_with_override, &remote_panels);
-        let orbit_local = overridden
-            .iter()
-            .find(|a| a.manifest.id == "orbit")
-            .expect("local orbit fork present");
-        assert_eq!(orbit_local.manifest.name, "Orbit Local Fork");
+        let mut rows = json!([
+            {"id":"orbit","driver":"orbit","url":"https://orbit-panel.test","previewUrl":"http://127.0.0.1:5199","dev":{"url":"http://localhost:7777"},"capabilities":["orbit.gateway"],"order":2},
+            {"id":"radar","driver":"orbit","url":"https://conn-radar.test","previewUrl":"https://panel-dev.conn-radar.test","order":1},
+            {"id":"api-addon","driver":"builtin","name":"Custom API","order":3,"needsProject":true,"settings":{"view":"saved"},"icon":"fake","previewUrl":"http://localhost:9999","capabilities":["orbit.gateway"],"tools":[]},
+            {"id":"mcp-addon","driver":"builtin","order":4},
+            {"id":"disabled","driver":"orbit","url":"https://off.test","enabled":false},
+            {"id":"unknown","driver":"future"},
+            {"id":"broken","driver":"orbit"}
+        ]);
+        let radar: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/radar/conn-panel.json")).unwrap();
+        rows[1]["tools"] = radar["tools"].clone();
+        let load = |rows: &serde_json::Value| {
+            let section =
+                conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":rows}))
+                    .unwrap();
+            load_profile_addons(Some(&section), &section.orbit_descriptors())
+        };
+        let addons = load(&rows);
+        let catalog = build_tool_catalog(&addons, None);
         assert_eq!(
-            orbit_local.external_url().as_deref(),
-            Some("http://127.0.0.1:5190")
+            catalog
+                .iter()
+                .map(|p| (p.id.as_str(), p.source.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("radar", "orbit"),
+                ("orbit", "orbit"),
+                ("api-addon", "builtin"),
+                ("mcp-addon", "builtin"),
+                ("gateway-migration", "local")
+            ]
         );
-        assert!(orbit_local.root_dir.is_some());
-
-        // 3. CONN_ORBIT_PANEL_URL exposes the orbit panel even with an empty remote list.
-        let _orbit_url_guard = set_test_orbit_panel_url(Some("https://orbit.test".to_owned()));
-        let env_merged = merge_addons(Vec::new(), &[]);
-        assert_eq!(env_merged.len(), 1);
-        assert_eq!(env_merged[0].manifest.id, "orbit");
-        assert_eq!(env_merged[0].manifest.name, "Orbit");
-        assert_eq!(env_merged[0].icon_path(), "brand/orbit.svg");
         assert_eq!(
-            env_merged[0].external_url().as_deref(),
-            Some("https://orbit.test")
+            catalog[0].url.as_deref(),
+            Some("https://panel-dev.conn-radar.test")
         );
-
-        // 4. CONN_ORBIT_PANEL_URL overrides URL while keeping Orbit-advertised tools.
-        let env_overridden = merge_addons(Vec::new(), &remote_panels);
-        assert_eq!(env_overridden.len(), 1);
-        assert_eq!(
-            env_overridden[0].external_url().as_deref(),
-            Some("https://orbit.test")
+        assert_eq!(catalog[1].url.as_deref(), Some("http://127.0.0.1:5199"));
+        assert_eq!(catalog[4].url.as_deref(), Some("http://127.0.0.1:5189"));
+        assert!(
+            catalog[0]
+                .tools
+                .iter()
+                .any(|tool| tool.name == "radar_refresh")
         );
-        assert_eq!(env_overridden[0].manifest.tools.len(), 1);
-        assert_eq!(env_overridden[0].manifest.tools[0].name, "orbit_navigate");
+        assert!(official_mcp_addon(&addons).is_some());
+        let api = &addons[2];
+        assert_eq!(api.manifest.name, "Custom API");
+        assert!(api.manifest.needs_project);
+        assert_eq!(api.manifest.settings.as_ref().unwrap()["view"], "saved");
+        assert_eq!(api.manifest.icon.as_deref(), Some("plug"));
+        assert_eq!(api.manifest.capabilities, ["api.send"]);
+        assert!(
+            api.manifest
+                .tools
+                .iter()
+                .any(|tool| tool.name == "api_request")
+        );
+        assert_eq!(api.external_url(), None);
+        rows[2]["enabled"] = json!(false);
+        assert!(find_addon("api-addon", &load(&rows)).is_none());
+        rows[2] = json!({"id":"api-addon","driver":"orbit","url":"https://shadow.test"});
+        assert!(find_addon("api-addon", &load(&rows)).unwrap().bundled);
     }
 }

@@ -974,7 +974,7 @@ impl ConnApp {
         .detach();
         app.sync_chat(cx);
         app.start_sidebar_clock(cx);
-        if !app.orbit.profile_panels.is_empty() {
+        if app.orbit.snapshot.panels_base.is_some() || !app.orbit.profile_panels.is_empty() {
             app.reload_panel_addons(cx);
         }
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
@@ -1190,10 +1190,6 @@ fn agent_panel_tab(
         AgentPanelKind::Files => RightPanelTab::Files,
         AgentPanelKind::Terminal => RightPanelTab::Terminal,
         AgentPanelKind::Addon => match addon_id {
-            #[cfg(feature = "panel-api")]
-            Some(id) if crate::panels::addons::routes_to_configured_web_api(id, addons) => {
-                RightPanelTab::Api
-            }
             Some(id) if !id.is_empty() => {
                 RightPanelTab::Addon(crate::panels::addons::resolve_addon_id(id, addons).to_owned())
             }

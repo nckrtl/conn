@@ -69,10 +69,8 @@ Available schema builders: `t.string` (`minLength`, `maxLength`, `nonBlank`), `t
 (`integer`, `minimum`, `maximum`), `t.boolean`, `t.enum`, `t.array` (`minItems`, `maxItems`),
 `t.object`, `t.optional`, `t.default`.
 
-`validateManifest` accepts and rejects what Conn's loader does (`load_addon_dir` in
-`apps/gpui/crates/conn-app/src/panels/addons.rs`). The one check it cannot make is the
-loader's on-disk one: with no `devUrl` or `url`, Conn also needs the `entry` file to exist, so
-run `bun run build` before installing.
+`validateManifest` checks the manifest shape. For a local panel with a bundled entry, run
+`bun run build` so Conn can serve the entry file.
 
 ## How it talks to Conn
 
@@ -140,27 +138,15 @@ when the user changes theme.
 with the default theme and the `standalone` owner key. Edits to React components hot-reload in
 place. Edits to `src/panel.ts` or the SDK reload the page.
 
-**Embedded with hot reload.** Conn finds panels by their folder, so first link this folder to
-`~/.conn/panels/<id>`. Then keep `bun run dev` running and start Conn with the panel's URL
-override, which takes precedence over `entry` and lets Conn load the panel before any build:
-
-```sh
-mkdir -p ~/.conn/panels && ln -s "$PWD" ~/.conn/panels/<id>
-CONN_WEB_PANEL_STARTER_PANEL_URL=http://127.0.0.1:5190 <start Conn>
-```
-
-The variable is `CONN_WEB_PANEL_<ID>_URL`, with the id upper-cased and `-` turned into `_`; the
-generator prints the exact name. Conn reads it at startup.
-
-You can instead set `devUrl` in `src/panel.ts` (a loopback `http://` URL or a `*.test` host).
-`devUrl` is part of the manifest, so run `bun run manifest` after adding it and again after
-removing it before you ship. Conn reads `conn-panel.json`, not `src/panel.ts`, and `bun run build`
-and the tests fail while the two differ.
+**Embedded with hot reload.** Add a row for `<id>` to the bound Orbit profile's schema-2
+`panels.items`. Set `driver` to `orbit`, copy the tool declarations, and set `url` to the
+deployed panel URL. While `bun run dev` is running, set the row's `previewUrl` to
+`http://127.0.0.1:5190`. Clearing `previewUrl` restores the deployed URL.
 
 Vite's hot-reload socket uses the same loopback origin, so component edits update in place inside
 Conn. Edits to `src/panel.ts` reload the page, and Conn pushes theme and context again after each
 load, so the panel keeps its appearance and thread.
 
-**Installed.** Put or symlink the folder at `~/.conn/panels/<id>` (or under `$CONN_PANELS_DIR`) and
+**Local-only panel.** If the panel has no profile entry, put or symlink the folder at `~/.conn/panels/<id>` (or under `$CONN_PANELS_DIR`) and
 run `bun run build`. Conn serves `dist/index.html` from `entry`, lists the panel in its surface
 picker, and offers its tools to agents through `panel_list_tools` and `panel_call_tool`.

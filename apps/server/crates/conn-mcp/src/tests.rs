@@ -3177,9 +3177,11 @@ async fn panel_addon_proxy_lists_and_calls_tools_and_reports_errors() {
 
     // panel_list_tools happy path (unfiltered + filtered).
     let catalog_payload = json!({
+        "panelsVersion": 7,
         "panels": [
             {
-                "id": "api",
+                "id": "api-addon",
+                "source":"builtin",
                 "name": "API",
                 "needsProject": false,
                 "tools": [
@@ -3216,8 +3218,9 @@ async fn panel_addon_proxy_lists_and_calls_tools_and_reports_errors() {
         );
     });
     assert_eq!(listed["shownOn"], "Nick Mac");
+    assert_eq!(listed["panelsVersion"], 7);
     assert_eq!(listed["panels"].as_array().unwrap().len(), 2);
-    assert_eq!(listed["panels"][0]["id"], "api");
+    assert_eq!(listed["panels"][0]["id"], "api-addon");
 
     let (filtered, ()) = tokio::join!(
         agent.ok("panel_list_tools", json!({"panelId":"api"})),
@@ -3237,8 +3240,10 @@ async fn panel_addon_proxy_lists_and_calls_tools_and_reports_errors() {
             );
         }
     );
+    assert_eq!(filtered["panelsVersion"], 7);
+    assert_eq!(filtered["panels"][0]["source"], "builtin");
     assert_eq!(filtered["panels"].as_array().unwrap().len(), 1);
-    assert_eq!(filtered["panels"][0]["id"], "api");
+    assert_eq!(filtered["panels"][0]["id"], "api-addon");
 
     // panel_call_tool happy path (explicit arguments + default focusWindow=true).
     let (called, ()) = tokio::join!(

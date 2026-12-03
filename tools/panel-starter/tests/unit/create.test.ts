@@ -20,7 +20,7 @@ describe("create.ts", () => {
       expect(created.stderr).toBe("");
       expect(created.code).toBe(0);
       expect(created.stdout).toContain(`cd 'My Notes '\\''v2'\\'''\n`);
-      expect(created.stdout).toContain("CONN_WEB_PANEL_MY_NOTES_V2_URL=http://127.0.0.1:5190");
+      expect(created.stdout).toContain("set previewUrl on the Orbit profile panel my-notes-v2 to http://127.0.0.1:5190");
 
       const dir = NodePath.join(parent, "My Notes 'v2'");
       const read = (file: string) => NodeFS.readFileSync(NodePath.join(dir, file), "utf8");
@@ -32,7 +32,7 @@ describe("create.ts", () => {
         "<title>Bob&#39;s &#34;Quoted&#34; $&#38; &#60;Panel&#62; \\ 🙂</title>",
       );
       expect(read("README.md")).toStartWith(`# ${NAME}\n`);
-      expect(read("README.md")).toContain("CONN_WEB_PANEL_MY_NOTES_V2_URL=");
+      expect(read("README.md")).toContain("Add a row for `my-notes-v2`");
       expect(read("README.md")).not.toContain("starter-panel");
       expect(NodeFS.existsSync(NodePath.join(dir, "scripts/create.ts"))).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(dir, "tests/unit/create.test.ts"))).toBe(false);

@@ -4,15 +4,15 @@
 //! (running on [`crate::live::RT`]) with [`crate::app::ConnApp`]'s UI state, active server
 //! switching, workspace rail, custom theme catalog, Command Palette (`⌘K`), and Settings modal.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
-    OrbitNode, OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelsClient,
-    OrbitProfile, OrbitProfileClient, OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore,
-    OrbitSyncPrefs, OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION,
-    ProfileAppearance, ProfileAppearanceMode, ProfileError, ProfileThemeAppearance,
+    OrbitNode, OrbitPairingTicket, OrbitPanelDescriptor, OrbitProfile, OrbitProfileClient,
+    OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore, OrbitSyncPrefs,
+    OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
+    ProfileAppearanceMode, ProfileError, ProfilePanelsSection, ProfileThemeAppearance,
     ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
     merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
     parse_profile_panels, to_gateway_form,
@@ -118,8 +118,6 @@ pub(crate) struct OrbitSyncState {
     /// Synced web panel descriptors from the bound Conn profile's `panels` section (shared across
     /// desktop and mobile devices, cached locally in [`OrbitSyncSnapshot`] for instant cold boot).
     pub(crate) profile_panels: Vec<OrbitPanelDescriptor>,
-    /// Dynamic Orbit-hosted web panel descriptors fetched from `GET /api/v1/conn/panels` (fallback).
-    pub(crate) panels: Vec<OrbitPanelDescriptor>,
     pub(crate) snapshot: OrbitSyncSnapshot,
     /// Active light and dark theme ids last synced with the profile.
     pub(crate) light_theme_id: String,
@@ -166,7 +164,6 @@ impl Default for OrbitSyncState {
             custom_themes,
             binding_generation: 0,
             profile_panels,
-            panels: Vec::new(),
             snapshot,
             light_theme_id,
             dark_theme_id,
@@ -175,31 +172,11 @@ impl Default for OrbitSyncState {
 }
 
 impl OrbitSyncState {
-    /// Returns the merged Orbit panel descriptors for this desktop client.
-    ///
-    /// Synced Conn profile panels (`profile_panels`) take precedence over gateway-level
-    /// `/api/v1/conn/panels` entries of the same `id`, and mobile-only panels are filtered out.
-    #[must_use]
-    pub(crate) fn effective_orbit_panels(&self) -> Vec<OrbitPanelDescriptor> {
-        let mut seen = self.disabled_profile_panel_ids();
-        let mut merged = Vec::new();
-        for panel in self.profile_panels.iter().chain(self.panels.iter()) {
-            if !panel.supports_platform(OrbitPanelPlatform::Desktop) {
-                continue;
-            }
-            if seen.insert(panel.id.clone()) {
-                merged.push(panel.clone());
-            }
-        }
-        merged
-    }
-    fn disabled_profile_panel_ids(&self) -> HashSet<String> {
+    pub(crate) fn profile_panel_section(&self) -> Option<ProfilePanelsSection> {
         self.snapshot
             .panels_base
             .as_ref()
             .and_then(|raw| parse_profile_panels(&Value::Object(raw.clone())))
-            .map(|section| section.disabled_ids())
-            .unwrap_or_default()
     }
 
     /// Builds the summary passed into Settings → Connections.
@@ -375,6 +352,15 @@ impl OrbitSyncState {
         let mut effects = OrbitAdoptEffects::default();
         let same_profile = self.snapshot.profile_id == Some(profile.id);
 
+        if !same_profile {
+            self.snapshot.profile_version = 0;
+            effects.panels_changed =
+                self.snapshot.panels_base.take().is_some() || !self.profile_panels.is_empty();
+            self.profile_panels.clear();
+            self.snapshot.panels.clear();
+            self.snapshot.panels_meta = None;
+            self.snapshot.panels_version = 0;
+        }
         if let Some(settings) = result.settings {
             if self.snapshot.prefs.sync_workspaces {
                 self.workspaces = settings.workspaces.clone();
@@ -433,7 +419,7 @@ impl OrbitSyncState {
                 }
             }
 
-            effects.panels_changed = self.adopt_profile_panels(&settings).unwrap_or(false);
+            effects.panels_changed |= self.adopt_profile_panels(&settings).unwrap_or(false);
             self.snapshot.profile_version = if same_profile {
                 self.snapshot.profile_version.max(settings.version)
             } else {
@@ -483,12 +469,7 @@ impl OrbitSyncState {
             .as_ref()
             .map(|s| s.orbit_descriptors())
             .unwrap_or_default();
-        let disabled = section
-            .as_ref()
-            .map(|s| s.disabled_ids())
-            .unwrap_or_default();
-        let changed =
-            self.profile_panels != panels || self.disabled_profile_panel_ids() != disabled;
+        let changed = self.profile_panels != panels || self.snapshot.panels_base != raw;
         self.snapshot.panels_version = version;
         self.snapshot.panels_meta = meta;
         self.snapshot.panels_base = raw;
@@ -971,15 +952,6 @@ pub(crate) async fn wake_orbit_instance(instance_id: i64) -> Result<Option<i64>,
     client.wake_instance(instance_id).await
 }
 
-/// Fetches dynamic Orbit-hosted web panel descriptors (`GET /api/v1/conn/panels`).
-///
-/// Older Orbit Gateways returning `404`/`501` yield `Ok(Vec::new())`.
-pub(crate) async fn fetch_orbit_panels() -> Result<Vec<OrbitPanelDescriptor>, ProfileError> {
-    let client =
-        OrbitPanelsClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.list_panels().await
-}
-
 /// Persists a panel's active `previewUrl` route override (or clears it with `None`) in the bound
 /// Orbit profile's `panels` section via `PATCH /api/v1/conn/profiles/{id}/settings`.
 pub(crate) async fn push_panel_preview_url(
@@ -1004,10 +976,10 @@ pub(crate) async fn fetch_orbit_project_instances(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {
+    pub(crate) fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {
         let profile = OrbitProfile {
             id: profile_id,
             name: "Profile".into(),
@@ -1082,58 +1054,25 @@ mod tests {
     }
 
     #[test]
-    fn disabled_profile_panels_suppress_discovery_even_after_snapshot_reload() {
+    fn builtin_only_profile_changes_refresh_the_catalog() {
         let mut state = OrbitSyncState::default();
-        let items = json!([{"id":"radar","driver":"orbit","url":"https://radar.test"}]);
-        state.apply_fetch(panel_fetch(7, 1, items.clone()), Appearance::Dark, false);
-        state.panels = state.profile_panels.clone();
-        let mut other = state.panels[0].clone();
-        other.id = "other".into();
-        state.panels.push(other);
-        let mut disabled = items;
-        disabled[0]["enabled"] = json!(false);
-        assert!(
-            state
-                .apply_fetch(panel_fetch(7, 2, disabled), Appearance::Dark, false)
-                .panels_changed
-        );
-        assert_eq!(
-            state
-                .effective_orbit_panels()
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            ["other"]
-        );
-
-        let mut restored = OrbitSyncState {
-            snapshot: serde_json::from_str(&serde_json::to_string(&state.snapshot).unwrap())
-                .unwrap(),
-            panels: state.panels.clone(),
-            ..OrbitSyncState::default()
-        };
-        assert_eq!(
-            restored.effective_orbit_panels(),
-            state.effective_orbit_panels()
-        );
-        // Removing the disabled row must refresh discovery, even though neither
-        // profile projection contains a usable web descriptor.
-        assert!(
-            restored
-                .apply_fetch(panel_fetch(7, 3, json!([])), Appearance::Dark, false)
-                .panels_changed
-        );
-        assert_eq!(restored.effective_orbit_panels(), state.panels);
-
-        let mut unbound = panel_fetch(7, 3, json!([]));
-        unbound.node.profile = None;
-        unbound.settings = None;
-        assert!(
-            state
-                .apply_fetch(unbound, Appearance::Dark, false)
-                .panels_changed
-        );
-        assert_eq!(state.effective_orbit_panels(), state.panels);
+        for (version, enabled) in [(7, false), (8, true)] {
+            let items = json!([{"id":"api-addon","driver":"builtin","enabled":enabled}]);
+            assert!(
+                state
+                    .apply_fetch(panel_fetch(1, version, items), Appearance::Dark, false)
+                    .panels_changed
+            );
+            assert!(state.profile_panels.is_empty());
+            assert_eq!(
+                state
+                    .profile_panel_section()
+                    .unwrap()
+                    .disabled_ids()
+                    .contains("api-addon"),
+                !enabled
+            );
+        }
     }
 
     #[test]

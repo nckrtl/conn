@@ -5,7 +5,7 @@ use super::{
     MAX_CONFLICT_ATTEMPTS, MAX_PROFILE_PANELS, OrbitProfileClient, OrbitProfileSettings,
     PANELS_SECTION, ProfileError, ProfileResult, SectionPatch, gateway_value, invalid,
 };
-use crate::panels::{OrbitPanelDescriptor, decode_panel, panel_to_wire};
+use crate::panels::{OrbitPanelDescriptor, decode_panel, is_valid_panel_url, panel_to_wire};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -37,15 +37,46 @@ pub struct ProfilePanelsSection {
 pub enum PanelDriver {
     Builtin,
     Orbit {
-        url: String,
+        url: Option<String>,
         #[serde(alias = "preview_url")]
         preview_url: Option<String>,
+        dev: Option<Value>,
         #[serde(alias = "orbit_project")]
         orbit_project: Option<String>,
         /// Tool descriptors can contain arbitrary schemas and extension properties.
         #[serde(default)]
         tools: Vec<Value>,
     },
+}
+
+impl PanelDriver {
+    /// Keep a declared default as the configured origin. Without one, use the first
+    /// route the desktop can load as the descriptor's configured URL.
+    fn configured_url(&self) -> Option<&str> {
+        let Self::Orbit {
+            url,
+            preview_url,
+            dev,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        url.as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                let dev_url = dev
+                    .as_ref()
+                    .and_then(|dev| dev.get("url"))
+                    .and_then(Value::as_str);
+                [preview_url.as_deref(), dev_url]
+                    .into_iter()
+                    .flatten()
+                    .map(str::trim)
+                    .find(|url| is_valid_panel_url(url))
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -77,7 +108,7 @@ pub enum ProfilePanelRow<'a> {
 
 fn decode_item(raw: &RawValue) -> ProfilePanelRow<'_> {
     if let Ok(item) = serde_json::from_str::<PanelItem>(raw.get())
-        && !matches!(&item.driver, PanelDriver::Orbit { url, .. } if url.trim().is_empty())
+        && (matches!(item.driver, PanelDriver::Builtin) || item.driver.configured_url().is_some())
         && (1..=64).contains(&item.id.len())
         && item
             .id
@@ -229,7 +260,7 @@ impl ProfilePanelsSection {
                 {
                     return None;
                 }
-                orbit_descriptor(raw, &item.id)
+                orbit_descriptor(raw, &item)
             })
             .collect()
     }
@@ -260,29 +291,40 @@ impl ProfilePanelsSection {
             return Ok(PanelUpdate::MissingItem);
         };
         let row = &mut self.rows[index];
-        let ProfilePanelRow::Known(item) = decode_item(row) else {
+        let ProfilePanelRow::Known(mut item) = decode_item(row) else {
             return Err(invalid("panels item driver"));
         };
         let (key, mut value) = edit.field(&item.driver)?;
         if key == "previewUrl"
-            && let PanelDriver::Orbit { url, .. } = item.driver
+            && let PanelDriver::Orbit { url: Some(url), .. } = &item.driver
             && value.as_ref().and_then(Value::as_str) == Some(url.trim())
         {
             value = None;
+        }
+        // A preview-only panel is already at its only route when asked to reset.
+        if key == "previewUrl"
+            && value.is_none()
+            && let PanelDriver::Orbit { preview_url, .. } = &mut item.driver
+        {
+            *preview_url = None;
+            if item.driver.configured_url().is_none() {
+                return Ok(PanelUpdate::Unchanged);
+            }
         }
         replace_field(row, key, value)?;
         Ok(PanelUpdate::Patch)
     }
 }
 
-fn orbit_descriptor(raw: &RawValue, id: &str) -> Option<OrbitPanelDescriptor> {
+fn orbit_descriptor(raw: &RawValue, item: &PanelItem) -> Option<OrbitPanelDescriptor> {
     let mut row: Map<String, Value> = serde_json::from_str(raw.get()).ok()?;
+    row.insert("url".into(), item.driver.configured_url()?.into());
     if row
         .get("name")
         .and_then(Value::as_str)
         .is_none_or(|name| name.trim().is_empty())
     {
-        row.insert("name".into(), id.into());
+        row.insert("name".into(), item.id.clone().into());
     }
     decode_panel(&Value::Object(row))
 }
@@ -360,16 +402,10 @@ impl OrbitProfileClient {
                 let rows = &mut section.rows;
                 if let Some(index) = index {
                     let row = &mut rows[index];
-                    if !matches!(
-                        decode_item(row),
-                        ProfilePanelRow::Known(PanelItem {
-                            driver: PanelDriver::Orbit { .. },
-                            ..
-                        })
-                    ) {
+                    let ProfilePanelRow::Known(item) = decode_item(row) else {
                         return Err(invalid("panels item driver"));
-                    }
-                    let prior = orbit_descriptor(row, panel.id.trim())
+                    };
+                    let prior = orbit_descriptor(row, &item)
                         .ok_or_else(|| invalid("panels item driver"))?;
                     // Only replace descriptor fields whose projected value actually changed.
                     let before = panel_to_wire(&prior);

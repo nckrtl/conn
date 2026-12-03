@@ -54,6 +54,41 @@ fn one_edit_preserves_the_rest_of_the_wire_document_byte_for_byte() {
 }
 
 #[test]
+fn preview_only_and_dev_only_panels_survive_a_profile_round_trip() {
+    let wire = json!({"schema":2,"items":[
+        {"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit"},
+        {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173","command":"bun dev"}},
+        {"id":"empty","driver":"orbit"}
+    ]});
+    let section = parse_profile_panels(&wire).unwrap();
+    let encoded = profile_panels_to_wire(&section).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(encoded.get()).unwrap(), wire);
+    let mut decoded = ProfilePanelsSection::from_json(encoded.get()).unwrap();
+    let descriptors = decoded.orbit_descriptors();
+    assert_eq!(
+        descriptors
+            .iter()
+            .map(|d| (d.id.as_str(), d.effective_url()))
+            .collect::<Vec<_>>(),
+        [
+            ("preview", "https://preview.orbit"),
+            ("dev", "http://localhost:5173")
+        ]
+    );
+    assert!(matches!(
+        decoded.items().nth(2),
+        Some(ProfilePanelRow::Unknown(_))
+    ));
+    decoded
+        .edit("preview", &ProfilePanelEdit::PreviewUrl(None))
+        .unwrap();
+    assert_eq!(
+        profile_panels_to_wire(&decoded).unwrap().get(),
+        encoded.get()
+    );
+}
+
+#[test]
 fn invalid_rows_survive_and_limits_do_not_truncate() {
     let rows = json!([{"id":"legacy","url":"https://default.test"},{"id":"Bad","driver":"builtin"},
         {"id":"no-url","driver":"orbit"},{"driver":"builtin"},{"id":"w","driver":"builtin","order":0.5}]);

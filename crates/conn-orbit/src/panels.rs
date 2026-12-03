@@ -4,13 +4,58 @@
 //! hardcoding URLs or tool schemas in `ConnApp`. Older Orbit Gateways that do not expose
 //! `/api/v1/conn/panels` (`404` / `501`) degrade silently to an empty list.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Host;
 
 use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
 use super::profile::{ProfileError, ProfileResult};
+
+fn is_loopback_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+/// True when `raw` is a loopback `http://` or `https://` URL (`127.0.0.1`, `localhost`, or
+/// `[::1]`) with no embedded credentials.
+#[must_use]
+pub fn is_loopback_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    is_loopback_host(parsed.host())
+}
+
+/// Validates a profile panel route.
+#[must_use]
+pub fn is_valid_panel_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_host(parsed.host()),
+        _ => false,
+    }
+}
 
 /// Target client platform for an Orbit-synced web panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

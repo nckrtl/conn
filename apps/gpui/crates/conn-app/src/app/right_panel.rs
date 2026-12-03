@@ -462,25 +462,20 @@ impl ConnApp {
             }
         };
 
-        let default_url = addon.default_url();
-        let effective_preview =
-            normalized.filter(|candidate| default_url.as_deref() != Some(candidate.as_str()));
-
         self.panel_route_menu_open = false;
         if addon.synced {
             let Some(profile_id) = self.orbit.active_profile_id() else {
                 return gpui_kit::Task::ready(Err("No Orbit profile is bound.".to_owned()));
             };
-            return self.push_orbit_panel_preview_url(
-                profile_id,
-                id.to_owned(),
-                effective_preview,
-                cx,
-            );
+            return self.push_orbit_panel_preview_url(profile_id, id.to_owned(), normalized, cx);
         }
         if addon.bundled {
             return gpui_kit::Task::ready(Err("Bundled panels use their packaged entry.".into()));
         }
+        let default_url = addon.default_url();
+        let effective_preview =
+            normalized.filter(|candidate| default_url.as_deref() != Some(candidate.as_str()));
+
         if effective_preview
             .as_deref()
             .is_some_and(|url| !crate::panels::addons::is_loopback_url(url))

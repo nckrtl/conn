@@ -2551,6 +2551,13 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
                     ]
                 },
                 {
+                    "id": "preview-only", "driver": "orbit", "previewUrl": "https://preview.orbit"
+                },
+                {
+                    "id": "dev-only", "driver": "orbit", "dev": {"url": "http://localhost:5173"}
+                },
+                {"id": "no-route", "driver": "orbit"},
+                {
                     "id": "phone-only",
                     "name": "Phone Only",
                     "icon": "phone",
@@ -2614,6 +2621,10 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
             !offered.contains(&conn_state::RightPanelTab::Addon("phone-only".to_owned())),
             "mobile-only profile panel must not appear on desktop: {offered:?}"
         );
+        for id in ["preview-only", "dev-only"] {
+            assert!(offered.contains(&conn_state::RightPanelTab::Addon(id.to_owned())));
+        }
+        assert!(!offered.contains(&conn_state::RightPanelTab::Addon("no-route".to_owned())));
         let addons = app_ref.right_panel_for_test().read(cx).addons_arc();
         let billing = addons
             .iter()

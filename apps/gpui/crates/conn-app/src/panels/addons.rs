@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url};
 use conn_desktop::orbit::profile::{PanelDriver, ProfilePanelRow, ProfilePanelsSection};
 use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};
@@ -228,38 +228,12 @@ pub(crate) fn is_valid_addon_id(id: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn is_loopback_host(host: Option<Host<&str>>) -> bool {
-    match host {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
-        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
-        None => false,
-    }
-}
-
 fn has_domain_suffix(host: Option<Host<&str>>, suffix: &str) -> bool {
     let Some(Host::Domain(domain)) = host else {
         return false;
     };
     let lower = domain.trim_end_matches('.').to_ascii_lowercase();
     lower.len() > suffix.len() && lower.ends_with(suffix) && !lower.starts_with('.')
-}
-
-/// True when `raw` is a loopback `http://` or `https://` URL (`127.0.0.1`, `localhost`, or
-/// `[::1]`) with no embedded credentials.
-#[must_use]
-pub(crate) fn is_loopback_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return false;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    is_loopback_host(parsed.host())
 }
 
 /// True when `raw` is an Orbit-hosted HTTPS panel URL (`https://*.orbit` or `https://*.test`)
@@ -283,23 +257,6 @@ pub(crate) fn is_orbit_hosted_panel_url(raw: &str) -> bool {
 pub(crate) fn origin_of_url(raw: &str) -> Option<String> {
     let origin = url::Url::parse(raw.trim()).ok()?.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
-}
-
-/// Validates a profile panel route.
-#[must_use]
-pub(crate) fn is_valid_panel_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    match parsed.scheme() {
-        "https" => parsed.host().is_some(),
-        "http" => is_loopback_host(parsed.host()),
-        _ => false,
-    }
 }
 
 /// Maps a friendly manifest icon name to a Conn embedded superheroicon or brand asset path.
@@ -1960,6 +1917,44 @@ mod tests {
                 &addon_from_orbit_panel(&row).unwrap(),
             );
             assert!(!config.needs_bridge());
+        }
+    }
+
+    #[test]
+    fn url_less_profile_panels_use_the_resolved_origin_in_the_menu_and_bridge() {
+        use serde_json::json;
+        let temp = TempDir::new().unwrap();
+        let _bundled = set_test_bundled_panels_dir(None);
+        let _user = set_test_panels_dir(temp.path().to_owned());
+        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":[
+            {"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit","capabilities":[gateway]},
+            {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
+            {"id":"both","driver":"orbit","previewUrl":"https://public.example","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
+            {"id":"fallback","driver":"orbit","previewUrl":"http://public.example","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
+            {"id":"insecure","driver":"orbit","dev":{"url":"http://public.example"}},
+            {"id":"empty","driver":"orbit"}
+        ]})).unwrap();
+        let addons = load_profile_addons(Some(&section), &section.orbit_descriptors());
+        assert_eq!(addons.len(), 4);
+        for (id, url, grant) in [
+            ("preview", "https://preview.orbit", true),
+            ("dev", "http://localhost:5173", true),
+            ("both", "https://public.example", false),
+            ("fallback", "http://localhost:5173", true),
+        ] {
+            let addon = find_addon(id, &addons).unwrap();
+            assert_eq!(addon.default_url().as_deref(), Some(url));
+            let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
+            assert_eq!(config.external_url.as_deref(), Some(url));
+            assert_eq!(bridge_caps(&config).contains(gateway), grant);
+            assert_eq!(
+                config
+                    .bridge_config()
+                    .allowed_origins
+                    .contains(&origin_of_url(url).unwrap()),
+                grant
+            );
         }
     }
 

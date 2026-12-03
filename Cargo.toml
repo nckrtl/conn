@@ -88,3 +88,13 @@ large_enum_variant = "allow"
 # Dependencies keep line tables only: backtraces and debugger file:line still work, and
 # `target` stays far smaller. Workspace crates keep full debuginfo.
 debug = "line-tables-only"
+
+# The helper binaries inside Nick's daily `/Applications/Conn.app` (`conn-browser-panel`,
+# `conn-database-helper`), built by `apps/gpui/scripts/dev-daily.sh`. The same settings as the
+# profile of this name in `apps/gpui/Cargo.toml`, which builds the app itself.
+[profile.dev-daily]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = false
+overflow-checks = true

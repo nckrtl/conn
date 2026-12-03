@@ -3,6 +3,7 @@ import { Icon } from "../components/Icon";
 import { InsightStrip } from "../components/InsightStrip";
 import { useState } from "react";
 import { ProjectListRow } from "../components/ProjectListRow";
+import { StatusBadge, badgeLabel } from "../components/StatusDot";
 
 import { TASKS, TASK_LANES, type TaskLane, type TaskCardData } from "../data/fixtures";
 
@@ -17,10 +18,21 @@ function TaskCard(props: { task: TaskCardData; light: boolean; onOpen: () => voi
       light={props.light}
       status={task.dot}
       title={task.title}
+      // Same badges as threads.
+      statusBadge={<StatusBadge state={task.dot} label={badgeLabel[task.dot]} />}
+      // The line diff sits at the end of the title line.
+      {...(task.diff && {
+        titleTrailing: (
+          <span className="m-task-diff m-tnum">
+            <span data-kind="add">+{task.diff.added}</span>{" "}
+            <span data-kind="del">−{task.diff.removed}</span>
+          </span>
+        ),
+      })}
       onOpen={props.onOpen}
     >
-      {task.project.toLowerCase()} · <span className="m-tnum">#{task.id}</span> ·{" "}
-      {task.subtasks && task.subtasks + " ·"} <span className="m-tnum">{task.time}</span> ·{" "}
+      {task.project.toLowerCase()} · <span className="m-tnum">#{task.id}</span>
+      {task.subtasks && " · " + task.subtasks} · <span className="m-tnum">{task.time}</span> ·{" "}
       {task.node}
       {task.pr ? (
         <>

@@ -1023,20 +1023,19 @@ impl ThreadState {
             .or_else(|| parse_iso8601_epoch_ms(&run.requested_at))
     }
 
+    /// Subagent records that still belong to the thread after any run rollbacks.
+    pub fn current_subagents(&self) -> impl Iterator<Item = &SubagentRecord> {
+        self.subagents.values().filter(|record| {
+            record.run_id.as_deref().and_then(|id| self.run_status(id))
+                != Some(RunStatus::RolledBack)
+        })
+    }
+
     /// The agents of the latest turn, plus any still live from an earlier one and every workflow
     /// (Conn's `deriveThreadTurnSubagents`). `None` when the thread has none.
     #[must_use]
     pub fn turn_agents(&self) -> Option<TurnAgents<'_>> {
-        let rolled_back = |run_id: &str| {
-            self.runs
-                .get(run_id)
-                .is_some_and(|run| run.status == RunStatus::RolledBack)
-        };
-        let mut eligible: Vec<&SubagentRecord> = self
-            .subagents
-            .values()
-            .filter(|agent| agent.run_id.as_deref().is_none_or(|run| !rolled_back(run)))
-            .collect();
+        let mut eligible: Vec<_> = self.current_subagents().collect();
         eligible.sort_by(|a, b| {
             a.order_key()
                 .cmp(&b.order_key())

@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
+import { Icon } from "./Icon";
 import "./StatusDot.css";
 
-export type DotState = "working" | "waiting" | "done" | "failed" | "limited" | "merged";
+export type DotState = "working" | "waiting" | "question" | "done" | "failed" | "limited" | "merged";
 
 /** A 6pt dot with a 2pt ring in the surface colour behind it (apps/mobile StatusBadgeDot). */
 export function StatusDot(props: {
@@ -43,3 +44,35 @@ export function WithStatusDot(props: {
     </span>
   );
 }
+
+export type BadgeState = "working" | "waiting" | "question" | "done" | "failed";
+
+/** The corner badge threads, subagents and tasks share: a spinner while working, a clock while
+ *  waiting (grey), a question circle while waiting on your answer (amber is reserved for
+ *  questions) and an exclamation circle when failed. Done shows nothing. */
+export function StatusBadge({ state, label }: { state: BadgeState; label: string }) {
+  // Done needs no mark: a finished row shows no badge at all.
+  if (state === "done") return null;
+  return (
+    <span
+      className="m-subagent-badge"
+      data-state={state}
+      role="img"
+      aria-label={label}
+      // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover exposes the icon-only status
+      title={label}
+    >
+      {state === "waiting" && <Icon name="clock" size={12} />}
+      {state === "question" && <Icon name="help" size={12} />}
+      {state === "failed" && <Icon name="error-circle" size={12} />}
+    </span>
+  );
+}
+
+export const badgeLabel: Record<BadgeState, string> = {
+  working: "Working",
+  waiting: "Waiting",
+  question: "Waiting on your answer",
+  done: "Done",
+  failed: "Failed",
+};

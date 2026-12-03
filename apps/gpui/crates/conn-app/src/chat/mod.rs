@@ -67,7 +67,7 @@ mod selection_menu_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod selection_shots;
 mod sent_images;
-mod spinner;
+pub(crate) mod spinner;
 #[cfg(all(test, target_os = "macos"))]
 mod steer_thinking_tests;
 #[cfg(test)]

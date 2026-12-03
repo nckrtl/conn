@@ -58,6 +58,7 @@ const SIDEBAR_TOGGLE_RADIUS_PX: f32 = 8.0;
 pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) shell: &'a ShellState,
     pub(crate) layout: &'a LayoutState,
+    pub(crate) timeline: Option<&'a conn_state::ThreadState>,
     pub(crate) draft_project_id: Option<&'a str>,
     /// Whether the Thread Details card is open (`SquareMenu` pressed).
     pub(crate) details_open: bool,
@@ -89,17 +90,17 @@ pub(crate) fn render_chat_header(
     let separator_color = hsla_alpha(tokens.muted_foreground, 0.55);
     let sidebar_hover_bg = hsla(tokens.sidebar_row_hover);
 
-    let active_thread = layout
-        .selected_thread_id
-        .as_deref()
-        .and_then(|id| shell.find_thread(id));
-    let active_project = active_thread.and_then(|t| shell.project_for_thread(&t.id, &t.project_id));
+    let active_thread = layout.selected_thread_id.as_deref().and_then(|id| {
+        conn_state::thread_details::ThreadRecord::resolve(shell, props.timeline, id)
+    });
+    let active_project =
+        active_thread.and_then(|t| shell.project_for_thread(t.id(), t.project_id()));
 
     let thread_title = if draft_project_id.is_some() {
         "New thread"
     } else {
         active_thread
-            .map(|t| t.title.as_str())
+            .map(conn_state::thread_details::ThreadRecord::title)
             .unwrap_or("New thread")
     };
 
@@ -192,6 +193,49 @@ pub(crate) fn render_chat_header(
     }
 
     let server_thread = draft_project_id.is_none() && active_thread.is_some();
+    let parent = active_thread.filter(|_| server_thread).and_then(|thread| {
+        let loaded = shell
+            .agent_parent_id(thread)
+            .and_then(|id| shell.find_thread(id));
+        if let Some(from) = thread.delegating_parent() {
+            Some((
+                loaded.map_or(from.title.as_str(), |p| p.title.as_str()),
+                from.thread_id.clone(),
+                Some(from.environment_id.clone()),
+            ))
+        } else {
+            loaded.map(|p| (p.title.as_str(), p.id.clone(), None))
+        }
+    });
+    if let Some((title, id, environment)) = parent {
+        breadcrumb = breadcrumb
+            .child(
+                div()
+                    .id("parent-thread-crumb")
+                    .test_support()
+                    .a11y_button(
+                        "header.parent-thread",
+                        format!("Open parent thread: {title}"),
+                    )
+                    .flex_shrink(100.0)
+                    .min_w(px(48.0))
+                    .truncate()
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(environment) = &environment {
+                            app.open_remote_child(environment, &id, cx);
+                        } else {
+                            app.select_thread(id.clone(), cx);
+                        }
+                    }))
+                    .conn_tooltip(title.to_owned(), tokens)
+                    .child(title.to_owned()),
+            )
+            .child(div().flex_none().text_color(separator_color).child("/"));
+    }
     if let Some(rename_input) = props.header_rename.filter(|_| server_thread) {
         // Inline header rename: `ring-1 ring-inset ring-ring/50`, commits on Enter and blur.
         breadcrumb = breadcrumb.child(
@@ -217,13 +261,15 @@ pub(crate) fn render_chat_header(
                         .text_size(px(BREADCRUMB_FONT_SIZE_PX)),
                 ),
         );
-    } else if let Some(thread) = active_thread.filter(|_| server_thread) {
+    } else if let Some(thread) = active_thread.filter(|t| {
+        server_thread && matches!(t, conn_state::thread_details::ThreadRecord::Listed(_))
+    }) {
         // Thread title button: hover chevron, click opens the Thread Actions menu after the
         // `500ms` double-click window, double-click renames.
-        let menu_id = thread.id.clone();
-        let rename_id = thread.id.clone();
-        let rename_title = thread.title.clone();
-        let chevron_id = thread.id.clone();
+        let menu_id = thread.id().to_owned();
+        let rename_id = thread.id().to_owned();
+        let rename_title = thread.title().to_owned();
+        let chevron_id = thread.id().to_owned();
         breadcrumb = breadcrumb.child(
             div()
                 .id("header-thread-title")
@@ -364,7 +410,7 @@ pub(crate) fn render_chat_header(
 
     let menu_thread = active_thread
         .filter(|_| draft_project_id.is_none())
-        .map(|t| t.id.clone());
+        .map(|t| t.id().to_owned());
     div()
         .id("chat-header-bar")
         .a11y(gpui_kit::Role::Toolbar, "header.bar", "Thread header")

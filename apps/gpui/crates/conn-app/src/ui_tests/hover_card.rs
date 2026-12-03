@@ -13,7 +13,7 @@ use super::{
 };
 
 #[gpui_kit::test]
-fn sidebar_status_dot_renders_10px_cutout_around_6px_dot(cx: &mut TestAppContext) {
+fn sidebar_badges_have_a_10px_glyph_and_a_surface_ring(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -25,23 +25,23 @@ fn sidebar_status_dot_renders_10px_cutout_around_6px_dot(cx: &mut TestAppContext
 
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        for thread_id in ["thread-working-bg", "thread-waiting", "thread-failed"] {
+        for (thread_id, label) in [("thread-working-bg","Working: Unselected background working thread"), ("thread-waiting","Waiting: Thread awaiting approval"), ("thread-failed","Failed: Failed thread card")] {
             let favicon = window
-                .find_by_label(&format!("Thread favicon: {thread_id}"))
+                .find_by_label(&format!("Thread mark: {thread_id}"))
                 .bounds();
             let cutout = window
-                .find_by_label(&format!("Status cutout: {thread_id}"))
+                .find_by_label(label)
                 .bounds();
             let width = f32::from(cutout.size.width);
             let height = f32::from(cutout.size.height);
             assert!(
-                (width - 10.0).abs() <= 0.5 && (height - 10.0).abs() <= 0.5,
-                "{thread_id} status cutout must be 10x10 (6px dot + 2px ring on each side), got {width:.1}x{height:.1}"
+                (width - 13.0).abs() <= 0.5 && (height - 13.0).abs() <= 0.5,
+                "{thread_id} status cutout must be 13x13 (10px icon + 1.5px ring on each side), got {width:.1}x{height:.1}"
             );
             let center_x = f32::from(cutout.center().x);
             let center_y = f32::from(cutout.center().y);
-            let expected_x = f32::from(favicon.right());
-            let expected_y = f32::from(favicon.top());
+            let expected_x = f32::from(favicon.right()) - 1.0;
+            let expected_y = f32::from(favicon.top()) + 1.0;
             assert!(
                 (center_x - expected_x).abs() <= 0.75 && (center_y - expected_y).abs() <= 0.75,
                 "{thread_id} cutout center must sit on the icon corner (half-width/half-height) = ({expected_x:.1}, {expected_y:.1}), got ({center_x:.1}, {center_y:.1})"

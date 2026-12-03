@@ -41,3 +41,53 @@
 .m-dot-core[data-state="merged"] {
   background: var(--color-adaptive-violet-600-400);
 }
+
+/* 12pt badge on the icon's top-right corner; its 2pt ring takes the row's surface. */
+.m-subagent-badge {
+  --ring: transparent;
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 12px;
+  height: 12px;
+  box-sizing: content-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background:
+    linear-gradient(var(--ring), var(--ring)) border-box,
+    var(--color-screen) border-box;
+}
+.m-row:active .m-subagent-badge,
+.m-subagent:active .m-subagent-badge {
+  --ring: var(--m-hl6);
+}
+.m-subagent-badge[data-state="failed"] {
+  color: var(--color-danger-foreground);
+}
+.m-subagent-badge[data-state="waiting"] {
+  color: var(--color-foreground-muted);
+}
+/* Amber is reserved for questions. */
+.m-subagent-badge[data-state="question"] {
+  color: var(--color-adaptive-amber-700-400);
+}
+.m-subagent-badge[data-state="working"]::before {
+  content: "";
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--color-adaptive-sky-600-400) 30%, transparent);
+  border-top-color: var(--color-adaptive-sky-600-400);
+  animation: ios-status-spin 0.9s linear infinite;
+}
+.m-favicon-dot:has(.m-subagent-badge) {
+  top: -6px;
+  right: -6px;
+}
+.m-favicon-dot .m-subagent-badge {
+  position: static;
+}

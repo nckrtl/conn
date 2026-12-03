@@ -423,11 +423,18 @@ impl ConnApp {
         }
     }
 
-    /// Whether `event` can change what the window shows. Items of the engine's kept thread
-    /// streams cannot, and there are hundreds of those streams.
+    /// Only the open chat, its approvals, and subagent changes in a loaded projection
+    /// can affect the window. Ordinary background thread events do not need a redraw.
     pub(super) fn event_shows(&self, event: &ClientEvent) -> bool {
         match event {
-            ClientEvent::Thread { thread_id, .. } => self.thread_on_screen(thread_id),
+            ClientEvent::Thread {
+                thread_id, item, ..
+            } => {
+                self.thread_on_screen(thread_id)
+                    || (self.layout.sidebar_open
+                        && conn_state::touches_subagents(item)
+                        && self.thread(thread_id).is_some())
+            }
             _ => true,
         }
     }

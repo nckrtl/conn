@@ -12,7 +12,33 @@ export interface Thread {
   provider?: "claude" | "openai";
   mark?: string | undefined;
   group?: string;
+  subagents?: Subagent[] | undefined;
+  /** The thread asks you a question; its badge is the amber question circle. */
+  question?: boolean;
+  /** Set on a subagent thread: the thread that started it. */
+  parentId?: string;
 }
+
+// Direct children only: the list never shows a subagent's own subagents.
+export interface Subagent {
+  id: string;
+  title: string;
+  provider: "claude" | "openai" | "antigravity";
+  status: "working" | "waiting" | "idle";
+}
+
+const subagentsByThread: Record<string, Subagent[]> = {
+  "server-cache": [
+    { id: "server-cache-schema", title: "Write the cache schema migration", provider: "openai", status: "working" },
+    { id: "server-cache-review", title: "Review cache invalidation", provider: "claude", status: "waiting" },
+    { id: "server-cache-bench", title: "Benchmark cold start", provider: "antigravity", status: "idle" },
+  ],
+  "ios-cache": [{ id: "ios-cache-sync", title: "Foreground sync on resume", provider: "openai", status: "working" }],
+  node: [
+    { id: "node-hostname", title: "Run hostname on mini", provider: "claude", status: "working" },
+    { id: "node-report", title: "Report the result back", provider: "claude", status: "waiting" },
+  ],
+};
 
 export const threads: Thread[] = [
   {
@@ -221,6 +247,8 @@ const capturedThreads: Thread[] = referenceSidebar.map(
         ? "idea"
         : undefined,
     group: id === "agent-smoke" ? "General" : project,
+    subagents: subagentsByThread[id],
+    ...(id === "zed" ? { question: true } : {}),
   }),
 );
 export const delegationThread = threads.find((t) => t.id === "delegation-smoke")!;
@@ -283,6 +311,20 @@ export const comparisonThreads = [
   },
 ];
 export const defaultThread = threads[3]!;
+// Each subagent opens as its own thread, so the sidebar can mark which one is open.
+export const subagentThreads: Thread[] = comparisonThreads.flatMap((parent) =>
+  (parent.subagents ?? []).map((a) => ({
+    id: a.id,
+    parentId: parent.id,
+    title: a.title,
+    project: parent.project,
+    branch: parent.branch,
+    age: parent.age,
+    provider: a.provider === "claude" ? "claude" : "openai",
+    prompt: a.title + ".",
+    reply: a.status === "waiting" ? "Waiting on another subagent." : "Working on it.",
+  })),
+);
 export const tasks = [
   {
     id: 482,

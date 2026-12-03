@@ -1008,8 +1008,7 @@ impl ConnApp {
             .update(cx, |chat, cx| chat.attach_paths(paths, window, cx));
     }
 
-    /// Ticks the sidebar each second while a visible row shows a live elapsed label, else each
-    /// minute for relative ages (`useNowSecond` / `useNowMinute`).
+    /// Updates open thread details each second and relative ages each minute.
     fn start_sidebar_clock(&mut self, cx: &mut Context<'_, Self>) {
         let task = cx.spawn(async move |this, cx| {
             let mut last_minute = 0_i64;
@@ -1019,17 +1018,6 @@ impl ConnApp {
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     let now = crate::sidebar::thread_list::current_unix_secs();
-                    let live = app.layout.sidebar_open
-                        && app.shell.top_level_active_threads().any(|t| {
-                            crate::sidebar::thread_list::resolve_row_status(t).is_some_and(|s| {
-                                matches!(
-                                    s,
-                                    crate::sidebar::thread_list::RowStatus::Working
-                                        | crate::sidebar::thread_list::RowStatus::Goal
-                                        | crate::sidebar::thread_list::RowStatus::Waiting
-                                )
-                            })
-                        });
                     if app.drafts_path.is_some() {
                         // The open draft's text changes without telling the app.
                         app.settle_drafts(cx);
@@ -1039,10 +1027,6 @@ impl ConnApp {
                     if app.thread_details.open || new_minute {
                         last_minute = minute;
                         cx.notify();
-                    } else if live {
-                        // Only the sidebar's elapsed labels moved: the header, the chat and the
-                        // panels keep their frame.
-                        app.regions.sidebar.update(cx, |_, cx| cx.notify());
                     }
                 });
                 if alive.is_err() {

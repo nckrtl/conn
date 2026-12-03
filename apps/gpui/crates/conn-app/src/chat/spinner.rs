@@ -311,7 +311,7 @@ impl RenderOnce for TurningArc {
     }
 }
 
-fn paint_arc(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+pub(crate) fn paint_arc(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     static START: OnceLock<Instant> = OnceLock::new();
     let turned = (START.get_or_init(Instant::now).elapsed().as_secs_f32() / TURN_SECONDS).fract();
 
@@ -369,7 +369,7 @@ fn next_frame_delay(since_epoch: Duration) -> Duration {
 
 /// Notifies the view being painted at the next point of the animation frame grid, once however
 /// many spinners and shimmers it paints.
-fn schedule_next_frame(window: &mut Window, cx: &mut App) {
+pub(crate) fn schedule_next_frame(window: &mut Window, cx: &mut App) {
     let view_id = window.current_view();
     let already_ticking = TICKING.with(|set| !set.borrow_mut().insert(view_id));
     if already_ticking {

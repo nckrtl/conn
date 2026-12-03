@@ -912,6 +912,28 @@ impl ShellState {
         thread.lineage.parent_thread_id.is_some()
     }
 
+    /// The immediate parent of a sidebar agent, including delegates on linked environments.
+    /// Side chats and independently listed forks do not belong in the parent's agent rows.
+    #[must_use]
+    pub fn agent_parent_id<'a>(
+        &self,
+        child: impl Into<crate::thread_details::ThreadRecord<'a>>,
+    ) -> Option<&'a str> {
+        let child = child.into();
+        let lineage = child.lineage();
+        if lineage.side_chat == Some(true) {
+            return None;
+        }
+        if !is_listed_lineage(lineage) {
+            let parent = lineage.parent_thread_id.as_deref()?;
+            return same_environment(self.environment_of(child.id()), self.environment_of(parent))
+                .then_some(parent);
+        }
+        let from = child.delegated_from()?;
+        self.delegated_by(from, self.environment_of(&from.thread_id))
+            .then_some(&from.thread_id)
+    }
+
     /// The thread whose sidebar row stands for `thread_id` (`resolveListedAncestorThreadRef`):
     /// itself when the sidebar lists it, else its nearest ancestor it lists, so a subagent, a side
     /// chat or a delegated task that is open keeps its parent's row current. A chain that breaks

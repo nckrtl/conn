@@ -7,10 +7,7 @@
 //!   - Fixed top `SidebarGroup` (`p-2` = `8px`): a fully rounded `"Search"` field (`h-8`,
 //!     `text-sm font-medium`) + a fully rounded group of `24x24` icon buttons (`ListFilter`,
 //!     `SquarePen`), boxed like the browser toolbar (Nick, 2026-11-30).
-//!   - Scrollable `SidebarGroup` (`px-2 pb-2`, `gap-px`): pinned cards, a subtle divider, then
-//!     active cards (`SidebarThreadRow.tsx` `variant="card"`, two lines, `rounded-md`:
-//!     line 1 favicon + status dot + title + pin + hover icon-only settle; line 2 provider ·
-//!     project · branch · time).
+//!   - Pinned and active thread groups with one level of working or waiting agents.
 //!   - `Settled` collapsible section pushed to the bottom (`mt-auto`) with `36px` slim rows; a
 //!     collapsed shelf still shows the open settled thread (`routeThreadOnly`).
 //! - Right-click on any row opens the Thread Actions menu (`thread_menu.rs`); double-click
@@ -31,7 +28,7 @@ use conn_state::{
     jump_hint_label, jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active,
     sort_pinned,
 };
-use conn_theme::{Appearance, ShellGeometry, Tokens};
+use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::Focusable as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
@@ -59,9 +56,9 @@ use crate::theme::{hsla, hsla_alpha};
 const SIDEBAR_CONTENT_INSET_PX: f32 = 8.0;
 /// `--sidebar-row-content-inset: 0.625rem` (`10px`).
 const ROW_HORIZONTAL_INSET_PX: f32 = 10.0;
-/// `rounded-lg` (`8px`) on sidebar icon controls and the thread card (`rowSurfaceClassName`).
+/// Corner radius for sidebar icon controls.
 const ROW_RADIUS_PX: f32 = 8.0;
-/// `rounded-md` (`6px`) on slim rows and the card settle button.
+/// `rounded-md` (`6px`) on the card settle button.
 const CARD_RADIUS_PX: f32 = 6.0;
 /// `h-9` (`36px`) slim settled rows.
 const SLIM_ROW_HEIGHT_PX: f32 = 36.0;
@@ -82,14 +79,10 @@ const HEADER_GROUP_PADDING_PX: f32 = 3.0;
 const ROW_FAVICON_PX: f32 = 16.0;
 /// Gap between the favicon and the title. Conn web uses `gap-1.5` (`6px`); we add `2px` (#278).
 const CARD_ICON_TITLE_GAP_PX: f32 = 8.0;
-/// Line 2 indent (Conn `ps-5.5`): favicon + icon/title gap, so line 2 aligns under the title.
-const META_LINE_INDENT_PX: f32 = ROW_FAVICON_PX + CARD_ICON_TITLE_GAP_PX;
-/// Gap between line 1 and line 2. Conn web uses `mt-1` (`4px`); we add `2px` (#278).
-const CARD_LINE_GAP_PX: f32 = 6.0;
 /// `text-sm` (`14px` / `20px`) for search field and thread row titles.
 const TITLE_FONT_SIZE_PX: f32 = 14.0;
 const TITLE_LINE_HEIGHT_PX: f32 = 20.0;
-/// `text-xs` (`12px` / `16px`) for line-2 metadata and Settled section header.
+/// `text-xs` (`12px` / `16px`) for search details and the Settled section header.
 const META_FONT_SIZE_PX: f32 = 12.0;
 const META_LINE_HEIGHT_PX: f32 = 16.0;
 /// Left offset inside the sidebar header so the toggle sits at `x = 90px`
@@ -191,6 +184,7 @@ pub(crate) struct SearchMarks<'a> {
 #[must_use]
 pub(crate) fn render_thread_sidebar(
     shell: &ShellState,
+    agents: &SidebarAgents<'_>,
     layout: &LayoutState,
     workspaces: &[OrbitWorkspace],
     active_workspace: Option<&str>,
@@ -203,12 +197,14 @@ pub(crate) fn render_thread_sidebar(
     filter_menu_open: bool,
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
+    spinners: &super::status_badge::SidebarSpinners,
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
     cx: &mut Context<'_, ConnApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     tree.begin();
+    spinners.begin();
     #[cfg(test)]
     crate::render_stats::rendered(|c| &mut c.sidebar);
     let fg = hsla(tokens.sidebar_foreground);
@@ -415,11 +411,13 @@ pub(crate) fn render_thread_sidebar(
     // Flat list of threads, scoped to `active_workspace` (either an Orbit workspace or a
     // direct project filter) and live sidebar search when set.
     let now_secs = current_unix_secs();
-    // A subagent that is open keeps its parent's row current (`routeRowThreadKey`).
-    let selected_id = layout
-        .selected_thread_id
-        .as_deref()
-        .map(|id| shell.listed_ancestor(id).unwrap_or(id));
+    let open_id = layout.selected_thread_id.as_deref();
+    let ancestor = open_id.and_then(|id| shell.listed_ancestor(id)).or(open_id);
+    let selected_id = open_id
+        .filter(|id| {
+            ancestor.is_some_and(|parent| agents.children(parent).iter().any(|(t, _)| &t.id == id))
+        })
+        .or(ancestor);
     let row_flags = |thread: &ThreadShell| {
         (
             selected_id == Some(thread.id.as_str()),
@@ -440,7 +438,7 @@ pub(crate) fn render_thread_sidebar(
         shell,
         workspaces,
         active_workspace,
-        selected_id,
+        ancestor,
         settled_expanded,
         marks.shelf.visible_count,
     );
@@ -482,9 +480,6 @@ pub(crate) fn render_thread_sidebar(
     let highlighted_id = search_highlight_index(&result_ids, search_highlight)
         .and_then(|at| result_ids.get(at).map(String::as_str));
 
-    // Projects group by repository across every listed environment; a folder is one project only
-    // within its environment (`derivePhysicalProjectKey`).
-    let project_labels = shell.project_group_labels(hover.origins);
     let mut thread_rows: Vec<gpui_kit::AnyElement> =
         Vec::with_capacity(pinned.len() + active.len() + drafts.rows.len() + 2);
     // The row of `thread`, whatever list it is in.
@@ -494,50 +489,47 @@ pub(crate) fn render_thread_sidebar(
             row_key,
             thread,
             project: shell.project_for_thread(&thread.id, &thread.project_id),
-            project_label: filing(thread)
-                .map(|p| p.slug.as_str())
-                .or_else(|| thread_project_label(shell, &project_labels, thread)),
             selected,
             picked: marks.selection.contains(&thread.id),
             jump_hint: jump_hint_number(marks.jump_order, &thread.id).map(jump_hint_label),
             is_renaming,
             unsent_draft: drafts.unsent_threads.contains(&thread.id),
             rename_input,
-            now_secs,
-            sidebar_width: layout.sidebar_width,
             hover_open: hover.open_for == Some(thread.id.as_str()),
             hover_rect: hover.rect,
             environment_label: hover.environment_label,
             catalog: hover.catalog,
-            scratch_machine: hover
-                .origins
-                .filter(|o| {
-                    o.spans_environments()
-                        && hover.scratch_projects.contains(&thread.project_id)
-                        && thread.branch.as_deref().is_none_or(str::is_empty)
-                })
-                .map(|o| LinkedMark {
-                    icon: if o.is_linked_thread(&thread.id) {
-                        hover
-                            .machine_icons
-                            .get(o.environment_of_thread(&thread.id))
-                            .copied()
-                            .unwrap_or("superhero/server.svg")
-                    } else {
-                        hover.primary_machine_icon
-                    },
-                    label: o
-                        .thread_environment_label(&thread.id)
-                        .unwrap_or_default()
-                        .to_owned(),
-                }),
             environment_icon: hover.environment_icon_of(&thread.id),
-            subagent_request: shell.subagent_request(&thread.id),
+            spinners,
+            status: agents.thread_status(shell, thread),
             drag: row_drag(marks, &thread.id),
             focus,
             tokens,
         }
     });
+    let mut next_agent_key = 200_000;
+    let mut thread_group = |thread: &ThreadShell,
+                            card: gpui_kit::Div,
+                            tree: &mut SidebarTree,
+                            cx: &mut Context<'_, ConnApp>| {
+        let mut group = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mb(px(5.0))
+            .child(card);
+        for (index, (agent, status)) in agents.children(&thread.id).iter().enumerate() {
+            let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
+            let mut row = row_of(agent, next_agent_key, focus);
+            next_agent_key += 1;
+            if !matches!(row.status, Some(RowStatus::Input | RowStatus::Approval)) {
+                row.status = Some(*status);
+            }
+            group = group.child(render_subagent(&row, index == 0, cx));
+        }
+        group
+    };
     if has_query {
         // Search swaps the list for slim result rows, which are not tab stops
         // (`SidebarSearchResultRow`, `tabIndex={-1}`): the keyboard stays in the search box and
@@ -596,7 +588,8 @@ pub(crate) fn render_thread_sidebar(
         for (idx, thread) in pinned.iter().enumerate() {
             let focus = tree.row(TreeRow::leaf(thread.id.clone()), cx);
             let row = row_of(thread, idx, focus);
-            thread_rows.push(render_thread_card(&row, cx).into_any_element());
+            let card = render_thread_card(&row, cx);
+            thread_rows.push(thread_group(thread, card, tree, cx).into_any_element());
         }
         if dragging.is_some() {
             thread_rows.push(render_drag_boundary(
@@ -625,7 +618,8 @@ pub(crate) fn render_thread_sidebar(
         for (idx, thread) in active.iter().enumerate() {
             let focus = tree.row(TreeRow::leaf(thread.id.clone()), cx);
             let row = row_of(thread, 10_000 + idx, focus);
-            thread_rows.push(render_thread_card(&row, cx).into_any_element());
+            let card = render_thread_card(&row, cx);
+            thread_rows.push(thread_group(thread, card, tree, cx).into_any_element());
         }
     }
 
@@ -777,7 +771,8 @@ pub(crate) fn render_thread_sidebar(
             };
             let focus = tree.row(TreeRow::child(thread.id.clone(), SETTLED_SHELF_ROW), cx);
             let row = row_of(thread, 100_000 + idx, focus);
-            list_scroll = list_scroll.child(render_settled_row(&row, cx));
+            let card = render_settled_row(&row, cx);
+            list_scroll = list_scroll.child(thread_group(thread, card, tree, cx));
         }
         if shelf.has_more(settled_expanded) {
             let focus = tree.row(TreeRow::child(SETTLED_MORE_ROW, SETTLED_SHELF_ROW), cx);
@@ -806,6 +801,7 @@ pub(crate) fn render_thread_sidebar(
             right: true,
         },
     )
+    .rounded_tl(px(24.0))
     .child(top_row)
     .child(list_scroll)
     .children(
@@ -993,52 +989,9 @@ pub(crate) enum RowStatus {
     Done,
 }
 
-impl RowStatus {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Working => "Working",
-            Self::Goal => "Goal",
-            Self::Waiting => "Waiting",
-            Self::Approval => "Approval",
-            Self::Input => "Input",
-            Self::Failed => "Failed",
-            Self::Done => "Done",
-        }
-    }
-
-    /// `TopStatusIcon`: `CircleDashed`, `CircleDotDashed`, `ShieldQuestion`,
-    /// `MessageCircleQuestion`, `CircleAlert`, `CircleCheck` through the Conn manifest.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn icon(self) -> &'static str {
-        match self {
-            Self::Working | Self::Goal => "superhero/circle-dashed.svg",
-            Self::Waiting => "superhero/circle-dashed-dot.svg",
-            Self::Approval => "superhero/needs-approval.svg",
-            Self::Input => "superhero/question.svg",
-            Self::Failed => "superhero/error-circle.svg",
-            Self::Done => "superhero/check-circle.svg",
-        }
-    }
-
-    /// Conn's `STATUS_DOT_CLASS` (`StatusDotBadge.tsx`) gives `approval` and `input` the same grey
-    /// as `waiting`, so a thread that needs the user looks idle. Here they get the warning token.
-    #[must_use]
-    pub(crate) fn dot_color(self, tokens: &Tokens) -> gpui_kit::Hsla {
-        match self {
-            Self::Working | Self::Goal => hsla(tokens.info),
-            Self::Waiting => hsla_alpha(tokens.muted_foreground, 0.70),
-            Self::Approval | Self::Input => hsla(tokens.warning),
-            Self::Done => hsla(tokens.success),
-            Self::Failed => hsla(tokens.destructive),
-        }
-    }
-}
-
 /// [`resolve_listed_row_status`] for a thread whose subagents ask nothing.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn resolve_row_status(thread: &ThreadShell) -> Option<RowStatus> {
     resolve_listed_row_status(thread, None)
 }
@@ -1068,14 +1021,15 @@ pub(crate) fn resolve_listed_row_status(
     if conn_state::sidebar_rows::parks_at_idle(thread) {
         return Some(RowStatus::Waiting);
     }
-    let running_like = matches!(
-        thread.status,
-        Status::Preparing | Status::Queued | Status::Starting | Status::Running | Status::Waiting
-    ) || matches!(thread.activity_run_status, Some(Some(_)));
-    if running_like {
-        if thread.status == Status::Running && thread.blocked_on_thread_wait == Some(true) {
-            return Some(RowStatus::Waiting);
-        }
+    if thread.status == Status::Failed {
+        return Some(RowStatus::Failed);
+    }
+    if thread.status == Status::Waiting
+        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
+    {
+        return Some(RowStatus::Waiting);
+    }
+    if conn_state::thread_details::shell_thread_live(thread) {
         let goal_active = thread
             .goal
             .as_ref()
@@ -1086,9 +1040,6 @@ pub(crate) fn resolve_listed_row_status(
         } else {
             RowStatus::Working
         });
-    }
-    if thread.status == Status::Failed {
-        return Some(RowStatus::Failed);
     }
     has_unseen_completion(thread).then_some(RowStatus::Done)
 }
@@ -1110,53 +1061,6 @@ pub(crate) fn has_unseen_completion(thread: &ThreadShell) -> bool {
     parse_iso8601_unix_secs(visited).is_none_or(|v| completed > v)
 }
 
-/// Start time of the live elapsed label (`WorkingDuration`).
-fn status_started_at(thread: &ThreadShell, status: RowStatus) -> Option<&str> {
-    match status {
-        RowStatus::Working | RowStatus::Goal => thread
-            .activity_run_started_at
-            .as_ref()
-            .and_then(Option::as_deref)
-            .or_else(|| {
-                thread
-                    .latest_run_started_at
-                    .as_ref()
-                    .and_then(Option::as_deref)
-            }),
-        RowStatus::Waiting => thread
-            .latest_run_completed_at
-            .as_ref()
-            .and_then(Option::as_deref),
-        _ => None,
-    }
-}
-
-/// `formatWorkingDurationLabel`: `Ns`, `Nm`, then `Nh Nm`.
-#[must_use]
-pub(crate) fn format_working_duration(elapsed_secs: i64) -> String {
-    let seconds = elapsed_secs.max(0);
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return format!("{minutes}m");
-    }
-    format!("{}h {}m", minutes / 60, minutes % 60)
-}
-
-/// `shouldRecedeSidebarThread`: quiet idle and working rows that need no attention.
-fn should_recede(status: Option<RowStatus>, is_active: bool) -> bool {
-    if is_active {
-        return false;
-    }
-    match status {
-        None | Some(RowStatus::Working | RowStatus::Goal | RowStatus::Waiting) => true,
-        Some(RowStatus::Approval) => true,
-        Some(RowStatus::Input | RowStatus::Failed | RowStatus::Done) => false,
-    }
-}
-
 /// `MiddleTruncate`: keeps the branch prefix and its unique tail (`feat/…-fix`).
 #[must_use]
 pub(crate) fn middle_truncate(value: &str, max_chars: usize) -> String {
@@ -1172,52 +1076,11 @@ pub(crate) fn middle_truncate(value: &str, max_chars: usize) -> String {
     format!("{head_str}…{tail_str}")
 }
 
-/// Branch character budget for the meta line after subtracting row insets, indent,
-/// provider icon, project label, time label, dots, and flex gaps (`13px` text, ~7px/glyph).
-fn branch_char_budget(
-    sidebar_width: f32,
-    project_width_px: f32,
-    time_chars: usize,
-    indented: bool,
-) -> usize {
-    let indent_px = if indented { META_LINE_INDENT_PX } else { 0.0 };
-    let project_slot_px = if project_width_px > 0.0 {
-        project_width_px + 18.0
-    } else {
-        0.0
-    };
-    let time_slot_px = if time_chars > 0 {
-        (time_chars as f32) * 7.2 + 18.0
-    } else {
-        0.0
-    };
-    // Card horizontal insets (20px) + provider icon (12px) + branch dot/gap (18px).
-    let fixed_px = 20.0 + indent_px + 12.0 + project_slot_px + 18.0 + time_slot_px;
-    let usable = (sidebar_width - fixed_px).max(36.0);
-    // Truncation toward zero is intended: a partial glyph does not fit.
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "width is clamped positive and small"
-    )]
-    let chars = (usable / 7.0) as usize;
-    chars.max(5)
-}
-
-/// The marker of a thread that lives on a linked environment.
-struct LinkedMark {
-    icon: &'static str,
-    label: String,
-}
-
 /// Shared row context for [`render_thread_card`] and [`render_settled_row`].
 struct RowCtx<'a> {
     row_key: usize,
     thread: &'a ThreadShell,
     project: Option<&'a ProjectShell>,
-    /// The project name the row shows: its repository group's label, not its own title
-    /// (`projectDisplayNameByKey`).
-    project_label: Option<&'a str>,
     selected: bool,
     /// Picked with `⌘`-click or `Shift`-click for a bulk action (`isSelected`).
     picked: bool,
@@ -1227,8 +1090,6 @@ struct RowCtx<'a> {
     /// The thread's composer holds unsent input (`useThreadHasUnsentDraft`).
     unsent_draft: bool,
     rename_input: &'a Entity<InputState>,
-    now_secs: i64,
-    sidebar_width: f32,
     hover_rect: &'a RowRectCell,
     /// This thread's hover flyout is open.
     hover_open: bool,
@@ -1236,12 +1097,8 @@ struct RowCtx<'a> {
     catalog: &'a conn_state::providers::ModelCatalog,
     /// The machine icon of the environment the thread lives on, for its hover card.
     environment_icon: &'static str,
-    /// Set on a scratch-project thread without a branch while the list spans environments: its
-    /// machine takes the branch's place on the meta line (`scratchMachineLabel`).
-    scratch_machine: Option<LinkedMark>,
-    /// What its subagents, side chats and delegated tasks ask of the user
-    /// (`pendingSubagentRequest`).
-    subagent_request: Option<PendingSubagentRequest>,
+    spinners: &'a super::status_badge::SidebarSpinners,
+    status: Option<RowStatus>,
     /// The row is held, or swept over.
     drag: RowDrag,
     /// What the row needs to take the keyboard.
@@ -1287,8 +1144,6 @@ pub(crate) struct ThreadHoverView<'a> {
     pub(crate) origins: Option<&'a conn_state::environments::Origins>,
     /// The machine icon of each linked environment, by environment id.
     pub(crate) machine_icons: &'a HashMap<String, &'static str>,
-    /// The projects that are scratch projects on their own environment.
-    pub(crate) scratch_projects: &'a HashSet<String>,
     /// The machine icon of the primary environment's rows.
     pub(crate) primary_machine_icon: &'static str,
 }
@@ -1377,6 +1232,7 @@ fn attach_row_interactions(
     let hover_id = thread.id.clone();
     let drop_id = thread.id.clone();
     let press_id = thread.id.clone();
+    let draggable = !ShellState::is_child(thread);
     let drop_look = DropLook::new(ctx.tokens, ctx.lit() || ctx.picked);
     let row = row
         // Files dropped on a row go to that thread (`handleThreadFileDrop`).
@@ -1397,7 +1253,7 @@ fn attach_row_interactions(
                 // `⌘`, `Shift` and `Ctrl` pick rows instead.
                 let m = event.modifiers;
                 let plain = !(m.platform || m.control || m.shift || m.alt);
-                app.row_pressed(&press_id, event.position, PressMode::Drag, plain, cx);
+                app.row_pressed(&press_id, event.position, PressMode::Drag, plain && draggable, cx);
             }),
         )
         .when(ctx.hover_open, |row| {
@@ -1736,33 +1592,283 @@ fn render_pin_indicator(
         )
 }
 
-/// Active-thread card (`SidebarThreadRow.tsx` `variant="card"`, current Conn `origin/main`):
-/// - Line 1 (`h-5 gap-1.5`): `StatusDotBadge` on `ProjectFavicon` (`16px`, 6px corner dot),
-///   `text-sm` title (`font-normal text-foreground/75` when receded, `opacity-55` while
-///   regenerating), optional `Pin` indicator, and hover-only icon-only `CircleCheck` settle button.
-/// - Line 2 (`mt-1 ps-5.5 gap-1.5 text-ui text-secondary-label`): `12px` provider mark ·
-///   project name · middle-truncated branch · live duration / relative time (`tabular-nums`).
+/// Active direct agents in shell order. A server wait alone never makes a waiting agent row.
+pub(crate) struct SidebarAgents<'a>(HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>);
+
+impl<'a> SidebarAgents<'a> {
+    pub(crate) fn new<'p>(
+        shell: &'a ShellState,
+        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+    ) -> Self {
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
+        use conn_state::thread_details::ThreadAgentState;
+
+        let children: Vec<_> = shell
+            .every_thread()
+            .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
+            .filter_map(|child| {
+                let parent = shell.agent_parent_id(child)?;
+                let state = ThreadAgentState::for_child(child, projection(parent));
+                let working = (state == ThreadAgentState::Running
+                    || (state == ThreadAgentState::Idle
+                        && matches!(child.activity_run_status, Some(Some(_)))))
+                    && child
+                        .pending_runtime_request
+                        .as_ref()
+                        .is_none_or(|r| r.kind == RequestKind::AuthRefresh);
+                Some((parent, child, state, working))
+            })
+            .collect();
+        let working_for: HashSet<_> = children
+            .iter()
+            .filter(|(_, _, _, working)| *working)
+            .map(|(parent, _, _, _)| *parent)
+            .collect();
+        let mut agents = Self(HashMap::new());
+        for (parent, child, state, working) in children {
+            let can_wait = match state {
+                ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
+                ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
+                _ => true,
+            };
+            let status = if can_wait && working_for.contains(child.id.as_str()) {
+                RowStatus::Waiting
+            } else if working {
+                RowStatus::Working
+            } else {
+                continue;
+            };
+            agents.0.entry(parent).or_default().push((child, status));
+        }
+        agents
+    }
+
+    pub(crate) fn children(&self, id: &str) -> &[(&'a ThreadShell, RowStatus)] {
+        self.0.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    fn thread_status(&self, shell: &ShellState, thread: &ThreadShell) -> Option<RowStatus> {
+        let status = resolve_listed_row_status(thread, shell.subagent_request(&thread.id));
+        if matches!(
+            status,
+            Some(RowStatus::Input | RowStatus::Approval | RowStatus::Failed)
+        ) {
+            return status;
+        }
+        if self
+            .children(&thread.id)
+            .iter()
+            .any(|(_, s)| *s == RowStatus::Working)
+        {
+            Some(RowStatus::Waiting)
+        } else {
+            status
+        }
+    }
+}
+
+impl RowCtx<'_> {
+    fn surfaces(&self) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+        let tokens = self.tokens;
+        if self.lit() || matches!(self.drag, RowDrag::Held(_)) {
+            let active = hsla(tokens.sidebar_row_active);
+            (active, active)
+        } else if self.picked_look() {
+            let picked = hsla(tokens.sidebar_row_selected);
+            (picked, picked)
+        } else if self.unsent_draft {
+            (unsent_surface(tokens), unsent_surface_hover(tokens.warning))
+        } else {
+            (
+                gpui_kit::transparent_black(),
+                hsla(tokens.sidebar_row_hover),
+            )
+        }
+    }
+}
+
+fn row_surface(
+    card: gpui_kit::Stateful<gpui_kit::Div>,
+    row: &RowCtx<'_>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (rest, hover) = row.surfaces();
+    card.bg(rest)
+        .hover(move |s| s.bg(hover))
+        .when(matches!(row.drag, RowDrag::Held(_)), |s| s.shadow_lg())
+}
+
+fn row_mark(
+    row: &RowCtx<'_>,
+    group: &SharedString,
+    mark: impl gpui_kit::IntoElement,
+) -> gpui_kit::AnyElement {
+    let tokens = row.tokens;
+    let slot = div()
+        .id(("sidebar-mark", row.row_key))
+        .relative()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .child(mark);
+    #[cfg(test)]
+    let slot = slot.test_support().a11y_group(
+        format!("test.sidebar.mark.{}", row.thread.id),
+        format!("Thread mark: {}", row.thread.id),
+    );
+    let (label, glyph) = match row.status {
+        Some(RowStatus::Working | RowStatus::Goal) => (
+            "Working",
+            row.spinners.slot(hsla(tokens.info)).into_any_element(),
+        ),
+        Some(RowStatus::Waiting | RowStatus::Approval) => (
+            "Waiting",
+            icons::concept("superhero/clock.svg", 10.0, hsla(tokens.muted_foreground))
+                .into_any_element(),
+        ),
+        Some(RowStatus::Input) => (
+            "Question",
+            icons::concept("superhero/help.svg", 10.0, hsla(tokens.warning)).into_any_element(),
+        ),
+        Some(RowStatus::Failed) => (
+            "Failed",
+            icons::concept("superhero/error-circle.svg", 10.0, hsla(tokens.destructive))
+                .into_any_element(),
+        ),
+        Some(RowStatus::Done) | None => return slot.into_any_element(),
+    };
+    let (sidebar, _) = crate::panels::chrome::sidebar_status_dot_rings(tokens, false);
+    let (rest, hover) = row.surfaces();
+    slot.child(
+        div()
+            .id(("sidebar-status", row.row_key))
+            .test_support()
+            .a11y(
+                gpui_kit::Role::Image,
+                format!("sidebar.thread.{}.status", row.thread.id),
+                format!("{label}: {}", row.thread.title),
+            )
+            .absolute()
+            .top(px(-5.5))
+            .right(px(-5.5))
+            .size(px(13.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(sidebar.blend(rest))
+            .group_hover(group.clone(), move |s| s.bg(sidebar.blend(hover)))
+            .child(glyph),
+    )
+    .into_any_element()
+}
+
+fn render_subagent(
+    row: &RowCtx<'_>,
+    first: bool,
+    cx: &mut Context<'_, ConnApp>,
+) -> gpui_kit::AnyElement {
+    let t = row.thread;
+    let group = SharedString::from(format!("sidebar-agent-{}", t.id));
+    let muted = hsla(row.tokens.sidebar_muted_foreground);
+    let model =
+        conn_state::SubagentModel::from_selection(&t.provider_instance_id, &t.model_selection);
+    let (driver, _) = crate::chat::subagent_provider(
+        &t.provider_instance_id,
+        row.catalog.driver_for_instance(&t.provider_instance_id),
+        Some(&model),
+        row.catalog,
+    );
+    let mark = row_mark(
+        row,
+        &group,
+        div()
+            .opacity(0.85)
+            .child(icons::provider_mark(&driver, 14.0, muted)),
+    );
+    let title = if row.is_renaming {
+        render_rename_field(row.rename_input, cx)
+    } else {
+        div()
+            .min_w_0()
+            .flex_1()
+            .truncate()
+            .child(t.title.clone())
+            .into_any_element()
+    };
+    let guide = hsla(conn_theme::color_mix_srgb(
+        row.tokens.sidebar_muted_foreground,
+        0.35,
+        row.tokens.sidebar,
+    ));
+    let el = div()
+        .id(("subagent-row", row.row_key))
+        .a11y(
+            gpui_kit::Role::ListItem,
+            format!("sidebar.subagent.{}", t.id),
+            t.title.clone(),
+        )
+        .aria_selected(row.aria_selected())
+        .group(group)
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(36.0))
+        .pl(px(34.0))
+        .pr(px(10.0))
+        .gap(px(8.0))
+        .rounded_full()
+        .cursor_pointer()
+        .text_size(px(TITLE_FONT_SIZE_PX))
+        .line_height(px(TITLE_LINE_HEIGHT_PX))
+        .text_color(muted)
+        .when(row.selected, |s| {
+            s.text_color(hsla(row.tokens.foreground))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+        })
+        .child(
+            div()
+                .absolute()
+                .left(px(18.0))
+                .top(px(if first { -5.0 } else { -26.0 }))
+                .w(px(10.0))
+                .h(px(if first { 23.0 } else { 44.0 }))
+                .border_l_1()
+                .border_b_1()
+                .rounded_bl(px(6.0))
+                .border_color(guide),
+        )
+        .child(mark)
+        .child(title)
+        .children(
+            row.jump_hint
+                .as_ref()
+                .map(|label| render_jump_hint(row, label)),
+        );
+    attach_row_keyboard(
+        attach_row_interactions(row_surface(el, row), row, cx),
+        row,
+        cx,
+    )
+    .test_support()
+    .into_any_element()
+}
+
 fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_kit::Div {
     let tokens = row.tokens;
     let thread = row.thread;
     let fg = hsla(tokens.foreground);
-    let secondary = hsla(tokens.sidebar_muted_foreground);
     let muted = hsla(tokens.muted_foreground);
-    let hover_bg = hsla(tokens.sidebar_row_hover);
-    let active_bg = hsla(tokens.sidebar_row_active);
-    let status = resolve_listed_row_status(thread, row.subagent_request);
-    let recede = should_recede(status, row.lit());
     let is_pinned = thread.pinned_at.as_ref().is_some_and(Option::is_some);
     let regenerating = thread
         .title_regeneration
         .as_ref()
         .is_some_and(Option::is_some);
     let group = SharedString::from(format!("sidebar-row-{}", row.row_key));
-    let tokens_warning = tokens.warning;
 
-    // Line 1 (`flex h-5 min-w-0 items-center gap-1.5`):
-    // StatusDotBadge(ProjectFavicon) + title + pinIndicator + hover-only settle icon button.
-    let mut line1 = div()
+    let mut content = div()
         .flex()
         .flex_row()
         .items_center()
@@ -1771,85 +1877,47 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .h(px(TITLE_LINE_HEIGHT_PX))
         .min_w_0();
 
-    if row.project.is_some() || filing(thread).is_some() {
-        let (dot_ring, dot_hover_ring) =
-            crate::panels::chrome::sidebar_status_dot_rings(tokens, row.lit());
-        let favicon_badge = div()
-            .id(("thread-favicon-badge", row.row_key))
-            .relative()
-            .flex()
-            .items_center()
-            .flex_shrink_0()
-            .child(thread_project_favicon(thread, row.project, tokens));
-        #[cfg(test)]
-        let mut favicon_badge = favicon_badge.test_support().a11y_group(
-            SharedString::from(format!("test.sidebar.thread.{}.favicon", thread.id)),
-            SharedString::from(format!("Thread favicon: {}", thread.id)),
-        );
-        #[cfg(not(test))]
-        let mut favicon_badge = favicon_badge;
-        if let Some(status) = status {
-            let cutout = crate::panels::chrome::status_dot_cutout(
-                status.dot_color(tokens),
-                dot_ring,
-                dot_hover_ring.map(|hover| (group.clone(), hover)),
-                false,
-            );
-            #[cfg(test)]
-            let cutout = cutout
-                .id(("thread-status-cutout", row.row_key))
-                .test_support()
-                .a11y_group(
-                    SharedString::from(format!("test.sidebar.thread.{}.status-cutout", thread.id)),
-                    SharedString::from(format!("Status cutout: {}", thread.id)),
-                );
-            favicon_badge = favicon_badge.child(cutout);
-        }
-        line1 = line1.child(favicon_badge);
-    }
+    content = content.child(row_mark(
+        row,
+        &group,
+        thread_project_favicon(thread, row.project, tokens),
+    ));
 
     let title_el = if row.is_renaming {
         render_rename_field(row.rename_input, cx)
     } else {
-        let mut title = div()
+        div()
             .flex_1()
             .min_w_0()
             .truncate()
             .text_size(px(TITLE_FONT_SIZE_PX))
-            .line_height(px(TITLE_LINE_HEIGHT_PX));
-        title = if recede {
-            title
-                .font_weight(gpui_kit::FontWeight::NORMAL)
-                .text_color(hsla_alpha(tokens.foreground, 0.75))
-                .group_hover(group.clone(), move |s| s.text_color(fg))
-        } else if status == Some(RowStatus::Failed) {
-            title
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(hsla_alpha(tokens.foreground, 0.95))
-        } else {
-            title
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(fg)
-        };
-        if regenerating {
-            title = title.opacity(0.55);
-        }
-        title.child(thread.title.clone()).into_any_element()
+            .line_height(px(TITLE_LINE_HEIGHT_PX))
+            .text_color(hsla(conn_theme::color_mix_srgb(
+                tokens.foreground,
+                0.68,
+                tokens.sidebar,
+            )))
+            .when(row.selected, |s| {
+                s.font_weight(gpui_kit::FontWeight::MEDIUM).text_color(fg)
+            })
+            .when(regenerating, |s| s.opacity(0.55))
+            .child(thread.title.clone())
+            .into_any_element()
     };
-    line1 = line1.child(title_el);
+    content = content.child(title_el);
 
     if row.unsent_draft {
-        line1 = line1.child(render_unsent_indicator(row));
+        content = content.child(render_unsent_indicator(row));
     }
 
     if is_pinned {
-        line1 = line1.child(render_pin_indicator(row, cx));
+        content = content.child(render_pin_indicator(row, cx));
     }
 
     // Hover-only icon-only settle control (`CircleCheckIcon`, `size-3.5`). While `⌘` is held the
     // jump number takes the slot, and the controls in it are hidden (`JUMP_HINT_SLOT_CLASS_NAME`).
     if row.unsent_draft && row.jump_hint.is_none() {
-        line1 = line1.child(render_discard_thread_draft_button(row, &group, cx));
+        content = content.child(render_discard_thread_draft_button(row, &group, cx));
     }
     let settle_id = thread.id.clone();
     let press_id = thread.id.clone();
@@ -1900,114 +1968,12 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
             icons::concept("superhero/check-circle.svg", 14.0, muted)
                 .group_hover(settle_group, move |s| s.text_color(fg)),
         );
-    line1 = match (&row.jump_hint, row.drop_verb()) {
-        (_, Some(verb)) => line1.child(render_drop_badge(verb, tokens)),
-        (Some(label), None) => line1.child(render_jump_hint(row, label)),
-        (None, None) if matches!(row.drag, RowDrag::Held(_)) => line1,
-        (None, None) => line1.child(settle_btn),
+    content = match (&row.jump_hint, row.drop_verb()) {
+        (_, Some(verb)) => content.child(render_drop_badge(verb, tokens)),
+        (Some(label), None) => content.child(render_jump_hint(row, label)),
+        (None, None) if matches!(row.drag, RowDrag::Held(_)) => content,
+        (None, None) => content.child(settle_btn),
     };
-
-    // Line 2 (`cardMetaLine`: `mt-1 flex min-w-0 items-center gap-1.5 text-secondary-label text-ui`,
-    // `ps-5.5` when project is present): agent · project · branch · time.
-    let provider_mark = div()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .opacity(0.6)
-        .child(icons::provider_mark(
-            &thread.provider_instance_id,
-            12.0,
-            hsla_alpha(tokens.foreground, 0.60),
-        ));
-    let time_label = if let Some(s) = status
-        && let Some(started) = status_started_at(thread, s).and_then(parse_iso8601_unix_secs)
-    {
-        format_working_duration(row.now_secs - started)
-    } else {
-        // `resolveThreadActivityTimestamp`: the card dates the last message or run, not the update.
-        format_compact_relative_age_at(
-            conn_state::sidebar_rows::thread_activity_timestamp(thread),
-            row.now_secs,
-        )
-        .unwrap_or_default()
-    };
-    let branch = thread.branch.as_deref().filter(|b| !b.is_empty());
-
-    let mut line2 = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .w_full()
-        .mt(px(CARD_LINE_GAP_PX))
-        .min_w_0()
-        .text_size(px(13.0))
-        .line_height(px(META_LINE_HEIGHT_PX))
-        .text_color(secondary)
-        .when(row.project.is_some(), |el| el.pl(px(META_LINE_INDENT_PX)))
-        .child(provider_mark);
-
-    let mut project_width_px = 0.0_f32;
-    if let Some(label) = row
-        .project_label
-        .or_else(|| row.project.map(|p| p.title.as_str()))
-        && !label.is_empty()
-    {
-        let project_max_w = (row.sidebar_width * 0.36).clamp(64.0, 128.0);
-        project_width_px = ((label.chars().count() as f32) * 7.0).min(project_max_w);
-        line2 = line2.child("·").child(
-            div()
-                .max_w(px(project_max_w))
-                .flex_shrink_0()
-                .truncate()
-                .child(label.to_owned()),
-        );
-    }
-
-    if let Some(branch) = branch {
-        let budget = branch_char_budget(
-            row.sidebar_width,
-            project_width_px,
-            time_label.chars().count(),
-            row.project.is_some(),
-        );
-        line2 = line2.child("·").child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(middle_truncate(branch, budget)),
-        );
-    }
-
-    if branch.is_none()
-        && let Some(mark) = &row.scratch_machine
-    {
-        line2 = line2.child("·").child(
-            div()
-                .id(("thread-scratch-machine", row.row_key))
-                .test_support()
-                .a11y(
-                    gpui_kit::Role::Image,
-                    SharedString::from(format!("sidebar.thread.{}.machine", thread.id)),
-                    SharedString::from(format!("Machine {}", mark.label)),
-                )
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .min_w_0()
-                .child(icons::concept(mark.icon, 12.0, secondary))
-                .child(div().min_w_0().truncate().child(mark.label.clone())),
-        );
-    }
-
-    if !time_label.is_empty() {
-        line2 = line2
-            .child("·")
-            .child(div().flex_shrink_0().child(time_label));
-    }
-
-    // The linked issues are not on the row: the hover card lists them.
 
     let mut card = div()
         .id(("thread-row", row.row_key))
@@ -2022,106 +1988,38 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .flex_col()
         .w_full()
         .px(px(ROW_HORIZONTAL_INSET_PX))
-        .py(px(SIDEBAR_CONTENT_INSET_PX))
-        .rounded(px(ROW_RADIUS_PX))
-        .border_t_1()
+        .h(px(SLIM_ROW_HEIGHT_PX))
+        .justify_center()
+        .rounded_full()
         .cursor_pointer()
-        .child(line1)
-        .child(line2);
+        .child(content);
 
     card = attach_row_keyboard(attach_row_interactions(card, row, cx), row, cx);
 
-    // The held row is lifted: `bg-sidebar-row-active text-sidebar-foreground opacity-100
-    // shadow-lg` over the sidebar fill.
-    // Active row: `bg-sidebar-row-active` + `border-t-(--shell-divider-raised)/50`;
-    // light mode adds `ring-1 ring-inset ring-sidebar-border/70` inside that top border.
-    if matches!(row.drag, RowDrag::Held(_)) {
-        card = card
-            .bg(active_bg)
-            .border_color(hsla_alpha(tokens.shell_divider_raised, 0.50))
-            .shadow_lg()
-            .hover(move |s| s.bg(active_bg));
-    } else if row.lit() {
-        card = card
-            .bg(active_bg)
-            .border_color(hsla_alpha(tokens.shell_divider_raised, 0.50))
-            .hover(move |s| s.bg(active_bg));
-        if tokens.appearance == Appearance::Light {
-            card = card.relative().child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(ROW_RADIUS_PX))
-                    .border_1()
-                    .border_color(hsla_alpha(tokens.sidebar_border, 0.70)),
-            );
-        }
-    } else if row.picked_look() {
-        // `isSelected`: `bg-sidebar-row-selected`, with the light ring of the active row.
-        let picked_bg = hsla(tokens.sidebar_row_selected);
-        card = card
-            .bg(picked_bg)
-            .border_color(gpui_kit::transparent_black())
-            .hover(move |s| s.bg(picked_bg));
-        if tokens.appearance == Appearance::Light {
-            card = card.relative().child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(ROW_RADIUS_PX))
-                    .border_1()
-                    .border_color(hsla_alpha(tokens.sidebar_border, 0.70)),
-            );
-        }
-    } else if recede && matches!(status, Some(RowStatus::Working | RowStatus::Goal)) {
-        card = card
-            .border_color(gpui_kit::transparent_black())
-            .opacity(0.7);
-        if row.unsent_draft {
-            card = card
-                .bg(unsent_surface(tokens))
-                .hover(move |s| s.bg(unsent_surface_hover(tokens_warning)).opacity(1.0));
-        } else {
-            card = card.hover(move |s| s.bg(hover_bg).opacity(1.0));
-        }
-    } else if row.unsent_draft {
-        // `draftSurfaceClassName`: `bg-warning/4 hover:bg-warning/8`.
-        card = card
-            .border_color(gpui_kit::transparent_black())
-            .bg(unsent_surface(tokens))
-            .hover(move |s| s.bg(unsent_surface_hover(tokens_warning)));
-    } else {
-        card = card
-            .border_color(gpui_kit::transparent_black())
-            .hover(move |s| s.bg(hover_bg));
-    }
-
-    // Outer `li`: `py-0.5` (`2px`).
-    div().w_full().py(px(2.0)).child(card.test_support())
+    card = row_surface(card, row);
+    div().w_full().child(card.test_support())
 }
 
 /// Settled row (`SidebarThreadRow.tsx` slim variant, `h-9 gap-2.5 px-2.5`): grayscale `opacity-40`
-/// favicon that regains color on hover, single-line muted title, and the `settled_at` time that
-/// swaps to the `Undo2` "Un-settle thread" button on hover.
+/// favicon that regains color on hover, single-line muted title and hover-only Un-settle button.
 fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_kit::Div {
     let tokens = row.tokens;
     let thread = row.thread;
     let fg = hsla(tokens.foreground);
     let secondary = hsla(tokens.sidebar_muted_foreground);
     let muted = hsla(tokens.muted_foreground);
-    let hover_bg = hsla(tokens.sidebar_row_hover);
-    let active_bg = hsla(tokens.sidebar_row_active);
     let group = SharedString::from(format!("sidebar-row-{}", row.row_key));
 
     let favicon = thread_project_favicon(thread, row.project, tokens);
     // GPUI has no grayscale filter; `opacity-40` carries the muted look and hover restores it.
-    let favicon_slot = div()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .opacity(0.4)
-        .group_hover(group.clone(), |s| s.opacity(1.0))
-        .child(favicon);
+    let favicon_slot = row_mark(
+        row,
+        &group,
+        div()
+            .opacity(0.4)
+            .group_hover(group.clone(), |s| s.opacity(1.0))
+            .child(favicon),
+    );
 
     let title_el = if row.is_renaming {
         render_rename_field(row.rename_input, cx)
@@ -2150,7 +2048,7 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .then(|| render_discard_thread_draft_button(row, &group, cx));
     let unsettle_id = thread.id.clone();
     let press_id = thread.id.clone();
-    let time_slot = div()
+    let action_slot = div()
         .relative()
         .flex()
         .flex_row()
@@ -2162,15 +2060,6 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .flex_shrink_0()
         .text_size(px(META_FONT_SIZE_PX))
         .line_height(px(META_LINE_HEIGHT_PX))
-        .child(
-            div()
-                .text_color(secondary)
-                .group_hover(group.clone(), |s| s.invisible())
-                .child(
-                    format_compact_relative_age_at(settled_thread_timestamp(thread), row.now_secs)
-                        .unwrap_or_default(),
-                ),
-        )
         .child(
             div()
                 .id(("thread-unsettle-btn", row.row_key))
@@ -2224,12 +2113,11 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(CARD_ICON_TITLE_GAP_PX))
         .w_full()
         .h(px(SLIM_ROW_HEIGHT_PX))
         .px(px(ROW_HORIZONTAL_INSET_PX))
-        .rounded(px(CARD_RADIUS_PX))
-        .border_t_1()
+        .rounded_full()
         .cursor_pointer()
         .child(favicon_slot)
         .children(row.unsent_draft.then(|| render_unsent_indicator(row)))
@@ -2239,43 +2127,10 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         (_, Some(verb)) => slim.child(render_drop_badge(verb, tokens)),
         (Some(label), None) => slim.child(div().ml_auto().child(render_jump_hint(row, label))),
         (None, None) if matches!(row.drag, RowDrag::Held(_)) => slim,
-        (None, None) => slim.child(time_slot),
+        (None, None) => slim.child(action_slot),
     };
     slim = attach_row_keyboard(attach_row_interactions(slim, row, cx), row, cx);
-    if matches!(row.drag, RowDrag::Held(_)) {
-        slim = slim
-            .bg(active_bg)
-            .border_color(hsla(tokens.shell_divider_raised))
-            .shadow_lg()
-            .hover(move |s| s.bg(active_bg));
-    } else if row.lit() {
-        slim = slim
-            .bg(active_bg)
-            .border_color(hsla(tokens.shell_divider_raised))
-            .hover(move |s| s.bg(active_bg));
-        if tokens.appearance == Appearance::Light {
-            slim = slim
-                .border_1()
-                .border_color(hsla_alpha(tokens.sidebar_border, 0.70));
-        }
-    } else if row.picked_look() {
-        let picked_bg = hsla(tokens.sidebar_row_selected);
-        slim = slim
-            .bg(picked_bg)
-            .border_color(gpui_kit::transparent_black())
-            .hover(move |s| s.bg(picked_bg));
-    } else if row.unsent_draft {
-        let warning = tokens.warning;
-        slim = slim
-            .border_color(gpui_kit::transparent_black())
-            .bg(unsent_surface(tokens))
-            .hover(move |s| s.bg(unsent_surface_hover(warning)));
-    } else {
-        slim = slim
-            .border_color(gpui_kit::transparent_black())
-            .hover(move |s| s.bg(hover_bg));
-    }
-    div().w_full().child(slim)
+    div().w_full().child(row_surface(slim, row))
 }
 
 /// `JumpHintBadge`: the `Kbd` (`h-5 min-w-5 rounded px-1 text-xs font-medium`, `bg-foreground/7`,
@@ -2601,16 +2456,6 @@ fn thread_time_timestamp(thread: &ThreadShell) -> &str {
     thread
         .latest_user_message_at
         .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&thread.updated_at)
-}
-
-/// `resolveSettledThreadTimestamp`: when the thread was settled (or archived).
-fn settled_thread_timestamp(thread: &ThreadShell) -> &str {
-    thread
-        .settled_at
-        .as_deref()
-        .or(thread.archived_at.as_deref())
         .filter(|s| !s.is_empty())
         .unwrap_or(&thread.updated_at)
 }
@@ -3030,70 +2875,9 @@ fn thread_fields_match_search(
     })
 }
 
-fn thread_project_label<'a>(
-    shell: &'a ShellState,
-    labels: &'a HashMap<(&str, &str), String>,
-    thread: &'a ThreadShell,
-) -> Option<&'a str> {
-    let environment = shell
-        .find_thread_with_environment(&thread.id)
-        .and_then(|(_, env)| env)
-        .unwrap_or("");
-    labels
-        .get(&(environment, thread.project_id.as_str()))
-        .map(String::as_str)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unfiled_threads_with_colliding_project_ids_keep_their_environment_labels() {
-        let fixture = crate::fixture::demo_shell_state();
-        let shell = |env: &str, title: &str| {
-            let mut project = fixture.projects[0].clone();
-            project.id = "project:shared".to_owned();
-            project.workspace_root = "/srv/workspace".to_owned();
-            project.title = title.to_owned();
-            project.repository_identity = None;
-            let mut thread = fixture.threads[0].clone();
-            thread.id = format!("thread-{env}");
-            thread.project_id = project.id.clone();
-            thread.orbit_project = None;
-            ShellState::from_parts(vec![project], vec![thread], vec![], Some(1))
-        };
-        let primary = shell("primary", "Primary");
-        let mut linked = conn_state::environments::LinkedShells::default();
-        for (env, title) in [("dlf", "dlf-leden"), ("orbit", "Orbit Panel")] {
-            linked.ensure(env, env);
-            linked.restore(env, shell(env, title));
-        }
-        let merged = linked.merged("primary", "Primary", &primary);
-        let labels = merged.shell.project_group_labels(Some(&merged.origins));
-        for (env, title) in [
-            ("primary", "Primary"),
-            ("dlf", "dlf-leden"),
-            ("orbit", "Orbit Panel"),
-        ] {
-            let thread = merged
-                .shell
-                .find_thread(&format!("thread-{env}"))
-                .expect("thread");
-            assert!(filing(thread).is_none());
-            assert_eq!(
-                thread_project_label(&merged.shell, &labels, thread),
-                Some(title)
-            );
-            assert_eq!(
-                merged
-                    .shell
-                    .project_for_thread(&thread.id, &thread.project_id)
-                    .map(|p| p.title.as_str()),
-                Some(title)
-            );
-        }
-    }
 
     #[test]
     fn thread_search_matches_title_project_and_branch() {
@@ -3154,14 +2938,6 @@ mod tests {
     }
 
     #[test]
-    fn working_duration_matches_conn_format() {
-        assert_eq!(format_working_duration(-5), "0s");
-        assert_eq!(format_working_duration(42), "42s");
-        assert_eq!(format_working_duration(125), "2m");
-        assert_eq!(format_working_duration(3 * 3600 + 7 * 60), "3h 7m");
-    }
-
-    #[test]
     fn middle_truncate_keeps_prefix_and_suffix() {
         assert_eq!(middle_truncate("main", 10), "main");
         let out = middle_truncate("feat/wave1-sidebar-context-header", 15);
@@ -3169,47 +2945,6 @@ mod tests {
         assert!(out.starts_with("feat/wa"));
         assert!(out.ends_with("header"));
         assert!(out.contains('…'));
-    }
-
-    #[test]
-    fn status_labels_and_icons_exist() {
-        use gpui_kit::AssetSource as _;
-        let assets = crate::superhero::AppAssets;
-        for status in [
-            RowStatus::Working,
-            RowStatus::Goal,
-            RowStatus::Waiting,
-            RowStatus::Approval,
-            RowStatus::Input,
-            RowStatus::Failed,
-            RowStatus::Done,
-        ] {
-            assert!(!status.label().is_empty());
-            assert!(
-                assets.load(status.icon()).ok().flatten().is_some(),
-                "status icon {} exists",
-                status.icon()
-            );
-        }
-        for path in [
-            "superhero/pin.svg",
-            "superhero/unpin.svg",
-            "superhero/undo.svg",
-            "superhero/check.svg",
-            "superhero/folder-git.svg",
-        ] {
-            assert!(assets.load(path).ok().flatten().is_some(), "{path} exists");
-        }
-    }
-
-    #[test]
-    fn questions_and_approvals_get_the_yellow_warning_dot() {
-        let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
-        let tokens = Tokens::derive(&theme);
-        let warning = hsla(tokens.warning);
-        assert_eq!(RowStatus::Input.dot_color(&tokens), warning);
-        assert_eq!(RowStatus::Approval.dot_color(&tokens), warning);
-        assert_ne!(RowStatus::Waiting.dot_color(&tokens), warning);
     }
 
     #[test]
@@ -3402,15 +3137,6 @@ mod tests {
             [by_message.id.as_str()],
             "the title match is not listed twice, and the message match follows"
         );
-    }
-
-    #[test]
-    fn recede_rules_follow_conn() {
-        assert!(should_recede(None, false));
-        assert!(!should_recede(None, true));
-        assert!(should_recede(Some(RowStatus::Working), false));
-        assert!(!should_recede(Some(RowStatus::Input), false));
-        assert!(!should_recede(Some(RowStatus::Done), false));
     }
 
     #[test]

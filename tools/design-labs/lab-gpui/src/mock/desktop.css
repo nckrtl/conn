@@ -188,7 +188,8 @@ header {
   height: 50px;
   flex: none;
   background: var(--side);
-  border-top-left-radius: 14px;
+  /* Concentric with the pill search field: 16px pill radius + 8px inset. */
+  border-top-left-radius: 24px;
   border-top: 0.5px solid var(--line);
 }
 .search {
@@ -222,7 +223,7 @@ textarea {
   border-bottom-left-radius: 14px;
 }
 .thread-row {
-  height: 60px;
+  min-height: 36px;
   margin-bottom: 4px;
   width: 100%;
   display: flex;
@@ -230,7 +231,7 @@ textarea {
   gap: 8px;
   align-items: flex-start;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: 999px;
   color: color-mix(in srgb, var(--ink) 68%, var(--side));
 }
 .thread-row:hover {
@@ -1037,12 +1038,52 @@ dt {
 .sidebar > header {
   padding-left: 36px;
 }
+/* GPUI thread_list.rs top row: a pill search field and a pill group for filter and new thread. */
+.sidebar .search-row {
+  gap: 8px;
+}
 .sidebar .search {
   height: 32px;
-  background: transparent;
+  gap: 8px;
+  padding: 0 10px 0 9px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--native-sidebar) 92%, var(--ink));
+  border: 1px solid color-mix(in oklab, var(--native-sidebar) 82%, var(--ink));
+  cursor: text;
+}
+.sidebar .search:hover,
+.sidebar .search:focus-within {
+  background: color-mix(in oklab, var(--native-sidebar) 88%, var(--ink));
+}
+.sidebar .search:focus-within {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 35%, transparent);
 }
 .sidebar .search input {
+  padding-left: 0;
   font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.search-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  height: 32px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--native-sidebar) 91%, var(--ink));
+  border: 1px solid color-mix(in oklab, var(--native-sidebar) 82%, var(--ink));
+}
+.search-actions .tool {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  color: color-mix(in srgb, var(--muted) 80%, transparent);
+}
+.search-actions .tool:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
 }
 .toolbar-glyph,
 .rail-static {
@@ -1290,6 +1331,25 @@ dt {
 }
 .conversation > header .slash {
   margin-inline: 4px;
+}
+/* Subagent breadcrumb: the parent thread link shrinks before the subagent's own title does. */
+.parent-crumb {
+  flex: 0 100 auto;
+  min-width: 48px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted);
+  text-align: left;
+}
+.parent-crumb:hover {
+  color: var(--ink);
+}
+.conversation > header .title {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 .composer .model-button {
   font-size: 13px;
@@ -1807,6 +1867,153 @@ dt {
 }
 .thread-row .row-copy strong {
   margin-right: 28px;
+}
+.thread-row .row-copy {
+  grid-template-columns: minmax(0, 1fr);
+}
+/* A thread and its listed subagents. Each is its own button with its own hover and selection. */
+.thread-group {
+  margin-bottom: 6px;
+}
+.thread-group > .thread-row {
+  margin-bottom: 0;
+}
+/* Subagent rows match thread rows (36px, 8px above and below the text). Rows in a group sit 2px
+   apart so highlights never touch; text gaps are 18px (8 + 2 + 8). */
+.thread-row + .subagent,
+.subagent + .subagent {
+  margin-top: 2px;
+}
+/* Subagent rows: 36px tall; the title column starts 34px in (10px inset + 16px mark + 8px gap). */
+.subagent {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 34px;
+  border-radius: 999px;
+  text-align: left;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.subagent:hover {
+  background: var(--hover);
+}
+.subagent[aria-current] {
+  background: var(--selected);
+  color: var(--ink);
+}
+.subagent[aria-current] .subagent-title {
+  font-weight: 500;
+}
+/* Tree guides sit under the thread mark (18px from the row edge). Each elbow ends at its row's
+   middle and overlaps the one above past its 6px corner, so the trunk stays unbroken. */
+.subagent::after {
+  content: "";
+  position: absolute;
+  left: 18px;
+  top: -26px;
+  width: 10px;
+  height: 44px;
+  box-sizing: border-box;
+  border-left: 1px solid color-mix(in srgb, var(--muted) 35%, var(--side));
+  border-bottom: 1px solid color-mix(in srgb, var(--muted) 35%, var(--side));
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
+}
+/* The first elbow starts 7px below the thread mark. */
+.thread-row + .subagent::after {
+  top: -5px;
+  height: 23px;
+}
+/* Brand logos fill their whole box, unlike the 16px project tile, so 14px reads as the same size. */
+.subagent-mark {
+  position: relative;
+  display: flex;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  align-items: center;
+  justify-content: center;
+}
+.subagent-mark > .icon {
+  width: 14px;
+  height: 14px;
+  opacity: 0.85;
+}
+.subagent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Status badge on the top-right corner of a project mark or provider icon. */
+.thread-group {
+  --badge: 10px;
+}
+/* The 1.5px ring paints the row's own surface (sidebar plus any hover or selected overlay), so it
+   cuts the badge out of the icon in every row state. */
+.status-badge {
+  --ring: transparent;
+  position: absolute;
+  top: calc(var(--badge) / -2 - 0.5px);
+  right: calc(var(--badge) / -2 - 0.5px);
+  width: var(--badge);
+  height: var(--badge);
+  box-sizing: content-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid transparent;
+  border-radius: 50%;
+  background:
+    linear-gradient(var(--ring), var(--ring)) border-box,
+    var(--side) border-box;
+}
+.thread-row:hover .status-badge,
+.subagent:hover .status-badge {
+  --ring: var(--hover);
+}
+.thread-row[aria-current] .status-badge,
+.subagent[aria-current] .status-badge {
+  --ring: var(--selected);
+}
+.status-badge .icon {
+  width: 100%;
+  height: 100%;
+  opacity: 1;
+}
+.status-badge .icon svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.status-badge[data-status="waiting"] .icon {
+  color: var(--muted);
+}
+/* Amber is reserved for questions. */
+.status-badge[data-status="question"] .icon {
+  color: #dd9d49;
+}
+.status-badge[data-status="working"]::before {
+  content: "";
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, #55a8ee 30%, transparent);
+  border-top-color: #55a8ee;
+  animation: subagent-spin 0.9s linear infinite;
+}
+@keyframes subagent-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .thread-row .waiting {
   background: #418ce7;

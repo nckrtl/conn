@@ -30,7 +30,7 @@
   right: 8px;
 }
 
-.m-tasks .m-row:has(.m-dot-core[data-state="working"]) .m-row-title {
+.m-tasks .m-row:has(.m-subagent-badge[data-state="working"]) .m-row-title {
   font-weight: 400;
 }
 /* Inline at the end of the meta properties, after a dot separator. */
@@ -47,5 +47,19 @@
   color: var(--color-adaptive-violet-600-400);
 }
 .m-task-pr[data-state="closed"] {
+  color: var(--color-danger-foreground);
+}
+
+/* Line diff at the end of the title line. */
+.m-task-diff {
+  flex: none;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.m-task-diff [data-kind="add"] {
+  color: var(--color-adaptive-emerald-700-300);
+}
+.m-task-diff [data-kind="del"] {
   color: var(--color-danger-foreground);
 }

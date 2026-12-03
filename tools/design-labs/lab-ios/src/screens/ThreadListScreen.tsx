@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { FilterPopover, ListHeader } from "../components/FilteredListHeader";
+import { ProviderIcon } from "../components/Icon";
+import { StatusBadge as SubagentBadge, badgeLabel } from "../components/StatusDot";
 import { ProjectListRow } from "../components/ProjectListRow";
-import type { ListThread } from "../data/fixtures";
+import type { ListSubagent, ListThread } from "../data/fixtures";
 import "./ThreadListScreen.css";
 
 const environments = { laptop: "Local", server: "Server", cloud: "Cloud" } as const;
@@ -9,11 +11,13 @@ const environments = { laptop: "Local", server: "Server", cloud: "Cloud" } as co
 export function ThreadListScreen({
   rows,
   open,
+  openSubagent,
   query,
   light,
 }: {
   rows: readonly ListThread[];
   open: (row: ListThread) => void;
+  openSubagent: (parent: ListThread, subagent: ListSubagent) => void;
   query: string;
   light: boolean;
 }) {
@@ -77,20 +81,43 @@ export function ThreadListScreen({
             }
           </FilterPopover>
         </ListHeader>
-        {visibleRows.map((t) => (
-          <ProjectListRow
-            key={t.key ?? t.title}
-            project={t.project}
-            light={light}
-            status={t.state}
-            title={t.title}
-            onOpen={() => open(t)}
-          >
-            <span className="ios-sparkle">✦</span> · {t.project}
-            {t.branch ? " · " + t.branch : ""} · {t.time}
-          </ProjectListRow>
-        ))}
+        {visibleRows.map((t) => {
+          // Idle subagents stay out of the list: only working or waiting ones show.
+          const active = (t.subagents ?? []).filter((a) => a.state !== "idle");
+          return (
+            <div className="m-thread-group" key={t.key ?? t.title}>
+              <ProjectListRow
+                project={t.project}
+                light={light}
+                status={t.state}
+                title={t.title}
+                onOpen={() => open(t)}
+                // Same badges as tasks; the clock also shows while a subagent works.
+                statusBadge={
+                  active.some((a) => a.state === "working") ? (
+                    <SubagentBadge state="waiting" label="Waiting on a subagent" />
+                  ) : (
+                    <SubagentBadge state={t.state} label={badgeLabel[t.state]} />
+                  )
+                }
+              />
+              {active.map((a) => (
+                <button className="m-subagent" key={a.key} onClick={() => openSubagent(t, a)}>
+                  <span className="m-subagent-mark">
+                    <ProviderIcon provider={a.provider} size={18} />
+                    <SubagentBadge
+                      state={a.state === "working" ? "working" : "waiting"}
+                      label={a.state === "working" ? "Working" : "Waiting on another subagent"}
+                    />
+                  </span>
+                  <span className="m-subagent-title">{a.title}</span>
+                </button>
+              ))}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
 }
+

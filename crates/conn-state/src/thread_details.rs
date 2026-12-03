@@ -13,7 +13,7 @@ use conn_contract::{
 };
 
 use crate::{
-    RunStatus, ShellState, SubagentModel, ThreadShell, ThreadState, TimelineEntry, TurnItemStatus,
+    ShellState, SubagentModel, ThreadShell, ThreadState, TimelineEntry, TurnItemStatus,
     format_duration, parse_iso8601_epoch_ms, providers::ModelCatalog, sidebar_rows::parks_at_idle,
     subagent_settled,
 };
@@ -113,7 +113,24 @@ impl<'a> ThreadRecord<'a> {
         }
     }
 
-    fn lineage(self) -> &'a Lineage {
+    #[must_use]
+    pub fn title(self) -> &'a str {
+        record_field!(self, title)
+    }
+
+    pub(crate) fn delegated_from(self) -> Option<&'a conn_contract::OrchestrationV2LinkedSender> {
+        record_field!(self, delegated_from).as_ref()
+    }
+
+    /// The delegate's immediate remote parent. Local subagents and side chats can inherit
+    /// `delegatedFrom` from their owner, so their own lineage takes precedence.
+    #[must_use]
+    pub fn delegating_parent(self) -> Option<&'a conn_contract::OrchestrationV2LinkedSender> {
+        self.delegated_from()
+            .filter(|_| crate::shell::is_listed_lineage(self.lineage()))
+    }
+
+    pub(crate) fn lineage(self) -> &'a Lineage {
         record_field!(self, lineage)
     }
 
@@ -212,6 +229,40 @@ impl ThreadAgentState {
             }
             ShellStatus::Idle => Self::Idle,
         }
+    }
+
+    /// A native child can run inside its parent's turn without acquiring a run of its own.
+    #[must_use]
+    pub fn needs_parent_record(child: &ThreadShell) -> bool {
+        child.status == ShellStatus::Idle
+            && child.latest_run_id.is_none()
+            && child.active_run_id.is_none()
+            && ThreadRecord::from(child).delegating_parent().is_none()
+    }
+
+    /// Native agents may have no run of their own. Their status lives on the parent's task.
+    #[must_use]
+    pub fn for_child(child: &ThreadShell, parent: Option<&ThreadState>) -> Self {
+        let shell = Self::from_shell(child.status);
+        if !Self::needs_parent_record(child) {
+            return shell;
+        }
+        let Some(parent) = parent else { return shell };
+        let record = parent
+            .current_subagents()
+            .filter(|record| {
+                record.remote_child.is_none()
+                    && record.child_thread_id.as_deref() == Some(child.id.as_str())
+            })
+            .max_by_key(|record| {
+                (
+                    record.live(),
+                    &record.started_at,
+                    &record.updated_at,
+                    &record.id,
+                )
+            });
+        record.map_or(shell, |record| Self::from_item(record.status))
     }
 
     #[must_use]
@@ -440,7 +491,7 @@ fn shell_agent(child: &ThreadShell, timeline: Option<&ThreadState>, now_secs: i6
             _ => None,
         })
     });
-    let state = match ThreadAgentState::from_shell(child.status) {
+    let state = match ThreadAgentState::for_child(child, timeline) {
         // A row the sidebar shows as working is running, whatever its last run says.
         s if shell_thread_live(child) && !s.is_live() => ThreadAgentState::Running,
         s => s,
@@ -590,16 +641,8 @@ fn record_agents(
         })
         .collect();
     let mut records: Vec<_> = timeline
-        .subagents
-        .values()
+        .current_subagents()
         .filter(|record| !listed.contains(record.id.as_str()))
-        .filter(|record| {
-            record
-                .run_id
-                .as_deref()
-                .and_then(|run| timeline.run_status(run))
-                != Some(RunStatus::RolledBack)
-        })
         .collect();
     records.sort_by(|a, b| (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id)));
     for record in records {

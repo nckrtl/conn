@@ -923,16 +923,6 @@ impl ConnApp {
         }
     }
 
-    /// The projects that are scratch projects on their own environment (`isScratchProject`).
-    pub(crate) fn scratch_project_ids(&self) -> HashSet<String> {
-        self.shell
-            .projects
-            .iter()
-            .filter(|project| self.is_scratch_project(&project.id, Some(&project.workspace_root)))
-            .map(|project| project.id.clone())
-            .collect()
-    }
-
     /// The machine icon of the primary environment's rows.
     pub(crate) fn primary_machine_icon(&self) -> &'static str {
         machine_icon_path(self.linked.primary_machine.as_deref())

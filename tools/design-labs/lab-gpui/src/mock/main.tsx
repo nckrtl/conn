@@ -34,6 +34,7 @@ import {
 import { walkthroughReveal, type FileLocation, type FileSelection } from "./FilesPanel";
 import {
   comparisonThreads,
+  subagentThreads,
   delegationThread,
   defaultThread,
   filesThread,
@@ -71,7 +72,7 @@ function readRoute() {
   const start = Math.max(1, Number.parseInt(params.get("start") ?? "", 10) || 1);
   const end = Math.max(start, Number.parseInt(params.get("end") ?? "", 10) || start);
   return {
-    thread: comparisonThreads.find((t) => t.id === id) ?? delegationThread,
+    thread: [...comparisonThreads, ...subagentThreads].find((t) => t.id === id) ?? delegationThread,
     panel,
     item: params.get("item") ?? "",
     section: params.get("section") ?? "",
@@ -306,6 +307,10 @@ function DesktopLab() {
     "--sidebar-width": sidebarWidth + "px",
     "--panel-width": panelWidth + "px",
   });
+  // A subagent's breadcrumb puts its parent thread in front of its own title.
+  const parentThread = thread.parentId
+    ? comparisonThreads.find((t) => t.id === thread.parentId)
+    : undefined;
   const matched = comparisonThreads.filter(
     (t) =>
       (!project || t.project === project) &&
@@ -388,17 +393,14 @@ function DesktopLab() {
                 onChange={(e) => setQuery(e.target.value)}
               />
             </label>
-            <Tool
-              icon="filter"
-              label="Filter by project"
-              aria-expanded={filter}
-              onClick={() => setFilter(!filter)}
-            />
-            <span className="toolbar-glyph">
-              <Icon name="folder-add" />
-            </span>
-            <span className="toolbar-glyph">
-              <Icon name="compose" />
+            <span className="search-actions">
+              <Tool
+                icon="filter"
+                label="Filter by project"
+                aria-expanded={filter}
+                onClick={() => setFilter(!filter)}
+              />
+              <Tool icon="compose" label="New thread" />
             </span>
             {filter && (
               <div className="menu">
@@ -418,43 +420,69 @@ function DesktopLab() {
             )}
           </div>
           <div className="thread-list">
-            {matched.map((t) => (
-              <button
-                className="thread-row"
-                key={t.id}
-                aria-current={t.id === thread.id ? "page" : undefined}
-                onClick={() => {
-                  navigate(t.id, panel);
-                  if (innerWidth < 760) setSidebar(false);
-                }}
-              >
-                <span className="mark-wrap">
-                  {t.mark ? <Icon name={t.mark} /> : <ProjectMark name={t.project} />}
-                  {t.waiting && <i className="waiting" />}
-                </span>
-                <span className="row-copy">
-                  <strong>{t.title}</strong>
-                  <small>
-                    <Icon
-                      name={
-                        t.provider ??
-                        (t.waiting || t.id === "delegation-smoke" ? "claude" : "openai")
-                      }
-                    />
-                    <b>·</b>
-                    {t.id === "delegation-smoke" ? "General" : (t.group ?? t.project)}
-                    {t.branch && (
-                      <>
-                        <b>·</b>
-                        <span className="branch-name">{t.branch}</span>
-                      </>
-                    )}
-                    <b>·</b>
-                    {t.age}
-                  </small>
-                </span>
-              </button>
-            ))}
+            {matched.map((t) => {
+              // Idle subagents stay out of the list: only working or waiting ones show.
+              const active = (t.subagents ?? []).filter((a) => a.status !== "idle");
+              const open = (id: string) => {
+                navigate(id, panel);
+                if (innerWidth < 760) setSidebar(false);
+              };
+              return (
+                <div className="thread-group" key={t.id}>
+                  <button
+                    className="thread-row"
+                    aria-current={t.id === thread.id ? "page" : undefined}
+                    onClick={() => open(t.id)}
+                  >
+                    <span className="mark-wrap">
+                      {t.mark ? <Icon name={t.mark} /> : <ProjectMark name={t.project} />}
+                      {t.question ? (
+                        <span
+                          className="status-badge"
+                          data-status="question"
+                          title="Waiting on your answer"
+                        >
+                          <Icon name="help" />
+                        </span>
+                      ) : (
+                        active.some((a) => a.status === "working") && (
+                          <span
+                            className="status-badge"
+                            data-status="waiting"
+                            title="Waiting on a subagent"
+                          >
+                            <Icon name="clock" />
+                          </span>
+                        )
+                      )}
+                    </span>
+                    <span className="row-copy">
+                      <strong>{t.title}</strong>
+                    </span>
+                  </button>
+                  {active.map((a) => (
+                    <button
+                      className="subagent"
+                      key={a.id}
+                      aria-current={a.id === thread.id ? "page" : undefined}
+                      onClick={() => open(a.id)}
+                    >
+                      <span className="subagent-mark">
+                        <Icon name={a.provider} />
+                        <span
+                          className="status-badge"
+                          data-status={a.status}
+                          title={a.status === "working" ? "Working" : "Waiting on another subagent"}
+                        >
+                          {a.status === "waiting" && <Icon name="clock" />}
+                        </span>
+                      </span>
+                      <span className="subagent-title">{a.title}</span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
             {!matched.length && <p className="empty">No matching threads</p>}
           </div>
           <Seam
@@ -472,6 +500,18 @@ function DesktopLab() {
           <Icon name="folder" />
           <span className="project-name">{thread.project}</span>
           <span className="slash">/</span>
+          {parentThread && (
+            <>
+              <button
+                className="parent-crumb"
+                title={parentThread.title}
+                onClick={() => navigate(parentThread.id, panel)}
+              >
+                {parentThread.title}
+              </button>
+              <span className="slash">/</span>
+            </>
+          )}
           <strong className="title">{thread.title}</strong>
           <div className="spacer" />
           <Tool

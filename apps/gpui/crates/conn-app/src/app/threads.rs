@@ -414,6 +414,34 @@ impl ConnApp {
         }
     }
 
+    /// Native children without a run need their parent's projection while its turn or
+    /// background subagents are active, even if a different thread is selected.
+    fn sidebar_agent_parents(&self) -> impl Iterator<Item = &str> {
+        let parents: HashSet<_> = self
+            .shell
+            .every_thread()
+            .filter(|t| {
+                t.deleted_at.is_none()
+                    && t.archived_at.is_none()
+                    && conn_state::thread_details::ThreadAgentState::needs_parent_record(t)
+            })
+            .filter_map(|t| self.shell.agent_parent_id(t))
+            .collect();
+        self.shell
+            .every_thread()
+            .filter(move |t| {
+                parents.contains(t.id.as_str())
+                    && (t.active_run_id.is_some()
+                        || conn_state::thread_details::shell_thread_live(t)
+                        || self.thread(&t.id).is_some_and(|projection| {
+                            projection
+                                .current_subagents()
+                                .any(|r| r.remote_child.is_none() && r.live())
+                        }))
+            })
+            .map(|t| t.id.as_str())
+    }
+
     /// Opens what the screen shows (the selected thread, the children asking for approval) and
     /// the hovered thread being prefetched, and closes the rest.
     pub(super) fn sync_open_threads(&mut self, cx: &mut Context<'_, Self>) {
@@ -428,6 +456,7 @@ impl ConnApp {
             .chain(self.child_approvals.open_children())
             .chain(self.speculative.thread())
             .chain(self.task_agent_thread())
+            .chain(self.sidebar_agent_parents())
         {
             if let Some(env) = self.thread_env(id) {
                 want.insert((env.to_owned(), id.to_owned()));

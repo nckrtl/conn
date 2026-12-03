@@ -15,15 +15,17 @@ import {
   APPROVAL_THREAD,
   TASKS,
   FEED_THREAD,
+  IDLE_THREADS_AGENT_KEY,
   LIST_THREADS,
   QUESTION_SCENARIOS,
   WORKING_THREADS,
   type LabThread,
   type LabAttachment,
   type ListThread,
+  type ListSubagent,
 } from "./data/fixtures";
 import { demoThread, listRow, demoFilingProject } from "./data/iosDemo";
-import type { LabUrlState } from "./urlState";
+import { PHONE_THREADS_STORAGE_KEY, type LabUrlState } from "./urlState";
 
 const TaskDetailScreen = lazy(() => import("./screens/TaskDetailScreen"));
 const PullRequestDetailScreen = lazy(() => import("./screens/PullRequestDetailScreen"));
@@ -36,10 +38,9 @@ export function usePhoneFixtures() {
     paired: true,
     linked: false,
   });
-  const storageKey = "conn.ios-lab.threads.v1";
   const [threads, setThreads] = useState<LabThread[]>(() => {
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+      const saved: unknown = JSON.parse(localStorage.getItem(PHONE_THREADS_STORAGE_KEY) ?? "[]");
       if (
         Array.isArray(saved) &&
         saved.length &&
@@ -52,7 +53,11 @@ export function usePhoneFixtures() {
             Array.isArray(t.entries),
         )
       )
-        return saved;
+        return saved.map((thread: LabThread) =>
+          thread.key === FEED_THREAD.key && thread.parentTitle
+            ? { ...thread, key: IDLE_THREADS_AGENT_KEY }
+            : thread,
+        );
     } catch {
       /* Use the bundled fixtures if the local preview cache is unavailable. */
     }
@@ -62,7 +67,7 @@ export function usePhoneFixtures() {
     const next = [t, ...threads.filter((v) => v.key !== t.key)];
     setThreads(next);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
+      localStorage.setItem(PHONE_THREADS_STORAGE_KEY, JSON.stringify(next));
     } catch {
       /* Changes are still available for the current preview. */
     }
@@ -144,6 +149,20 @@ export function NativeWorkspace({
     if (!existing) fixtures.remember(t);
     go("thread", t.key);
   }
+  function openSubagent(parent: ListThread, subagent: ListSubagent) {
+    const existing = fixtures.threads.find((t) => t.key === subagent.key);
+    const t = existing ?? {
+      ...FEED_THREAD,
+      key: subagent.key,
+      title: subagent.title,
+      parentTitle: parent.title,
+      project: parent.project,
+      branch: parent.branch ?? "",
+      instanceId: subagent.provider,
+    };
+    if (!existing) fixtures.remember(t);
+    go("thread", t.key);
+  }
   function send(text: string, attachments: readonly LabAttachment[] = []) {
     fixtures.remember({
       ...thread,
@@ -154,7 +173,13 @@ export function NativeWorkspace({
       entries: [...thread.entries, { kind: "user", text, attachments, minutesAgo: 0 }],
     });
   }
-  const rows = fixtures.threads.map(listRow);
+  // Subagent threads open from their parent's row, never as list rows of their own.
+  const populatedRows = [...LIST_THREADS, ...WORKING_THREADS];
+  const rows = fixtures.threads.filter((t) => !t.parentTitle).map((thread) => {
+    const row = listRow(thread);
+    const fixture = populatedRows.find((candidate) => candidate.title === row.title);
+    return fixture && state === "populated" ? { ...fixture, key: thread.key } : row;
+  });
   return (
     <>
       {(screen === "thread-list" || screen === "settings") && (
@@ -164,13 +189,14 @@ export function NativeWorkspace({
             state === "populated"
               ? [
                   ...rows,
-                  ...[...LIST_THREADS, ...WORKING_THREADS].filter(
+                  ...populatedRows.filter(
                     (r) => !rows.some((t) => t.title === r.title),
                   ),
                 ]
               : rows
           }
           open={open}
+          openSubagent={openSubagent}
           query={query}
         />
       )}
@@ -261,7 +287,10 @@ export function NativeWorkspace({
                 : undefined
             }
             onOpenTask={openTask}
-            onBack={() => go("thread-list")}
+            onBack={() => {
+              if (window.history.state?.fromScreen === "thread-list") window.history.back();
+              else go("thread-list");
+            }}
             onSend={send}
             finishQuestion={(answer) => {
               if (answer) send(answer);

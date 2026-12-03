@@ -73,6 +73,7 @@ impl Render for ShellRegion {
 pub(crate) struct ShellRegions {
     pub(crate) sidebar: Entity<ShellRegion>,
     pub(crate) header: Entity<ShellRegion>,
+    pub(crate) spinners: Entity<crate::sidebar::status_badge::SidebarSpinners>,
 }
 
 impl ShellRegions {
@@ -80,6 +81,7 @@ impl ShellRegions {
         let app = cx.entity();
         Self {
             sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, cx)),
+            spinners: cx.new(|_| Default::default()),
             header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, cx)),
         }
     }

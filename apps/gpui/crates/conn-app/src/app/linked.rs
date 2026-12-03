@@ -215,6 +215,23 @@ pub(super) struct LinkedEnvironments {
     merges: MergeCounts,
     /// How linked event batches caught up, for tests.
     batches: LinkedBatchCounts,
+    /// What the thread link directory was last scanned from; `None` marks it stale
+    /// ([`ConnApp::thread_directory_stale`]).
+    directory: Option<DirectoryKey>,
+    /// How often the thread link directory was scanned, for tests.
+    directory_scans: u64,
+}
+
+/// What the thread link directory was built from, besides the rows' titles: a change to any of
+/// it scans again. The rows' own changes mark it stale where they apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DirectoryKey {
+    /// The merged list's allocation and length: a replaced shell is another list.
+    threads_at: usize,
+    threads: usize,
+    primary: Vec<String>,
+    opened: Option<(String, Option<String>)>,
+    task_agent: Option<(String, Option<String>)>,
 }
 
 /// How linked event batches caught up with what they changed.
@@ -1207,6 +1224,7 @@ impl ConnApp {
             &self.linked.origins,
         );
         self.linked.merges.full += 1;
+        self.invalidate_thread_directory();
         self.apply_unlisted_environments();
     }
 
@@ -1784,8 +1802,10 @@ impl ConnApp {
         if !self.linked.settings.set_enabled(environment_id, enabled) {
             return;
         }
-        // The user's switch is a retry: a failed pairing does not hold it back.
+        // The user's switch is a retry: neither a failed pairing nor the last attempt holds it
+        // back.
         self.linked.pair_failures.remove(environment_id);
+        self.linked.pair_attempted_at_ms.remove(environment_id);
         self.linked.save_settings();
         if enabled {
             self.linked.restore_cached(environment_id);
@@ -1824,6 +1844,7 @@ impl ConnApp {
             return;
         }
         self.linked.pair_failures.remove(server_id);
+        self.linked.pair_attempted_at_ms.remove(server_id);
         self.linked.save_settings();
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);
@@ -2103,8 +2124,10 @@ impl ConnApp {
             }
         }
         self.linked.pairing.clear();
-        // Another primary connection is another route to Orbit: failed pairings start over.
+        // Another primary connection is another route to Orbit: pairings start over.
         self.linked.pair_failures.clear();
+        self.linked.pair_attempted_at_ms.clear();
+        self.invalidate_thread_directory();
         self.linked.urls.clear();
         self.linked.machines.clear();
         self.linked.configs.clear();
@@ -2123,38 +2146,9 @@ impl ConnApp {
         }
         let primary_id = self.primary_environment_id();
         let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
-        let held: HashSet<String> = self
-            .linked
-            .set
-            .as_ref()
-            .map(|set| set.environment_ids().into_iter().collect())
-            .unwrap_or_default();
-        let targets: Vec<_> = self
-            .orbit
-            .fleet
-            .nodes
-            .iter()
-            .chain(self.orbit.fleet.instances.iter())
-            .cloned()
-            .collect();
-        let mut pairing_held = held;
-        pairing_held.extend(self.linked.pairing.iter().cloned());
+        let targets = self.linked_targets();
         let now = now_ms();
-        let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
-        let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
-        let demand = self.linked_demand();
-        let pair_attempted_at_ms = self.pair_waits();
-        let plan = plan_linked_environments(&LinkedPlanInput {
-            targets: &targets,
-            primary_id: Some(primary_id.as_str()),
-            saved: &saved,
-            held: &pairing_held,
-            pair_attempted_at_ms: &pair_attempted_at_ms,
-            instance_opt_in: &opt_in,
-            disabled: &disabled,
-            demand: Some(&demand),
-            now_ms: now,
-        });
+        let plan = self.linked_plan(&targets, &primary_id, &saved, now);
 
         let mut changed = false;
         // The primary environment is listed by its own connection, so a saved copy of it goes.
@@ -2257,6 +2251,58 @@ impl ConnApp {
             self.sync_chat(cx);
             cx.notify();
         }
+    }
+
+    /// Every server the Orbit fleet lists: Nodes, then Instances.
+    fn linked_targets(&self) -> Vec<conn_desktop::orbit::OrbitServerTarget> {
+        self.orbit
+            .fleet
+            .nodes
+            .iter()
+            .chain(self.orbit.fleet.instances.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// What [`plan_linked_environments`] says to connect, pair and drop now.
+    fn linked_plan(
+        &self,
+        targets: &[conn_desktop::orbit::OrbitServerTarget],
+        primary_id: &str,
+        saved: &HashSet<String>,
+        now: i64,
+    ) -> conn_desktop::orbit::linked::LinkedPlan {
+        let mut held: HashSet<String> = self
+            .linked
+            .set
+            .as_ref()
+            .map(|set| set.environment_ids().into_iter().collect())
+            .unwrap_or_default();
+        held.extend(self.linked.pairing.iter().cloned());
+        let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
+        let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
+        let demand = self.linked_demand();
+        let pair_attempted_at_ms = self.pair_waits();
+        plan_linked_environments(&LinkedPlanInput {
+            targets,
+            primary_id: Some(primary_id),
+            saved,
+            held: &held,
+            pair_attempted_at_ms: &pair_attempted_at_ms,
+            instance_opt_in: &opt_in,
+            disabled: &disabled,
+            demand: Some(&demand),
+            now_ms: now,
+        })
+    }
+
+    /// Test helper: the environments the planner would pair with now.
+    #[cfg(test)]
+    pub(crate) fn planned_pairings_for_test(&self) -> Vec<String> {
+        let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        let targets = self.linked_targets();
+        self.linked_plan(&targets, &self.primary_environment_id(), &saved, now_ms())
+            .pair
     }
 
     /// Records a linked environment's connection status; a subagent waiting for it opens once
@@ -2424,6 +2470,10 @@ impl ConnApp {
         error: &str,
         cx: &mut Context<'_, Self>,
     ) -> Option<i64> {
+        // As `pair_linked` records it before the mint.
+        self.linked
+            .pair_attempted_at_ms
+            .insert(environment_id.to_owned(), now_ms());
         self.pairing_failed(environment_id, environment_id, error, cx);
         self.linked
             .pair_failures
@@ -2556,12 +2606,16 @@ impl ConnApp {
         self.settle_linked_changes(changes, cx);
         self.schedule_linked_shell_save(cx);
         let remerged = self.linked.merges.full != full_merges;
+        if titles_changed || remerged {
+            self.invalidate_thread_directory();
+        }
         let chat = shows
             || projects_changed
             || remerged
             || changed_threads
                 .iter()
-                .any(|id| self.linked_change_reaches_chat(id));
+                .any(|id| self.linked_change_reaches_chat(id))
+            || (shells_changed && self.child_approvals_moved());
         let subagents_changed = std::mem::take(&mut self.threads.subagents_changed);
         if subagents_changed {
             self.schedule_work_demand(cx);
@@ -2574,9 +2628,9 @@ impl ConnApp {
             return;
         }
         if shells_changed {
-            if titles_changed {
-                self.sync_thread_directory(cx);
-            }
+            // Thread link chips read every title: rescanned only after one came, went or
+            // changed ([`Self::thread_directory_stale`]).
+            self.sync_thread_directory(cx);
             // A parent whose agents started or stopped elsewhere in the list opens or closes
             // its projection for the sidebar's badges.
             self.sync_open_threads(cx);
@@ -2589,8 +2643,9 @@ impl ConnApp {
     }
 
     /// Whether a change to the merged shell's thread `id` reaches the chat or the right panel:
-    /// it is the open thread, its parent, a child of it (its subagent cards and approvals), a
-    /// thread waiting to open, or it left the list (its parent can no longer be told).
+    /// it is the open thread or an ancestor of it, a descendant of it at any depth (its subagent
+    /// cards and approvals), a thread waiting to open, or it left the list (its parent can no
+    /// longer be told).
     fn linked_change_reaches_chat(&self, id: &str) -> bool {
         let selected = self.layout.selected_thread_id.as_deref();
         if selected == Some(id)
@@ -2599,18 +2654,130 @@ impl ConnApp {
         {
             return true;
         }
-        let Some(thread) = self.shell.find_thread(id) else {
+        if self.shell.find_thread(id).is_none() {
             return true;
-        };
+        }
         let Some(selected) = selected else {
             return false;
         };
-        thread.lineage.parent_thread_id.as_deref() == Some(selected)
-            || self.shell.agent_parent_id(thread) == Some(selected)
-            || self.shell.find_thread(selected).is_some_and(|open| {
-                open.lineage.parent_thread_id.as_deref() == Some(id)
-                    || self.shell.agent_parent_id(open) == Some(id)
-            })
+        self.descends_from(id, selected) || self.descends_from(selected, id)
+    }
+
+    /// Whether `ancestor` is up the chain of `id`'s parents, as the shell links them: the parent
+    /// a subagent or side chat names, or the thread that delegated a task.
+    fn descends_from(&self, id: &str, ancestor: &str) -> bool {
+        let mut seen: HashSet<&str> = HashSet::from([id]);
+        let mut current = id;
+        while let Some(thread) = self.shell.find_thread(current) {
+            let parents = [
+                thread.lineage.parent_thread_id.as_deref(),
+                self.shell.agent_parent_id(thread),
+                thread
+                    .delegated_from
+                    .as_ref()
+                    .map(|from| from.thread_id.as_str()),
+            ];
+            if parents.contains(&Some(ancestor)) {
+                return true;
+            }
+            let Some(next) = parents.into_iter().flatten().next() else {
+                return false;
+            };
+            if !seen.insert(next) {
+                return false;
+            }
+            current = next;
+        }
+        false
+    }
+
+    /// Whether the open thread's descendants asking for approval differ from the ones the chat
+    /// holds open, by the rules of [`conn_state::ShellState::child_approval_threads`]: a
+    /// grandchild that starts asking must subscribe now, whatever row changed.
+    fn child_approvals_moved(&self) -> bool {
+        let wanted: HashSet<String> = match self.layout.selected_thread_id.as_deref() {
+            Some(selected) if self.draft.is_none() => self
+                .shell
+                .child_approval_threads(selected)
+                .into_iter()
+                .map(|child| child.id)
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let open: HashSet<&str> = self.child_approvals.open_children().collect();
+        wanted.len() != open.len() || wanted.iter().any(|id| !open.contains(id.as_str()))
+    }
+
+    /// Marks the thread link directory stale: a thread came, went, took another title or moved
+    /// to another environment.
+    pub(super) fn invalidate_thread_directory(&mut self) {
+        self.linked.directory = None;
+    }
+
+    /// Whether the thread link directory must be scanned again: something marked it stale, the
+    /// merged shell was replaced, or which environment a thread lives on moved (the primary's
+    /// ids, a thread opened before its row, the Tasks agent page). Records the current state, so
+    /// the next call says no until one of those changes again. An update that only reorders the
+    /// list says no.
+    pub(super) fn thread_directory_stale(&mut self, primary: &[String]) -> bool {
+        let key = DirectoryKey {
+            threads_at: self.shell.threads.as_ptr() as usize,
+            threads: self.shell.threads.len(),
+            primary: primary.to_vec(),
+            opened: self
+                .linked
+                .opened_thread
+                .as_ref()
+                .map(|open| (open.id.clone(), open.linked_environment.clone())),
+            task_agent: self.task_agent_thread().map(|thread| {
+                (
+                    thread.to_owned(),
+                    self.task_agent_environment(thread).map(str::to_owned),
+                )
+            }),
+        };
+        if self.linked.directory.as_ref() == Some(&key) {
+            return false;
+        }
+        self.linked.directory = Some(key);
+        self.linked.directory_scans += 1;
+        true
+    }
+
+    /// Notes a primary shell item before it applies: one that adds, removes or renames a thread
+    /// marks the thread link directory stale. An update that only moves a row does not.
+    pub(super) fn note_primary_shell_item(&mut self, item: &conn_state::ShellStreamItem) {
+        use conn_contract::OrchestrationV2ShellStreamItem as Item;
+        use conn_contract::OrchestrationV2ShellStreamItemThreadRemovedLocation as Location;
+        let stale = match item {
+            Item::ThreadUpdated(updated) => {
+                let place = match updated.location {
+                    Location::Active => &self.shell.threads,
+                    Location::Archive => &self.shell.archived_threads,
+                };
+                place
+                    .iter()
+                    .find(|t| t.id == updated.thread.id)
+                    .is_none_or(|held| held.title != updated.thread.title)
+            }
+            Item::ThreadRemoved(_) | Item::Snapshot(_) => true,
+            _ => false,
+        };
+        if stale {
+            self.invalidate_thread_directory();
+        }
+    }
+
+    /// Test helper: how often the thread link directory was scanned.
+    #[cfg(test)]
+    pub(crate) fn directory_scans_for_test(&self) -> u64 {
+        self.linked.directory_scans
+    }
+
+    /// Test helper: the generation of the connection held for `environment_id`.
+    #[cfg(test)]
+    pub(crate) fn linked_generation_for_test(&self, environment_id: &str) -> Option<u64> {
+        self.linked.set.as_ref()?.generation(environment_id)
     }
 
     /// Test helper: how linked event batches caught up.
@@ -2656,14 +2823,17 @@ impl ConnApp {
     ) {
         let EnvironmentEvent {
             environment_id,
+            generation,
             event,
         } = event;
-        // An event of a connection that was just dropped.
+        // An event of a connection that was dropped, or replaced by another connection to the
+        // same environment, while it waited in the channel or in the batch: an old auth failure
+        // must not take the new connection's bearer.
         if !self
             .linked
             .set
             .as_ref()
-            .is_some_and(|set| set.contains(&environment_id))
+            .is_some_and(|set| set.is_current(&environment_id, generation))
         {
             return;
         }

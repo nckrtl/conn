@@ -60,9 +60,14 @@ impl ConnApp {
         )
     }
 
-    /// Hands the chat the thread titles its chips show, when they changed.
-    pub(super) fn sync_thread_directory(&self, cx: &mut Context<'_, Self>) {
+    /// Hands the chat the thread titles its chips show, when they changed. Scans the list only
+    /// when a thread came, went, took another title or moved environment since the last scan
+    /// ([`Self::thread_directory_stale`]), not on every chat sync.
+    pub(super) fn sync_thread_directory(&mut self, cx: &mut Context<'_, Self>) {
         let primary = self.primary_link_environments();
+        if !self.thread_directory_stale(&primary) {
+            return;
+        }
         let print = fingerprint(&primary, self.link_directory_threads());
         self.chat.update(cx, |chat, cx| {
             chat.set_thread_directory(print, || self.thread_link_directory(), cx);

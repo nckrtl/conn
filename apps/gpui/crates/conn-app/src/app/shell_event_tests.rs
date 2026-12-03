@@ -599,6 +599,221 @@ fn repeated_pairing_failures_back_off_exponentially_without_merging_or_drawing(
     assert_eq!((retry_at - started + 500) / 1000, 30);
 }
 
+#[gpui_kit::test]
+fn a_grandchild_that_starts_asking_subscribes_from_the_open_root(cx: &mut TestAppContext) {
+    let app = mount_fleet(cx, small_fleet());
+    // root mini-top-0 -> child mini-child-0 (running) -> grandchild, all on mini.
+    let grandchild = |pending: bool| {
+        let mut thread = thread_json(
+            "mini-grand",
+            "p-mini",
+            Some("mini-child-0"),
+            Run::Running,
+            None,
+            now_ms(),
+        );
+        // Its run is live, so the question waits on the user.
+        thread["activeRunId"] = json!("run-grand");
+        thread["activityRunStatus"] = json!("running");
+        if pending {
+            thread["pendingRuntimeRequest"] = json!({
+                "id": "req-grand", "kind": "command",
+                "createdAt": "2026-11-22T15:00:00.000Z", "blocking": true,
+            });
+        }
+        thread
+    };
+    linked_batch(cx, &app, "mini", vec![updated(70, grandchild(false))]);
+    select(cx, &app, "mini-top-0");
+    cx.update(|cx| app.update(cx, |app, cx| app.sync_chat(cx)));
+    let holds =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).child_approvals.holds("mini-grand"));
+    assert!(!holds(cx), "nothing asks yet");
+
+    // Only the grandchild's row changes: it asks for an approval.
+    let before = batches(cx, &app);
+    linked_batch(cx, &app, "mini", vec![updated(71, grandchild(true))]);
+    assert_eq!(batches(cx, &app).chat_syncs, before.chat_syncs + 1);
+    assert!(
+        holds(cx),
+        "the open root subscribes to the grandchild's approval"
+    );
+}
+
+/// A Node the planner pairs with: registered, no saved session.
+fn unpaired_node(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
+    use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    OrbitServerTarget {
+        server_id: server_id.to_owned(),
+        label: server_id.to_owned(),
+        url: format!("https://{server_id}.example.test"),
+        server_version: None,
+        registered_by: None,
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Node {
+            node_name: server_id.to_owned(),
+            roles: Vec::new(),
+            is_primary_agent: false,
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn a_manual_retry_or_a_new_primary_pairs_at_once_after_a_failure(cx: &mut TestAppContext) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unpaired_node("nick-vm")],
+                None,
+            ));
+        });
+    });
+    let planned = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).planned_pairings_for_test());
+    let fail = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.pairing_failed_for_test("nick-vm", "conn.pairing_outcome_unknown", cx);
+            });
+        });
+    };
+    assert_eq!(planned(cx), vec!["nick-vm".to_owned()]);
+    fail(cx);
+    assert!(planned(cx).is_empty(), "a failure waits out its backoff");
+
+    // The Settings switch, off and on again, is a retry: it pairs now, not in five minutes.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_environment_enabled("nick-vm", false, cx);
+            app.set_linked_environment_enabled("nick-vm", true, cx);
+        });
+    });
+    assert_eq!(planned(cx), vec!["nick-vm".to_owned()]);
+
+    // So does a new primary connection.
+    fail(cx);
+    assert!(planned(cx).is_empty());
+    cx.update(|cx| app.update(cx, |app, _| app.reset_linked_environments()));
+    assert_eq!(planned(cx), vec!["nick-vm".to_owned()]);
+}
+
+/// A linked connection that never answers: the test hands its events in itself.
+fn silent_config() -> conn_client::ServerConfig {
+    conn_client::ServerConfig {
+        http_base_url: url::Url::parse("http://127.0.0.1:9").expect("a url"),
+        credential: conn_client::Credential::Bearer("test-token".to_owned()),
+    }
+}
+
+#[gpui_kit::test]
+fn an_event_of_a_replaced_connection_is_dropped_when_its_batch_applies(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    let generation =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).linked_generation_for_test("env-x"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_linked_for_test("env-x", silent_config(), cx)
+        });
+    });
+    let old = generation(cx).expect("env-x is held");
+    // The old connection's auth failure waits in a batch while env-x reconnects with a new
+    // bearer.
+    let stale = conn_client::environments::EnvironmentEvent {
+        environment_id: "env-x".to_owned(),
+        generation: old,
+        event: ClientEvent::Status(conn_client::ConnectionStatus::Failed(
+            "401 Unauthorized".to_owned(),
+        )),
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_linked_for_test("env-x", silent_config(), cx);
+            app.orbit.sessions.record_linked_bearer(
+                "env-x",
+                "http://127.0.0.1:9",
+                "env-x",
+                "new-token",
+            );
+        });
+    });
+    let new = generation(cx).expect("env-x is held");
+    assert_ne!(old, new);
+
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![stale], cx)));
+    assert_eq!(generation(cx), Some(new), "the new connection stays");
+    assert_eq!(
+        cx.read(|cx| app
+            .read(cx)
+            .orbit
+            .sessions
+            .bearer_for("env-x")
+            .map(str::to_owned)),
+        Some("new-token".to_owned()),
+        "and keeps its bearer"
+    );
+
+    // The new connection's own events apply.
+    let connected = conn_client::environments::EnvironmentEvent {
+        environment_id: "env-x".to_owned(),
+        generation: new,
+        event: ClientEvent::Status(conn_client::ConnectionStatus::Connected),
+    };
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_linked_batch(vec![connected], cx)));
+    assert!(cx.read(|cx| app.read(cx).linked_connected_for_test("env-x")));
+}
+
+/// The title the chat's thread link chips show for `id`.
+fn chip_title(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> Option<String> {
+    cx.read(|cx| {
+        let directory = app
+            .read(cx)
+            .chat_for_test()
+            .read(cx)
+            .thread_directory_for_test()?;
+        let link = crate::chat::thread_links::ThreadLink {
+            environment_id: None,
+            thread_id: id.to_owned(),
+        };
+        directory.resolve(&link).map(|resolved| resolved.title)
+    })
+}
+
+#[gpui_kit::test]
+fn streaming_the_open_thread_skips_the_title_scan_until_a_title_changes(cx: &mut TestAppContext) {
+    let app = mount_fleet(cx, small_fleet());
+    select(cx, &app, "mini-top-0");
+    cx.update(|cx| app.update(cx, |app, cx| app.sync_chat(cx)));
+    let scans = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).directory_scans_for_test());
+    let before = scans(cx);
+    assert_eq!(
+        chip_title(cx, &app, "mini-top-0").as_deref(),
+        Some("Thread mini-top-0")
+    );
+
+    // Activity on the open thread: it moves to the top, its id, owner and title stay.
+    let mut active = held_copy(cx, &app, "mini-top-0");
+    active["updatedAt"] = json!(iso(now_ms() + 10 * 60_000));
+    let synced = batches(cx, &app).chat_syncs;
+    linked_batch(cx, &app, "mini", vec![updated(80, active)]);
+    assert_eq!(batches(cx, &app).chat_syncs, synced + 1, "the chat syncs");
+    assert_eq!(scans(cx), before, "but the titles are not scanned");
+
+    // A rename scans once and the chip reads the new title.
+    linked_batch(
+        cx,
+        &app,
+        "mini",
+        vec![updated(81, renamed("mini-top-0", "p-mini", "renamed chip"))],
+    );
+    assert_eq!(scans(cx), before + 1);
+    assert_eq!(
+        chip_title(cx, &app, "mini-top-0").as_deref(),
+        Some("renamed chip")
+    );
+}
+
 /// One batch on Nick's fleet: how often it merges and how long it takes.
 #[gpui_kit::test]
 #[ignore = "bench: run with --release --ignored --nocapture"]

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 use conn_state::diff_parser::{DiffFile, DiffLine, DiffLineKind, parse_unified_diff};
 use conn_theme::highlight::{HighlightSpan, highlight_lines};
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _, PILL_RADIUS_PX};
 use conn_ui::color::to_hsla;
 use conn_ui::file_icons;
@@ -1170,8 +1170,10 @@ impl DiffPanel {
                                 .text_color(muted)
                                 .child("Commits"),
                         );
+                    let mut ids = ListRowIds::new("panel.diff.scope-commit");
                     for commit in self.branch_commits.iter().take(12) {
                         let short_sha = &commit.sha[..commit.sha.len().min(7)];
+                        let row_id = ids.id_for(short_sha);
                         let target = DiffScope::Commit {
                             sha: commit.sha.clone(),
                             subject: commit.subject.clone(),
@@ -1184,11 +1186,8 @@ impl DiffPanel {
                         };
                         menu = menu.child(
                             h_flex()
-                                .id(SharedString::from(format!("diff-scope-commit-{short_sha}")))
-                                .a11y_button(
-                                    format!("panel.diff.scope-commit.{short_sha}"),
-                                    format!("Commit {short_sha}"),
-                                )
+                                .id(row_id.clone())
+                                .a11y_button(row_id, format!("Commit {short_sha}"))
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .gap(px(6.0))
@@ -1429,16 +1428,15 @@ impl DiffPanel {
                         }),
                 );
 
+                let mut ids = ListRowIds::new("panel.diff.base-ref");
                 for ref_name in &self.available_refs {
+                    let row_id = ids.id_for(ref_name);
                     let selected = self.base_ref.as_deref() == Some(ref_name.as_str());
                     let chosen = ref_name.clone();
                     menu = menu.child(
                         h_flex()
-                            .id(SharedString::from(format!("diff-base-ref-{ref_name}")))
-                            .a11y_button(
-                                format!("panel.diff.base-ref.{ref_name}"),
-                                ref_name.to_string(),
-                            )
+                            .id(row_id.clone())
+                            .a11y_button(row_id, ref_name.to_string())
                             .h(px(26.0))
                             .px(px(8.0))
                             .gap(px(6.0))

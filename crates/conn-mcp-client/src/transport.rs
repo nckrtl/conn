@@ -2,6 +2,7 @@
 //! messages out and feeds every message it reads into one inbound channel.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,25 +143,7 @@ impl StdioTransport {
         emitter: Emitter,
         stderr_tail: Arc<Mutex<String>>,
     ) -> Result<Self, SpawnError> {
-        let mut command = Command::new(spec.command);
-        command
-            .args(spec.args)
-            .env_clear()
-            .envs(spec.env)
-            .current_dir(spec.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        let mut child = command.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SpawnError::NotFound
-            } else {
-                SpawnError::Other(error.to_string())
-            }
-        })?;
+        let mut child = spawn_stdio_child(&spec)?;
         let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
         let stdin = child.stdin.take();
         let stdout = child
@@ -301,6 +284,256 @@ fn signal_group(pgid: Option<i32>, signal: GroupSignal) {
 
 #[cfg(not(unix))]
 fn signal_group(_pgid: Option<i32>, _signal: GroupSignal) {}
+
+fn build_stdio_command(program: &OsStr, spec: &StdioSpawn<'_>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(spec.args)
+        .env_clear()
+        .envs(&spec.env)
+        .current_dir(spec.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_stdio_child(spec: &StdioSpawn<'_>) -> Result<Child, SpawnError> {
+    spawn_resolved_candidates(spec)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_stdio_child(spec: &StdioSpawn<'_>) -> Result<Child, SpawnError> {
+    build_stdio_command(OsStr::new(spec.command), spec)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                SpawnError::NotFound
+            } else {
+                SpawnError::Other(error.to_string())
+            }
+        })
+}
+
+/// Spawns `spec` by evaluating absolute Unix executable candidates strictly in `PATH` order and
+/// falling through on `PermissionDenied` or `NotFound` (e.g. a broken shebang interpreter) so
+/// later `PATH` entries still get a chance, matching POSIX `execvp`.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn spawn_resolved_candidates(spec: &StdioSpawn<'_>) -> Result<Child, SpawnError> {
+    let candidates = unix_exec::resolve_executable_candidates(spec.command, &spec.env, spec.cwd)?;
+    let mut permission_denied: Option<String> = None;
+    for candidate in candidates {
+        match candidate {
+            unix_exec::PathCandidate::Denied(message) => {
+                permission_denied.get_or_insert(message);
+            }
+            unix_exec::PathCandidate::Executable(program) => {
+                match build_stdio_command(program.as_os_str(), spec).spawn() {
+                    Ok(child) => return Ok(child),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        permission_denied
+                            .get_or_insert_with(|| format!("{}: {error}", program.display()));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(SpawnError::Other(error.to_string())),
+                }
+            }
+        }
+    }
+    Err(permission_denied.map_or(SpawnError::NotFound, SpawnError::Other))
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod unix_exec {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+
+    use nix::errno::Errno;
+    use nix::fcntl::{AT_FDCWD, AtFlags};
+    use nix::unistd::{AccessFlags, faccessat};
+
+    use super::SpawnError;
+
+    /// Darwin's `_PATH_DEFPATH` (used by `execvp` when `PATH` is unset in the child environment).
+    #[cfg(target_os = "macos")]
+    const DEFAULT_PATH: &str = "/usr/bin:/bin";
+    #[cfg(not(target_os = "macos"))]
+    const DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+    /// One screened entry in `PATH` order: either an absolute executable candidate to try spawning
+    /// or an `EACCES` denial remembered in case no candidate succeeds.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum PathCandidate {
+        Executable(PathBuf),
+        Denied(String),
+    }
+
+    #[derive(Debug)]
+    enum CandidateStatus {
+        Executable,
+        NotFound,
+        NotADirectory(String),
+        Directory,
+        NotExecutable,
+        PermissionDenied(String),
+        Other(String),
+    }
+
+    /// Resolves `command` into screened candidates strictly in `PATH` order using the child's
+    /// effective `PATH` and `cwd`.
+    ///
+    /// Passing an absolute program path to `tokio::process::Command` keeps `std::process` on
+    /// `posix_spawn` on macOS even when `.env_clear()`, `.current_dir(...)`, and
+    /// `.process_group(0)` are combined. A bare or relative program path with a cleared/modified
+    /// `PATH` or child `cwd` forces stdlib to fall back to `fork()` + `execve()`, which can crash
+    /// in multithreaded macOS processes inside `libSystem_atfork_child` -> `_notify_fork_child`.
+    pub(super) fn resolve_executable_candidates(
+        command: &str,
+        env: &HashMap<String, String>,
+        cwd: &Path,
+    ) -> Result<Vec<PathCandidate>, SpawnError> {
+        if command.is_empty() {
+            return Err(SpawnError::NotFound);
+        }
+
+        let base_cwd = anchor_cwd(cwd)?;
+        let path = Path::new(command);
+        if path.is_absolute() || command.contains('/') {
+            let candidate = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                join_relative(&base_cwd, path)
+            };
+            return match inspect_candidate(&candidate) {
+                CandidateStatus::Executable => Ok(vec![PathCandidate::Executable(candidate)]),
+                CandidateStatus::NotFound => Err(SpawnError::NotFound),
+                CandidateStatus::Directory | CandidateStatus::NotExecutable => {
+                    Err(SpawnError::Other(permission_denied_message(&candidate)))
+                }
+                CandidateStatus::PermissionDenied(message)
+                | CandidateStatus::NotADirectory(message)
+                | CandidateStatus::Other(message) => Err(SpawnError::Other(message)),
+            };
+        }
+
+        // Unset PATH falls back to `_PATH_DEFPATH`; explicitly empty `PATH=""` searches `cwd`.
+        let path_var = env.get("PATH").map_or(DEFAULT_PATH, String::as_str);
+        let mut candidates = Vec::new();
+        let mut has_executable = false;
+        let mut first_denied: Option<String> = None;
+        for entry in std::env::split_paths(path_var) {
+            let dir = if entry.as_os_str().is_empty() {
+                base_cwd.clone()
+            } else if entry.is_absolute() {
+                entry
+            } else {
+                join_relative(&base_cwd, &entry)
+            };
+            let candidate = dir.join(command);
+            match inspect_candidate(&candidate) {
+                CandidateStatus::Executable => {
+                    has_executable = true;
+                    candidates.push(PathCandidate::Executable(candidate));
+                }
+                CandidateStatus::NotFound | CandidateStatus::NotADirectory(_) => {}
+                CandidateStatus::Directory | CandidateStatus::NotExecutable => {
+                    let message = permission_denied_message(&candidate);
+                    first_denied.get_or_insert_with(|| message.clone());
+                    candidates.push(PathCandidate::Denied(message));
+                }
+                CandidateStatus::PermissionDenied(message) => {
+                    first_denied.get_or_insert_with(|| message.clone());
+                    candidates.push(PathCandidate::Denied(message));
+                }
+                CandidateStatus::Other(_) => {}
+            }
+        }
+
+        if !has_executable {
+            return Err(first_denied.map_or(SpawnError::NotFound, SpawnError::Other));
+        }
+
+        Ok(candidates)
+    }
+
+    fn anchor_cwd(cwd: &Path) -> Result<PathBuf, SpawnError> {
+        if cwd.is_absolute() {
+            Ok(cwd.to_path_buf())
+        } else {
+            let current = std::env::current_dir().map_err(|error| {
+                SpawnError::Other(format!(
+                    "Could not determine current directory to resolve {}: {error}",
+                    cwd.display()
+                ))
+            })?;
+            Ok(join_relative(&current, cwd))
+        }
+    }
+
+    /// Joins a relative path onto `base`, stripping redundant leading `./` segments while
+    /// preserving symlinks and `..` segments untouched.
+    fn join_relative(base: &Path, relative: &Path) -> PathBuf {
+        let mut trimmed = relative;
+        while let Ok(rest) = trimmed.strip_prefix(".") {
+            if rest.as_os_str().len() == trimmed.as_os_str().len() {
+                break;
+            }
+            trimmed = rest;
+        }
+        if trimmed.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(trimmed)
+        }
+    }
+
+    fn inspect_candidate(path: &Path) -> CandidateStatus {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return match error.kind() {
+                    std::io::ErrorKind::NotFound => CandidateStatus::NotFound,
+                    std::io::ErrorKind::NotADirectory => {
+                        CandidateStatus::NotADirectory(error.to_string())
+                    }
+                    std::io::ErrorKind::PermissionDenied => {
+                        CandidateStatus::PermissionDenied(error.to_string())
+                    }
+                    _ => CandidateStatus::Other(error.to_string()),
+                };
+            }
+        };
+        if metadata.is_dir() {
+            return CandidateStatus::Directory;
+        }
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            return CandidateStatus::NotExecutable;
+        }
+        #[cfg(not(target_os = "android"))]
+        let flags = AtFlags::AT_EACCESS;
+        #[cfg(target_os = "android")]
+        let flags = AtFlags::empty();
+        match faccessat(AT_FDCWD, path, AccessFlags::X_OK, flags) {
+            Ok(()) => CandidateStatus::Executable,
+            Err(Errno::EACCES | Errno::EPERM) => CandidateStatus::NotExecutable,
+            Err(Errno::ENOENT) => CandidateStatus::NotFound,
+            Err(Errno::ENOTDIR) => {
+                CandidateStatus::NotADirectory(std::io::Error::from(Errno::ENOTDIR).to_string())
+            }
+            Err(errno) => CandidateStatus::Other(std::io::Error::from(errno).to_string()),
+        }
+    }
+
+    fn permission_denied_message(path: &Path) -> String {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        format!("{}: {error}", path.display())
+    }
+}
 
 /// The valid UTF-8 prefix of `bytes`, leaving an incomplete trailing character for later.
 fn take_utf8(bytes: &mut Vec<u8>) -> String {
@@ -716,5 +949,505 @@ mod tests {
             Some("Bearer t"),
             "trimmed name"
         );
+    }
+
+    #[cfg(unix)]
+    mod unix_exec_tests {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::PathBuf;
+
+        use super::*;
+        use crate::transport::unix_exec::{PathCandidate, resolve_executable_candidates};
+
+        fn executable_paths(candidates: &[PathCandidate]) -> Vec<PathBuf> {
+            candidates
+                .iter()
+                .filter_map(|candidate| match candidate {
+                    PathCandidate::Executable(path) => Some(path.clone()),
+                    PathCandidate::Denied(_) => None,
+                })
+                .collect()
+        }
+
+        fn has_denied(candidates: &[PathCandidate]) -> bool {
+            candidates
+                .iter()
+                .any(|candidate| matches!(candidate, PathCandidate::Denied(_)))
+        }
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(name: &str) -> Self {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "conn-mcp-transport-{name}-{}-{id}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&path).expect("create temp dir");
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_script(path: &Path, body: &str, mode: u32) {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(path, body).expect("write script");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+        }
+
+        fn write_executable(path: &Path) {
+            write_script(path, "#!/bin/sh\nexit 0\n", 0o755);
+        }
+
+        fn env_with_path(path: &str) -> HashMap<String, String> {
+            HashMap::from([("PATH".to_owned(), path.to_owned())])
+        }
+
+        #[test]
+        fn resolves_absolute_executable_and_preserves_symlinks() {
+            let dir = TempDir::new("abs");
+            let exe = dir.path().join("server");
+            write_executable(&exe);
+            let env = HashMap::new();
+
+            let resolved =
+                resolve_executable_candidates(exe.to_str().expect("utf8 path"), &env, dir.path())
+                    .expect("abs");
+            assert_eq!(
+                executable_paths(&resolved),
+                vec![exe.clone()],
+                "absolute executable returned unchanged"
+            );
+            assert!(
+                executable_paths(&resolved)
+                    .iter()
+                    .all(|path| path.is_absolute()),
+                "resolved path is absolute"
+            );
+
+            let link = dir.path().join("server-link");
+            std::os::unix::fs::symlink(&exe, &link).expect("symlink");
+            let linked =
+                resolve_executable_candidates(link.to_str().expect("utf8 link"), &env, dir.path())
+                    .expect("symlink");
+            assert_eq!(
+                executable_paths(&linked),
+                vec![link],
+                "symlink path is preserved rather than canonicalized"
+            );
+
+            let missing = dir.path().join("missing");
+            assert!(
+                matches!(
+                    resolve_executable_candidates(
+                        missing.to_str().expect("utf8 missing"),
+                        &env,
+                        dir.path()
+                    ),
+                    Err(SpawnError::NotFound)
+                ),
+                "missing absolute path reports NotFound"
+            );
+
+            let subdir = dir.path().join("subdir");
+            std::fs::create_dir_all(&subdir).expect("subdir");
+            let dir_err =
+                resolve_executable_candidates(subdir.to_str().expect("utf8 dir"), &env, dir.path())
+                    .expect_err("directory is not executable");
+            assert!(
+                matches!(dir_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "directory reports permission denied: {dir_err:?}"
+            );
+
+            let non_exec = dir.path().join("nonexec");
+            write_script(&non_exec, "#!/bin/sh\nexit 0\n", 0o644);
+            let perm_err = resolve_executable_candidates(
+                non_exec.to_str().expect("utf8 nonexec"),
+                &env,
+                dir.path(),
+            )
+            .expect_err("non-executable absolute path must fail");
+            assert!(
+                matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "non-executable absolute path reports permission denied: {perm_err:?}"
+            );
+        }
+
+        #[test]
+        fn resolves_relative_slash_command_against_cwd() {
+            let dir = TempDir::new("rel");
+            let local = dir.path().join("tool");
+            let nested = dir.path().join("bin").join("nested");
+            write_executable(&local);
+            write_executable(&nested);
+            let env = HashMap::new();
+
+            let from_dot =
+                resolve_executable_candidates("./tool", &env, dir.path()).expect("./tool");
+            assert_eq!(
+                executable_paths(&from_dot),
+                vec![local.clone()],
+                "./tool resolves against cwd"
+            );
+
+            let from_double_dot_slash =
+                resolve_executable_candidates("././tool", &env, dir.path()).expect("././tool");
+            assert_eq!(
+                executable_paths(&from_double_dot_slash),
+                vec![local],
+                "././tool strips redundant leading ./"
+            );
+
+            let from_subdir =
+                resolve_executable_candidates("bin/nested", &env, dir.path()).expect("bin/nested");
+            assert_eq!(
+                executable_paths(&from_subdir),
+                vec![nested],
+                "bin/nested resolves against cwd"
+            );
+
+            assert!(
+                matches!(
+                    resolve_executable_candidates("./missing", &env, dir.path()),
+                    Err(SpawnError::NotFound)
+                ),
+                "missing relative path reports NotFound"
+            );
+
+            let non_exec = dir.path().join("not-exec");
+            write_script(&non_exec, "#!/bin/sh\nexit 0\n", 0o644);
+            let perm_err = resolve_executable_candidates("./not-exec", &env, dir.path())
+                .expect_err("non-executable relative path must fail");
+            assert!(
+                matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "non-executable relative path reports permission denied: {perm_err:?}"
+            );
+        }
+
+        #[test]
+        fn resolves_bare_command_from_child_path_with_relative_empty_and_unset_path() {
+            let dir = TempDir::new("path");
+            let cwd = dir.path().join("work");
+            let abs_bin = dir.path().join("abs-bin");
+            let rel_bin = cwd.join("local-bin");
+            std::fs::create_dir_all(&cwd).expect("cwd");
+
+            let abs_tool = abs_bin.join("alpha");
+            let rel_tool = rel_bin.join("beta");
+            let cwd_tool = cwd.join("gamma");
+            write_executable(&abs_tool);
+            write_executable(&rel_tool);
+            write_executable(&cwd_tool);
+
+            let path_val = format!("{}:local-bin:./missing-rel", abs_bin.display());
+            let env = env_with_path(&path_val);
+
+            let found_abs =
+                resolve_executable_candidates("alpha", &env, &cwd).expect("alpha in abs PATH");
+            assert_eq!(
+                executable_paths(&found_abs),
+                vec![abs_tool],
+                "found in absolute PATH entry"
+            );
+
+            let found_rel =
+                resolve_executable_candidates("beta", &env, &cwd).expect("beta in rel PATH");
+            assert_eq!(
+                executable_paths(&found_rel),
+                vec![rel_tool],
+                "found in relative PATH entry"
+            );
+
+            // Empty PATH segments (leading, middle, trailing, and bare empty) mean `.` (cwd).
+            for (label, empty_path) in [
+                ("leading empty", format!(":{}", abs_bin.display())),
+                (
+                    "middle empty",
+                    format!("{}::{}", abs_bin.display(), rel_bin.display()),
+                ),
+                ("trailing empty", format!("{}:", abs_bin.display())),
+                ("empty PATH", String::new()),
+            ] {
+                let env = env_with_path(&empty_path);
+                let found = resolve_executable_candidates("gamma", &env, &cwd).expect(label);
+                assert_eq!(
+                    executable_paths(&found),
+                    vec![cwd_tool.clone()],
+                    "{label} searches cwd"
+                );
+            }
+
+            // Explicitly empty PATH searches cwd only and does not fall back to _PATH_DEFPATH.
+            assert!(
+                matches!(
+                    resolve_executable_candidates("sh", &env_with_path(""), &cwd),
+                    Err(SpawnError::NotFound)
+                ),
+                "empty PATH searches cwd only, not _PATH_DEFPATH"
+            );
+
+            // Unset PATH falls back to _PATH_DEFPATH and resolves `/bin/sh`.
+            let sh_from_default =
+                resolve_executable_candidates("sh", &HashMap::new(), &cwd).expect("unset PATH sh");
+            assert!(
+                executable_paths(&sh_from_default).contains(&PathBuf::from("/bin/sh")),
+                "unset PATH resolves /bin/sh via _PATH_DEFPATH: {sh_from_default:?}"
+            );
+
+            assert!(
+                matches!(
+                    resolve_executable_candidates("missing-cmd", &env, &cwd),
+                    Err(SpawnError::NotFound)
+                ),
+                "missing command reports NotFound"
+            );
+            assert!(
+                matches!(
+                    resolve_executable_candidates("", &env, &cwd),
+                    Err(SpawnError::NotFound)
+                ),
+                "empty command reports NotFound"
+            );
+        }
+
+        #[test]
+        fn skips_non_executable_zero_mode_and_directories_in_path_or_reports_permission_error() {
+            let dir = TempDir::new("perms");
+            let first = dir.path().join("first");
+            let second = dir.path().join("second");
+            let regular_file_as_path_entry = dir.path().join("not-a-dir");
+            std::fs::write(&regular_file_as_path_entry, "file").expect("regular file");
+
+            // `shadowed-644`: mode 0644 in `first`, executable in `second`.
+            write_script(&first.join("shadowed-644"), "#!/bin/sh\nexit 0\n", 0o644);
+            let shadowed_644_exec = second.join("shadowed-644");
+            write_executable(&shadowed_644_exec);
+
+            // `shadowed-000`: mode 0000 in `first`, executable in `second`.
+            write_script(&first.join("shadowed-000"), "#!/bin/sh\nexit 0\n", 0o000);
+            let shadowed_000_exec = second.join("shadowed-000");
+            write_executable(&shadowed_000_exec);
+
+            // Sole non-executable matches (0644 and 0000) -> permission denied.
+            write_script(&first.join("only-644"), "#!/bin/sh\nexit 0\n", 0o644);
+            write_script(&first.join("only-000"), "#!/bin/sh\nexit 0\n", 0o000);
+
+            // `dir-shadowed`: directory in `first`, executable in `second`.
+            std::fs::create_dir_all(first.join("dir-shadowed")).expect("dir-shadowed");
+            let dir_shadowed_exec = second.join("dir-shadowed");
+            write_executable(&dir_shadowed_exec);
+
+            // `only-dir`: directory in `first`, absent in `second` -> permission denied (EACCES).
+            std::fs::create_dir_all(first.join("only-dir")).expect("only-dir");
+
+            let path_val = format!(
+                "{}:{}:{}",
+                regular_file_as_path_entry.display(),
+                first.display(),
+                second.display()
+            );
+            let env = env_with_path(&path_val);
+
+            let shadowed_644 =
+                resolve_executable_candidates("shadowed-644", &env, dir.path()).expect("644");
+            assert_eq!(
+                executable_paths(&shadowed_644),
+                vec![shadowed_644_exec],
+                "0644 earlier PATH entry skipped for later executable"
+            );
+            assert!(
+                has_denied(&shadowed_644),
+                "0644 earlier PATH entry records fallback permission error"
+            );
+
+            let shadowed_000 =
+                resolve_executable_candidates("shadowed-000", &env, dir.path()).expect("000");
+            assert_eq!(
+                executable_paths(&shadowed_000),
+                vec![shadowed_000_exec],
+                "0000 earlier PATH entry skipped for later executable"
+            );
+            assert!(
+                has_denied(&shadowed_000),
+                "0000 earlier PATH entry records fallback permission error"
+            );
+
+            for name in ["only-644", "only-000", "only-dir"] {
+                let perm_err = resolve_executable_candidates(name, &env, dir.path())
+                    .expect_err("sole non-executable or directory PATH match must fail");
+                assert!(
+                    matches!(perm_err, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                    "{name} must report permission denied: {perm_err:?}"
+                );
+            }
+
+            let dir_shadowed = resolve_executable_candidates("dir-shadowed", &env, dir.path())
+                .expect("dir-shadowed");
+            assert_eq!(
+                executable_paths(&dir_shadowed),
+                vec![dir_shadowed_exec],
+                "directory in earlier PATH entry skipped for later executable"
+            );
+            assert!(
+                has_denied(&dir_shadowed),
+                "directory in earlier PATH entry remembers EACCES"
+            );
+        }
+
+        #[test]
+        fn every_resolved_candidate_is_absolute() {
+            let dir = TempDir::new("all-abs");
+            let cwd = dir.path().join("work");
+            let rel_bin = cwd.join("bin");
+            let second_bin = dir.path().join("other-bin");
+            std::fs::create_dir_all(&cwd).expect("cwd");
+
+            let direct = cwd.join("direct");
+            let bin_tool = rel_bin.join("multi");
+            let second_tool = second_bin.join("multi");
+            write_executable(&direct);
+            write_executable(&bin_tool);
+            write_executable(&second_tool);
+
+            let cases: Vec<(&str, &str, HashMap<String, String>, &Path)> = vec![
+                (
+                    "absolute command",
+                    direct.to_str().expect("utf8"),
+                    HashMap::new(),
+                    &cwd,
+                ),
+                ("dot-slash command", "./direct", HashMap::new(), &cwd),
+                ("relative subdir command", "bin/multi", HashMap::new(), &cwd),
+                (
+                    "relative PATH + multiple matches",
+                    "multi",
+                    env_with_path(&format!("bin:{}", second_bin.display())),
+                    &cwd,
+                ),
+                ("empty PATH segment", "direct", env_with_path(""), &cwd),
+                ("unset PATH default", "sh", HashMap::new(), Path::new(".")),
+            ];
+
+            for (label, command, env, case_cwd) in cases {
+                let resolved = resolve_executable_candidates(command, &env, case_cwd).expect(label);
+                let paths = executable_paths(&resolved);
+                assert!(!paths.is_empty(), "{label} returned at least one candidate");
+                assert!(
+                    paths.iter().all(|path| path.is_absolute()),
+                    "{label} returned a non-absolute candidate: {paths:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn broken_shebang_in_earlier_path_falls_through_to_valid_executable() {
+            let dir = TempDir::new("shebang");
+            let nonexec_dir = dir.path().join("nonexec");
+            let broken_dir = dir.path().join("broken");
+            let good_dir = dir.path().join("good");
+
+            let broken = broken_dir.join("probe");
+            let good = good_dir.join("probe");
+            write_script(&broken, "#!/nonexistent/conn-missing-interpreter\n", 0o755);
+            write_script(&good, "#!/bin/sh\nprintf 'from-second'\n", 0o755);
+
+            let env = env_with_path(&format!("{}:{}", broken_dir.display(), good_dir.display()));
+            let resolved =
+                resolve_executable_candidates("probe", &env, dir.path()).expect("candidates");
+            assert_eq!(
+                executable_paths(&resolved),
+                vec![broken.clone(), good.clone()],
+                "both executable candidates returned in PATH order"
+            );
+
+            let spec = StdioSpawn {
+                command: "probe",
+                args: &[],
+                env,
+                cwd: dir.path(),
+            };
+            let mut child =
+                spawn_resolved_candidates(&spec).expect("falls through broken shebang to good");
+            let mut stdout = child.stdout.take().expect("stdout");
+            let mut output = String::new();
+            stdout.read_to_string(&mut output).await.expect("read");
+            let status = child.wait().await.expect("wait");
+            assert!(status.success(), "second candidate exited cleanly");
+            assert_eq!(output, "from-second", "ran second candidate");
+
+            // If an earlier PATH entry was non-executable and the only runnable candidate fails
+            // with a broken shebang, the remembered permission-denied error surfaces.
+            write_script(&nonexec_dir.join("probe"), "#!/bin/sh\nexit 0\n", 0o644);
+            let failing_spec = StdioSpawn {
+                command: "probe",
+                args: &[],
+                env: env_with_path(&format!(
+                    "{}:{}",
+                    nonexec_dir.display(),
+                    broken_dir.display()
+                )),
+                cwd: dir.path(),
+            };
+            let error = spawn_resolved_candidates(&failing_spec)
+                .expect_err("must fail when no candidate spawns");
+            assert!(
+                matches!(error, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
+                "remembered EACCES surfaces after broken shebang fails: {error:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn preserves_path_order_for_first_permission_denied_error() {
+            let dir = TempDir::new("eo");
+            let first = dir.path().join("d1");
+            let second = dir.path().join("d2");
+            let denied_interp = dir.path().join("ni");
+
+            write_script(&denied_interp, "", 0o000);
+            let first_script = first.join("probe");
+            write_script(
+                &first_script,
+                &format!("#!{}\n", denied_interp.display()),
+                0o755,
+            );
+            let second_dir_match = second.join("probe");
+            std::fs::create_dir_all(&second_dir_match).expect("second dir match");
+
+            let spec = StdioSpawn {
+                command: "probe",
+                args: &[],
+                env: env_with_path(&format!("{}:{}", first.display(), second.display())),
+                cwd: dir.path(),
+            };
+            let error = spawn_resolved_candidates(&spec)
+                .expect_err("must fail when entry #1 denies at spawn and entry #2 is a directory");
+            let first_str = first_script.to_string_lossy();
+            let second_str = second_dir_match.to_string_lossy();
+            assert!(
+                matches!(
+                    error,
+                    SpawnError::Other(ref msg)
+                        if msg.to_ascii_lowercase().contains("permission denied")
+                            && msg.contains(first_str.as_ref())
+                            && !msg.contains(second_str.as_ref())
+                ),
+                "must report entry #1's EACCES ({first_str}), not entry #2 ({second_str}): {error:?}"
+            );
+        }
     }
 }

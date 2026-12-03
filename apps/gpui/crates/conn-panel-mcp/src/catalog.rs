@@ -2,7 +2,7 @@
 //! item list beside an Overview / Playground detail pane with schema-driven forms and
 //! Result / JSON response rendering.
 
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use super::helpers::{
     CatalogListItem, PanelTab, ResourceEntry, base64_byte_len, build_prompt_arguments,
-    build_resource_entries, capitalize, decode_base64, field_type_label, filter_catalog_items,
+    build_resource_entries, capitalize, catalog_item_filter, decode_base64, field_type_label,
     prompt_fields, template_fields, validate_template_variables,
 };
 use super::overview::{render_fields_list, render_tool_input, tool_badges};
@@ -591,7 +591,13 @@ impl McpPanel {
                     .test_support(),
             );
 
-        let visible = filter_catalog_items(items, filter_query);
+        let mut ids = ListRowIds::new(format!("panel.mcp.{noun}"));
+        let matches = catalog_item_filter(filter_query);
+        let mut visible = items
+            .iter()
+            .map(|item| (ids.id_for(&item.id), item))
+            .filter(|(_, item)| matches(item))
+            .peekable();
         let has_query = !filter_query.trim().is_empty();
 
         let mut list = v_flex()
@@ -616,7 +622,7 @@ impl McpPanel {
                     .py(px(12.0))
                     .child(superhero_icon("superhero/spinner.svg", 16.0, muted)),
             );
-        } else if visible.is_empty() {
+        } else if visible.peek().is_none() {
             list = list.child(
                 div()
                     .px(px(10.0))
@@ -628,7 +634,7 @@ impl McpPanel {
             );
         }
 
-        for item in visible {
+        for (row_id, item) in visible {
             let is_selected = selected_id == Some(item.id.as_str());
             if !has_query
                 && let Some((section_id, section_title)) = section
@@ -649,8 +655,8 @@ impl McpPanel {
             let on_select = on_select.clone();
             list = list.child(
                 h_flex()
-                    .id(SharedString::from(format!("mcp-{noun}-item-{}", item.id)))
-                    .a11y_button(format!("panel.mcp.{noun}.{}", item.id), item.id.clone())
+                    .id(row_id.clone())
+                    .a11y_button(row_id, item.id.clone())
                     .h(px(chrome::LIST_ROW_HEIGHT_PX))
                     .flex_shrink_0()
                     .w_full()

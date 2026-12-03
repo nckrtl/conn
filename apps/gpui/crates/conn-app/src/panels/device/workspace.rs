@@ -18,6 +18,7 @@ use conn_contract::{
     lit,
 };
 use conn_theme::Tokens;
+use conn_ui::text::sanitize_single_line;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -133,7 +134,7 @@ impl ToolsInputs {
         };
         self.launch_app
             .update(cx, |s, cx| s.set_placeholder(launch_ph, window, cx));
-        let perm_ph = foreground_app_id.unwrap_or("App ID").to_owned();
+        let perm_ph = sanitize_single_line(foreground_app_id.unwrap_or("App ID"));
         self.permission_app
             .update(cx, |s, cx| s.set_placeholder(perm_ph, window, cx));
     }

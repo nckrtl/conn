@@ -47,7 +47,7 @@ use self::views::{
     ConnectionMenuView, menu_wanted_height, render_connection_alert, render_connection_menu,
     render_rows_grid, render_structure_list,
 };
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{
     self, ConnTooltipExt as _, ICON_BUTTON_GLYPH_PX, ROW_PAD_START_PX, SectionTab,
     UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
@@ -1367,14 +1367,16 @@ impl DatabasePanel {
                         .child("No tables"),
                 );
             } else {
+                let mut ids = ListRowIds::new("panel.database.table");
                 for name in visible {
+                    let row_id = ids.id_for(&name);
                     let is_selected = selected_table == Some(name.as_str());
                     let click_name = name.clone();
                     let entity = entity.clone();
                     table_rows = table_rows.child(
                         h_flex()
-                            .id(SharedString::from(format!("db-table-{name}")))
-                            .a11y_button(format!("panel.database.table.{name}"), name.clone())
+                            .id(row_id.clone())
+                            .a11y_button(row_id, name.clone())
                             .aria_selected(is_selected)
                             .flex_shrink_0()
                             .h(px(chrome::LIST_ROW_HEIGHT_PX))

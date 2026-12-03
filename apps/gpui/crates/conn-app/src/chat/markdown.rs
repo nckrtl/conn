@@ -1917,24 +1917,6 @@ fn interactive_inline_text(
         .into_any_element()
 }
 
-/// Shapes a single link-glint row, replacing any stray `\n` or `\r` byte-for-byte with `' '`
-/// so `WindowTextSystem::shape_line` never panics and multi-run `TextRun` byte lengths stay aligned.
-fn shape_glint_line(
-    window: &Window,
-    words: &str,
-    font_size: gpui_kit::Pixels,
-    runs: &[gpui_kit::TextRun],
-) -> gpui_kit::ShapedLine {
-    let sanitized = if words.contains(['\n', '\r']) {
-        words.replace(['\n', '\r'], " ")
-    } else {
-        words.to_owned()
-    };
-    window
-        .text_system()
-        .shape_line(SharedString::from(sanitized), font_size, runs, None)
-}
-
 /// Paints the glint of a link just pressed in this paragraph over its words (`link_glint`).
 fn paint_link_glint(span_id: &str, link_text: &LinkText, window: &mut Window, cx: &mut App) {
     let Some((range, at, t)) = link_glint::playing(span_id, cx) else {
@@ -1963,7 +1945,8 @@ fn paint_link_glint(span_id: &str, link_text: &LinkText, window: &mut Window, cx
             return;
         };
         let runs = link_glint::lit_runs(&link_text.runs, bytes.clone(), strength);
-        let line = shape_glint_line(window, words, font_size, &runs);
+        let line =
+            conn_ui::text::shape_single_line_with_runs(window, words, font_size, &runs, None);
         if let Err(err) = line.paint(
             gpui_kit::point(*left, *top),
             line_height,
@@ -3837,7 +3820,13 @@ mod tests {
                     run("second\r\n".len(), gpui_kit::hsla(0.35, 0.8, 0.6, 1.0)),
                     run("third".len(), gpui_kit::hsla(0.15, 0.8, 0.6, 1.0)),
                 ];
-                let shaped = shape_glint_line(window, words, px(14.0), &runs);
+                let shaped = conn_ui::text::shape_single_line_with_runs(
+                    window,
+                    words,
+                    px(14.0),
+                    &runs,
+                    None,
+                );
                 assert_eq!(
                     shaped.text.as_ref(),
                     "first second  third",

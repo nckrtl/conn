@@ -1962,7 +1962,6 @@ impl Element for TerminalElement {
         };
         drop(term);
 
-        let text_sys = window.text_system().clone();
         let mut lines = Vec::with_capacity(runs.len());
         for (row, run) in runs {
             if !run.underline && !run.strike && run.text.chars().all(|c| c == ' ') {
@@ -1977,10 +1976,8 @@ impl Element for TerminalElement {
             }
             let color = rgb8_to_hsla(run.color);
             let style = TextRun {
-                len: run.text.len(),
                 font: f,
                 color,
-                background_color: None,
                 underline: run.underline.then_some(UnderlineStyle {
                     thickness: px(1.0),
                     color: Some(color),
@@ -1990,9 +1987,11 @@ impl Element for TerminalElement {
                     thickness: px(1.0),
                     color: Some(color),
                 }),
+                ..TextRun::default()
             };
             let force_width = (!run.wide).then_some(px(cw));
-            let shaped = text_sys.shape_line(run.text.into(), m.size, &[style], force_width);
+            let shaped =
+                conn_ui::text::shape_single_line(window, run.text, m.size, style, force_width);
             lines.push((cell_rect(run.column, row, 1).origin, shaped));
         }
 

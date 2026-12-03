@@ -168,25 +168,19 @@ pub(super) struct CatalogListItem {
     pub(super) detail: Option<String>,
 }
 
-/// Filters list items case-insensitively across `label` and `detail`.
-pub(super) fn filter_catalog_items<'a>(
-    items: &'a [CatalogListItem],
-    query: &str,
-) -> Vec<&'a CatalogListItem> {
+/// Matches catalog labels and details against the same case-insensitive query.
+pub(super) fn catalog_item_filter(query: &str) -> impl Fn(&CatalogListItem) -> bool {
     let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return items.iter().collect();
+    move |item| {
+        if needle.is_empty() {
+            return true;
+        }
+        let haystack = match &item.detail {
+            Some(detail) => format!("{} {detail}", item.label),
+            None => item.label.clone(),
+        };
+        haystack.to_ascii_lowercase().contains(&needle)
     }
-    items
-        .iter()
-        .filter(|item| {
-            let haystack = match &item.detail {
-                Some(detail) => format!("{} {detail}", item.label),
-                None => item.label.clone(),
-            };
-            haystack.to_ascii_lowercase().contains(&needle)
-        })
-        .collect()
 }
 
 /// One entry in the Resources tab: a concrete resource or a URI template.
@@ -528,7 +522,7 @@ mod tests {
 
     #[test]
     fn filter_and_validation_helpers_work() {
-        let items = vec![
+        let items = [
             CatalogListItem {
                 id: "echo".into(),
                 label: "Echo".into(),
@@ -540,17 +534,18 @@ mod tests {
                 detail: Some("Add numbers".into()),
             },
         ];
+        let matches = catalog_item_filter("repeat");
         assert_eq!(
-            filter_catalog_items(&items, "repeat")
-                .into_iter()
+            items
+                .iter()
+                .filter(|item| matches(item))
                 .map(|i| i.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["echo"],
             "matches detail case-insensitively"
         );
-        assert_eq!(
-            filter_catalog_items(&items, "  ").len(),
-            2,
+        assert!(
+            items.iter().all(catalog_item_filter("  ")),
             "blank filter returns all items"
         );
 

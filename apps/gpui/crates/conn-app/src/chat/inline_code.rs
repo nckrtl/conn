@@ -137,29 +137,6 @@ impl InlineCodeText {
     }
 }
 
-/// Collapses any line break (`\r\n`, `\n`, or `\r`) into a single space so GPUI's single-line
-/// `WindowTextSystem::shape_line` never panics on multiline input.
-fn sanitize_single_line(text: &str) -> SharedString {
-    if !text.contains(['\n', '\r']) {
-        return SharedString::from(text.to_owned());
-    }
-    let mut sanitized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                sanitized.push(' ');
-            }
-            '\n' => sanitized.push(' '),
-            _ => sanitized.push(ch),
-        }
-    }
-    SharedString::from(sanitized)
-}
-
 /// `ShapedLine` of `text` in `font` at `size`, one run of `color`.
 pub(super) fn shape(
     window: &Window,
@@ -168,16 +145,12 @@ pub(super) fn shape(
     size: Pixels,
     color: Hsla,
 ) -> ShapedLine {
-    let text = sanitize_single_line(text);
     let run = TextRun {
-        len: text.len(),
         font,
         color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
+        ..TextRun::default()
     };
-    window.text_system().shape_line(text, size, &[run], None)
+    conn_ui::text::shape_single_line(window, text, size, run, None)
 }
 
 /// The chip's text in `chip.shaped` from byte `from`, as many whole characters as fit `width`.
@@ -669,30 +642,6 @@ mod tests {
         let baseline = |line_height: f32, a: f32, d: f32| (line_height - a - d) / 2.0 + a;
         let code_lh = code_line_height(lh, body_a, body_d, code_a, code_d);
         assert!((baseline(lh, body_a, body_d) - baseline(code_lh, code_a, code_d)).abs() < 1e-4);
-    }
-
-    #[test]
-    fn sanitize_single_line_replaces_line_breaks_with_spaces() {
-        assert_eq!(
-            sanitize_single_line("plain text").as_ref(),
-            "plain text",
-            "single-line text stays unchanged"
-        );
-        assert_eq!(
-            sanitize_single_line("a\nb").as_ref(),
-            "a b",
-            "LF becomes a space"
-        );
-        assert_eq!(
-            sanitize_single_line("a\r\nb").as_ref(),
-            "a b",
-            "CRLF collapses to one space"
-        );
-        assert_eq!(
-            sanitize_single_line("a\rb\r\nc\nδ").as_ref(),
-            "a b c δ",
-            "mixed CR/CRLF/LF and UTF-8 sanitize cleanly"
-        );
     }
 
     #[gpui_kit::test]

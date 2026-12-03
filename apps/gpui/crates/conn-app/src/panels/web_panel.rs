@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use conn_preview_driver::PagePolicy;
+use conn_preview_driver::{Cdp, PagePolicy};
 use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
 use gpui_kit::{
@@ -553,7 +553,7 @@ fn parse_cdp_eval_reply(reply: &Value) -> Result<Value, String> {
 }
 
 fn evaluate_tool_call_on_cdp(
-    cdp: conn_web::CdpHandle,
+    cdp: Arc<dyn Cdp>,
     tool: &str,
     args: &Value,
     timeout: Duration,
@@ -568,25 +568,16 @@ fn evaluate_tool_call_on_cdp(
     };
     let tool_name = tool.to_owned();
     crate::live::RT.spawn(async move {
-        let (cdp_tx, cdp_rx) = oneshot::channel::<Result<Value, String>>();
-        cdp.send(
+        let reply = cdp.send(
             "Runtime.evaluate",
             json!({
-                "expression": expression,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-            Box::new(move |reply| {
-                let _ = cdp_tx.send(reply);
+                "expression": expression, "awaitPromise": true, "returnByValue": true,
             }),
         );
-        let outcome = match tokio::time::timeout(timeout, cdp_rx).await {
-            Ok(Ok(Ok(reply))) => parse_cdp_eval_reply(&reply),
-            Ok(Ok(Err(err))) => Err(format!(
+        let outcome = match tokio::time::timeout(timeout, reply).await {
+            Ok(Ok(reply)) => parse_cdp_eval_reply(&reply),
+            Ok(Err(err)) => Err(format!(
                 "CDP evaluation failed for tool '{tool_name}': {err}"
-            )),
-            Ok(Err(_)) => Err(format!(
-                "Panel surface closed while running tool '{tool_name}'"
             )),
             Err(_) => Err(format!(
                 "Tool call '{tool_name}' timed out after {}s",
@@ -665,10 +656,21 @@ struct PendingNotice {
     context: WebPanelContext,
 }
 
+/// Supplies a separate scripted CDP page for each host in headless routing tests.
+#[cfg(test)]
+pub(crate) struct TestPanelPages {
+    pub make_page: fn(&WebPanelContext) -> Arc<dyn Cdp>,
+    pub loaded: bool,
+}
+#[cfg(test)]
+impl gpui_kit::Global for TestPanelPages {}
+
 /// GPUI entity hosting a mini web-app panel inside an offscreen CEF surface with live theme,
 /// context, authenticated loopback bridge, static asset serving, and Annotator surface sync.
 pub(crate) struct WebPanelHost {
     surface: Entity<IsolatedSurface>,
+    #[cfg(test)]
+    test_page: Option<Arc<dyn Cdp>>,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -756,7 +758,7 @@ impl WebPanelHost {
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         let ax_id = format!("web-panel-{}", config.id);
-        let annotator_id = format!("web-panel.{}", config.id);
+        let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
         let label = config.label;
         let preview_title = format!("{label} (panel)");
         let surface_url = target_url.clone();
@@ -805,7 +807,17 @@ impl WebPanelHost {
             }
         });
 
+        #[cfg(test)]
+        let test_page = cx
+            .try_global::<TestPanelPages>()
+            .map(|pages| (pages.make_page)(&context));
         Self {
+            #[cfg(test)]
+            page_loaded: cx
+                .try_global::<TestPanelPages>()
+                .is_some_and(|pages| pages.loaded),
+            #[cfg(test)]
+            test_page,
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -813,6 +825,7 @@ impl WebPanelHost {
             bridge_origin: config_bridge_origin,
             tokens,
             context,
+            #[cfg(not(test))]
             page_loaded: false,
             next_tool_call_id: 1,
             pending_tool_calls: Vec::new(),
@@ -943,6 +956,18 @@ impl WebPanelHost {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_tool_calls_for_test(&self) -> usize {
+        self.pending_tool_calls.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
+        let url = self.target_url.clone();
+        self.surface
+            .update(cx, |_, cx| cx.emit(SurfaceEvent::PageLoaded { url }));
+    }
+
     /// The address the panel was made with, without bridge credentials: what a thread's tab
     /// shows before the shared page serves it.
     pub(crate) fn resting_url(&self) -> String {
@@ -1032,16 +1057,7 @@ impl WebPanelHost {
     /// If the offscreen surface is still loading its initial `PageLoaded`, the call is queued
     /// cleanly and dispatched as soon as the page finishes loading (bounded by
     /// `PAGE_LOAD_WAIT_TIMEOUT`).
-    pub(crate) fn invoke_tool(
-        &mut self,
-        tool: &str,
-        args: Value,
-        cx: &mut Context<'_, Self>,
-    ) -> oneshot::Receiver<Result<Value, String>> {
-        self.invoke_tool_with(tool, args, TOOL_CALL_TIMEOUT, ToolCallContextScope::Any, cx)
-    }
-
-    /// As [`Self::invoke_tool`], with its own evaluation timeout. With
+    /// With
     /// [`ToolCallContextScope::Bound`], a call queued for a cold page runs only if the thread and
     /// project are unchanged when it loads.
     pub(crate) fn invoke_tool_with(
@@ -1053,14 +1069,14 @@ impl WebPanelHost {
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Result<Value, String>> {
         if self.page_loaded {
-            if let Some(cdp) = self.surface.read(cx).cdp() {
+            if let Some(cdp) = self.tool_cdp(cx) {
                 return evaluate_tool_call_on_cdp(cdp, tool, &args, timeout);
             }
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err("Web panel surface is not ready yet.".to_owned()));
             return rx;
         }
-        if let Some(reason) = self.surface.read(cx).unavailable_reason() {
+        if let Some(reason) = self.page_unavailable_reason(cx) {
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err(format!("Web panel surface is unavailable: {reason}")));
             return rx;
@@ -1148,12 +1164,31 @@ impl WebPanelHost {
         }
     }
 
+    fn page_unavailable_reason(&self, cx: &gpui_kit::App) -> Option<String> {
+        #[cfg(test)]
+        if self.test_page.is_some() {
+            return None;
+        }
+        self.surface.read(cx).unavailable_reason()
+    }
+
+    fn tool_cdp(&self, cx: &gpui_kit::App) -> Option<Arc<dyn Cdp>> {
+        #[cfg(test)]
+        if let Some(cdp) = &self.test_page {
+            return Some(cdp.clone());
+        }
+        self.surface
+            .read(cx)
+            .cdp()
+            .map(|cdp| Arc::new(crate::preview_host::CefCdp(cdp)) as Arc<dyn Cdp>)
+    }
+
     fn flush_pending_tool_calls(&mut self, cx: &mut Context<'_, Self>) {
         if self.pending_tool_calls.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending_tool_calls);
-        let cdp = self.surface.read(cx).cdp();
+        let cdp = self.tool_cdp(cx);
         for call in pending {
             let Some(cdp) = cdp.clone() else {
                 let _ = call

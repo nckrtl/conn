@@ -17,6 +17,7 @@ mod live;
 mod menus;
 mod orbit_sync;
 mod palette;
+mod panic_log;
 mod preview_host;
 #[cfg(test)]
 mod render_stats;
@@ -199,6 +200,7 @@ fn main() {
     }
 
     stderr_log::install();
+    panic_log::install();
     #[cfg(target_os = "macos")]
     if !early_zone_status.is_verified_at_slot_zero() {
         log::warn!(

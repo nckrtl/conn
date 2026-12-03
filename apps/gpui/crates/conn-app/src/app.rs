@@ -765,6 +765,13 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::Annotation(action) => {
                     app.handle_annotation_action(action.clone(), cx);
                 }
+                crate::panels::RightPanelEvent::OpenPanelBrowserTab {
+                    owner,
+                    url,
+                    background,
+                } => {
+                    app.open_browser_tab_for_owner(owner.as_ref(), url.clone(), *background, cx);
+                }
                 crate::panels::RightPanelEvent::OpenBrowserTab {
                     url,
                     background,

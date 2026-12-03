@@ -9,7 +9,38 @@
 //! - `accessibility_id` (`kAXIdentifierAttribute` — stable, grep-friendly key mapping back to Rust),
 //! - `aria_label` (`kAXTitleAttribute` / `kAXDescriptionAttribute`).
 
+use std::collections::HashMap;
+
 use gpui_kit::{Role, SharedString, StatefulInteractiveElement, Toggled};
+
+/// Assigns GPUI and accessibility IDs for one list during a render.
+#[derive(Debug)]
+pub struct ListRowIds {
+    namespace: SharedString,
+    occurrences: HashMap<String, usize>,
+}
+
+impl ListRowIds {
+    /// Start assigning IDs in the given list namespace.
+    pub fn new(namespace: impl Into<SharedString>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            occurrences: HashMap::new(),
+        }
+    }
+
+    /// Keep the first row's ID stable. Number repeats before the key so punctuation
+    /// in a key cannot collide with the occurrence number.
+    pub fn id_for(&mut self, key: &str) -> SharedString {
+        let count = self.occurrences.entry(key.to_owned()).or_default();
+        *count += 1;
+        if *count == 1 {
+            format!("{}.{key}", self.namespace).into()
+        } else {
+            format!("{}[{count}].{key}", self.namespace).into()
+        }
+    }
+}
 
 /// Ergonomic accessibility builders for any stateful GPUI element (`div().id(...)`).
 pub trait ConnA11yExt: StatefulInteractiveElement + Sized {
@@ -84,7 +115,53 @@ impl<E: StatefulInteractiveElement> ConnA11yExt for E {}
 mod tests {
     use gpui_kit::{InteractiveElement as _, Role, StatefulInteractiveElement as _, Toggled, div};
 
-    use super::ConnA11yExt as _;
+    use super::{ConnA11yExt as _, ListRowIds};
+
+    #[test]
+    fn list_row_ids_distinguish_repeated_keys_and_keep_unique_ids_stable() {
+        let mut ids = ListRowIds::new("panel.table");
+        let first = ids.id_for("users");
+        let other = ids.id_for("users[2]");
+        let second = ids.id_for("users");
+        let third = ids.id_for("users");
+        assert_eq!(&*first, "panel.table.users", "keep the existing ID");
+        assert_ne!(second, first, "first and second occurrences must differ");
+        assert_ne!(third, second, "each repeated key needs its own ID");
+        assert_ne!(second, other, "keys may contain occurrence-like suffixes");
+
+        let mut next_render = ListRowIds::new("panel.table");
+        assert_eq!(
+            next_render.id_for("users[2]"),
+            other,
+            "unrelated rows can move"
+        );
+        assert_eq!(
+            next_render.id_for("users"),
+            first,
+            "the first occurrence is stable"
+        );
+        assert_eq!(
+            next_render.id_for("users"),
+            second,
+            "repeated occurrences are stable"
+        );
+    }
+
+    #[test]
+    fn list_row_ids_are_unique_for_empty_and_delimiter_like_keys() {
+        let mut seen = std::collections::HashSet::new();
+        for list in ["panel.tools", "panel.prompts"] {
+            let mut ids = ListRowIds::new(list);
+            for _ in 0..3 {
+                for key in ["", ".", "[2].", "工具"] {
+                    assert!(
+                        seen.insert(ids.id_for(key)),
+                        "duplicate row ID for {list} and {key:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn helpers_compile_and_chain_cleanly_on_stateful_divs() {

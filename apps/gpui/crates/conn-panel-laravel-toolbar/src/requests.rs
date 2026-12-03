@@ -20,7 +20,7 @@ use super::parts::{
     underline_tabs,
 };
 use super::{LaravelToolbar, PanelId, WIDTH_2XL, WIDTH_3XL, WIDTH_4XL};
-use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome;
 use conn_ui::color::to_hsla;
 use conn_ui::theme::hsla_alpha;
@@ -826,9 +826,9 @@ impl LaravelToolbar {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let tokens = self.tokens.clone();
-        let cookies: Vec<Value> = model::at(data, &["response", "cookies"])
+        let cookies = model::at(data, &["response", "cookies"])
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         if cookies.is_empty() {
             return empty_row(&tokens, "cookies-empty", "The response set no cookies");
@@ -841,29 +841,39 @@ impl LaravelToolbar {
         };
         let flag =
             |cookie: &Value, key: &str| cookie.get(key).and_then(Value::as_bool).unwrap_or(false);
-        let rows =
-            sort_table_rows(
-                &cookies,
-                self.sorts.cookies.as_ref(),
-                |cookie, column| match column {
-                    "name" => text(cookie, "name").map(SortValue::Text),
-                    "value" => text(cookie, "value").map(SortValue::Text),
-                    "path" => Some(SortValue::Text(
-                        text(cookie, "path").unwrap_or_else(|| "/".to_owned()),
-                    )),
-                    "sameSite" => text(cookie, "same_site").map(SortValue::Text),
-                    _ => Some(SortValue::Text(
-                        [
-                            flag(cookie, "secure").then_some("Secure"),
-                            flag(cookie, "http_only").then_some("HttpOnly"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    )),
-                },
-            );
+        let mut ids = ListRowIds::new("browser.laravel-toolbar.cookie");
+        let cookie_rows: Vec<_> = cookies
+            .iter()
+            .map(|cookie| {
+                let name = cookie
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (ids.id_for(name), cookie)
+            })
+            .collect();
+        let rows = sort_table_rows(
+            &cookie_rows,
+            self.sorts.cookies.as_ref(),
+            |(_, cookie), column| match column {
+                "name" => text(cookie, "name").map(SortValue::Text),
+                "value" => text(cookie, "value").map(SortValue::Text),
+                "path" => Some(SortValue::Text(
+                    text(cookie, "path").unwrap_or_else(|| "/".to_owned()),
+                )),
+                "sameSite" => text(cookie, "same_site").map(SortValue::Text),
+                _ => Some(SortValue::Text(
+                    [
+                        flag(cookie, "secure").then_some("Secure"),
+                        flag(cookie, "http_only").then_some("HttpOnly"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                )),
+            },
+        );
         let sort = self.sorts.cookies.clone();
         let sorter = |column: &'static str,
                       label: &'static str,
@@ -896,13 +906,13 @@ impl LaravelToolbar {
             .flex_col()
             .w_full()
             .child(head_row(&tokens, head));
-        for cookie in rows {
-            let name = text(&cookie, "name").unwrap_or_default();
+        for (row_id, cookie) in rows {
+            let name = text(cookie, "name").unwrap_or_default();
             let flags = h_flex()
                 .gap(px(4.0))
-                .children(flag(&cookie, "secure").then(|| badge(&tokens, None, "Secure", false)))
+                .children(flag(cookie, "secure").then(|| badge(&tokens, None, "Secure", false)))
                 .children(
-                    flag(&cookie, "http_only").then(|| badge(&tokens, None, "HttpOnly", false)),
+                    flag(cookie, "http_only").then(|| badge(&tokens, None, "HttpOnly", false)),
                 );
             list = list.child(
                 body_row(
@@ -920,7 +930,7 @@ impl LaravelToolbar {
                                 .truncate()
                                 .font_family(MONO)
                                 .text_color(muted)
-                                .child(text(&cookie, "value").unwrap_or_default()),
+                                .child(text(cookie, "value").unwrap_or_default()),
                         ),
                         cell(
                             Width::Fixed(64.0),
@@ -928,21 +938,21 @@ impl LaravelToolbar {
                             div()
                                 .font_family(MONO)
                                 .text_color(muted)
-                                .child(text(&cookie, "path").unwrap_or_else(|| "/".to_owned())),
+                                .child(text(cookie, "path").unwrap_or_else(|| "/".to_owned())),
                         ),
                         cell(
                             Width::Fixed(80.0),
                             Align::Left,
-                            div().text_color(muted).child(
-                                text(&cookie, "same_site").unwrap_or_else(|| "–".to_owned()),
-                            ),
+                            div()
+                                .text_color(muted)
+                                .child(text(cookie, "same_site").unwrap_or_else(|| "–".to_owned())),
                         ),
                         cell(Width::Fixed(150.0), Align::Left, flags),
                     ],
                 )
-                .id(SharedString::from(format!("cookie-{name}")))
+                .id(row_id.clone())
                 .test_support()
-                .a11y_group(format!("browser.laravel-toolbar.cookie.{name}"), name),
+                .a11y_group(row_id, name),
             );
         }
         list.into_any_element()

@@ -430,6 +430,11 @@ impl Render for Composer {
 
         let mut card = div()
             .id("chat-composer-card")
+            // The timeline runs under the floating card. A press here belongs to the composer:
+            // the timeline must not also take it as the start of a transcript selection, whose
+            // edge auto-scroll re-sends drag moves above the card and pulled the prompt's own
+            // drag selection to the start of the draft every 16ms. Scrolling still reaches it.
+            .block_mouse_except_scroll()
             .test_support()
             .a11y_group("composer.card", "Message input card")
             .w_full()

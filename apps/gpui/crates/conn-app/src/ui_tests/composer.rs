@@ -986,3 +986,463 @@ fn a_plain_link_does_not_reschedule_chip_conversion_on_every_render(cx: &mut Tes
         ""
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Drag selection in the composer. The timeline runs under the floating composer, so a press in
+// the prompt box must stay the prompt box's: when the timeline also took it as the start of a
+// transcript selection, its edge auto-scroll re-sent a synthetic drag move just above the
+// composer every 16ms, and the composer's selection jumped between the dragged range and the
+// start of the text on every tick.
+// ---------------------------------------------------------------------------------------------
+
+/// Mounts the app on a thread with a few messages (so the timeline sits under the composer),
+/// puts `text` in the focused composer and returns its visible text box. A macro, as the
+/// composer's type is private to `chat`.
+macro_rules! mount_composer_with_text {
+    ($cx:expr, $text:expr) => {{
+        let cx: &mut TestAppContext = $cx;
+        let text: &str = $text;
+        let (window, app) = mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.set_thread_for_test("thread-selected".to_owned(), chatty_thread(), cx);
+            });
+        });
+        let chat = cx.read(|cx| app.read(cx).chat_for_test());
+        let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+        step(cx, window, |window, cx| {
+            window.render_frame(cx);
+            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+            composer.update(cx, |c, cx| c.set_text_for_test(text, window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+        });
+        cx.run_until_parked();
+        step(cx, window, |window, cx| window.render_frame(cx));
+        let (_, visible) = composer.read_with(cx, |c, cx| c.textarea_bounds_for_test(cx));
+        (window, app, composer, visible)
+    }};
+}
+
+/// A thread whose messages fill the timeline behind the composer.
+fn chatty_thread() -> conn_state::ThreadState {
+    let mut thread = conn_state::ThreadState::new("thread-selected");
+    thread.synchronized = true;
+    for n in 0..12 {
+        thread.entries.push(TimelineEntry::User {
+            id: format!("u-{n}"),
+            text: format!("Question {n}: what does the selection code do here?"),
+            created_by_agent: false,
+            sender: None,
+            created_at: Some("2026-12-03T10:00:00.000Z".to_owned()),
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some(format!("run-{n}")),
+        });
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-{n}"),
+            markdown: format!("Answer {n}. It keeps one selection per window."),
+            streaming: false,
+            created_at: Some("2026-12-03T10:01:00.000Z".to_owned()),
+            run_id: Some(format!("run-{n}")),
+            status: conn_state::ItemStatus::Completed,
+        });
+    }
+    thread
+}
+
+/// Line height of the composer text (`render.rs`, `.line_height(px(22.0))`).
+const COMPOSER_LINE_PX: f32 = 22.0;
+
+/// The centre of visual row `row` of the composer's visible text box, `dx` from its left edge.
+fn composer_row(
+    visible: gpui_kit::Bounds<gpui_kit::Pixels>,
+    row: usize,
+    dx: f32,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    gpui_kit::point(
+        visible.origin.x + gpui_kit::px(dx),
+        visible.origin.y + gpui_kit::px(COMPOSER_LINE_PX * (row as f32 + 0.5)),
+    )
+}
+
+/// Presses the left button at `position` with `click_count` and `modifiers`.
+fn press_at(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    click_count: usize,
+    modifiers: gpui_kit::Modifiers,
+) {
+    use gpui_kit::InputEvent as _;
+    step(cx, window, |window, cx| {
+        window.pointer_move(position, None, cx);
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+/// Releases the left button at `position`.
+fn release_at(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    click_count: usize,
+) {
+    use gpui_kit::InputEvent as _;
+    step(cx, window, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: gpui_kit::Modifiers::default(),
+                click_count,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Moves the held pointer to `position`, then lets 100ms of frames and timers run with the
+/// pointer still. Panics when the selection changes while the pointer rests: that is the flicker.
+macro_rules! drag_frame {
+    ($cx:expr, $window:expr, $composer:expr, $position:expr) => {{
+        let cx: &mut TestAppContext = $cx;
+        let position = $position;
+        step(cx, $window, |window, cx| {
+            window.pointer_move(position, Some(MouseButton::Left), cx);
+        });
+        let moved = $composer.read_with(cx, |c, cx| c.selected_range_for_test(cx));
+        for tick in 0..6 {
+            cx.executor().advance_clock(Duration::from_millis(17));
+            cx.run_until_parked();
+            step(cx, $window, |window, cx| window.render_frame(cx));
+            let now = $composer.read_with(cx, |c, cx| c.selected_range_for_test(cx));
+            assert_eq!(
+                now,
+                moved,
+                "the selection changed {}ms after the pointer stopped at {position:?}",
+                (tick + 1) * 17
+            );
+        }
+        moved
+    }};
+}
+
+const WRAPPED_DRAFT: &str = "The quick brown fox jumps over the lazy dog and keeps running \
+across the wide open field until the sun goes down behind the hills, then it walks back home \
+slowly through the quiet forest while the stars come out one by one above the old oak trees \
+and the river.\nSecond paragraph sits here.\nThird one is short.";
+
+/// A forward drag over wrapped rows, the gaps between rows and the right margin selects from the
+/// press to the pointer, every frame, and never the whole draft.
+#[gpui_kit::test]
+fn a_forward_drag_in_the_composer_selects_only_the_dragged_text(cx: &mut TestAppContext) {
+    let (window, _app, composer, visible) = mount_composer_with_text!(cx, WRAPPED_DRAFT);
+    let len = WRAPPED_DRAFT.len();
+    let width = f32::from(visible.size.width);
+
+    let start = composer_row(visible, 0, 60.0);
+    press_at(cx, window, start, 1, gpui_kit::Modifiers::default());
+    let anchor = composer.read_with(cx, |c, cx| c.selected_range_for_test(cx));
+    assert!(
+        anchor.is_empty() && anchor.start > 0,
+        "a press places a caret: {anchor:?}"
+    );
+    let anchor = anchor.start;
+
+    let path = [
+        composer_row(visible, 0, 140.0),
+        composer_row(visible, 0, 320.0),
+        // Past the end of the row, in the right margin.
+        composer_row(visible, 0, width - 2.0),
+        // The boundary between rows 0 and 1.
+        gpui_kit::point(
+            visible.origin.x + gpui_kit::px(200.0),
+            visible.origin.y + gpui_kit::px(COMPOSER_LINE_PX),
+        ),
+        composer_row(visible, 1, 40.0),
+        composer_row(visible, 1, 260.0),
+        composer_row(visible, 2, 12.0),
+        composer_row(visible, 2, 180.0),
+    ];
+    for position in path {
+        let range = drag_frame!(cx, window, composer, position);
+        assert_eq!(
+            range.start, anchor,
+            "a forward drag keeps its start at {position:?}"
+        );
+        assert!(
+            range.end > anchor && range.end < len,
+            "a forward drag ends under the pointer, short of the end: {range:?} of {len}"
+        );
+    }
+    let row_two = composer.read_with(cx, |c, cx| c.selected_range_for_test(cx));
+    assert!(
+        row_two.end > 100,
+        "the last move, on the third row, selects past the first row: {row_two:?}"
+    );
+    release_at(cx, window, path[path.len() - 1], 1);
+    assert_eq!(
+        composer.read_with(cx, |c, cx| c.selected_range_for_test(cx)),
+        row_two,
+        "releasing keeps the dragged range"
+    );
+}
+
+/// A backward drag (from the third row up to the first) keeps its end at the press.
+#[gpui_kit::test]
+fn a_backward_drag_in_the_composer_selects_only_the_dragged_text(cx: &mut TestAppContext) {
+    let (window, _app, composer, visible) = mount_composer_with_text!(cx, WRAPPED_DRAFT);
+    let len = WRAPPED_DRAFT.len();
+
+    let start = composer_row(visible, 2, 200.0);
+    press_at(cx, window, start, 1, gpui_kit::Modifiers::default());
+    let anchor = composer
+        .read_with(cx, |c, cx| c.selected_range_for_test(cx))
+        .start;
+    assert!(anchor > 0 && anchor < len);
+
+    let path = [
+        composer_row(visible, 2, 60.0),
+        composer_row(visible, 1, 300.0),
+        // Left of the text, in the padding.
+        gpui_kit::point(
+            visible.origin.x - gpui_kit::px(4.0),
+            composer_row(visible, 1, 0.0).y,
+        ),
+        composer_row(visible, 0, 200.0),
+        composer_row(visible, 0, 80.0),
+    ];
+    let mut last_start = anchor;
+    for position in path {
+        let range = drag_frame!(cx, window, composer, position);
+        assert_eq!(
+            range.end, anchor,
+            "a backward drag keeps its end at {position:?}"
+        );
+        assert!(
+            range.start <= last_start,
+            "a backward drag only grows: {range:?}"
+        );
+        assert!(
+            range.start > 0,
+            "the drag never reaches the start: {range:?}"
+        );
+        last_start = range.start;
+    }
+    release_at(cx, window, path[path.len() - 1], 1);
+}
+
+/// A single-row draft: dragging right and back left stays on the row and on the press.
+#[gpui_kit::test]
+fn a_drag_on_a_single_row_draft_follows_the_pointer(cx: &mut TestAppContext) {
+    let text = "fix the drag selection in the prompt box";
+    let (window, _app, composer, visible) = mount_composer_with_text!(cx, text);
+
+    press_at(
+        cx,
+        window,
+        composer_row(visible, 0, 30.0),
+        1,
+        gpui_kit::Modifiers::default(),
+    );
+    let anchor = composer
+        .read_with(cx, |c, cx| c.selected_range_for_test(cx))
+        .start;
+    let right = drag_frame!(cx, window, composer, composer_row(visible, 0, 160.0));
+    assert_eq!(right.start, anchor);
+    assert!(right.end > anchor && right.end < text.len(), "{right:?}");
+    // Below the last row (the empty second row of the two-line minimum).
+    let below = drag_frame!(cx, window, composer, composer_row(visible, 1, 100.0));
+    assert_eq!(
+        below,
+        anchor..text.len(),
+        "below the text extends to its end"
+    );
+    let left = drag_frame!(cx, window, composer, composer_row(visible, 0, 4.0));
+    assert_eq!(
+        left,
+        0..anchor,
+        "back to the left edge selects from the start to the press"
+    );
+    release_at(cx, window, composer_row(visible, 0, 4.0), 1);
+}
+
+/// A draft taller than the composer's eight rows scrolls; a drag inside its visible middle
+/// selects the rows under the pointer, not the start of the draft or all of it.
+#[gpui_kit::test]
+fn a_drag_in_scrolled_composer_text_selects_the_visible_rows(cx: &mut TestAppContext) {
+    let text = (1..=16)
+        .map(|n| format!("line number {n:02} of the draft"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (window, _app, composer, visible) = mount_composer_with_text!(cx, &text);
+    step(cx, window, |window, cx| {
+        window.press("cmd-down", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    let (scrolled, visible_now) = composer.read_with(cx, |c, cx| c.textarea_bounds_for_test(cx));
+    assert_eq!(visible_now, visible, "the box keeps its eight rows");
+    let scrolled = scrolled.expect("laid out");
+    assert!(
+        scrolled.origin.y < visible.origin.y,
+        "the caret at the end scrolled the draft: {scrolled:?} in {visible:?}"
+    );
+    // Rows 2..5 of the visible box stay clear of the input's own edge auto-scroll zones.
+    press_at(
+        cx,
+        window,
+        composer_row(visible, 5, 120.0),
+        1,
+        gpui_kit::Modifiers::default(),
+    );
+    let anchor = composer
+        .read_with(cx, |c, cx| c.selected_range_for_test(cx))
+        .start;
+    let first_visible_line = text.find("line number 09").expect("line 9");
+    assert!(
+        anchor > first_visible_line,
+        "the press lands on a scrolled row: {anchor}"
+    );
+    let mut last_start = anchor;
+    for position in [
+        composer_row(visible, 4, 80.0),
+        composer_row(visible, 3, 160.0),
+        composer_row(visible, 2, 40.0),
+    ] {
+        let range = drag_frame!(cx, window, composer, position);
+        assert_eq!(range.end, anchor);
+        assert!(
+            range.start <= last_start && range.start > first_visible_line,
+            "{range:?}"
+        );
+        last_start = range.start;
+    }
+    release_at(cx, window, composer_row(visible, 2, 40.0), 1);
+}
+
+/// A drag in the composer neither scrolls the timeline under it nor starts a transcript
+/// selection, and a press in the transcript still selects transcript text.
+#[gpui_kit::test]
+fn a_composer_drag_leaves_the_transcript_alone(cx: &mut TestAppContext) {
+    let (window, app, composer, visible) = mount_composer_with_text!(cx, WRAPPED_DRAFT);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let scroll_before = cx.read(|cx| chat.read(cx).timeline_scroll_for_test());
+
+    press_at(
+        cx,
+        window,
+        composer_row(visible, 0, 60.0),
+        1,
+        gpui_kit::Modifiers::default(),
+    );
+    let _ = drag_frame!(cx, window, composer, composer_row(visible, 1, 200.0));
+    assert!(
+        !cx.read(|cx| chat.read(cx).selection_drag_active_for_test()),
+        "a press in the composer is not a transcript selection drag"
+    );
+    release_at(cx, window, composer_row(visible, 1, 200.0), 1);
+    assert_eq!(
+        cx.read(|cx| chat.read(cx).timeline_scroll_for_test()),
+        scroll_before,
+        "dragging in the composer does not scroll the timeline"
+    );
+    let transcript = cx
+        .update_window(window, |_, window, cx| {
+            gpui_kit::base::TextSelection::selected_text(window, cx)
+        })
+        .expect("window");
+    assert!(
+        transcript.is_empty(),
+        "no transcript text selected: {transcript:?}"
+    );
+
+    // A press on the transcript above the composer still arms the transcript's drag.
+    let above = gpui_kit::point(
+        visible.origin.x + gpui_kit::px(40.0),
+        visible.origin.y - gpui_kit::px(200.0),
+    );
+    press_at(cx, window, above, 1, gpui_kit::Modifiers::default());
+    assert!(
+        cx.read(|cx| chat.read(cx).selection_drag_active_for_test()),
+        "a press on the transcript arms its selection drag"
+    );
+    release_at(cx, window, above, 1);
+}
+
+/// Double-click selects a word, triple-click a paragraph, Shift+click extends, Cmd+A selects all.
+#[gpui_kit::test]
+fn composer_word_line_shift_click_and_select_all_still_work(cx: &mut TestAppContext) {
+    let text = "alpha beta gamma\nsecond paragraph";
+    let (window, _app, composer, visible) = mount_composer_with_text!(cx, text);
+    let selection = |cx: &mut TestAppContext| {
+        composer.read_with(cx, |c, cx| {
+            let range = c.selected_range_for_test(cx);
+            c.draft_text_for_test(cx)[range].to_owned()
+        })
+    };
+    // Measure where "beta" sits: a caret press, then read the offset back.
+    let on_beta = composer_row(visible, 0, 60.0);
+    press_at(cx, window, on_beta, 1, gpui_kit::Modifiers::default());
+    release_at(cx, window, on_beta, 1);
+    let caret = composer
+        .read_with(cx, |c, cx| c.selected_range_for_test(cx))
+        .start;
+    assert!(
+        (6..10).contains(&caret),
+        "the press lands inside `beta`: {caret}"
+    );
+
+    press_at(cx, window, on_beta, 2, gpui_kit::Modifiers::default());
+    release_at(cx, window, on_beta, 2);
+    assert_eq!(selection(cx), "beta", "a double click selects the word");
+
+    press_at(cx, window, on_beta, 3, gpui_kit::Modifiers::default());
+    release_at(cx, window, on_beta, 3);
+    assert_eq!(
+        selection(cx),
+        "alpha beta gamma",
+        "a triple click selects the paragraph"
+    );
+
+    let first = composer_row(visible, 0, 4.0);
+    press_at(cx, window, first, 1, gpui_kit::Modifiers::default());
+    release_at(cx, window, first, 1);
+    let second = composer_row(visible, 1, 60.0);
+    press_at(
+        cx,
+        window,
+        second,
+        1,
+        gpui_kit::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    release_at(cx, window, second, 1);
+    let extended = selection(cx);
+    assert!(
+        extended.starts_with("alpha beta gamma\nsec") && extended.len() < text.len(),
+        "Shift+click extends from the caret to the press: {extended:?}"
+    );
+
+    step(cx, window, |window, cx| window.press("cmd-a", cx));
+    assert_eq!(selection(cx), text, "Cmd+A selects the whole draft");
+}

@@ -42,6 +42,16 @@ impl ChatView {
         self.error_banner.clone()
     }
 
+    /// Whether a left press armed the transcript's selection drag (and its edge auto-scroll).
+    pub(crate) fn selection_drag_active_for_test(&self) -> bool {
+        self.selection_drag_active
+    }
+
+    /// The timeline's scroll position, in pixels from the top of its content.
+    pub(crate) fn timeline_scroll_for_test(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
+        self.list_state.scroll_px_offset_for_scrollbar()
+    }
+
     /// Returns the child composer entity for headless GPUI tests.
     pub(crate) fn composer_for_test(&self) -> Entity<Composer> {
         self.composer.clone()

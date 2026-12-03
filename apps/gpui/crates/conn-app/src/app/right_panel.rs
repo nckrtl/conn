@@ -699,11 +699,11 @@ impl ConnApp {
             .is_some_and(|addon| addon.manifest.needs_project)
     }
 
+    /// Only an add-on can need a project (`needsProject` in its manifest). Every built-in
+    /// surface, Files included, works in a thread without one.
     fn tab_needs_project(&self, tab: &RightPanelTab) -> bool {
-        match tab {
-            RightPanelTab::Addon(id) => self.addon_needs_project(id),
-            other => other.needs_project(),
-        }
+        tab.addon_id()
+            .is_some_and(|id| self.addon_needs_project(id))
     }
 
     fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
@@ -714,8 +714,10 @@ impl ConnApp {
     }
 
     /// Whether the thread (or draft) in view has a project. A General thread is on the server's
-    /// scratch project and has none (`useHasProject` in the lab). With nothing in view there is no
-    /// project to lack, and the menu offers only Browser and Tasks anyway.
+    /// scratch project and has none (`useHasProject` in the lab). It still has a folder, the
+    /// scratch one, so Files shows there; only add-ons that need a project are left out. With
+    /// nothing in view there is no project to lack, and the menu offers only Browser and Tasks
+    /// anyway.
     pub(super) fn shown_thread_has_project(&self) -> bool {
         match (&self.layout.selected_thread_id, &self.draft) {
             (Some(thread), _) => self.thread_has_project(thread),
@@ -739,7 +741,7 @@ impl ConnApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, or Tasks when the shown thread has no project and `tab` needs one.
+    /// `tab`, or Tasks when the shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {
             tab
@@ -748,14 +750,15 @@ impl ConnApp {
         }
     }
 
-    /// The tabs the strip shows: those the shown thread may have. Open tabs that need a project
-    /// stay open behind them for when the thread has one.
+    /// The tabs the strip shows: those the shown thread may have. An open add-on tab that needs
+    /// a project stays open behind them for when the thread has one.
     pub(super) fn visible_right_panel_tabs(&self) -> Vec<PanelSurface> {
         let has_project = self.shown_thread_has_project();
         self.right_panel_tabs
-            .visible(has_project)
-            .into_iter()
+            .tabs()
+            .iter()
             .filter(|surface| has_project || !self.surface_needs_project(surface))
+            .cloned()
             .collect()
     }
 
@@ -906,14 +909,14 @@ impl ConnApp {
     /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser and
     /// Tasks are always available; project/thread surfaces (including Pull request and Linked
     /// items, which render Conn's link/empty states when no PR is attached yet) need a thread.
-    /// A thread without a project also lacks Files (MCP and API work in every thread).
+    /// A thread without a project has them all, Files too: it browses the thread's folder. Such a
+    /// thread lacks only the add-ons that need a project.
     pub(super) fn available_right_panel_tabs(&self) -> Vec<RightPanelTab> {
         let thread = self.layout.selected_thread_id.is_some();
         let has_project = self.shown_thread_has_project();
         let mut tabs: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER
             .into_iter()
             .filter(crate::panels::is_tab_enabled)
-            .filter(|tab| has_project || !tab.needs_project())
             .filter(|tab| match tab {
                 RightPanelTab::Browser | RightPanelTab::Tasks => true,
                 _ => thread,

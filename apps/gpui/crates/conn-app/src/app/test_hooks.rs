@@ -124,6 +124,12 @@ impl ConnApp {
         self.scratch_project_id = project_id.map(str::to_owned);
     }
 
+    /// Test helper: the folder the primary server says its No project threads run in
+    /// (`ServerConfig.scratchWorkspaceRoot`).
+    pub(crate) fn set_scratch_root_for_test(&mut self, root: &str) {
+        self.scratch_workspace_root = Some(root.to_owned());
+    }
+
     /// Test helper: opens the right panel's `+` menu.
     pub(crate) fn open_right_panel_add_menu_for_test(&mut self, cx: &mut Context<'_, Self>) {
         self.right_panel_add_menu_open = true;

@@ -894,6 +894,25 @@ impl ConnApp {
         }
     }
 
+    /// The folder of the thread or draft in view when it is on `environment`'s No project and
+    /// the shell does not list that project yet: the server just made it
+    /// (`projects.ensureScratch`). The agent runs in the scratch folder then, so Files, the
+    /// terminal and the chat use it.
+    pub(super) fn scratch_root_of_shown(&self, environment: Option<&str>) -> Option<String> {
+        let project_id = match (&self.layout.selected_thread_id, &self.draft) {
+            (Some(thread), _) => &self.shell.find_thread(thread)?.project_id,
+            (None, Some(draft)) => &draft.project_id,
+            (None, None) => return None,
+        };
+        if !self.is_scratch_project_in_environment(environment, project_id, None) {
+            return None;
+        }
+        match environment {
+            Some(environment) => self.linked.scratch_roots.get(environment).cloned(),
+            None => self.scratch_workspace_root.clone(),
+        }
+    }
+
     /// Records what the primary environment says it is, from its config snapshot.
     pub(super) fn record_primary_machine(
         &mut self,

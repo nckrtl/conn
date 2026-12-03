@@ -254,10 +254,6 @@ pub(crate) fn panel_menu_items(
                     available,
                 });
             }
-            // A thread without a project leaves Files out of the list.
-            if !has_project && tab.needs_project() {
-                return None;
-            }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
             let available = available_tabs.contains(&tab);
@@ -328,8 +324,9 @@ pub(crate) struct PanelHeaderProps<'a> {
     pub(crate) available_tabs: &'a [RightPanelTab],
     /// Discovered web-panel add-ons offered in the add menu and used for add-on tab labels/icons.
     pub(crate) addons: &'a [PanelAddon],
-    /// The thread has a project. Without one the add menu and launcher leave out the surfaces
-    /// that need one (Files and project-only add-ons) instead of dimming them.
+    /// The thread has a project. Without one the add menu and launcher leave out the add-ons
+    /// that need one (`needsProject`) instead of dimming them. Every built-in surface, Files
+    /// included, is listed either way.
     pub(crate) has_project: bool,
     /// The machine the shown thread's terminal runs on; the Terminal tab reads `Terminal · name`.
     pub(crate) terminal_machine: Option<&'a str>,
@@ -1166,6 +1163,7 @@ pub(crate) fn render_panel_launcher(
         let label = item.label;
         let mut row = h_flex()
             .id(SharedString::from(format!("right-panel-launcher-{slug}")))
+            .test_support()
             .a11y_button(format!("panel.launcher.{slug}"), label.clone())
             .w_full()
             .h(px(LAUNCHER_ROW_HEIGHT_PX))
@@ -1314,35 +1312,32 @@ mod tests {
         );
     }
 
+    /// Files browses the folder the agent runs in, and a No project thread has one too, so the
+    /// `+` menu and the launcher list every built-in surface there (Nick, 2026-12-03). Before,
+    /// Files was left out and Nick could not read a No project thread's `AGENTS.md`.
     #[test]
-    fn menu_leaves_out_only_files_without_a_project() {
+    fn menu_lists_every_built_in_surface_without_a_project() {
         let all = RightPanelTab::MENU_ORDER;
-        let labels = |has_project| -> Vec<String> {
+        let rows = |has_project| -> Vec<(String, bool)> {
             panel_menu_items(&all, &[], has_project)
                 .into_iter()
-                .map(|item| item.label)
+                .map(|item| (item.label, item.available))
                 .collect()
         };
-        let with = labels(true);
-        let without = labels(false);
-        let project_gated = ["Files"];
-        for label in project_gated {
-            assert!(with.iter().any(|l| l == label), "{label}");
-            assert!(!without.iter().any(|l| l == label), "{label}");
-        }
-        // MCP and API work in every thread (Nick, 2026-11-30).
-        let everywhere: &[&str] = &[
-            #[cfg(feature = "panel-mcp")]
-            "MCP",
-            #[cfg(feature = "panel-api")]
-            "API",
-        ];
-        for &label in everywhere {
-            assert!(without.iter().any(|l| l == label), "{label}");
-        }
-        #[cfg(feature = "panel-database")]
-        assert!(without.iter().any(|l| l == "Database"));
-        assert_eq!(without.len(), with.len() - project_gated.len());
+        let without = rows(false);
+        assert_eq!(without, rows(true));
+        let files = without
+            .iter()
+            .position(|(label, _)| label == "Files")
+            .expect("Files is listed without a project");
+        assert!(without[files].1, "and it is enabled");
+        assert_eq!(without[files - 1].0, "Terminal", "in its usual place");
+        let items = panel_menu_items(&all, &[], false);
+        let item = &items[files];
+        assert_eq!(item.tab, RightPanelTab::Files);
+        assert_eq!(item.shortcut, "F");
+        assert_eq!(item.slug(), "files");
+        assert_eq!(item.add_menu_element_id(), "right-panel-add-Files");
     }
 
     #[cfg(feature = "panel-api")]

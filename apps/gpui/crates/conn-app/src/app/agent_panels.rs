@@ -3,7 +3,7 @@
 use conn_state::{PanelOwner, PanelSurface};
 use gpui_kit::Context;
 
-use super::{ConnApp, NO_PROJECT_FILES, PanelOrigin, PanelReply, agent_panel_tab};
+use super::{ConnApp, PanelOrigin, PanelReply, agent_panel_tab};
 
 impl ConnApp {
     /// Dispatches one agent panel request received on `conn-client`'s auto-resubscribed
@@ -82,14 +82,6 @@ impl ConnApp {
         use conn_contract::source::FilesAction;
         let mut selection = None;
         let result = async {
-            // A thread without a project shows Tasks in place of Files, so no Files view ever
-            // answers a reveal and the agent would wait out the server's timeout. Say so now.
-            let has_project = this
-                .read_with(cx, |app, _| app.thread_has_project(&owner.thread))
-                .map_err(|e| e.to_string())?;
-            if !has_project {
-                return Err(NO_PROJECT_FILES.to_owned());
-            }
             let valid = |app: &Self| app.thread_panels.owner() == Some(&owner);
             match action {
                 FilesAction::Selection => {
@@ -317,7 +309,7 @@ impl ConnApp {
             return resp;
         }
 
-        // A thread without a project opens Tasks in place of Files.
+        // A thread without a project opens Tasks in place of an add-on that needs one.
         let redirected = this
             .update(cx, |app, cx| {
                 let target_tab = agent_panel_tab(

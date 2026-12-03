@@ -828,6 +828,69 @@ test("an element that enters the Top Layer later does not cover the overlay", { 
   }),
 );
 
+test("a same-tick popover re-open raises the overlay again", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("tip").showPopover()');
+    await page.until(() => page.onTop(450, 350), "the overlay above the popover");
+    await page.evaluate(`(() => {
+      const popover = document.getElementById("tip");
+      popover.hidePopover();
+      popover.showPopover();
+    })()`);
+    // No hover or press may be needed to repair placement.
+    await page.until(() => page.onTop(450, 350), "the overlay above the re-opened popover");
+    assert.deepEqual([(await page.state()).parent, (await page.state()).open], ["body", true]);
+  }),
+);
+
+test("a same-tick modal dialog re-open restores overlay input", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await page.evaluate('document.getElementById("native").showModal()');
+    await page.until(
+      async () => (await page.state())?.parent === "native" && await page.onTop(450, 350),
+      "the overlay inside the dialog",
+    );
+    await page.evaluate(`(() => {
+      const dialog = document.getElementById("native");
+      dialog.close();
+      dialog.showModal();
+    })()`);
+    await page.until(() => page.onTop(450, 350), "the overlay above the re-opened dialog");
+    assert.equal((await page.state()).parent, "native");
+    await annotate(page, "#in-dialog", "after same-tick re-open");
+  }),
+);
+
+for (const [attribute, closed, opened] of [["data-state", "closed", "open"], ["aria-hidden", "true", "false"]]) {
+  test(`a mounted script dialog opens and closes via ${attribute} alone`, { skip }, () =>
+    withPage(async (page) => {
+      await page.evaluate(`(() => {
+        const style = document.createElement("style");
+        style.textContent = '#late[${attribute}="${closed}"] { display: none; }';
+        document.head.appendChild(style);
+        window.mountLate("visibility");
+        const modal = document.getElementById("late");
+        modal.style.visibility = "";
+        modal.setAttribute("${attribute}", "${closed}");
+      })()`);
+      await page.inject();
+      await page.setMode(true);
+      await page.until(async () => (await page.state())?.open, "the overlay to open");
+      assert.equal((await page.state()).parent, "body");
+      await page.evaluate(`document.getElementById("late").setAttribute("${attribute}", "${opened}")`);
+      await page.until(async () => (await page.state())?.parent === "late", "placement after the state opens");
+      await annotate(page, "#in-late", `opened via ${attribute}`);
+      await page.evaluate(`document.getElementById("late").setAttribute("${attribute}", "${closed}")`);
+      await page.until(async () => (await page.state())?.parent === "body", "placement after the state closes");
+      await annotate(page, "#page-target", `closed via ${attribute}`);
+    }),
+  );
+}
+
 test("a portal modal with the highest z-index, appended after the overlay mounts", { skip }, () =>
   withPage(async (page) => {
     await page.inject();
@@ -868,8 +931,8 @@ test("a modal <dialog> inside a shadow root", { skip }, () =>
     await annotate(page, "#page-target", "after the shadow dialog closed");
 
     await page.evaluate('document.getElementById("shadow-modal").open()');
+    await page.until(async () => (await page.state())?.parent === "dialog", "the host to return before hovering");
     await hover(page, "#in-shadow", 50);
-    assert.equal((await page.state()).parent, "dialog");
     await page.evaluate('document.getElementById("shadow-modal").drop()');
     await page.until(async () => (await page.state())?.parent === "body", "the host to leave the removed dialog");
     await annotate(page, "#page-target", "after the shadow dialog was removed", 50);

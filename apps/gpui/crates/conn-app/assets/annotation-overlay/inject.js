@@ -47,10 +47,13 @@ var connTopSelector = 'dialog:modal,:popover-open,[aria-modal="true"],[role="dia
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ["open", "popover", "aria-modal", "role", "inert", "hidden", "class", "style"],
+    attributeFilter: [
+      "open", "popover", "aria-modal", "role", "inert", "hidden", "class", "style",
+      "aria-hidden", "data-state", "data-open", "data-closed", "data-active",
+    ],
   },
   // A script modal can open with a class change alone and fade in from `opacity: 0`.
-  connTopLayerEvents = ["toggle", "close", "transitionend", "animationend"],
+  connTopLayerEvents = ["beforetoggle", "toggle", "close", "transitionend", "animationend"],
   // Events of the overlay's own controls that must not bubble into the page.
   connTopOwnEvents = ["keydown", "keyup", "keypress", "pointerdown", "pointerup", "mousedown", "mouseup", "click"],
   connTopHost = null,
@@ -93,12 +96,19 @@ function connTopHolds(el) {
 }
 // Open layers, topmost first. `raised` is true when an element entered the Top Layer since the last scan.
 function connTopScan() {
-  let found = [];
-  try {
-    found = Array.from(document.querySelectorAll(connTopSelector));
-  } catch {}
-  for (let el of connTopDeep) el.isConnected && connTopMatches(el, connTopSelector) ? found.push(el) : connTopDeep.delete(el);
-  found = found.filter((el) => el !== connTopHost && connTopShown(el));
+  let candidates = new Set();
+  for (let root of [document, ...connTopRoots]) {
+    if (!root.isConnected) {
+      connTopRoots.delete(root);
+      for (let type of connTopLayerEvents) root.removeEventListener(type, connTopLayerChanged, true);
+      continue;
+    }
+    try {
+      for (let el of root.querySelectorAll(connTopSelector)) candidates.add(el);
+    } catch {}
+  }
+  for (let el of connTopDeep) el.isConnected && connTopMatches(el, connTopSelector) ? candidates.add(el) : connTopDeep.delete(el);
+  let found = Array.from(candidates).filter((el) => el !== connTopHost && connTopShown(el));
   let raised = false;
   for (let el of found) {
     let layer = connTopInLayer(el),
@@ -169,7 +179,8 @@ function connTopPlace() {
       (connTopParent === body || holders.includes(connTopParent)) &&
       holders.length === connTopHolders.length &&
       holders.every((el, index) => el === connTopHolders[index]) &&
-      (connTopOpen(host) || typeof host.showPopover != "function")
+      (connTopOpen(host) || typeof host.showPopover != "function") &&
+      connTopInteractive(host) !== false
     )
       return;
     let focused = host.shadowRoot?.activeElement ?? null,
@@ -219,7 +230,11 @@ function connTopMutated(records) {
   if (other) connTopSchedule();
 }
 function connTopLayerChanged(event) {
-  if (event.target !== connTopHost) connTopSchedule();
+  if (event.target === connTopHost) return;
+  // Closing and re-opening in one task can coalesce toggle events without a scan of the closed
+  // state. Forget the old entry order so the next scan raises the host above the re-opened layer.
+  connTopSeen.delete(event.target);
+  connTopSchedule();
 }
 // The document's observer and listeners do not reach into a shadow root, and `toggle` and `close`
 // do not leave one. Watch every shadow root between a modal and the document.

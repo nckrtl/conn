@@ -455,6 +455,57 @@ fn the_context_meter_popover_closes_when_the_pointer_leaves(cx: &mut TestAppCont
     assert!(open(cx), "a clicked popover stays open");
 }
 
+#[gpui_kit::test]
+fn parent_breadcrumb_opens_the_delegating_environment_before_its_shell_loads(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = linked_mini_shell("/work/mini", "Mini diagnostics");
+            shell.threads[0].delegated_from = Some(conn_contract::OrchestrationV2LinkedSender {
+                environment_id: "env-parent".into(),
+                thread_id: "unloaded-parent".into(),
+                title: "Original request".into(),
+            });
+            app.set_shell(shell, cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![unlinked_instance("env-parent")],
+                None,
+            ));
+            app.select_thread("thread-mini", cx);
+        })
+    });
+    super::render_twice(cx, window);
+    super::click_row(
+        cx,
+        window,
+        "Open parent thread: Original request",
+        MouseButton::Left,
+    );
+    assert_eq!(
+        cx.read(|cx| app.read(cx).pending_child_for_test()),
+        Some(("env-parent".into(), "unloaded-parent".into()))
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_linked_for_test("env-parent", silent_config(), cx);
+            app.set_linked_status_for_test(
+                "env-parent",
+                conn_client::ConnectionStatus::Connected,
+                cx,
+            );
+        })
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("unloaded-parent"));
+    assert_eq!(
+        cx.read(|cx| app.read(cx).thread_environment_for_test("unloaded-parent"))
+            .as_deref(),
+        Some("env-parent")
+    );
+}
+
 /// An Orbit Instance nobody linked, awake, as the Gateway lists it.
 fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
     use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};

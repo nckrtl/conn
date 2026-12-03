@@ -193,12 +193,21 @@ pub(crate) fn render_chat_header(
     }
 
     let server_thread = draft_project_id.is_none() && active_thread.is_some();
-    if let Some(parent) = active_thread
-        .filter(|_| server_thread)
-        .and_then(|t| shell.agent_parent_id(t))
-        .and_then(|id| shell.find_thread(id))
-    {
-        let id = parent.id.clone();
+    let parent = active_thread.filter(|_| server_thread).and_then(|thread| {
+        let loaded = shell
+            .agent_parent_id(thread)
+            .and_then(|id| shell.find_thread(id));
+        if let Some(from) = thread.delegating_parent() {
+            Some((
+                loaded.map_or(from.title.as_str(), |p| p.title.as_str()),
+                from.thread_id.clone(),
+                Some(from.environment_id.clone()),
+            ))
+        } else {
+            loaded.map(|p| (p.title.as_str(), p.id.clone(), None))
+        }
+    });
+    if let Some((title, id, environment)) = parent {
         breadcrumb = breadcrumb
             .child(
                 div()
@@ -206,7 +215,7 @@ pub(crate) fn render_chat_header(
                     .test_support()
                     .a11y_button(
                         "header.parent-thread",
-                        format!("Open parent thread: {}", parent.title),
+                        format!("Open parent thread: {title}"),
                     )
                     .flex_shrink(100.0)
                     .min_w(px(48.0))
@@ -215,9 +224,15 @@ pub(crate) fn render_chat_header(
                     .cursor_pointer()
                     .hover(move |s| s.text_color(fg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |app, _, _, cx| app.select_thread(id.clone(), cx)))
-                    .conn_tooltip(parent.title.clone(), tokens)
-                    .child(parent.title.clone()),
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if let Some(environment) = &environment {
+                            app.open_remote_child(environment, &id, cx);
+                        } else {
+                            app.select_thread(id.clone(), cx);
+                        }
+                    }))
+                    .conn_tooltip(title.to_owned(), tokens)
+                    .child(title.to_owned()),
             )
             .child(div().flex_none().text_color(separator_color).child("/"));
     }

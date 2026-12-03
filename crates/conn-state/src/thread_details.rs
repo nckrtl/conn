@@ -122,6 +122,14 @@ impl<'a> ThreadRecord<'a> {
         record_field!(self, delegated_from).as_ref()
     }
 
+    /// The delegate's immediate remote parent. Local subagents and side chats can inherit
+    /// `delegatedFrom` from their owner, so their own lineage takes precedence.
+    #[must_use]
+    pub fn delegating_parent(self) -> Option<&'a conn_contract::OrchestrationV2LinkedSender> {
+        self.delegated_from()
+            .filter(|_| crate::shell::is_listed_lineage(self.lineage()))
+    }
+
     pub(crate) fn lineage(self) -> &'a Lineage {
         record_field!(self, lineage)
     }

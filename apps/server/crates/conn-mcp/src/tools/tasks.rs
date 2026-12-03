@@ -203,18 +203,7 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
             command[field] = json!(value);
         }
     }
-    // As a remote attachment: the child's live credential loses main-thread access once the
-    // adoption commits, even if this caller disconnects first.
-    let service = cx.service.clone();
-    let adopted = child.to_owned();
-    tokio::spawn(async move {
-        service.config.engine.subagent_membership(command).await?;
-        service.lock_credentials().mark_subagent(&adopted);
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| super::internal(e.to_string()))?
-    .map_err(membership_refusal)?;
+    change_membership(cx, child, command).await?;
     let thread = cx.projection(child).await?;
     let lineage = &thread["thread"]["lineage"];
     if lineage["relationshipToParent"] != "subagent" || lineage["parentThreadId"] != parent {
@@ -226,6 +215,48 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
     original_task(&thread["thread"])
         .map(str::to_owned)
         .ok_or_else(|| fail("orchestration_error", "The subagent has no task."))
+}
+
+/// Dispatches one adopt or promote of `child`, then gives its live credential the role of the
+/// lineage that change wrote: a subagent loses main-thread access, as a remote attachment does;
+/// a thread promoted back gets back what an adoption took. A change that committed nothing (a
+/// retry, a replayed receipt, a no-op) leaves the credential alone. Changes run one at a time,
+/// so the lineage read after the dispatch is the one it wrote, and it completes even if the
+/// caller disconnects.
+async fn change_membership(cx: &Cx<'_>, child: &str, command: Value) -> Result<(), ToolError> {
+    let service = cx.service.clone();
+    let child = child.to_owned();
+    tokio::spawn(async move {
+        let _serial = service.membership.lock().await;
+        let engine = &service.config.engine;
+        let lineage = |thread: &str| {
+            let thread = thread.to_owned();
+            async move {
+                engine
+                    .get_thread_projection(thread.as_str().into())
+                    .await
+                    .ok()
+                    .map(|p| p["thread"].clone())
+            }
+        };
+        let before = lineage(&child).await.map(|t| t["lineage"].clone());
+        engine.subagent_membership(command).await?;
+        let Some(after) = lineage(&child).await else {
+            return Ok(());
+        };
+        if before.as_ref() == Some(&after["lineage"]) {
+            return Ok(());
+        }
+        if after["lineage"]["relationshipToParent"] == "subagent" {
+            service.lock_credentials().mark_subagent(&child);
+        } else if !after["delegatedFrom"].is_object() {
+            service.lock_credentials().restore_main(&child);
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| super::internal(e.to_string()))?
+    .map_err(membership_refusal)
 }
 
 /// The task a subagent's runs report to when they carry none: the task that adopted it, else
@@ -262,25 +293,7 @@ pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     {
         command["parentThreadId"] = json!(parent);
     }
-    let service = cx.service.clone();
-    let promoted = child.to_owned();
-    tokio::spawn(async move {
-        service.config.engine.subagent_membership(command).await?;
-        if let Ok(thread) = service
-            .config
-            .engine
-            .get_thread_projection(promoted.as_str().into())
-            .await
-            && thread["thread"]["lineage"]["relationshipToParent"] != "subagent"
-            && !thread["thread"]["delegatedFrom"].is_object()
-        {
-            service.lock_credentials().restore_main(&promoted);
-        }
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| super::internal(e.to_string()))?
-    .map_err(membership_refusal)?;
+    change_membership(cx, child, command).await?;
     let after = cx.projection(child).await?;
     let thread = &after["thread"];
     Ok(json!({

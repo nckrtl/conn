@@ -368,6 +368,8 @@ pub struct McpService {
     forges: Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>,
     /// Followers of tasks that run in linked environments.
     remote: Arc<remote_tasks::Followers>,
+    /// Serializes local adopt and promote with the credential change each one commits.
+    membership: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for McpService {
@@ -597,6 +599,7 @@ impl McpService {
             handoffs: Mutex::new(std::collections::HashSet::new()),
             forges: Mutex::new(std::collections::HashMap::new()),
             remote: Arc::default(),
+            membership: tokio::sync::Mutex::new(()),
         })
     }
 

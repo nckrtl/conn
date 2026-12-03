@@ -547,3 +547,43 @@ async fn a_promoted_delegate_runs_its_next_turn_as_a_main_thread() {
     assert!(!main.subagent && main.device);
     f.service.config.engine.shutdown().await;
 }
+
+/// A delayed retry of an adoption that already took effect replays its receipt and changes
+/// nothing: once the child was promoted since, its live credential keeps main-thread access.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replayed_adoption_after_a_promote_leaves_main_thread_access() {
+    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let fake = FakeProvider::new("claudeAgent");
+    let servers = fake.mcp_servers.clone();
+    let f = fixture_full(
+        "membership-replay-credential",
+        Some(host.clone()),
+        fake,
+        None,
+    );
+    host.0.set(f.service.clone()).ok().unwrap();
+    let (_parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let child = running(&f, &mut operator, "Worker").await;
+    let token = crate::lock(&servers)[0].headers[0]
+        .1
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_owned();
+    let caller = || f.service.resolve_thread_token(&token).unwrap();
+    let adopt = json!({"threadId": child, "clientRequestId": "adopt-once"});
+
+    agent.ok("attach_subagent", adopt.clone()).await;
+    assert!(caller().subagent && !caller().device);
+    agent
+        .ok("detach_subagent", json!({"threadId": child}))
+        .await;
+    assert!(!caller().subagent && caller().device);
+
+    // The replay keeps the promote: the retry fails and the token keeps its access.
+    let (code, _) = agent.failure("attach_subagent", adopt).await;
+    assert_eq!(code, "orchestration_error");
+    assert_eq!(parent_of(&f, &child).await, None);
+    let kept = caller();
+    assert!(!kept.subagent && kept.device, "{kept:?}");
+    f.service.config.engine.shutdown().await;
+}

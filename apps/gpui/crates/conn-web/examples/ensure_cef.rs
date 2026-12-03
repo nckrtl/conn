@@ -17,7 +17,7 @@ fn main() {
     }
 
     if let Err(err) = runtime.ensure_installed(|pct| {
-        if pct % 10 == 0 || pct == 100 {
+        if pct.is_multiple_of(10) {
             eprintln!(
                 "conn-web: downloading CEF {} ({pct}%)",
                 conn_web::CEF_VERSION

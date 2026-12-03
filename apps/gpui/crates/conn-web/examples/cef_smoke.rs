@@ -191,14 +191,14 @@ mod mac_smoke {
         // Register the delegating malloc zone while single-threaded, then check for CEF
         // helper subprocess invocations before any AppKit or app state initializes.
         let early_zone_status = conn_web::register_early_malloc_zone();
-        if let Some(code) = conn_web::maybe_run_subprocess() {
-            return code;
-        }
         if !early_zone_status.is_verified_at_slot_zero() {
             eprintln!(
                 "cef_smoke: cannot start CEF without verified slot-0 early malloc zone (status={early_zone_status:?})"
             );
             return 1;
+        }
+        if let Some(code) = conn_web::maybe_run_subprocess() {
+            return code;
         }
 
         let Some(url) = std::env::args().nth(1) else {

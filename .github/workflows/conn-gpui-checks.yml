@@ -108,6 +108,18 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
       CONN_REQUIRE_CEF_STRESS: "1"
     steps:
+      - name: Reset sparse or partial-clone workspace
+        run: |
+          if [ -d .git ] && (
+            [ -f .git/info/sparse-checkout ] ||
+            [ -f .git/config.worktree ] ||
+            [ "$(git -c safe.directory='*' config --local --bool --get core.sparseCheckout 2>/dev/null || echo false)" = "true" ] ||
+            [ "$(git -c safe.directory='*' config --local --bool --get remote.origin.promisor 2>/dev/null || echo false)" = "true" ]
+          ); then
+            echo "Resetting runner workspace left sparse or partial by an earlier job."
+            find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 

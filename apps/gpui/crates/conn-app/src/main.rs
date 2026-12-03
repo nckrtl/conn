@@ -35,6 +35,7 @@ mod theme_boot;
 mod ui_tests;
 mod vibrancy;
 mod web_keyboard;
+mod web_pointer;
 mod workspace_editor;
 mod workspace_image;
 

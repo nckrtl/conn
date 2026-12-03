@@ -2690,7 +2690,9 @@ impl BrowserPanel {
         let y = (f32::from(position.y) - bounds.y).round() as i32;
         Some((x.max(0), y.max(0)))
     }
+}
 
+impl crate::web_pointer::WebPointer for BrowserPanel {
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2742,7 +2744,7 @@ impl BrowserPanel {
         }
     }
 
-    fn handle_mouse_move(&mut self, event: &MouseMoveEvent) {
+    fn handle_mouse_move(&mut self, event: &MouseMoveEvent, leave: bool) {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
@@ -2751,7 +2753,7 @@ impl BrowserPanel {
                 x,
                 y,
                 map_modifiers(event.modifiers, event.pressed_button, false),
-                false,
+                leave,
             );
         }
     }
@@ -2772,7 +2774,9 @@ impl BrowserPanel {
             }
         }
     }
+}
 
+impl BrowserPanel {
     /// Escape cancels the open menu; Up and Down move through it; Enter runs the highlighted row.
     fn handle_context_menu_key(&mut self, key: &str, cx: &mut Context<'_, Self>) {
         match key {
@@ -3654,6 +3658,7 @@ impl Render for BrowserPanel {
             let applied_frame_rate = self.applied_frame_rate.clone();
 
             let card_clip = self.card_clip.clone();
+            let pointer_target = cx.entity().downgrade();
             let page_canvas = canvas(
                 move |bounds, window, cx| {
                     let scale = window.scale_factor().max(1.0);
@@ -3715,18 +3720,21 @@ impl Render for BrowserPanel {
                     } else {
                         annotator_surfaces::remove(&annotator_id);
                     }
-                    bounds
+                    window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal)
                 },
-                move |bounds, _, window, _cx| {
+                move |bounds, hitbox, window, cx| {
+                    let corners = card_clip.frame_corners(bounds);
+                    crate::web_pointer::listen(
+                        pointer_target,
+                        hitbox,
+                        corners,
+                        cursor_style,
+                        window,
+                        cx,
+                    );
                     if let Some(image) = current_image.as_ref() {
-                        let _ = window.paint_image(
-                            bounds,
-                            bounds,
-                            card_clip.frame_corners(bounds),
-                            image.clone(),
-                            0,
-                            false,
-                        );
+                        let _ =
+                            window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
                     }
                 },
             )
@@ -3745,49 +3753,6 @@ impl Render for BrowserPanel {
                 .w_full()
                 .overflow_hidden()
                 .track_focus(&self.focus_handle)
-                .cursor(cursor_style)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
-                    this.handle_mouse_move(event);
-                }))
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, _cx| {
-                    this.handle_scroll(event);
-                }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     this.handle_key_down(event, window, cx);
                 }))

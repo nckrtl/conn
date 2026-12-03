@@ -815,8 +815,8 @@ async fn only_a_remote_task_names_its_parent_there() {
 /// `delegate_task_launch` is how another environment's `delegate_task` starts its child here.
 /// Every client that may start threads keeps the parent there: a peer link, an Orbit held
 /// session, and the one-time-token session Orbit pairs for another Node. An agent here, a
-/// read-only client, a parent here, or a parent other than the sender thread is refused, and
-/// the tool is never listed.
+/// read-only client (for its access), a parent here, or a parent other than the sender thread
+/// is refused, and the tool is never listed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_delegate_launch_keeps_the_parent_there() {
     let launch = crate::remote_tasks::DELEGATE_LAUNCH;
@@ -890,20 +890,26 @@ async fn a_delegate_launch_keeps_the_parent_there() {
     let mut swamp = Client::open(&f.service, client(true)).await;
     let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
     until_provider_turn(&f, &parent).await;
-    for caller in [agent_of(&f, &parent), client(false)] {
-        let reply = Client::open(&f.service, caller)
-            .await
-            .request(
-                "tools/call",
-                json!({"name": launch, "arguments": args(&from)}),
-            )
-            .await;
-        assert_eq!(
-            reply["error"]["message"],
-            format!("Tool '{launch}' not found"),
-            "{reply}"
-        );
-    }
+    let reply = Client::open(&f.service, agent_of(&f, &parent))
+        .await
+        .request(
+            "tools/call",
+            json!({"name": launch, "arguments": args(&from)}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["message"],
+        format!("Tool '{launch}' not found"),
+        "{reply}"
+    );
+    // A read-only client is refused for its access, not told the tool is missing: the sender
+    // reads "not found" as a server to update.
+    let mut reader = Client::open(&f.service, client(false)).await;
+    let listed = reader.request("tools/list", json!({})).await;
+    assert!(!listed.to_string().contains(launch), "the tool is listed");
+    let (code, message) = reader.failure(launch, args(&from)).await;
+    assert_eq!(code, "capability_denied", "{message}");
+    assert!(!message.contains("not found"), "{message}");
 }
 
 fn conn_mcp_sender(environment: &str, thread: &str) -> crate::peers::PeerSender {

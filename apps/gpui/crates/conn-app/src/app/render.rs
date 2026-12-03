@@ -651,7 +651,6 @@ impl ConnApp {
                     rect: self.thread_hover.row_rect(),
                 },
                 &mut self.sidebar_tree,
-                &self.regions.spinners.read(cx).clone(),
                 &self.tokens,
                 &self.geometry,
                 window,
@@ -831,7 +830,6 @@ impl Render for ConnApp {
             let width = crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
-                .child(self.regions.spinners.clone())
                 .child(self.render_seam(false, viewport_w, cx));
         }
 

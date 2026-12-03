@@ -197,14 +197,12 @@ pub(crate) fn render_thread_sidebar(
     filter_menu_open: bool,
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
-    spinners: &super::status_badge::SidebarSpinners,
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
     cx: &mut Context<'_, ConnApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     tree.begin();
-    spinners.begin();
     #[cfg(test)]
     crate::render_stats::rendered(|c| &mut c.sidebar);
     let fg = hsla(tokens.sidebar_foreground);
@@ -500,7 +498,6 @@ pub(crate) fn render_thread_sidebar(
             environment_label: hover.environment_label,
             catalog: hover.catalog,
             environment_icon: hover.environment_icon_of(&thread.id),
-            spinners,
             status: agents.thread_status(shell, thread),
             drag: row_drag(marks, &thread.id),
             focus,
@@ -608,10 +605,12 @@ pub(crate) fn render_thread_sidebar(
             // `pinned-divider`: a hairline between the Pinned and Active groups.
             thread_rows.push(
                 div()
+                    .id("pinned-divider")
+                    .test_support()
                     .w_full()
                     .px(px(ROW_HORIZONTAL_INSET_PX))
-                    .py(px(4.0))
-                    .child(div().h(px(1.0)).bg(hsla_alpha(tokens.sidebar_border, 0.60)))
+                    .py(px(16.0))
+                    .child(div().h(px(1.0)).bg(hsla_alpha(tokens.sidebar_border, 0.20)))
                     .into_any_element(),
             );
         }
@@ -659,8 +658,7 @@ pub(crate) fn render_thread_sidebar(
         .overflow_y_scroll()
         // `TooltipScrollDismissArea`: scrolling the list closes the hover card.
         .on_scroll(cx.listener(|app, _, _, cx| app.dismiss_thread_hover(cx)))
-        .px(px(SIDEBAR_CONTENT_INSET_PX))
-        .pb(px(SIDEBAR_CONTENT_INSET_PX))
+        .p(px(SIDEBAR_CONTENT_INSET_PX))
         .gap(px(1.0))
         .children(thread_rows);
 
@@ -801,7 +799,6 @@ pub(crate) fn render_thread_sidebar(
             right: true,
         },
     )
-    .rounded_tl(px(24.0))
     .child(top_row)
     .child(list_scroll)
     .children(
@@ -1097,7 +1094,6 @@ struct RowCtx<'a> {
     catalog: &'a conn_state::providers::ModelCatalog,
     /// The machine icon of the environment the thread lives on, for its hover card.
     environment_icon: &'static str,
-    spinners: &'a super::status_badge::SidebarSpinners,
     status: Option<RowStatus>,
     /// The row is held, or swept over.
     drag: RowDrag,
@@ -1728,27 +1724,20 @@ fn row_mark(
         format!("test.sidebar.mark.{}", row.thread.id),
         format!("Thread mark: {}", row.thread.id),
     );
-    let (label, glyph) = match row.status {
-        Some(RowStatus::Working | RowStatus::Goal) => (
-            "Working",
-            row.spinners.slot(hsla(tokens.info)).into_any_element(),
-        ),
-        Some(RowStatus::Waiting | RowStatus::Approval) => (
-            "Waiting",
-            icons::concept("superhero/clock.svg", 10.0, hsla(tokens.muted_foreground))
-                .into_any_element(),
-        ),
-        Some(RowStatus::Input) => (
-            "Question",
-            icons::concept("superhero/help.svg", 10.0, hsla(tokens.warning)).into_any_element(),
-        ),
-        Some(RowStatus::Failed) => (
-            "Failed",
-            icons::concept("superhero/error-circle.svg", 10.0, hsla(tokens.destructive))
-                .into_any_element(),
-        ),
+    let (label, glyph, color) = match row.status {
+        Some(RowStatus::Working | RowStatus::Goal) => {
+            ("Working", "superhero/circle-dot.svg", tokens.info)
+        }
+        Some(RowStatus::Waiting | RowStatus::Approval) => {
+            ("Waiting", "superhero/clock.svg", tokens.muted_foreground)
+        }
+        Some(RowStatus::Input) => ("Question", "superhero/help.svg", tokens.warning),
+        Some(RowStatus::Failed) => ("Failed", "superhero/error-circle.svg", tokens.destructive),
         Some(RowStatus::Done) | None => return slot.into_any_element(),
     };
+    let icon = icons::concept(glyph, 10.0, hsla(color));
+    #[cfg(test)]
+    let icon = icon.id(glyph).test_support();
     let (sidebar, _) = crate::panels::chrome::sidebar_status_dot_rings(tokens, false);
     let (rest, hover) = row.surfaces();
     slot.child(
@@ -1770,7 +1759,7 @@ fn row_mark(
             .justify_center()
             .bg(sidebar.blend(rest))
             .group_hover(group.clone(), move |s| s.bg(sidebar.blend(hover)))
-            .child(glyph),
+            .child(icon),
     )
     .into_any_element()
 }

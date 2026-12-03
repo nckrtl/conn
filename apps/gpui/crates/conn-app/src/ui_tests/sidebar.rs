@@ -15,6 +15,37 @@ use super::{
 };
 
 #[gpui_kit::test]
+fn search_and_pinned_divider_match_the_sidebar_spacing(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use gpui_kit::{Bounds, point, size};
+
+    let (window, app) = mount_kitchen_sink(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let list = window.find("sidebar-thread-scroll").bounds();
+        let first = window.find_by_label("Pinned active thread").bounds();
+        assert_eq!(first.top() - list.top(), px(8.0));
+
+        let divider = window.find("pinned-divider").bounds();
+        assert_eq!(divider.size.height, px(33.0));
+        let line = Bounds::new(
+            divider.origin + point(px(10.0), px(16.0)),
+            size(divider.size.width - px(20.0), px(1.0)),
+        )
+        .scale(window.scale_factor());
+        let color = crate::theme::hsla_alpha(app.read(cx).tokens_for_test().sidebar_border, 0.20);
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|q| q.bounds == line && q.background == color.into()),
+            "the inset divider must paint a solid 1px line at 20% alpha"
+        );
+    })
+    .expect("the window is open");
+}
+
+#[gpui_kit::test]
 fn opening_a_thread_the_project_filter_hides_widens_the_filter(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
@@ -669,6 +700,27 @@ pub(super) fn agent_sidebar_shell() -> ShellState {
             None,
             true,
         ),
+        (
+            "ios-cache",
+            "iOS offline cache, foreground sync",
+            "idle",
+            None,
+            false,
+        ),
+        (
+            "sync",
+            "Foreground sync on resume",
+            "running",
+            Some("ios-cache"),
+            false,
+        ),
+        (
+            "active-cache",
+            "GPUI offline cache production pass",
+            "idle",
+            None,
+            false,
+        ),
         ("idle", "Idle thread", "idle", None, false),
         ("failed", "Failed thread", "failed", None, false),
         ("done", "Completed thread", "completed", None, false),
@@ -679,14 +731,15 @@ pub(super) fn agent_sidebar_shell() -> ShellState {
             status,
             project_id: "proj-parity",
             activity_run_status: None,
-            pinned_at: (id == "cache").then_some("2026-11-22T12:00:00Z"),
+            pinned_at: matches!(id, "cache" | "ios-cache").then_some("2026-11-22T12:00:00Z"),
             settled_at: None,
             pending_kind: question.then_some("user_input"),
         });
         if let Some(parent) = parent {
-            t.lineage = from_json(json!({"parentThreadId": parent, "rootThreadId": "cache", "relationshipToParent": "subagent"})).unwrap();
+            let root = if parent == "review" { "cache" } else { parent };
+            t.lineage = from_json(json!({"parentThreadId": parent, "rootThreadId": root, "relationshipToParent": "subagent"})).unwrap();
         }
-        if id == "schema" {
+        if matches!(id, "schema" | "sync") {
             t.provider_instance_id = "codex".to_owned();
         }
         shell.threads.push(t);

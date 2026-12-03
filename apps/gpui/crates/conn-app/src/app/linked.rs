@@ -135,8 +135,6 @@ pub(super) struct LinkedEnvironments {
     /// A work demand refresh is running; `demand_dirty` asks for one more after it.
     demand_refreshing: bool,
     demand_dirty: bool,
-    /// A stream item changed a thread's subagents since the last refresh was asked for.
-    work_changed: bool,
     /// The General scratch project a linked environment made before its shell lists it.
     opened_scratch: Option<(String, String)>,
     /// The environment the chat and right panel were last pointed at; `None` is the primary one.
@@ -1589,19 +1587,6 @@ impl ConnApp {
         demand
     }
 
-    /// Notes that something changed which machines work needs; the caller that holds the
-    /// context then runs [`Self::refresh_work_demand_if_dirty`].
-    pub(super) fn mark_work_demand_dirty(&mut self) {
-        self.linked.work_changed = true;
-    }
-
-    /// Schedules a work demand refresh when [`Self::mark_work_demand_dirty`] asked for one.
-    pub(super) fn refresh_work_demand_if_dirty(&mut self, cx: &mut Context<'_, Self>) {
-        if std::mem::take(&mut self.linked.work_changed) {
-            self.schedule_work_demand(cx);
-        }
-    }
-
     /// Works out again which machines background work needs, a moment after something that can
     /// change it: a thread's subagents, the thread list, a relaunch. One refresh runs at a time.
     pub(super) fn schedule_work_demand(&mut self, cx: &mut Context<'_, Self>) {
@@ -2323,10 +2308,7 @@ impl ConnApp {
                     let shells_changed = !changes.is_empty();
                     app.settle_linked_changes(changes, cx);
                     app.schedule_linked_shell_save(cx);
-                    if shows || shells_changed {
-                        app.sync_chat(cx);
-                        cx.notify();
-                    }
+                    app.finish_event_batch(shows || shells_changed, cx);
                 });
                 if alive.is_err() {
                     break;
@@ -2425,7 +2407,6 @@ impl ConnApp {
                 generation,
             } => {
                 self.apply_thread_item(Some(&environment_id), &thread_id, generation, item);
-                self.refresh_work_demand_if_dirty(cx);
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }

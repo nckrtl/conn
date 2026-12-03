@@ -52,15 +52,11 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.apply_batch(batch, None, cx);
-        self.sync_chat(cx);
-        cx.notify();
     }
 
     /// One server event, applied as the connection's batch loop applies it.
     pub(crate) fn apply_event_for_test(&mut self, event: ClientEvent, cx: &mut Context<'_, Self>) {
-        self.apply_event(event, None, cx);
-        self.sync_chat(cx);
-        cx.notify();
+        self.apply_batch(vec![event], None, cx);
     }
 
     /// What a server switch does to the app's state, without opening a connection.

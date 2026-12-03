@@ -862,8 +862,35 @@ fn completed_agent_row_waits_while_its_subagent_is_working(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn nested_native_agent_opens_its_projection_and_waits_for_its_child(cx: &mut TestAppContext) {
+    check_nested_native_agent(cx, false);
+}
+
+#[gpui_kit::test]
+fn hidden_sidebar_tracks_a_native_agent_started_by_a_background_thread(cx: &mut TestAppContext) {
+    check_nested_native_agent(cx, true);
+}
+
+fn check_nested_native_agent(cx: &mut TestAppContext, hide_sidebar: bool) {
     use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    use conn_state::ThreadState;
+
+    let running_child = |parent: &str, child: &str| conn_client::ClientEvent::Thread {
+        thread_id: parent.into(),
+        generation: None,
+        item: from_json(json!({
+            "kind": "event", "sequence": 1,
+            "event": {
+                "type": "subagent.updated", "id": "event-1", "threadId": parent,
+                "occurredAt": "2026-11-22T15:00:00Z",
+                "payload": {
+                    "id": format!("task-{child}"), "threadId": parent, "parentNodeId": "node",
+                    "origin": "provider_native", "createdBy": "agent", "driver": "codex",
+                    "providerInstanceId": "codex", "childThreadId": child, "prompt": child,
+                    "status": "running", "updatedAt": "2026-11-22T15:00:00Z"
+                }
+            }
+        }))
+        .unwrap(),
+    };
 
     cx.executor().allow_parking();
     let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
@@ -886,21 +913,18 @@ fn nested_native_agent_opens_its_projection_and_waits_for_its_child(cx: &mut Tes
             app.select_thread("idle", cx);
             assert!(app.thread_open_for_test("cache"));
             assert!(!app.thread_open_for_test("review"));
-            let mut root = ThreadState::new("cache");
-            let agent = running_agent_record("review");
-            root.subagents.insert(agent.id.clone(), agent);
-            app.set_thread_for_test("cache".into(), root, cx);
-            app.select_thread("idle", cx);
+            if hide_sidebar {
+                app.toggle_sidebar(cx);
+            }
+            app.apply_batch_for_test(vec![running_child("cache", "review")], cx);
             assert!(
                 app.thread_open_for_test("review"),
                 "the root record makes the direct agent live"
             );
-
-            let mut review = ThreadState::new("review");
-            let child = running_agent_record("grandchild");
-            review.subagents.insert(child.id.clone(), child);
-            app.set_thread_for_test("review".into(), review, cx);
-            app.select_thread("idle", cx);
+            app.apply_batch_for_test(vec![running_child("review", "grandchild")], cx);
+            if hide_sidebar {
+                app.toggle_sidebar(cx);
+            }
         })
     });
     render_twice(cx, window);

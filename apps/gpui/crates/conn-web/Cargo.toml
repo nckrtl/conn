@@ -26,6 +26,12 @@ cef.workspace = true
 cef-dll-sys.workspace = true
 libc.workspace = true
 
+[dev-dependencies]
+# `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.
+sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+tempfile.workspace = true
+tokio.workspace = true
+
 [build-dependencies]
 cc.workspace = true
 
@@ -37,6 +43,10 @@ name = "ensure_cef"
 
 [[test]]
 name = "early_malloc_zone"
+harness = false
+
+[[test]]
+name = "sqlite_across_cef"
 harness = false
 
 [lints]

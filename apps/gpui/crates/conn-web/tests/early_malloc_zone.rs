@@ -154,6 +154,22 @@ mod mac_test {
         out
     }
 
+    /// Calls `zone->size(zone, ptr)` directly, as bundled SQLite's zone-malloc build does with
+    /// `malloc_default_zone()`. Unlike `malloc_size`, this asks one zone and walks no others.
+    ///
+    /// # Safety
+    ///
+    /// `zone` must point to a live `malloc_zone_t`.
+    unsafe fn zone_size(zone: *mut c_void, ptr: *const c_void) -> usize {
+        // SAFETY: The caller guarantees `zone` is a live `malloc_zone_t`.
+        let prefix = unsafe { &*zone.cast::<MallocZonePrefix>() };
+        let Some(size_fn) = prefix.size else {
+            panic!("malloc zone must provide a size callback");
+        };
+        // SAFETY: `size` accepts any address and reports 0 for one the zone does not own.
+        unsafe { size_fn(zone, ptr) }
+    }
+
     fn exercise_allocator_callbacks(delegating_zone_addr: usize, original_default_zone: usize) {
         let delegating_zone = delegating_zone_addr as *mut c_void;
 
@@ -165,9 +181,13 @@ mod mac_test {
             ptr::write_bytes(p.cast::<u8>(), 0xAB, 128);
             assert!(malloc_size(p) >= 128, "malloc_size should be >= 128");
             assert_eq!(
-                malloc_zone_from_ptr(p) as usize,
-                original_default_zone,
-                "malloc_zone_from_ptr must resolve to the real DefaultMallocZone in zones[1..]"
+                malloc_zone_from_ptr(p),
+                malloc_default_zone(),
+                "malloc_zone_from_ptr must report the default zone while the delegating zone claims the pointer at slot 0"
+            );
+            assert!(
+                zone_size(original_default_zone as *mut c_void, p) >= 128,
+                "the real DefaultMallocZone must own the allocation"
             );
             let p2 = libc::realloc(p, 512);
             assert!(!p2.is_null(), "realloc(512) should return non-null");
@@ -203,8 +223,9 @@ mod mac_test {
             malloc_zone_free(delegating_zone, v);
         }
 
-        // Direct zone callbacks through the delegating zone (including Chromium 156 alignment:
-        // `size() == 0`, `claimed_address() == false`, `pressure_relief() == 0`).
+        // Direct zone callbacks through the delegating zone. Ownership queries (`size`,
+        // `claimed_address`) answer for the real zone; `pressure_relief() == 0` avoids relieving
+        // the real zone twice.
         // SAFETY: `delegating_zone` is registered at `malloc_zones[0]` for the lifetime of the test.
         unsafe {
             let m = malloc_zone_malloc(delegating_zone, 96);
@@ -213,18 +234,19 @@ mod mac_test {
             assert!(actual_size >= 96, "allocated block size should be >= 96");
 
             let prefix = &*delegating_zone.cast::<MallocZonePrefix>();
-            let Some(size_fn) = prefix.size else {
-                panic!("delegating zone must provide a size callback");
-            };
-            assert_eq!(
-                size_fn(delegating_zone, m),
-                0,
-                "delegating zone size() must return 0 so malloc_zone_from_ptr resolves through DefaultMallocZone"
+            assert!(
+                zone_size(delegating_zone, m) >= 96,
+                "delegating zone size() must report the real size: a direct default-zone caller such as bundled SQLite reads slot 0 only"
             );
             assert_eq!(
-                malloc_zone_from_ptr(m) as usize,
-                original_default_zone,
-                "malloc_zone_from_ptr(m) must return original DefaultMallocZone"
+                zone_size(delegating_zone, ptr::null()),
+                0,
+                "delegating zone size() must report 0 for a pointer the real zone does not own"
+            );
+            assert_eq!(
+                malloc_zone_from_ptr(m),
+                malloc_default_zone(),
+                "malloc_zone_from_ptr(m) must report the default zone"
             );
 
             assert!(
@@ -246,10 +268,10 @@ mod mac_test {
                         prefix.version
                     );
                 };
-                assert_eq!(
+                assert_ne!(
                     claimed_fn(delegating_zone, m),
                     0,
-                    "delegating zone claimed_address() must return false (0)"
+                    "delegating zone claimed_address() must claim a live DefaultMallocZone allocation"
                 );
             }
 
@@ -280,12 +302,38 @@ mod mac_test {
                 malloc_zone_batch_free(delegating_zone, batch.as_mut_ptr(), got);
             }
 
-            let dp = malloc_zone_malloc(malloc_default_zone(), 64);
+            // The exact calls bundled SQLite's zone-malloc build makes (`sqlite3MemMalloc`,
+            // `sqlite3MemSize`, `sqlite3MemRealloc`, `sqlite3MemFree`). `malloc_default_zone()`
+            // dispatches straight to `malloc_zones[0]`; a 0 from `size` here crashed
+            // `sqlite3Fts5Init` on every `sqlite3_open`.
+            let default_zone = malloc_default_zone();
+            let dp = malloc_zone_malloc(default_zone, 64);
             assert!(
                 !dp.is_null(),
                 "malloc_zone_malloc(malloc_default_zone()) should succeed"
             );
-            malloc_zone_free(malloc_default_zone(), dp);
+            assert!(
+                zone_size(default_zone, dp) >= 64,
+                "malloc_default_zone()->size() must report the real size before CEF loads"
+            );
+            assert!(
+                zone_size(delegating_zone, dp) >= 64,
+                "delegating zone size() must report the real size before CEF loads"
+            );
+            assert!(
+                malloc_size(dp) >= 64,
+                "malloc_size should be >= 64 for a default-zone allocation"
+            );
+            let dp = malloc_zone_realloc(default_zone, dp, 4096);
+            assert!(
+                !dp.is_null(),
+                "malloc_zone_realloc(malloc_default_zone()) should succeed"
+            );
+            assert!(
+                zone_size(default_zone, dp) >= 4096,
+                "malloc_default_zone()->size() must report the grown size before CEF loads"
+            );
+            malloc_zone_free(default_zone, dp);
 
             assert!(
                 malloc_good_size(100) >= 100,
@@ -352,6 +400,29 @@ mod mac_test {
                 "early_malloc_zone: CEF is not installed locally; skipping live dlopen stress phase"
             );
             return;
+        }
+
+        // Pre-CEF allocations made the way bundled SQLite's zone-malloc build makes them,
+        // queried, grown and freed through `malloc_default_zone()` after `dlopen(CEF)`.
+        const DIRECT_ZONE_BYTES: usize = 128;
+        let mut direct_zone_ptrs = [ptr::null_mut::<c_void>(); 3];
+        for slot in &mut direct_zone_ptrs {
+            // SAFETY: `malloc_default_zone()` is always a valid zone; the block is written
+            // within its requested size.
+            unsafe {
+                let default_zone = malloc_default_zone();
+                let p = malloc_zone_malloc(default_zone, DIRECT_ZONE_BYTES);
+                assert!(
+                    !p.is_null(),
+                    "pre-CEF default-zone allocation should succeed"
+                );
+                ptr::write_bytes(p.cast::<u8>(), 0xA5, DIRECT_ZONE_BYTES);
+                assert!(
+                    zone_size(default_zone, p) >= DIRECT_ZONE_BYTES,
+                    "malloc_default_zone()->size() must report the real size before CEF loads"
+                );
+                *slot = p;
+            }
         }
 
         // Pre-CEF allocations to be freed both during and after `dlopen(CEF)`.
@@ -479,6 +550,71 @@ mod mac_test {
             Some(original_default_zone),
             "DefaultMallocZone should remain untouched at index {default_zone_index_before}: {zones_after:?}"
         );
+
+        // Pre-CEF allocations through `malloc_default_zone()`, now that it dispatches to
+        // PartitionAlloc.
+        // SAFETY: Every pointer is a live pre-CEF `DefaultMallocZone` allocation of
+        // `DIRECT_ZONE_BYTES` bytes; each is freed exactly once.
+        unsafe {
+            let default_zone = malloc_default_zone();
+            for p in direct_zone_ptrs {
+                assert_eq!(
+                    malloc_zone_from_ptr(p) as usize,
+                    original_default_zone,
+                    "a pre-CEF allocation must still belong to the original DefaultMallocZone"
+                );
+                assert!(
+                    malloc_size(p) >= DIRECT_ZONE_BYTES,
+                    "malloc_size must still find a pre-CEF allocation by walking every zone"
+                );
+                assert!(
+                    zone_size(original_default_zone as *mut c_void, p) >= DIRECT_ZONE_BYTES,
+                    "the original DefaultMallocZone must still report a pre-CEF allocation's size"
+                );
+                // Measured with CEF 156: PartitionAlloc reports 0 for a pointer it did not
+                // allocate, so a direct default-zone caller cannot size a pre-CEF allocation.
+                // This is why bundled SQLite is built with `SQLITE_WITHOUT_ZONEMALLOC` (root
+                // `.cargo/config.toml`, `tests/sqlite_across_cef.rs`). If a CEF upgrade changes
+                // this answer, review that flag.
+                assert_eq!(
+                    zone_size(default_zone, p),
+                    0,
+                    "malloc_default_zone()->size() is expected to report 0 for a pre-CEF allocation once PartitionAlloc owns malloc_zones[0]"
+                );
+            }
+
+            // PartitionAlloc forwards realloc and free of a pointer it does not own to the
+            // zone that owns it.
+            let [kept, grown, freed] = direct_zone_ptrs;
+            let grown = malloc_zone_realloc(default_zone, grown, 4096);
+            assert!(
+                !grown.is_null(),
+                "post-CEF malloc_zone_realloc of a pre-CEF allocation should succeed"
+            );
+            assert_eq!(
+                *grown.cast::<u8>().add(DIRECT_ZONE_BYTES - 1),
+                0xA5,
+                "post-CEF realloc should preserve a pre-CEF allocation's contents"
+            );
+            assert!(
+                malloc_size(grown) >= 4096,
+                "malloc_size should report the grown size of a pre-CEF allocation"
+            );
+            malloc_zone_free(default_zone, grown);
+            malloc_zone_free(default_zone, freed);
+            libc::free(kept);
+
+            let post = malloc_zone_malloc(default_zone, DIRECT_ZONE_BYTES);
+            assert!(
+                !post.is_null(),
+                "post-CEF default-zone allocation should succeed"
+            );
+            assert!(
+                zone_size(default_zone, post) >= DIRECT_ZONE_BYTES,
+                "malloc_default_zone()->size() must report the real size of a post-CEF allocation"
+            );
+            malloc_zone_free(default_zone, post);
+        }
 
         // Free pre-CEF allocations now that PartitionAlloc is at slot 0.
         for addr in pre_cef_after {

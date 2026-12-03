@@ -20,3 +20,13 @@ Build Apple apps in nick-vm using a task checkout under `~/apps`. Follow the VM 
 Use a separate state directory and disposable projects for server tests. Never start a test server on an installed server's database, pairing credentials or provider accounts. Track the processes you start and stop only those processes. Keep user state and build products out of Git.
 
 Use a separate worktree for concurrent work. Do not force-push main. Open a pull request only when asked. Explain the problem, the change and how you verified it. Keep plans, scratch files and review screenshots out of the source tree.
+
+### Build and disk hygiene
+
+Follow [rust-build-hygiene](.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo` run, on Nick's Mac, Beast and every other build machine:
+
+- Check free disk first and pause under 40 GB. Run at most about 6 Rust builders on a machine at once.
+- Use your own `target/` or the shared target the skill names. Set `CARGO_INCREMENTAL=0` for a private target. Never clear another checkout's target or a shared build cache.
+- Do not build `--release` locally unless the task needs it. Enable only the features you use.
+- Delete your own target and worktree when the work merges or goes idle.
+- Change Cargo profiles and `.cargo/config.toml` only in a dedicated PR. When you find a new build or disk pitfall, update the skill in a PR.

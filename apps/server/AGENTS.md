@@ -106,6 +106,12 @@ shutdown. Follow it byte for byte where a provider can see it.
 - **Model calls.** `tools/check.sh` calls no model, and a new check must not call one by
   default. A live proof uses the cheapest model (Claude Haiku), few turns, behind an explicit
   flag or `--ignored`.
+- **Build and disk hygiene.** Follow
+  [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) before any `cargo`
+  run: check free disk first, run at most about 6 Rust builders per machine, and set
+  `CARGO_INCREMENTAL=0` for a private target. Build `--release` only when a check needs it,
+  such as `tools/check.sh`. Delete your own target and worktree when done, and never clear a
+  shared one. Update the skill in a PR when you find a new build or disk pitfall.
 - Stop every process you start, by PID. Never `killall` or `pkill`.
 - Never read or change the working tree of a shared Conn checkout. Work in your own checkout
   or worktree. Give the audit a dedicated upstream checkout for its temporary adapter tests.
@@ -174,6 +180,9 @@ Three skills from [BeautifulRust](https://github.com/morganlinton/BeautifulRust)
 - `rust-port`: use it when you bring a feature over from the TypeScript server. Its first two
   steps are our method too: list the observable behaviour, then port or record the tests
   before the code.
+
+`rust-build-hygiene` (the repo's own skill, linked into `.claude/skills`) covers target
+folders, profiles, cleanup and the build cap.
 
 Where this project differs from the skills:
 

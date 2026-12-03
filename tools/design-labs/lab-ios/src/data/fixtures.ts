@@ -407,7 +407,8 @@ export interface ListThread {
   readonly branch?: string;
   readonly provider: Provider;
   readonly time: string;
-  readonly state: "done" | "working" | "waiting" | "failed";
+  /** `question`: waiting on your answer. */
+  readonly state: "done" | "working" | "waiting" | "question" | "failed";
   /** Where the thread runs. */
   readonly machine: "laptop" | "server" | "cloud";
   readonly pr?: { readonly number: number; readonly state: "open" | "merged" | "draft" };
@@ -444,7 +445,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     project: "apps",
     provider: "claudeAgent",
     time: "43m",
-    state: "waiting",
+    state: "question",
     machine: "server",
   },
   {

@@ -68,6 +68,10 @@
   color: var(--color-danger-foreground);
 }
 .m-subagent-badge[data-state="waiting"] {
+  color: var(--color-foreground-muted);
+}
+/* Amber is reserved for questions. */
+.m-subagent-badge[data-state="question"] {
   color: var(--color-adaptive-amber-700-400);
 }
 .m-subagent-badge[data-state="working"]::before {

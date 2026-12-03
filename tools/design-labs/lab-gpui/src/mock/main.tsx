@@ -436,14 +436,24 @@ function DesktopLab() {
                   >
                     <span className="mark-wrap">
                       {t.mark ? <Icon name={t.mark} /> : <ProjectMark name={t.project} />}
-                      {active.some((a) => a.status === "working") && (
+                      {t.question ? (
                         <span
                           className="status-badge"
-                          data-status="waiting"
-                          title="Waiting on a subagent"
+                          data-status="question"
+                          title="Waiting on your answer"
                         >
-                          <Icon name="clock" />
+                          <Icon name="help" />
                         </span>
+                      ) : (
+                        active.some((a) => a.status === "working") && (
+                          <span
+                            className="status-badge"
+                            data-status="waiting"
+                            title="Waiting on a subagent"
+                          >
+                            <Icon name="clock" />
+                          </span>
+                        )
                       )}
                     </span>
                     <span className="row-copy">

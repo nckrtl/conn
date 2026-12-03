@@ -1,4 +1,5 @@
-// Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals.
+// Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals and
+// keeps pins on their elements.
 // Run with `node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` from `apps/gpui`.
 //
 // The tests drive a real headless Chrome over the DevTools protocol, because the Top Layer, modal
@@ -191,6 +192,103 @@ const FIXTURE = `<!doctype html>
 </body>
 </html>`;
 
+// Pages for pins that follow their element outside modals.
+const ANCHOR_STYLE = `
+  html, body { margin: 0; height: 100%; font: 14px sans-serif; background: #fff; }
+  button { font: inherit; }
+  .target { display: block; width: 160px; height: 40px; margin: 40px; padding: 0; border: 0; background: #fff; }`;
+const PAGES = {
+  // A page that never scrolls: an inner pane scrolls instead, so \`window.scrollY\` stays 0.
+  "/pane": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #pane { position: absolute; left: 100px; top: 100px; width: 400px; height: 300px; overflow: auto; }
+  #pane .lead { height: 100px; }
+  #pane .filler { height: 1600px; }
+  #right { position: absolute; right: 40px; top: 520px; width: 200px; height: 40px; margin: 0; }
+  x-card { position: absolute; left: 560px; top: 100px; width: 300px; height: 200px; }
+</style></head><body>
+<div id="pane"><div class="lead"></div><button id="in-pane" class="target">In pane</button><div class="filler"></div></div>
+<button id="right" class="target">Right</button>
+<x-card></x-card>
+<script>
+  customElements.define("x-card", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        '<div><span></span><button class="card-button" style="display:block;width:160px;height:40px;margin:40px;border:0;background:#fff">In card</button></div>';
+    }
+  });
+</script>
+</body></html>`,
+  // Edge cases, one per area of the viewport.
+  "/edge": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  .box { position: absolute; }
+  .box .target { margin: 0; }
+  x-scroller { position: absolute; left: 40px; top: 40px; width: 260px; height: 200px; }
+  #axis { left: 340px; top: 40px; width: 200px; height: 30px; overflow-x: clip; overflow-y: visible; }
+  #axis .target { margin: 20px 0 0 20px; }
+  #held { left: 600px; top: 40px; width: 260px; height: 200px; overflow: auto; transform: translate(0, 0); }
+  #held .filler { height: 800px; }
+  #held .target { position: fixed; left: 20px; top: 60px; }
+  #slid { left: 360px; top: 280px; width: 200px; height: 200px; overflow: auto; translate: 0px; }
+  #slid .filler { height: 800px; }
+  #slid .target { position: fixed; left: 20px; top: 60px; }
+  #shift { left: 40px; top: 360px; width: 300px; height: 300px; }
+  #lead { height: 20px; }
+  /* Motion set by data attributes, which the overlay's modal watcher ignores. */
+  @keyframes conn-test-fade { from { opacity: 1; } to { opacity: 0.9; } }
+  @keyframes conn-test-grow { from { height: 20px; } to { height: 80px; } }
+  #lead[data-tall] { height: 80px; }
+  #lead[data-ease] { transition: height 450ms linear; }
+  #lead[data-long] { transition: height 14s linear; }
+  #lead[data-mixed] { animation: conn-test-fade 1s infinite, conn-test-grow 2s linear forwards; }
+  #amb-target[data-pulse]::before { content: ""; animation: conn-test-fade 1s infinite; }
+  #lead[data-slow] { animation: conn-test-grow 2s linear forwards; }
+  #lead[data-paused] { animation-play-state: paused; }
+  #amb { left: 600px; top: 400px; width: 160px; height: 40px; }
+</style></head><body>
+<x-scroller></x-scroller>
+<div id="axis" class="box"><button id="axis-target" class="target">Axis</button></div>
+<div id="held" class="box"><div class="filler"></div><button id="held-target" class="target">Held</button></div>
+<div id="slid" class="box"><div class="filler"></div><button id="slid-target" class="target">Slid</button></div>
+<div id="shift" class="box"><div id="lead"></div><button id="shift-target" class="target">Shift</button></div>
+<div id="amb" class="box"><button id="amb-target" class="target">Ambiguous</button></div>
+<script>
+  customElements.define("x-scroller", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML =
+        '<div class="pane" style="height:200px;overflow:auto"><div style="height:60px"></div>' +
+        '<button class="shadow-target" style="display:block;width:160px;height:40px;margin:0 40px;border:0;background:#fff">In shadow pane</button>' +
+        '<div style="height:800px"></div></div>';
+    }
+  });
+</script>
+</body></html>`,
+  // A scroll pane whose image arrives late, above the target.
+  "/media": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #pane { position: absolute; left: 100px; top: 100px; width: 400px; height: 300px; overflow: auto; }
+  #pane img { display: block; }
+  #pane .lead { height: 100px; }
+  #pane .filler { height: 1600px; }
+</style></head><body>
+<div id="pane"><img src="/held.svg" alt=""><div class="lead"></div><button id="in-media" class="target">In media</button><div class="filler"></div></div>
+</body></html>`,
+  // A full-screen \`position: fixed\` app shell whose main pane scrolls.
+  "/shell": `<!doctype html>
+<html><head><meta charset="utf-8"><style>${ANCHOR_STYLE}
+  #shell { position: fixed; inset: 0; }
+  #shell header { height: 60px; }
+  #shell main { position: absolute; top: 60px; left: 0; right: 0; bottom: 0; overflow-y: auto; }
+  #shell .lead { height: 200px; }
+  #shell .filler { height: 2000px; }
+</style></head><body>
+<div id="shell"><header></header><main><div class="lead"></div><section><p>Text</p><button class="target shell-target">In shell</button></section><div class="filler"></div></main></div>
+</body></html>`,
+};
+
 // Helpers the tests call inside the page. They find the host wherever the overlay moved it.
 const HELPERS = `(() => {
   const walk = (root, visit) => {
@@ -298,6 +396,14 @@ let chrome;
 let cdp;
 let server;
 let origin;
+const held = [];
+const HELD_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="70"><rect width="100" height="70" fill="#ddd"/></svg>';
+function releaseHeld() {
+  for (const response of held.splice(0)) {
+    response.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store" });
+    response.end(HELD_SVG);
+  }
+}
 let profile;
 
 const chromeRuns = () => !!chrome && chrome.exitCode === null && chrome.signalCode === null;
@@ -308,9 +414,15 @@ process.on("exit", () => {
 
 before(async () => {
   if (skip) return;
-  server = createServer((_request, response) => {
+  server = createServer((request, response) => {
+    const path = new URL(request.url, "http://localhost").pathname;
+    // An image that arrives only when a test releases it.
+    if (path === "/held.svg") {
+      held.push(response);
+      return;
+    }
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(FIXTURE);
+    response.end(PAGES[path] ?? FIXTURE);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   origin = `http://127.0.0.1:${server.address().port}`;
@@ -363,6 +475,7 @@ after(async () => {
     await exited;
     clearTimeout(force);
   }
+  releaseHeld();
   await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
   if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
@@ -370,7 +483,8 @@ after(async () => {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Opens the fixture with the bridge and the overlay loaded, and annotate mode off.
-async function openPage() {
+// `untilReady` waits for DOMContentLoaded instead of load, for a page whose images are held.
+async function openPage(path = "/", { untilReady = false } = {}) {
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
   const send = (method, params) => cdp.send(method, params, sessionId);
@@ -417,18 +531,23 @@ async function openPage() {
   await send("Runtime.enable");
   await send("Emulation.setDeviceMetricsOverride", { ...VIEW, deviceScaleFactor: 1, mobile: false });
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  const loaded = new Promise((resolve) => {
-    const onLoad = (message) => {
-      if (message.sessionId !== sessionId || message.method !== "Page.loadEventFired") return;
-      cdp.listeners.delete(onLoad);
-      resolve();
-    };
-    cdp.listeners.add(onLoad);
-  });
-  await send("Page.navigate", { url: `${origin}/` });
-  await loaded;
-  await send("Page.bringToFront");
-  await evaluate(HELPERS);
+  // Loads the page with the helpers and without the overlay. Stored annotations stay.
+  const navigate = async () => {
+    const loaded = new Promise((resolve) => {
+      const onLoad = (message) => {
+        const event = untilReady ? "Page.domContentEventFired" : "Page.loadEventFired";
+        if (message.sessionId !== sessionId || message.method !== event) return;
+        cdp.listeners.delete(onLoad);
+        resolve();
+      };
+      cdp.listeners.add(onLoad);
+    });
+    await send("Page.navigate", { url: `${origin}${path}` });
+    await loaded;
+    await send("Page.bringToFront");
+    await evaluate(HELPERS);
+  };
+  await navigate();
 
   const mouse = (type, x, y, extra = {}) =>
     send("Input.dispatchMouseEvent", { type, x, y, button: "none", ...extra });
@@ -436,6 +555,10 @@ async function openPage() {
     submitted,
     errors,
     evaluate,
+    send,
+    reload: navigate,
+    resize: (width, height = VIEW.height) =>
+      send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }),
     state: () => evaluate("window.__t.state()"),
     rect: (selector) => evaluate(`window.__t.rect(${JSON.stringify(selector)})`),
     onTop: (x, y) => evaluate(`window.__t.onTop(${x}, ${y})`),
@@ -585,15 +708,17 @@ async function annotate(page, selector, comment, dx = 0) {
   await page.until(() => page.submitted.length === count + 1, "the submitted annotation");
   const sent = page.submitted[count];
   assert.equal(sent.comment, comment);
+  // Pins of elements that are no longer rendered, in a closed modal for example, are hidden.
+  const onTarget = (pin) => Math.abs(pin.cx - target.px) <= 1.5 && Math.abs(pin.cy - target.cy) <= 1.5;
   const pinned = await page.until(async () => {
     const now = await page.state();
-    return now.pins.length === count + 1 && !now.composer ? now : null;
+    return !now.composer && now.pins.length <= count + 1 && now.pins.some(onTarget) ? now : null;
   }, "the pin of the new annotation");
-  return { target, sent, state: pinned };
+  return { target, sent, state: pinned, pin: pinned.pins.find(onTarget) };
 }
 
-async function withPage(run) {
-  const page = await openPage();
+async function withPage(run, path, options) {
+  const page = await openPage(path, options);
   try {
     await run(page);
     assert.deepEqual(page.errors, [], "no page errors");
@@ -1196,4 +1321,641 @@ test("keys typed in the composer do not reach page shortcuts or close the modal"
       "Escape left the dialog open",
     );
   }),
+);
+
+// ── Pins anchored to their element outside modals ─────────────────────────────────────────────
+
+const scrollPane = (page, selector, top) =>
+  page.evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollTop = ${top}`);
+
+// Waits for a pin at (x, y) and returns the state.
+const pinAt = (page, x, y, what) =>
+  page.until(async () => {
+    const now = await page.state();
+    return now.pins.some((pin) => Math.abs(pin.cx - x) <= 1.5 && Math.abs(pin.cy - y) <= 1.5) ? now : null;
+  }, what);
+
+test("a pin in an inner scroll container follows its element and hides outside the container", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, "#in-pane", "pane pin");
+    assert.equal(await page.evaluate("window.scrollY"), 0, "the window does not scroll");
+    assert.equal(sent.metadata?.connAnchor?.selector, "#in-pane", "the anchor is stored with the annotation");
+    assert.ok(sent.metadata.connAnchor.fx >= 0 && sent.metadata.connAnchor.fx <= 1, "fx is relative");
+
+    await scrollPane(page, "#pane", 50);
+    await pinAt(page, target.px, target.cy - 50, "the pin to follow the pane scroll");
+
+    // Still inside the viewport, but above the pane's visible box.
+    await scrollPane(page, "#pane", 190);
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+
+    await scrollPane(page, "#pane", 0);
+    await pinAt(page, target.px, target.cy, "the pin to come back");
+  }, "/pane"),
+);
+
+test("a pin in a fixed app shell follows its scrolling pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, ".shell-target", "shell pin");
+    const selector = sent.metadata?.connAnchor?.selector;
+    assert.ok(selector, "the anchor has a selector");
+    assert.equal(
+      await page.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent`),
+      "In shell",
+      `the selector ${selector} finds the element`,
+    );
+
+    await scrollPane(page, "#shell main", 100);
+    const moved = await page.rect(".shell-target");
+    near(moved.cy, target.cy - 100, "the element scrolled");
+    await pinAt(page, target.px, moved.cy, "the pin to follow the shell's pane");
+
+    await scrollPane(page, "#shell main", 400);
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin above the pane to hide");
+  }, "/shell"),
+);
+
+test("a pin stays on its element when the viewport width changes", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#right", "right pin");
+    await page.resize(600);
+    const moved = await page.until(async () => {
+      const now = await page.rect("#right");
+      return Math.abs(now.cx - (target.cx - 300)) <= 1.5 ? now : null;
+    }, "the element to move with the right edge");
+    await pinAt(page, moved.cx, moved.cy, "the pin to follow the element");
+    await page.resize(VIEW.width);
+    await pinAt(page, target.px, target.cy, "the pin to return with the element");
+  }, "/pane"),
+);
+
+test("a reloaded page puts pins back on their elements, also inside a shadow root", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const pane = await annotate(page, "#in-pane", "pane before reload");
+    const card = await annotate(page, ".card-button", "card before reload");
+    assert.equal(card.sent.metadata?.connAnchor?.selector, "body > x-card >>> div > button");
+
+    await page.reload();
+    // Scrolled before the overlay loads: stored page coordinates would put the pin 50px too low.
+    await scrollPane(page, "#pane", 50);
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, pane.target.px, pane.target.cy - 50, "the pane pin on its element");
+    await pinAt(page, card.target.px, card.target.cy, "the card pin on its element");
+
+    await scrollPane(page, "#pane", 0);
+    await pinAt(page, pane.target.px, pane.target.cy, "the restored pin to follow the pane scroll");
+  }, "/pane"),
+);
+
+test("a pin stays anchored after annotate mode ends", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-pane", "mode pin");
+    assert.equal(await page.setMode(false), false);
+    await page.until(async () => (await page.state()).pins.length === 0, "the pins to hide with annotate mode");
+    await scrollPane(page, "#pane", 50);
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy - 50, "the pin on its scrolled element");
+  }, "/pane"),
+);
+
+test("a pin whose element is gone falls back to its stored position", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-pane", "gone pin");
+    await scrollPane(page, "#pane", 50);
+    await pinAt(page, target.px, target.cy - 50, "the pin to follow the pane scroll");
+    await page.evaluate('document.getElementById("in-pane").remove()');
+    await pinAt(page, target.px, target.cy, "the pin at its stored position");
+
+    // After a reload: an element that is missing, and a stored selector that is not valid.
+    await page.reload();
+    await page.evaluate('document.getElementById("in-pane").remove()');
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy, "the pin at its stored position after a reload");
+
+    page.submitted[0].metadata.connAnchor.selector = "::not-valid((";
+    await page.reload();
+    await page.inject();
+    await page.setMode(true);
+    await pinAt(page, target.px, target.cy, "the pin at its stored position with a broken selector");
+  }, "/pane"),
+);
+
+// Records what the overlay watches: ResizeObserver targets, the layout MutationObserver (the one
+// that watches character data), and capture `scroll` listeners on shadow roots.
+const WATCH = `(() => {
+  const ro = new Map(), mo = new Set(), scroll = new Set();
+  const R = ResizeObserver.prototype, M = MutationObserver.prototype, E = EventTarget.prototype;
+  const [observe, unobserve, disconnect] = [R.observe, R.unobserve, R.disconnect];
+  R.observe = function (target, ...rest) {
+    if (!ro.has(this)) ro.set(this, new Set());
+    ro.get(this).add(target);
+    return observe.call(this, target, ...rest);
+  };
+  R.unobserve = function (target) {
+    ro.get(this)?.delete(target);
+    return unobserve.call(this, target);
+  };
+  R.disconnect = function () {
+    ro.delete(this);
+    return disconnect.call(this);
+  };
+  const [mObserve, mDisconnect] = [M.observe, M.disconnect];
+  M.observe = function (target, options) {
+    if (options && options.characterData === true) mo.add(this);
+    return mObserve.call(this, target, options);
+  };
+  M.disconnect = function () {
+    mo.delete(this);
+    return mDisconnect.call(this);
+  };
+  const [add, remove] = [E.addEventListener, E.removeEventListener];
+  E.addEventListener = function (type, listener, options) {
+    if (this instanceof ShadowRoot && type === "scroll") scroll.add(this);
+    return add.call(this, type, listener, options);
+  };
+  E.removeEventListener = function (type, listener, options) {
+    if (this instanceof ShadowRoot && type === "scroll") scroll.delete(this);
+    return remove.call(this, type, listener, options);
+  };
+  // Pending animation frames, the most of them that re-render pins at once (frames that the
+  // overlay's \`connReflow*\` functions request), and the overlay's transition and animation listeners.
+  const frames = new Set(), reflows = new Set(), motion = new Set(), loads = new Set();
+  const reflowCaller = /at connReflow/;
+  let maxReflows = 0;
+  window.__watchReset = () => (maxReflows = reflows.size);
+  const [raf, caf] = [window.requestAnimationFrame, window.cancelAnimationFrame];
+  window.requestAnimationFrame = function (callback) {
+    const id = raf.call(window, (time) => {
+      frames.delete(id);
+      reflows.delete(id);
+      callback(time);
+    });
+    frames.add(id);
+    if (reflowCaller.test(new Error().stack)) reflows.add(id);
+    maxReflows = Math.max(maxReflows, reflows.size);
+    return id;
+  };
+  window.cancelAnimationFrame = function (id) {
+    frames.delete(id);
+    reflows.delete(id);
+    return caf.call(window, id);
+  };
+  const [add2, remove2] = [E.addEventListener, E.removeEventListener];
+  E.addEventListener = function (type, listener, options) {
+    if (listener && listener.name === "connReflowMotion") motion.add(this);
+    if (listener && /^connReflow(Loaded|FontsLoaded)$/.test(listener.name)) loads.add(this);
+    return add2.call(this, type, listener, options);
+  };
+  E.removeEventListener = function (type, listener, options) {
+    if (listener && listener.name === "connReflowMotion") motion.delete(this);
+    if (listener && /^connReflow(Loaded|FontsLoaded)$/.test(listener.name)) loads.delete(this);
+    return remove2.call(this, type, listener, options);
+  };
+  window.__watch = () => ({
+    frames: frames.size,
+    maxReflows,
+    motion: motion.size,
+    loads: loads.size,
+    targets: [...ro.values()].flatMap((set) => [...set]).map((el) => el.id || el.className || el.localName),
+    observers: ro.size,
+    layout: mo.size,
+    shadowScroll: scroll.size,
+  });
+})()`;
+const watched = (page) => page.evaluate("window.__watch()");
+
+test("a pin follows scrolling inside an open shadow root", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, ".shadow-target", "shadow pane pin");
+    const scrollShadow = (top) =>
+      page.evaluate(`document.querySelector("x-scroller").shadowRoot.querySelector(".pane").scrollTop = ${top}`);
+    await scrollShadow(30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the shadow pane");
+    await scrollShadow(0);
+    await pinAt(page, target.px, target.cy, "the pin to come back with the shadow pane");
+  }, "/edge"),
+);
+
+test("clipping on one axis does not hide a pin past the other axis", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#axis-target", "axis pin");
+    const box = await page.rect("#axis");
+    assert.ok(target.cy > box.y + box.height, "the pin point is below the box, which clips only x");
+    await page.evaluate('window.dispatchEvent(new Event("resize"))');
+    await sleep(150);
+    await pinAt(page, target.px, target.cy, "the pin to stay after a re-render");
+  }, "/edge"),
+);
+
+test("a fixed element in a transformed scroll pane is clipped by that pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#held-target", "held pin");
+    await scrollPane(page, "#held", 30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the fixed element in the pane");
+    await scrollPane(page, "#held", 100);
+    const moved = await page.rect("#held-target");
+    const pane = await page.rect("#held");
+    assert.ok(moved.cy < pane.y && moved.cy > 0, "the element is above the pane, inside the viewport");
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+  }, "/edge"),
+);
+
+test("a layout shift that moves the element moves its pin", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "shift pin");
+    // Let the submit reply and its re-render settle, so only the shift itself can move the pin.
+    await sleep(500);
+    const size = await page.evaluate("[document.body.offsetHeight, document.documentElement.scrollHeight].join()");
+    await page.evaluate('document.getElementById("lead").style.height = "80px"');
+    const moved = await page.rect("#shift-target");
+    near(moved.cy, target.cy + 60, "the element moved");
+    assert.equal(
+      await page.evaluate("[document.body.offsetHeight, document.documentElement.scrollHeight].join()"),
+      size,
+      "the page keeps its size",
+    );
+    await pinAt(page, target.px, moved.cy, "the pin to follow the layout shift");
+  }, "/edge"),
+);
+
+test("a selector that matches more than one element after a reload falls back to the stored position", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target, sent } = await annotate(page, "#amb-target", "ambiguous pin");
+    assert.equal(sent.metadata?.connAnchor?.selector, "#amb-target");
+
+    await page.reload();
+    // A second element with the same id, first in document order, somewhere else.
+    await page.evaluate(`(() => {
+      const twin = document.createElement("button");
+      twin.id = "amb-target";
+      twin.style.cssText = "position:absolute;left:400px;top:600px;width:160px;height:40px;margin:0;border:0";
+      document.body.insertBefore(twin, document.body.firstChild);
+    })()`);
+    const twin = await page.evaluate('(() => { const r = document.querySelector("#amb-target").getBoundingClientRect(); return { cx: r.x + r.width / 2, cy: r.y + r.height / 2 }; })()');
+    assert.ok(Math.abs(twin.cy - target.cy) > 100, "the first match is elsewhere");
+    await page.inject();
+    await page.setMode(true);
+    const state = await pinAt(page, target.px, target.cy, "the pin at its stored position");
+    assert.ok(
+      !state.pins.some((pin) => Math.abs(pin.cy - twin.cy) <= 30),
+      "no pin on the other element with the same selector",
+    );
+  }, "/edge"),
+);
+
+test("the overlay releases what it watches when drafts close, pins go and annotate mode ends", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    let now = await watched(page);
+    assert.deepEqual([now.observers, now.layout, now.shadowScroll], [0, 0, 0], "nothing is watched before a pin exists");
+
+    await page.setMode(true);
+    await annotate(page, "#in-pane", "watched pin");
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return w.targets.includes("in-pane") && w.layout === 1 ? w : null;
+    }, "the pin's element to be watched");
+    assert.equal(now.shadowScroll, 0);
+
+    // A draft in a shadow root watches its element and root until it closes.
+    const card = await hover(page, ".card-button");
+    await page.click(card.px, card.cy);
+    await page.until(async () => (await page.state()).composer, "the composer");
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.targets.includes("card-button") && w.shadowScroll === 1;
+    }, "the draft's element and shadow root to be watched");
+    await page.key("Escape", "Escape", 27);
+    await page.until(async () => !(await page.state()).composer, "Escape to close the composer");
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return !w.targets.includes("card-button") && w.shadowScroll === 0 ? w : null;
+    }, "the cancelled draft to be released");
+    assert.ok(now.targets.includes("in-pane"), "the pin is still watched");
+
+    // A resolved annotation's pin goes, and with it everything the overlay watched.
+    page.submitted[0].status = "resolved";
+    await page.evaluate("window.__connAnnotationsChanged()");
+    await page.until(async () => (await page.state()).pins.length === 0, "the resolved pin to go");
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.observers === 0 && w.layout === 0 && w.shadowScroll === 0;
+    }, "the pruned pin to be released");
+
+    // Annotate mode ends: nothing to position, nothing watched.
+    await annotate(page, "#right", "second pin");
+    await page.until(async () => (await watched(page)).targets.includes("right"), "the new pin to be watched");
+    await page.setMode(false);
+    await page.until(async () => {
+      const w = await watched(page);
+      return w.observers === 0 && w.layout === 0 && w.shadowScroll === 0;
+    }, "everything to be released when annotate mode ends");
+  }, "/pane"),
+);
+
+test("a fixed element in a pane with the translate property is clipped by that pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#slid-target", "slid pin");
+    assert.equal(await page.evaluate('getComputedStyle(document.getElementById("slid")).translate'), "0px");
+    await scrollPane(page, "#slid", 30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the fixed element in the pane");
+    await scrollPane(page, "#slid", 100);
+    const moved = await page.rect("#slid-target");
+    const pane = await page.rect("#slid");
+    assert.ok(moved.cy < pane.y && moved.cy > 0, "the element is above the pane, inside the viewport");
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+  }, "/edge"),
+);
+
+test("a shadow-root element that leaves and comes back gets its pin back", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, ".card-button", "returning pin");
+    await page.evaluate(`(() => {
+      window.card = document.querySelector("x-card").shadowRoot.querySelector(".card-button");
+      window.card.remove();
+    })()`);
+    // Several frames pass and the overlay renders without the element.
+    await sleep(300);
+    await page.evaluate(`(() => {
+      window.card.style.marginTop = "100px";
+      document.querySelector("x-card").shadowRoot.querySelector("div").appendChild(window.card);
+    })()`);
+    const back = await page.rect(".card-button");
+    near(back.cy, target.cy + 60, "the element came back lower");
+    await pinAt(page, target.px, back.cy, "the pin on the element that came back");
+  }, "/pane"),
+);
+
+test("a pin follows its element through a CSS transition, then the overlay goes idle", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "transition pin");
+    await sleep(500);
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.style.transition = "height 450ms linear";
+      lead.offsetHeight;
+      lead.style.height = "80px";
+    })()`);
+    await sleep(700);
+    const moved = await page.rect("#shift-target");
+    near(moved.cy, target.cy + 60, "the transition finished");
+    const state = await page.state();
+    assert.ok(
+      state.pins.some((pin) => Math.abs(pin.cx - target.px) <= 1.5 && Math.abs(pin.cy - moved.cy) <= 1.5),
+      `the pin ends on the element: ${JSON.stringify(state.pins)}`,
+    );
+
+    // No frame loop once the transition ends; the listeners stay only while a pin is shown.
+    let now = await page.until(async () => {
+      const w = await watched(page);
+      return w.frames === 0 ? w : null;
+    }, "no pending animation frame");
+    assert.ok(now.motion > 0, "transitions are listened for while a pin is shown");
+    await page.setMode(false);
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return w.frames === 0 && w.motion === 0 && w.layout === 0 && w.observers === 0 ? w : null;
+    }, "everything to be released when annotate mode ends");
+  }, "/edge"),
+);
+
+// True when a pin sits on the element's current centre, read once.
+async function pinOn(page, selector, x) {
+  const box = await page.rect(selector);
+  const state = await page.state();
+  return {
+    box,
+    on: state.pins.some((pin) => Math.abs(pin.cx - x) <= 1.5 && Math.abs(pin.cy - box.cy) <= 1.5),
+    pins: state.pins,
+  };
+}
+
+test("a finite animation is followed on an element that also has an infinite one", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "mixed pin");
+    await sleep(500);
+    await page.evaluate('document.getElementById("lead").setAttribute("data-mixed", "")');
+    // Half way through the 2s animation: only a frame loop keeps the pin on the element.
+    await sleep(1_000);
+    const now = await pinOn(page, "#shift-target", target.px);
+    assert.ok(now.box.cy > target.cy + 15 && now.box.cy < target.cy + 45, "the finite animation is half way");
+    assert.ok(now.on, `the pin follows the element during the animation: ${JSON.stringify(now.pins)}`);
+    await pinAt(page, target.px, target.cy + 60, "the pin at the animation's end");
+  }, "/edge"),
+);
+
+test("an infinite ::before animation starts no frame loop", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    await annotate(page, "#amb-target", "pulse pin");
+    await sleep(300);
+    await page.evaluate('document.getElementById("amb-target").setAttribute("data-pulse", "")');
+    // Within 2 seconds, six samples in a row with no pending frame.
+    let quiet = 0;
+    for (const deadline = Date.now() + 2_000; quiet < 6; await sleep(50)) {
+      quiet = (await watched(page)).frames === 0 ? quiet + 1 : 0;
+      assert.ok(Date.now() < deadline, "the overlay keeps requesting frames for an infinite animation");
+    }
+  }, "/edge"),
+);
+
+test("a transition longer than 10 seconds is followed to its end", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "long pin");
+    await sleep(500);
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.setAttribute("data-long", "");
+      lead.offsetHeight;
+      lead.setAttribute("data-tall", "");
+    })()`);
+    await sleep(100);
+    // Eleven seconds pass on the page clock, and the transition jumps to 11.5s of its 14s.
+    await page.evaluate(`(() => {
+      const now = performance.now.bind(performance);
+      window.realNow = now;
+      performance.now = () => now() + 11_000;
+      document.getElementById("lead").getAnimations()[0].currentTime = 11_500;
+    })()`);
+    const lead = await page.evaluate('document.getElementById("lead").getBoundingClientRect().height');
+    near(lead, 20 + (60 * 11.5) / 14, "the transition is at 11.5s");
+    await sleep(200);
+    let now = await pinOn(page, "#shift-target", target.px);
+    assert.ok(now.on, `the pin follows the long transition at 11.5s: ${JSON.stringify(now.pins)}`);
+    assert.ok((await watched(page)).frames > 0, "the transition is still followed");
+
+    await page.evaluate('document.getElementById("lead").getAnimations()[0].finish(); performance.now = window.realNow;');
+    await pinAt(page, target.px, target.cy + 60, "the pin at the transition's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+  }, "/edge"),
+);
+
+test("scrolls during a transition share one frame, and an end or cancel flushes and goes idle", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "overlap pin");
+    await sleep(500);
+    await page.until(async () => (await watched(page)).frames === 0, "an idle overlay");
+    await page.evaluate("window.__watchReset()");
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.setAttribute("data-ease", "");
+      lead.offsetHeight;
+      lead.setAttribute("data-tall", "");
+    })()`);
+    for (let step = 1; step <= 10; step++) {
+      await scrollPane(page, "#held", step * 5);
+      await sleep(30);
+    }
+    await sleep(400);
+    await pinAt(page, target.px, target.cy + 60, "the pin at the transition's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+    assert.equal((await watched(page)).maxReflows, 1, "at most one pending re-render while scrolls and motion overlap");
+
+    // A transition cancelled half way: the element jumps to its end and the pin follows.
+    await page.evaluate("window.__watchReset()");
+    await page.evaluate('document.getElementById("lead").removeAttribute("data-tall")');
+    await sleep(150);
+    const halfway = await page.rect("#shift-target");
+    assert.ok(halfway.cy > target.cy + 5 && halfway.cy < target.cy + 55, "the transition back is running");
+    await page.evaluate('document.getElementById("lead").removeAttribute("data-ease")');
+    await pinAt(page, target.px, target.cy, "the pin after the cancelled transition");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the cancel");
+    assert.equal((await watched(page)).maxReflows, 1, "at most one pending re-render");
+  }, "/edge"),
+);
+
+test("a paused animation leaves the overlay idle, and the pin follows it again when it resumes", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "paused pin");
+    await sleep(500);
+    const lead = 'document.getElementById("lead")';
+    const followed = async (what) => {
+      const now = await pinOn(page, "#shift-target", target.px);
+      assert.ok(now.box.cy > target.cy + 2 && now.box.cy < target.cy + 58, `${what}: the animation is under way`);
+      assert.ok(now.on, `${what}: the pin is on the element: ${JSON.stringify(now.pins)}`);
+    };
+    // Paused, the element stands still and no frame is requested.
+    const idleWhilePaused = async (what) => {
+      await page.until(async () => (await watched(page)).frames === 0, `${what}: no pending frame`);
+      const before = await page.rect("#shift-target");
+      await sleep(300);
+      const after = await page.rect("#shift-target");
+      near(after.cy, before.cy, `${what}: the element stands still`);
+      assert.equal((await watched(page)).frames, 0, `${what}: still no pending frame`);
+    };
+
+    await page.evaluate(`${lead}.setAttribute("data-slow", "")`);
+    await sleep(300);
+    await followed("running");
+
+    await page.evaluate(`${lead}.setAttribute("data-paused", "")`);
+    await idleWhilePaused("paused by CSS");
+    await page.evaluate(`${lead}.removeAttribute("data-paused")`);
+    await sleep(300);
+    await followed("resumed by CSS");
+
+    await page.evaluate(`${lead}.getAnimations()[0].pause()`);
+    await idleWhilePaused("paused by script");
+    await page.evaluate(`${lead}.getAnimations()[0].play()`);
+    await sleep(450);
+    await followed("resumed by script");
+
+    await pinAt(page, target.px, target.cy + 60, "the pin at the animation's end");
+    await page.until(async () => (await watched(page)).frames === 0, "no pending frame after the end");
+  }, "/edge"),
+);
+
+test("a pin hides while its element inherits visibility: hidden", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#amb-target", "visibility pin");
+    await page.evaluate('document.getElementById("amb").style.visibility = "hidden"');
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin to hide with its parent");
+    // A child that sets visibility: visible shows again inside a hidden parent.
+    await page.evaluate('document.getElementById("amb-target").style.visibility = "visible"');
+    await pinAt(page, target.px, target.cy, "the pin of the visible child");
+    await page.evaluate('document.getElementById("amb-target").style.visibility = "collapse"');
+    await page.until(async () => (await page.state()).pins.length === 0, "the pin to hide with visibility: collapse");
+    await page.evaluate('document.getElementById("amb-target").style.visibility = ""; document.getElementById("amb").style.visibility = ""');
+    await pinAt(page, target.px, target.cy, "the pin to come back");
+  }, "/edge"),
+);
+
+test("an image that loads above the element in a scroll pane moves its pin", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#in-media", "media pin");
+    await sleep(300);
+    near((await page.rect("#in-media")).cy, target.cy, "the image has not arrived yet");
+    const listening = await watched(page);
+    assert.ok(listening.loads >= 2, `load and font listeners while a pin is shown: ${listening.loads}`);
+    const mutated = await page.evaluate(`(() => {
+      window.mutations = 0;
+      new MutationObserver((records) => (window.mutations += records.length)).observe(document.documentElement, {
+        subtree: true, childList: true, attributes: true, characterData: true,
+      });
+      return true;
+    })()`);
+    assert.ok(mutated);
+
+    releaseHeld();
+    const moved = await page.until(async () => {
+      const now = await page.rect("#in-media");
+      return Math.abs(now.cy - (target.cy + 70)) <= 1.5 ? now : null;
+    }, "the image to push the element down");
+    assert.equal(await page.evaluate("window.mutations"), 0, "the image loaded without a DOM mutation");
+    assert.equal(moved.height, target.height, "the element keeps its size");
+    await pinAt(page, target.px, moved.cy, "the pin on the pushed element");
+
+    await page.setMode(false);
+    await page.until(async () => (await watched(page)).loads === 0, "load and font listeners released when annotate mode ends");
+  }, "/media", { untilReady: true }),
 );

@@ -170,7 +170,12 @@ export function NativeWorkspace({
     });
   }
   // Subagent threads open from their parent's row, never as list rows of their own.
-  const rows = fixtures.threads.filter((t) => !t.parentTitle).map(listRow);
+  const populatedRows = [...LIST_THREADS, ...WORKING_THREADS];
+  const rows = fixtures.threads.filter((t) => !t.parentTitle).map((thread) => {
+    const row = listRow(thread);
+    const fixture = populatedRows.find((candidate) => candidate.title === row.title);
+    return fixture && state === "populated" ? { ...fixture, key: thread.key } : row;
+  });
   return (
     <>
       {(screen === "thread-list" || screen === "settings") && (
@@ -180,7 +185,7 @@ export function NativeWorkspace({
             state === "populated"
               ? [
                   ...rows,
-                  ...[...LIST_THREADS, ...WORKING_THREADS].filter(
+                  ...populatedRows.filter(
                     (r) => !rows.some((t) => t.title === r.title),
                   ),
                 ]

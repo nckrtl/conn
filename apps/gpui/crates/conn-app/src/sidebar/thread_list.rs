@@ -1617,10 +1617,10 @@ impl<'a> SidebarAgents<'a> {
         for (parent, child) in children {
             let state = ThreadAgentState::from_shell(child.status);
             let status = if working_for.contains(child.id.as_str())
-                && !matches!(
-                    state,
-                    ThreadAgentState::Stopped | ThreadAgentState::Failed | ThreadAgentState::Done
-                ) {
+                && !matches!(state, ThreadAgentState::Stopped | ThreadAgentState::Failed)
+                && (state != ThreadAgentState::Done
+                    || conn_state::sidebar_rows::parks_at_idle(child))
+            {
                 RowStatus::Waiting
             } else if working(child) {
                 RowStatus::Working

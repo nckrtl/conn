@@ -246,7 +246,9 @@ pub(crate) fn render_chat_header(
                         .text_size(px(BREADCRUMB_FONT_SIZE_PX)),
                 ),
         );
-    } else if let Some(thread) = active_thread.filter(|_| server_thread) {
+    } else if let Some(thread) = active_thread.filter(|t| {
+        server_thread && matches!(t, conn_state::thread_details::ThreadRecord::Listed(_))
+    }) {
         // Thread title button: hover chevron, click opens the Thread Actions menu after the
         // `500ms` double-click window, double-click renames.
         let menu_id = thread.id().to_owned();

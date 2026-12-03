@@ -80,7 +80,9 @@ impl Recording {
         let entered = RECORDING
             .try_with(|recording| !recording.replace(true))
             .unwrap_or(false);
-        entered.then_some(Self)
+        // Built only on entry: a `Recording` made for a refused entry would clear the flag of
+        // the entry that is still active when it dropped.
+        if entered { Some(Self) } else { None }
     }
 }
 
@@ -367,15 +369,28 @@ mod tests {
             Recording::enter().is_none(),
             "a second entry on the same thread records nothing"
         );
+        assert!(
+            Recording::enter().is_none(),
+            "a refused entry leaves the first one active, so a third is refused too"
+        );
         let elsewhere = std::thread::spawn(|| Recording::enter().is_some());
         assert!(
             elsewhere.join().unwrap(),
             "another thread records on its own"
         );
-        drop(first);
         assert!(
-            Recording::enter().is_some(),
+            Recording::enter().is_none(),
+            "another thread's entry leaves this thread's active"
+        );
+        drop(first);
+        let again = Recording::enter();
+        assert!(
+            again.is_some(),
             "leaving the hook lets the thread record again"
+        );
+        assert!(
+            Recording::enter().is_none(),
+            "and the new entry is guarded like the first"
         );
     }
 

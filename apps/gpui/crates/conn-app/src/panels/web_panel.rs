@@ -333,6 +333,9 @@ fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WebPanelContext {
+    #[cfg(feature = "panel-api")]
+    #[serde(skip)]
+    pub(crate) requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     pub(crate) owner_key: String,
     pub(crate) thread_id: Option<String>,
     pub(crate) project_id: Option<String>,
@@ -618,11 +621,15 @@ fn public_panel_url(raw: &str) -> String {
 /// What a web panel tells its owner.
 #[derive(Debug)]
 pub(crate) enum WebPanelEvent {
+    CallsFinished,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
-    OpenTab { url: String, background: bool },
+    OpenTab {
+        url: String,
+        background: bool,
+    },
 }
 
 struct PendingToolCall {
@@ -679,6 +686,8 @@ pub(crate) struct WebPanelHost {
     tokens: Tokens,
     context: WebPanelContext,
     page_loaded: bool,
+    calls: usize,
+    pub(super) last_used: std::time::Instant,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
     pending_notices: Vec<PendingNotice>,
@@ -702,11 +711,7 @@ impl EventEmitter<WebPanelEvent> for WebPanelHost {}
 
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
-        self.serving.send_replace(None);
-        for (_, handle) in &self.preview_handles {
-            handle.set_control(None);
-            handle.set_panel_gate(None);
-        }
+        self.detach_preview();
     }
 }
 
@@ -747,8 +752,9 @@ impl WebPanelHost {
         } else {
             None
         };
+        #[cfg(feature = "panel-api")]
         if let Some(bridge) = &bridge {
-            bridge.set_requests_scope(context.project_id.as_deref());
+            bridge.set_requests_scope(context.requests_scope.as_ref());
         }
         let bridge_url_owned = bridge.as_ref().map(WebBridge::url);
         let bridge_parts = bridge
@@ -828,6 +834,8 @@ impl WebPanelHost {
             #[cfg(not(test))]
             page_loaded: false,
             next_tool_call_id: 1,
+            calls: 0,
+            last_used: std::time::Instant::now(),
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
             target_url,
@@ -1004,8 +1012,9 @@ impl WebPanelHost {
         if let Some(nodes) = self.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
             nodes.revoke("Panel context changed");
         }
+        #[cfg(feature = "panel-api")]
         if let Some(bridge) = &self.bridge {
-            bridge.set_requests_scope(context.project_id.as_deref());
+            bridge.set_requests_scope(context.requests_scope.as_ref());
         }
         self.context = context;
         if self.page_loaded {
@@ -1013,14 +1022,46 @@ impl WebPanelHost {
         }
     }
 
-    pub(super) fn tab_closed(&self) {
+    /// Remove agent control immediately. Only an API page with a saved-request store
+    /// keeps its surface and bridge until the page acknowledges its last write.
+    pub(super) fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
+        self.detach_preview();
+        let Some(bridge) = self.bridge.take() else {
+            return;
+        };
         #[cfg(feature = "panel-api")]
-        if let Some(nodes) = self
-            .bridge
-            .as_ref()
-            .and_then(|bridge| bridge.nodes.as_ref())
+        if let Some(closing) = bridge.begin_requests_close()
+            && let Some(cdp) = self.tool_cdp(cx)
         {
-            nodes.revoke("Panel closed");
+            let flush = cdp.send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "window.__connPanel?.flushSavedRequests?.()",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            );
+            let surface = self.surface.clone();
+            let timeout = cx.background_executor().timer(Duration::from_secs(2));
+            cx.spawn(async move |_, _| {
+                match futures::future::select(flush, timeout).await {
+                    futures::future::Either::Left((Ok(reply), _))
+                        if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
+                    _ => log::warn!("API panel closed without acknowledging its saved requests"),
+                }
+                drop((surface, bridge, closing));
+            })
+            .detach();
+        }
+        #[cfg(not(feature = "panel-api"))]
+        let _ = (bridge, cx);
+    }
+
+    fn detach_preview(&mut self) {
+        self.serving.send_replace(None);
+        for (_, handle) in self.preview_handles.drain(..) {
+            handle.set_control(None);
+            handle.set_panel_gate(None);
         }
     }
 
@@ -1040,6 +1081,9 @@ impl WebPanelHost {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
             bridge.set_mcp_editor_visible(visible);
+        }
+        if visible {
+            self.last_used = std::time::Instant::now();
         }
         self.surface
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
@@ -1061,6 +1105,48 @@ impl WebPanelHost {
     /// [`ToolCallContextScope::Bound`], a call queued for a cold page runs only if the thread and
     /// project are unchanged when it loads.
     pub(crate) fn invoke_tool_with(
+        &mut self,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+        context_scope: ToolCallContextScope,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Result<Value, String>> {
+        let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
+        self.calls += 1;
+        let (tx, rx) = oneshot::channel();
+        cx.spawn(async move |host, cx| {
+            let result = result
+                .await
+                .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
+            let _ = host.update(cx, |page, cx| {
+                page.calls -= 1;
+                if page.calls == 0 {
+                    cx.emit(WebPanelEvent::CallsFinished);
+                }
+            });
+            let _ = tx.send(result);
+        })
+        .detach();
+        rx
+    }
+
+    pub(super) fn last_use(&self) -> std::time::Instant {
+        self.preview_handles
+            .iter()
+            .filter_map(|(_, handle)| handle.last_panel_call())
+            .fold(self.last_used, std::cmp::max)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.calls != 0
+            || self
+                .preview_handles
+                .iter()
+                .any(|(_, handle)| handle.panel_busy())
+    }
+
+    fn start_tool_call(
         &mut self,
         tool: &str,
         args: Value,
@@ -1258,6 +1344,86 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[gpui_kit::test]
+    fn closing_api_keeps_page_until_save_acknowledgement_or_timeout(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::RightPanel;
+        use conn_state::{PanelSurface, RightPanelTab};
+
+        struct Page(tokio::sync::watch::Receiver<bool>);
+        impl Cdp for Page {
+            fn send(&self, method: &str, params: Value) -> conn_preview_driver::CdpFuture {
+                assert_eq!(method, "Runtime.evaluate");
+                assert!(
+                    params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("flushSavedRequests")
+                );
+                assert_eq!(params["awaitPromise"], true);
+                let mut acknowledged = self.0.clone();
+                Box::pin(async move {
+                    acknowledged
+                        .wait_for(|done| *done)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({"result": {"value": true}}))
+                })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                unreachable!("no preview attached")
+            }
+        }
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_kit_theme(&tokens, cx);
+        });
+        let store = tempfile::tempdir().unwrap();
+        for responds in [true, false] {
+            let (ack, waiting) = tokio::sync::watch::channel(false);
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context();
+                let mut config = WebPanelConfig::for_web_api("http://127.0.0.1:5182".into());
+                config.requests_store = Some(store.path().join("requests.json"));
+                panel.web_api = Some(cx.new(|cx| {
+                    let mut host = WebPanelHost::new(config, tokens.clone(), context, window, cx);
+                    host.test_page = Some(Arc::new(Page(waiting)));
+                    host
+                }));
+                panel
+            });
+            let surface = panel.update(cx, |panel, cx| {
+                let surface = panel.web_api.as_ref().unwrap().read(cx).surface.downgrade();
+                panel.close_surface(&PanelSurface::Kind(RightPanelTab::Api), cx);
+                assert!(panel.web_api.is_none());
+                surface
+            });
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_some(),
+                "keep the closing page alive for its write"
+            );
+            if responds {
+                ack.send(true).unwrap();
+            } else {
+                cx.executor().advance_clock(Duration::from_secs(2));
+            }
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_none(),
+                "release the page on acknowledgement or timeout"
+            );
+        }
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[gpui_kit::test]
     fn closing_orbit_revokes_nodes_but_switching_tabs_preserves_selection(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -1269,41 +1435,41 @@ mod tests {
             gpui_kit::init(cx);
             crate::theme::apply_kit_theme(&tokens, cx);
         });
-        let (panel, _) = cx.add_window_view(|window, cx| {
-            let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-            let context = panel.web_panel_context();
-            let host = cx.new(|cx| {
-                WebPanelHost::new(
-                    WebPanelConfig {
-                        id: "orbit".into(),
-                        label: "Orbit".into(),
-                        external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
-                        static_root: None,
-                        capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
-                        requests_store: None,
-                    },
-                    tokens.clone(),
-                    context,
-                    window,
-                    cx,
-                )
-            });
-            panel.addon_hosts.insert("orbit".into(), host);
-            panel
-        });
-        let relay = panel.read_with(cx, |panel, cx| {
-            panel.addon_hosts["orbit"]
-                .read(cx)
-                .bridge
-                .as_ref()
-                .unwrap()
-                .nodes
-                .as_ref()
-                .unwrap()
-                .clone()
-        });
-        let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
         for shell_close in [false, true] {
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context();
+                let host = cx.new(|cx| {
+                    WebPanelHost::new(
+                        WebPanelConfig {
+                            id: "orbit".into(),
+                            label: "Orbit".into(),
+                            external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
+                            static_root: None,
+                            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
+                            requests_store: None,
+                        },
+                        tokens.clone(),
+                        context,
+                        window,
+                        cx,
+                    )
+                });
+                panel.addon_hosts.insert("orbit".into(), host);
+                panel
+            });
+            let relay = panel.read_with(cx, |panel, cx| {
+                panel.addon_hosts["orbit"]
+                    .read(cx)
+                    .bridge
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .as_ref()
+                    .unwrap()
+                    .clone()
+            });
+            let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
             panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
             relay.user_input();
             let selected = relay
@@ -1324,7 +1490,7 @@ mod tests {
                 } else {
                     panel.close_tab(&orbit, cx);
                 }
-                assert!(panel.addon_hosts.contains_key("orbit"));
+                assert!(!panel.addon_hosts.contains_key("orbit"));
             });
             let status = serde_json::to_value(relay.status()).unwrap();
             assert_eq!(status["state"], "detached");
@@ -1397,6 +1563,8 @@ mod tests {
             thread_id: Some(thread.to_owned()),
             project_id: Some(project.to_owned()),
             workspace_root: Some(format!("/work/{project}")),
+            #[cfg(feature = "panel-api")]
+            requests_scope: None,
         };
         let original = context("t1", "p1");
         assert!(queued_call_context_holds(None, &context("t2", "p2")).is_ok());

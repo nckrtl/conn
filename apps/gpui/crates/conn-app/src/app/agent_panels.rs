@@ -854,6 +854,12 @@ impl ConnApp {
         };
         Ok(OwnerPanelTarget {
             context: crate::panels::web_panel::WebPanelContext {
+                #[cfg(feature = "panel-api")]
+                requests_scope: conn_api_client::store::ApiProjectScope::new(
+                    &owner.environment,
+                    &thread.project_id,
+                    linked_env.is_none() && self.primary_confirmed,
+                ),
                 owner_key: format!("{}:{}", owner.environment, owner.thread),
                 thread_id: Some(owner.thread.clone()),
                 project_id,

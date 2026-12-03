@@ -73,6 +73,39 @@ impl ConnApp {
             .collect()
     }
 
+    pub(crate) fn close_panel_record(
+        &mut self,
+        owner: &PanelOwner,
+        record: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((_, addon)) = self
+            .preview_panel_tabs()
+            .into_iter()
+            .find(|(candidate, addon)| {
+                candidate == owner
+                    && self.preview_host.panel_record_matches(
+                        panel_tab_id(owner, addon),
+                        owner,
+                        record,
+                    )
+            })
+        else {
+            return;
+        };
+        let tab = conn_state::RightPanelTab::Addon(addon);
+        let surface = conn_state::PanelSurface::Kind(tab.clone());
+        if self.thread_panels.owner() == Some(owner) {
+            self.close_right_panel_tab(&surface, cx);
+        } else {
+            self.thread_panels.close_parked_tab(owner, &surface);
+            self.right_panel
+                .update(cx, |panel, cx| panel.drop_parked_web_panel(owner, &tab, cx));
+            self.save_thread_panels(cx);
+            self.sync_preview_host(cx);
+        }
+    }
+
     /// The connections the host registers tabs through: the primary server's and each linked
     /// environment's. An environment stays listed while it reconnects; it is not `connected`
     /// until it is (and, for the primary, until its config snapshot confirmed who it is).
@@ -105,6 +138,17 @@ impl ConnApp {
         cx.spawn(async move |this, cx| {
             while let Some(request) = requests.recv().await {
                 match request {
+                    UiRequest::TrimParkedPanels => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.right_panel
+                                .update(cx, |panel, cx| panel.trim_parked_web_panels(cx));
+                        });
+                    }
+                    UiRequest::PanelRecordClosed { owner, record } => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.close_panel_record(&owner, &record, cx);
+                        });
+                    }
                     UiRequest::Materialize(id) => {
                         let Ok(window) = this.read_with(cx, |app, _| app.preview_window) else {
                             break;

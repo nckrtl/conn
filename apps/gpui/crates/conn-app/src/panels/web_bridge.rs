@@ -73,19 +73,30 @@ pub(crate) struct WebBridgeConfig {
     pub(crate) requests_origin: Option<String>,
 }
 
+/// A newly opened API page must read after pages already closing on the same store.
+#[cfg(feature = "panel-api")]
+static CLOSING_REQUESTS: Mutex<Vec<(PathBuf, watch::Receiver<()>)>> = Mutex::new(Vec::new());
+
 /// The project whose saved requests a bridge may reach, as the host last set it.
+#[cfg_attr(
+    not(feature = "panel-api"),
+    expect(dead_code, reason = "Saved requests require panel-api")
+)]
 #[derive(Debug, Default)]
 struct RequestsScope {
     current: Option<String>,
     /// Projects this host has shown: a write that flushes after a switch may still land there.
-    held: HashSet<String>,
+    held: HashMap<String, String>,
 }
 
 #[cfg_attr(
     not(feature = "panel-api"),
     expect(dead_code, reason = "Saved-request routes require panel-api")
 )]
+#[derive(Clone)]
 struct RequestsAccess {
+    #[cfg(feature = "panel-api")]
+    preceding_closes: Vec<watch::Receiver<()>>,
     path: PathBuf,
     origin: String,
     scope: Arc<Mutex<RequestsScope>>,
@@ -133,7 +144,8 @@ pub(crate) struct WebBridge {
     shutdown: Option<watch::Sender<bool>>,
     #[cfg(feature = "panel-mcp")]
     mcp: Option<conn_mcp_client::bridge::McpBridge>,
-    requests_scope: Option<Arc<Mutex<RequestsScope>>>,
+    #[cfg(feature = "panel-api")]
+    requests_access: Option<RequestsAccess>,
 }
 
 impl fmt::Debug for WebBridge {
@@ -182,11 +194,20 @@ impl WebBridge {
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
         let requests = config.requests_store.map(|path| RequestsAccess {
+            #[cfg(feature = "panel-api")]
+            preceding_closes: CLOSING_REQUESTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(store, close)| store == &path && close.has_changed().is_ok())
+                .map(|(_, close)| close.clone())
+                .collect(),
             path,
             origin: config.requests_origin.unwrap_or(own_origin),
             scope: Arc::new(Mutex::new(RequestsScope::default())),
         });
-        let requests_scope = requests.as_ref().map(|access| Arc::clone(&access.scope));
+        #[cfg(feature = "panel-api")]
+        let requests_access = requests.clone();
         let state = Arc::new(BridgeState {
             #[cfg(feature = "panel-api")]
             nodes: nodes
@@ -228,21 +249,45 @@ impl WebBridge {
             shutdown: Some(shutdown_tx),
             #[cfg(feature = "panel-mcp")]
             mcp: mcp_for_drop,
-            requests_scope,
+            #[cfg(feature = "panel-api")]
+            requests_access,
         })
     }
 
-    /// Points `/api/requests` at `project_id`'s saved requests; `None` (projectless) has none.
-    pub(crate) fn set_requests_scope(&self, project_id: Option<&str>) {
-        let Some(scope) = &self.requests_scope else {
+    #[cfg(feature = "panel-api")]
+    pub(super) fn begin_requests_close(&self) -> Option<watch::Sender<()>> {
+        let access = self.requests_access.as_ref()?;
+        let (done, receiver) = watch::channel(());
+        let mut active = CLOSING_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+        active.retain(|(_, close)| close.has_changed().is_ok());
+        active.push((access.path.clone(), receiver));
+        Some(done)
+    }
+
+    /// Keep the page's project ID on the wire and resolve its storage key on the host.
+    #[cfg(feature = "panel-api")]
+    pub(crate) fn set_requests_scope(
+        &self,
+        project: Option<&conn_api_client::store::ApiProjectScope>,
+    ) {
+        let Some(access) = &self.requests_access else {
             return;
         };
-        let mut scope = scope.lock().unwrap_or_else(|poison| poison.into_inner());
-        let project = project_id.map(str::trim).filter(|id| !id.is_empty());
-        if let Some(project) = project {
-            scope.held.insert(project.to_owned());
-        }
-        scope.current = project.map(str::to_owned);
+        let mut scope = access
+            .scope
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        scope.current = project.and_then(|project| {
+            if let Err(error) = project.migrate_legacy(&access.path) {
+                log::warn!("could not migrate saved API requests: {error}");
+                scope.held.remove(&project.project);
+                return None;
+            }
+            scope
+                .held
+                .insert(project.project.clone(), project.key().to_owned());
+            Some(project.project.clone())
+        });
     }
 
     /// Authoritative MCP editor scope for the shown thread, distinguishing an explicit
@@ -1211,13 +1256,22 @@ async fn handle_requests(
         );
     }
     if is_get {
-        let current = access
-            .scope
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .current
-            .clone();
-        let project = current
+        for close in &access.preceding_closes {
+            let _ = close.clone().changed().await;
+        }
+        let (current, key) = {
+            let scope = access
+                .scope
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let key = scope
+                .current
+                .as_ref()
+                .and_then(|id| scope.held.get(id))
+                .cloned();
+            (scope.current.clone(), key)
+        };
+        let project = key
             .as_deref()
             .and_then(|key| conn_api_client::store::read_project_from_file(&access.path, key));
         let body = serde_json::to_vec(&serde_json::json!({ "scope": current, "project": project }))
@@ -1259,8 +1313,9 @@ async fn handle_requests(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .held
-        .contains(&save.scope);
-    if !held {
+        .get(&save.scope)
+        .cloned();
+    let Some(key) = held else {
         return build_http_response(
             409,
             "Conflict",
@@ -1268,10 +1323,10 @@ async fn handle_requests(
             cors,
             &json_error_body("Requests scope is not this panel's project"),
         );
-    }
+    };
     match conn_api_client::store::write_project_to_file(
         &access.path,
-        &save.scope,
+        &key,
         save.base.as_ref(),
         save.project,
     ) {
@@ -1320,7 +1375,8 @@ mod tests {
             port: 0,
             token: String::new(),
             shutdown: None,
-            requests_scope: None,
+            #[cfg(feature = "panel-api")]
+            requests_access: None,
             mcp: Some(mcp.clone()),
         };
         let mut state = BridgeState {
@@ -1386,6 +1442,8 @@ mod tests {
                 owner_key: "linked:B".into(),
                 thread_id: Some("B".into()),
                 project_id: Some("linked:p".into()),
+                #[cfg(feature = "panel-api")]
+                requests_scope: None,
                 workspace_root: Some(dir.path().to_str().expect("test path").into()),
             };
             fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{"local-only":{"command":"fixture"}}}"#).expect("local fixture");
@@ -1415,6 +1473,8 @@ mod tests {
                 thread_id: Some("G".into()),
                 project_id: None,
                 workspace_root: None,
+                #[cfg(feature = "panel-api")]
+                requests_scope: None,
             };
             host.set_mcp_context(&linked_general, &McpEditorScope::General, true, Some("linked"));
             let gen_cfg = post(&state, config("linked:G", "default")).await.1;
@@ -1425,6 +1485,8 @@ mod tests {
                 thread_id: Some("U".into()),
                 project_id: None,
                 workspace_root: None,
+                #[cfg(feature = "panel-api")]
+                requests_scope: None,
             };
             host.set_mcp_context(&unresolved, &McpEditorScope::Unresolved, false, None);
             assert!(post(&state, config("local:U", "default")).await.1["error"].is_string());
@@ -2094,6 +2156,43 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[test]
+    fn reopened_api_reads_after_the_closing_page_saves() {
+        let temp = TempDir::new().unwrap();
+        let config = WebBridgeConfig {
+            requests_store: Some(temp.path().join("requests.json")),
+            ..Default::default()
+        };
+        let scope =
+            conn_api_client::store::ApiProjectScope::new("primary", "project", true).unwrap();
+        let open = || {
+            let bridge = WebBridge::start_with_config(config.clone()).unwrap();
+            bridge.set_requests_scope(Some(&scope));
+            bridge
+        };
+        let old = open();
+        let closing = old.begin_requests_close().unwrap();
+        let new = open();
+        crate::live::RT.block_on(async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            let read = client.get(format!("{}/api/requests", new.url())).bearer_auth(new.token()).send();
+            tokio::pin!(read);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err());
+            let project = serde_json::json!({
+                "requests": [{"id":"last","url":"https://last.test","method":"POST","headers":[],"body":"last edit"}],
+                "selectedId":"last"
+            });
+            client.post(format!("{}/api/requests", old.url()))
+                .bearer_auth(old.token())
+                .json(&serde_json::json!({"scope":"project","project":project}))
+                .send().await.unwrap().error_for_status().unwrap();
+            drop((old, closing));
+            let saved = read.await.unwrap().json::<serde_json::Value>().await.unwrap();
+            assert_eq!(saved["project"], project);
+        });
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
     fn requests_reach_only_the_hosts_project_and_only_with_a_requests_store() {
         use conn_api_client::store::{ApiRequestStore, read_project_from_file};
         let temp = TempDir::new().expect("tempdir");
@@ -2110,12 +2209,21 @@ mod tests {
             ..WebBridgeConfig::default()
         })
         .expect("trusted bridge");
+        let linked = WebBridge::start_with_config(WebBridgeConfig {
+            capabilities: capabilities.clone(),
+            requests_store: Some(path.clone()),
+            ..WebBridgeConfig::default()
+        })
+        .expect("linked bridge");
         let foreign = WebBridge::start_with_config(WebBridgeConfig {
             capabilities,
             ..WebBridgeConfig::default()
         })
         .expect("foreign bridge");
-        foreign.set_requests_scope(Some("proj-a"));
+        let primary = |project: &str| {
+            conn_api_client::store::ApiProjectScope::new("primary", project, true).unwrap()
+        };
+        foreign.set_requests_scope(Some(&primary("proj-a")));
 
         let result: Result<(), String> = crate::live::RT.block_on(async {
             let client = reqwest::Client::new();
@@ -2165,7 +2273,21 @@ mod tests {
                 return Err("another loopback origin read saved requests".into());
             }
 
-            trusted.set_requests_scope(Some("proj-a"));
+            // The linked page opens first, with the very same project ID as the primary.
+            let linked_scope = conn_api_client::store::ApiProjectScope::new("other", "proj-a", false).unwrap();
+            linked.set_requests_scope(Some(&linked_scope));
+            let linked_get = || async {
+                get(&linked, linked.token()).await.unwrap().json::<serde_json::Value>().await.unwrap()
+            };
+            assert_eq!(linked_get().await, serde_json::json!({"scope":"proj-a","project":null}));
+            let linked_request = serde_json::json!({
+                "requests":[{"id":"linked-id","method":"POST","url":"https://linked.test",
+                    "headers":[{"id":"h","name":"Authorization","value":"linked-only","enabled":true}],
+                    "body":"linked body"}],"selectedId":"linked-id"
+            });
+            assert_eq!(status(post(&linked, serde_json::json!({"scope":"proj-a","project":linked_request})).await)?, 200);
+
+            trusted.set_requests_scope(Some(&primary("proj-a")));
             let body: serde_json::Value = get(&trusted, trusted.token())
                 .await
                 .map_err(|e| e.to_string())?
@@ -2176,6 +2298,9 @@ mod tests {
                 return Err(format!("existing request not visible: {body}"));
             }
 
+            assert_eq!(body["project"]["requests"][0]["headers"][0]["value"], "application/json");
+            assert_eq!(body["project"]["requests"][0]["body"], "{}");
+            assert!(read_project_from_file(&path, "proj-a").is_none());
             // A project this host never showed cannot be written.
             let stray = serde_json::json!({ "scope": "proj-b", "project": { "requests": [], "selectedId": null } });
             if status(post(&trusted, stray.clone()).await)? != 409 {
@@ -2186,7 +2311,7 @@ mod tests {
             edited["requests"][0]["url"] = "https://a.test/items/edited".into();
             let save = serde_json::json!({ "scope": "proj-a", "project": edited });
             // Switch away first: the flush for the project just left still lands there.
-            trusted.set_requests_scope(Some("proj-b"));
+            trusted.set_requests_scope(Some(&primary("proj-b")));
             if status(post(&trusted, save).await)? != 200 {
                 return Err("flush after switch refused".into());
             }
@@ -2199,11 +2324,12 @@ mod tests {
             if body["scope"] != "proj-b" || body["project"]["requests"][0]["id"] != "req00002" {
                 return Err(format!("scopes bled: {body}"));
             }
+            assert_eq!(linked_get().await["project"], linked_request);
             Ok(())
         });
         assert!(result.is_ok(), "requests bridge test failed: {result:?}");
 
-        let a = read_project_from_file(&path, "proj-a").expect("proj-a kept");
+        let a = read_project_from_file(&path, primary("proj-a").key()).expect("proj-a kept");
         assert_eq!(a.requests[0].id, "req00001", "request id preserved");
         assert_eq!(
             a.requests[0].url, "https://a.test/items/edited",
@@ -2216,6 +2342,10 @@ mod tests {
         let reread =
             ApiRequestStore::from_persisted_json(&fs::read_to_string(&path).expect("read"))
                 .expect("still the native format");
-        assert_eq!(reread.by_project_key.len(), 2, "proj-b untouched");
+        assert_eq!(
+            reread.by_project_key.len(),
+            3,
+            "two primary projects and one linked project"
+        );
     }
 }

@@ -382,13 +382,21 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
     assert_eq!(server.closed()[0], server.registrations()[0].1);
     wait_for("its stream to end", || server.live_streams() == 1);
 
-    // No run may outlive the app: B's panel closes too.
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_thread("thread-other", cx);
-            app.close_right_panel_tab(&PanelSurface::Kind(tab), cx)
-        })
-    });
+    assert!(!cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .addon_mounted_for_test("gateway-demo")
+    }));
+    // An agent closes B's server record while A is shown. B's parked tab and host go too.
+    cx.update(|cx| app.update(cx, |app, cx| app.close_panel_record(&other, &b_record, cx)));
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+    assert!(!cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .addon_mounted_for_test("gateway-demo")
+    }));
     frames(cx);
     wait_for("B's stream to end", || server.live_streams() == 0);
 }

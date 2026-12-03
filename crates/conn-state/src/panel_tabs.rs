@@ -299,6 +299,16 @@ impl ThreadPanels {
         self.mark_open(owner);
     }
 
+    /// Close a tab on a parked thread without selecting it.
+    pub fn close_parked_tab(&mut self, owner: &PanelOwner, surface: &PanelSurface) {
+        if let Some(panel) = self.parked.get_mut(owner)
+            && let Some(closed) = panel.tabs.close(surface)
+            && closed.was_last
+        {
+            panel.open = false;
+        }
+    }
+
     /// Adds a browser tab to a thread that is not shown, as a link on one of its pages asks
     /// (`openUrlInPreview`): shown next unless `background`.
     pub fn open_parked_browser(

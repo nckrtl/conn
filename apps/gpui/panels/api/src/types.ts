@@ -116,6 +116,7 @@ export interface ApiRequestToolPopulateResult {
 export type ApiRequestToolResult = ApiRequestToolSendResult | ApiRequestToolPopulateResult;
 
 export interface ConnPanelApi {
+  flushSavedRequests: () => Promise<boolean>;
   setContext: (context: ConnPanelContext) => void;
   setTheme: (theme: ConnPanelTheme) => void;
   setBridge: (bridge: ConnPanelBridgeConfig) => void;

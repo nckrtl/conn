@@ -242,6 +242,7 @@ impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
 /// hundred MB) and its last frame in the sprite atlas. Six covers a few threads with a tab or
 /// two each, the usual working set, and caps the worst case near a couple of GB.
 const MAX_PARKED_BROWSERS: usize = 6;
+const MAX_PARKED_WEB_PANELS: usize = 8;
 
 #[cfg(test)]
 pub(crate) type BrowserPanelHandle = BrowserPanel;
@@ -332,6 +333,8 @@ pub struct RightPanel {
     annotations: Option<(Vec<AnnotationRecord>, bool, bool)>,
     #[cfg(feature = "panel-api")]
     api: Option<Entity<ApiPanel>>,
+    #[cfg(feature = "panel-api")]
+    requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     #[cfg(feature = "panel-api")]
     web_api: Option<Entity<web_panel::WebPanelHost>>,
     /// Discovered web-panel add-ons (`~/.conn/panels/*/conn-panel.json`).
@@ -521,6 +524,8 @@ impl RightPanel {
             annotations: None,
             #[cfg(feature = "panel-api")]
             api: None,
+            #[cfg(feature = "panel-api")]
+            requests_scope: None,
             #[cfg(feature = "panel-api")]
             web_api: None,
             addons: Arc::from(addons::load_addons()),
@@ -1251,7 +1256,7 @@ impl RightPanel {
             .detach();
         }
         let environment = self.environment_id.clone();
-        let project = self.project_id.clone();
+        let project = self.requests_scope.clone();
         let root = self.workspace_root.clone();
         api.update(cx, |p, cx| {
             if let Some(environment) = environment {
@@ -1347,6 +1352,8 @@ impl RightPanel {
             .or_else(|| self.project_id.as_ref().map(|id| format!("project:{id}")))
             .unwrap_or_else(|| "standalone".to_owned());
         web_panel::WebPanelContext {
+            #[cfg(feature = "panel-api")]
+            requests_scope: self.requests_scope.clone(),
             owner_key,
             thread_id: self.thread_id.clone(),
             project_id: self.project_id.clone(),
@@ -1547,7 +1554,8 @@ impl RightPanel {
     ) {
         cx.subscribe(
             host,
-            move |_, _, event: &web_panel::WebPanelEvent, cx| match event {
+            move |this, _, event: &web_panel::WebPanelEvent, cx| match event {
+                web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
                 }
@@ -1749,7 +1757,54 @@ impl RightPanel {
                 host.bind_mcp_editor(&scope, false, Some(&owner.environment))
             });
         }
+        host.update(cx, |page, _| page.last_used = std::time::Instant::now());
+        // The caller starts its tool or preview operation in this same update.
+        let panel = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = panel.update(cx, |panel, cx| panel.trim_parked_web_panels(cx));
+        });
         Ok(host)
+    }
+
+    pub(crate) fn trim_parked_web_panels(&mut self, cx: &mut App) {
+        let count = self
+            .parked_web_panels
+            .values()
+            .map(HashMap::len)
+            .sum::<usize>();
+        let excess = count.saturating_sub(MAX_PARKED_WEB_PANELS);
+        if excess == 0 {
+            return;
+        }
+        let mut idle = Vec::new();
+        for (owner, pages) in &self.parked_web_panels {
+            for (tab, host) in pages {
+                let page = host.read(cx);
+                if !page.busy() {
+                    idle.push((page.last_use(), owner.clone(), tab.clone()));
+                }
+            }
+        }
+        idle.sort_unstable_by_key(|entry| entry.0);
+        for (_, owner, tab) in idle.into_iter().take(excess) {
+            self.drop_parked_web_panel(&owner, &tab, cx);
+        }
+    }
+
+    pub(crate) fn drop_parked_web_panel(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        tab: &RightPanelTab,
+        cx: &mut App,
+    ) {
+        if let Some(pages) = self.parked_web_panels.get_mut(owner) {
+            if let Some(host) = pages.remove(tab) {
+                host.update(cx, |page, cx| page.tab_closed(cx));
+            }
+            if pages.is_empty() {
+                self.parked_web_panels.remove(owner);
+            }
+        }
     }
 
     fn switch_web_panels(
@@ -1791,6 +1846,7 @@ impl RightPanel {
                 }
             }
         }
+        self.trim_parked_web_panels(cx);
     }
 
     #[cfg(all(test, feature = "panel-mcp"))]
@@ -2446,6 +2502,18 @@ impl RightPanel {
         }
     }
 
+    #[cfg(feature = "panel-api")]
+    pub(crate) fn set_api_scope(
+        &mut self,
+        scope: Option<conn_api_client::store::ApiProjectScope>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(api) = &self.api {
+            api.update(cx, |panel, cx| panel.set_project(scope.clone(), cx));
+        }
+        self.requests_scope = scope;
+    }
+
     /// Updates the active project, workspace root, and thread context.
     pub fn set_context(
         &mut self,
@@ -2457,10 +2525,6 @@ impl RightPanel {
     ) {
         if self.project_id != project_id || self.workspace_root != workspace_root {
             let key = project_id.clone();
-            #[cfg(feature = "panel-api")]
-            if let Some(api) = &self.api {
-                api.update(cx, |p, cx| p.set_project(key.clone(), cx));
-            }
             for_each_project_panel(self, key, workspace_root.clone(), cx);
         }
         #[cfg(feature = "panel-mcp")]
@@ -2823,17 +2887,21 @@ impl RightPanel {
     /// Forgets a tab the shell closed; a browser tab's Chromium view closes with it.
     pub fn close_surface(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
         self.tabs.close(surface);
-        self.revoke_closed_addon(surface, cx);
+        self.drop_closed_web_panel(surface, cx);
         self.drop_browser(surface, cx);
         self.release_closed_file(surface, cx);
         cx.notify();
     }
 
-    fn revoke_closed_addon(&self, surface: &PanelSurface, cx: &App) {
-        if let PanelSurface::Kind(RightPanelTab::Addon(id)) = surface
-            && let Some(host) = self.addon_hosts.get(id)
-        {
-            host.read(cx).tab_closed();
+    fn drop_closed_web_panel(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
+        let host = match surface {
+            PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
+            #[cfg(feature = "panel-api")]
+            PanelSurface::Kind(RightPanelTab::Api) => self.web_api.take(),
+            _ => None,
+        };
+        if let Some(host) = host {
+            host.update(cx, |page, cx| page.tab_closed(cx));
         }
     }
 
@@ -2851,7 +2919,7 @@ impl RightPanel {
             return;
         }
         if let Some(closed) = self.tabs.close(surface) {
-            self.revoke_closed_addon(surface, cx);
+            self.drop_closed_web_panel(surface, cx);
             self.drop_browser(surface, cx);
             self.release_closed_file(surface, cx);
             if let Some(next) = closed.activated {

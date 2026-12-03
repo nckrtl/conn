@@ -456,7 +456,7 @@ fn the_context_meter_popover_closes_when_the_pointer_leaves(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn parent_breadcrumb_opens_the_delegating_environment_before_its_shell_loads(
+fn parent_breadcrumb_stays_on_the_delegating_environment_before_its_shell_loads(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
@@ -504,6 +504,76 @@ fn parent_breadcrumb_opens_the_delegating_environment_before_its_shell_loads(
             .as_deref(),
         Some("env-parent")
     );
+    let updated = from_json(json!({
+        "kind": "thread.updated", "sequence": 2, "location": "active",
+        "thread": kitchen_sink_shell().threads.remove(0)
+    }))
+    .unwrap();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_event_for_test(conn_client::ClientEvent::Shell(updated), cx);
+        });
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("unloaded-parent"));
+
+    let removed: conn_state::ShellStreamItem = from_json(json!({
+        "kind": "thread.removed", "sequence": 3, "location": "active", "threadId": "unloaded-parent"
+    }))
+    .unwrap();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_event_for_test(conn_client::ClientEvent::Shell(removed.clone()), cx);
+        })
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("unloaded-parent"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_linked_shell_batch_for_test("env-parent", vec![removed], cx);
+        })
+    });
+    assert_ne!(open_thread(cx, &app).as_deref(), Some("unloaded-parent"));
+}
+
+#[gpui_kit::test]
+fn an_unlisted_parent_on_the_primary_stays_selected_until_its_stream_refuses_it(
+    cx: &mut TestAppContext,
+) {
+    use conn_client::ClientEvent;
+
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            let primary = app.primary_environment_id_for_test();
+            app.open_remote_child(&primary, "unlisted-parent", cx);
+            app.apply_event_for_test(
+                ClientEvent::Shell(from_json(json!({"kind": "synchronized"})).unwrap()),
+                cx,
+            );
+        })
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("unlisted-parent"));
+    let missing = || ClientEvent::StreamEnded {
+        tag: "orchestration.subscribeThread".into(),
+        key: "unlisted-parent".into(),
+        error: Some("Thread does not exist.".into()),
+        generation: None,
+    };
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_event_for_test(missing(), cx)));
+    assert_ne!(open_thread(cx, &app).as_deref(), Some("unlisted-parent"));
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_remote_child(
+                &app.primary_environment_id_for_test(),
+                "unlisted-parent",
+                cx,
+            );
+            app.select_thread("thread-selected", cx);
+            app.apply_event_for_test(missing(), cx);
+        })
+    });
+    assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-selected"));
 }
 
 /// An Orbit Instance nobody linked, awake, as the Gateway lists it.

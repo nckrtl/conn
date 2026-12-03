@@ -284,6 +284,9 @@ impl ConnApp {
                 .or_insert_with(|| ThreadState::new(id))
                 .apply(item);
         }
+        if self.opened_before_shell(id) && self.thread(id).is_some_and(|thread| thread.deleted) {
+            self.forget_unlisted_thread(env, id);
+        }
         self.note_child_open(id, live, "server");
         // A subagent started or ended somewhere: which machines work needs may have changed.
         if subagents {
@@ -355,6 +358,7 @@ impl ConnApp {
         id: &str,
         generation: Option<u64>,
     ) {
+        self.forget_unlisted_thread(env, id);
         self.ended_threads.remove(id);
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.forget_missing(id, generation);

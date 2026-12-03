@@ -338,6 +338,7 @@ impl ConnApp {
 
     /// Applies one primary shell item to the merged shell. [`Self::settle_shell`] catches up.
     pub(super) fn apply_shell_item(&mut self, item: conn_state::ShellStreamItem) {
+        self.reconcile_opened_thread(None, &item);
         let touches_projects_or_colliding_thread = match &item {
             conn_state::ShellStreamItem::Snapshot(_)
             | conn_state::ShellStreamItem::ProjectUpdated(_)
@@ -379,11 +380,9 @@ impl ConnApp {
         }
         self.save_primary_shell(false);
         if self.shell.synchronized
-            && self
-                .layout
-                .selected_thread_id
-                .as_deref()
-                .is_some_and(|id| self.shell.find_thread(id).is_none())
+            && self.layout.selected_thread_id.as_deref().is_some_and(|id| {
+                !self.opened_before_shell(id) && self.shell.find_thread(id).is_none()
+            })
         {
             self.layout.selected_thread_id = None;
         }
@@ -693,6 +692,7 @@ impl ConnApp {
         }
         // A hover prefetch of this thread is the open thread now.
         self.speculative.promote(&thread_id);
+        self.leave_unlisted_thread(Some(&thread_id));
         self.layout.selected_thread_id = Some(thread_id);
     }
 }

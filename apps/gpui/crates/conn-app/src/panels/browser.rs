@@ -422,8 +422,11 @@ impl BrowserPanel {
         let view = Rc::new(RefCell::new(None));
         let last_bounds = Rc::new(Cell::new(None));
         #[cfg(feature = "panel-laravel-toolbar")]
-        let laravel_toolbar =
-            cx.new(|cx| LaravelToolbar::new(tokens.clone(), view.clone(), last_bounds.clone(), cx));
+        let laravel_toolbar = cx.new(|cx| {
+            let clip = card_clip.clone();
+            LaravelToolbar::new(tokens.clone(), view.clone(), last_bounds.clone(), cx)
+                .with_frame_corners(move |bounds| clip.frame_corners(bounds))
+        });
 
         // The history is shared by every panel and window: a page another panel records, titles
         // or removes shows here as soon as it changes, with no polling. A panel that does not show
@@ -2669,6 +2672,16 @@ impl BrowserPanel {
         if let Some((_, old_image)) = previous {
             cx.defer(move |cx| cx.drop_image(old_image, None));
         }
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "panel-laravel-toolbar"))]
+    pub(crate) fn set_frame_for_test(
+        &mut self,
+        frame: Arc<RenderImage>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.rendered_frame = Some((1, frame));
+        cx.notify();
     }
 
     /// The newest frame for a capture: one CEF painted since the last draw, else the frame drawn.

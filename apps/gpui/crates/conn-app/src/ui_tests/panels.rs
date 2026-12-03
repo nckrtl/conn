@@ -839,6 +839,92 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "panel-laravel-toolbar"))]
+#[test]
+fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
+    use crate::panels::{set_test_declarative_browser_enabled, shots};
+    use gpui_kit::RenderImage;
+    use std::sync::Arc;
+
+    let _browser_mode = set_test_declarative_browser_enabled(Some(false));
+    let mut ctx = shots::context();
+    let tokens = shots::tokens_for("dark-ocean");
+    let (window, app) = shots::open(&mut ctx, &tokens.clone(), (1100.0, 420.0), move |w, cx| {
+        ConnApp::new("dark-ocean".into(), tokens, None, w, cx)
+    });
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.add_right_panel_tab(conn_state::RightPanelTab::Browser, cx);
+        })
+    });
+    ctx.run_until_parked();
+    ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    let page = ctx.update(|cx| {
+        let app = app.read(cx);
+        let id = app.right_panel_tabs().browser_ids().last().unwrap();
+        app.browser_weak_for_test(id, cx)
+            .unwrap()
+            .upgrade()
+            .unwrap()
+    });
+    let frame_color = image::Rgba([255, 0, 255, 255]);
+    ctx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.restore("https://example.test/", cx);
+            let image = image::RgbaImage::from_pixel(1100, 420, frame_color);
+            page.set_frame_for_test(
+                Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
+                cx,
+            );
+        })
+    });
+    let (x, y, inner_x) = ctx
+        .update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let card = right_panel_card(w, app.read(cx)).bounds;
+            let scale = w.scale_factor();
+            let right = card.right().as_f32();
+            (
+                (right - 2.0 * scale) as u32,
+                (card.bottom().as_f32() - 2.0 * scale) as u32,
+                (right - 24.0 * scale) as u32,
+            )
+        })
+        .unwrap();
+    let before = ctx.capture_screenshot(window).unwrap();
+    assert_eq!(*before.get_pixel(inner_x, y - 10), frame_color);
+    let shell_color = *before.get_pixel(x, y);
+    assert_ne!(shell_color, frame_color);
+    ctx.update(|cx| {
+        page.update(cx, |page, cx| {
+            page.laravel_toolbar().update(cx, |bar, cx| {
+                bar.on_page_update(
+                    serde_json::from_value(json!({"request_id": "r1", "profiler": {}})).unwrap(),
+                    cx,
+                );
+                assert!(bar.is_visible());
+            });
+            cx.notify();
+        })
+    });
+    ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+        .unwrap();
+    let after = ctx.capture_screenshot(window).unwrap();
+    assert_ne!(
+        *after.get_pixel(inner_x, y - 10),
+        frame_color,
+        "footer covers the frame"
+    );
+    assert_eq!(
+        *after.get_pixel(x, y),
+        shell_color,
+        "shell outside the footer arc"
+    );
+}
+
 /// Each thread keeps its own right panel: tabs, open state, maximize, terminal drawer and
 /// width. They survive switching threads, and a restart through the saved file.
 #[gpui_kit::test]

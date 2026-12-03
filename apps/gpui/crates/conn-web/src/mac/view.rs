@@ -11,6 +11,7 @@
 
 use crate::cdp::{CdpCore, CdpHandle, DialogChangeListener, FileChooserInfo, JsDialogInfo, UiTask};
 use crate::context_menu::{self, ContextCommand, Entry, LinkTarget, MenuParams};
+use crate::frame::{DirtyRect, FrameStore};
 use crate::load_error::{self, LoadError};
 use crate::menu::{
     self, Answer, ContextMenuEvent, ContextMenuReply, ContextMenuRequest, RawKind, RawMenuItem,
@@ -26,8 +27,6 @@ use std::fmt;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-const MAX_FRAME_RATE_FPS: i32 = 60;
 
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;
 type LoadEndCallback = Arc<dyn Fn(&str, i32) + Send + Sync>;
@@ -112,18 +111,13 @@ fn run_on_ui_thread(func: UiTask) -> bool {
     }
 }
 
-struct FrameBuffer {
-    generation: u64,
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
-}
-
 struct Shared {
     size: Mutex<(i32, i32)>,
     scale: Mutex<f32>,
-    frame: Mutex<FrameBuffer>,
+    frame: Mutex<FrameStore>,
     frame_generation: AtomicU64,
+    /// Bumped when the title, address, loading or history state or load error changes.
+    page_state_generation: AtomicU64,
     cursor: AtomicU8,
     url: Mutex<String>,
     title: Mutex<String>,
@@ -195,6 +189,12 @@ impl Shared {
         if let Some(callback) = cb {
             callback();
         }
+    }
+
+    /// A page fact the host shows changed: count it, then wake the host like a frame does.
+    fn notify_page_state(&self) {
+        self.page_state_generation.fetch_add(1, Ordering::AcqRel);
+        self.notify_frame();
     }
 }
 
@@ -335,13 +335,9 @@ impl MacBrowserView {
         let shared = Arc::new(Shared {
             size: Mutex::new((width, height)),
             scale: Mutex::new(scale),
-            frame: Mutex::new(FrameBuffer {
-                generation: 0,
-                width: 0,
-                height: 0,
-                bgra: Vec::new(),
-            }),
+            frame: Mutex::new(FrameStore::default()),
             frame_generation: AtomicU64::new(0),
+            page_state_generation: AtomicU64::new(0),
             cursor: AtomicU8::new(cursor_to_u8(CursorKind::Default)),
             url: Mutex::new(url.to_owned()),
             title: Mutex::new(String::new()),
@@ -376,7 +372,7 @@ impl MacBrowserView {
         .set_as_windowless(std::ptr::null_mut());
 
         let settings = BrowserSettings {
-            windowless_frame_rate: MAX_FRAME_RATE_FPS,
+            windowless_frame_rate: crate::DEFAULT_FRAME_RATE,
             javascript_access_clipboard: State::DISABLED,
             ..Default::default()
         };
@@ -545,24 +541,38 @@ impl MacBrowserView {
     }
 
     pub(crate) fn frame_if_newer(&self, last_generation: u64) -> Option<FrameSnapshot> {
-        let current = self.shared.frame_generation.load(Ordering::Acquire);
-        if current == 0 || current <= last_generation {
+        if self.shared.frame_generation.load(Ordering::Acquire) <= last_generation {
             return None;
         }
-        let guard = self.shared.frame.lock().ok()?;
-        if guard.generation <= last_generation
-            || guard.width == 0
-            || guard.height == 0
-            || guard.bgra.is_empty()
-        {
+        self.shared
+            .frame
+            .lock()
+            .ok()?
+            .copy_if_newer(last_generation)
+    }
+
+    pub(crate) fn take_frame_if_newer(&self, last_generation: u64) -> Option<FrameSnapshot> {
+        if self.shared.frame_generation.load(Ordering::Acquire) <= last_generation {
             return None;
         }
-        Some(FrameSnapshot {
-            generation: guard.generation,
-            width: guard.width,
-            height: guard.height,
-            bgra: guard.bgra.clone(),
-        })
+        self.shared
+            .frame
+            .lock()
+            .ok()?
+            .take_if_newer(last_generation)
+    }
+
+    pub(crate) fn page_state_generation(&self) -> u64 {
+        self.shared.page_state_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_frame_rate(&self, frames_per_second: i32) {
+        if self.closed.get() {
+            return;
+        }
+        if let Some(host) = self.browser.host() {
+            host.set_windowless_frame_rate(frames_per_second.max(1));
+        }
     }
 
     pub(crate) fn cursor(&self) -> CursorKind {
@@ -777,6 +787,28 @@ impl MacBrowserView {
                 x,
                 y,
                 modifiers: modifiers_to_cef_flags(modifiers),
+            };
+            host.send_mouse_wheel_event(Some(&event), delta_x, delta_y);
+        }
+    }
+
+    pub(crate) fn send_precise_mouse_wheel(
+        &self,
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+        modifiers: Modifiers,
+    ) {
+        if self.closed.get() {
+            return;
+        }
+        if let Some(host) = self.browser.host() {
+            let event = cef::MouseEvent {
+                x,
+                y,
+                modifiers: modifiers_to_cef_flags(modifiers)
+                    | cef::sys::cef_event_flags_t::EVENTFLAG_PRECISION_SCROLLING_DELTA.0,
             };
             host.send_mouse_wheel_event(Some(&event), delta_x, delta_y);
         }
@@ -1766,7 +1798,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            _dirty_rects: Option<&[cef::Rect]>,
+            dirty_rects: Option<&[cef::Rect]>,
             buffer: *const u8,
             width: c_int,
             height: c_int,
@@ -1800,16 +1832,22 @@ wrap_render_handler! {
                 ));
             }
 
+            let dirty: Vec<DirtyRect> = dirty_rects
+                .unwrap_or_default()
+                .iter()
+                .map(|r| DirtyRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                })
+                .collect();
             let next_gen = {
                 let Ok(mut frame) = self.shared.frame.lock() else {
                     return;
                 };
-                // One copy per frame: the previous frame's buffer goes if the host never took it.
-                frame.bgra = src.to_vec();
-                frame.width = w;
-                frame.height = h;
-                frame.generation = frame.generation.saturating_add(1);
-                frame.generation
+                // While the host has not taken the stored frame, only the dirty rectangles change.
+                frame.paint(src, w, h, &dirty).0
             };
 
             self.shared
@@ -1900,7 +1938,7 @@ wrap_load_handler! {
             self.shared
                 .can_go_forward
                 .store(can_go_forward == 1, Ordering::Release);
-            self.shared.notify_frame();
+            self.shared.notify_page_state();
         }
 
         fn on_load_start(
@@ -1934,6 +1972,9 @@ wrap_load_handler! {
             if let Ok(mut error) = self.shared.load_error.lock() {
                 *error = None;
             }
+            self.shared
+                .page_state_generation
+                .fetch_add(1, Ordering::AcqRel);
             let callback = self
                 .shared
                 .on_load_start
@@ -1968,7 +2009,7 @@ wrap_load_handler! {
                 if let Ok(mut error) = self.shared.load_error.lock() {
                     *error = Some(LoadError { url, code, text });
                 }
-                self.shared.notify_frame();
+                self.shared.notify_page_state();
             }
         }
 
@@ -2003,7 +2044,7 @@ wrap_load_handler! {
             if let Some(callback) = cb {
                 callback(&url, http_status_code);
             }
-            self.shared.notify_frame();
+            self.shared.notify_page_state();
         }
     }
 }
@@ -2018,7 +2059,7 @@ wrap_display_handler! {
             if let Ok(mut current) = self.shared.title.lock() {
                 *current = title.map(|t| t.to_string()).unwrap_or_default();
             }
-            self.shared.notify_frame();
+            self.shared.notify_page_state();
         }
 
         // The page declares its icons; the browser fetches the first one over HTTPS (or reads a
@@ -2072,7 +2113,7 @@ wrap_display_handler! {
             if let Some(callback) = callback {
                 callback(&url);
             }
-            self.shared.notify_frame();
+            self.shared.notify_page_state();
         }
 
         fn on_cursor_change(

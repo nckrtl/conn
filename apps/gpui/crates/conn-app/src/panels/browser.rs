@@ -37,7 +37,7 @@ use gpui_kit::{
 use gpui_kit::{
     Corners, CursorStyle, FocusHandle, KeyDownEvent, KeyUpEvent, Modifiers as GpuiModifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage,
-    ScrollDelta, ScrollEvent, Task, canvas,
+    ScrollDelta, ScrollEvent, Task, TouchPhase, canvas,
 };
 
 use super::annotations::{
@@ -276,6 +276,10 @@ pub(crate) struct BrowserPanel {
     applied_size: Rc<Cell<Option<(i32, i32, u32)>>>,
     /// Hidden state last sent to CEF.
     applied_hidden: Rc<Cell<Option<bool>>>,
+    /// Paint rate last sent to CEF, from the display's refresh rate.
+    applied_frame_rate: Rc<Cell<Option<i32>>>,
+    /// Sub-pixel trackpad scroll carried between wheel events.
+    wheel: conn_web::WheelAccumulator,
     /// Pending `preview_*` JS evaluations / snapshots / actions awaiting console reply.
     pending_preview:
         HashMap<String, tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
@@ -468,6 +472,8 @@ impl BrowserPanel {
             visible: Rc::new(Cell::new(false)),
             applied_size: Rc::new(Cell::new(None)),
             applied_hidden: Rc::new(Cell::new(None)),
+            applied_frame_rate: Rc::new(Cell::new(None)),
+            wheel: conn_web::WheelAccumulator::default(),
             pending_preview: HashMap::new(),
             #[cfg(feature = "automation")]
             preview_seq: 0,
@@ -691,8 +697,18 @@ impl BrowserPanel {
         }
     }
 
-    /// Tells the host when the tab title or the committed address changed. Cheap enough to run
-    /// on every frame.
+    /// Whether the page's title, address, loading or history state changed since `seen`, which
+    /// it then records. A wake with no change is a new frame.
+    fn page_state_changed(&self, seen: &mut Option<u64>) -> bool {
+        let current = self
+            .view
+            .borrow()
+            .as_ref()
+            .map(BrowserView::page_state_generation);
+        page_state_advanced(current, seen)
+    }
+
+    /// Tells the host when the tab title or the committed address changed.
     fn report_title(&mut self, cx: &mut Context<'_, Self>) {
         let title = self.tab_title();
         if title != self.reported_title {
@@ -1370,10 +1386,7 @@ impl BrowserPanel {
         use image::ImageEncoder as _;
 
         let frame = self
-            .view
-            .borrow()
-            .as_ref()
-            .and_then(BrowserView::latest_frame)
+            .latest_frame()
             .ok_or_else(|| "No browser frame available yet.".to_owned())?;
         if frame.width == 0 || frame.height == 0 {
             return Err("Empty browser frame.".to_owned());
@@ -1833,11 +1846,7 @@ impl BrowserPanel {
                 );
                 let result = match rect {
                     (Some(x), Some(y), Some(w), Some(h)) => {
-                        let frame = self
-                            .view
-                            .borrow()
-                            .as_ref()
-                            .and_then(BrowserView::latest_frame);
+                        let frame = self.latest_frame();
                         let scale = self.last_scale.get().max(1.0);
                         frame
                             .and_then(|f| encode_bgra_crop_png_data_url(&f, scale, x, y, w, h, 0.0))
@@ -2325,6 +2334,7 @@ impl BrowserPanel {
         let visible = self.visible.clone();
         let view_while_hidden = self.view_while_hidden.clone();
         let applied_hidden = self.applied_hidden.clone();
+        let applied_frame_rate = self.applied_frame_rate.clone();
         let host_handle = self.host_handle.clone();
         let passkey_token = self.passkey_token.clone();
         let entity = cx.entity().downgrade();
@@ -2462,6 +2472,8 @@ impl BrowserPanel {
                     let hidden = !visible.get();
                     browser_view.set_hidden(hidden);
                     applied_hidden.set(Some(hidden));
+                    // A new view paints at the default rate until the next draw matches the display.
+                    applied_frame_rate.set(Some(conn_web::DEFAULT_FRAME_RATE));
 
                     *hit_tester_slot.borrow_mut() =
                         browser_view.cdp().map(annotator_surfaces::cdp_hit_tester);
@@ -2470,9 +2482,14 @@ impl BrowserPanel {
                         panel.update(cx, |panel, cx| {
                             panel.phase = RuntimePhase::Running;
                             panel.wake_task = Some(cx.spawn(async move |this, cx| {
+                                // A new frame only repaints; the tab's title, address and history
+                                // are read again only when the page says one of them changed.
+                                let mut seen_page_state = None;
                                 while wake_rx.recv().await.is_some() {
                                     let alive = this.update(cx, |panel, cx| {
-                                        panel.report_title(cx);
+                                        if panel.page_state_changed(&mut seen_page_state) {
+                                            panel.report_title(cx);
+                                        }
                                         cx.notify();
                                     });
                                     if alive.is_err() {
@@ -2618,7 +2635,8 @@ impl BrowserPanel {
 
     /// Pulls a new BGRA frame from CEF only when `frame_generation` advances,
     /// keeping the previous frame on screen across navigations so there is no
-    /// blank flash or fade.
+    /// blank flash or fade. The frame moves out of the view without a copy;
+    /// [`Self::latest_frame`] serves captures from the image drawn here.
     fn refresh_frame(&mut self, cx: &mut Context<'_, Self>) {
         let last_gen = self
             .rendered_frame
@@ -2629,7 +2647,7 @@ impl BrowserPanel {
             let Some(view) = guard.as_ref() else {
                 return;
             };
-            view.frame_if_newer(last_gen)
+            view.take_frame_if_newer(last_gen)
         };
         let Some(snapshot) = snapshot else {
             return;
@@ -2648,6 +2666,19 @@ impl BrowserPanel {
         if let Some((_, old_image)) = previous {
             cx.defer(move |cx| cx.drop_image(old_image, None));
         }
+    }
+
+    /// The newest frame for a capture: one CEF painted since the last draw, else the frame drawn.
+    fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
+        let drawn = self.rendered_frame.as_ref();
+        let newer =
+            self.view.borrow().as_ref().and_then(|view| {
+                view.frame_if_newer(drawn.map_or(0, |(generation, _)| *generation))
+            });
+        newer.or_else(|| {
+            let (generation, image) = drawn?;
+            snapshot_of_image(*generation, image)
+        })
     }
 
     fn local_coords(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
@@ -2726,20 +2757,16 @@ impl BrowserPanel {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
-        let (dx, dy) = match event.delta {
-            ScrollDelta::Pixels(p) => {
-                (f32::from(p.x).round() as i32, f32::from(p.y).round() as i32)
-            }
-            ScrollDelta::Lines(l) => (
-                (l.x * SCROLL_LINE_PX).round() as i32,
-                (l.y * SCROLL_LINE_PX).round() as i32,
-            ),
-        };
-        if dx == 0 && dy == 0 {
+        let Some(wheel) = wheel_deltas(&mut self.wheel, event, std::time::Instant::now()) else {
             return;
-        }
+        };
         if let Some(view) = self.view.borrow().as_ref() {
-            view.send_mouse_wheel(x, y, dx, dy, map_modifiers(event.modifiers, None, false));
+            let modifiers = map_modifiers(event.modifiers, None, false);
+            if wheel.precise {
+                view.send_precise_mouse_wheel(x, y, wheel.dx, wheel.dy, modifiers);
+            } else {
+                view.send_mouse_wheel(x, y, wheel.dx, wheel.dy, modifiers);
+            }
         }
     }
 
@@ -3621,6 +3648,7 @@ impl Render for BrowserPanel {
             let visible = self.visible.clone();
             let applied_size = self.applied_size.clone();
             let applied_hidden = self.applied_hidden.clone();
+            let applied_frame_rate = self.applied_frame_rate.clone();
 
             let page_canvas = canvas(
                 move |bounds, window, cx| {
@@ -3646,6 +3674,15 @@ impl Render for BrowserPanel {
                                 applied_size.set(Some(size_key));
                                 if let Some(view) = view_for_prepaint.borrow().as_ref() {
                                     view.set_size(rect.width, rect.height, scale);
+                                }
+                            }
+                            let frame_rate = conn_web::frame_rate_for_refresh_interval(
+                                window.refresh_interval(cx),
+                            );
+                            if applied_frame_rate.get() != Some(frame_rate) {
+                                applied_frame_rate.set(Some(frame_rate));
+                                if let Some(view) = view_for_prepaint.borrow().as_ref() {
+                                    view.set_frame_rate(frame_rate);
                                 }
                             }
                         }
@@ -4116,6 +4153,73 @@ fn annotation_belongs_to_origin(record: &AnnotationRecord, origin: &str) -> bool
         .is_some_and(|rec_origin| rec_origin == origin)
 }
 
+/// Whether the page-state count `current` differs from `seen`, which then records it.
+fn page_state_advanced(current: Option<u64>, seen: &mut Option<u64>) -> bool {
+    if current == *seen {
+        return false;
+    }
+    *seen = current;
+    true
+}
+
+/// Whole-pixel wheel deltas for CEF and whether a trackpad's precise deltas produced them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WheelDeltas {
+    dx: i32,
+    dy: i32,
+    precise: bool,
+}
+
+/// Turns a scroll event into whole-pixel deltas, carrying a trackpad's fractions in `wheel`.
+/// `None` when nothing whole is left to send.
+fn wheel_deltas(
+    wheel: &mut conn_web::WheelAccumulator,
+    event: &ScrollEvent,
+    now: std::time::Instant,
+) -> Option<WheelDeltas> {
+    let deltas = match event.delta {
+        ScrollDelta::Pixels(p) => {
+            let phase = match event.touch_phase {
+                TouchPhase::Started => conn_web::WheelPhase::Began,
+                TouchPhase::Moved => conn_web::WheelPhase::Changed,
+                TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
+            };
+            let (dx, dy) = wheel.accumulate(f32::from(p.x), f32::from(p.y), phase, now);
+            WheelDeltas {
+                dx,
+                dy,
+                precise: true,
+            }
+        }
+        ScrollDelta::Lines(l) => {
+            // A mouse wheel's notches are whole lines; a trackpad fraction must not ride on them.
+            wheel.reset();
+            WheelDeltas {
+                dx: (l.x * SCROLL_LINE_PX).round() as i32,
+                dy: (l.y * SCROLL_LINE_PX).round() as i32,
+                precise: false,
+            }
+        }
+    };
+    (deltas.dx != 0 || deltas.dy != 0).then_some(deltas)
+}
+
+/// A capture of a drawn frame: GPUI keeps the pixels CEF painted, in the same BGRA layout.
+fn snapshot_of_image(generation: u64, image: &RenderImage) -> Option<conn_web::FrameSnapshot> {
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let bgra = image.as_bytes(0)?.to_vec();
+    (width > 0 && height > 0 && bgra.len() == width as usize * height as usize * 4).then_some(
+        conn_web::FrameSnapshot {
+            generation,
+            width,
+            height,
+            bgra,
+        },
+    )
+}
+
 /// Crops a region around `(x, y, w, h)` (CSS viewport points) out of CEF's BGRA frame
 /// snapshot and encodes it as a `data:image/png;base64,...` string for `@t3tools/annotation-overlay`.
 fn encode_bgra_crop_png_data_url(
@@ -4188,4 +4292,122 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+    use gpui_kit::{Modifiers as GpuiModifiers, point};
+    use std::time::Instant;
+
+    fn pixels(dy: f32, phase: TouchPhase) -> ScrollEvent {
+        ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            touch_phase: phase,
+            modifiers: GpuiModifiers::default(),
+            ..ScrollEvent::default()
+        }
+    }
+
+    #[test]
+    fn trackpad_fractions_reach_the_page() {
+        let mut wheel = conn_web::WheelAccumulator::default();
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        for i in 0..8 {
+            let at = start + Duration::from_millis(8 * i);
+            if let Some(d) = wheel_deltas(&mut wheel, &pixels(0.25, TouchPhase::Moved), at) {
+                sent.push(d);
+            }
+        }
+        // Rounding each 0.25 px event sent nothing; together they move the page 2 px.
+        assert_eq!(
+            sent,
+            vec![
+                WheelDeltas {
+                    dx: 0,
+                    dy: 1,
+                    precise: true,
+                };
+                2
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gesture_end_drops_the_fraction() {
+        let mut wheel = conn_web::WheelAccumulator::default();
+        let start = Instant::now();
+        let first = wheel_deltas(&mut wheel, &pixels(0.75, TouchPhase::Started), start);
+        assert_eq!(first, None);
+        let ended = wheel_deltas(
+            &mut wheel,
+            &pixels(0.0, TouchPhase::Ended),
+            start + Duration::from_millis(8),
+        );
+        assert_eq!(ended, None);
+        let next = wheel_deltas(
+            &mut wheel,
+            &pixels(0.5, TouchPhase::Moved),
+            start + Duration::from_millis(16),
+        );
+        assert_eq!(
+            next, None,
+            "0.75 px from the ended gesture must not carry over"
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_lines_are_whole_and_not_precise() {
+        let mut wheel = conn_web::WheelAccumulator::default();
+        let event = ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            ..ScrollEvent::default()
+        };
+        assert_eq!(
+            wheel_deltas(&mut wheel, &event, Instant::now()),
+            Some(WheelDeltas {
+                dx: 0,
+                dy: -SCROLL_LINE_PX as i32,
+                precise: false,
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_page_state_change_reports_the_title() {
+        let mut seen = None;
+        assert!(
+            !page_state_advanced(None, &mut seen),
+            "no view, nothing to report"
+        );
+        assert!(
+            page_state_advanced(Some(0), &mut seen),
+            "a new view reports once"
+        );
+        // Frames wake the panel without changing the count: no title, address or history work.
+        for _ in 0..100 {
+            assert!(!page_state_advanced(Some(0), &mut seen));
+        }
+        assert!(
+            page_state_advanced(Some(1), &mut seen),
+            "a title change reports"
+        );
+        assert!(!page_state_advanced(Some(1), &mut seen));
+    }
+
+    #[test]
+    fn a_drawn_frame_still_serves_captures() {
+        let (width, height) = (3_u32, 2_u32);
+        let bgra: Vec<u8> = (0..width * height * 4).map(|b| b as u8).collect();
+        let buffer = image::RgbaImage::from_raw(width, height, bgra.clone()).expect("buffer");
+        let image = RenderImage::new(vec![image::Frame::new(buffer)]);
+        let snapshot = snapshot_of_image(7, &image).expect("snapshot");
+        assert_eq!(snapshot.generation, 7);
+        assert_eq!((snapshot.width, snapshot.height), (width, height));
+        assert_eq!(
+            snapshot.bgra, bgra,
+            "the capture is the drawn BGRA, byte for byte"
+        );
+    }
 }

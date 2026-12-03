@@ -47,7 +47,7 @@ export function WithStatusDot(props: {
 
 export type BadgeState = "working" | "waiting" | "question" | "done" | "failed";
 
-/** The corner badge threads, subagents and tasks share: a spinner while working, a clock while
+/** The corner badge threads, subagents and tasks share: a ring with a dot while working, a clock while
  *  waiting (grey), a question circle while waiting on your answer (amber is reserved for
  *  questions) and an exclamation circle when failed. Done shows nothing. */
 export function StatusBadge({ state, label }: { state: BadgeState; label: string }) {
@@ -62,6 +62,7 @@ export function StatusBadge({ state, label }: { state: BadgeState; label: string
       // oxlint-disable-next-line t3code/no-native-title-tooltip -- lab hover exposes the icon-only status
       title={label}
     >
+      {state === "working" && <Icon name="circle-dot" size={12} />}
       {state === "waiting" && <Icon name="clock" size={12} />}
       {state === "question" && <Icon name="help" size={12} />}
       {state === "failed" && <Icon name="error-circle" size={12} />}

@@ -215,7 +215,8 @@ textarea {
 }
 .thread-list {
   margin: 0 0 4px 4px;
-  padding: 0 8px 8px;
+  /* 8px under the search row's own 8px padding: 16px between the search field and the first row. */
+  padding: 8px 8px 8px;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -1871,6 +1872,48 @@ dt {
 .thread-row .row-copy {
   grid-template-columns: minmax(0, 1fr);
 }
+/* Pinned title line: the title, then the 12px pin (unpin on hover), as in GPUI. */
+.row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.thread-row .row-title strong {
+  flex: 1;
+  min-width: 0;
+  margin-right: 0;
+}
+.pin-indicator {
+  position: relative;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: color-mix(in srgb, var(--muted) 65%, transparent);
+}
+.pin-indicator .icon {
+  position: absolute;
+  inset: 0;
+  width: 12px;
+  height: 12px;
+}
+.pin-indicator .icon + .icon,
+.pin-indicator:hover .icon:first-child {
+  visibility: hidden;
+}
+.pin-indicator:hover {
+  color: var(--ink);
+}
+.pin-indicator:hover .icon + .icon {
+  visibility: visible;
+}
+/* Pinned divider: a 1px line in the sidebar border colour, inset 10px (GPUI `pinned-divider`). */
+/* Solid 1px line at 20%, with 16px above and below. */
+.pinned-divider {
+  height: 1px;
+  margin: 16px 10px;
+  background: color-mix(in srgb, var(--native-sidebarBorder) 20%, transparent);
+}
 /* A thread and its listed subagents. Each is its own button with its own hover and selection. */
 .thread-group {
   margin-bottom: 6px;
@@ -2000,20 +2043,9 @@ dt {
 .status-badge[data-status="question"] .icon {
   color: #dd9d49;
 }
-.status-badge[data-status="working"]::before {
-  content: "";
-  width: 100%;
-  height: 100%;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 1.5px solid color-mix(in srgb, #55a8ee 30%, transparent);
-  border-top-color: #55a8ee;
-  animation: subagent-spin 0.9s linear infinite;
-}
-@keyframes subagent-spin {
-  to {
-    transform: rotate(360deg);
-  }
+/* Working: the still `circle-dot` glyph in blue. */
+.status-badge[data-status="working"] .icon {
+  color: #55a8ee;
 }
 .thread-row .waiting {
   background: #418ce7;

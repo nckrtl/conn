@@ -74,15 +74,8 @@
 .m-subagent-badge[data-state="question"] {
   color: var(--color-adaptive-amber-700-400);
 }
-.m-subagent-badge[data-state="working"]::before {
-  content: "";
-  width: 100%;
-  height: 100%;
-  box-sizing: border-box;
-  border-radius: 50%;
-  border: 2px solid color-mix(in srgb, var(--color-adaptive-sky-600-400) 30%, transparent);
-  border-top-color: var(--color-adaptive-sky-600-400);
-  animation: ios-status-spin 0.9s linear infinite;
+.m-subagent-badge[data-state="working"] {
+  color: var(--color-adaptive-sky-600-400);
 }
 .m-favicon-dot:has(.m-subagent-badge) {
   top: -6px;

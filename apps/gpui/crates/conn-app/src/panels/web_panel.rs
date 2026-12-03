@@ -29,60 +29,12 @@ use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, We
 use crate::chat::embedded_document::{IsolatedSurface, SurfaceEvent};
 use crate::preview_host::{BrowserHandle, PageFacts};
 
-/// Environment variable that opts the API right-panel tab into the web panel host.
-/// When unset or blank, `RightPanelTab::Api` renders native `conn-panel-api` identically to today.
-#[cfg(feature = "panel-api")]
-pub(crate) const WEB_PANEL_API_URL_ENV: &str = "CONN_WEB_PANEL_API_URL";
-
 /// Default timeout for a live `window.__connPanel.handleToolCall(tool, args)` evaluation.
 pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
 const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
-
-#[cfg(all(test, feature = "panel-api"))]
-std::thread_local! {
-    static TEST_WEB_PANEL_API_URL: std::cell::RefCell<Option<Option<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Thread-local override for [`configured_api_panel_url`] in tests so parallel tests never race
-/// on process-wide `CONN_WEB_PANEL_API_URL`.
-#[cfg(all(test, feature = "panel-api"))]
-pub(crate) struct TestApiPanelUrlGuard {
-    previous: Option<Option<String>>,
-}
-
-#[cfg(all(test, feature = "panel-api"))]
-impl Drop for TestApiPanelUrlGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        TEST_WEB_PANEL_API_URL.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-#[cfg(all(test, feature = "panel-api"))]
-pub(crate) fn set_test_api_panel_url(url: Option<String>) -> TestApiPanelUrlGuard {
-    let previous = TEST_WEB_PANEL_API_URL.with(|slot| slot.borrow_mut().replace(url));
-    TestApiPanelUrlGuard { previous }
-}
-
-/// Returns the configured web API panel URL when `CONN_WEB_PANEL_API_URL` is set and non-empty.
-#[cfg(feature = "panel-api")]
-#[must_use]
-pub(crate) fn configured_api_panel_url() -> Option<String> {
-    #[cfg(test)]
-    if let Some(overridden) = TEST_WEB_PANEL_API_URL.with(|slot| slot.borrow().clone()) {
-        return overridden
-            .map(|raw| raw.trim().to_owned())
-            .filter(|trimmed| !trimmed.is_empty());
-    }
-    std::env::var(WEB_PANEL_API_URL_ENV)
-        .ok()
-        .map(|raw| raw.trim().to_owned())
-        .filter(|trimmed| !trimmed.is_empty())
-}
 
 /// Configuration for launching a [`WebPanelHost`].
 #[derive(Clone, Debug)]
@@ -91,7 +43,7 @@ pub(crate) struct WebPanelConfig {
     pub(crate) id: String,
     /// Human-readable surface label for accessibility and Annotator surfaces.
     pub(crate) label: String,
-    /// External URL override (`CONN_WEB_PANEL_<ID>_URL` or `manifest.devUrl`). When `None`,
+    /// Active profile or loopback URL. When `None`,
     /// `static_root` is served via this host's loopback [`WebBridge`].
     pub(crate) external_url: Option<String>,
     /// Optional local static directory served under `/panels/<id>/...` on [`WebBridge`].
@@ -103,20 +55,6 @@ pub(crate) struct WebPanelConfig {
 }
 
 impl WebPanelConfig {
-    /// Configuration for the opt-in web API panel (`CONN_WEB_PANEL_API_URL`).
-    #[cfg(feature = "panel-api")]
-    #[must_use]
-    pub(crate) fn for_web_api(url: String) -> Self {
-        Self {
-            id: "api".to_owned(),
-            label: "API".to_owned(),
-            external_url: Some(url),
-            static_root: None,
-            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
-            requests_store: conn_api_client::store::default_store_path(),
-        }
-    }
-
     /// Configuration for a discovered `conn-panel.json` add-on or dynamic Orbit panel.
     #[must_use]
     pub(crate) fn for_addon(addon: &PanelAddon) -> Self {
@@ -132,7 +70,6 @@ impl WebPanelConfig {
             label: addon.manifest.name.clone(),
             external_url: addon.external_url(),
             static_root,
-            // Only at the panel's configured origin; a route elsewhere gets no bridge.
             capabilities: addon.bridge_capabilities(),
             requests_store: trusted_requests_store(addon),
         }
@@ -261,11 +198,16 @@ impl WebPanelConfig {
         } else {
             self.requests_store.clone()
         };
+        let allowed_origins = self
+            .credential_origin(None)
+            .filter(|_| !capabilities.is_empty())
+            .into_iter()
+            .collect();
         WebBridgeConfig {
             orbit_panel: self.id == "orbit",
             static_roots,
             capabilities,
-            allowed_origins: self.remote_bridge_origin().into_iter().collect(),
+            allowed_origins,
             requests_store,
             requests_origin: self.credential_origin(None),
         }
@@ -336,6 +278,8 @@ pub(crate) struct WebPanelContext {
     #[cfg(feature = "panel-api")]
     #[serde(skip)]
     pub(crate) requests_scope: Option<conn_api_client::store::ApiProjectScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) settings: Option<Map<String, Value>>,
     pub(crate) owner_key: String,
     pub(crate) thread_id: Option<String>,
     pub(crate) project_id: Option<String>,
@@ -1383,25 +1327,39 @@ mod tests {
             gpui_kit::init(cx);
             crate::theme::apply_kit_theme(&tokens, cx);
         });
+        use crate::panels::addons::{
+            API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
+        };
         let store = tempfile::tempdir().unwrap();
+        let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(store.path())));
         for responds in [true, false] {
             let (ack, waiting) = tokio::sync::watch::channel(false);
             let (panel, _) = cx.add_window_view(|window, cx| {
                 let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-                let context = panel.web_panel_context();
-                let mut config = WebPanelConfig::for_web_api("http://127.0.0.1:5182".into());
+                let context = panel.web_panel_context_for_addon(API_CLIENT_ADDON_ID);
+                let addon =
+                    super::super::addons::find_addon(API_CLIENT_ADDON_ID, &panel.addons).unwrap();
+                let mut config = WebPanelConfig::for_addon(addon);
+                assert!(config.requests_store.is_some());
                 config.requests_store = Some(store.path().join("requests.json"));
-                panel.web_api = Some(cx.new(|cx| {
+                let host = cx.new(|cx| {
                     let mut host = WebPanelHost::new(config, tokens.clone(), context, window, cx);
                     host.test_page = Some(Arc::new(Page(waiting)));
                     host
-                }));
+                });
+                panel.addon_hosts.insert(API_CLIENT_ADDON_ID.into(), host);
                 panel
             });
             let surface = panel.update(cx, |panel, cx| {
-                let surface = panel.web_api.as_ref().unwrap().read(cx).surface.downgrade();
-                panel.close_surface(&PanelSurface::Kind(RightPanelTab::Api), cx);
-                assert!(panel.web_api.is_none());
+                let surface = panel.addon_hosts[API_CLIENT_ADDON_ID]
+                    .read(cx)
+                    .surface
+                    .downgrade();
+                panel.close_surface(
+                    &PanelSurface::Kind(RightPanelTab::Addon(API_CLIENT_ADDON_ID.into())),
+                    cx,
+                );
+                assert!(!panel.addon_hosts.contains_key(API_CLIENT_ADDON_ID));
                 surface
             });
             cx.run_until_parked();
@@ -1565,6 +1523,7 @@ mod tests {
             workspace_root: Some(format!("/work/{project}")),
             #[cfg(feature = "panel-api")]
             requests_scope: None,
+            settings: None,
         };
         let original = context("t1", "p1");
         assert!(queued_call_context_holds(None, &context("t2", "p2")).is_ok());
@@ -1709,6 +1668,8 @@ mod tests {
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                settings: None,
+                order: None,
                 capabilities: Vec::new(),
                 tools: Vec::new(),
             },
@@ -1757,6 +1718,8 @@ mod tests {
                 preview_url: None,
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
+                settings: None,
+                order: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned(), "api.send".to_owned()],
                 tools: Vec::new(),
             },
@@ -1826,7 +1789,10 @@ mod tests {
 
         let loopback = config(Some("http://127.0.0.1:5173")).bridge_config();
         assert!(loopback.static_roots.contains_key("orbit"));
-        assert!(loopback.allowed_origins.is_empty());
+        assert_eq!(
+            loopback.allowed_origins,
+            HashSet::from(["http://127.0.0.1:5173".into()])
+        );
 
         let bundled = config(None).bridge_config();
         assert!(bundled.static_roots.contains_key("orbit"));
@@ -1995,6 +1961,8 @@ mod tests {
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                settings: None,
+                order: None,
                 capabilities: vec!["api.send".to_owned()],
                 tools: Vec::new(),
             },

@@ -229,9 +229,9 @@ pub(crate) fn panel_menu_items(
     addons: &[PanelAddon],
     has_project: bool,
 ) -> Vec<PanelMenuItem> {
-    let api_client = super::api_client_addon(addons).filter(|addon| {
-        super::is_tab_enabled(&RightPanelTab::Api) && (has_project || !addon.manifest.needs_project)
-    });
+    let api_client = super::api_client_addon(addons);
+    // Keep the API shortcut, but let an explicit profile order place its row among add-ons.
+    let api_in_native_slot = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter(super::is_tab_enabled)
@@ -241,6 +241,9 @@ pub(crate) fn panel_menu_items(
             if tab == RightPanelTab::Api
                 && let Some(addon) = api_client
             {
+                if !api_in_native_slot || (!has_project && addon.manifest.needs_project) {
+                    return None;
+                }
                 let tab = RightPanelTab::Addon(addon.manifest.id.clone());
                 let available = available_tabs.contains(&tab);
                 return Some(PanelMenuItem {
@@ -272,7 +275,8 @@ pub(crate) fn panel_menu_items(
         if !has_project && addon.manifest.needs_project {
             continue;
         }
-        if api_client.is_some_and(|client| client.manifest.id == addon.manifest.id) {
+        let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
+        if is_api && api_in_native_slot && super::is_tab_enabled(&RightPanelTab::Api) {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -281,7 +285,11 @@ pub(crate) fn panel_menu_items(
             tab,
             label: addon.manifest.name.clone(),
             icon: addon.icon_path(),
-            shortcut: "",
+            shortcut: if is_api {
+                RightPanelTab::Api.menu_shortcut()
+            } else {
+                ""
+            },
             available,
         });
     }
@@ -1240,6 +1248,8 @@ mod tests {
                 preview_url: None,
                 orbit_project: None,
                 dev_url: None,
+                settings: None,
+                order: None,
                 capabilities: Vec::new(),
                 tools: Vec::new(),
             },
@@ -1337,9 +1347,7 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[test]
-    fn the_api_dev_url_keeps_one_api_client_row_in_and_out_of_a_project() {
-        let _api_url =
-            super::super::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
+    fn the_bundled_api_panel_keeps_one_api_client_row_in_and_out_of_a_project() {
         let addons = vec![sample_addon("api-addon", "API", Some("plug"), false)];
         let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
         available.push(RightPanelTab::Addon("api-addon".into()));
@@ -1483,6 +1491,32 @@ mod tests {
         let noop: Rc<dyn Fn(RightPanelTab, &mut (), &mut ())> = Rc::new(|_, _, _| {});
         assert!(add_menu_row_on_click(disabled_api, noop.clone()).is_none());
         assert!(launcher_row_on_click(disabled_api, noop).is_none());
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn the_api_shortcut_follows_the_profile_order_and_project_requirement() {
+        let mut radar = sample_addon("radar", "Radar", None, false);
+        radar.manifest.order = Some(1);
+        let mut api = sample_addon("api-addon", "API", None, true);
+        api.manifest.order = Some(2);
+        let addons = [radar, api];
+        for has_project in [true, false] {
+            let menu = panel_menu_items(&[], &addons, has_project);
+            let rows: Vec<_> = menu
+                .iter()
+                .filter(|row| matches!(row.tab, RightPanelTab::Api | RightPanelTab::Addon(_)))
+                .map(|row| (row.label.as_str(), row.shortcut))
+                .collect();
+            if has_project {
+                assert_eq!(
+                    rows,
+                    [("Radar", ""), ("API", RightPanelTab::Api.menu_shortcut())]
+                );
+            } else {
+                assert_eq!(rows, [("Radar", "")]);
+            }
+        }
     }
 
     #[test]

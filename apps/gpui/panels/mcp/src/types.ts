@@ -1,6 +1,7 @@
 import type { Catalog } from "./catalog";
 /** Panel lifecycle shapes, the same as `apps/gpui/panels/api/src/types.ts`. */
 export interface ConnPanelContext {
+  readonly settings?: Readonly<Record<string, unknown>>;
   readonly ownerKey: string;
   readonly threadId?: string | null;
   readonly projectId?: string | null;

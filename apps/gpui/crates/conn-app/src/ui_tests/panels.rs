@@ -1093,6 +1093,8 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            settings: None,
+            order: None,
             capabilities: vec!["api.send".to_owned()],
             tools: Vec::new(),
         },
@@ -1219,12 +1221,9 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut TestAppContext) {
+fn agent_panels_list_tools_rescans_local_addons_live(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir for panels");
     let _panels_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
-    #[cfg(feature = "panel-api")]
-    let _api_guard =
-        crate::panels::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".to_owned()));
 
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -1235,8 +1234,7 @@ fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut Tes
     });
     render_frames(cx, window);
 
-    // 1. Before any disk add-on exists, list_tools succeeds without opening the right panel and
-    //    reports the built-in "api" panel when CONN_WEB_PANEL_API_URL is set.
+    // A catalog read leaves the right panel closed.
     let mut answer = cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.dispatch_agent_panel_request_for_test(
@@ -1269,18 +1267,6 @@ fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut Tes
         .and_then(|v| v.get("panels"))
         .and_then(serde_json::Value::as_array)
         .expect("addonResult.panels array");
-    #[cfg(feature = "panel-api")]
-    {
-        assert_eq!(panels.len(), 1, "only built-in api panel listed initially");
-        assert_eq!(panels[0]["id"], "api", "built-in api panel uses id api");
-        assert!(
-            panels[0]["tools"]
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|t| t["name"] == "api_request")),
-            "built-in api panel includes api_request schema"
-        );
-    }
-    #[cfg(not(feature = "panel-api"))]
     assert!(panels.is_empty(), "no add-ons installed initially");
 
     // 2. Write a brand-new add-on manifest onto disk AFTER startup: list_tools re-scans live
@@ -1340,6 +1326,7 @@ fn agent_panels_list_tools_rescans_addons_live_and_includes_web_api(cx: &mut Tes
         .expect("addonResult.panels array");
     assert!(
         panels2.iter().any(|p| p["id"] == "custom-tool"
+            && p["source"] == "local"
             && p["tools"]
                 .as_array()
                 .is_some_and(|t| t.iter().any(|tool| tool["name"] == "ping"))),
@@ -1526,6 +1513,9 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
 #[cfg(feature = "panel-api")]
 #[gpui_kit::test]
 async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppContext) {
+    use crate::panels::addons::{
+        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
+    };
     use crate::panels::web_panel::{TestPanelPages, ToolCallContextScope, WebPanelContext};
     use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
     use conn_state::{PanelOwner, RightPanelTab};
@@ -1533,7 +1523,14 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
     static FINISH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
     struct WaitingPage;
     impl Cdp for WaitingPage {
-        fn send(&self, _: &str, _: serde_json::Value) -> CdpFuture {
+        fn send(&self, _: &str, params: serde_json::Value) -> CdpFuture {
+            if params["expression"]
+                .as_str()
+                .unwrap()
+                .contains("flushSavedRequests")
+            {
+                return Box::pin(async { Ok(json!({"result":{"value":true}})) });
+            }
             Box::pin(async {
                 FINISH.acquire().await.unwrap().forget();
                 Ok(json!({"result":{"value":"finished"}}))
@@ -1545,8 +1542,8 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
     }
 
     cx.executor().allow_parking();
-    let _api =
-        crate::panels::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".into()));
+    let temp = tempfile::tempdir().unwrap();
+    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
     let (window, app) = mount_two_thread_app(cx);
     let mut pages = Vec::new();
     let mut replies = Vec::new();
@@ -1563,7 +1560,7 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
                     let page = panel
                         .ensure_owner_web_panel(
                             &owner,
-                            &RightPanelTab::Api,
+                            &RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()),
                             WebPanelContext::default(),
                             window,
                             cx,
@@ -1631,9 +1628,6 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     .expect("write manifest");
 
     let _panels_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
-    #[cfg(feature = "panel-api")]
-    let _api_guard =
-        crate::panels::web_panel::set_test_api_panel_url(Some("http://127.0.0.1:5181".to_owned()));
 
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -1825,46 +1819,6 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
             "call_tool must mount the add-on WebPanelHost"
         );
     });
-
-    // 5. Valid call_tool on built-in "api" routes to RightPanelTab::Api and mounts web_api.
-    #[cfg(feature = "panel-api")]
-    {
-        let mut valid_api = cx.update(|cx| {
-            app.update(cx, |app, cx| {
-                app.dispatch_agent_panel_request_for_test(
-                    panel_request(json!({
-                        "requestId": "addon-call-api",
-                        "threadId": "thread-selected",
-                        "panel": "addon",
-                        "addonId": "api",
-                        "addonAction": "call_tool",
-                        "addonTool": "api_request",
-                        "addonArgs": { "url": "http://127.0.0.1:8080/health" },
-                        "focusWindow": true,
-                    })),
-                    None,
-                    cx,
-                )
-            })
-        });
-        render_frames(cx, window);
-        let _ = valid_api.try_recv().expect("api call answered");
-        cx.read(|cx| {
-            let app_ref = app.read(cx);
-            assert_eq!(
-                app_ref.layout().right_panel_tab,
-                conn_state::RightPanelTab::Api,
-                "api call_tool must switch to RightPanelTab::Api"
-            );
-            assert!(
-                app_ref
-                    .right_panel_for_test()
-                    .read(cx)
-                    .web_api_mounted_for_test(),
-                "api call_tool must mount the web_api WebPanelHost"
-            );
-        });
-    }
 }
 
 /// With the packaged MCP add-on installed, `mcp_connect` / `mcp_call` save or select the server
@@ -2245,12 +2199,9 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut TestAppContext) {
+fn orbit_profile_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir for panels");
     let _panels_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
-    let _orbit_url_guard = crate::panels::addons::set_test_orbit_panel_url(None);
-    #[cfg(feature = "panel-api")]
-    let _api_guard = crate::panels::web_panel::set_test_api_panel_url(None);
 
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -2261,31 +2212,20 @@ fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut 
     });
     render_frames(cx, window);
 
-    // 1. Dynamically push Orbit-discovered panels into ConnApp (simulating GET /api/v1/conn/panels).
-    let orbit_panel = conn_desktop::orbit::OrbitPanelDescriptor {
-        id: "orbit".to_owned(),
-        name: "Orbit".to_owned(),
-        icon: Some("orbit".to_owned()),
-        url: "https://orbit.test".to_owned(),
-        preview_url: None,
-        orbit_project: Some("orbit-panel".to_owned()),
-        needs_project: false,
-        platforms: Vec::new(),
-        capabilities: Vec::new(),
-        tools: vec![conn_desktop::orbit::OrbitPanelTool {
-            name: "orbit_navigate".to_owned(),
-            description: "Navigate Orbit to a route".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "properties": { "path": { "type": "string" } },
-                "required": ["path"]
-            }),
-        }],
-    };
+    let fetch = crate::orbit_sync::tests::panel_fetch(
+        1,
+        7,
+        json!([{
+            "id":"orbit", "driver":"orbit", "name":"Orbit", "icon":"orbit",
+            "url":"https://orbit-panel.test", "previewUrl":"http://127.0.0.1:5199",
+            "needsProject":false, "orbitProject":"orbit-panel","capabilities":["orbit.gateway"],
+            "tools":[{"name":"orbit_navigate","description":"Navigate Orbit","inputSchema":{"type":"object"}}]
+        }]),
+    );
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.apply_orbit_panels_for_test(vec![orbit_panel], cx);
-        });
+            app.apply_orbit_profile_fetch_for_test(fetch, cx)
+        })
     });
     render_frames(cx, window);
 
@@ -2350,6 +2290,8 @@ fn orbit_discovered_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut 
         .iter()
         .find(|p| p["id"] == "orbit")
         .expect("Orbit panel must appear in panel_list_tools");
+    assert_eq!(list_resp.addon_result.as_ref().unwrap()["panelsVersion"], 7);
+    assert_eq!(orbit_entry["source"], "orbit");
     assert_eq!(orbit_entry["name"], "Orbit");
     assert_eq!(orbit_entry["needsProject"], false);
     assert!(
@@ -2576,7 +2518,6 @@ fn declarative_browser_routes_panel_open_and_preview_host_without_hidden_browser
 
 #[gpui_kit::test]
 fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::TestAppContext) {
-    let _env_guard = crate::panels::addons::set_test_orbit_panel_url(None);
     let temp = tempfile::TempDir::new().expect("tempdir");
     let _panels_dir_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
 
@@ -2732,9 +2673,6 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
 fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir for panels");
     let _panels_guard = crate::panels::addons::set_test_panels_dir(temp.path().to_path_buf());
-    let _orbit_url_guard = crate::panels::addons::set_test_orbit_panel_url(None);
-    #[cfg(feature = "panel-api")]
-    let _api_guard = crate::panels::web_panel::set_test_api_panel_url(None);
 
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -2950,12 +2888,12 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
         );
     });
 
-    // 7. A local panel that shadows the profile panel's id keeps its route on this device.
-    let local_dir = temp.path().join("orbit");
+    // 7. An unlisted local panel keeps its route on this device.
+    let local_dir = temp.path().join("local-panel");
     std::fs::create_dir_all(&local_dir).expect("local orbit dir");
     std::fs::write(
         local_dir.join(crate::panels::addons::MANIFEST_FILENAME),
-        json!({ "id": "orbit", "name": "Orbit (local)", "url": "http://127.0.0.1:5173" })
+        json!({ "id": "local-panel", "name": "Orbit (local)", "url": "http://127.0.0.1:5173" })
             .to_string(),
     )
     .expect("local manifest");
@@ -2967,7 +2905,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
                     "requestId": "route-local-1",
                     "threadId": "thread-selected",
                     "panel": "addon",
-                    "addonId": "orbit",
+                    "addonId": "local-panel",
                     "addonAction": "set_route",
                     "addonArgs": { "url": "http://localhost:5174" },
                     "focusWindow": false,
@@ -2999,7 +2937,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
         let addons = app.read(cx).right_panel_for_test().read(cx).addons_arc();
         let orbit = addons
             .iter()
-            .find(|a| a.manifest.id == "orbit")
+            .find(|a| a.manifest.id == "local-panel")
             .expect("orbit addon");
         assert_eq!(
             orbit.external_url().as_deref(),

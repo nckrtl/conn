@@ -67,6 +67,7 @@ export interface ApiResult {
 }
 
 export interface ConnPanelContext {
+  readonly settings?: Readonly<Record<string, unknown>>;
   readonly ownerKey: string;
   readonly threadId?: string | null;
   readonly projectId?: string | null;

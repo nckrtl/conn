@@ -284,6 +284,8 @@ fn a_threads_web_panel_registers_as_a_desktop_tab(cx: &mut TestAppContext) {
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            settings: None,
+            order: None,
             capabilities: vec!["orbit.gateway".to_owned()],
             tools: Vec::new(),
         },

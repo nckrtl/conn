@@ -1439,6 +1439,7 @@ mod tests {
                 response["error"].is_null() && response["result"]["servers"][0]["selected"] == true
             );
             let context = super::super::web_panel::WebPanelContext {
+                settings: None,
                 owner_key: "linked:B".into(),
                 thread_id: Some("B".into()),
                 project_id: Some("linked:p".into()),
@@ -1469,6 +1470,7 @@ mod tests {
             assert!(post(&state, config("linked:B", "linked:p")).await.1["error"].is_string());
             // Confirmed linked General binds the native "default" bucket with no workspace root.
             let linked_general = crate::panels::web_panel::WebPanelContext {
+                settings: None,
                 owner_key: "linked:G".into(),
                 thread_id: Some("G".into()),
                 project_id: None,
@@ -1481,6 +1483,7 @@ mod tests {
             assert_eq!(gen_cfg["result"]["imports"], json!([]));
             // Unresolved primary ownership clears editor binding and refuses "default".
             let unresolved = crate::panels::web_panel::WebPanelContext {
+                settings: None,
                 owner_key: "local:U".into(),
                 thread_id: Some("U".into()),
                 project_id: None,

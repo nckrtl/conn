@@ -6,6 +6,8 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+`panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
+
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
 from both the catalog and tool search, and direct calls return a refusal. Attaching a running

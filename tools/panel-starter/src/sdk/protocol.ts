@@ -7,6 +7,7 @@ export interface ConnPanelContext {
   readonly threadId?: string | null;
   readonly projectId?: string | null;
   readonly workspaceRoot?: string | null;
+  readonly settings?: Readonly<Record<string, unknown>>;
 }
 
 /** Pushed by `setTheme`. `vars` keys are CSS custom properties such as `--background`. */

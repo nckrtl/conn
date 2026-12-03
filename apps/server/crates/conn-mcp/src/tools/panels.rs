@@ -124,6 +124,7 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
                 .into(),
         )
     })?;
+    let version = raw.get("panelsVersion").and_then(Value::as_i64);
     let mut panels = match raw {
         Value::Array(items) => items,
         Value::Object(mut obj) => obj
@@ -141,10 +142,20 @@ pub(super) async fn list_tools(cx: &Cx<'_>, args: &Args) -> ToolResult {
         }
     };
     if let Some(filter) = panel_filter.as_deref() {
-        panels.retain(|entry| entry.get("id").and_then(Value::as_str) == Some(filter));
+        let resolved = if filter == "api"
+            && !panels
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some("api"))
+        {
+            "api-addon"
+        } else {
+            filter
+        };
+        panels.retain(|entry| entry.get("id").and_then(Value::as_str) == Some(resolved));
     }
     Ok(json!({
         "panels": panels,
+        "panelsVersion": version,
         "shownOn": shown.device_name.unwrap_or_else(|| "Conn desktop".into()),
     }))
 }

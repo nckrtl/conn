@@ -388,19 +388,22 @@ impl ConnApp {
         error
     }
 
-    /// Re-scans installed web-panel add-ons on disk, merges dynamic Orbit-discovered panels
-    /// (plus any `CONN_ORBIT_PANEL_URL` override and runtime route overrides), and updates both
-    /// the app and right panel.
+    /// Reload the bound profile, bundled panels and remaining local-only folders.
     pub(crate) fn reload_panel_addons(
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> std::sync::Arc<[crate::panels::addons::PanelAddon]> {
-        let effective = self.orbit.effective_orbit_panels();
-        let shared: std::sync::Arc<[crate::panels::addons::PanelAddon]> =
-            std::sync::Arc::from(crate::panels::addons::load_addons_with_orbit_and_overrides(
-                &effective,
-                &self.panel_route_overrides,
-            ));
+        let mut addons = crate::panels::addons::load_profile_addons(
+            self.orbit.profile_panel_section().as_ref(),
+            &self.orbit.profile_panels,
+        );
+        self.panel_route_overrides.retain(|id, _| {
+            addons
+                .iter()
+                .any(|addon| &addon.manifest.id == id && !addon.bundled && !addon.synced)
+        });
+        crate::panels::addons::apply_route_overrides(&mut addons, &self.panel_route_overrides);
+        let shared: std::sync::Arc<[_]> = addons.into();
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)
@@ -464,7 +467,7 @@ impl ConnApp {
             normalized.filter(|candidate| default_url.as_deref() != Some(candidate.as_str()));
 
         self.panel_route_menu_open = false;
-        if addon.synced && self.orbit.profile_panels.iter().any(|panel| panel.id == id) {
+        if addon.synced {
             let Some(profile_id) = self.orbit.active_profile_id() else {
                 return gpui_kit::Task::ready(Err("No Orbit profile is bound.".to_owned()));
             };
@@ -474,6 +477,15 @@ impl ConnApp {
                 effective_preview,
                 cx,
             );
+        }
+        if addon.bundled {
+            return gpui_kit::Task::ready(Err("Bundled panels use their packaged entry.".into()));
+        }
+        if effective_preview
+            .as_deref()
+            .is_some_and(|url| !crate::panels::addons::is_loopback_url(url))
+        {
+            return gpui_kit::Task::ready(Err("Local panels require a loopback URL.".into()));
         }
         self.panel_route_overrides
             .insert(id.to_owned(), effective_preview);

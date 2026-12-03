@@ -184,7 +184,7 @@ pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
 }
 
 /// The API add-on that stands in for the native API surface (menu row, `R` shortcut and
-/// agents' `api` id). `CONN_WEB_PANEL_API_URL` points it at a dev server rather than replacing it.
+/// agents' `api` id).
 #[must_use]
 pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
     addons
@@ -335,8 +335,6 @@ pub struct RightPanel {
     api: Option<Entity<ApiPanel>>,
     #[cfg(feature = "panel-api")]
     requests_scope: Option<conn_api_client::store::ApiProjectScope>,
-    #[cfg(feature = "panel-api")]
-    web_api: Option<Entity<web_panel::WebPanelHost>>,
     /// Discovered web-panel add-ons (`~/.conn/panels/*/conn-panel.json`).
     addons: Arc<[addons::PanelAddon]>,
     /// Lazily mounted [`WebPanelHost`] entities keyed by add-on id.
@@ -526,8 +524,6 @@ impl RightPanel {
             api: None,
             #[cfg(feature = "panel-api")]
             requests_scope: None,
-            #[cfg(feature = "panel-api")]
-            web_api: None,
             addons: Arc::from(addons::load_addons()),
             addon_hosts: HashMap::new(),
             parked_web_panels: HashMap::new(),
@@ -1338,11 +1334,6 @@ impl RightPanel {
         }
     }
 
-    #[cfg(all(test, feature = "panel-api"))]
-    pub(crate) fn web_api_mounted_for_test(&self) -> bool {
-        self.web_api.is_some()
-    }
-
     fn web_panel_context(&self) -> web_panel::WebPanelContext {
         let owner_key = self
             .owner
@@ -1358,6 +1349,7 @@ impl RightPanel {
             thread_id: self.thread_id.clone(),
             project_id: self.project_id.clone(),
             workspace_root: self.workspace_root.clone(),
+            settings: None,
         }
     }
 
@@ -1372,17 +1364,12 @@ impl RightPanel {
                 context.workspace_root = None;
             }
         }
-        #[cfg(not(feature = "panel-mcp"))]
-        let _ = id;
+        context.settings =
+            addons::find_addon(id, &self.addons).and_then(|a| a.manifest.settings.clone());
         context
     }
 
     fn sync_web_panel_contexts(&self, cx: &mut Context<'_, Self>) {
-        #[cfg(feature = "panel-api")]
-        if let Some(web_api) = &self.web_api {
-            let context = self.web_panel_context();
-            web_api.update(cx, |host, cx| host.set_context(context, cx));
-        }
         for (id, host) in &self.addon_hosts {
             let ctx_copy = self.web_panel_context_for_addon(id);
             let serving = self.addon_serving_tab(id);
@@ -1488,28 +1475,6 @@ impl RightPanel {
         let url = addon.external_url().unwrap_or_default();
         let origin = addons::origin_of_url(&url);
         Some((url, origin, format!("{} (panel)", addon.manifest.name)))
-    }
-
-    /// Mounts the web-hosted API panel on first use when `CONN_WEB_PANEL_API_URL` is configured.
-    #[cfg(feature = "panel-api")]
-    fn ensure_web_api(
-        &mut self,
-        url: &str,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Entity<web_panel::WebPanelHost> {
-        if let Some(web_api) = &self.web_api {
-            return web_api.clone();
-        }
-        let tokens = self.tokens.clone();
-        let context = self.web_panel_context();
-        let config = web_panel::WebPanelConfig::for_web_api(url.to_owned());
-        let host = cx.new(|cx| web_panel::WebPanelHost::new(config, tokens, context, window, cx));
-        let visible = self.surface_visible && self.tab == RightPanelTab::Api;
-        host.update(cx, |panel, cx| panel.set_visible(visible, cx));
-        self.subscribe_panel_events(&host, self.owner.clone(), cx);
-        self.web_api = Some(host.clone());
-        host
     }
 
     /// Lazily mounts a [`web_panel::WebPanelHost`] for discovered add-on `id` on first activation.
@@ -1708,15 +1673,6 @@ impl RightPanel {
                     .ok_or_else(missing)?;
                 web_panel::WebPanelConfig::for_addon(addon)
             }
-            #[cfg(feature = "panel-api")]
-            RightPanelTab::Api => {
-                let url = web_panel::configured_api_panel_url()
-                    .ok_or("No web API panel is configured.")?;
-                if shown {
-                    return Ok(self.ensure_web_api(&url, window, cx));
-                }
-                web_panel::WebPanelConfig::for_web_api(url)
-            }
             _ => return Err("Expected a web-based panel.".into()),
         };
         #[cfg(feature = "panel-mcp")]
@@ -1816,10 +1772,6 @@ impl RightPanel {
             return;
         }
         let mut pages = HashMap::new();
-        #[cfg(feature = "panel-api")]
-        if let Some(host) = self.web_api.take() {
-            pages.insert(RightPanelTab::Api, host);
-        }
         pages.extend(
             self.addon_hosts
                 .drain()
@@ -1836,13 +1788,8 @@ impl RightPanel {
         if let Some(pages) = next.and_then(|owner| self.parked_web_panels.remove(owner)) {
             for (tab, host) in pages {
                 host.update(cx, |page, cx| page.set_tokens(self.tokens.clone(), cx));
-                match tab {
-                    RightPanelTab::Addon(id) => {
-                        self.addon_hosts.insert(id, host);
-                    }
-                    #[cfg(feature = "panel-api")]
-                    RightPanelTab::Api => self.web_api = Some(host),
-                    _ => {}
+                if let RightPanelTab::Addon(id) = tab {
+                    self.addon_hosts.insert(id, host);
                 }
             }
         }
@@ -2242,10 +2189,6 @@ impl RightPanel {
         self.parked_web_panels.remove(owner);
         if self.owner.as_ref() == Some(owner) {
             self.addon_hosts.clear();
-            #[cfg(feature = "panel-api")]
-            {
-                self.web_api = None;
-            }
         }
         #[cfg(not(feature = "panel-database"))]
         let _ = cx;
@@ -2414,10 +2357,6 @@ impl RightPanel {
         #[cfg(feature = "panel-api")]
         if let Some(api) = &self.api {
             api.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        }
-        #[cfg(feature = "panel-api")]
-        if let Some(web_api) = &self.web_api {
-            web_api.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
         for host in self.addon_hosts.values() {
             host.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
@@ -2670,8 +2609,6 @@ impl RightPanel {
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
         let (show_browser, show_device) =
             (shows(RightPanelTab::Browser), shows(RightPanelTab::Device));
-        #[cfg(feature = "panel-api")]
-        let show_api = shows(RightPanelTab::Api);
         let (show_diff, show_pr, show_pr_inbox, show_linked) = (
             shows(RightPanelTab::Diff),
             shows(RightPanelTab::PullRequest),
@@ -2695,10 +2632,6 @@ impl RightPanel {
         self.refresh_shown_browser(cx);
         if let Some(device) = &self.device {
             device.update(cx, |d, cx| d.set_visible(show_device, cx));
-        }
-        #[cfg(feature = "panel-api")]
-        if let Some(web_api) = &self.web_api {
-            web_api.update(cx, |p, cx| p.set_visible(show_api, cx));
         }
         for (id, host) in &self.addon_hosts {
             let show = self.surface_visible
@@ -2896,8 +2829,6 @@ impl RightPanel {
     fn drop_closed_web_panel(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
         let host = match surface {
             PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
-            #[cfg(feature = "panel-api")]
-            PanelSurface::Kind(RightPanelTab::Api) => self.web_api.take(),
             _ => None,
         };
         if let Some(host) = host {
@@ -3065,13 +2996,7 @@ impl Render for RightPanel {
                 }
             }
             #[cfg(feature = "panel-api")]
-            RightPanelTab::Api => {
-                if let Some(url) = web_panel::configured_api_panel_url() {
-                    self.ensure_web_api(&url, window, cx).into_any_element()
-                } else {
-                    self.ensure_api(window, cx).into_any_element()
-                }
-            }
+            RightPanelTab::Api => self.ensure_api(window, cx).into_any_element(),
             #[cfg(not(feature = "panel-api"))]
             RightPanelTab::Api => {
                 chrome::empty_state(&self.tokens, "The API panel is not enabled in this build.")

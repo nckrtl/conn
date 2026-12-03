@@ -47,7 +47,18 @@ impl ChatView {
         self.selection_drag_active
     }
 
-    /// The timeline's scroll position, in pixels from the top of its content.
+    /// The speed the selection's edge auto-scroll runs at, in pixels per tick, when it runs.
+    pub(crate) fn selection_autoscroll_delta_for_test(&self) -> Option<f32> {
+        self.selection_autoscroll_delta
+    }
+
+    /// Scrolls the timeline by `delta` pixels (negative scrolls up, toward older messages).
+    pub(crate) fn scroll_timeline_by_for_test(&mut self, delta: f32, cx: &mut Context<'_, Self>) {
+        self.list_state.scroll_by(gpui_kit::px(delta));
+        cx.notify();
+    }
+
+    /// The timeline's scroll offset: zero at the top of its content, more negative further down.
     pub(crate) fn timeline_scroll_for_test(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
         self.list_state.scroll_px_offset_for_scrollbar()
     }

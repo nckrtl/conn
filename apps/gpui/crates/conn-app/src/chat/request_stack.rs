@@ -305,8 +305,8 @@ impl ChatView {
                 .border_color(colors.edge)
                 .bg(hsla(color_mix_oklab(colors.surface, weight, colors.page)))
         };
-        let mut deck = div()
-            .id("request-stack")
+        // The stack floats over the timeline; a press on it is its own.
+        let mut deck = super::selection::owns_presses(div().id("request-stack"))
             .a11y_group(
                 "chat.request-stack",
                 if total == 1 {

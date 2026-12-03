@@ -235,7 +235,8 @@ impl ChatView {
     ) -> AnyElement {
         let destructive = hsla(self.tokens.destructive);
         let hover_bg = hsla(self.tokens.shell_highlight);
-        div()
+        // Banners float over the timeline; a press on one is its own.
+        super::selection::owns_presses(div())
             .w_full()
             .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
             .mx_auto()
@@ -279,8 +280,7 @@ impl ChatView {
     /// The error banner's frame in neutral colours, for progress such as "Connecting to …".
     pub(super) fn render_notice_banner(&self, message: &str) -> AnyElement {
         let muted = hsla(self.tokens.muted_foreground);
-        div()
-            .id("chat-notice-banner")
+        super::selection::owns_presses(div().id("chat-notice-banner"))
             .a11y(gpui_kit::Role::Status, "chat.notice", message.to_owned())
             .w_full()
             .max_w(px(CHAT_CONTENT_MAX_WIDTH_PX))
@@ -930,8 +930,13 @@ impl Render for ChatView {
                 .overflow_hidden()
                 .on_mouse_down(
                     gpui_kit::MouseButton::Left,
-                    cx.listener(|view, _, _, _| {
-                        view.selection_drag_active = true;
+                    cx.listener(|view, _, _, cx| {
+                        // The timeline runs under the composer and the other floating surfaces.
+                        // A press one of them (or a text input) took is not a transcript
+                        // selection, and must not start its edge auto-scroll.
+                        if !super::selection::press_is_owned(cx) {
+                            view.selection_drag_active = true;
+                        }
                     }),
                 )
                 .child(
@@ -1044,6 +1049,7 @@ impl Render for ChatView {
             let tokens = self.tokens.clone();
             self.render_link_preview(window, &tokens, cx)
         };
+        let selection_pointer = self.render_selection_drag_pointer(cx);
         div()
             .flex()
             .flex_col()
@@ -1051,23 +1057,7 @@ impl Render for ChatView {
             .min_h_0()
             .min_w_0()
             .relative()
-            .on_mouse_move(
-                cx.listener(|view, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                    view.update_selection_autoscroll(event, window, cx);
-                }),
-            )
-            .on_mouse_up(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    view.stop_selection_autoscroll();
-                }),
-            )
-            .on_mouse_up_out(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|view, _, _, _| {
-                    view.stop_selection_autoscroll();
-                }),
-            )
+            .child(selection_pointer)
             .child(div().absolute().inset_0().flex().flex_col().child(timeline))
             .when(!self.read_only, |root| root.child(composer_lane))
             .when_some(link_menu, |root, menu| root.child(menu))

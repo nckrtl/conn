@@ -199,9 +199,8 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
     let previous = (lineage["relationshipToParent"] == "subagent")
         .then(|| lineage["parentThreadId"].as_str())
         .flatten();
-    let limits = cx
-        .writes_threads(&[Some(child), Some(parent), previous])
-        .await?;
+    // Membership grants no control over the child's runs, so no mode comparison here.
+    cx.writing_caller().await?;
     cx.assert_not_linked("use this environment's links").await?;
     let key = Cx::request_key(args);
     let mut command = json!({
@@ -210,8 +209,6 @@ async fn adopt(cx: &Cx<'_>, args: &Args, parent: &str) -> Result<String, ToolErr
         "threadId": child,
         "parentThreadId": parent,
         "expectedParentThreadId": previous,
-        "callerThreadId": cx.caller_thread_id(),
-        "modeLimit": {"runtimeMode": limits.runtime_mode, "interactionMode": limits.interaction_mode},
     });
     for field in ["title", "task"] {
         if let Some(value) = str_arg(args, field)
@@ -300,15 +297,14 @@ pub(super) async fn detach(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         Value::Null
     };
-    let limits = cx.writes_threads(&[Some(child), previous.as_str()]).await?;
+    // Any agent may promote any subagent: no mode comparison.
+    cx.writing_caller().await?;
     let key = Cx::request_key(args);
     let mut command = json!({
         "type": "thread.subagent.promote",
         "commandId": cx.stable_id("command", "subagent-promote", &key),
         "threadId": child,
         "expectedParentThreadId": previous,
-        "callerThreadId": cx.caller_thread_id(),
-        "modeLimit": {"runtimeMode": limits.runtime_mode, "interactionMode": limits.interaction_mode},
     });
     if let Some(parent) = str_arg(args, "parentThreadId")
         .map(str::trim)
@@ -988,9 +984,10 @@ async fn read_task(
     // The engine publishes the row once the task's work settled (`finalizeAppOwnedSubagent`).
     let published = !row["completedAt"].is_null()
         && TERMINAL.contains(&row["status"].as_str().unwrap_or_default());
-    let active = runs
-        .iter()
-        .any(|run| view::is_live(run) && !(run["status"] == "queued" && run["queueHeld"] == true));
+    let holds = conn_engine::held_runs_hold_task(&row, &runs);
+    let active = runs.iter().any(|run| {
+        view::is_live(run) && (holds || !(run["status"] == "queued" && run["queueHeld"] == true))
+    });
     let ran = runs.iter().any(|run| !view::is_live(run));
     let (status, work_state) = if published {
         (task_status(Some(&row)), "result_available")

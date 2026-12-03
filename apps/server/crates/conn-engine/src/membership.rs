@@ -30,67 +30,24 @@ fn current_parent(thread: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// Membership changes must validate the current rows in the same transaction as the write.
-fn validate_child(tx: &Tx<'_>, child: &Value) -> Result<(), CommandError> {
-    if !child["deletedAt"].is_null() || !child["archivedAt"].is_null() {
-        return reject("An archived or deleted thread cannot change subagent membership.");
-    }
-    let native_row = if let Some(parent) = current_parent(child) {
-        tx.entities(parent, "subagents")?
-            .iter()
-            .any(|row| row["childThreadId"] == child["id"] && row["origin"] == "provider_native")
-    } else {
-        false
-    };
-    if child["creationSource"] == "provider" || child["origin"] == "provider_native" || native_row {
-        return reject("Provider-native subagents cannot change membership.");
+/// Membership changes validate the current rows in the same transaction as the write. Any
+/// agent may adopt or promote: membership grants no control, and the tools that control runs
+/// (send, interrupt, cancel) check modes themselves. An archived child stays archived and a
+/// provider-native child keeps its provider's task row; only a deleted one cannot change.
+fn validate_child(child: &Value) -> Result<(), CommandError> {
+    if !child["deletedAt"].is_null() {
+        return reject("A deleted thread cannot change subagent membership.");
     }
     Ok(())
 }
 
-fn check_limits(
-    tx: &Tx<'_>,
-    c: &Value,
-    child: &Value,
-    parent: Option<&str>,
-) -> Result<(), CommandError> {
-    let previous = current_parent(child);
-    if c.get("expectedParentThreadId").is_some() && c["expectedParentThreadId"].as_str() != previous
+/// A change computed against a parent the child no longer has is refused, so a tool never
+/// reports the wrong former parent.
+fn check_expected_parent(c: &Value, child: &Value) -> Result<(), CommandError> {
+    if c.get("expectedParentThreadId").is_some()
+        && c["expectedParentThreadId"].as_str() != current_parent(child)
     {
         return reject("The child's parent changed; retry the membership change.");
-    }
-    let caller = c["callerThreadId"]
-        .as_str()
-        .map(|id| tx.thread(id))
-        .transpose()?
-        .flatten();
-    for limit in [Some(&c["modeLimit"]), caller.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        for id in [child["id"].as_str(), parent, previous]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(refusal) = families::thread_mode_refusal(tx, id, limit)? {
-                return reject(refusal);
-            }
-        }
-        let mut pending = vec![child["id"].as_str().unwrap_or_default().to_owned()];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(refusal) = families::thread_mode_refusal(tx, &id, limit)? {
-                return reject(refusal);
-            }
-            for descendant in tx.threads_where("lineage.parentThreadId", &id)? {
-                if let Some(id) = descendant["id"].as_str() {
-                    pending.push(id.to_owned());
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -129,8 +86,8 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
     }
     let child = commands::live_thread(tx, &child_id)?;
     let parent = commands::live_thread(tx, &parent_id)?;
-    validate_child(tx, &child)?;
-    check_limits(tx, &c, &child, Some(&parent_id))?;
+    validate_child(&child)?;
+    check_expected_parent(&c, &child)?;
     let root = parent["lineage"]["rootThreadId"]
         .as_str()
         .unwrap_or(&parent_id)
@@ -344,8 +301,8 @@ pub(crate) fn adopt(tx: &mut Tx<'_>, c: Value) -> Outcome {
 pub(crate) fn promote(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let child_id = c["threadId"].as_str().unwrap_or_default().to_owned();
     let child = commands::live_thread(tx, &child_id)?;
-    validate_child(tx, &child)?;
-    check_limits(tx, &c, &child, None)?;
+    validate_child(&child)?;
+    check_expected_parent(&c, &child)?;
     if child["lineage"]["sideChat"] == true {
         return reject(format!(
             "Thread {child_id} is a side chat; it cannot become a main thread."

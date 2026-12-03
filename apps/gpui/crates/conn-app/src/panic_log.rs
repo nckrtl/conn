@@ -8,8 +8,11 @@
 //! never pass 2 MiB.
 //!
 //! A panic inside a panic hook aborts the process, so nothing here may panic: no `unwrap`, no
-//! slicing or indexing, no arithmetic that can overflow, and every I/O error is dropped.
+//! slicing or indexing, no arithmetic that can overflow, and every I/O error is dropped. Should
+//! the hook be entered again on a thread that is already inside it, it records nothing and goes
+//! straight to the previous hook.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -55,9 +58,36 @@ pub(crate) fn install() {
     };
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        record(&path, info);
+        if let Some(_recording) = Recording::enter() {
+            record(&path, info);
+        }
         previous(info);
     }));
+}
+
+thread_local! {
+    /// Set while this thread is inside [`record`]. Const-initialized and without a destructor,
+    /// so reading it allocates nothing and works at any point in the thread's life.
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as recording a panic until dropped.
+struct Recording;
+
+impl Recording {
+    /// `None` when this thread is already recording, or its thread-locals are gone.
+    fn enter() -> Option<Self> {
+        let entered = RECORDING
+            .try_with(|recording| !recording.replace(true))
+            .unwrap_or(false);
+        entered.then_some(Self)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = RECORDING.try_with(|recording| recording.set(false));
+    }
 }
 
 /// Where the log lives: the explicit file, else under the config folder, else under `home`.
@@ -327,6 +357,26 @@ mod tests {
         let blocker = dir.path().join("not-a-folder");
         std::fs::write(&blocker, "").unwrap();
         assert!(append_bounded(&blocker.join("panics.log"), "entry", MAX_LOG_BYTES).is_err());
+    }
+
+    #[test]
+    fn a_thread_records_one_panic_at_a_time() {
+        let first = Recording::enter();
+        assert!(first.is_some(), "a thread outside the hook may record");
+        assert!(
+            Recording::enter().is_none(),
+            "a second entry on the same thread records nothing"
+        );
+        let elsewhere = std::thread::spawn(|| Recording::enter().is_some());
+        assert!(
+            elsewhere.join().unwrap(),
+            "another thread records on its own"
+        );
+        drop(first);
+        assert!(
+            Recording::enter().is_some(),
+            "leaving the hook lets the thread record again"
+        );
     }
 
     /// With `cargo test --profile dev-daily` this checks the profile the daily app is built with.

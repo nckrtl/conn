@@ -231,6 +231,9 @@ const PAGES = {
   #held { left: 600px; top: 40px; width: 260px; height: 200px; overflow: auto; transform: translate(0, 0); }
   #held .filler { height: 800px; }
   #held .target { position: fixed; left: 20px; top: 60px; }
+  #slid { left: 360px; top: 280px; width: 200px; height: 200px; overflow: auto; translate: 0px; }
+  #slid .filler { height: 800px; }
+  #slid .target { position: fixed; left: 20px; top: 60px; }
   #shift { left: 40px; top: 360px; width: 300px; height: 300px; }
   #lead { height: 20px; }
   #amb { left: 600px; top: 400px; width: 160px; height: 40px; }
@@ -238,6 +241,7 @@ const PAGES = {
 <x-scroller></x-scroller>
 <div id="axis" class="box"><button id="axis-target" class="target">Axis</button></div>
 <div id="held" class="box"><div class="filler"></div><button id="held-target" class="target">Held</button></div>
+<div id="slid" class="box"><div class="filler"></div><button id="slid-target" class="target">Slid</button></div>
 <div id="shift" class="box"><div id="lead"></div><button id="shift-target" class="target">Shift</button></div>
 <div id="amb" class="box"><button id="amb-target" class="target">Ambiguous</button></div>
 <script>
@@ -1450,7 +1454,33 @@ const WATCH = `(() => {
     if (this instanceof ShadowRoot && type === "scroll") scroll.delete(this);
     return remove.call(this, type, listener, options);
   };
+  // Pending animation frames, and the overlay's transition and animation listeners.
+  const frames = new Set(), motion = new Set();
+  const [raf, caf] = [window.requestAnimationFrame, window.cancelAnimationFrame];
+  window.requestAnimationFrame = function (callback) {
+    const id = raf.call(window, (time) => {
+      frames.delete(id);
+      callback(time);
+    });
+    frames.add(id);
+    return id;
+  };
+  window.cancelAnimationFrame = function (id) {
+    frames.delete(id);
+    return caf.call(window, id);
+  };
+  const [add2, remove2] = [E.addEventListener, E.removeEventListener];
+  E.addEventListener = function (type, listener, options) {
+    if (listener && listener.name === "connReflowMotion") motion.add(this);
+    return add2.call(this, type, listener, options);
+  };
+  E.removeEventListener = function (type, listener, options) {
+    if (listener && listener.name === "connReflowMotion") motion.delete(this);
+    return remove2.call(this, type, listener, options);
+  };
   window.__watch = () => ({
+    frames: frames.size,
+    motion: motion.size,
     targets: [...ro.values()].flatMap((set) => [...set]).map((el) => el.id || el.className || el.localName),
     observers: ro.size,
     layout: mo.size,
@@ -1597,4 +1627,77 @@ test("the overlay releases what it watches when drafts close, pins go and annota
       return w.observers === 0 && w.layout === 0 && w.shadowScroll === 0;
     }, "everything to be released when annotate mode ends");
   }, "/pane"),
+);
+
+test("a fixed element in a pane with the translate property is clipped by that pane", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#slid-target", "slid pin");
+    assert.equal(await page.evaluate('getComputedStyle(document.getElementById("slid")).translate'), "0px");
+    await scrollPane(page, "#slid", 30);
+    await pinAt(page, target.px, target.cy - 30, "the pin to follow the fixed element in the pane");
+    await scrollPane(page, "#slid", 100);
+    const moved = await page.rect("#slid-target");
+    const pane = await page.rect("#slid");
+    assert.ok(moved.cy < pane.y && moved.cy > 0, "the element is above the pane, inside the viewport");
+    await page.until(async () => (await page.state()).pins.length === 0, "the clipped pin to hide");
+  }, "/edge"),
+);
+
+test("a shadow-root element that leaves and comes back gets its pin back", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, ".card-button", "returning pin");
+    await page.evaluate(`(() => {
+      window.card = document.querySelector("x-card").shadowRoot.querySelector(".card-button");
+      window.card.remove();
+    })()`);
+    // Several frames pass and the overlay renders without the element.
+    await sleep(300);
+    await page.evaluate(`(() => {
+      window.card.style.marginTop = "100px";
+      document.querySelector("x-card").shadowRoot.querySelector("div").appendChild(window.card);
+    })()`);
+    const back = await page.rect(".card-button");
+    near(back.cy, target.cy + 60, "the element came back lower");
+    await pinAt(page, target.px, back.cy, "the pin on the element that came back");
+  }, "/pane"),
+);
+
+test("a pin follows its element through a CSS transition, then the overlay goes idle", { skip }, () =>
+  withPage(async (page) => {
+    await page.evaluate(WATCH);
+    await page.inject();
+    await page.setMode(true);
+    const { target } = await annotate(page, "#shift-target", "transition pin");
+    await sleep(500);
+    await page.evaluate(`(() => {
+      const lead = document.getElementById("lead");
+      lead.style.transition = "height 450ms linear";
+      lead.offsetHeight;
+      lead.style.height = "80px";
+    })()`);
+    await sleep(700);
+    const moved = await page.rect("#shift-target");
+    near(moved.cy, target.cy + 60, "the transition finished");
+    const state = await page.state();
+    assert.ok(
+      state.pins.some((pin) => Math.abs(pin.cx - target.px) <= 1.5 && Math.abs(pin.cy - moved.cy) <= 1.5),
+      `the pin ends on the element: ${JSON.stringify(state.pins)}`,
+    );
+
+    // No frame loop once the transition ends; the listeners stay only while a pin is shown.
+    let now = await page.until(async () => {
+      const w = await watched(page);
+      return w.frames === 0 ? w : null;
+    }, "no pending animation frame");
+    assert.ok(now.motion > 0, "transitions are listened for while a pin is shown");
+    await page.setMode(false);
+    now = await page.until(async () => {
+      const w = await watched(page);
+      return w.frames === 0 && w.motion === 0 && w.layout === 0 && w.observers === 0 ? w : null;
+    }, "everything to be released when annotate mode ends");
+  }, "/edge"),
 );

@@ -346,7 +346,15 @@ var connAnchorKey = "connAnchor",
   connReflowObserver = null,
   connReflowWatched = new Set(),
   connReflowRoots = new Set(),
-  connReflowLayout = null;
+  connReflowLayout = null,
+  // Shadow roots on the stored path of a pin whose element is missing: watched until it returns.
+  connReflowSeek = new Set(),
+  connReflowLayoutRoots = new Set(),
+  // Running CSS transitions and finite animations outside the overlay: element -> name -> start.
+  connReflowMotionTypes = ["transitionrun", "transitionend", "transitioncancel", "animationstart", "animationend", "animationcancel"],
+  connReflowMoving = new Map(),
+  connReflowMotionFrame = 0,
+  connReflowMotionRoots = new Set();
 function connAnchorScope(el) {
   for (let node = el; node; node = Ru(node))
     if (node !== connTopHost && connTopMatches(node, connTopSelector) && connTopShown(node)) return node;
@@ -522,6 +530,9 @@ function connAnchorParent(node) {
 function connAnchorHoldsFixed(style) {
   return (
     style.transform !== "none" ||
+    (!!style.translate && style.translate !== "none") ||
+    (!!style.rotate && style.rotate !== "none") ||
+    (!!style.scale && style.scale !== "none") ||
     style.perspective !== "none" ||
     style.filter !== "none" ||
     (!!style.backdropFilter && style.backdropFilter !== "none") ||
@@ -605,10 +616,29 @@ function connAnchorElement(id, annotation) {
   let el = connAnchorFor(id, annotation)?.ref.deref();
   return el && el.isConnected ? el : undefined;
 }
+// Records the reachable shadow roots on a selector's path, so their changes are watched.
+function connAnchorSeek(selector) {
+  if (typeof selector != "string" || !selector) return;
+  try {
+    let parts = selector.split(connAnchorShadow),
+      root = document;
+    for (let index = 0; index < parts.length - 1 && root; index++) {
+      let found = root.querySelectorAll(parts[index]);
+      if (found.length !== 1) return;
+      root = found[0].shadowRoot;
+      if (root) connReflowSeek.add(root);
+    }
+  } catch {}
+}
 function connAnchorLive(id, annotation) {
-  // A stored anchor whose element is not in the page yet still needs page changes watched.
-  if (annotation?.metadata?.[connAnchorKey]) connReflowNeed = true;
-  return connAnchorPoint(connAnchorFor(id, annotation), false);
+  // A stored anchor whose element is not in the page yet still needs page changes watched,
+  // including the shadow roots its element would come back to.
+  let stored = annotation?.metadata?.[connAnchorKey],
+    anchor = connAnchorFor(id, annotation),
+    el = anchor?.ref.deref();
+  if (stored) connReflowNeed = true;
+  if ((anchor || stored) && !(el && el.isConnected)) connAnchorSeek(anchor?.selector ?? stored?.selector);
+  return connAnchorPoint(anchor, false);
 }
 function connDraftLive(draft) {
   if (!draft) return null;
@@ -656,7 +686,52 @@ function connReflowMutated(records) {
 }
 function connReflowBegin() {
   connReflowUsed.clear();
+  connReflowSeek.clear();
   connReflowNeed = false;
+}
+// A transition or animation moves elements over many frames, while its style change is one
+// mutation. Pins re-render every frame while one runs outside the overlay, and once more when it
+// ends. Infinite animations are left out, and an entry older than 10 seconds is dropped, so the
+// frame loop always stops.
+function connReflowMotionName(event) {
+  let name = event.type.startsWith("transition") ? "t:" + event.propertyName : "a:" + event.animationName;
+  return name + ":" + (event.pseudoElement || "");
+}
+function connReflowMotion(event) {
+  let el = event.target,
+    host = connHostEl();
+  if (!(el instanceof Element) || (host && (el === host || host.contains(el)))) return;
+  let name = connReflowMotionName(event);
+  if (event.type === "transitionrun" || event.type === "animationstart") {
+    if (event.type === "animationstart" && /infinite/.test(window.getComputedStyle(el).animationIterationCount)) return;
+    let names = connReflowMoving.get(el);
+    if (!names) connReflowMoving.set(el, (names = new Map()));
+    names.set(name, performance.now());
+    if (!connReflowMotionFrame) connReflowMotionFrame = window.requestAnimationFrame(connReflowMotionTick);
+    return;
+  }
+  let names = connReflowMoving.get(el);
+  if (names) {
+    names.delete(name);
+    if (!names.size) connReflowMoving.delete(el);
+  }
+  connReflow();
+}
+function connReflowMotionTick() {
+  connReflowMotionFrame = 0;
+  let now = performance.now();
+  for (let [el, names] of connReflowMoving) {
+    for (let [name, started] of names) if (!el.isConnected || now - started > 10000) names.delete(name);
+    if (!names.size) connReflowMoving.delete(el);
+  }
+  if (!connReflowMoving.size) return;
+  Md.value += 1;
+  connReflowMotionFrame = window.requestAnimationFrame(connReflowMotionTick);
+}
+function connReflowMotionIdle() {
+  if (connReflowMotionFrame) window.cancelAnimationFrame(connReflowMotionFrame);
+  connReflowMotionFrame = 0;
+  connReflowMoving.clear();
 }
 function connReflowSync() {
   let active = connReflowOn && connReflowNeed,
@@ -683,14 +758,15 @@ function connReflowSync() {
       connReflowWatched = new Set(used);
     }
   }
-  let changed = roots.size !== connReflowRoots.size;
-  for (let root of connReflowRoots)
-    if (!roots.has(root)) {
-      root.removeEventListener("scroll", connReflowScroll, true);
-      changed = true;
-    }
+  for (let root of connReflowRoots) roots.has(root) || root.removeEventListener("scroll", connReflowScroll, true);
   for (let root of roots) connReflowRoots.has(root) || root.addEventListener("scroll", connReflowScroll, true);
   connReflowRoots = roots;
+  // Mutations and motion are watched in the document, the roots of positioned elements, and the
+  // roots that a missing element would come back to.
+  let layoutRoots = new Set(roots);
+  if (active) for (let root of connReflowSeek) if (root.isConnected) layoutRoots.add(root);
+  let changed = layoutRoots.size !== connReflowLayoutRoots.size || [...layoutRoots].some((root) => !connReflowLayoutRoots.has(root));
+  connReflowLayoutRoots = layoutRoots;
   if (!active) {
     connReflowLayout?.disconnect();
     connReflowLayout = null;
@@ -699,8 +775,15 @@ function connReflowSync() {
     connReflowLayout ??= new MutationObserver(connReflowMutated);
     let options = { subtree: true, childList: true, attributes: true, characterData: true };
     connReflowLayout.observe(document.documentElement, options);
-    for (let root of roots) connReflowLayout.observe(root, options);
+    for (let root of layoutRoots) connReflowLayout.observe(root, options);
   }
+  let motionRoots = active ? new Set([document, ...layoutRoots]) : new Set();
+  for (let root of connReflowMotionRoots)
+    if (!motionRoots.has(root)) for (let type of connReflowMotionTypes) root.removeEventListener(type, connReflowMotion, true);
+  for (let root of motionRoots)
+    if (!connReflowMotionRoots.has(root)) for (let type of connReflowMotionTypes) root.addEventListener(type, connReflowMotion, true);
+  connReflowMotionRoots = motionRoots;
+  if (!active) connReflowMotionIdle();
 }
 function connReflowStart() {
   connReflowOn = true;

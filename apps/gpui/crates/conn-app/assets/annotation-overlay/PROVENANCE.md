@@ -25,7 +25,8 @@
   and modals. The walk over clipping ancestors follows the flat tree and clips each axis by its own computed
   `overflow-x` or `overflow-y` (`hidden`, `clip`, `scroll` or `auto`). It stops at a modal or a Top Layer element.
   A `position: fixed` element skips ancestors up to the one that holds fixed descendants (`transform`,
-  `perspective`, `filter`, `backdrop-filter`, `contain`, `will-change` or `container-type`), which clips it again.
+  `translate`, `rotate`, `scale`, `perspective`, `filter`, `backdrop-filter`, `contain`, `will-change` or
+  `container-type`), which clips it again.
   The viewport clips last. A clipped pin hides, and so does the pin of an element that is in the page
   but not rendered. A new annotation stores `metadata.connAnchor = { v: 1, selector, fx, fy }`, merged into any
   `metadata` the page's hook returns. `selector` is a unique `#id`, `[data-testid]` or `tag:nth-of-type` path;
@@ -35,7 +36,10 @@
   Stored `x` and `y` stay the fallback when there is no anchor or no element.
   Pins re-render at most once per frame on captured scrolls of the window and of the shadow roots on an anchored
   element's path, resizes, a `ResizeObserver` on the page and anchored elements, and a `MutationObserver` on the
-  page that ignores the overlay's own host. Each render records the elements it positions, and `connReflowSync`
+  page that ignores the overlay's own host. The observer also watches the reachable shadow roots on the stored
+  selector path of a pin whose element is missing, so the pin returns with the element. While a CSS transition or
+  a finite animation runs outside the overlay, pins re-render every frame and once more when it ends; infinite
+  animations are left out and an entry older than 10 seconds is dropped, so the frame loop always stops. Each render records the elements it positions, and `connReflowSync`
   watches exactly those: a cancelled draft or a removed pin is unobserved, and nothing is watched while no
   anchored pin or draft is shown (annotate mode off, for example).
   Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's

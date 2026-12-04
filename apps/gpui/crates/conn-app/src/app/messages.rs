@@ -729,6 +729,13 @@ impl ConnApp {
         .detach();
     }
 
+    /// `Compact context` in the context meter: sends `/compact` to the selected thread as its own
+    /// message, as the server's idle compaction does. The provider runs it as a compaction turn;
+    /// behind a running turn it queues.
+    pub(crate) fn compact_selected_thread(&mut self, cx: &mut Context<'_, Self>) {
+        self.send_prompt("/compact".to_owned(), cx);
+    }
+
     /// Executes a built-in `/` slash command selected in the composer menu.
     pub(super) fn handle_slash_command(&mut self, command: &str, cx: &mut Context<'_, Self>) {
         match command {

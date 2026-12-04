@@ -1848,3 +1848,72 @@ fn a_drag_from_the_composer_footer_selects_no_transcript_text(cx: &mut TestAppCo
     assert!(!cx.read(|cx| chat.read(cx).selection_drag_active_for_test()));
     release_at(cx, window, footer, 1);
 }
+
+/// `Compact context` in the context meter's popover sends `/compact` to the selected thread as
+/// its own message, which the provider runs as a compaction turn. The button used to emit the
+/// `/compact` menu command, which only leaves text in the draft, so a click sent nothing.
+#[gpui_kit::test]
+async fn compact_context_in_the_context_meter_sends_compact_to_the_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (http_base_url, tags, dispatched) = super::queue_tray::spawn_dispatch_server();
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url,
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    wait_for_tag(&tags, "subscribeServerConfig");
+    // A Claude thread: the fixture's `claudeAgent` advertises `/compact`.
+    let mut shell = kitchen_sink_shell();
+    for thread in &mut shell.threads {
+        if thread.id.as_str() == "thread-selected" {
+            thread.provider_instance_id = "claudeAgent".to_owned();
+            thread.model_selection.model = serde_json::Value::String("claude-opus-5-5".to_owned());
+        }
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_server_config_for_test(super::fixture_server_config(), cx);
+            let mut thread = conn_state::ThreadState::new("thread-selected");
+            thread.synchronized = true;
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    cx.run_until_parked();
+    let composer = cx.update(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    // The thread reports no usage, and a thread sync clears the meter: show it, open its
+    // popover and click in one frame.
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_context_window(Some(Default::default()), cx);
+            composer.meter_click(cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-context-compact", cx);
+    })
+    .expect("mounted window");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let command = loop {
+        cx.run_until_parked();
+        match dispatched.recv_timeout(Duration::from_millis(50)) {
+            Ok(command) if command["type"] == "message.dispatch" => break command,
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(err) => panic!("the server stopped hearing commands: {err}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Compact context sent no message to the thread"
+        );
+    };
+    assert_eq!(command["threadId"], "thread-selected");
+    assert_eq!(command["text"], "/compact");
+    assert_eq!(command["attachments"], json!([]));
+    assert_eq!(command["dispatchMode"]["type"], "start_immediately");
+}

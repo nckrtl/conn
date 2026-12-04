@@ -296,6 +296,8 @@ pub(crate) enum ChatEvent {
     OpenConnections,
     /// A built-in `/` slash command selected from the composer command menu.
     SlashCommand(String),
+    /// `Compact context` in the context meter: send `/compact` to the selected thread.
+    CompactContext,
     /// Request the next older history page for the active bounded thread.
     LoadEarlierHistory,
     JumpToPrompt(String),
@@ -635,6 +637,7 @@ impl ChatView {
                 ComposerEvent::SlashCommand(command) => {
                     cx.emit(ChatEvent::SlashCommand(command.clone()));
                 }
+                ComposerEvent::CompactContext => cx.emit(ChatEvent::CompactContext),
                 ComposerEvent::OpenProviderSetup(instance_id) => {
                     cx.emit(ChatEvent::OpenProviderSetup(instance_id.clone()));
                 }

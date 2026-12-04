@@ -206,6 +206,8 @@ pub(crate) enum ComposerEvent {
     /// Workspace or branch change from the context strip.
     Branch(BranchAction),
     SlashCommand(String),
+    /// `Compact context` in the context meter's popover: send `/compact` to the thread now.
+    CompactContext,
     /// `Open provider setup` for an instance (the picker's notice, Conn's `onOpenProviderSetup`).
     OpenProviderSetup(String),
     /// User clicked an inline thread-link chip inside the composer.

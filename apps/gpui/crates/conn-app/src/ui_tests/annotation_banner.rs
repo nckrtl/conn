@@ -190,7 +190,7 @@ fn without_a_connection_send_keeps_the_annotations_waiting(cx: &mut TestAppConte
 
 /// What a loopback server heard from the app.
 #[derive(Clone, Debug, PartialEq)]
-enum Seen {
+pub(super) enum Seen {
     /// Any request, by tag.
     Tag(String),
     /// An `orchestration.dispatchCommand` payload.
@@ -207,7 +207,7 @@ enum Seen {
 
 /// How a loopback server answers `orchestration.dispatchCommand`.
 #[derive(Clone, Copy)]
-enum DispatchReply {
+pub(super) enum DispatchReply {
     Accept,
     /// A refusal, after `delay`.
     Refuse(std::time::Duration),
@@ -215,7 +215,9 @@ enum DispatchReply {
 
 /// A loopback `conn-server` that reports what it hears and answers commands and annotation
 /// calls; annotation streams stay open without items.
-fn spawn_mock_server(reply: DispatchReply) -> (url::Url, std::sync::mpsc::Receiver<Seen>) {
+pub(super) fn spawn_mock_server(
+    reply: DispatchReply,
+) -> (url::Url, std::sync::mpsc::Receiver<Seen>) {
     use futures::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::Message;
 

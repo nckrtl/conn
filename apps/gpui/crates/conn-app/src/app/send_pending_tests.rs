@@ -533,6 +533,81 @@ fn an_unchanged_resend_reuses_the_command_id_and_posts_once(cx: &mut TestAppCont
     );
 }
 
+/// `Compact context` that lands without an answer while its thread stays open shows the error
+/// and leaves the composer alone: the typed draft that came back earlier keeps its text and its
+/// retry ids, so sending it again unchanged still posts it once.
+#[gpui_kit::test]
+fn a_compact_without_an_answer_leaves_the_draft_and_its_retry_ids(cx: &mut TestAppContext) {
+    const TYPED: &str = "landed but unconfirmed";
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    send_that_lands_without_an_answer(cx, window, &app, &server, TYPED, Vec::new());
+    let typed_id = server.ledger().dispatches[0].command_id.clone();
+
+    // The context meter's button, on the same thread, also gets no answer.
+    server.mode.store(DROP_AFTER_LANDING, Ordering::Release);
+    cx.update(|cx| app.update(cx, |app, cx| app.compact_selected_thread(cx)));
+    pump_until(
+        cx,
+        &app,
+        "the compact send gives up",
+        |app, server, _| {
+            app.sends.in_flight_for_test() == 0
+                && server
+                    .ledger()
+                    .dispatches
+                    .iter()
+                    .any(|d| d.text == "/compact")
+        },
+        &server,
+    );
+    server.mode.store(ANSWER, Ordering::Release);
+    pump_until(
+        cx,
+        &app,
+        "the app reconnects",
+        |app, _, _| matches!(app.status, Some(ConnectionStatus::Connected)),
+        &server,
+    );
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            draft_text(app, cx),
+            TYPED,
+            "the draft is exactly what was typed"
+        );
+        assert!(
+            error(app, cx).is_some(),
+            "the failed compact shows its error"
+        );
+    });
+
+    // The returned draft, sent again as it is, still reuses its own commandId.
+    let tries = server.ledger().dispatches.len();
+    send(cx, window, &app, TYPED, Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "the resend is answered",
+        |app, server, _| {
+            app.sends.in_flight_for_test() == 0 && server.ledger().dispatches.len() > tries
+        },
+        &server,
+    );
+    let ledger = server.ledger();
+    assert_eq!(
+        ledger.dispatches.last().map(|d| d.command_id.as_str()),
+        Some(typed_id.as_str()),
+        "the resend reuses the typed message's commandId"
+    );
+    assert_eq!(
+        ledger.posted.iter().filter(|text| *text == TYPED).count(),
+        1,
+        "the server posted the typed message once: {:#?}",
+        ledger.posted
+    );
+}
+
 #[gpui_kit::test]
 fn an_edited_resend_is_a_new_message(cx: &mut TestAppContext) {
     let server = spawn_fake_server();

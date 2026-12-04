@@ -1848,3 +1848,197 @@ fn a_drag_from_the_composer_footer_selects_no_transcript_text(cx: &mut TestAppCo
     assert!(!cx.read(|cx| chat.read(cx).selection_drag_active_for_test()));
     release_at(cx, window, footer, 1);
 }
+
+/// `Compact context` in the context meter's popover sends `/compact` to the selected thread as
+/// its own message, which the provider runs as a compaction turn. The button used to emit the
+/// `/compact` menu command, which only leaves text in the draft, so a click sent nothing.
+#[gpui_kit::test]
+async fn compact_context_in_the_context_meter_sends_compact_to_the_thread(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (http_base_url, tags, dispatched) = super::queue_tray::spawn_dispatch_server();
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url,
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    wait_for_tag(&tags, "subscribeServerConfig");
+    // A Claude thread: the fixture's `claudeAgent` advertises `/compact`.
+    let mut shell = kitchen_sink_shell();
+    for thread in &mut shell.threads {
+        if thread.id.as_str() == "thread-selected" {
+            thread.provider_instance_id = "claudeAgent".to_owned();
+            thread.model_selection.model = serde_json::Value::String("claude-opus-5-5".to_owned());
+        }
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_server_config_for_test(super::fixture_server_config(), cx);
+            let mut thread = conn_state::ThreadState::new("thread-selected");
+            thread.synchronized = true;
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    cx.run_until_parked();
+    let composer = cx.update(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    // The thread reports no usage, and a thread sync clears the meter: show it, open its
+    // popover and click in one frame.
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_context_window(Some(Default::default()), cx);
+            composer.meter_click(cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-context-compact", cx);
+    })
+    .expect("mounted window");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let command = loop {
+        cx.run_until_parked();
+        match dispatched.recv_timeout(Duration::from_millis(50)) {
+            Ok(command) if command["type"] == "message.dispatch" => break command,
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(err) => panic!("the server stopped hearing commands: {err}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Compact context sent no message to the thread"
+        );
+    };
+    assert_eq!(command["threadId"], "thread-selected");
+    assert_eq!(command["text"], "/compact");
+    assert_eq!(command["attachments"], json!([]));
+    assert_eq!(command["dispatchMode"]["type"], "start_immediately");
+}
+
+/// A Claude thread against a loopback server that refuses each command after 400ms, with
+/// `draft` typed in its composer and `Compact context` clicked. Returns once the server has
+/// the `/compact`, before its refusal.
+fn compact_against_a_refusing_server(
+    cx: &mut TestAppContext,
+    draft: &str,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<crate::app::ConnApp>,
+) {
+    use super::annotation_banner::{DispatchReply, Seen, spawn_mock_server};
+
+    cx.executor().allow_parking();
+    let (http_base_url, seen) =
+        spawn_mock_server(DispatchReply::Refuse(Duration::from_millis(400)));
+    let (window, app) = mount_app_with_server(
+        cx,
+        Some(crate::live::StartupServer {
+            config: ServerConfig {
+                http_base_url,
+                credential: Credential::Bearer("test-token".to_owned()),
+            },
+            label: None,
+            orbit_server_id: None,
+        }),
+    );
+    let next = |cx: &mut TestAppContext, matches: &dyn Fn(&Seen) -> bool| -> Seen {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if let Ok(event) = seen.recv_timeout(Duration::from_millis(25))
+                && matches(&event)
+            {
+                return event;
+            }
+        }
+        panic!("the server never heard the expected request");
+    };
+    next(cx, &|event| {
+        *event == Seen::Tag("subscribeServerConfig".to_owned())
+    });
+    let mut shell = kitchen_sink_shell();
+    for thread in &mut shell.threads {
+        if thread.id.as_str() == "thread-selected" {
+            thread.provider_instance_id = "claudeAgent".to_owned();
+            thread.model_selection.model = serde_json::Value::String("claude-opus-5-5".to_owned());
+        }
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            app.set_server_config_for_test(super::fixture_server_config(), cx);
+            let mut thread = conn_state::ThreadState::new("thread-selected");
+            thread.synchronized = true;
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    cx.run_until_parked();
+    let composer = cx.update(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test(draft, window, cx)
+        });
+    })
+    .expect("mounted window");
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        composer.update(cx, |composer, cx| {
+            composer.set_context_window(Some(Default::default()), cx);
+            composer.meter_click(cx);
+        });
+        window.render_frame(cx);
+        window.click("composer-context-compact", cx);
+    })
+    .expect("mounted window");
+    let Seen::Dispatch(command) = next(cx, &|event| matches!(event, Seen::Dispatch(_))) else {
+        unreachable!("waited for a dispatch");
+    };
+    assert_eq!(command["text"], "/compact");
+    (window, app)
+}
+
+/// Lets the app take the server's answer until no send waits for one.
+fn settle_sends(cx: &mut TestAppContext, app: &gpui_kit::Entity<crate::app::ConnApp>) {
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if app.read_with(cx, |app, _| app.sends_in_flight_for_test()) == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the send never got an answer");
+}
+
+/// A `Compact context` refused after the user moved to another thread leaves the original
+/// thread's parked draft exactly as typed, and the other thread's composer empty.
+#[gpui_kit::test]
+fn a_refused_compact_after_switching_threads_leaves_the_parked_draft(cx: &mut TestAppContext) {
+    const DRAFT: &str = "half-typed reply";
+    let (window, app) = compact_against_a_refusing_server(cx, DRAFT);
+    let composer = cx.update(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+    app.update(cx, |app, cx| app.select_thread("thread-pinned", cx));
+    super::settle_timeline(cx, window);
+    settle_sends(cx, &app);
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx)),
+        "",
+        "the other thread's composer stays empty"
+    );
+    let parked = composer.read_with(cx, |composer, _| {
+        composer.parked_text_for_test("thread:thread-selected")
+    });
+    assert_eq!(
+        parked.as_deref(),
+        Some(DRAFT),
+        "the parked draft is exactly what was typed"
+    );
+
+    app.update(cx, |app, cx| app.select_thread("thread-selected", cx));
+    super::settle_timeline(cx, window);
+    assert_eq!(
+        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx)),
+        DRAFT
+    );
+}

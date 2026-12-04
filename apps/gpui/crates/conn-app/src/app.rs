@@ -704,6 +704,7 @@ impl ConnApp {
                 crate::chat::ChatEvent::SlashCommand(command) => {
                     app.handle_slash_command(command, cx);
                 }
+                crate::chat::ChatEvent::CompactContext => app.compact_selected_thread(cx),
                 crate::chat::ChatEvent::JumpToPrompt(id) => app.resolve_prompt(id, cx),
                 crate::chat::ChatEvent::ReturnToLatest => {
                     app.sync_chat(cx);

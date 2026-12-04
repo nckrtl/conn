@@ -862,7 +862,7 @@ fn the_tray_leaves_the_last_timeline_row_clear_of_the_composer(cx: &mut TestAppC
 
 /// A loopback `conn-server` that records every `orchestration.dispatchCommand` payload and
 /// answers it, and reports every request tag.
-fn spawn_dispatch_server() -> (
+pub(super) fn spawn_dispatch_server() -> (
     url::Url,
     std::sync::mpsc::Receiver<String>,
     std::sync::mpsc::Receiver<serde_json::Value>,

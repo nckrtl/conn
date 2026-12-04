@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use conn_theme::Tokens;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, PathBuilder, Role, StatefulInteractiveElement as _, Styled as _, canvas,
@@ -589,6 +590,7 @@ fn render_popover_body(
                 "composer.context-compact".into(),
                 "Compact context".to_owned(),
             )
+            .test_support()
             .mt(px(4.0))
             .gap(px(4.0))
             .h(px(24.0))
@@ -598,7 +600,7 @@ fn render_popover_body(
             .line_height(px(16.0))
             .on_click(cx.listener(|composer, _, _, cx| {
                 composer.set_context_meter_open(false, cx);
-                cx.emit(super::ComposerEvent::SlashCommand("compact".to_owned()));
+                cx.emit(super::ComposerEvent::CompactContext);
             }))
             .child(icons::icon("superhero/minimize.svg", 14.0, fg))
             .child("Compact context"),

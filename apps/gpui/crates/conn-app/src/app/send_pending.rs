@@ -175,6 +175,15 @@ impl PendingSends {
     }
 }
 
+/// Who wrote a message: a failed send returns only a typed one to the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendOrigin {
+    /// Typed in the composer.
+    Typed,
+    /// Made by the app, such as `/compact` from the context meter.
+    Generated,
+}
+
 /// One message send: what it carries, where it goes and with which ids.
 pub(super) struct Outgoing {
     pub(super) connection: Connection,
@@ -184,6 +193,7 @@ pub(super) struct Outgoing {
     pub(super) ids: MessageIds,
     pub(super) command: conn_contract::OrchestrationV2Command,
     pub(super) window: Option<gpui_kit::AnyWindowHandle>,
+    pub(super) origin: SendOrigin,
 }
 
 impl ConnApp {
@@ -226,6 +236,7 @@ impl ConnApp {
                 ids,
                 command,
                 window,
+                origin,
             } = send;
             let dispatch = std::pin::pin!(connection.dispatch_command(command));
             let timeout = std::pin::pin!(cx.background_executor().timer(SEND_TIMEOUT));
@@ -249,9 +260,9 @@ impl ConnApp {
                 if app.connection_gen != generation {
                     return;
                 }
-                if annotation_prompt {
-                    // Its annotations show Send again; the generated prompt stays out of the
-                    // thread's composer draft.
+                if annotation_prompt || origin == SendOrigin::Generated {
+                    // Nobody typed it, so it stays out of the thread's composer draft and its
+                    // retry ids. An annotation prompt's annotations show Send again.
                     if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
                         app.chat
                             .update(cx, |chat, cx| chat.set_error(Some(message), cx));

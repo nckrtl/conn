@@ -65,6 +65,35 @@ impl ConnApp {
         send_window: Option<gpui_kit::AnyWindowHandle>,
         cx: &mut Context<'_, Self>,
     ) {
+        self.dispatch_message_from(
+            send_pending::SendOrigin::Typed,
+            connection,
+            thread_id,
+            text,
+            attachments,
+            dispatch,
+            send_window,
+            cx,
+        );
+    }
+
+    /// [`Self::dispatch_message`] for a message from `origin`. A generated message gets fresh
+    /// ids, so it never takes over the retry ids of a draft that came back unsent.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one send's parts, passed straight through"
+    )]
+    pub(super) fn dispatch_message_from(
+        &mut self,
+        origin: send_pending::SendOrigin,
+        connection: Connection,
+        thread_id: String,
+        text: String,
+        attachments: Vec<conn_contract::ChatAttachment>,
+        dispatch: crate::chat::SendDispatch,
+        send_window: Option<gpui_kit::AnyWindowHandle>,
+        cx: &mut Context<'_, Self>,
+    ) {
         let thread = self.thread(&thread_id);
         let working = thread.is_some_and(|t| t.working);
         // Steer the running turn when asked (`steer_active`); otherwise queue after it.
@@ -74,7 +103,10 @@ impl ConnApp {
             None
         };
         // An unchanged resend of a message that came back without an answer keeps its ids.
-        let ids = self.sends.ids_for(&thread_id, &text, &attachments);
+        let ids = match origin {
+            send_pending::SendOrigin::Typed => self.sends.ids_for(&thread_id, &text, &attachments),
+            send_pending::SendOrigin::Generated => conn_client::commands::MessageIds::new(),
+        };
         let command = match crate::commands::send_message_with_ids(
             &thread_id,
             &text,
@@ -107,6 +139,7 @@ impl ConnApp {
                 ids,
                 command,
                 window: send_window,
+                origin,
             },
             cx,
         );
@@ -731,9 +764,28 @@ impl ConnApp {
 
     /// `Compact context` in the context meter: sends `/compact` to the selected thread as its own
     /// message, as the server's idle compaction does. The provider runs it as a compaction turn;
-    /// behind a running turn it queues.
+    /// behind a running turn it queues. Nobody typed it: a failed send shows its error and leaves
+    /// the composer draft alone.
     pub(crate) fn compact_selected_thread(&mut self, cx: &mut Context<'_, Self>) {
-        self.send_prompt("/compact".to_owned(), cx);
+        if self.draft.is_some() {
+            return;
+        }
+        let (Some(connection), Some(thread_id)) = (
+            self.context_connection(),
+            self.layout.selected_thread_id.clone(),
+        ) else {
+            return;
+        };
+        self.dispatch_message_from(
+            send_pending::SendOrigin::Generated,
+            connection,
+            thread_id,
+            "/compact".to_owned(),
+            Vec::new(),
+            crate::chat::SendDispatch::Auto,
+            None,
+            cx,
+        );
     }
 
     /// Executes a built-in `/` slash command selected in the composer menu.

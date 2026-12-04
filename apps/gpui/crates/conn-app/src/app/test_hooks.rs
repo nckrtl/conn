@@ -198,6 +198,12 @@ impl ConnApp {
         );
     }
 
+    /// Test helper: how many message sends still wait for the server's answer.
+    #[must_use]
+    pub(crate) fn sends_in_flight_for_test(&self) -> usize {
+        self.sends.in_flight_for_test()
+    }
+
     /// Test helper: whether an annotation prompt still waits for the server's answer.
     #[must_use]
     pub(crate) fn annotation_sends_pending_for_test(&self) -> bool {

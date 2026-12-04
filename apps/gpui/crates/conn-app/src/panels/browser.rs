@@ -349,6 +349,8 @@ pub(crate) struct BrowserPanel {
     /// Fields the Vault fill path put into the page, in order.
     #[cfg(test)]
     filled: RefCell<Vec<VaultLoginField>>,
+    #[cfg(test)]
+    sent_pointer: Vec<(&'static str, i32, i32)>,
 }
 
 impl EventEmitter<AnnotationAction> for BrowserPanel {}
@@ -422,8 +424,11 @@ impl BrowserPanel {
         let view = Rc::new(RefCell::new(None));
         let last_bounds = Rc::new(Cell::new(None));
         #[cfg(feature = "panel-laravel-toolbar")]
-        let laravel_toolbar =
-            cx.new(|cx| LaravelToolbar::new(tokens.clone(), view.clone(), last_bounds.clone(), cx));
+        let laravel_toolbar = cx.new(|cx| {
+            let clip = card_clip.clone();
+            LaravelToolbar::new(tokens.clone(), view.clone(), last_bounds.clone(), cx)
+                .with_frame_corners(move |bounds| clip.frame_corners(bounds))
+        });
 
         // The history is shared by every panel and window: a page another panel records, titles
         // or removes shows here as soon as it changes, with no polling. A panel that does not show
@@ -515,6 +520,8 @@ impl BrowserPanel {
             overlay_injections: Cell::new(0),
             #[cfg(test)]
             filled: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
         }
         .with_reported_title()
     }
@@ -2671,6 +2678,16 @@ impl BrowserPanel {
         }
     }
 
+    #[cfg(all(test, target_os = "macos", feature = "panel-laravel-toolbar"))]
+    pub(crate) fn set_frame_for_test(
+        &mut self,
+        frame: Arc<RenderImage>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.rendered_frame = Some((1, frame));
+        cx.notify();
+    }
+
     /// The newest frame for a capture: one CEF painted since the last draw, else the frame drawn.
     fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
         let drawn = self.rendered_frame.as_ref();
@@ -2684,13 +2701,35 @@ impl BrowserPanel {
         })
     }
 
+    /// The page point under `position`. A captured drag or release past the page's top or left
+    /// edge keeps its negative offset, so drag controls and selection autoscroll follow it.
     fn local_coords(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
         let bounds = self.last_bounds.get()?;
         let x = (f32::from(position.x) - bounds.x).round() as i32;
         let y = (f32::from(position.y) - bounds.y).round() as i32;
-        Some((x.max(0), y.max(0)))
+        Some((x, y))
     }
 
+    /// Records a pointer event as the page receives it, view or not.
+    fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
+        #[cfg(test)]
+        self.sent_pointer.push((_kind, _x, _y));
+    }
+
+    /// The pointer events sent to the page, in page coordinates.
+    #[cfg(test)]
+    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+        &self.sent_pointer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+        let bounds = self.last_bounds.get()?;
+        Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
+    }
+}
+
+impl crate::web_pointer::WebPointer for BrowserPanel {
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -2710,6 +2749,7 @@ impl BrowserPanel {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("down", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.set_focus(true);
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
@@ -2730,6 +2770,7 @@ impl BrowserPanel {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("up", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
             view.send_mouse_up(
@@ -2742,16 +2783,17 @@ impl BrowserPanel {
         }
     }
 
-    fn handle_mouse_move(&mut self, event: &MouseMoveEvent) {
+    fn handle_mouse_move(&mut self, event: &MouseMoveEvent, leave: bool) {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
+        self.note_sent("move", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.send_mouse_move(
                 x,
                 y,
                 map_modifiers(event.modifiers, event.pressed_button, false),
-                false,
+                leave,
             );
         }
     }
@@ -2772,7 +2814,9 @@ impl BrowserPanel {
             }
         }
     }
+}
 
+impl BrowserPanel {
     /// Escape cancels the open menu; Up and Down move through it; Enter runs the highlighted row.
     fn handle_context_menu_key(&mut self, key: &str, cx: &mut Context<'_, Self>) {
         match key {
@@ -3654,6 +3698,7 @@ impl Render for BrowserPanel {
             let applied_frame_rate = self.applied_frame_rate.clone();
 
             let card_clip = self.card_clip.clone();
+            let pointer_target = cx.entity().downgrade();
             let page_canvas = canvas(
                 move |bounds, window, cx| {
                     let scale = window.scale_factor().max(1.0);
@@ -3715,18 +3760,21 @@ impl Render for BrowserPanel {
                     } else {
                         annotator_surfaces::remove(&annotator_id);
                     }
-                    bounds
+                    window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal)
                 },
-                move |bounds, _, window, _cx| {
+                move |bounds, hitbox, window, cx| {
+                    let corners = card_clip.frame_corners(bounds);
+                    crate::web_pointer::listen(
+                        pointer_target,
+                        hitbox,
+                        corners,
+                        cursor_style,
+                        window,
+                        cx,
+                    );
                     if let Some(image) = current_image.as_ref() {
-                        let _ = window.paint_image(
-                            bounds,
-                            bounds,
-                            card_clip.frame_corners(bounds),
-                            image.clone(),
-                            0,
-                            false,
-                        );
+                        let _ =
+                            window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
                     }
                 },
             )
@@ -3745,49 +3793,6 @@ impl Render for BrowserPanel {
                 .w_full()
                 .overflow_hidden()
                 .track_focus(&self.focus_handle)
-                .cursor(cursor_style)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.handle_mouse_down(event, window, cx);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Right,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Middle,
-                    cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                        this.handle_mouse_up(event);
-                    }),
-                )
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
-                    this.handle_mouse_move(event);
-                }))
-                .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, _cx| {
-                    this.handle_scroll(event);
-                }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     this.handle_key_down(event, window, cx);
                 }))

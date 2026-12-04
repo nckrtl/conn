@@ -34,9 +34,9 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ClickEvent, Context, Entity, EventEmitter, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Subscription,
-    Task, Window, canvas, deferred, div, px, relative,
+    Bounds, ClickEvent, Context, Corners, Entity, EventEmitter, FontWeight, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    Styled, Subscription, Task, Window, canvas, deferred, div, px, relative,
 };
 
 use self::parts::TEXT_PX;
@@ -130,6 +130,7 @@ pub struct LaravelToolbar {
     /// The page area above the bar: the flyout may use its height.
     page_bounds: Rc<Cell<Option<WebRect>>>,
     bar_width: Rc<Cell<f32>>,
+    frame_corners: Rc<dyn Fn(Bounds<Pixels>) -> Corners<Pixels>>,
     pinned: Option<PanelId>,
     hovered: Option<PanelId>,
     hover_task: Option<Task<()>>,
@@ -182,6 +183,7 @@ impl LaravelToolbar {
             view,
             page_bounds,
             bar_width: Rc::new(Cell::new(0.0)),
+            frame_corners: Rc::new(|_| Corners::default()),
             pinned: None,
             hovered: None,
             hover_task: None,
@@ -203,6 +205,15 @@ impl LaravelToolbar {
             orbit,
             _subscriptions: Vec::new(),
         }
+    }
+
+    /// Round the footer where it meets the enclosing browser card.
+    pub fn with_frame_corners(
+        mut self,
+        corners: impl Fn(Bounds<Pixels>) -> Corners<Pixels> + 'static,
+    ) -> Self {
+        self.frame_corners = Rc::new(corners);
+        self
     }
 
     /// Shows another tab of the store (the API panel keeps one per project).
@@ -609,7 +620,6 @@ impl LaravelToolbar {
             .py(px(7.5))
             .border_t_1()
             .border_color(to_hsla(tokens.shell_divider))
-            .bg(to_hsla(tokens.shell_card))
             .child(left);
 
         if let Some(data) = selected {
@@ -1029,6 +1039,21 @@ impl LaravelToolbar {
 impl Render for LaravelToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_available();
+        let corners = self.frame_corners.clone();
+        let fill = to_hsla(self.tokens.shell_card);
+        let background = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let bottom = corners(bounds);
+                window.paint_quad(gpui_kit::fill(bounds, fill).corner_radii(Corners {
+                    bottom_left: bottom.bottom_left,
+                    bottom_right: bottom.bottom_right,
+                    ..Default::default()
+                }));
+            },
+        )
+        .absolute()
+        .inset_0();
         let bar = self.render_bar(cx);
         let sheet = if self.is_visible() {
             self.active().map(|id| self.render_sheet(id, window, cx))
@@ -1041,6 +1066,7 @@ impl Render for LaravelToolbar {
             .flex_shrink_0()
             .w_full()
             .h(px(BAR_HEIGHT_PX))
+            .child(background)
             .child(bar)
             .children(sheet)
             .children(drag)

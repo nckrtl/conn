@@ -26,9 +26,9 @@ use conn_web::{BrowserView, Rect as WebRect, WebRuntime, WebRuntimeState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Corners, CursorStyle, EventEmitter, FocusHandle, IntoElement, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Task, TouchPhase,
-    Window, canvas, div, px,
+    KeyUpEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Task, TouchPhase, Window, canvas,
+    div, px,
 };
 use serde_json::Value;
 
@@ -100,6 +100,12 @@ pub(crate) struct IsolatedSurface {
     /// Serves the host page; dropping it stops the server.
     _page_server: Option<LocalPage>,
     focus_handle: FocusHandle,
+    #[cfg(test)]
+    last_release: Option<Point<Pixels>>,
+    #[cfg(test)]
+    last_move: Option<(Point<Pixels>, bool)>,
+    #[cfg(test)]
+    sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<BrowserView>>>,
     /// Optional Annotator surface identity `(id, label)` published while this surface is visible.
     annotator_surface: Option<(String, String)>,
@@ -220,6 +226,12 @@ impl IsolatedSurface {
             page_url,
             _page_server: page_server,
             focus_handle: cx.focus_handle(),
+            #[cfg(test)]
+            last_release: None,
+            #[cfg(test)]
+            last_move: None,
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
@@ -278,6 +290,12 @@ impl IsolatedSurface {
             page_url,
             _page_server: None,
             focus_handle: cx.focus_handle(),
+            #[cfg(test)]
+            last_release: None,
+            #[cfg(test)]
+            last_move: None,
+            #[cfg(test)]
+            sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
@@ -666,13 +684,35 @@ impl IsolatedSurface {
         }
     }
 
+    /// The page point under `position`. A captured drag or release past the page's top or left
+    /// edge keeps its negative offset, so drag controls and selection autoscroll follow it.
     fn local_coords(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
         let bounds = self.last_bounds.get()?;
         let x = (f32::from(position.x) - bounds.x).round() as i32;
         let y = (f32::from(position.y) - bounds.y).round() as i32;
-        Some((x.max(0), y.max(0)))
+        Some((x, y))
     }
 
+    /// Records a pointer event as the page receives it, view or not.
+    fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
+        #[cfg(test)]
+        self.sent_pointer.push((_kind, _x, _y));
+    }
+
+    /// The pointer events sent to the page, in page coordinates.
+    #[cfg(test)]
+    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+        &self.sent_pointer
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+        let bounds = self.last_bounds.get()?;
+        Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
+    }
+}
+
+impl crate::web_pointer::WebPointer for IsolatedSurface {
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -686,6 +726,7 @@ impl IsolatedSurface {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("down", x, y);
         if let Some(view) = self.view.borrow().as_ref() {
             view.set_focus(true);
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
@@ -707,6 +748,11 @@ impl IsolatedSurface {
         let Some(button) = map_mouse_button(event.button) else {
             return;
         };
+        self.note_sent("up", x, y);
+        #[cfg(test)]
+        {
+            self.last_release = Some(event.position);
+        }
         if let Some(view) = self.view.borrow().as_ref() {
             let click_count = i32::try_from(event.click_count).unwrap_or(1).max(1);
             view.send_mouse_up(
@@ -719,16 +765,21 @@ impl IsolatedSurface {
         }
     }
 
-    fn handle_mouse_move(&mut self, event: &MouseMoveEvent) {
+    fn handle_mouse_move(&mut self, event: &MouseMoveEvent, leave: bool) {
         let Some((x, y)) = self.local_coords(event.position) else {
             return;
         };
+        self.note_sent("move", x, y);
+        #[cfg(test)]
+        {
+            self.last_move = Some((event.position, leave));
+        }
         if let Some(view) = self.view.borrow().as_ref() {
             view.send_mouse_move(
                 x,
                 y,
                 map_modifiers(event.modifiers, event.pressed_button, false),
-                false,
+                leave,
             );
         }
     }
@@ -772,7 +823,9 @@ impl IsolatedSurface {
             }
         }
     }
+}
 
+impl IsolatedSurface {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -853,6 +906,7 @@ impl Render for IsolatedSurface {
         let applied_hidden = self.applied_hidden.clone();
         let panel_clip = self.panel_clip.clone();
 
+        let pointer_target = cx.entity().downgrade();
         let page_canvas = canvas(
             move |bounds, window, cx| {
                 let scale = window.scale_factor().max(1.0);
@@ -907,21 +961,23 @@ impl Render for IsolatedSurface {
                         annotator_surfaces::remove(surface_id);
                     }
                 }
-                bounds
+                window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal)
             },
-            move |bounds, _, window, _cx| {
+            move |bounds, hitbox, window, cx| {
+                let corners = panel_clip.as_ref().map_or_else(
+                    || Corners::all(px(crate::chat::card_face::CARD_BODY_RADIUS_PX)),
+                    |clip| clip.frame_corners(bounds),
+                );
+                crate::web_pointer::listen(
+                    pointer_target,
+                    hitbox,
+                    corners,
+                    cursor_style,
+                    window,
+                    cx,
+                );
                 if let Some(image) = current_image.as_ref() {
-                    let _ = window.paint_image(
-                        bounds,
-                        bounds,
-                        panel_clip.as_ref().map_or_else(
-                            || Corners::all(px(crate::chat::card_face::CARD_BODY_RADIUS_PX)),
-                            |clip| clip.frame_corners(bounds),
-                        ),
-                        image.clone(),
-                        0,
-                        false,
-                    );
+                    let _ = window.paint_image(bounds, bounds, corners, image.clone(), 0, false);
                 }
             },
         )
@@ -938,49 +994,6 @@ impl Render for IsolatedSurface {
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
-            .cursor(cursor_style)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.handle_mouse_down(event, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.handle_mouse_down(event, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.handle_mouse_down(event, window, cx);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                    this.handle_mouse_up(event);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                    this.handle_mouse_up(event);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|this, event: &MouseUpEvent, _window, _cx| {
-                    this.handle_mouse_up(event);
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
-                this.handle_mouse_move(event);
-            }))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, _cx| {
-                this.handle_scroll(event);
-            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
@@ -1004,5 +1017,70 @@ impl Render for IsolatedSurface {
             );
         }
         container
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::panels::shots;
+    use crate::shell::{CardClip, CardJoin};
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{Bounds, MouseButton, point};
+
+    #[test]
+    fn clipped_corner_rejects_input_and_focus_but_finishes_an_inside_drag() {
+        let mut ctx = shots::context();
+        let tokens = shots::tokens_for("dark-ocean");
+        let (window, surface) =
+            shots::open(&mut ctx, &tokens.clone(), (480.0, 320.0), move |w, cx| {
+                let clip = CardClip::default();
+                clip.set(
+                    Bounds::new(Point::default(), w.viewport_size()),
+                    CardJoin::default().corners(&Default::default()),
+                );
+                IsolatedSurface::new_url(String::new(), "test.page", "Page", clip, tokens, w, cx)
+            });
+        let inputs = Rc::new(Cell::new(0));
+        let _subscription = ctx.update(|cx| {
+            let inputs = inputs.clone();
+            cx.subscribe(&surface, move |_, event: &SurfaceEvent, _| {
+                if matches!(event, SurfaceEvent::UserInput) {
+                    inputs.set(inputs.get() + 1);
+                }
+            })
+        });
+        let outside = point(px(8.0), px(2.0));
+        let inside = point(px(8.0), px(7.0));
+        let button = MouseButton::Left;
+        ctx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.pointer_move(outside, None, cx);
+            assert_eq!(surface.read(cx).last_move, None);
+            w.pointer_down(outside, button, cx);
+            w.pointer_up(outside, button, cx);
+            assert!(
+                !surface.read(cx).focus_handle.is_focused(w),
+                "shell click took web focus"
+            );
+            assert_eq!(
+                surface.read(cx).last_release,
+                None,
+                "shell click reached the page"
+            );
+        })
+        .unwrap();
+        assert_eq!(inputs.get(), 0);
+        ctx.update_window(window, |_, w, cx| {
+            w.pointer_down(inside, button, cx);
+            assert!(surface.read(cx).focus_handle.is_focused(w));
+            w.pointer_move(outside, Some(button), cx);
+            assert_eq!(surface.read(cx).last_move, Some((outside, false)));
+            w.pointer_up(outside, button, cx);
+            assert_eq!(surface.read(cx).last_release, Some(outside));
+            assert_eq!(surface.read(cx).last_move, Some((outside, true)));
+        })
+        .unwrap();
+        assert_eq!(inputs.get(), 1);
     }
 }

@@ -84,7 +84,7 @@ pub(crate) struct HeldSession {
     pub(crate) expires_at_ms: u64,
 }
 
-/// A Gateway transport: `(method, path below /api/v1/conn)` to `(status, body)`, or `Err` when
+/// A Gateway transport: `(method, absolute API path)` to `(status, body)`, or `Err` when
 /// the Gateway could not be reached.
 pub type Transport = Arc<
     dyn Fn(&'static str, String) -> conn_engine::BoxFuture<'static, Result<(u16, String), String>>
@@ -96,7 +96,7 @@ pub type Transport = Arc<
 pub fn http_transport(gateway_url: &str) -> Transport {
     let base = gateway_url.trim_end_matches('/').to_owned();
     Arc::new(move |method, path| {
-        let url = format!("{base}/api/v1/conn{path}");
+        let url = format!("{base}{path}");
         Box::pin(async move {
             let method = Method::from_bytes(method.as_bytes())
                 .map_err(|e| format!("Invalid HTTP method: {e}"))?;
@@ -131,7 +131,7 @@ fn held_transport(gateway_url: &str, client: Option<Client>) -> Result<Transport
     }
     let base = gateway_url.trim_end_matches('/').to_owned();
     Ok(Arc::new(move |method, path| {
-        let url = format!("{base}/api/v1/conn{path}");
+        let url = format!("{base}{path}");
         let client = client.clone();
         Box::pin(async move {
             let method = Method::from_bytes(method.as_bytes())
@@ -180,7 +180,7 @@ pub async fn send_json(
     Ok((response.status, response.text()))
 }
 
-/// The Gateway's `/api/v1/conn` client, as far as links need it (`createOrbitGatewayClient`).
+/// The Gateway client, as far as links need it (`createOrbitGatewayClient`).
 pub(crate) struct Gateway {
     transport: Transport,
 }
@@ -225,7 +225,9 @@ impl Gateway {
     /// Every environment this Node may reach. A row this version cannot read is left out, so
     /// one odd row hides only itself.
     pub(crate) async fn environments(&self) -> Result<Vec<OrbitEnvironment>, GatewayError> {
-        let data = self.call("GET", "/environments".to_owned()).await?;
+        let data = self
+            .call("GET", "/api/v1/conn/environments".to_owned())
+            .await?;
         let Some(rows) = data.as_array() else {
             return Err(gateway_error("gateway.response_invalid"));
         };
@@ -253,7 +255,7 @@ impl Gateway {
         environment_id: &str,
     ) -> Result<HeldSession, GatewayError> {
         let path = format!(
-            "/environments/{}/session",
+            "/api/v1/conn/environments/{}/session",
             conn_support::ids::encode_component(environment_id)
         );
         let mut data = self.call("GET", path.clone()).await?;
@@ -294,7 +296,7 @@ impl Gateway {
     /// the environment it pairs with.
     async fn pair(&self, environment_id: &str) -> Result<(String, String), GatewayError> {
         let path = format!(
-            "/environments/{}/pairings",
+            "/api/v1/conn/environments/{}/pairings",
             conn_support::ids::encode_component(environment_id)
         );
         let mut data = self.call("POST", path.clone()).await?;
@@ -352,7 +354,7 @@ impl Gateway {
                 });
             let wait = asked.clamp(MIN_POLL, MAX_POLL).min(deadline - now);
             tokio::time::sleep(wait).await;
-            operation = self.call("GET", format!("/operations/{id}")).await?;
+            operation = self.call("GET", format!("/api/v1/operations/{id}")).await?;
         }
     }
 }
@@ -789,6 +791,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn pairing_and_held_session_poll_the_core_operation_after_acceptance() {
+        use laravel::http::client::{fake, response, sequence};
+
+        const BASE: &str = "https://gateway.orbit";
+        const PAIRINGS: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/pairings";
+        const SESSION: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/session";
+        const OPERATION: &str = "https://gateway.orbit/api/v1/operations/7";
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .create();
+        app.scope(async || {
+            let accepted = || {
+                response()
+                    .status(202)
+                    .json(json!({"data": {"id": 7, "status": "queued"}}))
+            };
+            let expires_at = "2026-12-10T00:00:00Z";
+            let http = fake()
+                .with(PAIRINGS, accepted())
+                .with(
+                    &format!("{PAIRINGS}/9"),
+                    json!({"data": {
+                        "pairing_url": "https://box.orbit/pair#token=test",
+                        "pairing": {"environment_id": "env-1", "expires_at": expires_at}
+                    }}),
+                )
+                .with(
+                    SESSION,
+                    sequence().push(accepted()).push(json!({"data": {
+                        "environment_id": "env-1", "url": "https://box.orbit",
+                        "access_token": "test", "expires_at": expires_at
+                    }})),
+                )
+                .with(
+                    OPERATION,
+                    json!({"data": {
+                        "id": 7, "status": "succeeded", "result": {"pairing_id": 9}
+                    }}),
+                )
+                .prevent_stray_requests();
+
+            Gateway::new(http_transport(BASE))
+                .pair("env-1")
+                .await
+                .unwrap();
+            Gateway::new(held_transport(BASE, None).unwrap())
+                .held_session("env-1")
+                .await
+                .unwrap();
+            let requests = http.sent();
+            let routes: Vec<_> = requests
+                .iter()
+                .map(|r| (r.method().as_str(), r.url()))
+                .collect();
+            assert_eq!(
+                routes,
+                [
+                    ("POST", PAIRINGS),
+                    ("GET", OPERATION),
+                    ("GET", &format!("{PAIRINGS}/9")),
+                    ("GET", SESSION),
+                    ("GET", OPERATION),
+                    ("GET", SESSION),
+                ]
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn http_transport_talks_json_through_laravel_http_client() {
         let app = laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
@@ -802,7 +874,7 @@ mod tests {
                     )
                     .prevent_stray_requests();
                 let transport = http_transport("https://gateway.orbit/");
-                let answer = transport("GET", "/environments".to_owned())
+                let answer = transport("GET", "/api/v1/conn/environments".to_owned())
                     .await
                     .expect("faked transport call");
                 http.assert_sent(|request| {

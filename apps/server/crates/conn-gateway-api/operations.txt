@@ -2,24 +2,18 @@
 # The generator writes types and ops only for these, so a change to a route Conn does not use
 # never breaks Conn's build. One id per line; `#` starts a comment.
 #
-# Every operation under /api/v1/conn/:
+# Under /api/v1/conn/, except the durable launches, the T3 restart routes and the Operation
+# read and cancel (core serves those below /api/v1; Conn never adopted the launches or restarts):
 conn-environment-cleanup
 conn-environment-list
 conn-environment-register
 conn-environment-renew
-conn-environment-restart
 conn-environment-session
 conn-environment-unregister
-conn-instance-complete
 conn-instance-create
 conn-instance-destroy
 conn-instance-name-check
 conn-instance-work
-conn-launch-cancel
-conn-launch-create
-conn-launch-list
-conn-launch-retry
-conn-launch-show
 conn-managed-ack
 conn-managed-authority
 conn-managed-broadcasting-auth
@@ -28,9 +22,6 @@ conn-managed-realtime
 conn-managed-token-create
 conn-me
 conn-me-profile
-conn-node-environments-restart
-conn-operation-cancel
-conn-operation-show
 conn-pairing-create
 conn-pairing-list
 conn-pairing-revoke
@@ -53,7 +44,9 @@ conn-thread-list
 conn-thread-record
 
 # Outside /api/v1/conn/:
+instance-complete # /api/v1/instances/{instance}/complete
 instance-wake    # /api/v1/instances/{instance}/wake
+operation-cancel # /api/v1/operations/{operation}/cancel
 operation-show   # /api/v1/operations/{operation}
 project-list     # /api/v1/projects
 realtime-auth    # /api/v1/broadcasting/auth

@@ -517,18 +517,13 @@ impl OrbitThreadStartClient {
         decode_operation(&data, &path)
     }
 
-    /// Reads an Operation (`GET /api/v1/conn/operations/{id}`, falling back to
-    /// `GET /api/v1/operations/{id}` on 404 for Gateways predating Conn finalize reads).
+    /// Reads an Operation (`GET /api/v1/operations/{id}`). The reply is the core summary: it
+    /// carries `steps` and only short `input` fields, and this client reads neither. A caller
+    /// the Gateway refuses gets `403`.
     pub async fn operation(&self, operation_id: i64) -> ProfileResult<OrbitOperation> {
         let path = format!("/operations/{operation_id}");
-        match self.call_data(GatewayRequest::get(&path)).await {
-            Ok(data) => decode_operation(&data, &path),
-            Err(ProfileError::Gateway { status: 404, .. }) => {
-                let data = self.call_data(GatewayRequest::get(&path).at_root()).await?;
-                decode_operation(&data, &path)
-            }
-            Err(err) => Err(err),
-        }
+        let data = self.call_data(GatewayRequest::get(&path).at_root()).await?;
+        decode_operation(&data, &path)
     }
 
     /// Provisions a clone Instance for `project_id` — finalizing a pre-warmed `reservation_id`
@@ -1053,11 +1048,9 @@ fn decode_operation(value: &Value, path: &str) -> ProfileResult<OrbitOperation> 
             .and_then(|e| optional_text(e.get("code")))
     });
     let error_message = obj.get("error").and_then(|e| {
-        e.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| e.as_object().and_then(|m| optional_text(m.get("message"))))
+        optional_text(e.get("detail"))
+            .or_else(|| optional_text(e.get("message")))
+            .or_else(|| optional_text(Some(e)))
     });
     let result = obj.get("result").and_then(Value::as_object);
     let result_environment_id = result
@@ -1272,7 +1265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepares_instance_via_reservation_finalize_with_inline_pairing_and_root_op_fallback() {
+    async fn prepares_instance_via_reservation_finalize_with_inline_pairing_and_root_op_read() {
         let transport = MockGateway::new(|req| match (req.method, req.root, req.path.as_str()) {
             (GatewayMethod::Get, false, "/reservations/res-1") => Ok(GatewayResponse {
                 status: 200,
@@ -1306,11 +1299,6 @@ mod tests {
                     }
                 })
                 .to_string(),
-            }),
-            (GatewayMethod::Get, false, "/operations/7001") => Ok(GatewayResponse {
-                status: 404,
-                body: json!({ "error": { "code": "http.404", "message": "not on conn" } })
-                    .to_string(),
             }),
             (GatewayMethod::Get, true, "/operations/7001") => Ok(GatewayResponse {
                 status: 200,
@@ -1459,5 +1447,102 @@ mod tests {
         );
         assert_eq!(prepared.environment_id, "env-clone-901");
         assert_eq!(prepared.pairing, None);
+    }
+
+    #[tokio::test]
+    async fn failed_core_operation_preserves_the_failure_detail() {
+        for (error, expected) in [
+            (
+                json!({"detail": "Clone quota exceeded", "message": "Clone failed"}),
+                "Clone quota exceeded",
+            ),
+            (json!({"message": "Clone failed"}), "Clone failed"),
+        ] {
+            let client = OrbitThreadStartClient::new(MockGateway::new(move |req| {
+                assert_eq!(
+                    (req.method, req.root, req.path.as_str()),
+                    (GatewayMethod::Get, true, "/operations/7")
+                );
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data": {
+                        "id": 7, "kind": "instance.create", "status": "failed", "target_id": 9,
+                        "error_code": "instance.create_failed", "error": error
+                    }})
+                    .to_string(),
+                })
+            }));
+            let op = client.operation(7).await.unwrap();
+            let failure = client
+                .poll_operation(op, CREATE_TIMEOUT, FINALIZE_FAST_POLL_MS)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failure, ProfileError::Gateway { code, message, .. }
+                if code == "instance.create_failed" && message == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_an_operation_from_the_core_route_and_maps_a_refused_caller_to_403() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = Arc::clone(&seen);
+        let transport = MockGateway::new(move |req| {
+            seen_ref
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((req.root, req.path.clone()));
+            match req.path.as_str() {
+                "/operations/7001" => Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({
+                        "data": {
+                            "id": 7001,
+                            "kind": "instance.finalize",
+                            "status": "running",
+                            "target_id": 900,
+                            "input": { "name": "fix-bug" },
+                            "steps": [],
+                            "poll_after_seconds": 2
+                        },
+                        "meta": { "request_id": "r-1" }
+                    })
+                    .to_string(),
+                }),
+                _ => Ok(GatewayResponse {
+                    status: 403,
+                    body: json!({
+                        "status": 403,
+                        "error": {
+                            "code": "node_access.required",
+                            "message": "No node access.",
+                            "details": []
+                        }
+                    })
+                    .to_string(),
+                }),
+            }
+        });
+        let client = OrbitThreadStartClient::new(transport);
+
+        let op = client.operation(7001).await.expect("core summary decodes");
+        assert_eq!(op.status, OrbitOperationStatus::Running, "status");
+        assert_eq!(op.poll_after_seconds, Some(2), "poll hint");
+
+        let refused = client.operation(7002).await.expect_err("403 is an error");
+        assert_eq!(
+            refused.reason(),
+            crate::OrbitErrorReason::AccessRequired,
+            "a refused caller is a 403, not a 404"
+        );
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                (true, "/operations/7001".to_owned()),
+                (true, "/operations/7002".to_owned()),
+            ],
+            "only the core route is read, with no Conn fallback"
+        );
     }
 }

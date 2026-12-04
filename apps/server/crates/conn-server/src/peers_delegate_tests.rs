@@ -269,7 +269,7 @@ fn refusal(reply: &Value) -> (String, String) {
 fn gateway(environment: String, url: String, token: String) -> OrbitAccess {
     let transport: Transport = Arc::new(move |_method, path| {
         let expected = format!(
-            "/environments/{}/session",
+            "/api/v1/conn/environments/{}/session",
             conn_support::ids::encode_component(&environment)
         );
         let answer = (path == expected).then(|| {

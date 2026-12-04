@@ -58,3 +58,12 @@ fix the compile errors in the callers.
 The Gateway document of release 2214 closed the gaps listed in #227: it types every schema the
 listed operations use (no `TODO(6200)` remains), lists `required` fields, documents `security`,
 and allows `[]` for an empty `Error.details`.
+
+## Core routes replace Conn copies
+
+Conn reads and cancels Operations and completes Instances through the core routes
+(`operation-show`, `operation-cancel`, `instance-complete`, all below `/api/v1`), not through
+`/api/v1/conn/operations/*` or `/api/v1/conn/instances/{id}/complete`. A caller the Gateway
+refuses gets `403`, where the Conn copies answered `404`. The core Operation reply is a summary:
+`input` holds only short fields, and `steps` is present. `operations.txt` lists no durable launch
+(`/api/v1/conn/launches*`) and no T3 restart route; Conn never used them.

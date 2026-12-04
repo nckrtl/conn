@@ -10,19 +10,12 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-list",
     "conn-environment-register",
     "conn-environment-renew",
-    "conn-environment-restart",
     "conn-environment-session",
     "conn-environment-unregister",
-    "conn-instance-complete",
     "conn-instance-create",
     "conn-instance-destroy",
     "conn-instance-name-check",
     "conn-instance-work",
-    "conn-launch-cancel",
-    "conn-launch-create",
-    "conn-launch-list",
-    "conn-launch-retry",
-    "conn-launch-show",
     "conn-managed-ack",
     "conn-managed-authority",
     "conn-managed-broadcasting-auth",
@@ -31,9 +24,6 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-managed-token-create",
     "conn-me",
     "conn-me-profile",
-    "conn-node-environments-restart",
-    "conn-operation-cancel",
-    "conn-operation-show",
     "conn-pairing-create",
     "conn-pairing-list",
     "conn-pairing-revoke",
@@ -54,7 +44,9 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-task-show",
     "conn-thread-list",
     "conn-thread-record",
+    "instance-complete",
     "instance-wake",
+    "operation-cancel",
     "operation-show",
     "project-list",
     "realtime-auth",
@@ -235,47 +227,6 @@ impl crate::GatewayOperation for ConnEnvironmentRenew {
         }
     }
 }
-///`POST /api/v1/conn/instances/{instance}/t3-restart`: Restart an idle container T3 server so that it shows its machine name
-#[derive(Debug, Clone)]
-pub struct ConnEnvironmentRestart {
-    /// Numeric Instance ID.
-    pub instance: i64,
-}
-impl crate::GatewayOperation for ConnEnvironmentRestart {
-    const ID: &'static str = "conn-environment-restart";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/instances/{instance}/t3-restart";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnEnvironmentRestartResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/instances/{}/t3-restart", crate ::encode_component(& self
-            .instance.to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
 ///`GET /api/v1/conn/environments/{environment}/session`: Read the calling Node's held session on a container T3 server
 #[derive(Debug, Clone)]
 pub struct ConnEnvironmentSession {
@@ -368,51 +319,6 @@ impl crate::GatewayOperation for ConnEnvironmentUnregister {
     ) -> Result<Self::Success, crate::DecodeError> {
         match status {
             200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/instances/{instance_id}/complete`: conn:instance:complete
-#[derive(Debug, Clone)]
-pub struct ConnInstanceComplete {
-    pub instance_id: String,
-    /// A permanent key scoped to this operation kind, binding caller and command as well as target and input. The same request returns the existing operation with HTTP 202; a changed identity returns operation.idempotency_conflict (409).
-    pub idempotency_key: String,
-}
-impl crate::GatewayOperation for ConnInstanceComplete {
-    const ID: &'static str = "conn-instance-complete";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/instances/{instance_id}/complete";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422, 503];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnInstanceCompleteResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/instances/{}/complete", crate ::encode_component(& self
-            .instance_id)
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        [Some(("Idempotency-Key", self.idempotency_key.clone()))]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            202 => crate::decode_json(status, body),
             _ => Err(crate::DecodeError::UnexpectedStatus(status)),
         }
     }
@@ -571,207 +477,6 @@ impl crate::GatewayOperation for ConnInstanceWork {
         format!(
             "/api/v1/conn/instances/{}/work", crate ::encode_component(& self
             .instance_id)
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/launches/{operation_id}/cancel`: Cancel a Conn launch before handoff
-#[derive(Debug, Clone)]
-pub struct ConnLaunchCancel {
-    /// Numeric Conn launch Operation ID.
-    pub operation_id: i64,
-}
-impl crate::GatewayOperation for ConnLaunchCancel {
-    const ID: &'static str = "conn-launch-cancel";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/launches/{operation_id}/cancel";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnLaunchCancelResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/launches/{}/cancel", crate ::encode_component(& self
-            .operation_id.to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            202 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/launches`: Admit a durable Conn launch
-#[derive(Debug, Clone)]
-pub struct ConnLaunchCreate {
-    /// Stable launch UUID scoped to the initiating Node.
-    pub idempotency_key: String,
-    pub body: crate::types::ConnLaunchCreateRequest,
-}
-impl crate::GatewayOperation for ConnLaunchCreate {
-    const ID: &'static str = "conn-launch-create";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/launches";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422, 503];
-    type Body = crate::types::ConnLaunchCreateRequest;
-    type Success = crate::types::ConnLaunchCreateResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        "/api/v1/conn/launches".to_owned()
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        [Some(("Idempotency-Key", self.idempotency_key.clone()))]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        Some(&self.body)
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            202 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/launches`: List visible Conn launches
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ConnLaunchList;
-impl crate::GatewayOperation for ConnLaunchList {
-    const ID: &'static str = "conn-launch-list";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/launches";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnLaunchListResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        "/api/v1/conn/launches".to_owned()
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/launches/{operation_id}/retry`: Retry launch recovery or application completion
-#[derive(Debug, Clone)]
-pub struct ConnLaunchRetry {
-    /// Numeric Conn launch Operation ID.
-    pub operation_id: i64,
-    pub body: crate::types::ConnLaunchRetryRequest,
-}
-impl crate::GatewayOperation for ConnLaunchRetry {
-    const ID: &'static str = "conn-launch-retry";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/launches/{operation_id}/retry";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422];
-    type Body = crate::types::ConnLaunchRetryRequest;
-    type Success = crate::types::ConnLaunchRetryResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/launches/{}/retry", crate ::encode_component(& self
-            .operation_id.to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        Some(&self.body)
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            202 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/launches/{operation_id}`: Read a Conn launch
-#[derive(Debug, Clone)]
-pub struct ConnLaunchShow {
-    /// Numeric Conn launch Operation ID.
-    pub operation_id: i64,
-}
-impl crate::GatewayOperation for ConnLaunchShow {
-    const ID: &'static str = "conn-launch-show";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/launches/{operation_id}";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnLaunchShowResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/launches/{}", crate ::encode_component(& self.operation_id
-            .to_string())
         )
     }
     fn query(&self) -> Vec<(&'static str, String)> {
@@ -1080,133 +785,6 @@ impl crate::GatewayOperation for ConnMeProfile {
     }
     fn body(&self) -> Option<&Self::Body> {
         Some(&self.body)
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/nodes/{node}/t3-restart`: Restart each idle container T3 server on a Node that does not show its machine name
-#[derive(Debug, Clone)]
-pub struct ConnNodeEnvironmentsRestart {
-    /// Numeric Node ID.
-    pub node: i64,
-}
-impl crate::GatewayOperation for ConnNodeEnvironmentsRestart {
-    const ID: &'static str = "conn-node-environments-restart";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/nodes/{node}/t3-restart";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnNodeEnvironmentsRestartResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/nodes/{}/t3-restart", crate ::encode_component(& self.node
-            .to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/conn/operations/{operation}/cancel`: Cancel a Conn operation
-#[derive(Debug, Clone)]
-pub struct ConnOperationCancel {
-    /// Numeric operation ID.
-    pub operation: i64,
-}
-impl crate::GatewayOperation for ConnOperationCancel {
-    const ID: &'static str = "conn-operation-cancel";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/operations/{operation}/cancel";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnOperationCancelResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/operations/{}/cancel", crate ::encode_component(& self
-            .operation.to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/operations/{operation}`: Show a Conn operation
-#[derive(Debug, Clone)]
-pub struct ConnOperationShow {
-    /// Numeric operation ID.
-    pub operation: i64,
-    pub after_sequence: Option<i64>,
-}
-impl crate::GatewayOperation for ConnOperationShow {
-    const ID: &'static str = "conn-operation-show";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/operations/{operation}";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnOperationShowResponse;
-    type Error = crate::types::Error;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/operations/{}", crate ::encode_component(& self.operation
-            .to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        [self.after_sequence.as_ref().map(|value| ("after_sequence", value.to_string()))]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
     }
     fn decode_success(
         status: u16,
@@ -2053,6 +1631,53 @@ impl crate::GatewayOperation for ConnThreadRecord {
         }
     }
 }
+///`POST /api/v1/instances/{instance}/complete`: instance:complete
+#[derive(Debug, Clone)]
+pub struct InstanceComplete {
+    /// Numeric Instance ID.
+    pub instance: i64,
+    /// A permanent key scoped to this operation kind, target and input. The same request returns the existing operation with HTTP 202; a changed identity returns operation.idempotency_conflict (409).
+    pub idempotency_key: Option<String>,
+    pub body: crate::types::InstanceCompleteRequest,
+}
+impl crate::GatewayOperation for InstanceComplete {
+    const ID: &'static str = "instance-complete";
+    const METHOD: crate::Method = crate::Method::Post;
+    const PATH_TEMPLATE: &'static str = "/api/v1/instances/{instance}/complete";
+    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
+    const SUCCESS_STATUSES: &'static [u16] = &[202];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422, 503];
+    type Body = crate::types::InstanceCompleteRequest;
+    type Success = crate::types::InstanceCompleteResponse;
+    type Error = crate::types::Error;
+    fn path(&self) -> String {
+        format!(
+            "/api/v1/instances/{}/complete", crate ::encode_component(& self.instance
+            .to_string())
+        )
+    }
+    fn query(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        [self.idempotency_key.as_ref().map(|value| ("Idempotency-Key", value.clone()))]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+    fn body(&self) -> Option<&Self::Body> {
+        Some(&self.body)
+    }
+    fn decode_success(
+        status: u16,
+        body: &[u8],
+    ) -> Result<Self::Success, crate::DecodeError> {
+        match status {
+            202 => crate::decode_json(status, body),
+            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
+        }
+    }
+}
 ///`POST /api/v1/instances/{instance}/wake`: Wake a development container
 #[derive(Debug, Clone)]
 pub struct InstanceWake {
@@ -2095,6 +1720,48 @@ impl crate::GatewayOperation for InstanceWake {
     ) -> Result<Self::Success, crate::DecodeError> {
         match status {
             202 => crate::decode_json(status, body),
+            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
+        }
+    }
+}
+///`POST /api/v1/operations/{operation}/cancel`: Cancel an operation
+#[derive(Debug, Clone)]
+pub struct OperationCancel {
+    /// Numeric operation ID.
+    pub operation: i64,
+    pub body: Option<crate::types::OperationCancelRequest>,
+}
+impl crate::GatewayOperation for OperationCancel {
+    const ID: &'static str = "operation-cancel";
+    const METHOD: crate::Method = crate::Method::Post;
+    const PATH_TEMPLATE: &'static str = "/api/v1/operations/{operation}/cancel";
+    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
+    const SUCCESS_STATUSES: &'static [u16] = &[200];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422];
+    type Body = crate::types::OperationCancelRequest;
+    type Success = crate::types::OperationCancelResponse;
+    type Error = crate::types::Error;
+    fn path(&self) -> String {
+        format!(
+            "/api/v1/operations/{}/cancel", crate ::encode_component(& self.operation
+            .to_string())
+        )
+    }
+    fn query(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn body(&self) -> Option<&Self::Body> {
+        self.body.as_ref()
+    }
+    fn decode_success(
+        status: u16,
+        body: &[u8],
+    ) -> Result<Self::Success, crate::DecodeError> {
+        match status {
+            200 => crate::decode_json(status, body),
             _ => Err(crate::DecodeError::UnexpectedStatus(status)),
         }
     }

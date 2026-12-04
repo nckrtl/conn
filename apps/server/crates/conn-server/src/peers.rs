@@ -3426,7 +3426,7 @@ mod tests {
 
     fn session_path() -> String {
         format!(
-            "/environments/{}/session",
+            "/api/v1/conn/environments/{}/session",
             conn_support::ids::encode_component(PEER)
         )
     }
@@ -3554,7 +3554,7 @@ mod tests {
         let own_id = own.clone();
         let listed_url = url.clone();
         let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-            assert_eq!(path, "/environments");
+            assert_eq!(path, "/api/v1/conn/environments");
             let mut asleep = orbit_row("environment:asleep", "Asleep", &dead);
             asleep["power_state"] = json!("stopped");
             asleep["instance_id"] = json!(9);
@@ -3689,7 +3689,7 @@ mod tests {
             let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
             let asked: Asked = Arc::default();
             let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-                if path == "/environments" {
+                if path == "/api/v1/conn/environments" {
                     return if gateway_fails {
                         Err("connection refused".into())
                     } else {
@@ -3721,7 +3721,7 @@ mod tests {
                 probes.load(std::sync::atomic::Ordering::SeqCst) > probes_before,
                 "environment listing must probe the held URL"
             );
-            assert_eq!(*asked.lock().unwrap(), ["/environments"]);
+            assert_eq!(*asked.lock().unwrap(), ["/api/v1/conn/environments"]);
             let stored = peers.read_rows().await.unwrap();
             assert_eq!(stored[0].access, "auto");
             assert!(stored[0].expired(now_ms()));
@@ -3757,7 +3757,7 @@ mod tests {
             let asked: Asked = Arc::default();
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-                if path == "/operations/7" {
+                if path == "/api/v1/operations/7" {
                     return Ok((
                         200,
                         json!({"data": {"id": 7, "status": "succeeded"}}).to_string(),
@@ -3782,7 +3782,7 @@ mod tests {
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             let expected: &[&str] = if operation {
-                &["session", "/operations/7", "session"]
+                &["session", "/api/v1/operations/7", "session"]
             } else {
                 &["session"]
             };
@@ -4273,7 +4273,7 @@ mod tests {
         let url = orbit_peer(accepting(&["held-1"]), sent).await;
         let held_url = url.clone();
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-            if path == "/environments" {
+            if path == "/api/v1/conn/environments" {
                 return Ok((200, json!({"data": [], "meta": {}}).to_string()));
             }
             Ok((200, held_json(&held_url, "held-1")))
@@ -4459,7 +4459,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_skips_a_link_without_its_token() {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, |path| {
-            assert_eq!(path, "/environments");
+            assert_eq!(path, "/api/v1/conn/environments");
             Ok((
                 200,
                 json!({"data": [orbit_row(PEER, "Peer", "https://peer.test")], "meta": {}})
@@ -4492,7 +4492,7 @@ mod tests {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let held_url = url.clone();
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-            if path == "/environments" {
+            if path == "/api/v1/conn/environments" {
                 return Err("down".into());
             }
             Ok((200, held_json(&held_url, "held-1")))
@@ -4593,7 +4593,7 @@ mod tests {
     async fn preflight_knows_nothing_of_a_tokenless_link_orbit_misses() {
         for listing in [None, Some(json!([]))] {
             let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-                assert_eq!(path, "/environments");
+                assert_eq!(path, "/api/v1/conn/environments");
                 match &listing {
                     None => Err("down".into()),
                     Some(rows) => Ok((200, json!({"data": rows, "meta": {}}).to_string())),

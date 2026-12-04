@@ -1048,11 +1048,9 @@ fn decode_operation(value: &Value, path: &str) -> ProfileResult<OrbitOperation> 
             .and_then(|e| optional_text(e.get("code")))
     });
     let error_message = obj.get("error").and_then(|e| {
-        e.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| e.as_object().and_then(|m| optional_text(m.get("message"))))
+        optional_text(e.get("detail"))
+            .or_else(|| optional_text(e.get("message")))
+            .or_else(|| optional_text(Some(e)))
     });
     let result = obj.get("result").and_then(Value::as_object);
     let result_environment_id = result
@@ -1449,6 +1447,41 @@ mod tests {
         );
         assert_eq!(prepared.environment_id, "env-clone-901");
         assert_eq!(prepared.pairing, None);
+    }
+
+    #[tokio::test]
+    async fn failed_core_operation_preserves_the_failure_detail() {
+        for (error, expected) in [
+            (
+                json!({"detail": "Clone quota exceeded", "message": "Clone failed"}),
+                "Clone quota exceeded",
+            ),
+            (json!({"message": "Clone failed"}), "Clone failed"),
+        ] {
+            let client = OrbitThreadStartClient::new(MockGateway::new(move |req| {
+                assert_eq!(
+                    (req.method, req.root, req.path.as_str()),
+                    (GatewayMethod::Get, true, "/operations/7")
+                );
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data": {
+                        "id": 7, "kind": "instance.create", "status": "failed", "target_id": 9,
+                        "error_code": "instance.create_failed", "error": error
+                    }})
+                    .to_string(),
+                })
+            }));
+            let op = client.operation(7).await.unwrap();
+            let failure = client
+                .poll_operation(op, CREATE_TIMEOUT, FINALIZE_FAST_POLL_MS)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(failure, ProfileError::Gateway { code, message, .. }
+                if code == "instance.create_failed" && message == expected)
+            );
+        }
     }
 
     #[tokio::test]

@@ -999,6 +999,7 @@ impl Render for Composer {
                 &self.file_mentions,
                 self.file_mentions_loading,
                 self.selected_provider_skills(),
+                self.goal_command_available(),
                 self.menu_highlighted_index,
                 &tokens,
                 cx,

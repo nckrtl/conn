@@ -28,6 +28,7 @@ const ICON_FILE: &str = "superhero/file.svg";
 const ICON_FOLDER: &str = "superhero/folder.svg";
 const ICON_CLEAR: &str = "superhero/clean.svg";
 const ICON_COMPACT: &str = "superhero/minimize.svg";
+const ICON_GOAL: &str = "superhero/target.svg";
 const ICON_MODEL: &str = "superhero/ai.svg";
 const ICON_PLAN: &str = "superhero/idea.svg";
 const ICON_REVIEW: &str = "superhero/checklist.svg";
@@ -346,28 +347,57 @@ pub(crate) fn filter_skills<'a>(skills: &'a [SkillEntry], query: &str) -> Vec<&'
     ranked.into_iter().map(|(_, skill)| skill).collect()
 }
 
-/// Filters [`BUILTIN_SLASH_COMMANDS`] by a case-insensitive substring match.
+/// `/goal`: shown only for providers that run native goals ([`goal_command_supported`]).
+pub(crate) const GOAL_SLASH_COMMAND: SlashCommand = SlashCommand {
+    name: "goal",
+    description: "Set a goal: keep working until a condition is met",
+    icon: ICON_GOAL,
+};
+
+/// Whether `driver` runs native `/goal` commands. Mirrors the server's `native_goal`
+/// (`conn-engine` `commands/message.rs`), which treats `/goal` as a goal command only for
+/// Codex and Claude threads.
 #[must_use]
-pub(crate) fn filter_slash_commands(query: &str) -> Vec<&'static SlashCommand> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return BUILTIN_SLASH_COMMANDS.iter().collect();
-    }
-    let needle = trimmed.to_ascii_lowercase();
-    BUILTIN_SLASH_COMMANDS
-        .iter()
+pub(crate) fn goal_command_supported(driver: Option<&str>) -> bool {
+    matches!(driver, Some("codex" | "claudeAgent"))
+}
+
+/// The `/` menu catalog: [`BUILTIN_SLASH_COMMANDS`], plus `/goal` in name order when the
+/// selected provider supports goals.
+fn slash_commands(goal_supported: bool) -> impl Iterator<Item = &'static SlashCommand> {
+    BUILTIN_SLASH_COMMANDS.iter().flat_map(move |cmd| {
+        let goal = (goal_supported && cmd.name == "compact").then_some(&GOAL_SLASH_COMMAND);
+        std::iter::once(cmd).chain(goal)
+    })
+}
+
+/// Filters the `/` menu catalog by a case-insensitive substring match.
+#[must_use]
+pub(crate) fn filter_slash_commands(
+    query: &str,
+    goal_supported: bool,
+) -> Vec<&'static SlashCommand> {
+    let needle = query.trim().to_ascii_lowercase();
+    slash_commands(goal_supported)
         .filter(|cmd| {
-            cmd.name.contains(&needle) || cmd.description.to_ascii_lowercase().contains(&needle)
+            needle.is_empty()
+                || cmd.name.contains(&needle)
+                || cmd.description.to_ascii_lowercase().contains(&needle)
         })
         .collect()
 }
 
 /// Renders the floating `/` command menu or `@` file mention menu above the composer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each menu kind reads its own composer state; render runs inside the composer"
+)]
 pub(super) fn render_command_menu(
     trigger: &ComposerTrigger,
     file_mentions: &[FileMentionEntry],
     file_mentions_loading: bool,
     skills: &[SkillEntry],
+    goal_supported: bool,
     highlighted_index: usize,
     tokens: &Tokens,
     cx: &mut Context<'_, Composer>,
@@ -391,7 +421,7 @@ pub(super) fn render_command_menu(
 
     match trigger.kind {
         ComposerTriggerKind::Command => {
-            let commands = filter_slash_commands(&trigger.query);
+            let commands = filter_slash_commands(&trigger.query, goal_supported);
             if commands.is_empty() {
                 list = list.child(empty_row("No matching command.", muted));
             } else {
@@ -766,15 +796,55 @@ mod tests {
 
     #[test]
     fn filter_slash_commands_matches_name_and_description() {
-        let all = filter_slash_commands("");
+        let all = filter_slash_commands("", false);
         assert_eq!(
             all.len(),
             BUILTIN_SLASH_COMMANDS.len(),
             "empty query returns all commands"
         );
 
-        let model = filter_slash_commands("MODEL");
+        let model = filter_slash_commands("MODEL", false);
         assert_eq!(model.len(), 1, "case-insensitive name match");
         assert_eq!(model[0].name, "model", "finds /model command");
+    }
+    fn names(commands: &[&SlashCommand]) -> Vec<&'static str> {
+        commands.iter().map(|cmd| cmd.name).collect()
+    }
+
+    #[test]
+    fn goal_shows_only_for_claude_and_codex() {
+        assert!(goal_command_supported(Some("claudeAgent")));
+        assert!(goal_command_supported(Some("codex")));
+        for driver in [Some("grok"), Some("antigravity"), Some("opencode"), None] {
+            assert!(!goal_command_supported(driver), "{driver:?} has no /goal");
+        }
+    }
+
+    #[test]
+    fn goal_joins_the_menu_in_name_order_and_leaves_the_rest_alone() {
+        let builtin: Vec<&SlashCommand> = BUILTIN_SLASH_COMMANDS.iter().collect();
+        assert_eq!(
+            names(&filter_slash_commands("", false)),
+            names(&builtin),
+            "without goal support the menu is the built-in list"
+        );
+        assert_eq!(
+            names(&filter_slash_commands("", true)),
+            [
+                "clear", "compact", "goal", "model", "plan", "review", "status", "usage"
+            ],
+        );
+        let goal = filter_slash_commands("go", true);
+        assert_eq!(goal, [&GOAL_SLASH_COMMAND]);
+        assert_eq!(
+            goal[0].description,
+            "Set a goal: keep working until a condition is met"
+        );
+        assert!(filter_slash_commands("goal", false).is_empty());
+        assert_eq!(
+            names(&filter_slash_commands("compact", true)),
+            ["compact"],
+            "/compact is unchanged"
+        );
     }
 }

@@ -2042,3 +2042,73 @@ fn a_refused_compact_after_switching_threads_leaves_the_parked_draft(cx: &mut Te
         DRAFT
     );
 }
+
+/// Selects `instance_id` in a mounted composer, types `/goal` and picks the highlighted entry.
+/// Returns the draft afterwards.
+fn pick_goal_from_slash_menu(
+    instance_id: &str,
+    driver: Option<&str>,
+) -> impl FnOnce(&mut TestAppContext) -> String {
+    let instance_id = instance_id.to_owned();
+    let driver = driver.map(str::to_owned);
+    move |cx: &mut TestAppContext| {
+        let (window, app) = mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut thread = conn_state::ThreadState::new("thread-selected");
+                thread.synchronized = true;
+                app.set_shell(kitchen_sink_shell(), cx);
+                app.set_server_config_for_test(super::fixture_server_config(), cx);
+                app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+            });
+        });
+        let chat = cx.read(|cx| app.read(cx).chat_for_test());
+        let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+        step(cx, window, |window, cx| {
+            window.render_frame(cx);
+            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+            composer.update(cx, |composer, cx| {
+                composer.set_model_selection(
+                    Some(instance_id),
+                    driver,
+                    "model".to_owned(),
+                    None,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        step(cx, window, |window, cx| window.input("/goal", cx));
+        step(cx, window, |window, cx| window.render_frame(cx));
+        step(cx, window, |window, cx| window.press("enter", cx));
+        step(cx, window, |window, cx| window.render_frame(cx));
+        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx))
+    }
+}
+
+/// `/goal` is offered for Claude and Codex threads, and picking it fills `/goal ` like the
+/// other `/` entries.
+#[gpui_kit::test]
+fn picking_goal_in_the_slash_menu_fills_the_draft_for_claude(cx: &mut TestAppContext) {
+    let draft = pick_goal_from_slash_menu("claudeAgent", None)(cx);
+    assert_eq!(draft, "/goal ");
+}
+
+#[gpui_kit::test]
+fn picking_goal_in_the_slash_menu_fills_the_draft_for_codex(cx: &mut TestAppContext) {
+    let draft = pick_goal_from_slash_menu("codex", None)(cx);
+    assert_eq!(draft, "/goal ");
+}
+
+/// Grok and Antigravity have no native goals: the menu has no `/goal`, so Enter picks nothing.
+#[gpui_kit::test]
+fn the_slash_menu_has_no_goal_for_antigravity(cx: &mut TestAppContext) {
+    let draft = pick_goal_from_slash_menu("antigravity", None)(cx);
+    assert_eq!(draft, "/goal", "nothing was picked");
+}
+
+#[gpui_kit::test]
+fn the_slash_menu_has_no_goal_for_grok(cx: &mut TestAppContext) {
+    let draft = pick_goal_from_slash_menu("grok", Some("grok"))(cx);
+    assert_eq!(draft, "/goal", "nothing was picked");
+}

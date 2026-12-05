@@ -11,7 +11,7 @@ use gpui_kit::{Context, Window};
 use super::footer::{self, compatible_runtime_modes};
 use super::menus::{
     ComposerTriggerKind, FileMentionEntry, SkillEntry, detect_trigger, filter_skills,
-    filter_slash_commands, replace_trigger,
+    filter_slash_commands, goal_command_supported, replace_trigger,
 };
 use super::model_picker::{self, ModelOption};
 use super::{Composer, ComposerEvent, FILE_SEARCH_LIMIT, step_index};
@@ -287,6 +287,15 @@ impl Composer {
             .find(|p| p.instance_id == instance)
     }
 
+    /// The selected provider runs native goals, so the `/` menu offers `/goal`.
+    pub(super) fn goal_command_available(&self) -> bool {
+        let driver = self
+            .selected_provider_group()
+            .map(|group| group.driver.as_str())
+            .or(self.selected_driver.as_deref());
+        goal_command_supported(driver)
+    }
+
     /// Skills of the selected provider for the `$` menu.
     pub(super) fn selected_provider_skills(&self) -> &[SkillEntry] {
         self.selected_provider_group()
@@ -520,7 +529,9 @@ impl Composer {
 
         if let Some(trigger) = &self.active_trigger {
             let count = match trigger.kind {
-                ComposerTriggerKind::Command => filter_slash_commands(&trigger.query).len(),
+                ComposerTriggerKind::Command => {
+                    filter_slash_commands(&trigger.query, self.goal_command_available()).len()
+                }
                 ComposerTriggerKind::FileMention => self.file_mentions.len(),
                 ComposerTriggerKind::Skill => {
                     filter_skills(self.selected_provider_skills(), &trigger.query).len()
@@ -564,7 +575,7 @@ impl Composer {
         };
         match trigger.kind {
             ComposerTriggerKind::Command => {
-                let commands = filter_slash_commands(&trigger.query);
+                let commands = filter_slash_commands(&trigger.query, self.goal_command_available());
                 if let Some(cmd) = commands.get(self.menu_highlighted_index) {
                     self.apply_slash_command(cmd.name, window, cx);
                 }

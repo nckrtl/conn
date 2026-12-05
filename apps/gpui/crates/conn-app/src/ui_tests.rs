@@ -46,6 +46,7 @@ mod details_wakeups;
 mod drafts;
 mod files_everywhere;
 mod floating_surfaces;
+mod goal_banner;
 mod header;
 mod hover_card;
 mod hover_prefetch;

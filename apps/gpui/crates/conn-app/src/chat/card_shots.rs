@@ -131,6 +131,18 @@ pub(super) fn open_thread_scene(
     height: f32,
     thread: ThreadState,
 ) -> (AnyWindowHandle, Tokens) {
+    open_thread_scene_with(ctx, theme_id, width, height, thread, |_| {})
+}
+
+/// [`open_thread_scene`] with the kitchen-sink shell changed by `edit_shell` first.
+pub(super) fn open_thread_scene_with(
+    ctx: &mut HeadlessAppContext,
+    theme_id: &str,
+    width: f32,
+    height: f32,
+    thread: ThreadState,
+    edit_shell: impl FnOnce(&mut conn_state::ShellState),
+) -> (AnyWindowHandle, Tokens) {
     let theme = conn_theme::theme_by_id(theme_id)
         .unwrap_or_else(|| panic!("{theme_id} is not a built-in theme"));
     let tokens = Tokens::derive(&theme);
@@ -159,7 +171,9 @@ pub(super) fn open_thread_scene(
     });
     ctx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_shell(crate::ui_tests::kitchen_sink_shell(), cx);
+            let mut shell = crate::ui_tests::kitchen_sink_shell();
+            edit_shell(&mut shell);
+            app.set_shell(shell, cx);
             app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
         });
     });

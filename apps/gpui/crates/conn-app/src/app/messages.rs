@@ -788,6 +788,63 @@ impl ConnApp {
         );
     }
 
+    /// The goal strip's input for the open thread: its shell `goal`, its provider's driver from
+    /// the catalog of the environment it runs on, and whether a run works on it. `None` while a
+    /// draft is open or no thread is.
+    pub(super) fn goal_input(
+        &self,
+        thread: Option<&conn_state::ThreadShell>,
+        environment: Option<&str>,
+    ) -> Option<crate::chat::GoalInput> {
+        if self.draft.is_some() {
+            return None;
+        }
+        let thread = thread?;
+        let instance = thread.provider_instance_id.as_str();
+        let driver = self
+            .environment_catalog(environment)
+            .and_then(|catalog| catalog.driver_for_instance(instance))
+            .unwrap_or(instance)
+            .to_owned();
+        Some(crate::chat::GoalInput {
+            thread_id: thread.id.clone(),
+            driver,
+            goal: thread.goal.clone().flatten(),
+            live: conn_state::thread_details::shell_thread_live(thread),
+            failed: thread.status == conn_contract::OrchestrationV2ShellThreadStatus::Failed,
+        })
+    }
+
+    /// An action on the goal strip: sends `command` (`/goal clear`, `/goal pause` or
+    /// `/goal resume`) to the goal's thread as its own message, as if typed. The engine runs it as
+    /// a native goal command for Claude and Codex. Nobody typed it: a failed send shows its error
+    /// and leaves the composer draft alone. A strip left over from another thread sends nothing.
+    pub(crate) fn send_goal_command(
+        &mut self,
+        thread_id: String,
+        command: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.draft.is_some()
+            || self.layout.selected_thread_id.as_deref() != Some(thread_id.as_str())
+        {
+            return;
+        }
+        let Some(connection) = self.context_connection() else {
+            return;
+        };
+        self.dispatch_message_from(
+            send_pending::SendOrigin::Generated,
+            connection,
+            thread_id,
+            command,
+            Vec::new(),
+            crate::chat::SendDispatch::Auto,
+            None,
+            cx,
+        );
+    }
+
     /// Executes a built-in `/` slash command selected in the composer menu.
     pub(super) fn handle_slash_command(&mut self, command: &str, cx: &mut Context<'_, Self>) {
         match command {

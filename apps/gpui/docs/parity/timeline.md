@@ -317,9 +317,9 @@ Historical parity audit. Paths to the original clients refer to the [archived tr
   - Warning variant (`variant="warning"`) when `errorClass === "usage_limit"`.
   - Session-scoped dismissal memory per `(threadKey, error)`.
   - [-] ChatGPT plan/workspace usage-limit card (`ChatGptUsageButton`, `copyAdminRequest` in `ThreadErrorBanner.tsx:84-117`) is out of scope (`docs/scope.md` #3: Provider Accounts / ChatGPT OAuth / Usage-Limit Scrapers `Drop`).
-- [ ] **End-of-timeline `ThreadNow` activity items (`ThreadActivityBanners.tsx`)** (`ThreadActivityBanners.tsx:35-289`, `MessagesTimeline.tsx:1245-1265`) — Live status rows rendered in the timeline footer:
+- [~] **End-of-timeline `ThreadNow` activity items (`ThreadActivityBanners.tsx`)** (`ThreadActivityBanners.tsx:35-289`, `MessagesTimeline.tsx:1245-1265`) — Live status rows rendered in the timeline footer:
   - **Subagent waiting on user (`childInputNowItem`):** `ShieldQuestionIcon` / `MessageCircleIcon` (`text-info-foreground`), child thread links, and `"Open approval"` / `"Open question"` button.
-  - **Active `/goal` status (`goalNowItem`):** `TargetIcon`, goal title + usage summary, objective description, **`Resume`** (when idle) and **`Clear`** inline actions.
+  - [x] **Active `/goal` status (`goalNowItem`):** `TargetIcon`, goal title + usage summary, objective description, **`Resume`** (when idle) and **`Clear`** inline actions. `conn-gpui` (`chat/goal_banner.rs`) shows it above the composer for Claude and Codex threads: objective, status (Active, Checking, Paused, Met, Cleared, Blocked or limited), checks, the last check and Codex usage, with **`Clear`** (`/goal clear`) and Codex-only **`Pause`**/**`Resume`**. A met goal settles into a dismissible marker; a cleared goal shows briefly, then goes.
   - **Stopping / Unresponsive Stop (`runStopNowItem`):** `CircleStopIcon` `"Stopping"` + ticking elapsed time; escalates to `TriangleAlertIcon` `"Agent not responding to Stop"` + **`Force stop`** button when unresponsive.
   - **Pending background tasks (`presentPendingBackgroundWork`):** Shows running background commands/monitors/subagents after a turn ends.
 

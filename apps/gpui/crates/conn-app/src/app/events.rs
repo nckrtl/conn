@@ -52,6 +52,7 @@ impl ConnApp {
             shell_thread.map(|t| t.title.clone())
         };
         let linked_environment = self.context_environment();
+        let goal = self.goal_input(shell_thread, linked_environment.as_deref());
         let owner_shell = linked_environment
             .as_deref()
             .and_then(|env| self.linked.shell_for_cache(env))
@@ -249,6 +250,7 @@ impl ConnApp {
                 cx,
             );
             chat.set_linked_pull_requests(linked_pull_requests, cx);
+            chat.set_goal(goal, cx);
             chat.set_preferred_editor(preferred_editor);
             chat.set_outline(outline, cx);
             if thread_connected {

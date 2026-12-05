@@ -35,6 +35,9 @@ pub(crate) use self::composer_state::{
 mod draft_hero;
 pub(crate) mod embedded_document;
 mod embedded_mount;
+mod goal_banner;
+#[cfg(all(test, target_os = "macos"))]
+mod goal_banner_shots;
 mod icons;
 pub(crate) mod image_store;
 pub(crate) mod image_viewer;
@@ -60,6 +63,9 @@ mod queue_tray;
 #[cfg(test)]
 pub(crate) use self::annotation_banner::AnnotationBanner;
 pub(crate) use self::annotation_banner::annotation_banner;
+pub(crate) use self::goal_banner::GoalInput;
+#[cfg(test)]
+pub(crate) use self::goal_banner::{CLEARED_MARKER_FOR as GOAL_CLEARED_MARKER_FOR, GoalBanner};
 pub(crate) use self::queue_tray::PendingSendRow;
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
@@ -298,6 +304,12 @@ pub(crate) enum ChatEvent {
     SlashCommand(String),
     /// `Compact context` in the context meter: send `/compact` to the selected thread.
     CompactContext,
+    /// An action on the goal strip: send `command` (`/goal clear`, `/goal pause`,
+    /// `/goal resume`) to the goal's thread `thread_id`.
+    GoalCommand {
+        thread_id: String,
+        command: String,
+    },
     /// Request the next older history page for the active bounded thread.
     LoadEarlierHistory,
     JumpToPrompt(String),
@@ -348,6 +360,10 @@ pub(crate) struct ChatView {
     annotation_banner: Option<annotation_banner::AnnotationBanner>,
     /// The annotation strip's Send / Stop button: a Tab stop.
     annotation_banner_focus: gpui_kit::FocusHandle,
+    /// The open thread's `/goal` strip above the composer (`set_goal`).
+    goal: goal_banner::GoalState,
+    /// The goal strip's Clear, Pause/Resume and dismiss buttons: Tab stops.
+    goal_focus: [gpui_kit::FocusHandle; 3],
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -668,6 +684,12 @@ impl ChatView {
             provider_refreshing: false,
             annotation_banner: None,
             annotation_banner_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            goal: goal_banner::GoalState::default(),
+            goal_focus: [
+                cx.focus_handle().tab_index(0).tab_stop(true),
+                cx.focus_handle().tab_index(0).tab_stop(true),
+                cx.focus_handle().tab_index(0).tab_stop(true),
+            ],
             thread_id: None,
             thread_title: None,
             synchronized: true,

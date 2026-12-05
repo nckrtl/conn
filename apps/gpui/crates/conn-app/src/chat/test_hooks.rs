@@ -31,6 +31,11 @@ impl ChatView {
         self.ready_tiles.get()
     }
 
+    /// Test helper: the goal strip above the composer, if shown.
+    pub(crate) fn goal_banner_for_test(&self) -> Option<super::GoalBanner> {
+        self.goal.banner().cloned()
+    }
+
     /// Test helper: the annotation strip above the composer, if shown.
     pub(crate) fn annotation_banner_for_test(&self) -> Option<super::AnnotationBanner> {
         self.annotation_banner.clone()

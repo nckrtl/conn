@@ -850,6 +850,65 @@ fn direct_agent_question_takes_priority_over_its_working_child(cx: &mut TestAppC
     assert!(labelled(cx, window, "Question: Review cache invalidation"));
 }
 
+/// [`agent_sidebar_shell`] with active goals: on the working agent `schema`, on its parent
+/// `cache` (now running itself), and on the agent `review`, which a question holds. The agent
+/// `sync` has a paused goal.
+pub(super) fn goal_sidebar_shell() -> ShellState {
+    let goal = |status: &str| {
+        Some(Some(
+            from_json(json!({ "objective": "Land the offline cache", "status": status })).unwrap(),
+        ))
+    };
+    let mut shell = agent_sidebar_shell();
+    let question = shell
+        .find_thread("question")
+        .unwrap()
+        .pending_runtime_request
+        .clone();
+    for thread in &mut shell.threads {
+        match thread.id.as_str() {
+            "schema" => thread.goal = goal("active"),
+            "cache" => {
+                thread.status = conn_contract::OrchestrationV2ShellThreadStatus::Running;
+                thread.goal = goal("active");
+            }
+            "review" => {
+                thread.goal = goal("active");
+                thread.pending_runtime_request = question.clone();
+            }
+            "sync" => thread.goal = goal("paused"),
+            _ => {}
+        }
+    }
+    shell
+}
+
+#[gpui_kit::test]
+fn a_thread_pursuing_a_goal_shows_the_goal_badge_not_working(cx: &mut TestAppContext) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(goal_sidebar_shell(), cx)));
+    render_twice(cx, window);
+    for (title, badge, not) in [
+        // A working agent with a goal.
+        ("Write the cache schema migration", "Goal", "Working"),
+        // A goal thread keeps its badge while its agents work for it.
+        ("Build Conn Server thread cache", "Goal", "Waiting"),
+        // A question the user owes beats the goal.
+        ("Review cache invalidation", "Question", "Goal"),
+        // A paused goal is plain work.
+        ("Foreground sync on resume", "Working", "Goal"),
+    ] {
+        assert!(
+            labelled(cx, window, &format!("{badge}: {title}")),
+            "{title}: {badge}"
+        );
+        assert!(
+            !labelled(cx, window, &format!("{not}: {title}")),
+            "{title}: not {not}"
+        );
+    }
+}
+
 fn running_agent_record(child: &str) -> conn_state::SubagentRecord {
     conn_state::SubagentRecord {
         id: format!("task-{child}"),

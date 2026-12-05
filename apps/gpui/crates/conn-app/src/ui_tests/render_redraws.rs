@@ -76,7 +76,7 @@ fn mount_working_in(
     mount_thread_in(theme_id, busy_shell(extra), working_thread())
 }
 
-fn mount_thread_in(
+pub(super) fn mount_thread_in(
     theme_id: &str,
     shell: ShellState,
     mut thread: ThreadState,
@@ -289,6 +289,84 @@ fn status_badge_rings_show_the_row_through_project_and_provider_marks() {
                 let ring = screenshot.get_pixel((x + dx * scale) as u32, (y + dy * scale) as u32);
                 assert_eq!(ring, surface, "{label} ring at ({dx}, {dy}), hover={hover}");
             }
+        }
+    }
+}
+
+/// The goal badge draws the target glyph in the theme's success colour, in light and dark, while
+/// the working badge beside it keeps its info-coloured dot.
+#[test]
+fn the_goal_badge_draws_its_target_in_the_success_colour_in_light_and_dark() {
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+    let distance = |pixel: &image::Rgba<u8>, color: conn_theme::Rgba| {
+        (i32::from(pixel[0]) - channel(color.r)).abs()
+            + (i32::from(pixel[1]) - channel(color.g)).abs()
+            + (i32::from(pixel[2]) - channel(color.b)).abs()
+    };
+    for theme_id in ["dark-ocean", "t3-code-light"] {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id(theme_id).expect("a built-in theme"));
+        let (mut ctx, window, _) = mount_thread_in(
+            theme_id,
+            super::sidebar::goal_sidebar_shell(),
+            ThreadState::new("idle"),
+        );
+        let (scale, glyphs) = ctx
+            .update_window(window, |_, window, _| {
+                let glyph = |label: &'static str, path: &'static str| {
+                    let badge = window.find_by_label(label);
+                    window
+                        .find_all(path)
+                        .iter()
+                        .find(|icon| icon.path().starts_with(badge.path()))
+                        .unwrap_or_else(|| panic!("{path} in {label}"))
+                        .bounds()
+                };
+                (
+                    window.scale_factor(),
+                    [
+                        (
+                            glyph(
+                                "Goal: Write the cache schema migration",
+                                "superhero/target.svg",
+                            ),
+                            tokens.success,
+                            tokens.info,
+                        ),
+                        (
+                            glyph(
+                                "Working: Foreground sync on resume",
+                                "superhero/circle-dot.svg",
+                            ),
+                            tokens.info,
+                            tokens.success,
+                        ),
+                    ],
+                )
+            })
+            .expect("the window is open");
+        let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
+        for (bounds, ink, other) in glyphs {
+            let (x0, y0) = (
+                f32::from(bounds.origin.x) * scale,
+                f32::from(bounds.origin.y) * scale,
+            );
+            let (w, h) = (
+                f32::from(bounds.size.width) * scale,
+                f32::from(bounds.size.height) * scale,
+            );
+            let pixels: Vec<_> = (x0 as u32..(x0 + w) as u32)
+                .flat_map(|x| (y0 as u32..(y0 + h) as u32).map(move |y| (x, y)))
+                .map(|(x, y)| *screenshot.get_pixel(x, y))
+                .collect();
+            let nearest = |color| {
+                pixels
+                    .iter()
+                    .map(|p| distance(p, color))
+                    .min()
+                    .unwrap_or(i32::MAX)
+            };
+            assert!(nearest(ink) <= 24, "{theme_id}: glyph ink is {ink:?}");
+            assert!(nearest(other) > 60, "{theme_id}: no {other:?} in the glyph");
         }
     }
 }

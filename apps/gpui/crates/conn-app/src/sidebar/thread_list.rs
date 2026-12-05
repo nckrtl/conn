@@ -528,7 +528,11 @@ pub(crate) fn render_thread_sidebar(
             let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
             let mut row = row_of(agent, next_agent_key, focus);
             next_agent_key += 1;
-            if !matches!(row.status, Some(RowStatus::Input | RowStatus::Approval)) {
+            if !matches!(
+                (row.status, status),
+                (Some(RowStatus::Input | RowStatus::Approval), _)
+                    | (Some(RowStatus::Goal), RowStatus::Working)
+            ) {
                 row.status = Some(*status);
             }
             group = group.child(render_subagent(&row, index == 0, cx));
@@ -1039,18 +1043,25 @@ pub(crate) fn resolve_listed_row_status(
         return Some(RowStatus::Waiting);
     }
     if conn_state::thread_details::shell_thread_live(thread) {
-        let goal_active = thread
-            .goal
-            .as_ref()
-            .and_then(Option::as_ref)
-            .is_some_and(|g| g.status == conn_contract::OrchestrationV2ProviderGoalStatus::Active);
-        return Some(if goal_active {
+        return Some(if active_goal(thread).is_some() {
             RowStatus::Goal
         } else {
             RowStatus::Working
         });
     }
     has_unseen_completion(thread).then_some(RowStatus::Done)
+}
+
+/// The goal the thread pursues now: the shell's goal while its status is `active`.
+#[must_use]
+pub(crate) fn active_goal(
+    thread: &ThreadShell,
+) -> Option<&conn_contract::OrchestrationV2ProviderGoal> {
+    thread
+        .goal
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|g| g.status == conn_contract::OrchestrationV2ProviderGoalStatus::Active)
 }
 
 /// `hasUnseenCompletion`: completion after the last visit (never for unvisited threads).
@@ -1675,10 +1686,12 @@ impl<'a> SidebarAgents<'a> {
         ) {
             return status;
         }
-        if self
-            .children(&thread.id)
-            .iter()
-            .any(|(_, s)| *s == RowStatus::Working)
+        // A thread that pursues a goal keeps its Goal badge while its agents work for it.
+        if status != Some(RowStatus::Goal)
+            && self
+                .children(&thread.id)
+                .iter()
+                .any(|(_, s)| *s == RowStatus::Working)
         {
             Some(RowStatus::Waiting)
         } else {
@@ -1763,6 +1776,25 @@ fn clipped_row_mark<E: gpui_kit::IntoElement>(scale: f32, mark: impl Fn() -> E) 
     clipped
 }
 
+/// The badge a row status draws over the thread mark: label, glyph and colour. `Done` has none.
+/// Goal has its own target glyph in the success colour, so a thread that pursues a goal reads
+/// apart from one that only works on a turn.
+fn status_badge(
+    status: RowStatus,
+    tokens: &Tokens,
+) -> Option<(&'static str, &'static str, conn_theme::Rgba)> {
+    Some(match status {
+        RowStatus::Working => ("Working", "superhero/circle-dot.svg", tokens.info),
+        RowStatus::Goal => ("Goal", "superhero/target.svg", tokens.success),
+        RowStatus::Waiting | RowStatus::Approval => {
+            ("Waiting", "superhero/clock.svg", tokens.muted_foreground)
+        }
+        RowStatus::Input => ("Question", "superhero/help.svg", tokens.warning),
+        RowStatus::Failed => ("Failed", "superhero/error-circle.svg", tokens.destructive),
+        RowStatus::Done => return None,
+    })
+}
+
 fn row_mark<E: gpui_kit::IntoElement>(
     row: &RowCtx<'_>,
     mark: impl Fn() -> E,
@@ -1781,16 +1813,9 @@ fn row_mark<E: gpui_kit::IntoElement>(
         format!("test.sidebar.mark.{}", row.thread.id),
         format!("Thread mark: {}", row.thread.id),
     );
-    let (label, glyph, color) = match row.status {
-        Some(RowStatus::Working | RowStatus::Goal) => {
-            ("Working", "superhero/circle-dot.svg", tokens.info)
-        }
-        Some(RowStatus::Waiting | RowStatus::Approval) => {
-            ("Waiting", "superhero/clock.svg", tokens.muted_foreground)
-        }
-        Some(RowStatus::Input) => ("Question", "superhero/help.svg", tokens.warning),
-        Some(RowStatus::Failed) => ("Failed", "superhero/error-circle.svg", tokens.destructive),
-        Some(RowStatus::Done) | None => return slot.child(mark()).into_any_element(),
+    let Some((label, glyph, color)) = row.status.and_then(|status| status_badge(status, tokens))
+    else {
+        return slot.child(mark()).into_any_element();
     };
     let icon = icons::concept(glyph, 10.0, hsla(color));
     #[cfg(test)]
@@ -1812,6 +1837,14 @@ fn row_mark<E: gpui_kit::IntoElement>(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when_some(
+                    (row.status == Some(RowStatus::Goal))
+                        .then(|| active_goal(row.thread))
+                        .flatten()
+                        .map(|goal| goal.objective.trim())
+                        .filter(|objective| !objective.is_empty()),
+                    |badge, objective| badge.conn_tooltip(format!("Goal: {objective}"), tokens),
+                )
                 .child(icon),
         )
         .into_any_element()
@@ -3049,6 +3082,129 @@ mod tests {
             resolve_listed_row_status(&thread, Some(PendingSubagentRequest::UserInput)),
             Some(RowStatus::Approval)
         );
+    }
+
+    fn goal(status: &str) -> Option<Option<conn_contract::OrchestrationV2ProviderGoal>> {
+        Some(Some(
+            serde_json::from_value(serde_json::json!({
+                "objective": "Ship the sidebar goal badge",
+                "status": status,
+            }))
+            .expect("goal decodes"),
+        ))
+    }
+
+    #[test]
+    fn a_live_thread_with_an_active_goal_reads_goal_below_requests_failures_and_waits() {
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummary as Request;
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
+        use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+        let shell = crate::fixture::demo_shell_state();
+        let mut thread = shell
+            .find_thread("thread-sqlite-wal")
+            .expect("fixture thread")
+            .clone();
+        thread.pending_runtime_request = None;
+        thread.pending_background_tasks = None;
+        thread.blocked_on_thread_wait = None;
+        thread.status = Status::Running;
+        thread.goal = goal("active");
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Goal));
+
+        // Only an active goal counts; any other goal state reads as plain work.
+        for other in [
+            "paused",
+            "blocked",
+            "usage_limited",
+            "budget_limited",
+            "complete",
+        ] {
+            thread.goal = goal(other);
+            assert_eq!(
+                resolve_row_status(&thread),
+                Some(RowStatus::Working),
+                "{other}"
+            );
+        }
+        thread.goal = Some(None);
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Working));
+        thread.goal = goal("active");
+
+        // A question or an approval the user owes always wins, the thread's own or a subagent's.
+        let request = |kind| {
+            Some(Request {
+                id: "req".to_owned(),
+                kind,
+                created_at: "2026-11-21T00:54:00.000Z".to_owned(),
+                blocking: Some(true),
+                user_only: None,
+            })
+        };
+        thread.pending_runtime_request = request(Kind::UserInput);
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Input));
+        thread.pending_runtime_request = request(Kind::Permission);
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Approval));
+        thread.pending_runtime_request = None;
+        assert_eq!(
+            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::UserInput)),
+            Some(RowStatus::Input)
+        );
+        assert_eq!(
+            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::Approval)),
+            Some(RowStatus::Approval)
+        );
+        // An auth refresh is no request of the user's: the goal still shows.
+        thread.pending_runtime_request = request(Kind::AuthRefresh);
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Goal));
+        thread.pending_runtime_request = None;
+
+        // A server wait and a failure say more than the goal.
+        thread.status = Status::Waiting;
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Waiting));
+        thread.status = Status::Failed;
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Failed));
+
+        // A finished, unseen run reads Done (unread) like any other; the goal badge is for work.
+        thread.status = Status::Completed;
+        thread.activity_run_status = None;
+        thread.latest_run_completed_at = Some(Some("2026-11-21T02:00:00.000Z".to_owned()));
+        thread.last_visited_at = Some(Some("2026-11-21T01:00:00.000Z".to_owned()));
+        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Done));
+    }
+
+    #[test]
+    fn the_goal_badge_has_its_own_label_glyph_and_colour_in_light_and_dark() {
+        for theme_id in ["dark-ocean", "t3-code-light"] {
+            let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
+            let tokens = Tokens::derive(&theme);
+            let goal = status_badge(RowStatus::Goal, &tokens).expect("a goal badge");
+            let working = status_badge(RowStatus::Working, &tokens).expect("a working badge");
+            assert_eq!(
+                goal,
+                ("Goal", "superhero/target.svg", tokens.success),
+                "{theme_id}"
+            );
+            assert_ne!(goal.0, working.0, "{theme_id}");
+            assert_ne!(goal.1, working.1, "{theme_id}");
+            assert_ne!(goal.2, working.2, "{theme_id}");
+            for other in [
+                RowStatus::Waiting,
+                RowStatus::Approval,
+                RowStatus::Input,
+                RowStatus::Failed,
+            ] {
+                let badge = status_badge(other, &tokens).expect("a badge");
+                assert_ne!(goal.1, badge.1, "{theme_id} {other:?}");
+                assert_ne!(goal.2, badge.2, "{theme_id} {other:?}");
+            }
+            assert!(
+                gpui_kit::AssetSource::load(&crate::superhero::AppAssets, goal.1)
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                "the target glyph ships"
+            );
+        }
     }
 
     #[test]

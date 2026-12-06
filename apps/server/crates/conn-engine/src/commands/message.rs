@@ -60,9 +60,10 @@ pub(super) struct MessageDispatch {
     /// The run's provider instance's capabilities, which the engine adds before the command
     /// reaches its handler (`ensureContextHandoff` for a provider switch).
     pub(super) target_capabilities: Option<Value>,
-    /// Set by `annotation.enqueue` only (`{projectId, annotations}`): the run is an annotation
-    /// run, and it always queues. A client's `message.dispatch` never carries it: the contract
-    /// command has no such field.
+    /// `{projectId, annotations}`: the run is an annotation run. `annotation.enqueue` sets it,
+    /// and a re-dispatch of the message (a declined steer, a restart on another instance)
+    /// carries it from the message, so the run stays an annotation run. A client's
+    /// `message.dispatch` never carries it: the contract command has no such field.
     #[serde(default)]
     pub(super) annotation_run: Option<Value>,
 }
@@ -437,8 +438,12 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     };
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
-    } else if c.annotation_run.is_some() {
-        // An annotation queues behind what is there; `annotation.enqueue` starts the queue.
+    } else if c.annotation_run.is_some()
+        && c.steer_follow_up_of_run_id.is_none()
+        && c.dispatch_mode.kind == "queue_after_active"
+    {
+        // A new annotation queues behind what is there; `annotation.enqueue` starts the
+        // queue. A re-dispatch takes the usual delivery: a declined steer goes first.
         (Delivery::Queue { first: false }, None)
     } else {
         delivery(tx, &mut c, goal.as_ref())?
@@ -762,9 +767,13 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
             message["followsThreadSelection"] = json!(true);
         }
     }
-    // An annotation run follows the thread's selection when it starts.
-    if c.annotation_run.is_some() && c.model_selection.is_none() {
-        message["followsThreadSelection"] = json!(true);
+    if let Some(annotation_run) = &c.annotation_run {
+        // Kept on the message, so a re-dispatch of it queues an annotation run again.
+        message["annotationRun"] = annotation_run.clone();
+        // An annotation run follows the thread's selection when it starts.
+        if c.model_selection.is_none() {
+            message["followsThreadSelection"] = json!(true);
+        }
     }
     sender_fields(&mut message, &c);
     if let Some(mode) = &c.idle_compaction {
@@ -1052,6 +1061,10 @@ pub(super) fn steer_into(tx: &mut Tx<'_>, c: &MessageDispatch, target: &Value) -
         message["context"] = context.clone();
     }
     sender_fields(&mut message, c);
+    // A steered annotation keeps its annotations: a declined steer queues them again.
+    if let Some(annotation_run) = &c.annotation_run {
+        message["annotationRun"] = annotation_run.clone();
+    }
     tx.append(draft("message.updated", message))?;
     let ordinal = target["ordinal"].as_u64().unwrap_or(1);
     tx.append(draft(

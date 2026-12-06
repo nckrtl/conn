@@ -461,6 +461,8 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             "senderThreadId",
             "linkedSender",
             "delegatedCompletion",
+            // An annotation run stays one (`commands::annotations`).
+            "annotationRun",
         ] {
             if message[field].is_object() || message[field].is_string() {
                 command[field] = message[field].clone();
@@ -511,7 +513,10 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         scheduled_task_id: message["scheduledTaskId"].as_str().map(str::to_owned),
         fresh_context: None,
         idle_compaction: None,
-        annotation_run: None,
+        annotation_run: message
+            .get("annotationRun")
+            .filter(|v| v.is_object())
+            .cloned(),
     };
     let mut effects = steer_into(tx, &dispatch, &target)?;
     // The item records that it came from the queue.

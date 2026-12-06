@@ -130,10 +130,17 @@ fn write_run(
         tx.append(Draft::new(thread_id, "run.updated", run.clone()).run(Some(&run_id)))?;
     }
     let message_id = run["userMessageId"].as_str().unwrap_or_default();
+    let annotation_run = json!({
+        "projectId": run["annotationProjectId"],
+        "annotations": annotations,
+    });
+    // The message's `annotationRun` follows the run, so a re-dispatch of the message (a
+    // declined steer) queues these annotations, not the ones it was enqueued with.
     if let Some(mut message) = tx.entity(thread_id, "messages", message_id)?
-        && message["text"] != text
+        && (message["text"] != text || message["annotationRun"] != annotation_run)
     {
         message["text"] = json!(text);
+        message["annotationRun"] = annotation_run;
         message["updatedAt"] = json!(tx.now());
         tx.append(Draft::new(thread_id, "message.updated", message).run(Some(&run_id)))?;
     }

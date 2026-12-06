@@ -225,11 +225,35 @@ async fn annotations_enqueued_on_an_idle_thread_start_together() {
     assert_eq!(started_prompts(&p), ["2 annotations are waiting (#1, #3)."]);
 }
 
-/// Sending one row now (steer, or start while stopped) sends only that row's annotation.
+/// The texts of the turn items, first lines only.
+fn first_lines(p: &Value) -> Vec<String> {
+    local_item_texts(p)
+        .iter()
+        .map(|t| first_line(t).to_owned())
+        .collect()
+}
+
+/// Waits until `done` holds for the thread's projection.
+async fn until(engine: &SqliteEngine, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..500 {
+        let p = projection(engine, "t1").await;
+        if done(&p) {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the thread never reached the state: {}",
+        projection(engine, "t1").await
+    );
+}
+
+/// ↑ on one row steers only that row's annotation into the running turn; the rows behind it
+/// stay queued and still merge with each other.
 #[tokio::test(flavor = "current_thread")]
-async fn sending_one_annotation_row_sends_only_its_annotation() {
-    let db = TempDb::new("annotation-send-one");
-    let (engine, _) = open(&db);
+async fn steering_one_annotation_row_sends_only_its_annotation() {
+    let db = TempDb::new("annotation-steer-one");
+    let (engine, provider) = open(&db);
     let _thread = busy_thread(&engine).await;
     enqueue(
         &engine,
@@ -241,8 +265,6 @@ async fn sending_one_annotation_row_sends_only_its_annotation() {
         ],
     )
     .await;
-
-    // ↑ on #3 steers it into the running turn, alone.
     dispatch(
         &engine,
         json!({"type": "queued-message.promote-to-steer", "commandId": "c3", "threadId": "t1",
@@ -258,16 +280,55 @@ async fn sending_one_annotation_row_sends_only_its_annotation() {
     assert_eq!(run(&p, "run:t1:2")["status"], "queued");
     assert_eq!(run(&p, "run:t1:3")["status"], "queued");
 
-    // Stop holds the queue; starting #1's row then sends #1 only, though #2 is right behind.
+    // The fake provider ends the hanging turn when a steer lands; the queue then goes on.
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(
+        provider
+            .steer_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let lines = first_lines(&p);
+    assert!(
+        lines.contains(&"assistant_message steered: 1 annotation is waiting (#3).".to_owned()),
+        "{lines:?}"
+    );
+    assert_eq!(run(&p, "run:t1:2")["annotationIds"], json!(["a1", "a2"]));
+    assert_eq!(run(&p, "run:t1:3")["status"], "cancelled");
+    assert_eq!(
+        p["runs"].as_array().unwrap().len(),
+        4,
+        "no run comes back for #3"
+    );
+    assert_eq!(started_prompts(&p), ["2 annotations are waiting (#1, #2)."]);
+}
+
+/// Starting one row while the thread is stopped sends only that row's annotation, though the
+/// next row is an annotation run right behind it.
+#[tokio::test(flavor = "current_thread")]
+async fn starting_one_annotation_row_sends_only_its_annotation() {
+    let db = TempDb::new("annotation-start-one");
+    let (engine, _) = open(&db);
+    let _thread = busy_thread(&engine).await;
+    enqueue(
+        &engine,
+        "t1",
+        vec![note("a1", 1, "One", "todo"), note("a2", 2, "Two", "todo")],
+    )
+    .await;
+    // Stop holds the queue.
     dispatch(
         &engine,
-        json!({"type": "thread.stop", "commandId": "c4", "threadId": "t1"}),
+        json!({"type": "thread.stop", "commandId": "c3", "threadId": "t1"}),
     )
     .await;
     run_to_end(&engine, "t1", "run:t1:1").await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(run(&p, "run:t1:2")["queueHeld"], true);
     dispatch(
         &engine,
-        json!({"type": "queued-run.start", "commandId": "c5", "threadId": "t1", "runId": "run:t1:2"}),
+        json!({"type": "queued-run.start", "commandId": "c4", "threadId": "t1", "runId": "run:t1:2"}),
     )
     .await;
     // Send now releases the held queue, as for a message; #2 then runs on its own.
@@ -283,6 +344,69 @@ async fn sending_one_annotation_row_sends_only_its_annotation() {
             "1 annotation is waiting (#2)."
         ]
     );
+}
+
+/// A steer the provider declines comes back first in the queue (`steerFollowUpOfRunId`) as
+/// an annotation run, so its row, a bin and the stale check still apply to it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_declined_annotation_steer_stays_an_annotation_run() {
+    let db = TempDb::new("annotation-steer-declined");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent").without_steering());
+    let mut thread = busy_thread(&engine).await;
+    enqueue(
+        &engine,
+        "t1",
+        vec![note("a1", 1, "One", "todo"), note("a2", 2, "Two", "todo")],
+    )
+    .await;
+    // Edit #2 before ↑: the run that comes back carries the new comment.
+    refresh(
+        &engine,
+        vec![
+            note("a1", 1, "One", "todo"),
+            note("a2", 2, "Two, edited", "todo"),
+        ],
+    )
+    .await;
+    dispatch(
+        &engine,
+        json!({"type": "queued-message.promote-to-steer", "commandId": "c3", "threadId": "t1",
+               "queuedRunId": "run:t1:3", "targetRunId": "run:t1:1"}),
+    )
+    .await;
+    let p = until(&engine, |p| {
+        p["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["steerFollowUpOfRunId"] == "run:t1:1")
+    })
+    .await;
+    let back = p["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["steerFollowUpOfRunId"] == "run:t1:1")
+        .unwrap()
+        .clone();
+    assert_eq!(back["status"], "queued");
+    assert_eq!(back["queuePosition"], 1, "a declined steer waits first");
+    assert_eq!(back["kind"], "annotation");
+    assert_eq!(back["annotationProjectId"], PROJECT);
+    assert_eq!(back["annotationIds"], json!(["a2"]));
+    assert_eq!(back["annotations"][0]["comment"], "Two, edited");
+    let back_id = back["id"].as_str().unwrap().to_owned();
+
+    // Bin #2: the run that came back is cancelled, as any annotation run.
+    refresh(&engine, vec![note("a1", 1, "One", "todo")]).await;
+    assert_eq!(
+        run(&projection(&engine, "t1").await, &back_id)["status"],
+        "cancelled"
+    );
+    interrupt_first(&engine).await;
+    until_run_ends(&mut thread).await;
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(started_prompts(&p), ["1 annotation is waiting (#1)."]);
 }
 
 /// A run whose annotations are all done when it starts is skipped; one with some done sends

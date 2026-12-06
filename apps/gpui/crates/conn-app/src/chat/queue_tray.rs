@@ -2,10 +2,10 @@
 //!
 //! Messages sent while a turn runs wait in the thread's queue. They are not timeline items: they
 //! sit in a rounded tray, inset from the composer card's sides, whose bottom edge tucks behind the
-//! card: a card peeking out from behind the prompt box. Each row is one queued message, top to
-//! bottom in the order the server sends them, with `Steer` (send it into the running turn now), a
-//! trash button, and a `…` menu (`Edit`, `Move up`, `Move down`). Any row drags up or down to
-//! change its place.
+//! card: a card peeking out from behind the prompt box. Each row is one queued message, bottom
+//! to top in the order the server sends them, so the first in line sits right above the
+//! composer. A row has `Steer` (send it into the running turn now), a trash button, and a `…`
+//! menu (`Edit`, `Move up`, `Move down`). Any row drags up or down to change its place.
 //!
 //! Like the question and approval deck, the pile shows only the first in line. One or two cards
 //! peek out behind it for the rest. Hovering the pile, an open `…` menu, an edit in progress or a
@@ -35,8 +35,8 @@ use crate::sidebar::thread_menu::{
 };
 use crate::theme::{hsla, hsla_alpha};
 
-/// Height of one queued message row: the band between two hairlines. The first row's band runs
-/// from the tray's top border, and the last row's down to the composer's top edge, so every band
+/// Height of one queued message row: the band between two hairlines. The top row's band runs
+/// from the tray's top border, and the bottom row's down to the composer's top edge, so every band
 /// is this tall.
 pub(super) const ROW_HEIGHT_PX: f32 = 30.0;
 /// The hairline between two rows, and the tray's border, are this thick.
@@ -72,7 +72,7 @@ pub(super) const ROW_PAD_RIGHT_PX: f32 = 6.0;
 pub(super) const ICON_BUTTON_PX: f32 = 24.0;
 /// The icon buttons' hover box is concentric with the tray's corner: the tray's radius less the
 /// button's inset from the tray's outer edge on the tighter axis (the border and the space above
-/// the button in its band), as in the model picker's rail tiles. The `…` button of the first row
+/// the button in its band), as in the model picker's rail tiles. The `…` button of the top row
 /// sits in the tray's top-right corner, so its box follows that curve.
 pub(super) const ICON_BUTTON_RADIUS_PX: f32 =
     TRAY_RADIUS_PX - (LINE_PX + min_f32(ROW_PAD_RIGHT_PX, (ROW_HEIGHT_PX - ICON_BUTTON_PX) / 2.0));
@@ -87,10 +87,10 @@ const DARK_ROW_HOVER_LIFT: f32 = 0.08;
 /// The open pile's shadow over the thread: black at this opacity, cast upward.
 const DARK_OPEN_SHADOW_ALPHA: f32 = 0.45;
 const LIGHT_OPEN_SHADOW_ALPHA: f32 = 0.14;
-/// How far past the composer's fill toward the foreground the dark button hover sits. Dark has so
-/// little room between the tray and the composer that a button hover of exactly the composer's
-/// fill reads only faintly above the row; this small lift keeps it about the composer's fill.
-const DARK_BUTTON_HOVER_LIFT: f32 = 0.02;
+/// How far from the composer's fill toward the foreground a hovered button's fill sits: a step
+/// above the hovered row, so the button reads as raised (Nick, 2026-12-06, design lab).
+const LIGHT_BUTTON_HOVER_LIFT: f32 = 0.12;
+const DARK_BUTTON_HOVER_LIFT: f32 = 0.14;
 /// An optimistic order the server has not confirmed is dropped after this long.
 const ORDER_OVERRIDE_TTL: Duration = Duration::from_secs(5);
 
@@ -119,7 +119,8 @@ pub(super) fn peek_cards(items: usize) -> usize {
 
 /// Where moving the row at `from` to `slot` puts it, as the `beforeRunId` of `queued-run.reorder`.
 ///
-/// `slot` is a gap between rows: `0` is above the first row and `run_ids.len()` is below the last.
+/// `slot` is a gap between rows in send order: `0` is before the first message (below it, by the
+/// composer) and `run_ids.len()` is after the last (above the top row).
 /// Returns `None` when the move changes nothing (the row's own gaps, or a gap that is not there),
 /// `Some(None)` to send the row to the end of the queue, and `Some(Some(id))` to put it right
 /// before that run.
@@ -357,6 +358,13 @@ impl Render for QueueDragPreview {
     }
 }
 
+/// One band of the pile, with its index in send order among its kind.
+#[derive(Clone, Copy)]
+enum Band<'a> {
+    Queued(usize, &'a QueueRow),
+    Pending(usize, &'a PendingSendRow),
+}
+
 /// One queued message as the tray draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct QueueRow {
@@ -440,15 +448,19 @@ pub(super) fn row_hover_fill(tokens: &Tokens) -> conn_theme::Rgba {
     )
 }
 
-/// The icon buttons' hover, pressed and menu-open fill: about the composer's fill, a clear step
-/// above the hovered row they sit in. Light uses the composer's fill; dark lifts it a touch.
+/// The icon buttons' hover, pressed and menu-open fill: the composer's fill with more of the
+/// foreground than a hovered row, so the button sits lighter than the row it is on.
 #[must_use]
 pub(super) fn button_hover_fill(tokens: &Tokens) -> conn_theme::Rgba {
-    let composer = super::composer::composer_fill(tokens);
-    match tokens.appearance {
-        conn_theme::Appearance::Light => composer.with_alpha(1.0),
-        conn_theme::Appearance::Dark => mix(composer, tokens.foreground, DARK_BUTTON_HOVER_LIFT),
-    }
+    let amount = match tokens.appearance {
+        conn_theme::Appearance::Light => LIGHT_BUTTON_HOVER_LIFT,
+        conn_theme::Appearance::Dark => DARK_BUTTON_HOVER_LIFT,
+    };
+    mix(
+        super::composer::composer_fill(tokens),
+        tokens.foreground,
+        amount,
+    )
 }
 
 /// The tray's surface colours: the fill, and the border it shares with the composer.
@@ -935,7 +947,8 @@ impl ChatView {
     ///
     /// Closed, the tray shows only the first in line. Open, it shows every row (up to
     /// [`MAX_OPEN_ROWS`], then it scrolls) and grows upward over the thread, while the pile keeps
-    /// its closed height, so the composer stays where it is.
+    /// its closed height, so the composer stays where it is. The first in line stays right above
+    /// the composer, open or closed, and later rows stack upward from it (Nick, 2026-12-06).
     pub(super) fn render_queue_tray(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
         let rows = self.queue_rows();
         if rows.is_empty() && self.pending_sends.is_empty() {
@@ -968,28 +981,42 @@ impl ChatView {
         #[cfg(test)]
         let list = gpui_kit::TestSupportExt::test_support(list);
         let mut list = list;
-        // The hairlines stay, also beside a hovered or edited row (Nick, 2026-12-06).
-        let mut divider_index = 0;
-        let mut divider = || {
-            divider_index += 1;
-            row_divider(divider_index, border)
-        };
-        for (index, row) in rows.iter().enumerate().take(shown) {
-            if index > 0 {
-                list = list.child(divider());
-            }
-            list = list.child(self.render_queue_row(index, total, row, drop_slot, cx));
-        }
-        for (index, pending) in self
-            .pending_sends
+        // Send order is bottom to top: the queued messages, then the ones on their way. The list
+        // draws top to bottom, so it takes them in reverse.
+        let bands: Vec<Band<'_>> = rows
             .iter()
             .enumerate()
-            .take(shown.saturating_sub(total))
-        {
-            if total > 0 || index > 0 {
-                list = list.child(divider());
+            .map(|(index, row)| Band::Queued(index, row))
+            .chain(
+                self.pending_sends
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| Band::Pending(index, row)),
+            )
+            .take(shown)
+            .collect();
+        // Each row's hairline sits below it, between it and the row nearer the composer; the
+        // hairlines stay, also beside a hovered or edited row (Nick, 2026-12-06).
+        for (position, band) in bands.iter().rev().enumerate() {
+            let top = position == 0;
+            if !top {
+                list = list.child(row_divider(position, border));
             }
-            list = list.child(self.render_pending_send_row(index, pending));
+            list = list.child(match *band {
+                Band::Queued(index, row) => {
+                    self.render_queue_row(index, total, row, top, drop_slot, cx)
+                }
+                Band::Pending(index, row) => self.render_pending_send_row(index, row, top),
+            });
+        }
+        // Open, the rows start scrolled to the end, so the first in line sits at the composer,
+        // and they stay there while the pointer has not scrolled them away.
+        let (offset, max) = (
+            self.queue.scroll.offset().y,
+            self.queue.scroll.max_offset().y,
+        );
+        if (f32::from(max).abs() - f32::from(offset).abs()).abs() <= 0.5 {
+            self.queue.scroll.scroll_to_bottom();
         }
 
         let shadow_alpha = match self.tokens.appearance {
@@ -1051,8 +1078,8 @@ impl ChatView {
     }
 
     /// A message on its way: a turning arc, its text, and whether it waits for the connection.
-    /// It has no actions: the server does not have it yet.
-    fn render_pending_send_row(&self, index: usize, row: &PendingSendRow) -> AnyElement {
+    /// It has no actions: the server does not have it yet. `top` is the pile's top row.
+    fn render_pending_send_row(&self, index: usize, row: &PendingSendRow, top: bool) -> AnyElement {
         let tokens = &self.tokens;
         let muted = hsla(tokens.muted_foreground);
         let status = row.status();
@@ -1074,6 +1101,7 @@ impl ChatView {
             .h(px(ROW_HEIGHT_PX))
             .pl(px(ROW_PAD_LEFT_PX))
             .pr(px(ROW_PAD_LEFT_PX))
+            .when(top, |el| el.rounded_t(px(TRAY_RADIUS_PX - LINE_PX)))
             .child(
                 div()
                     .flex()
@@ -1118,6 +1146,7 @@ impl ChatView {
         index: usize,
         total: usize,
         row: &QueueRow,
+        top: bool,
         drop_slot: Option<usize>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -1145,8 +1174,10 @@ impl ChatView {
             .menu
             .as_ref()
             .is_some_and(|menu| menu.run_id == run_id);
-        let line_above = drop_slot == Some(index);
-        let line_below = drop_slot == Some(total) && index + 1 == total;
+        // Gap `index` (before this message in send order) lies below the row, toward the
+        // composer; the gap after the last message lies above the top row.
+        let line_below = drop_slot == Some(index);
+        let line_above = drop_slot == Some(total) && index + 1 == total;
 
         let icon_button = |element_id: String, ax_id: String, label: &'static str| {
             div()
@@ -1300,9 +1331,9 @@ impl ChatView {
             .h(px(ROW_HEIGHT_PX))
             .pl(px(ROW_PAD_LEFT_PX))
             .pr(px(ROW_PAD_RIGHT_PX))
-            // The first row's fill meets the tray's rounded top: concentric with it, inside the
+            // The top row's fill meets the tray's rounded top: concentric with it, inside the
             // border. The other rows' fills are square bands between the hairlines.
-            .when(index == 0, |el| {
+            .when(top, |el| {
                 el.rounded_t(px(TRAY_RADIUS_PX - LINE_PX))
             })
             .when(is_editing, |el| el.bg(hsla_alpha(tokens.primary, 0.12)))
@@ -1347,11 +1378,12 @@ impl ChatView {
                     move |view, event: &DragMoveEvent<QueueDrag>, _window, cx| {
                         let dragged = event.drag(cx).run_id.clone();
                         let position = event.event.position;
+                        // The upper half is the gap above the row: after it in send order.
                         let slot = event.bounds.contains(&position).then(|| {
                             if position.y <= event.bounds.center().y {
-                                index
-                            } else {
                                 index + 1
+                            } else {
+                                index
                             }
                         });
                         view.note_queue_drag_over(&dragged, slot, cx);
@@ -1465,8 +1497,9 @@ fn drop_line(color: Hsla, top: bool) -> AnyElement {
 mod tests {
     use super::{
         ICON_BUTTON_PX, ICON_BUTTON_RADIUS_PX, LINE_PX, QueueMenuAction, ROW_HEIGHT_PX,
-        ROW_PAD_RIGHT_PX, TRAY_RADIUS_PX, menu_actions, moved_order, peek_cards, preview_text,
-        reorder_target, row_hover_fill, rows_max_height_px, step_cursor, step_slot, tray_fill,
+        ROW_PAD_RIGHT_PX, TRAY_RADIUS_PX, button_hover_fill, menu_actions, moved_order, peek_cards,
+        preview_text, reorder_target, row_hover_fill, rows_max_height_px, step_cursor, step_slot,
+        tray_fill,
     };
     use crate::chat::composer::composer_fill;
     use conn_theme::{Appearance, Rgba, Tokens};
@@ -1578,6 +1611,48 @@ mod tests {
                 "{theme_id}: row hover {row} is not clearly lighter than the tray {tray}"
             );
         }
+    }
+
+    #[test]
+    fn a_hovered_button_is_the_composer_plus_more_foreground_than_its_row() {
+        // Nick, 2026-12-06: composer fill plus 14% foreground in dark, 12% in light, so the
+        // button reads raised on its hovered row.
+        for (theme_id, lift) in [("dark-ocean", 0.14_f32), ("t3-code-light", 0.12)] {
+            let tokens = tokens_for(theme_id);
+            let (composer, fg) = (composer_fill(&tokens), tokens.foreground);
+            let button = button_hover_fill(&tokens);
+            for (got, from, to) in [
+                (button.r, composer.r, fg.r),
+                (button.g, composer.g, fg.g),
+                (button.b, composer.b, fg.b),
+            ] {
+                assert!(
+                    (got - (from + (to - from) * lift)).abs() < 1e-5,
+                    "{theme_id}: button hover {button:?} is not the composer {composer:?} with \
+                     {lift} of the foreground"
+                );
+            }
+        }
+        // Dark: the button sits lighter than its hovered row. Light: the foreground is dark, so
+        // the same recipe puts the button a clear step darker than the row instead.
+        let tokens = tokens_for("dark-ocean");
+        let (row, button) = (
+            luma(row_hover_fill(&tokens)),
+            luma(button_hover_fill(&tokens)),
+        );
+        assert!(
+            button > row + 4.0 / 255.0,
+            "dark: button hover {button} is not lighter than the row hover {row}"
+        );
+        let tokens = tokens_for("t3-code-light");
+        let (row, button) = (
+            luma(row_hover_fill(&tokens)),
+            luma(button_hover_fill(&tokens)),
+        );
+        assert!(
+            (button - row).abs() > 4.0 / 255.0,
+            "light: button hover {button} does not read apart from the row hover {row}"
+        );
     }
 
     #[test]

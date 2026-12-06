@@ -249,13 +249,13 @@ fn luma(p: image::Rgba<u8>) -> f32 {
 }
 
 /// In dark and light, the open pile's hovered row is clearly lighter than the tray around it (the
-/// composer's fill plus a little foreground), and a hovered Steer, trash or ⋯ button still reads
-/// apart from the row it sits in.
+/// composer's fill plus a little foreground), and a hovered Steer, trash or ⋯ button reads apart
+/// from the row it sits in: lighter in dark, a step darker in light.
 ///
 /// The rows sit under the composer's shadow, so its alpha and dither move them a little; each
 /// sample is the mean of a 5x5 patch.
 #[test]
-fn a_hovered_row_is_clearly_lighter_than_the_tray_and_its_buttons_show_on_it() {
+fn a_hovered_row_is_clearly_lighter_than_the_tray_and_its_buttons_step_apart() {
     let mut ctx = headless_context();
     for (theme_id, theme) in THEMES {
         let (window, _) =
@@ -286,8 +286,14 @@ fn a_hovered_row_is_clearly_lighter_than_the_tray_and_its_buttons_show_on_it() {
             let tray = at(rows[1].left() + px(30.0), rows[1].center().y);
             let band = at(rows[0].left() + px(30.0), rows[0].center().y);
             let fill = at(button.left() + px(3.0), button.center().y);
+            // Dark: the hovered button sits lighter than its row, so it reads raised. Light:
+            // composer plus 12% of the dark foreground is a clear step darker than the row.
+            let button_apart = match theme {
+                "dark" => fill > band + 4.0,
+                _ => (fill - band).abs() > 4.0,
+            };
             assert!(
-                band > tray + 4.0 && (fill - band).abs() > 2.0,
+                band > tray + 4.0 && button_apart,
                 "{theme}, {label}: tray {tray}, hovered row {band}, hovered button {fill}"
             );
         }

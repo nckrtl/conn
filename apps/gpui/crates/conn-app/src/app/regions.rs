@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 
 use super::ConnApp;
+use crate::sidebar::badge_motion::BadgeMotion;
 
 /// Which slice of the root a [`ShellRegion`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +74,17 @@ impl Render for ShellRegion {
 pub(crate) struct ShellRegions {
     pub(crate) sidebar: Entity<ShellRegion>,
     pub(crate) header: Entity<ShellRegion>,
+    /// The turning badges, drawn over the cached sidebar: a tick redraws them alone.
+    pub(crate) badges: Entity<BadgeMotion>,
 }
 
 impl ShellRegions {
-    pub(crate) fn new(cx: &mut Context<'_, ConnApp>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, ConnApp>) -> Self {
         let app = cx.entity();
         Self {
             sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, cx)),
             header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, cx)),
+            badges: cx.new(|cx| BadgeMotion::new(window, cx)),
         }
     }
 }

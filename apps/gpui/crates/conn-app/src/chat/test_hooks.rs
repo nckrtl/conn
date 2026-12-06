@@ -36,6 +36,11 @@ impl ChatView {
         self.goal.banner().cloned()
     }
 
+    /// Test helper: whether the goal tray's last render asked its glyph to turn.
+    pub(crate) fn goal_glyph_turning_for_test(&self) -> bool {
+        self.goal_glyph_turning.get()
+    }
+
     /// Test helper: the annotation strip above the composer, if shown.
     pub(crate) fn annotation_banner_for_test(&self) -> Option<super::AnnotationBanner> {
         self.annotation_banner.clone()

@@ -582,6 +582,7 @@ impl ConnApp {
         let hover_environment_label = self.hover_environment_label(hover_open_for);
         let hover_server_config = self.active_server_config();
         let machine_icons = self.linked.machine_icons();
+        let turning = self.regions.badges.read(cx).badges().clone();
         div()
             .flex()
             .flex_row()
@@ -597,7 +598,16 @@ impl ConnApp {
             ))
             .child(render_thread_sidebar(
                 &self.shell,
-                &crate::sidebar::thread_list::SidebarAgents::new(&self.shell, |id| self.thread(id)),
+                &crate::sidebar::thread_list::SidebarAgents::new(
+                    &self.shell,
+                    |id| self.thread(id),
+                    super::offline::offline_environments(
+                        &self.linked,
+                        &self.orbit.fleet,
+                        &self.connection_watch,
+                        self.connection.is_some().then_some(self.status.as_ref()),
+                    ),
+                ),
                 &self.layout,
                 &self.orbit.workspaces,
                 self.active_workspace.as_deref(),
@@ -656,6 +666,7 @@ impl ConnApp {
                     rect: self.thread_hover.row_rect(),
                 },
                 &mut self.sidebar_tree,
+                &turning,
                 &self.tokens,
                 &self.geometry,
                 window,
@@ -835,6 +846,8 @@ impl Render for ConnApp {
             let width = crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
+                // Over the cached rows, under everything drawn after them.
+                .child(self.regions.badges.clone())
                 .child(self.render_seam(false, viewport_w, cx));
         }
 

@@ -67,6 +67,7 @@ mod seams;
 mod selection_perf;
 mod sidebar;
 mod sidebar_keys;
+mod status_badges;
 mod terminal_environment;
 mod theme_boot;
 mod timeline;

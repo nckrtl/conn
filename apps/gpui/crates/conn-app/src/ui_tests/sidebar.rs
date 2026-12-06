@@ -883,32 +883,6 @@ pub(super) fn goal_sidebar_shell() -> ShellState {
     shell
 }
 
-#[gpui_kit::test]
-fn a_thread_pursuing_a_goal_shows_the_goal_badge_not_working(cx: &mut TestAppContext) {
-    let (window, app) = mount_app(cx);
-    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(goal_sidebar_shell(), cx)));
-    render_twice(cx, window);
-    for (title, badge, not) in [
-        // A working agent with a goal.
-        ("Write the cache schema migration", "Goal", "Working"),
-        // A goal thread keeps its badge while its agents work for it.
-        ("Build Conn Server thread cache", "Goal", "Waiting"),
-        // A question the user owes beats the goal.
-        ("Review cache invalidation", "Question", "Goal"),
-        // A paused goal is plain work.
-        ("Foreground sync on resume", "Working", "Goal"),
-    ] {
-        assert!(
-            labelled(cx, window, &format!("{badge}: {title}")),
-            "{title}: {badge}"
-        );
-        assert!(
-            !labelled(cx, window, &format!("{not}: {title}")),
-            "{title}: not {not}"
-        );
-    }
-}
-
 fn running_agent_record(child: &str) -> conn_state::SubagentRecord {
     conn_state::SubagentRecord {
         id: format!("task-{child}"),

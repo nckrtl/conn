@@ -360,10 +360,15 @@ pub(crate) struct ChatView {
     annotation_banner: Option<annotation_banner::AnnotationBanner>,
     /// The annotation strip's Send / Stop button: a Tab stop.
     annotation_banner_focus: gpui_kit::FocusHandle,
-    /// The open thread's `/goal` strip above the composer (`set_goal`).
+    /// The open thread's `/goal` tray under the composer card (`set_goal`).
     goal: goal_banner::GoalState,
-    /// The goal strip's Clear, Pause/Resume and dismiss buttons: Tab stops.
-    goal_focus: [gpui_kit::FocusHandle; 3],
+    /// The goal tray's buttons (`goal_banner::FOCUS_*`): Tab stops.
+    goal_focus: [gpui_kit::FocusHandle; goal_banner::FOCUS_COUNT],
+    /// The goal's objective while it is edited in place.
+    goal_edit: Option<goal_banner::GoalEdit>,
+    /// Whether the goal tray's last render asked its glyph to turn.
+    #[cfg(test)]
+    goal_glyph_turning: std::cell::Cell<bool>,
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -580,6 +585,14 @@ impl ChatView {
         });
 
         let composer = cx.new(|cx| Composer::new(tokens.clone(), connection.clone(), window, cx));
+        // The goal tray tucks under the composer card.
+        let goal_tray = cx.new({
+            let chat = cx.weak_entity();
+            |_| goal_banner::GoalTray::new(chat)
+        });
+        composer.update(cx, |composer, _| {
+            composer.set_below_card(Some(goal_tray.into()))
+        });
         let input_sub = cx.subscribe(
             &composer,
             |this, _, event: &ComposerEvent, cx| match event {
@@ -685,11 +698,10 @@ impl ChatView {
             annotation_banner: None,
             annotation_banner_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             goal: goal_banner::GoalState::default(),
-            goal_focus: [
-                cx.focus_handle().tab_index(0).tab_stop(true),
-                cx.focus_handle().tab_index(0).tab_stop(true),
-                cx.focus_handle().tab_index(0).tab_stop(true),
-            ],
+            goal_focus: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
+            goal_edit: None,
+            #[cfg(test)]
+            goal_glyph_turning: std::cell::Cell::new(false),
             thread_id: None,
             thread_title: None,
             synchronized: true,

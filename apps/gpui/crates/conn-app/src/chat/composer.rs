@@ -239,6 +239,9 @@ pub(crate) struct Composer {
     is_draft: bool,
     /// Mirrors Conn's `settings.persistComposerContextStrip` (`BranchToolbar.logic.ts:72`).
     persist_context_strip: bool,
+    /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
+    /// top.
+    below_card: Option<gpui_kit::AnyView>,
     submitting: bool,
     runtime_mode: String,
     /// The user's default permission mode; the footer chip hides while the thread matches it.
@@ -440,6 +443,7 @@ impl Composer {
             worktree_active: false,
             is_draft: false,
             persist_context_strip: false,
+            below_card: None,
             submitting: false,
             runtime_mode: "full-access".to_owned(),
             default_runtime_mode: "full-access".to_owned(),
@@ -686,6 +690,11 @@ impl Composer {
     }
 
     /// Replaces active theme tokens.
+    /// Sets what tucks under the card's bottom edge (the goal tray).
+    pub(crate) fn set_below_card(&mut self, view: Option<gpui_kit::AnyView>) {
+        self.below_card = view;
+    }
+
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         if self.tokens == tokens {
             return;

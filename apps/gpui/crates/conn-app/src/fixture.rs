@@ -155,7 +155,7 @@ pub(crate) fn demo_shell_state() -> ShellState {
 /// Prefers [`ShellState::activity`] once `conn-state`'s reducer populates it,
 /// and falls back to inspecting the decoded [`ThreadShell`] fields while
 /// running against the stub `conn-state` crate. The sidebar now resolves Conn's full status
-/// pills (`sidebar::thread_list::resolve_row_status`); fixture tests still use this.
+/// pills (`sidebar::row_status::resolve_row_status`); fixture tests still use this.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn thread_activity(shell: &ShellState, thread: &ThreadShell) -> ThreadActivity {

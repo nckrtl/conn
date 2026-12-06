@@ -23,6 +23,9 @@ fn tailwind_emerald_700() -> Rgba {
 fn tailwind_emerald_400() -> Rgba {
     oklch_to_rgba(0.765, 0.177, 163.223, 1.0)
 }
+fn tailwind_pink_400() -> Rgba {
+    oklch_to_rgba(0.718, 0.202, 349.761, 1.0)
+}
 
 /// Derives every semantic and macOS shell token from `theme`, mirroring
 /// `html[data-theme-id]` + `:root`/`:root.dark` + `html.electron-macos` in `index.css`.
@@ -89,6 +92,8 @@ pub(crate) fn derive_tokens(theme: &ThemeDefinition) -> Tokens {
     // Non-themed status colors (`index.css` lines 1201-1262).
     let info = tailwind_blue_500();
     let success = tailwind_emerald_500();
+    // A thread's `/goal` (Nick, 2026-12-06): pink in every theme.
+    let goal = tailwind_pink_400();
     let (info_foreground, success_foreground) = match theme.appearance {
         Appearance::Light => (tailwind_blue_700(), tailwind_emerald_700()),
         Appearance::Dark => (tailwind_blue_400(), tailwind_emerald_400()),
@@ -282,6 +287,7 @@ pub(crate) fn derive_tokens(theme: &ThemeDefinition) -> Tokens {
         info_foreground,
         success,
         success_foreground,
+        goal,
         sidebar,
         sidebar_foreground,
         sidebar_muted_foreground,

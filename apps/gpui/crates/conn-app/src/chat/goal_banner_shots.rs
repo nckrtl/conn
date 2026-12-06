@@ -230,6 +230,86 @@ fn the_goal_tray_tucks_under_the_composer_on_one_line() {
     }
 }
 
+/// Pixels of the window that changed between `before` and `after`, outside `keep_out` (grown by
+/// 2pt), where the pointer's own hover fills draw.
+fn changed_outside(
+    before: &RgbaImage,
+    after: &RgbaImage,
+    scale: f32,
+    keep_out: Bounds<Pixels>,
+) -> usize {
+    let dev = |points: f32| (points * scale).round() as i64;
+    let (l, r) = (
+        dev(f32::from(keep_out.left()) - 2.0),
+        dev(f32::from(keep_out.right()) + 2.0),
+    );
+    let (t, b) = (
+        dev(f32::from(keep_out.top()) - 2.0),
+        dev(f32::from(keep_out.bottom()) + 2.0),
+    );
+    before
+        .enumerate_pixels()
+        .filter(|(x, y, p)| {
+            let (x, y) = (i64::from(*x), i64::from(*y));
+            let inside = (l..r).contains(&x) && (t..b).contains(&y);
+            !inside && *p != after.get_pixel(x as u32, y as u32)
+        })
+        .count()
+}
+
+/// The screen after the pointer rests on the element labelled `label` past a tooltip's delay.
+fn rest_on(ctx: &mut HeadlessAppContext, window: AnyWindowHandle, label: &str) -> RgbaImage {
+    let at = bounds_of(ctx, window, label).center();
+    super::card_shots::hover(ctx, window, at);
+    ctx.advance_clock(std::time::Duration::from_secs(3));
+    settle(ctx, window);
+    ctx.capture_screenshot(window)
+        .unwrap_or_else(|error| panic!("no screenshot: {error}"))
+}
+
+/// Resting on the objective shows nothing outside the tray: no last-check reason on hover
+/// (Nick, 2026-12-06). Resting on Edit does show its tooltip there, so the check would see one.
+#[test]
+fn hovering_the_objective_shows_no_last_check_reason() {
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        let (name, provider, thread_status, goal) = scenes()
+            .into_iter()
+            .find(|(name, ..)| *name == "claude-active")
+            .unwrap_or_else(|| panic!("no claude-active scene"));
+        assert!(goal["lastCheck"].is_string(), "the scene has a last check");
+        let (window, _) = open_goal_scene(&mut ctx, theme_id, provider, thread_status, goal);
+        let tray = strip_bounds(&mut ctx, window);
+        let before = ctx
+            .capture_screenshot(window)
+            .unwrap_or_else(|error| panic!("no screenshot: {error}"));
+        let scale = before.width() as f32 / WIDTH_PX;
+        let label = ctx
+            .update_window(window, |_, w, _| {
+                w.elements()
+                    .iter()
+                    .filter_map(|e| e.label().map(|l| l.to_string()))
+                    .find(|l| l.starts_with("Goal active. "))
+            })
+            .unwrap_or_else(|error| panic!("no window: {error}"))
+            .unwrap_or_else(|| panic!("{theme} {name}: no tray label"));
+        assert!(!label.contains("Last check"), "{theme} {name}: {label}");
+
+        let objective = rest_on(&mut ctx, window, &label);
+        let changed = changed_outside(&before, &objective, scale, tray);
+        assert_eq!(
+            changed, 0,
+            "{theme} {name}: resting on the objective drew {changed} pixels outside the tray"
+        );
+        let edit = rest_on(&mut ctx, window, "Edit goal");
+        let changed = changed_outside(&before, &edit, scale, tray);
+        assert!(
+            changed > 100,
+            "{theme} {name}: Edit's tooltip shows outside the tray ({changed} pixels)"
+        );
+    }
+}
+
 /// Renders each goal scene in dark and light to `<dir>/<prefix>-<theme>-<scene>.png`.
 ///
 /// `CONN_GOAL_SHOTS_DIR=<dir> CONN_GOAL_SHOTS_PREFIX=after cargo test -p conn-app

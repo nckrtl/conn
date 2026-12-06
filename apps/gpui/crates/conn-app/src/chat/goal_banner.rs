@@ -3,8 +3,8 @@
 //! It is the queue tray turned upside down: inset from the card's sides, its top tucked behind
 //! the card's bottom edge, with rounded bottom corners. One line shows the open thread's goal
 //! from the thread shell (`goal`): its glyph, `Goal`, a status chip, the objective and its meta
-//! (Claude's checks; Codex's tokens and time). The last check's reason shows in the objective's
-//! tooltip.
+//! (Claude's checks; Codex's tokens and time). The last check's reason shows nowhere: not
+//! inline, not on hover (Nick, 2026-12-06).
 //!
 //! Its actions are icons: Codex goals pause and resume (Claude cannot pause a goal), Edit turns
 //! the objective into a field whose Enter or ✓ sends `/goal <text>` (a replace, which restarts
@@ -131,8 +131,6 @@ pub(crate) struct GoalBanner {
     pub(crate) status: GoalStatus,
     /// Claude's evaluated turns.
     pub(crate) checks: Option<i64>,
-    /// Why the last check did not pass (Claude's stop hook feedback).
-    pub(crate) last_check: Option<String>,
     /// Codex's token and time use, such as `12.4k tokens · 3m 5s`.
     pub(crate) usage: Option<String>,
     /// Codex can pause and resume its goals; Claude cannot.
@@ -175,9 +173,6 @@ impl GoalBanner {
         ];
         parts.extend(self.checks_label());
         parts.extend(self.usage.clone());
-        if let Some(check) = &self.last_check {
-            parts.push(format!("Last check: {check}"));
-        }
         parts.join(". ")
     }
 }
@@ -231,12 +226,6 @@ pub(crate) fn goal_banner(input: &GoalInput) -> Option<GoalBanner> {
         objective: objective.to_owned(),
         status,
         checks: goal.checks,
-        last_check: goal
-            .last_check
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
         usage: usage(goal),
         pausable: input.driver == "codex",
     })
@@ -309,7 +298,6 @@ impl GoalState {
                     started = Some(self.cleared_seq);
                     self.banner = Some(GoalBanner {
                         status: GoalStatus::Cleared,
-                        last_check: None,
                         usage: None,
                         ..prev
                     });
@@ -719,13 +707,7 @@ impl ChatView {
                         hsla_alpha(tokens.foreground, ROW_TEXT_ALPHA)
                     })
                     .child(banner.objective.clone());
-                // The last check's reason, on hover: the tray keeps to one line.
-                match banner.last_check.as_ref().filter(|_| !settled) {
-                    Some(check) => text
-                        .conn_tooltip(format!("Last check: {check}"), tokens)
-                        .into_any_element(),
-                    None => text.into_any_element(),
-                }
+                text.into_any_element()
             }
         };
         let turning = banner.glyph_turns();
@@ -855,7 +837,6 @@ mod tests {
         .expect("banner");
         assert_eq!(banner.status, GoalStatus::Active);
         assert_eq!(banner.checks_label().as_deref(), Some("2 checks"));
-        assert_eq!(banner.last_check.as_deref(), Some("Tests fail"));
         assert_eq!(banner.pause_action(), None);
     }
 

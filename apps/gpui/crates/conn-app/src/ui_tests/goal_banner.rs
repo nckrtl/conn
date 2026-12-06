@@ -162,7 +162,7 @@ fn a_claude_goal_shows_its_objective_status_and_checks(cx: &mut TestAppContext) 
         "Claude goals never pause"
     );
 
-    // A failed check: the stop hook's feedback counts a check and says why.
+    // A failed check counts a check; its reason is not shown, even to assistive tech.
     mounted.push(
         cx,
         "claudeAgent",
@@ -170,10 +170,7 @@ fn a_claude_goal_shows_its_objective_status_and_checks(cx: &mut TestAppContext) 
     );
     let label = mounted.strip_label(cx).expect("a goal strip");
     assert!(label.contains("1 check"), "{label}");
-    assert!(
-        label.contains("Last check: Two tests still fail in conn-state"),
-        "{label}"
-    );
+    assert!(!label.contains("Two tests still fail"), "{label}");
     mounted.push(
         cx,
         "claudeAgent",
@@ -181,7 +178,6 @@ fn a_claude_goal_shows_its_objective_status_and_checks(cx: &mut TestAppContext) 
     );
     let banner = mounted.banner(cx).expect("a goal strip");
     assert_eq!(banner.checks_label().as_deref(), Some("3 checks"));
-    assert_eq!(banner.last_check.as_deref(), Some("One test still fails"));
     assert!(mounted.shows(cx, &banner.a11y_label()));
     assert!(!mounted.shows(cx, "Pause goal"));
 }

@@ -984,7 +984,18 @@ impl Render for Composer {
                 },
                 |el, surface| el.child(surface),
             )
-            .child(card);
+            .child(match self.below_card.clone().filter(|_| !self.is_draft) {
+                // The tray comes first so the card paints over its tucked top; the reversed
+                // column still shows it below the card.
+                Some(tray) => div()
+                    .flex()
+                    .flex_col_reverse()
+                    .w_full()
+                    .child(tray)
+                    .child(card)
+                    .into_any_element(),
+                None => card.into_any_element(),
+            });
         if !self.is_draft {
             root = if self.persist_context_strip {
                 root.child(self.render_context_strip(&tokens, cx))

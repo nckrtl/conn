@@ -13,9 +13,7 @@ use crate::store::{Draft, StoreResult, Tx};
 
 use super::message::message_dispatch;
 use super::run::{finish_run, start_next_queued};
-use super::{
-    Outcome, decode, live_thread, queued_runs, queued_runs_in_delivery_order,
-};
+use super::{Outcome, decode, live_thread, queued_runs, queued_runs_in_delivery_order};
 
 /// `OrchestrationV2Run.kind` of an annotation run.
 const ANNOTATION_KIND: &str = "annotation";
@@ -72,7 +70,11 @@ fn run_annotations(run: &Value) -> Vec<Value> {
 /// the lead. Claims go by id only: annotations queued in other threads belong to them.
 pub(crate) fn prompt(annotations: &[Value]) -> String {
     let number = |a: &Value| format!("#{}", a["number"].as_i64().unwrap_or(0));
-    let numbers = annotations.iter().map(number).collect::<Vec<_>>().join(", ");
+    let numbers = annotations
+        .iter()
+        .map(number)
+        .collect::<Vec<_>>()
+        .join(", ");
     let lead = if annotations.len() == 1 {
         format!("1 annotation is waiting ({numbers}).")
     } else {

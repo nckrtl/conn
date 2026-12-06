@@ -87,7 +87,11 @@ pub(super) async fn claim(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?;
     acting_caller(cx).await?;
     let project = caller_project(cx).await?;
-    let caller = cx.require_thread("Annotations").map_err(plain)?.thread_id.clone();
+    let caller = cx
+        .require_thread("Annotations")
+        .map_err(plain)?
+        .thread_id
+        .clone();
     let store = store(cx)?;
     // Without an id, only annotations no other thread queued.
     let Some(mut claimed) = store

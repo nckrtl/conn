@@ -172,7 +172,7 @@ pub trait AnnotationRuns: Send + Sync + std::fmt::Debug {
         thread_id: String,
         project_id: String,
         annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<Vec<(String, String)>, AnnotationError>>;
+    ) -> BoxFuture<'_, Result<Vec<conn_engine::QueuedAnnotation>, AnnotationError>>;
 
     /// `annotations` are `project_id`'s records now: queued runs follow them.
     fn refresh(
@@ -188,13 +188,15 @@ impl AnnotationRuns for EngineProjects {
         thread_id: String,
         project_id: String,
         annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<Vec<(String, String)>, AnnotationError>> {
+    ) -> BoxFuture<'_, Result<Vec<conn_engine::QueuedAnnotation>, AnnotationError>> {
         Box::pin(async move {
             self.0
                 .enqueue_annotations(thread_id, project_id, annotations)
                 .await
                 .map_err(|e| match e {
-                    conn_engine::EngineError::Rejected(reason) => AnnotationError::Invalid { reason },
+                    conn_engine::EngineError::Rejected(reason) => {
+                        AnnotationError::Invalid { reason }
+                    }
                     conn_engine::EngineError::Internal(error) => {
                         eprintln!("annotations: Could not queue the annotations. {error}");
                         AnnotationError::store("Could not queue the annotations.")
@@ -928,10 +930,7 @@ impl Annotations {
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
         let refreshed = match self.records_locked(project_id).await {
-            Ok(records) => runs
-                .refresh(project_id.to_owned(), records)
-                .await
-                .map_err(|e| e.to_string()),
+            Ok(records) => runs.refresh(project_id.to_owned(), records).await,
             Err(e) => Err(e.to_string()),
         };
         if let Err(error) = refreshed {
@@ -994,10 +993,10 @@ impl Annotations {
         let queued = runs
             .enqueue(thread_id.clone(), project_id.to_owned(), chosen)
             .await?;
-        let annotation_ids: Vec<String> = queued.iter().map(|(_, id)| id.clone()).collect();
+        let annotation_ids: Vec<String> = queued.iter().map(|q| q.annotation_id.clone()).collect();
         self.set_queued_thread_locked(project_id, &annotation_ids, Some(&thread_id))
             .await?;
-        Ok(queued.into_iter().map(|(run, _)| run).collect())
+        Ok(queued.into_iter().map(|q| q.run_id).collect())
     }
 
     /// Sets `queued_thread_id` on `ids` of the project and announces the change, under the
@@ -1071,7 +1070,8 @@ impl Annotations {
         for (project_id, ids) in by_project {
             let lock = self.project_lock(&project_id);
             let _guard = lock.lock().await;
-            self.set_queued_thread_locked(&project_id, &ids, None).await?;
+            self.set_queued_thread_locked(&project_id, &ids, None)
+                .await?;
         }
         Ok(())
     }

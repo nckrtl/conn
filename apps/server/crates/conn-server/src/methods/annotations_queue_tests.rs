@@ -85,29 +85,35 @@ impl Fixture {
     }
 
     async fn thread(&self, thread: &str) {
-        self.dispatch(json!({"type": "thread.create", "commandId": format!("create-{thread}"),
+        self.dispatch(
+            json!({"type": "thread.create", "commandId": format!("create-{thread}"),
             "threadId": thread, "projectId": self.project, "title": "Thread",
             "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
             "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
-            "worktreePath": null, "createdBy": "user", "creationSource": "web"}))
-            .await;
+            "worktreePath": null, "createdBy": "user", "creationSource": "web"}),
+        )
+        .await;
     }
 
     /// A thread whose first turn hangs, so annotation runs queue behind it.
     async fn busy_thread(&self, thread: &str) {
         self.thread(thread).await;
-        self.dispatch(json!({"type": "message.dispatch", "commandId": format!("hang-{thread}"),
+        self.dispatch(
+            json!({"type": "message.dispatch", "commandId": format!("hang-{thread}"),
             "threadId": thread, "messageId": format!("message:hang-{thread}"),
             "text": "hang", "attachments": [],
             "dispatchMode": {"type": "start_immediately"}, "createdBy": "user",
-            "creationSource": "web"}))
-            .await;
+            "creationSource": "web"}),
+        )
+        .await;
     }
 
     async fn create(&self, id: &str, comment: &str) {
-        let capture: AnnotationCapture =
-            from_json(json!({"id": id, "comment": comment})).unwrap();
-        self.annotations.create(&self.project, capture).await.unwrap();
+        let capture: AnnotationCapture = from_json(json!({"id": id, "comment": comment})).unwrap();
+        self.annotations
+            .create(&self.project, capture)
+            .await
+            .unwrap();
     }
 
     async fn call(&self, method: &str, input: Value) -> Result<Value, Failure> {
@@ -211,7 +217,10 @@ async fn create_with_a_thread_queues_the_pin_and_starts_an_idle_thread() {
     assert_eq!(created.annotation.queued_thread_id.as_deref(), Some("t1"));
     let started = f.run("t1", "run:t1:1").await;
     assert_eq!(started["kind"], "annotation");
-    assert_ne!(started["status"], "queued", "an idle thread starts it at once");
+    assert_ne!(
+        started["status"], "queued",
+        "an idle thread starts it at once"
+    );
     from_json::<conn_contract::OrchestrationV2Run>(started).unwrap();
 
     // Two more pins while it runs: they queue, then go out together.
@@ -289,7 +298,10 @@ async fn enqueue_update_and_remove_drive_the_queued_runs() {
         "Tighten padding to 8px"
     );
     let text = f.message_text("t1", "run:t1:2").await;
-    assert!(text.contains("- #1 (id a1): Tighten padding to 8px"), "{text}");
+    assert!(
+        text.contains("- #1 (id a1): Tighten padding to 8px"),
+        "{text}"
+    );
 
     // Bin: the annotation is removed and its run cancelled.
     let removed = f
@@ -356,7 +368,11 @@ async fn a_claim_without_an_id_skips_another_threads_annotations() {
     // t2 skips t1's #1 and takes its own #2, then the unqueued #3.
     assert_eq!(claim("t2").await.as_deref(), Some("a2"));
     assert_eq!(claim("t2").await.as_deref(), Some("a3"));
-    assert_eq!(claim("t2").await, None, "t1's annotation is not t2's to take");
+    assert_eq!(
+        claim("t2").await,
+        None,
+        "t1's annotation is not t2's to take"
+    );
     assert_eq!(claim("t1").await.as_deref(), Some("a1"));
 
     // By id, a thread can still take another thread's annotation (and old unqueued ones).
@@ -424,7 +440,10 @@ async fn enqueue_accepts_only_this_servers_annotations_and_threads() {
         )
         .await,
     );
-    assert_eq!(ghost, json!({"_tag": "AnnotationRemovedError", "id": "ghost"}));
+    assert_eq!(
+        ghost,
+        json!({"_tag": "AnnotationRemovedError", "id": "ghost"})
+    );
     let elsewhere = failure(
         f.call(
             "annotations.enqueue",
@@ -451,7 +470,10 @@ async fn enqueue_accepts_only_this_servers_annotations_and_threads() {
     );
     assert_eq!(create_elsewhere["_tag"], "AnnotationInvalidError");
     // Nothing queued on the way, and the refused pin stays unqueued for a later enqueue.
-    assert_eq!(f.projection("t1").await["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.projection("t1").await["runs"].as_array().unwrap().len(),
+        1
+    );
     assert!(f.record("a2").await["queuedThreadId"].is_null());
 
     let missing = failure(
@@ -461,7 +483,10 @@ async fn enqueue_accepts_only_this_servers_annotations_and_threads() {
         )
         .await,
     );
-    assert_eq!(missing, json!({"_tag": "AnnotationRemovedError", "id": "ghost"}));
+    assert_eq!(
+        missing,
+        json!({"_tag": "AnnotationRemovedError", "id": "ghost"})
+    );
     f.close().await;
 }
 
@@ -492,7 +517,7 @@ async fn a_start_refresh_repairs_a_missed_change() {
         "Before"
     );
     let projects = f.engine.annotation_run_projects().await.unwrap();
-    assert_eq!(projects, [f.project.clone()]);
+    assert_eq!(projects, std::slice::from_ref(&f.project));
     f.annotations.refresh_all_runs(projects).await;
     assert_eq!(
         f.run("t1", "run:t1:2").await["annotations"][0]["comment"],

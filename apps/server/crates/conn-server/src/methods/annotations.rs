@@ -77,7 +77,11 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                             .create_in_thread(&input.project_id, input.annotation, thread_id)
                             .await
                     }
-                    None => annotations.create(&input.project_id, input.annotation).await,
+                    None => {
+                        annotations
+                            .create(&input.project_id, input.annotation)
+                            .await
+                    }
                 };
                 created
                     .map(|annotation| json!({ "annotation": annotation }))

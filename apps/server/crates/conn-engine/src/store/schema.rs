@@ -80,7 +80,7 @@ WHERE kind = 'subagents' AND json_type(body, '$.remoteChild') = 'object';
 -- Queued annotation runs by project (`store/annotation_runs.rs`).
 CREATE INDEX IF NOT EXISTS queued_annotation_runs
 ON entities(json_extract(body, '$.annotationProjectId'), thread_id)
-WHERE kind = 'runs' AND json_extract(body, '$.kind') = 'annotation'
+WHERE kind = 'runs' AND json_valid(body) AND json_extract(body, '$.kind') = 'annotation'
   AND json_extract(body, '$.status') = 'queued';
 -- A thread's rows changed after a sequence (`thread_changes_after`).
 CREATE INDEX IF NOT EXISTS entities_by_seq ON entities(thread_id, seq);

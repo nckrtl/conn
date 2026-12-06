@@ -2467,7 +2467,10 @@ async fn annotation_tools_claim_complete_and_release_the_callers_annotations() {
     let all = agent.ok("annotations_list", json!({"all": true})).await;
     assert_eq!(all["annotations"].as_array().unwrap().len(), 2);
     // Each claim names its caller, so a claim without an id skips other threads' annotations.
-    assert_eq!(*store.claim_callers.lock().unwrap(), [thread.clone(), thread.clone(), thread]);
+    assert_eq!(
+        *store.claim_callers.lock().unwrap(),
+        [thread.clone(), thread.clone(), thread]
+    );
 }
 
 /// `reports a conflict and refuses callers outside a thread`.

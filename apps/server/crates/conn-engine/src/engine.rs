@@ -2615,7 +2615,7 @@ impl Engine for SqliteEngine {
         thread_id: String,
         project_id: String,
         annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<Vec<(String, String)>, EngineError<String>>> {
+    ) -> BoxFuture<'_, Result<Vec<crate::QueuedAnnotation>, EngineError<String>>> {
         Box::pin(async move {
             let command_id = format!("annotation-enqueue:{}", conn_support::uuid_v4());
             let command = json!({
@@ -2635,6 +2635,14 @@ impl Engine for SqliteEngine {
             self.inner
                 .read(move |store| store.created_annotation_runs(&command_id))
                 .await
+                .map(|runs| {
+                    runs.into_iter()
+                        .map(|(run_id, annotation_id)| crate::QueuedAnnotation {
+                            run_id,
+                            annotation_id,
+                        })
+                        .collect()
+                })
                 .map_err(EngineError::Internal)
         })
     }

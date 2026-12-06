@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use super::{StoreRead, StoreResult, Tx, err, parse};
 
-const QUEUED: &str = "kind = 'runs' AND json_extract(body, '$.kind') = 'annotation'
+const QUEUED: &str = "kind = 'runs' AND json_valid(body)
+     AND json_extract(body, '$.kind') = 'annotation'
      AND json_extract(body, '$.status') = 'queued'";
 
 /// Threads with a queued annotation run of `project_id`.
@@ -83,7 +84,10 @@ impl StoreRead<'_> {
             .map_err(err)?;
         let rows = stmt
             .query_map(params![command_id], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
             })
             .map_err(err)?;
         let runs: Vec<(Option<String>, Option<String>)> =

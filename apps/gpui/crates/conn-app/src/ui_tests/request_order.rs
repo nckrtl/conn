@@ -1,5 +1,7 @@
 //! The request stack of the open thread puts an approval before a question, whatever came first.
-//! Answering the approval shows the question next, and no waiting request is ever dropped.
+//! Within a kind the oldest request stays on top, so a new approval never replaces the approval
+//! card about to be clicked. Answering the approval shows the next request, and no waiting
+//! request is ever dropped.
 
 use conn_state::{PendingRequest, ThreadState, TimelineEntry};
 use gpui_kit::test::TestWindowExt as _;
@@ -11,6 +13,8 @@ use crate::app::ConnApp;
 const THREAD: &str = "thread-selected";
 const APPROVAL_ENTRY: &str = "approval-1";
 const APPROVAL_REQUEST: &str = "req-approval-1";
+const LATER_ENTRY: &str = "approval-2";
+const LATER_REQUEST: &str = "req-approval-2";
 /// The kitchen sink's pending question.
 const QUESTION_ENTRY: &str = "input-1";
 
@@ -34,16 +38,20 @@ fn without_question() -> ThreadState {
 
 /// Adds a pending approval at the end of the timeline, so it is the newest entry.
 fn add_approval(thread: &mut ThreadState) {
+    add_approval_with(thread, APPROVAL_ENTRY, APPROVAL_REQUEST);
+}
+
+fn add_approval_with(thread: &mut ThreadState, entry: &str, request: &str) {
     thread.entries.push(TimelineEntry::Approval {
-        id: APPROVAL_ENTRY.to_owned(),
-        title: "cargo test -p conn-app".to_owned(),
+        id: entry.to_owned(),
+        title: format!("cargo test -p conn-app # {entry}"),
         detail: Some("command".to_owned()),
     });
     thread
         .approval_requests
-        .insert(APPROVAL_ENTRY.to_owned(), APPROVAL_REQUEST.to_owned());
+        .insert(entry.to_owned(), request.to_owned());
     thread.pending_requests.insert(
-        APPROVAL_REQUEST.to_owned(),
+        request.to_owned(),
         PendingRequest {
             answerable: true,
             supports_feedback: false,
@@ -81,9 +89,11 @@ fn stack(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>
     let order = cx.read(|cx| chat.read(cx).request_stack_order_for_test());
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let approval_shown = window
-            .try_find(format!("approval-accept-{APPROVAL_REQUEST}"))
-            .is_some();
+        let approval_shown = [APPROVAL_REQUEST, LATER_REQUEST].iter().any(|request| {
+            window
+                .try_find(format!("approval-accept-{request}"))
+                .is_some()
+        });
         let question_shown = window
             .try_find(format!("question-banner-{QUESTION_ENTRY}"))
             .is_some();
@@ -168,4 +178,59 @@ fn answering_the_approval_shows_the_question_and_drops_nothing(cx: &mut TestAppC
     }
     show(cx, &app, thread);
     assert!(stack(cx, window, &app).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_new_approval_never_replaces_the_approval_on_top(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    let mut thread = with_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread.clone());
+    assert_eq!(stack(cx, window, &app), approval_then_question());
+
+    // A second approval arrives while the first one shows: it waits behind it.
+    add_approval_with(&mut thread, LATER_ENTRY, LATER_REQUEST);
+    show(cx, &app, thread.clone());
+    assert_eq!(
+        stack(cx, window, &app),
+        [
+            format!("approval:{APPROVAL_ENTRY}"),
+            format!("approval:{LATER_ENTRY}"),
+            format!("question:{QUESTION_ENTRY}"),
+        ]
+    );
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("approval-accept-{LATER_REQUEST}"))
+                .is_none(),
+            "the newer approval stays behind the one on top"
+        );
+    });
+
+    // Answering the first shows the second, then the question.
+    resolve_approval(&mut thread);
+    show(cx, &app, thread.clone());
+    assert_eq!(
+        stack(cx, window, &app),
+        [
+            format!("approval:{LATER_ENTRY}"),
+            format!("question:{QUESTION_ENTRY}"),
+        ]
+    );
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("approval-accept-{LATER_REQUEST}"))
+                .is_some()
+        );
+    });
+    thread.pending_requests.remove(LATER_REQUEST);
+    show(cx, &app, thread);
+    assert_eq!(
+        stack(cx, window, &app),
+        [format!("question:{QUESTION_ENTRY}")]
+    );
 }

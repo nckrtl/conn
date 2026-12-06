@@ -300,25 +300,6 @@ pub(crate) fn kitchen_sink_shell() -> ShellState {
     ShellState::from_parts(vec![project], threads, Vec::new(), Some(100))
 }
 
-/// The kitchen sink thread with its pending question as the newest request, so the question is
-/// the front card and the secret request waits behind it (each group of the stack shows its
-/// newest request first).
-fn kitchen_sink_thread_question_in_front() -> ThreadState {
-    let mut thread = kitchen_sink_thread();
-    let question = thread
-        .entries
-        .iter()
-        .position(|entry| matches!(entry, TimelineEntry::UserInputRequest { .. }))
-        .expect("the kitchen sink has a question");
-    let secret = thread
-        .entries
-        .iter()
-        .position(|entry| matches!(entry, TimelineEntry::SecretRequest { .. }))
-        .expect("the kitchen sink has a secret request");
-    thread.entries.swap(question, secret);
-    thread
-}
-
 fn kitchen_sink_thread() -> ThreadState {
     let mut thread = ThreadState::new("thread-selected");
     thread.synchronized = true;

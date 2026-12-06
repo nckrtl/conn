@@ -16,9 +16,8 @@ use crate::live::RT;
 
 use super::{
     TEST_WINDOW_HEIGHT, center_by_label_contains, click_row, has_label, kitchen_sink_shell,
-    kitchen_sink_thread, kitchen_sink_thread_question_in_front, mount_app, mount_app_with_server,
-    mount_with_agent_node, mount_with_right_panel, render_twice, spawn_scratch_server,
-    two_project_shell, wait_for_tag,
+    kitchen_sink_thread, mount_app, mount_app_with_server, mount_with_agent_node,
+    mount_with_right_panel, render_twice, spawn_scratch_server, two_project_shell, wait_for_tag,
 };
 
 #[gpui_kit::test]
@@ -709,11 +708,7 @@ fn pending_question_card_sits_above_the_composer_and_digits_pick_its_options(
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
-            app.set_thread_for_test(
-                "thread-selected".to_owned(),
-                kitchen_sink_thread_question_in_front(),
-                cx,
-            );
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
         });
     });
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
@@ -1781,11 +1776,7 @@ fn a_drag_on_the_request_stack_is_not_a_transcript_selection(cx: &mut TestAppCon
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
-            app.set_thread_for_test(
-                "thread-selected".to_owned(),
-                kitchen_sink_thread_question_in_front(),
-                cx,
-            );
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
         });
     });
     let chat = cx.read(|cx| app.read(cx).chat_for_test());

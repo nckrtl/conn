@@ -5,8 +5,8 @@ use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, MouseButton, TestAppContext};
 
 use super::{
-    center_by_label, kitchen_sink_shell, kitchen_sink_thread,
-    kitchen_sink_thread_question_in_front, mount_app, two_project_shell, type_into_composer,
+    center_by_label, kitchen_sink_shell, kitchen_sink_thread, mount_app, two_project_shell,
+    type_into_composer,
 };
 
 #[gpui_kit::test]
@@ -210,11 +210,7 @@ fn picking_an_option_sets_the_typed_answer_aside_in_the_thread_draft(cx: &mut Te
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
-            app.set_thread_for_test(
-                "thread-selected".to_owned(),
-                kitchen_sink_thread_question_in_front(),
-                cx,
-            );
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
         });
     });
     let chat = cx.read(|cx| app.read(cx).chat_for_test());

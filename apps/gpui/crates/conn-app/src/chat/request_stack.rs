@@ -5,8 +5,9 @@
 //!
 //! Approvals come before questions, as on the server's shell row: an approval of the thread or of
 //! a child shows on top, and questions and secret requests wait behind every approval. Within each
-//! group the newest request shows first, as the server picks it. No request hides or drops
-//! another: each stays in the stack until it is answered, and the next one then moves up.
+//! group the oldest request stays on top, so a new approval never replaces the approval card under
+//! the pointer. (The server's row shows the newest request of a group instead.) No request hides
+//! or drops another: each stays in the stack until it is answered, and the next one then moves up.
 
 use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab};
 use gpui_kit::TestSupportExt as _;
@@ -64,7 +65,9 @@ pub(super) struct RequestOrder {
 impl RequestOrder {
     /// Takes the requests that wait now, oldest first. Answered ones leave, and new ones arrive
     /// in the order given. Returns the stack: approvals first, then questions and secret requests,
-    /// each group newest first (`PENDING_REQUEST_SQL` in the server's `shell.rs`).
+    /// each group oldest first. The server's row (`PENDING_REQUEST_SQL` in its `shell.rs`) puts
+    /// approvals first too, but shows the newest of a group; the stack keeps the oldest on top so
+    /// the card about to be clicked never swaps for another of its kind.
     pub(super) fn sync(&mut self, present: &[RequestKey]) -> Vec<RequestKey> {
         self.arrived.retain(|key| present.contains(key));
         for key in present {
@@ -72,9 +75,11 @@ impl RequestOrder {
                 self.arrived.push(key.clone());
             }
         }
-        let newest_first = self.arrived.iter().rev();
-        let (mut stack, questions): (Vec<RequestKey>, Vec<RequestKey>) =
-            newest_first.cloned().partition(RequestKey::is_approval);
+        let (mut stack, questions): (Vec<RequestKey>, Vec<RequestKey>) = self
+            .arrived
+            .iter()
+            .cloned()
+            .partition(RequestKey::is_approval);
         stack.extend(questions);
         stack
     }
@@ -917,23 +922,43 @@ mod tests {
         order.sync(&[question("q1"), secret("s1")]);
         assert_eq!(
             order.sync(&[question("q1"), secret("s1"), child("c1")]),
-            [child("c1"), secret("s1"), question("q1")]
+            [child("c1"), question("q1"), secret("s1")]
         );
     }
 
     #[test]
-    fn each_group_shows_its_newest_request_first() {
+    fn each_group_keeps_its_oldest_request_on_top() {
         let mut order = RequestOrder::default();
         order.sync(&[approval("a1"), question("q1")]);
         assert_eq!(
             order.sync(&[approval("a1"), question("q1"), child("c1"), question("q2")]),
-            [child("c1"), approval("a1"), question("q2"), question("q1")]
+            [approval("a1"), child("c1"), question("q1"), question("q2")]
         );
         // Requests that are waiting together on the first sync arrive in timeline order.
         let mut order = RequestOrder::default();
         assert_eq!(
             order.sync(&[approval("a1"), question("q1"), approval("a2")]),
-            [approval("a2"), approval("a1"), question("q1")]
+            [approval("a1"), approval("a2"), question("q1")]
+        );
+    }
+
+    #[test]
+    fn a_new_approval_never_replaces_the_approval_on_top() {
+        let mut order = RequestOrder::default();
+        order.sync(&[question("q1")]);
+        // An approval takes the top from a question.
+        assert_eq!(
+            order.sync(&[question("q1"), approval("a1")]),
+            [approval("a1"), question("q1")]
+        );
+        // A newer approval, own or a child's, waits behind it.
+        assert_eq!(
+            order.sync(&[question("q1"), approval("a1"), approval("a2")]),
+            [approval("a1"), approval("a2"), question("q1")]
+        );
+        assert_eq!(
+            order.sync(&[question("q1"), approval("a1"), approval("a2"), child("c1")]),
+            [approval("a1"), approval("a2"), child("c1"), question("q1")]
         );
     }
 

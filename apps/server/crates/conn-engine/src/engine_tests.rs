@@ -34,6 +34,9 @@ mod membership;
 #[path = "engine_tests/annotations.rs"]
 mod annotations;
 
+#[path = "engine_tests/request_order.rs"]
+mod request_order;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

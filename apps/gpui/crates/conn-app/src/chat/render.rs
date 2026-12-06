@@ -783,6 +783,10 @@ impl Render for ChatView {
         self.log_first_paint();
         #[cfg(test)]
         crate::render_stats::rendered(|c| &mut c.chat);
+        // The goal tray, drawn in this frame's layout, adds its turning glyph again.
+        if let Some(slots) = &self.goal_turning {
+            slots.begin();
+        }
         self.sweep_thumb_loads(cx);
         if !self.pending_card_ids.is_empty()
             || !self.user_input_cards.is_empty()

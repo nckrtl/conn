@@ -854,6 +854,9 @@ impl ConnApp {
         let threads = threads::Threads::new(connection.is_some());
         let (preview_ui_tx, preview_ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let regions = regions::ShellRegions::new(window, cx);
+        // The goal tray's Checking glyph turns on the window's turning host.
+        let goal_glyph = regions.goal_glyph.clone();
+        chat.update(cx, |chat, _| chat.set_goal_turning(goal_glyph));
         let mut app = Self {
             tokens,
             geometry: ShellGeometry::default(),

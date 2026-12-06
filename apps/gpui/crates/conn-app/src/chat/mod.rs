@@ -369,6 +369,9 @@ pub(crate) struct ChatView {
     /// Whether the goal tray's last render asked its glyph to turn.
     #[cfg(test)]
     goal_glyph_turning: std::cell::Cell<bool>,
+    /// The goal tray's turning-glyph slots on the window's turning host (`set_goal_turning`).
+    /// The chat begins them each render; a Checking glyph adds its slot as it paints.
+    goal_turning: Option<crate::turning::TurningSlots>,
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -702,6 +705,7 @@ impl ChatView {
             goal_edit: None,
             #[cfg(test)]
             goal_glyph_turning: std::cell::Cell::new(false),
+            goal_turning: None,
             thread_id: None,
             thread_title: None,
             synchronized: true,

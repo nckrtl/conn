@@ -12,8 +12,8 @@
 //! turn finish. A met goal settles into a quiet `Goal met` marker with only a dismiss ×; a goal
 //! the thread clears shows `Goal cleared` for a few seconds, then the tray goes away.
 //!
-//! Active and Checking goals show the pink `circle-dashed-dot`. Only Checking asks it to turn,
-//! through one seam (`goal_glyph`) that the native badge rotation will fill.
+//! Active and Checking goals show the pink `circle-dashed-dot`. Only Checking turns it: its
+//! glyph is a slot on the window's turning host (`crate::turning`), which Core Animation turns.
 //!
 //! Only Claude (`claudeAgent`) and Codex (`codex`) threads show it.
 
@@ -380,6 +380,11 @@ impl Render for GoalTray {
 }
 
 impl ChatView {
+    /// Gives the chat its goal tray's turning-glyph slots on the window's turning host.
+    pub(crate) fn set_goal_turning(&mut self, slots: crate::turning::TurningSlots) {
+        self.goal_turning = Some(slots);
+    }
+
     /// Takes the open thread's goal (`None` without a thread).
     pub(crate) fn set_goal(&mut self, input: Option<GoalInput>, cx: &mut Context<'_, Self>) {
         if self.goal.last.as_ref() == input.as_ref() {
@@ -713,7 +718,9 @@ impl ChatView {
         let turning = banner.glyph_turns();
         #[cfg(test)]
         self.goal_glyph_turning.set(turning);
-        let glyph = goal_glyph(glyph, tone, turning);
+        // Named for its glyph, as the sidebar's badges, so tests find it by path.
+        let glyph_id = glyph;
+        let glyph = goal_glyph(self.goal_turning.as_ref(), glyph, tone, turning);
 
         let row = div()
             .id("chat-goal-tray-row")
@@ -728,7 +735,12 @@ impl ChatView {
             // Concentric with the tray's bottom corners, inside its border.
             .rounded_b(px(TRAY_RADIUS_PX - 1.0))
             .hover(move |s| s.bg(row_hover))
-            .child(div().flex_none().mr(px(2.0)).child(glyph))
+            .child(
+                gpui_kit::TestSupportExt::test_support(div().id(glyph_id))
+                    .flex_none()
+                    .mr(px(2.0))
+                    .child(glyph),
+            )
             .child(
                 raised(div())
                     .flex_shrink_0()
@@ -772,14 +784,20 @@ impl ChatView {
     }
 }
 
-/// The tray's 14px status glyph. `turning` asks it to turn, as a run checks the goal.
-///
-/// This is the one seam for the turning: the glyph stands still for now. The sidebar's turning
-/// badges move to a native Core Animation rotation (a `CABasicAnimation` the GPU runs), and the
-/// tray's glyph will turn through that same mechanism here, with no timer of its own.
-fn goal_glyph(path: &'static str, color: Hsla, turning: bool) -> AnyElement {
-    let _ = turning;
-    icons::icon(path, 14.0, color).into_any_element()
+/// The tray's 14px status glyph. While `turning` (a run checks the goal) it is a slot on the
+/// window's turning host (`crate::turning`): Core Animation turns it while it stands still, and
+/// GPUI paints it while it moves (a scroll, the composer growing) or sits under an overlay.
+/// Otherwise it is a still GPUI glyph.
+fn goal_glyph(
+    slots: Option<&crate::turning::TurningSlots>,
+    path: &'static str,
+    color: Hsla,
+    turning: bool,
+) -> AnyElement {
+    match slots.filter(|_| turning) {
+        Some(slots) => slots.slot(path, color, px(14.0)).into_any_element(),
+        None => icons::icon(path, 14.0, color).into_any_element(),
+    }
 }
 
 /// What a tray button does.

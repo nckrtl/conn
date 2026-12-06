@@ -17,6 +17,15 @@ const PENDING_SECRET_SQL: &str = "SELECT i.body FROM entities i INDEXED BY entit
       AND json_extract(r.body, '$.status') IN ('preparing','starting','running','waiting')
     ORDER BY json_extract(i.body, '$.updatedAt') DESC, i.id DESC LIMIT 1";
 
+/// The request the shell shows (`pendingRuntimeRequest`). An approval comes before a question
+/// or an auth refresh, whatever came first: the user answers it first, and answering it moves
+/// the row on to the next request. Within each group the newest request shows, as before.
+/// Every request stays pending in the thread; the row only picks which one to show.
+const PENDING_REQUEST_SQL: &str = "SELECT body FROM entities
+    WHERE thread_id = ?1 AND kind = 'runtimeRequests' AND json_extract(body, '$.status') = 'pending'
+    ORDER BY coalesce(json_extract(body, '$.kind') NOT IN ('user_input', 'auth_refresh'), 0) DESC,
+             seq DESC LIMIT 1";
+
 pub(crate) const LIVE_RUN_STATUSES: [&str; 5] =
     ["preparing", "queued", "starting", "running", "waiting"];
 /// `isActiveRun`: the run that owns the provider. A queued run waits behind it.
@@ -285,12 +294,7 @@ pub(crate) fn thread_shell(tx: &Tx<'_>, thread_id: &str) -> StoreResult<Value> {
     let active_run = newest_in("'preparing', 'starting', 'running'")?;
     let activity_run = newest_in("'preparing', 'starting', 'running', 'waiting'")?;
     let (active_run, activity_run) = (active_run.as_ref(), activity_run.as_ref());
-    let pending = one(
-        tx,
-        "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runtimeRequests'
-         AND json_extract(body, '$.status') = 'pending' ORDER BY seq DESC LIMIT 1",
-        params![thread_id],
-    )?;
+    let pending = one(tx, PENDING_REQUEST_SQL, params![thread_id])?;
     let secret = one(tx, PENDING_SECRET_SQL, params![thread_id])?;
     let mut pending_summary = pending.as_ref().map_or(Value::Null, |request| {
         json!({

@@ -1,10 +1,15 @@
-//! The queued-message tray above the composer.
+//! The queued-message pile above the composer.
 //!
 //! Messages sent while a turn runs wait in the thread's queue. They are not timeline items: they
 //! sit in a rounded tray, inset from the composer card's sides, whose bottom edge tucks behind the
-//! card: a card peeking out from behind the prompt box. Each row is one queued message, top to bottom in the order the server
-//! sends them, with `Steer` (send it into the running turn now), a trash button, and a `…` menu
-//! (`Edit`, `Move up`, `Move down`). A row also drags up or down to change its place.
+//! card: a card peeking out from behind the prompt box. Each row is one queued message, top to
+//! bottom in the order the server sends them, with `Steer` (send it into the running turn now), a
+//! trash button, and a `…` menu (`Edit`, `Move up`, `Move down`). Any row drags up or down to
+//! change its place.
+//!
+//! Like the question and approval deck, the pile shows only the first in line. One or two cards
+//! peek out behind it for the rest. Hovering the pile, an open `…` menu, an edit in progress or a
+//! drag opens it upward over the thread, in whole rows; the composer never moves.
 //!
 //! The queue itself is server state: `Steer`, remove, edit and reorder are the existing
 //! `queued-message.promote-to-steer` / `queued-run.start`, `queued-run.cancel`, `queued-run.edit`
@@ -36,8 +41,14 @@ use crate::theme::{hsla, hsla_alpha};
 pub(super) const ROW_HEIGHT_PX: f32 = 30.0;
 /// The hairline between two rows, and the tray's border, are this thick.
 const LINE_PX: f32 = 1.0;
-/// The tray shows this many rows, then scrolls. The half row says there is more below.
-const MAX_VISIBLE_ROWS: f32 = 4.5;
+/// The open pile shows this many whole rows, then scrolls. No half row sits against the composer.
+pub(super) const MAX_OPEN_ROWS: usize = 8;
+/// How far each card behind the first in line peeks out above the one in front of it.
+pub(super) const PEEK_PX: f32 = 6.0;
+/// How much narrower, on each side, each card behind is than the one in front of it.
+pub(super) const PEEK_INSET_STEP_PX: f32 = 8.0;
+/// At most this many cards peek out behind the first in line.
+const MAX_PEEK_CARDS: usize = 2;
 /// How far the tray's bottom edge runs behind the composer card. It covers the composer's
 /// rounded top corners, so the tray's sides carry on down behind them.
 const TUCK_PX: f32 = 16.0;
@@ -69,11 +80,13 @@ pub(super) const ICON_BUTTON_RADIUS_PX: f32 =
 /// its glyphs (cap height down to the descenders) sit low in it: without this, the space below
 /// the text is 3px smaller than the space above it. The icons centre on their own.
 pub(super) const TEXT_RAISE_PX: f32 = 1.5;
-/// How far from the tray's fill toward the composer's a hovered row's fill sits: a subtle lift,
-/// clearly below the composer, leaving room for the button hover above it. The dark tray sits
-/// only a few levels below its composer, so dark takes a bigger share to stay visible.
-const LIGHT_ROW_HOVER_MIX: f32 = 0.4;
-const DARK_ROW_HOVER_MIX: f32 = 0.6;
+/// How far from the composer's fill toward the foreground a hovered row's fill sits: a clearly
+/// lighter row (Nick, 2026-12-06, design lab).
+const LIGHT_ROW_HOVER_LIFT: f32 = 0.06;
+const DARK_ROW_HOVER_LIFT: f32 = 0.08;
+/// The open pile's shadow over the thread: black at this opacity, cast upward.
+const DARK_OPEN_SHADOW_ALPHA: f32 = 0.45;
+const LIGHT_OPEN_SHADOW_ALPHA: f32 = 0.14;
 /// How far past the composer's fill toward the foreground the dark button hover sits. Dark has so
 /// little room between the tray and the composer that a button hover of exactly the composer's
 /// fill reads only faintly above the row; this small lift keeps it about the composer's fill.
@@ -85,9 +98,19 @@ const fn min_f32(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
 }
 
-/// The tallest the rows area gets before it scrolls.
+/// The tallest the open pile's rows area gets before it scrolls: whole rows and the hairlines
+/// between them.
 pub(super) const fn rows_max_height_px() -> f32 {
-    (ROW_HEIGHT_PX + LINE_PX) * MAX_VISIBLE_ROWS
+    (ROW_HEIGHT_PX + LINE_PX) * MAX_OPEN_ROWS as f32 - LINE_PX
+}
+
+/// The closed tray's height: its top border, one row, and the tucked part with its bottom border.
+const CLOSED_TRAY_HEIGHT_PX: f32 = LINE_PX + ROW_HEIGHT_PX + TUCK_PX;
+
+/// How many cards peek out behind the first in line, for `items` queued and sending messages.
+#[must_use]
+pub(super) fn peek_cards(items: usize) -> usize {
+    items.saturating_sub(1).min(MAX_PEEK_CARDS)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -250,9 +273,12 @@ pub(super) struct QueueState {
     /// The gap the drag would drop into (see [`reorder_target`]).
     drop_slot: Option<usize>,
     order_override: Option<OrderOverride>,
-    /// The row under the pointer, by timeline entry id. Its hover fill covers the hairlines on
-    /// either side of it.
+    /// The row under the pointer, by timeline entry id.
     hovered: Option<String>,
+    /// The pointer is over the tray (open or closed).
+    tray_hovered: bool,
+    /// The pointer is over the pile's closed footprint, peeking cards included.
+    pile_hovered: bool,
     scroll: ScrollHandle,
 }
 
@@ -264,6 +290,8 @@ impl QueueState {
             drop_slot: None,
             order_override: None,
             hovered: None,
+            tray_hovered: false,
+            pile_hovered: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -397,17 +425,17 @@ fn mix(from: conn_theme::Rgba, to: conn_theme::Rgba, amount: f32) -> conn_theme:
     }
 }
 
-/// A hovered row's fill: part way from the tray's fill to the composer's. From darkest to
-/// lightest the tray reads `tray < row hover < button hover ≈ composer`, in dark and light.
+/// A hovered row's fill: the composer's fill with a little of the foreground, so the row reads
+/// clearly lighter than the tray around it.
 #[must_use]
 pub(super) fn row_hover_fill(tokens: &Tokens) -> conn_theme::Rgba {
     let amount = match tokens.appearance {
-        conn_theme::Appearance::Light => LIGHT_ROW_HOVER_MIX,
-        conn_theme::Appearance::Dark => DARK_ROW_HOVER_MIX,
+        conn_theme::Appearance::Light => LIGHT_ROW_HOVER_LIFT,
+        conn_theme::Appearance::Dark => DARK_ROW_HOVER_LIFT,
     };
     mix(
-        tray_fill(tokens),
         super::composer::composer_fill(tokens),
+        tokens.foreground,
         amount,
     )
 }
@@ -491,13 +519,16 @@ impl ChatView {
         }
     }
 
-    /// Forgets a drag that ended without a drop on a row (GPUI sends no event for that).
+    /// Forgets a drag that ended without a drop on a row (GPUI sends no event for that). The
+    /// pointer left the rows, so the pile folds until it is hovered again.
     pub(super) fn clear_stale_queue_drag(&mut self, cx: &App) {
         if (self.queue.dragging.is_some() || self.queue.drop_slot.is_some())
             && !cx.has_active_drag()
         {
             self.queue.dragging = None;
             self.queue.drop_slot = None;
+            self.queue.tray_hovered = false;
+            self.queue.pile_hovered = false;
         }
     }
 
@@ -506,6 +537,22 @@ impl ChatView {
         if self.queue.order_override.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Whether the pile is open over the thread: hovered, its `…` menu open, one of its messages
+    /// in the composer for editing, or a row being dragged.
+    pub(super) fn queue_pile_open(&self) -> bool {
+        self.queue.tray_hovered
+            || self.queue.pile_hovered
+            || self.queue.menu.is_some()
+            || self.queue.dragging.is_some()
+            || self.editing_queued_run_id.is_some()
+    }
+
+    /// Whether the pile is open over the thread.
+    #[cfg(test)]
+    pub(crate) fn queue_pile_open_for_test(&self) -> bool {
+        self.queue_pile_open()
     }
 
     /// Whether the queue tray is showing any message.
@@ -533,12 +580,6 @@ impl ChatView {
     #[cfg(test)]
     pub(crate) fn queue_tray_max_scroll_for_test(&self) -> f32 {
         f32::from(self.queue.scroll.max_offset().y).abs()
-    }
-
-    /// How far the tray's rows are scrolled.
-    #[cfg(test)]
-    pub(crate) fn queue_tray_scrolled_for_test(&self) -> f32 {
-        -f32::from(self.queue.scroll.offset().y)
     }
 
     // ----- actions -------------------------------------------------------------------------
@@ -634,10 +675,40 @@ impl ChatView {
         }
     }
 
-    fn note_queue_drag_over(&mut self, run_id: &str, slot: usize, cx: &mut Context<'_, Self>) {
-        if self.queue.dragging.as_deref() != Some(run_id) || self.queue.drop_slot != Some(slot) {
+    /// A row drag moved: the pile stays open while it lasts, and `slot` (when the pointer is over
+    /// a row) is the gap it would drop into.
+    fn note_queue_drag_over(
+        &mut self,
+        run_id: &str,
+        slot: Option<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.queue.dragging.as_deref() != Some(run_id) {
             self.queue.dragging = Some(run_id.to_owned());
-            self.queue.drop_slot = Some(slot);
+            cx.notify();
+        }
+        if slot.is_some() && self.queue.drop_slot != slot {
+            self.queue.drop_slot = slot;
+            cx.notify();
+        }
+    }
+
+    /// The pointer entered or left the tray (`tray`) or the pile's closed footprint.
+    ///
+    /// GPUI reports every element as not hovered while a drag is active, so a row drag would fold
+    /// the pile on its first move. A leave during a drag is ignored: the drop, or the end of a
+    /// drag that missed the rows, settles the hover instead.
+    fn note_queue_pile_hover(&mut self, tray: bool, hovered: bool, cx: &mut Context<'_, Self>) {
+        if !hovered && cx.has_active_drag() {
+            return;
+        }
+        let flag = if tray {
+            &mut self.queue.tray_hovered
+        } else {
+            &mut self.queue.pile_hovered
+        };
+        if *flag != hovered {
+            *flag = hovered;
             cx.notify();
         }
     }
@@ -665,6 +736,9 @@ impl ChatView {
     fn drop_queue_drag(&mut self, run_id: &str, cx: &mut Context<'_, Self>) {
         let slot = self.queue.drop_slot.take();
         self.queue.dragging = None;
+        // The drop lands on a row, so the pointer is over the tray. GPUI reports no hover while a
+        // drag is active, so say so here, or the pile would close until the pointer moves.
+        self.queue.tray_hovered = true;
         match slot {
             Some(slot) => self.reorder_queued_run(run_id, slot, cx),
             None => cx.notify(),
@@ -856,14 +930,21 @@ impl ChatView {
 
     // ----- the tray ------------------------------------------------------------------------
 
-    /// The tray: one row per queued message, then one per message on its way to the server, or
-    /// `None` when there are neither.
+    /// The pile: the tray, with one row per queued message, then one per message on its way to the
+    /// server, and the cards peeking out behind it; or `None` when there are neither.
+    ///
+    /// Closed, the tray shows only the first in line. Open, it shows every row (up to
+    /// [`MAX_OPEN_ROWS`], then it scrolls) and grows upward over the thread, while the pile keeps
+    /// its closed height, so the composer stays where it is.
     pub(super) fn render_queue_tray(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
         let rows = self.queue_rows();
         if rows.is_empty() && self.pending_sends.is_empty() {
             return None;
         }
         let total = rows.len();
+        let items = total + self.pending_sends.len();
+        let open = self.queue_pile_open();
+        let shown = if open { items } else { 1 };
         let (fill, border) = tray_surface_colors(&self.tokens);
 
         // The gap a drag would drop into, hidden when dropping there changes nothing.
@@ -887,44 +968,43 @@ impl ChatView {
         #[cfg(test)]
         let list = gpui_kit::TestSupportExt::test_support(list);
         let mut list = list;
-        // A row with a fill (hovered or being edited) covers the hairlines on either side of it.
-        // While a row drags, the hairlines stay put: the drop line marks the gap instead.
-        let filled = |row: &QueueRow| {
-            let hovered = self.queue.dragging.is_none()
-                && self.queue.hovered.as_deref() == Some(row.id.as_str());
-            let editing = !row.run_id.is_empty()
-                && self.editing_queued_run_id.as_deref() == Some(row.run_id.as_str());
-            hovered || editing
-        };
-        let mut filled_above = false;
+        // The hairlines stay, also beside a hovered or edited row (Nick, 2026-12-06).
         let mut divider_index = 0;
-        let mut divider = |visible: bool| {
+        let mut divider = || {
             divider_index += 1;
-            row_divider(divider_index, border, visible)
+            row_divider(divider_index, border)
         };
-        for (index, row) in rows.iter().enumerate() {
-            let filled_here = filled(row);
+        for (index, row) in rows.iter().enumerate().take(shown) {
             if index > 0 {
-                list = list.child(divider(!filled_above && !filled_here));
+                list = list.child(divider());
             }
-            filled_above = filled_here;
             list = list.child(self.render_queue_row(index, total, row, drop_slot, cx));
         }
-        for (index, pending) in self.pending_sends.iter().enumerate() {
+        for (index, pending) in self
+            .pending_sends
+            .iter()
+            .enumerate()
+            .take(shown.saturating_sub(total))
+        {
             if total > 0 || index > 0 {
-                list = list.child(divider(!(index == 0 && filled_above)));
+                list = list.child(divider());
             }
             list = list.child(self.render_pending_send_row(index, pending));
         }
 
+        let shadow_alpha = match self.tokens.appearance {
+            conn_theme::Appearance::Light => LIGHT_OPEN_SHADOW_ALPHA,
+            conn_theme::Appearance::Dark => DARK_OPEN_SHADOW_ALPHA,
+        };
         // The tray floats over the timeline; a press on it (a row drag) is its own.
         let tray = super::selection::owns_presses(div().id("chat-queue-tray"))
             .a11y_group("chat.queue", "Queued messages")
-            .relative()
+            // Pinned to the pile's bottom: open, it grows upward over the thread.
+            .absolute()
+            .bottom_0()
             // Narrower than the composer: a card peeking out from behind it.
-            .mx(px(TRAY_INSET_PX))
-            // Runs behind the composer card, which paints over the tucked part.
-            .mb(px(-TUCK_PX))
+            .left(px(TRAY_INSET_PX))
+            .right(px(TRAY_INSET_PX))
             // The composer's top edge meets the last row's bottom, so the last band is as tall as
             // the others: the tuck less the tray's bottom border.
             .pb(px(TUCK_PX - LINE_PX))
@@ -933,10 +1013,41 @@ impl ChatView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
-            .child(list);
+            .when(open, |tray| {
+                tray.shadow(vec![gpui_kit::BoxShadow {
+                    color: gpui_kit::hsla(0.0, 0.0, 0.0, shadow_alpha),
+                    offset: gpui_kit::point(px(0.0), px(-12.0)),
+                    blur_radius: px(32.0),
+                    spread_radius: px(-12.0),
+                    inset: false,
+                }])
+            })
+            .child(list)
+            .child(hover_target("chat-queue-tray-hover", 0.0, TUCK_PX - LINE_PX, cx.listener(
+                |view, hovered: &bool, _, cx| view.note_queue_pile_hover(true, *hovered, cx),
+            )));
         #[cfg(test)]
         let tray = gpui_kit::TestSupportExt::test_support(tray);
-        Some(tray.into_any_element())
+
+        // Closed, the cards behind peek out above the tray, the same fill and border, each
+        // narrower than the one in front. The back card is drawn first.
+        let cards = if open { 0 } else { peek_cards(items) };
+        let mut pile = super::selection::owns_presses(div().id("chat-queue-pile"))
+            .a11y_group("chat.queue.pile", "Queue pile")
+            .relative()
+            .w_full()
+            // The pile keeps its closed height, open or not, so the composer never moves.
+            .h(px(PEEK_PX * peek_cards(items) as f32 + CLOSED_TRAY_HEIGHT_PX))
+            // Runs behind the composer card, which paints over the tucked part.
+            .mb(px(-TUCK_PX))
+            .child(hover_target("chat-queue-pile-hover", TRAY_INSET_PX, TUCK_PX, cx.listener(
+                |view, hovered: &bool, _, cx| view.note_queue_pile_hover(false, *hovered, cx),
+            )));
+        for depth in (1..=cards).rev() {
+            let top = PEEK_PX * (cards - depth) as f32;
+            pile = pile.child(peek_card(depth, top, fill, border));
+        }
+        Some(pile.child(tray).into_any_element())
     }
 
     /// A message on its way: a turning arc, its text, and whether it waits for the connection.
@@ -1234,15 +1345,15 @@ impl ChatView {
                 })
                 .on_drag_move::<QueueDrag>(cx.listener(
                     move |view, event: &DragMoveEvent<QueueDrag>, _window, cx| {
-                        if !event.bounds.contains(&event.event.position) {
-                            return;
-                        }
                         let dragged = event.drag(cx).run_id.clone();
-                        let slot = if event.event.position.y <= event.bounds.center().y {
-                            index
-                        } else {
-                            index + 1
-                        };
+                        let position = event.event.position;
+                        let slot = event.bounds.contains(&position).then(|| {
+                            if position.y <= event.bounds.center().y {
+                                index
+                            } else {
+                                index + 1
+                            }
+                        });
                         view.note_queue_drag_over(&dragged, slot, cx);
                     },
                 ))
@@ -1259,47 +1370,103 @@ impl ChatView {
 }
 
 /// The hairline between two rows: a 1px line of its own across the tray's full inner width,
-/// like the tray's border, so each row keeps a whole band. A row's fill hides it (`visible`
-/// false), so the fill ends cleanly at its band.
-fn row_divider(index: usize, color: Hsla, visible: bool) -> AnyElement {
+/// like the tray's border, so each row keeps a whole band.
+fn row_divider(index: usize, color: Hsla) -> AnyElement {
     let line = div()
         .id(SharedString::from(format!("chat-queue-divider-{index}")))
         .flex_none()
         .w_full()
         .h(px(LINE_PX))
-        .when(visible, |line| line.bg(color));
+        .bg(color);
     // Only tests see the hairline in the accessibility tree; it is decoration to a screen reader.
     #[cfg(test)]
     let line = gpui_kit::TestSupportExt::test_support(line).a11y(
         gpui_kit::Role::Splitter,
         SharedString::from(format!("chat.queue.divider.{index}")),
-        if visible {
-            "Queued row divider"
-        } else {
-            "Queued row divider (covered)"
-        },
+        "Queued row divider",
     );
     line.into_any_element()
+}
+
+/// Where the pointer opens the pile: its parent less `inset` on each side and less the bottom
+/// `foot`, the tucked part the composer covers. The composer does not block the pointer for what lies behind it, so
+/// without the cut a pointer on the composer's top edge would open the pile.
+fn hover_target(
+    id: &'static str,
+    inset: f32,
+    foot: f32,
+    listener: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left(px(inset))
+        .right(px(inset))
+        .bottom(px(foot))
+        .on_hover(listener)
+        .into_any_element()
+}
+
+/// A card behind the first in line, `depth` cards back, its top `top` below the pile's top: the
+/// tray's fill and border with no fading, [`PEEK_INSET_STEP_PX`] narrower per card on each side,
+/// down to the pile's bottom (behind the tray and the composer).
+fn peek_card(depth: usize, top: f32, fill: Hsla, border: Hsla) -> AnyElement {
+    let inset = TRAY_INSET_PX + PEEK_INSET_STEP_PX * depth as f32;
+    let card = div()
+        .id(SharedString::from(format!("chat-queue-peek-{depth}")))
+        .absolute()
+        .left(px(inset))
+        .right(px(inset))
+        .top(px(top))
+        .bottom_0()
+        .rounded_t(px(TRAY_RADIUS_PX))
+        .bg(fill)
+        .border_1()
+        .border_color(border);
+    // Only tests see the card in the accessibility tree; it is decoration to a screen reader.
+    #[cfg(test)]
+    let card = gpui_kit::TestSupportExt::test_support(card).a11y_group(
+        SharedString::from(format!("chat.queue.peek.{depth}")),
+        "Queued card behind",
+    );
+    card.into_any_element()
 }
 
 /// The 2px line that marks where a dragged row would land, along the top or bottom of a row.
 fn drop_line(color: Hsla, top: bool) -> AnyElement {
     let line = div()
+        .id(if top {
+            "chat-queue-drop-line-top"
+        } else {
+            "chat-queue-drop-line-bottom"
+        })
         .absolute()
         .left(px(8.0))
         .right(px(8.0))
         .h(px(2.0))
         .rounded_full()
         .bg(color);
-    if top { line.top_0() } else { line.bottom_0() }.into_any_element()
+    let line = if top { line.top_0() } else { line.bottom_0() };
+    // Only tests see the line in the accessibility tree; the dragged row's move is what counts.
+    #[cfg(test)]
+    let line = gpui_kit::TestSupportExt::test_support(line).a11y_group(
+        if top {
+            "chat.queue.drop-line.top"
+        } else {
+            "chat.queue.drop-line.bottom"
+        },
+        "Queued drop line",
+    );
+    line.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         ICON_BUTTON_PX, ICON_BUTTON_RADIUS_PX, LINE_PX, QueueMenuAction, ROW_HEIGHT_PX,
-        ROW_PAD_RIGHT_PX, TRAY_RADIUS_PX, button_hover_fill, menu_actions, moved_order,
-        preview_text, reorder_target, row_hover_fill, step_cursor, step_slot, tray_fill,
+        ROW_PAD_RIGHT_PX, TRAY_RADIUS_PX, menu_actions, moved_order, peek_cards, preview_text,
+        reorder_target, row_hover_fill, rows_max_height_px, step_cursor, step_slot, tray_fill,
     };
     use crate::chat::composer::composer_fill;
     use conn_theme::{Appearance, Rgba, Tokens};
@@ -1383,48 +1550,48 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_row_hover_and_button_hover_step_up_toward_the_composer_in_dark_and_light() {
-        for theme_id in ["dark-ocean", "t3-code-light"] {
+    fn a_hovered_row_is_the_composer_plus_some_foreground_and_clearly_lighter_than_the_tray() {
+        // Nick, 2026-12-06: composer fill plus 8% foreground in dark, 6% in light.
+        for (theme_id, lift) in [("dark-ocean", 0.08_f32), ("t3-code-light", 0.06)] {
             let tokens = tokens_for(theme_id);
-            let (tray, row, button, composer) = (
-                luma(tray_fill(&tokens)),
-                luma(row_hover_fill(&tokens)),
-                luma(button_hover_fill(&tokens)),
-                luma(composer_fill(&tokens)),
-            );
-            // Each step is visible: more than a level of 255 apart in the tokens (the rendered
-            // pixels sit further apart; `a_hovered_button_is_lighter_than_its_hovered_row`).
-            let step = 1.0 / 255.0;
+            let (composer, fg) = (composer_fill(&tokens), tokens.foreground);
+            let row = row_hover_fill(&tokens);
+            for (got, from, to) in [
+                (row.r, composer.r, fg.r),
+                (row.g, composer.g, fg.g),
+                (row.b, composer.b, fg.b),
+            ] {
+                assert!(
+                    (got - (from + (to - from) * lift)).abs() < 1e-5,
+                    "{theme_id}: row hover {row:?} is not the composer {composer:?} with \
+                     {lift} of the foreground"
+                );
+            }
             assert!(
-                tray + step < row && row + step < button,
-                "{theme_id}: tray {tray}, row hover {row}, button hover {button}"
+                (row.a - 1.0).abs() < f32::EPSILON,
+                "the row hover is opaque"
             );
-            // The row hover is clearly below the composer; the button hover is about it.
+            // Clearly lighter than the tray it sits in: several levels of 255.
+            let (tray, row) = (luma(tray_fill(&tokens)), luma(row));
             assert!(
-                row + step < composer,
-                "{theme_id}: row hover {row} reaches the composer {composer}"
-            );
-            assert!(
-                (button - composer).abs() <= 0.02,
-                "{theme_id}: button hover {button} is not about the composer {composer}"
+                row > tray + 4.0 / 255.0,
+                "{theme_id}: row hover {row} is not clearly lighter than the tray {tray}"
             );
         }
-        // Every built-in theme keeps the order.
-        for theme in conn_theme::builtin_themes() {
-            let tokens = Tokens::derive(&theme);
-            let (tray, row, button, composer) = (
-                luma(tray_fill(&tokens)),
-                luma(row_hover_fill(&tokens)),
-                luma(button_hover_fill(&tokens)),
-                luma(composer_fill(&tokens)),
-            );
-            let lighter = |a: f32, b: f32| (b - a) * (composer - tray).signum() >= 0.0;
-            assert!(
-                lighter(tray, row) && lighter(row, composer) && lighter(row, button),
-                "{}: tray {tray}, row hover {row}, button hover {button}, composer {composer}",
-                theme.id
-            );
-        }
+    }
+
+    #[test]
+    fn one_or_two_cards_peek_out_behind_the_first_in_line() {
+        assert_eq!(peek_cards(0), 0);
+        assert_eq!(peek_cards(1), 0, "one message has no deck");
+        assert_eq!(peek_cards(2), 1);
+        assert_eq!(peek_cards(3), 2);
+        assert_eq!(peek_cards(12), 2, "never more than two");
+    }
+
+    #[test]
+    fn the_open_pile_holds_eight_whole_rows() {
+        assert!((rows_max_height_px() - (8.0 * (ROW_HEIGHT_PX + LINE_PX) - LINE_PX)).abs() < 0.01);
     }
 
     #[test]

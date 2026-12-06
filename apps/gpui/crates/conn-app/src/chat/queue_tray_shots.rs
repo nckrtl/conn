@@ -87,6 +87,12 @@ fn ink_extent(
     (top != u32::MAX).then(|| (top as f32 / scale, bottom as f32 / scale))
 }
 
+/// Moves the pointer onto the tray, which opens the pile over the thread, and draws it.
+fn open_pile(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) {
+    let tray = bounds_of(ctx, window, "Queued messages");
+    hover(ctx, window, point(tray.center().x, tray.top() + px(16.0)));
+}
+
 /// The ⋯ button of the first row.
 fn first_more_button(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Bounds<Pixels> {
     *all_bounds(ctx, window, MORE_LABEL)
@@ -242,22 +248,21 @@ fn luma(p: image::Rgba<u8>) -> f32 {
     0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
 }
 
-/// In dark and light, with the pointer on a hovered row's Steer, trash or ⋯ button, the tray at
-/// rest is darkest, the hovered row's band is lighter but clearly below the composer, and the
-/// button under the pointer lighter still, about the composer's fill.
+/// In dark and light, the open pile's hovered row is clearly lighter than the tray around it (the
+/// composer's fill plus a little foreground), and a hovered Steer, trash or ⋯ button still reads
+/// apart from the row it sits in.
 ///
-/// The rows sit under the composer's shadow, so its alpha and dither move them. In dark, the
-/// hovered row is about two grey levels below the composer: the subtle shadow lets more of the
-/// row's fill through, and the dither lifts the shadow by half a level on average (a dither that
-/// only adds light cannot be centred). The check therefore asks for 1.5 levels there.
+/// The rows sit under the composer's shadow, so its alpha and dither move them a little; each
+/// sample is the mean of a 5x5 patch.
 #[test]
-fn a_hovered_button_is_lighter_than_its_hovered_row() {
+fn a_hovered_row_is_clearly_lighter_than_the_tray_and_its_buttons_show_on_it() {
     let mut ctx = headless_context();
     for (theme_id, theme) in THEMES {
         let (window, _) =
             open_thread_scene(&mut ctx, theme_id, WIDTH_PX, HEIGHT_PX, queued_thread(2, 0));
+        open_pile(&mut ctx, window);
         let rows = row_bounds(&mut ctx, window);
-        let composer = bounds_of(&mut ctx, window, "Message input card");
+        assert_eq!(rows.len(), 2, "{theme}: the open pile shows both rows");
         for label in [STEER_LABEL, REMOVE_LABEL, MORE_LABEL] {
             let button = all_bounds(&mut ctx, window, label)[0];
             hover(&mut ctx, window, button.center());
@@ -265,9 +270,6 @@ fn a_hovered_button_is_lighter_than_its_hovered_row() {
                 .capture_screenshot(window)
                 .unwrap_or_else(|error| panic!("no screenshot: {error}"));
             let scale = image.width() as f32 / WIDTH_PX;
-            // The mean luma of the 5x5 device pixels around a point. The tray sits under the
-            // composer's dithered shadow, where one pixel can read a grey level above or below
-            // its neighbours; the patch's mean is what the eye sees.
             let at = |x: Pixels, y: Pixels| {
                 let (cx, cy) = (
                     (f32::from(x) * scale).round() as u32,
@@ -284,11 +286,65 @@ fn a_hovered_button_is_lighter_than_its_hovered_row() {
             let tray = at(rows[1].left() + px(30.0), rows[1].center().y);
             let band = at(rows[0].left() + px(30.0), rows[0].center().y);
             let fill = at(button.left() + px(3.0), button.center().y);
-            let card = at(composer.left() + px(6.0), composer.center().y);
             assert!(
-                tray + 2.0 < band && band + 2.0 < fill && band + 1.5 < card && fill <= card + 4.0,
-                "{theme}, {label}: tray {tray}, row {band}, button {fill}, composer {card}"
+                band > tray + 4.0 && (fill - band).abs() > 2.0,
+                "{theme}, {label}: tray {tray}, hovered row {band}, hovered button {fill}"
             );
+        }
+    }
+}
+
+/// In dark and light, the cards behind the first in line peek out above the closed tray in the
+/// tray's own fill, with no fading: none for one message, one card for two, two for three.
+#[test]
+fn the_cards_behind_peek_out_in_the_tray_fill_in_dark_and_light() {
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        for count in 1..=3_u32 {
+            let (window, tokens) = open_thread_scene(
+                &mut ctx,
+                theme_id,
+                WIDTH_PX,
+                HEIGHT_PX,
+                queued_thread(count, 0),
+            );
+            let fill = super::queue_tray::tray_fill(&tokens);
+            let fill = [fill.r, fill.g, fill.b].map(|c| (c * 255.0).round() as i32);
+            let tray = bounds_of(&mut ctx, window, "Queued messages");
+            let composer = bounds_of(&mut ctx, window, "Message input card");
+            let image = ctx
+                .capture_screenshot(window)
+                .unwrap_or_else(|error| panic!("no screenshot: {error}"));
+            let scale = image.width() as f32 / WIDTH_PX;
+            let pixel = |x: Pixels, y: Pixels| {
+                let p = image.get_pixel(
+                    (f32::from(x) * scale).round() as u32,
+                    (f32::from(y) * scale).round() as u32,
+                );
+                [p[0], p[1], p[2]].map(i32::from)
+            };
+            let distance =
+                |a: [i32; 3], b: [i32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).max().unwrap_or(0);
+            let cards = (count as usize - 1).min(2);
+            // 3px into the front card's strip, and into the back card's; the page beside them.
+            for (depth, y) in [(1, tray.top() - px(3.0)), (2, tray.top() - px(9.0))] {
+                let on_card = pixel(tray.center().x, y);
+                let page = pixel(composer.left() + px(10.0), y);
+                if depth <= cards {
+                    assert!(
+                        distance(on_card, fill) <= 3
+                            && distance(on_card, page) > distance(fill, page) / 2,
+                        "{theme}, {count} queued: card {depth} back reads {on_card:?}, the tray \
+                         fill is {fill:?}, the page {page:?}"
+                    );
+                } else {
+                    assert!(
+                        distance(on_card, page) <= 2,
+                        "{theme}, {count} queued: no card {depth} back, but {on_card:?} is not \
+                         the page {page:?}"
+                    );
+                }
+            }
         }
     }
 }
@@ -308,6 +364,7 @@ fn queued_row_text_and_icons_are_centred_in_each_band() {
                 HEIGHT_PX,
                 queued_thread(count, 0),
             );
+            open_pile(&mut ctx, window);
             let rows = row_bounds(&mut ctx, window);
             assert_eq!(rows.len(), count as usize, "{theme}: {count} rows");
             let composer = bounds_of(&mut ctx, window, "Message input card");

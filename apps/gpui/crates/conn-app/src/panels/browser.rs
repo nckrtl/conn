@@ -1891,6 +1891,7 @@ impl BrowserPanel {
                 let input = conn_contract::AnnotationCreateInput {
                     project_id,
                     annotation: capture,
+                    thread_id: None,
                 };
                 cx.spawn(async move |this, cx| {
                     let outcome = crate::live::RT

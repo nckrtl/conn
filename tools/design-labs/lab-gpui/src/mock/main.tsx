@@ -332,7 +332,7 @@ function DesktopLab() {
   // Lab: the whole server drops; every row shows the red bolt.
   const server = useLabChoice("Sidebar", "server", "Server", ["connected", "disconnected"]);
   // The open thread's goal (State inspector › Goal): its row shows the goal's state.
-  const openGoal = useGoalState(thread.status === "goal");
+  const openGoal = useGoalState(thread.id, thread.status === "goal");
   const matched = comparisonThreads.filter(
     (t) =>
       (!project || t.project === project) &&

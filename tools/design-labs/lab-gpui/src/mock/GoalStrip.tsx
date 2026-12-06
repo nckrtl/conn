@@ -46,13 +46,20 @@ const look: Record<State, { glyph: string; tone: string }> = {
 
 const OBJECTIVE = "Make the GPUI build green and keep every sidebar test passing";
 
-/** The open thread's goal state, from the State inspector; the sidebar row reads it too. */
-export function useGoalState(hasGoal: boolean) {
-  return useLabChoice("Goal", "strip", "Strip", STATES, hasGoal ? "checking" : "none") as State;
+/** The open thread's goal state, from the State inspector; the sidebar row reads it too. Each
+ *  thread keeps its own, so a state set on one thread never shows on another. */
+export function useGoalState(threadId: string, hasGoal: boolean) {
+  return useLabChoice(
+    "Goal",
+    "strip-" + threadId,
+    "Strip",
+    STATES,
+    hasGoal ? "checking" : "none",
+  ) as State;
 }
 
 export function GoalStrip({ threadId, hasGoal }: { threadId: string; hasGoal: boolean }) {
-  const state = useGoalState(hasGoal);
+  const state = useGoalState(threadId, hasGoal);
   const provider = useLabChoice("Goal", "provider", "Provider", ["claude", "codex"]);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [objective, setObjective] = useState(OBJECTIVE);

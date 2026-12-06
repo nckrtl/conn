@@ -13,10 +13,15 @@ fn note(id: &str, number: i64, comment: &str, status: &str) -> Value {
 }
 
 async fn enqueue(engine: &SqliteEngine, thread: &str, notes: Vec<Value>) -> Vec<String> {
-    engine
-        .enqueue_annotations(thread.into(), PROJECT.into(), notes)
+    let runs = engine
+        .enqueue_annotations(thread.into(), PROJECT.into(), notes.clone())
         .await
-        .unwrap_or_else(|e| panic!("enqueue refused: {e:?}"))
+        .unwrap_or_else(|e| panic!("enqueue refused: {e:?}"));
+    // Each run names the annotation it was queued for.
+    for (_, annotation) in &runs {
+        assert!(notes.iter().any(|n| n["id"] == annotation.as_str()));
+    }
+    runs.into_iter().map(|(run, _)| run).collect()
 }
 
 async fn refresh(engine: &SqliteEngine, notes: Vec<Value>) {
@@ -133,7 +138,7 @@ async fn annotation_runs_queue_reorder_and_merge_only_when_adjacent() {
     assert_eq!(positions, [1, 2, 3, 4]);
     let text = message_text(&p, "run:t1:2");
     assert_eq!(first_line(&text), "1 annotation is waiting (#1).");
-    assert!(text.contains("- #1: Tighten padding"), "{text}");
+    assert!(text.contains("- #1 (id a1): Tighten padding"), "{text}");
     assert!(text.contains("Keep up to 5 worker sub-agents"), "{text}");
 
     // Move #3 right behind #1: they join. #2 stays behind the message.
@@ -167,8 +172,8 @@ async fn annotation_runs_queue_reorder_and_merge_only_when_adjacent() {
         ]
     );
     let prompts = crate::lock(&provider.prompts).clone();
-    assert!(prompts.iter().any(|p| p.contains("- #1: Tighten padding")
-        && p.contains("- #3: Fix the icon")
+    assert!(prompts.iter().any(|p| p.contains("- #1 (id a1): Tighten padding")
+        && p.contains("- #3 (id a3): Fix the icon")
         && !p.contains("#2")));
 }
 
@@ -327,7 +332,7 @@ async fn a_removed_annotation_cancels_its_run_and_an_edit_reaches_the_prompt() {
     assert!(run(&p, "run:t1:3")["startedAt"].is_null());
     assert_eq!(run(&p, "run:t1:2")["annotations"][0]["comment"], "New text");
     let text = message_text(&p, "run:t1:2");
-    assert!(text.contains("- #1: New text") && !text.contains("Old text"), "{text}");
+    assert!(text.contains("- #1 (id a1): New text") && !text.contains("Old text"), "{text}");
 
     interrupt_first(&engine).await;
     until_run_ends(&mut thread).await;
@@ -335,7 +340,7 @@ async fn a_removed_annotation_cancels_its_run_and_an_edit_reaches_the_prompt() {
     assert_eq!(run(&p, "run:t1:2")["status"], "completed");
     let prompts = crate::lock(&provider.prompts).clone();
     let sent = prompts.last().unwrap();
-    assert!(sent.contains("- #1: New text") && !sent.contains("Bin me"), "{sent}");
+    assert!(sent.contains("- #1 (id a1): New text") && !sent.contains("Bin me"), "{sent}");
 }
 
 /// A queued annotation run is a stored run: it survives a restart and starts afterwards.
@@ -388,7 +393,7 @@ async fn annotation_runs_stay_within_their_project_and_thread() {
         )
         .await
         .unwrap();
-    assert_eq!(other, ["run:t1:3"]);
+    assert_eq!(other, [("run:t1:3".to_owned(), "a1".to_owned())]);
     // Refreshing PROJECT without a1 drops only PROJECT's run.
     refresh(&engine, vec![]).await;
     let p = projection(&engine, "t1").await;
@@ -412,4 +417,68 @@ async fn annotation_runs_stay_within_their_project_and_thread() {
         )
         .await;
     assert!(matches!(edit, Err(EngineError::Rejected(_))));
+}
+
+/// The prompt names each annotation's id and has workers claim by id only: a claim without an
+/// id could take an annotation another thread queued.
+#[test]
+fn the_prompt_names_ids_and_claims_by_id_only() {
+    let text = crate::commands::annotation_prompt(&[
+        note("a1", 1, "Tighten padding", "todo"),
+        note("b-2", 2, "Two\nlines", "todo"),
+    ]);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "2 annotations are waiting (#1, #2).");
+    assert_eq!(lines[1], "- #1 (id a1): Tighten padding");
+    assert_eq!(lines[2], "- #2 (id b-2): Two");
+    assert_eq!(lines[3], "  lines");
+    assert!(text.contains(
+        "Claim by id only: never call annotations_claim without an id, because other threads own other annotations."
+    ));
+    assert!(text.contains("claim those ids with annotations_claim, by id only"));
+    assert!(text.contains("Keep up to 5 worker sub-agents"));
+    assert!(!text.contains("list and claim unclaimed"), "{text}");
+    assert!(!text.contains("never by id"), "{text}");
+}
+
+/// Deleting a thread cancels its queued annotation runs as it cancels queued messages.
+#[tokio::test(flavor = "current_thread")]
+async fn deleting_a_thread_cancels_its_annotation_runs() {
+    let db = TempDb::new("annotation-delete");
+    let (engine, _) = open(&db);
+    let _thread = busy_thread(&engine).await;
+    enqueue(&engine, "t1", vec![note("a1", 1, "One", "todo")]).await;
+    dispatch(&engine, queue_message("c3", "a message")).await;
+    assert_eq!(engine.annotation_run_projects().await.unwrap(), [PROJECT]);
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "c4", "threadId": "t1"}),
+    )
+    .await;
+    assert!(engine.annotation_run_projects().await.unwrap().is_empty());
+    // The id can queue again elsewhere.
+    dispatch(&engine, create("t2", "c5")).await;
+    let runs = engine
+        .enqueue_annotations("t2".into(), PROJECT.into(), vec![note("a1", 1, "One", "todo")])
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+}
+
+/// An archived thread takes annotation runs as it takes queued messages.
+#[tokio::test(flavor = "current_thread")]
+async fn an_archived_thread_queues_annotations_like_messages() {
+    let db = TempDb::new("annotation-archived");
+    let (engine, _) = open(&db);
+    let _thread = busy_thread(&engine).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.archive", "commandId": "c3", "threadId": "t1"}),
+    )
+    .await;
+    let message = engine.dispatch(from_json(queue_message("c4", "late")).unwrap()).await;
+    let annotation = engine
+        .enqueue_annotations("t1".into(), PROJECT.into(), vec![note("a1", 1, "One", "todo")])
+        .await;
+    assert_eq!(message.is_ok(), annotation.is_ok(), "{annotation:?}");
 }

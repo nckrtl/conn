@@ -525,6 +525,8 @@ impl FakeAnnotation {
 pub(super) struct FakeAnnotationsPort {
     dir: PathBuf,
     items: Arc<Mutex<Vec<FakeAnnotation>>>,
+    /// The caller thread of each `claim_as`.
+    pub(super) claim_callers: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeAnnotationsPort {
@@ -532,6 +534,7 @@ impl FakeAnnotationsPort {
         Self {
             dir: dir.to_path_buf(),
             items: Arc::new(Mutex::new(Vec::new())),
+            claim_callers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -613,6 +616,19 @@ impl AnnotationsPort for FakeAnnotationsPort {
             entry.question = false;
             Ok(Some(entry.to_json()))
         })
+    }
+
+    fn claim_as(
+        &self,
+        project_id: &str,
+        id: Option<String>,
+        caller_thread_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        self.claim_callers
+            .lock()
+            .unwrap()
+            .push(caller_thread_id.to_owned());
+        self.claim(project_id, id)
     }
 
     fn screenshot_path(

@@ -10214,6 +10214,9 @@ pub struct AnnotationCapture {
 pub struct AnnotationCreateInput {
     pub project_id: String,
     pub annotation: AnnotationCapture,
+    /// Conn: queue the annotation in this thread in the same call (`annotations.enqueue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -10309,6 +10312,10 @@ pub struct AnnotationRecord {
     pub claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
+    /// Conn: the thread whose queue the annotation was last put in. A claim without an id
+    /// from another thread skips it. Cleared when that thread is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_thread_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

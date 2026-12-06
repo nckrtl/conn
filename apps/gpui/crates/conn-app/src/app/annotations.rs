@@ -288,6 +288,7 @@ impl ConnApp {
                 let input = conn_contract::AnnotationCreateInput {
                     project_id,
                     annotation,
+                    thread_id: None,
                 };
                 cx.spawn(async move |_, _| {
                     let _ = crate::live::RT

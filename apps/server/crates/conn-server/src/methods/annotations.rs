@@ -3,7 +3,10 @@
 //!
 //! Scopes: `scopes.rs` (subscribe needs `orchestration:read`, the writes `preview:operate`).
 
-use conn_contract::{AnnotationCreateInput, AnnotationProjectInput, AnnotationRemoveInput};
+use conn_contract::{
+    AnnotationCreateInput, AnnotationEnqueueInput, AnnotationProjectInput, AnnotationRemoveInput,
+    AnnotationUpdateInput,
+};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -15,6 +18,11 @@ use crate::{
 
 fn fail(error: &AnnotationError) -> Failure {
     Failure::Fail(error.to_contract())
+}
+
+/// For `enqueue` and `update`, whose union has no not-found or conflict error.
+fn fail_rpc(error: &AnnotationError) -> Failure {
+    Failure::Fail(error.to_rpc_contract())
 }
 
 /// `AnnotationId`'s pattern is part of the schema: an id outside it does not decode.
@@ -62,11 +70,51 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             let annotations = annotations.clone();
             async move {
                 require_ids(std::iter::once(&input.annotation.id))?;
+                // With a thread, the new pin queues there in the same call.
+                let created = match input.thread_id {
+                    Some(thread_id) => {
+                        annotations
+                            .create_in_thread(&input.project_id, input.annotation, thread_id)
+                            .await
+                    }
+                    None => annotations.create(&input.project_id, input.annotation).await,
+                };
+                created
+                    .map(|annotation| json!({ "annotation": annotation }))
+                    .map_err(|e| fail_rpc(&e))
+            }
+        },
+    );
+
+    let annotations = store.clone();
+    table.unary(
+        "annotations.update",
+        move |_, input: AnnotationUpdateInput| {
+            let annotations = annotations.clone();
+            async move {
+                require_ids(std::iter::once(&input.id))?;
                 annotations
-                    .create(&input.project_id, input.annotation)
+                    .update(&input.project_id, input.id, input.comment)
                     .await
                     .map(|annotation| json!({ "annotation": annotation }))
-                    .map_err(|e| fail(&e))
+                    .map_err(|e| fail_rpc(&e))
+            }
+        },
+    );
+
+    // An annotation is a queued message: one run per id in the thread's queue on this server.
+    let annotations = store.clone();
+    table.unary(
+        "annotations.enqueue",
+        move |_, input: AnnotationEnqueueInput| {
+            let annotations = annotations.clone();
+            async move {
+                require_ids(input.annotation_ids.iter())?;
+                annotations
+                    .enqueue(&input.project_id, input.thread_id, input.annotation_ids)
+                    .await
+                    .map(|run_ids| json!({ "runIds": run_ids }))
+                    .map_err(|e| fail_rpc(&e))
             }
         },
     );
@@ -87,6 +135,10 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
 }
+
+#[cfg(test)]
+#[path = "annotations_queue_tests.rs"]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {

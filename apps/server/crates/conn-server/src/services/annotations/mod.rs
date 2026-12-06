@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
 };
 
 use conn_contract::{AnnotationCapture, AnnotationRemoveInputScope, to_json};
@@ -74,6 +74,19 @@ impl AnnotationError {
     fn invalid(reason: &str) -> Self {
         Self::Invalid {
             reason: reason.to_owned(),
+        }
+    }
+
+    /// The error as the RPC methods' union (`AnnotationsCreateError`) encodes it: an
+    /// annotation that is gone is `AnnotationRemovedError`, a conflict `AnnotationInvalidError`.
+    pub fn to_rpc_contract(&self) -> Value {
+        match self {
+            Self::NotFound { id, .. } => Self::Removed { id: id.clone() }.to_contract(),
+            Self::Conflict { .. } => Self::Invalid {
+                reason: self.to_string(),
+            }
+            .to_contract(),
+            other => other.to_contract(),
         }
     }
 
@@ -147,6 +160,55 @@ impl ProjectLookup for EngineProjects {
                     .any(|p| p["id"] == project_id.as_str() && p["deletedAt"].is_null())
             }))
         })
+    }
+}
+
+/// The thread queues that send annotations (`conn_engine::Engine`'s annotation runs).
+pub trait AnnotationRuns: Send + Sync + std::fmt::Debug {
+    /// Queues one run per record on `thread_id`, in order. Returns each run it queued with its
+    /// annotation id.
+    fn enqueue(
+        &self,
+        thread_id: String,
+        project_id: String,
+        annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<Vec<(String, String)>, AnnotationError>>;
+
+    /// `annotations` are `project_id`'s records now: queued runs follow them.
+    fn refresh(
+        &self,
+        project_id: String,
+        annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<(), String>>;
+}
+
+impl AnnotationRuns for EngineProjects {
+    fn enqueue(
+        &self,
+        thread_id: String,
+        project_id: String,
+        annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<Vec<(String, String)>, AnnotationError>> {
+        Box::pin(async move {
+            self.0
+                .enqueue_annotations(thread_id, project_id, annotations)
+                .await
+                .map_err(|e| match e {
+                    conn_engine::EngineError::Rejected(reason) => AnnotationError::Invalid { reason },
+                    conn_engine::EngineError::Internal(error) => {
+                        eprintln!("annotations: Could not queue the annotations. {error}");
+                        AnnotationError::store("Could not queue the annotations.")
+                    }
+                })
+        })
+    }
+
+    fn refresh(
+        &self,
+        project_id: String,
+        annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        self.0.refresh_annotation_runs(project_id, annotations)
     }
 }
 
@@ -591,7 +653,7 @@ fn read_if_exists(path: &Path) -> io::Result<Option<String>> {
 }
 
 /// Core columns stored directly on the `annotations` table; everything else lives in `payload_json`.
-const CORE_KEYS: [&str; 12] = [
+const CORE_KEYS: [&str; 13] = [
     "id",
     "projectId",
     "number",
@@ -604,6 +666,7 @@ const CORE_KEYS: [&str; 12] = [
     "createdAt",
     "claimedAt",
     "completedAt",
+    "queuedThreadId",
 ];
 
 fn extract_extra_payload(mut fields: Map<String, Value>) -> String {
@@ -644,6 +707,9 @@ fn row_to_json(row: &Annotation) -> Value {
     }
     if let Some(completed_at) = &row.completed_at_iso {
         map.insert("completedAt".into(), json!(completed_at));
+    }
+    if let Some(thread) = &row.queued_thread_id {
+        map.insert("queuedThreadId".into(), json!(thread));
     }
     Value::Object(map)
 }
@@ -785,6 +851,8 @@ struct Inner {
     swept_dirs: StdMutex<HashSet<PathBuf>>,
     /// Broadcast channel for live annotation change notifications.
     changes: broadcast::Sender<AnnotationChanged>,
+    /// The queues that send annotations; set once at start ([`Annotations::set_runs`]).
+    runs: OnceLock<Arc<dyn AnnotationRuns>>,
     /// Test-only: simulate an error occurring right after `create` commits in SQLite.
     #[cfg(test)]
     fail_after_create_commit: std::sync::atomic::AtomicBool,
@@ -816,6 +884,7 @@ impl Annotations {
                 imported: StdMutex::new(HashSet::new()),
                 swept_dirs: StdMutex::new(HashSet::new()),
                 changes,
+                runs: OnceLock::new(),
                 #[cfg(test)]
                 fail_after_create_commit: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -824,6 +893,297 @@ impl Annotations {
                 retire_blocking_hook: StdMutex::new(None),
             }),
         }
+    }
+
+    /// Connects the thread queues. A second call is ignored.
+    pub fn set_runs(&self, runs: Arc<dyn AnnotationRuns>) {
+        let _ = self.inner.runs.set(runs);
+    }
+
+    /// The project's records, read under the project lock its caller holds.
+    async fn records_locked(&self, project_id: &str) -> Result<Vec<Value>, AnnotationError> {
+        let project = project_id.to_owned();
+        let rows = self
+            .inner
+            .app
+            .scope(async || {
+                Annotation::query()
+                    .filter(Annotation::project_id.eq(project))
+                    .order_by(Annotation::number.asc())
+                    .get()
+                    .await
+            })
+            .await
+            .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
+        Ok(rows.iter().map(row_to_json).collect())
+    }
+
+    /// Brings the project's queued annotation runs up to date after a change, under the project
+    /// lock, so a later change's refresh never lands first. A failure leaves the runs as they
+    /// were; [`Self::refresh_all_runs`] at the next start repairs them.
+    async fn sync_runs(&self, project_id: &str) {
+        let Some(runs) = self.inner.runs.get().cloned() else {
+            return;
+        };
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        let refreshed = match self.records_locked(project_id).await {
+            Ok(records) => runs
+                .refresh(project_id.to_owned(), records)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = refreshed {
+            eprintln!("annotations: Could not update the queued annotations. {error}");
+        }
+    }
+
+    /// Refreshes every project's queued annotation runs: at start, a change whose refresh was
+    /// lost with the last process reaches its runs.
+    pub async fn refresh_all_runs(&self, projects: Vec<String>) {
+        for project_id in projects {
+            if self.directory(&project_id).is_ok() {
+                self.sync_runs(&project_id).await;
+            }
+        }
+    }
+
+    /// `annotations.enqueue`: one queued run per id on `thread_id`, in order. Every id must be
+    /// an annotation of `project_id` on this server; a thread queues only its own server's
+    /// annotations. Returns the runs queued; a done or already queued annotation gets none.
+    pub async fn enqueue(
+        &self,
+        project_id: &str,
+        thread_id: String,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, AnnotationError> {
+        for id in &ids {
+            require_id(id)?;
+        }
+        self.require_project(project_id).await?;
+        let (dir_name, dir) = self.directory(project_id)?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
+        self.enqueue_locked(project_id, thread_id, ids).await
+    }
+
+    /// [`Self::enqueue`] under the project lock its caller holds: a removal waits, and its
+    /// refresh sees the new runs. Each annotation that got a run records its thread.
+    async fn enqueue_locked(
+        &self,
+        project_id: &str,
+        thread_id: String,
+        ids: Vec<String>,
+    ) -> Result<Vec<String>, AnnotationError> {
+        let Some(runs) = self.inner.runs.get().cloned() else {
+            return Err(AnnotationError::store(
+                "This server does not queue annotations.",
+            ));
+        };
+        let records = self.records_locked(project_id).await?;
+        let mut chosen = Vec::with_capacity(ids.len());
+        for id in ids {
+            match records.iter().find(|r| r["id"] == id.as_str()) {
+                Some(record) => chosen.push(record.clone()),
+                None => return Err(AnnotationError::Removed { id }),
+            }
+        }
+        let queued = runs
+            .enqueue(thread_id.clone(), project_id.to_owned(), chosen)
+            .await?;
+        let annotation_ids: Vec<String> = queued.iter().map(|(_, id)| id.clone()).collect();
+        self.set_queued_thread_locked(project_id, &annotation_ids, Some(&thread_id))
+            .await?;
+        Ok(queued.into_iter().map(|(run, _)| run).collect())
+    }
+
+    /// Sets `queued_thread_id` on `ids` of the project and announces the change, under the
+    /// project lock its caller holds.
+    async fn set_queued_thread_locked(
+        &self,
+        project_id: &str,
+        ids: &[String],
+        thread_id: Option<&str>,
+    ) -> Result<(), AnnotationError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let project = project_id.to_owned();
+        let ids = ids.to_vec();
+        let thread = thread_id.map(str::to_owned);
+        let next_revision = self
+            .inner
+            .app
+            .scope(async || -> Result<i64, AnnotationError> {
+                laravel::db::transaction(async |tx| {
+                    acquire_write_lock_tx(tx, &project).await?;
+                    let updated_at = Timestamp::now();
+                    let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                    let next_revision = revision + 1;
+                    for id in &ids {
+                        laravel::db::query!(
+                            tx,
+                            "UPDATE annotations \
+                             SET queued_thread_id = {thread}, \
+                                 revision = {next_revision}, \
+                                 updated_at = {updated_at} \
+                             WHERE project_id = {project} AND annotation_id = {id}"
+                        )
+                        .update()
+                        .await?;
+                    }
+                    save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                    Ok(next_revision)
+                })
+                .await
+                .map_err(|_| AnnotationError::store("Could not save the annotation."))
+            })
+            .await?;
+        self.notify(project_id, next_revision);
+        Ok(())
+    }
+
+    /// A deleted thread no longer holds annotations: each one queued there loses its
+    /// `queuedThreadId` and stays in its list. The engine cancelled the runs already.
+    pub async fn thread_deleted(&self, thread_id: &str) -> Result<(), AnnotationError> {
+        let thread = thread_id.to_owned();
+        let rows = self
+            .inner
+            .app
+            .scope(async || {
+                Annotation::query()
+                    .filter(Annotation::queued_thread_id.eq(Some(thread)))
+                    .get()
+                    .await
+            })
+            .await
+            .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
+        let mut by_project: HashMap<String, Vec<String>> = HashMap::new();
+        for row in rows {
+            by_project
+                .entry(row.project_id)
+                .or_default()
+                .push(row.annotation_id);
+        }
+        for (project_id, ids) in by_project {
+            let lock = self.project_lock(&project_id);
+            let _guard = lock.lock().await;
+            self.set_queued_thread_locked(&project_id, &ids, None).await?;
+        }
+        Ok(())
+    }
+
+    /// `create` with a thread: the annotation is created, then queued in `thread_id` in the
+    /// same call. On an idle thread its run starts at once. The record returned names the
+    /// thread. A thread that refuses it fails the call; the annotation stays, unqueued, and
+    /// `annotations.enqueue` can queue it again.
+    pub async fn create_in_thread(
+        &self,
+        project_id: &str,
+        capture: AnnotationCapture,
+        thread_id: String,
+    ) -> Result<Value, AnnotationError> {
+        let id = capture.id.clone();
+        self.create(project_id, capture).await?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.enqueue_locked(project_id, thread_id, vec![id.clone()])
+            .await?;
+        self.records_locked(project_id)
+            .await?
+            .into_iter()
+            .find(|record| record["id"] == id.as_str())
+            .ok_or(AnnotationError::Removed { id })
+    }
+
+    /// `annotations.update`: replaces the comment. A queued run of it sends the new text.
+    pub async fn update(
+        &self,
+        project_id: &str,
+        id: String,
+        comment: String,
+    ) -> Result<Value, AnnotationError> {
+        let updated = self.update_unsynced(project_id, id, comment).await?;
+        self.sync_runs(project_id).await;
+        Ok(updated)
+    }
+
+    async fn update_unsynced(
+        &self,
+        project_id: &str,
+        id: String,
+        comment: String,
+    ) -> Result<Value, AnnotationError> {
+        require_id(&id)?;
+        let comment = comment.trim().to_owned();
+        if comment.is_empty() {
+            return Err(AnnotationError::invalid("An annotation needs a comment."));
+        }
+        self.require_project(project_id).await?;
+        let (dir_name, dir) = self.directory(project_id)?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
+        let project = project_id.to_owned();
+        let (row, next_revision) = self
+            .inner
+            .app
+            .scope(async || -> Result<(Annotation, i64), AnnotationError> {
+                let updated_at = Timestamp::now();
+                let mut missing = false;
+                let outcome = laravel::db::transaction(async |tx| {
+                    acquire_write_lock_tx(tx, &project).await?;
+                    let existing = laravel::db::query!(
+                        tx,
+                        "SELECT id FROM annotations \
+                         WHERE project_id = {project} AND annotation_id = {id} LIMIT 1"
+                    )
+                    .select()
+                    .await?
+                    .into_iter()
+                    .next();
+                    let Some(existing) = existing else {
+                        missing = true;
+                        return Err(laravel::Error::msg("annotation_not_found"));
+                    };
+                    let row_id: i64 = existing.try_get("id")?;
+                    let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                    let next_revision = revision + 1;
+                    laravel::db::query!(
+                        tx,
+                        "UPDATE annotations \
+                         SET comment = {comment}, \
+                             revision = {next_revision}, \
+                             updated_at = {updated_at} \
+                         WHERE id = {row_id}"
+                    )
+                    .update()
+                    .await?;
+                    save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                    Ok((row_id, next_revision))
+                })
+                .await;
+                if missing {
+                    return Err(AnnotationError::NotFound {
+                        project_id: project.clone(),
+                        id: id.clone(),
+                    });
+                }
+                let (row_id, next_revision) = outcome
+                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
+                let row = Annotation::find(row_id)
+                    .await
+                    .map_err(|_| AnnotationError::store("Could not save the annotation."))?
+                    .ok_or_else(|| AnnotationError::store("Could not save the annotation."))?;
+                Ok((row, next_revision))
+            })
+            .await?;
+        self.notify(project_id, next_revision);
+        Ok(row_to_json(&row))
     }
 
     /// Subscribe to raw [`AnnotationChanged`] events.
@@ -1466,7 +1826,18 @@ impl Annotations {
 
     /// `create`: a new id gets the next monotonic number; an existing id takes the new capture
     /// and keeps its number, status and times. A removed id is refused.
+    /// Queued annotation runs follow the change ([`AnnotationRuns::refresh`]).
     pub async fn create(
+        &self,
+        project_id: &str,
+        capture: AnnotationCapture,
+    ) -> Result<Value, AnnotationError> {
+        let created = self.create_unsynced(project_id, capture).await?;
+        self.sync_runs(project_id).await;
+        Ok(created)
+    }
+
+    async fn create_unsynced(
         &self,
         project_id: &str,
         capture: AnnotationCapture,
@@ -1827,7 +2198,21 @@ impl Annotations {
     /// `remove`: `ids`, else every record; `scope` `done` keeps only done ones, `idle`
     /// everything not in progress. Removed ids are recorded in `annotation_tombstones` and
     /// numbers are never reused.
+    /// Queued annotation runs follow the change ([`AnnotationRuns::refresh`]).
     pub async fn remove(
+        &self,
+        project_id: &str,
+        ids: Option<Vec<String>>,
+        scope: Option<AnnotationRemoveInputScope>,
+    ) -> Result<Vec<String>, AnnotationError> {
+        let removed = self.remove_unsynced(project_id, ids, scope).await?;
+        if !removed.is_empty() {
+            self.sync_runs(project_id).await;
+        }
+        Ok(removed)
+    }
+
+    async fn remove_unsynced(
         &self,
         project_id: &str,
         ids: Option<Vec<String>>,
@@ -1991,10 +2376,35 @@ impl Annotations {
     /// `claim`: atomic `todo` → `in_progress` via conditional SQLite `UPDATE` inside
     /// `app.scope(...)`. By id only from `todo` (claiming a question clears `question` and its
     /// question `summary`); without an id, claims the oldest `todo` that is not a question.
+    /// Queued annotation runs follow the change ([`AnnotationRuns::refresh`]).
     pub async fn claim(
         &self,
         project_id: &str,
         id: Option<String>,
+    ) -> Result<Option<Value>, AnnotationError> {
+        self.claim_as(project_id, id, None).await
+    }
+
+    /// `claim` for the agent of `caller`: without an id it skips annotations queued in another
+    /// thread. A claim by id takes any annotation, as before.
+    pub async fn claim_as(
+        &self,
+        project_id: &str,
+        id: Option<String>,
+        caller: Option<String>,
+    ) -> Result<Option<Value>, AnnotationError> {
+        let claimed = self.claim_unsynced(project_id, id, caller).await?;
+        if claimed.is_some() {
+            self.sync_runs(project_id).await;
+        }
+        Ok(claimed)
+    }
+
+    async fn claim_unsynced(
+        &self,
+        project_id: &str,
+        id: Option<String>,
+        caller: Option<String>,
     ) -> Result<Option<Value>, AnnotationError> {
         if let Some(id) = &id {
             require_id(id)?;
@@ -2094,12 +2504,17 @@ impl Annotations {
                         None => {
                             let claimed_row = laravel::db::transaction(async |tx| {
                                 acquire_write_lock_tx(tx, &project).await?;
+                                // Another thread's queued annotation is that thread's to claim.
+                                let scoped = caller.is_some();
+                                let caller = caller.clone().unwrap_or_default();
                                 let candidate = laravel::db::query!(
                                     tx,
                                     "SELECT id FROM annotations \
                                      WHERE project_id = {project} \
                                        AND status = 'todo' \
                                        AND question = 0 \
+                                       AND ({scoped} = 0 OR queued_thread_id IS NULL \
+                                            OR queued_thread_id = {caller}) \
                                      ORDER BY number ASC LIMIT 1"
                                 )
                                 .select()
@@ -2165,7 +2580,19 @@ impl Annotations {
     }
 
     /// `complete`: from `in_progress`; a `done` annotation is returned unchanged.
+    /// Queued annotation runs follow the change ([`AnnotationRuns::refresh`]).
     pub async fn complete(
+        &self,
+        project_id: &str,
+        id: String,
+        summary: Option<String>,
+    ) -> Result<Value, AnnotationError> {
+        let completed = self.complete_unsynced(project_id, id, summary).await?;
+        self.sync_runs(project_id).await;
+        Ok(completed)
+    }
+
+    async fn complete_unsynced(
         &self,
         project_id: &str,
         id: String,
@@ -2268,7 +2695,22 @@ impl Annotations {
 
     /// `release`: back to `todo` from `in_progress`; a `todo` annotation is returned unchanged.
     /// A question needs its text as summary.
+    /// Queued annotation runs follow the change ([`AnnotationRuns::refresh`]).
     pub async fn release(
+        &self,
+        project_id: &str,
+        id: String,
+        summary: Option<String>,
+        question: bool,
+    ) -> Result<Value, AnnotationError> {
+        let released = self
+            .release_unsynced(project_id, id, summary, question)
+            .await?;
+        self.sync_runs(project_id).await;
+        Ok(released)
+    }
+
+    async fn release_unsynced(
         &self,
         project_id: &str,
         id: String,
@@ -2442,6 +2884,21 @@ impl AnnotationsPort for Annotations {
         let project_id = project_id.to_owned();
         Box::pin(async move {
             Annotations::claim(self, &project_id, id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn claim_as(
+        &self,
+        project_id: &str,
+        id: Option<String>,
+        caller_thread_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let project_id = project_id.to_owned();
+        let caller = caller_thread_id.to_owned();
+        Box::pin(async move {
+            Annotations::claim_as(self, &project_id, id, Some(caller))
                 .await
                 .map_err(|e| e.to_string())
         })

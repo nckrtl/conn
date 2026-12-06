@@ -29,6 +29,19 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Annotations as queued runs (2026-12-06):** an annotation is a queued message. A run of
+kind `annotation` carries `annotationProjectId`, `annotationIds` and a snapshot of each
+annotation, and sits in its thread's queue like any message: reorder, cancel, send now and
+restart use the queue's own commands. `annotations.create` with `threadId` queues the new pin
+in that thread in the same call, and `annotations.enqueue` queues existing ids (recovery, a new
+thread's draft pins). When an annotation run starts, the annotation runs of the same project
+right behind it join it, done annotations drop out, and the server builds one orchestrator
+prompt (ids named, claims by id only). A run with only done annotations is skipped. Every
+annotation change refreshes the queued runs under the project lock, and the server refreshes
+them once at start. `annotations.update` edits a comment; `annotations.remove` cancels an
+emptied run. `queuedThreadId` on the record scopes a claim without an id; deleting the thread
+clears it. Not done yet: the GPUI and iPhone clients still build their own prompt.
+
 **Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
 Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.
 `conn_environment_links` merges `GET /environments` (5 s bound; stored links alone when the

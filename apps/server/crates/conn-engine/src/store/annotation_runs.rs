@@ -67,20 +67,31 @@ impl StoreRead<'_> {
         rows.collect::<Result<_, _>>().map_err(err)
     }
 
-    /// The runs `command_id` created, in creation order (`created_runs_by_command`).
-    pub(crate) fn created_run_ids(&self, command_id: &str) -> StoreResult<Vec<String>> {
+    /// The runs `command_id` created, in creation order (`created_runs_by_command`), each with
+    /// the annotation it was queued for.
+    pub(crate) fn created_annotation_runs(
+        &self,
+        command_id: &str,
+    ) -> StoreResult<Vec<(String, String)>> {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT json_extract(event, '$.payload.id') FROM events
+                "SELECT json_extract(event, '$.payload.id'),
+                        json_extract(event, '$.payload.annotationIds[0]') FROM events
                  WHERE command_id = ?1 AND type = 'run.created' ORDER BY seq",
             )
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![command_id], |row| row.get::<_, Option<String>>(0))
+            .query_map(params![command_id], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .map_err(err)?;
-        let ids: Vec<Option<String>> = rows.collect::<Result<_, _>>().map_err(err)?;
-        Ok(ids.into_iter().flatten().collect())
+        let runs: Vec<(Option<String>, Option<String>)> =
+            rows.collect::<Result<_, _>>().map_err(err)?;
+        Ok(runs
+            .into_iter()
+            .filter_map(|(run, annotation)| Some((run?, annotation?)))
+            .collect())
     }
 }
 

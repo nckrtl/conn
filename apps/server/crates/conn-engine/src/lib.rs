@@ -753,15 +753,15 @@ pub trait Engine: Send + Sync {
     }
 
     /// `annotations.enqueue`: queues one annotation run per record of `annotations` (the
-    /// project's `AnnotationRecord`s, in order) on `thread_id`. Returns the runs it queued; a
-    /// done or already queued annotation gets none. `Rejected` holds the reason the thread
-    /// refused them (missing or archived).
+    /// project's `AnnotationRecord`s, in order) on `thread_id`. Returns each run it queued with
+    /// its annotation id; a done or already queued annotation gets none. `Rejected` holds the
+    /// reason the thread refused them (it does not exist here).
     fn enqueue_annotations(
         &self,
         _thread_id: String,
         _project_id: String,
         _annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<Vec<String>, EngineError<String>>> {
+    ) -> BoxFuture<'_, Result<Vec<(String, String)>, EngineError<String>>> {
         unsupported("annotation runs")
     }
 

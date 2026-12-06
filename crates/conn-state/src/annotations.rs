@@ -371,6 +371,7 @@ mod tests {
             created_at: "2026-11-21T18:00:00Z".to_owned(),
             claimed_at: None,
             completed_at: None,
+            queued_thread_id: None,
         }
     }
 

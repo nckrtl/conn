@@ -1709,6 +1709,8 @@
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"AnnotationProjectNotFoundError","projectId":"a"}}
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"AnnotationStoreError","reason":"0"}}
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"\n","requiredScope":"filesystem:read"}}
+{"key":"rpc::annotations::create::Payload","value":{"projectId":"p","annotation":{"id":"a-2","comment":"Pin"},"threadId":"t"}}
+{"key":"rpc::annotations::create::Success","value":{"annotation":{"id":"a-2","comment":"Pin","projectId":"p","number":4,"revision":9,"status":"todo","hasScreenshot":false,"createdAt":"2026-12-06T10:00:00.000Z","queuedThreadId":"t"}}}
 {"key":"rpc::annotations::enqueue::Payload","value":{"projectId":"p","threadId":"t","annotationIds":["a-1","b"]}}
 {"key":"rpc::annotations::enqueue::Success","value":{"runIds":["run:t:3"]}}
 {"key":"rpc::annotations::enqueue::Success","value":{"runIds":[]}}

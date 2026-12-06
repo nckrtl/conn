@@ -1,3 +1,4 @@
+/* Sizes and roles from GPUI `panels/files.rs`, `files/navigator.rs` and `chrome.rs`. */
 @font-face {
   font-family: "Conn Files Mono";
   src: url("../../../../../apps/gpui/crates/conn-app/assets/fonts/jetbrains-mono/JetBrainsMono[wght].ttf")
@@ -10,10 +11,16 @@
   --lf-text: var(--ink, var(--color-foreground));
   --lf-muted: var(--muted, var(--color-foreground-muted));
   --lf-surface: var(--bg, var(--color-sheet-solid));
+  /* shell_divider and shell_divider_header */
   --lf-border: var(--line, var(--color-border));
+  /* shell_control; shell_field is within a shade of it in every theme */
   --lf-control: var(--raised, var(--color-sheet));
-  --lf-hover: var(--hover, var(--color-border-subtle));
-  --lf-selection: color-mix(in srgb, #528bec 22%, transparent);
+  --lf-field: var(--lf-control);
+  /* shell_highlight: hover rows, open crumb menus, the active panel tab */
+  --lf-highlight: var(--selected, var(--color-border-subtle));
+  /* `foreground` at 11%: the selected tree row */
+  --lf-selected: color-mix(in srgb, var(--lf-text) 11%, transparent);
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -28,7 +35,6 @@
     BlinkMacSystemFont,
     system-ui,
     sans-serif;
-  container-type: inline-size;
 }
 .lab-files button,
 .lab-files input {
@@ -36,18 +42,18 @@
   border: 0;
   color: inherit;
   font: inherit;
+  padding: 0;
 }
 .lab-files button {
   cursor: pointer;
 }
-.lab-files button:focus-visible,
-.lab-files [role="link"]:focus-visible {
+.lab-files button:focus-visible {
   outline: 2px solid var(--lf-muted);
   outline-offset: -2px;
 }
 .lab-files .icon {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -57,6 +63,8 @@
   width: 100%;
   height: 100%;
 }
+
+/* `toolbar_row` with `.p(8)`: gap 8, bottom divider. */
 .lf-toolbar {
   box-sizing: border-box;
   display: flex;
@@ -66,127 +74,200 @@
   gap: 8px;
   padding: 8px;
   border-bottom: 1px solid var(--lf-border);
-  background: var(--lf-surface);
 }
 .lf-search,
 .lf-path-field,
-.lf-tools {
+.lf-group {
   box-sizing: border-box;
   display: flex;
   align-items: center;
   height: 32px;
   min-width: 0;
   border: 1px solid var(--lf-border);
-  border-radius: 999px;
+  border-radius: 9999px;
   color: var(--lf-muted);
-  background: var(--lf-control);
 }
 .lf-search,
 .lf-path-field {
   flex: 1;
+  padding-inline: 9px;
+  background: var(--lf-field);
 }
 .lf-search {
-  padding-inline: 9px;
-  gap: 6px;
-}
-.lf-path-field {
-  padding-inline: 3px 9px;
-  gap: 6px;
+  gap: 5px;
 }
 .lf-search input {
   width: 100%;
   min-width: 0;
-  padding: 0;
   color: var(--lf-text);
+  font-size: 13px;
 }
 .lf-search input:focus {
   outline: none;
 }
-.lf-search:focus-within {
-  outline: 1px solid var(--lf-muted);
-}
 .lf-search input::placeholder {
   color: var(--lf-muted);
 }
-.lf-tools {
+/* `ToolbarGroup`: h-8, px 3, gap 2. */
+.lf-group {
   flex: none;
   gap: 2px;
   padding: 0 3px;
+  background: var(--lf-control);
 }
 .lab-files .tool {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  position: relative;
   flex: none;
   width: 25px;
   height: 25px;
-  padding: 0;
-  border-radius: 50%;
+  border-radius: 9999px;
   color: var(--lf-muted);
 }
-.lab-files .tool:hover,
+.lab-files .tool:hover {
+  background: var(--lf-highlight);
+}
+/* A pressed toggle brightens its glyph; it gets no fill (`toolbar_button`). */
 .lab-files .tool[aria-pressed="true"] {
   color: var(--lf-text);
-  background: var(--lf-hover);
+  background: none;
 }
+.lab-files .tool[aria-pressed="true"]:hover {
+  background: var(--lf-highlight);
+}
+.lab-files .tool[data-shape="circle"] {
+  box-sizing: border-box;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--lf-border);
+  background: var(--lf-control);
+}
+.lab-files .tool[data-spinning] .icon {
+  animation: lf-spin 1s linear infinite;
+}
+@keyframes lf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Tree column: p 8; rows 28px, indent 8 + depth x 19, pr 8, gap 5, radius 5. */
 .lf-tree {
-  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   padding: 8px;
-}
-.lf-tree button {
   display: flex;
-  width: 100%;
-  min-height: 28px;
+  flex-direction: column;
+}
+.lf-row {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
   align-items: center;
-  gap: 6px;
-  padding-inline: 12px;
-  border-radius: 8px;
+  width: 100%;
+  height: 28px;
+  gap: 5px;
+  padding-right: 8px;
+  border-radius: 5px;
   text-align: left;
 }
-.lf-tree button:hover,
-.lf-tree button:focus-visible {
-  background: var(--lf-hover);
+.lf-row:hover {
+  background: var(--lf-highlight);
 }
-.lf-tree button[aria-expanded] {
-  font-weight: 500;
+.lf-row[data-selected],
+.lf-row[data-selected]:hover {
+  background: var(--lf-selected);
 }
-.lf-caret {
-  width: 12px;
+.lf-slot {
+  display: flex;
+  flex: none;
+  width: 16px;
+  align-items: center;
+  justify-content: center;
+}
+.lf-chevron {
   display: inline-flex;
   color: var(--lf-muted);
 }
-.lf-caret .icon {
+.lf-chevron .icon {
   width: 12px;
   height: 12px;
 }
-.lf-php-icon,
-.lf-ts-icon {
+.lab-files .lf-slot .lf-file-icon .icon {
+  width: 16px;
+  height: 16px;
+}
+.lf-file-icon {
   display: inline-flex;
-}
-.lf-php-icon {
-  color: light-dark(#7352aa, #b38cdb);
-}
-.lf-ts-icon {
-  color: light-dark(#286c9f, #77aed4);
-}
-.lf-empty,
-.lf-error {
-  margin: 8px 16px;
-  font-size: 13px;
+  flex: none;
   color: var(--lf-muted);
 }
-.lf-crumb {
-  --fade-start: 0px;
-  --fade-end: 0px;
+.lf-name {
   flex: 1;
   min-width: 0;
-  height: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lf-drag-chip {
+  position: fixed;
+  top: -100px;
+  left: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--lf-highlight);
+  color: var(--lf-text);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+/* `tree_status`: 12/16, px 12, py 4 loading and 16 for no matches. `muted_message`: 13/20, 12 x 10. */
+.lf-status,
+.lf-message {
+  margin: 0;
+  padding: 16px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--lf-muted);
+}
+.lf-status-loading {
+  padding-block: 4px;
+}
+.lf-message {
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.lab-files .lf-tree-error {
+  padding: 16px;
+  font-size: 12px;
+  line-height: 16px;
+  text-align: left;
+  color: var(--native-error, var(--lf-text));
+}
+.lf-centered {
+  margin: auto;
+  text-align: center;
+}
+.lf-wide {
+  padding-inline: 16px;
+}
+
+/* Breadcrumb: crumbs px 2, max 160, 13/20; separators 16 x 20 buttons, mx 2, radius 4. */
+.lf-crumbs {
+  --fade-start: 0px;
+  --fade-end: 0px;
   display: flex;
   align-items: center;
+  flex: 1;
+  min-width: 0;
   overflow-x: auto;
-  overscroll-behavior-x: contain;
   scrollbar-width: none;
+  font-size: 13px;
+  line-height: 20px;
   mask-image: linear-gradient(
     to right,
     transparent,
@@ -195,45 +276,187 @@
     transparent
   );
 }
-.lf-crumb[data-fade-start] {
+.lf-crumbs[data-fade-start] {
   --fade-start: 14px;
 }
-.lf-crumb[data-fade-end] {
+.lf-crumbs[data-fade-end] {
   --fade-end: 14px;
 }
-.lf-path-field:has(.lf-crumb:focus-visible) {
-  outline: 1px solid var(--native-focus, var(--lf-muted));
-}
-.lf-crumb:focus {
-  outline: none;
-}
-.lf-crumb-segments {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  width: max-content;
+.lab-files .lf-crumb {
   flex: none;
-  font-size: 13px;
-  line-height: 16px;
+  max-width: 160px;
+  padding-inline: 2px;
+  color: var(--lf-muted);
+}
+.lf-crumb > span {
+  position: relative;
+  top: -1px;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.lf-crumb-separator {
-  display: inline-flex;
-}
-.lf-crumb-separator .icon {
-  width: 10px;
-  height: 10px;
-}
-.lf-crumb strong {
+.lab-files .lf-crumb[data-file] {
   font-weight: 500;
   color: var(--lf-text);
 }
-.lf-editor {
-  min-height: 0;
+.lab-files .lf-crumb-chevron {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 20px;
+  margin-inline: 2px;
+  border-radius: 4px;
+  color: color-mix(in srgb, var(--lf-muted) 60%, transparent);
+}
+.lf-crumb-chevron[data-open] {
+  background: var(--lf-highlight);
+}
+.lf-crumb-chevron .icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* Menus: popover card, p 4, radius 12, foreground 8% border, dropdown glass shadow. */
+.lf-menu {
+  position: fixed;
+  z-index: 20;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--pop);
+  border: 1px solid color-mix(in srgb, var(--lf-text) 8%, transparent);
+  box-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.8);
+  color: var(--native-text, var(--lf-text));
+}
+.desktop[data-theme="light"] .lf-menu {
+  box-shadow: 0 16px 40px -18px rgb(0 0 0 / 0.55);
+}
+.lf-row-menu {
+  width: 220px;
+}
+.lf-crumb-menu {
+  width: 260px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.lab-files .lf-menu-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+}
+.lf-menu-item > .icon,
+.lf-menu-item > .lf-file-icon,
+.lf-menu-trailing {
+  color: var(--lf-muted);
+}
+.lf-menu-item > .lf-file-icon .icon {
+  width: 14px;
+  height: 14px;
+}
+.lf-menu-item > span:not(.icon, .lf-file-icon, .lf-menu-trailing) {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lf-menu-item[data-muted] {
+  color: var(--lf-muted);
+}
+.lf-menu-item[data-current] {
+  background: var(--lf-highlight);
+}
+.lf-menu-trailing .icon {
+  width: 12px;
+  height: 12px;
+}
+/* `MenuHighlight`: primary fill, primary-foreground text and glyph. */
+.lab-files .lf-menu-item:hover,
+.lab-files .lf-menu-item:hover > .icon,
+.lab-files .lf-menu-item:hover > .lf-file-icon,
+.lab-files .lf-menu-item:hover .lf-menu-trailing {
+  color: var(--native-accentForeground, var(--lf-text));
+}
+.lab-files .lf-menu-item:hover {
+  background: var(--native-accent, var(--lf-highlight));
+}
+.lf-menu-separator {
+  flex: none;
+  height: 1px;
+  margin-block: 3px;
+  background: var(--lf-border);
+}
+.lf-menu-status {
+  margin: 0;
+  padding: 6px 8px;
+  color: var(--lf-muted);
+}
+
+/* File tab: editor beside the explorer column. */
+.lf-split {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+.lf-viewport {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.lf-preview {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
-  overscroll-behavior: contain;
-  color: var(--lf-text);
+  outline: none;
+}
+.lf-file-controls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+.lf-navigator {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  max-width: 45%;
+  border-left: 1px solid var(--lf-border);
+}
+.lf-navigator-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 7px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+/* Source view: editor settings 15px / 1.6; the first gutter digit sits 12px in. */
+.lf-preview[data-kind="source"] {
   font:
     15px/1.6 "JetBrains Mono",
     "Conn Files Mono",
@@ -248,26 +471,22 @@
   min-width: 100%;
   padding-block: 12px;
 }
+.lf-lines[data-wrap="true"] {
+  width: 100%;
+}
 .lf-line {
   display: grid;
   grid-template-columns: subgrid;
   grid-column: 1 / -1;
-  min-height: 24px;
 }
-.lab-files .lf-number {
-  display: flex;
-  align-items: flex-start;
-  justify-content: flex-end;
-  padding: 0 12px 0 8px;
+.lf-number {
+  min-width: 3ch;
+  padding: 0 12px;
+  text-align: right;
   font-variant-numeric: tabular-nums;
   color: var(--lf-muted);
-  font-size: 12px;
-  line-height: 24px;
   user-select: none;
   -webkit-user-select: none;
-}
-.lf-number:hover {
-  background: var(--lf-hover);
 }
 .lf-source {
   display: block;
@@ -276,23 +495,12 @@
   padding-inline-end: 12px;
   color: inherit;
 }
-.lf-editor[data-wrap="true"] .lf-lines {
-  width: 100%;
-}
-.lf-editor[data-wrap="true"] .lf-source {
+.lf-lines[data-wrap="true"] .lf-source {
   white-space: pre-wrap;
-  min-width: 0;
   overflow-wrap: anywhere;
 }
-.lf-line[data-revealed="true"] {
-  background: color-mix(in srgb, #528bec 11%, transparent);
-  box-shadow: inset 2px 0 #528bec;
-}
-.lf-line[data-selected="true"] {
-  background-color: var(--lf-selection);
-}
-.lf-line[data-selected="true"] .lf-number {
-  color: var(--lf-text);
+.lf-line[data-revealed] {
+  background: color-mix(in srgb, #528bec 22%, transparent);
 }
 .lf-source ::selection,
 .lf-source::selection {
@@ -321,56 +529,433 @@
   color: var(--lf-muted);
   font-style: italic;
 }
-.lf-symbol {
-  cursor: pointer;
-  text-decoration: underline dotted;
+
+/* Rendered views. Markdown: px 16, py 12. Table: 160px cells, px 10, py 4, dividers. Image: p 12. */
+.lf-markdown {
+  padding: 12px 16px;
+}
+/* Body as the task brief (14px/20px); headings step up, with more space above than below. */
+.lf-markdown .m-md {
+  display: block;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.lf-markdown .m-md :where(h1, h2, h3, h4, h5, h6, p, ul, ol) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+.lf-markdown .m-md > * + * {
+  margin-top: 12px;
+}
+.lf-markdown .m-md :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 600;
+}
+.lf-markdown .m-md h1 {
+  font-size: 20px;
+  line-height: 28px;
+}
+.lf-markdown .m-md h2 {
+  font-size: 16px;
+  line-height: 24px;
+}
+.lf-markdown .m-md > * + h1 {
+  margin-top: 28px;
+}
+.lf-markdown .m-md > * + h2 {
+  margin-top: 24px;
+}
+.lf-markdown .m-md > * + :is(h3, h4, h5, h6) {
+  margin-top: 20px;
+}
+.lf-markdown .m-md > :is(h2, h3, h4, h5, h6) + * {
+  margin-top: 8px;
+}
+.lf-markdown .m-md :is(ul, ol) {
+  display: grid;
+  gap: 4px;
+  padding-left: 18px;
+}
+.lf-markdown .m-md ul {
+  list-style: disc;
+}
+.lf-markdown .m-md ol {
+  list-style: decimal;
+}
+.lf-markdown .m-md li {
+  margin: 0;
+  padding: 0;
+}
+.lf-markdown .m-md li::marker {
+  font-weight: 400;
+  color: var(--muted);
+}
+.lf-markdown .m-md hr {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--lf-border);
+}
+.lf-markdown .m-md strong {
+  font-weight: 500;
+}
+.lf-markdown .m-md .m-md-code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--raised);
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 12px;
+}
+.lf-table {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+}
+.lf-table-row {
+  display: flex;
+  border-bottom: 1px solid var(--lf-border);
+  font-family: "JetBrains Mono", "Conn Files Mono", ui-monospace, monospace;
+}
+.lf-table-row[data-header] {
+  background: var(--lf-highlight);
+  font-family: inherit;
+  font-weight: 500;
+}
+.lf-table-row > span {
+  box-sizing: border-box;
+  flex: none;
+  width: 160px;
+  padding: 4px 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-right: 1px solid var(--lf-border);
+}
+.lf-image {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.lf-image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.lf-preview .lf-message {
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+
+/* Tree status lines sit where a top-level row's name sits: a 28px row, text after indent 8 + slot 16 + gap 5. */
+.lf-tree > .lf-status,
+.lf-tree > .lf-message,
+.lab-files .lf-tree > .lf-tree-error {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 28px;
+  margin: 0;
+  padding: 0 8px 0 29px;
+  font-size: inherit;
+  line-height: inherit;
+  text-align: left;
+}
+
+/* Annotations #161–#164: the explorer's toolbar has no divider, so the tree starts closer; the file's
+   path sits straight on the panel, without the pill or a back button. */
+.lf-navigator > .lf-toolbar {
+  border-bottom: 0;
+}
+.lf-navigator > .lf-tree {
+  padding-top: 0;
+}
+.lab-files .lf-path-field {
+  padding-inline: 4px;
+  border: 0;
+  background: none;
+}
+
+/* Markdown extras, desktop look. Code cards copy the thread's: inset 3, radius 14, header 30, body 13px mono. */
+.lf-markdown .m-md .m-code {
+  padding: 3px;
+  border: 0;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg) 94%, var(--ink));
+  color: var(--ink);
+}
+.lf-markdown .m-md .m-code-header {
+  min-height: 30px;
+  margin-bottom: 3px;
+  padding: 0 5px 0 11px;
+  color: var(--muted);
+}
+.lf-markdown .m-md .m-code-label {
+  font: 12px/16px -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+.lf-markdown .m-md .m-code-body {
+  margin: 0;
+  padding: 12.8px 14.4px;
+  border-radius: 11px;
+  background: var(--bg);
+  font: 13px/1.625 "JetBrains Mono", ui-monospace, monospace;
+}
+.lf-markdown .m-md a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--ink) 40%, transparent);
   text-underline-offset: 3px;
 }
-.lf-symbol:hover,
-.lf-symbol:focus-visible {
-  text-decoration-style: solid;
+.lf-markdown .m-md em {
+  font-style: italic;
 }
-.lf-tabs {
+.lf-markdown .m-md del {
+  color: var(--muted);
+}
+.lf-markdown .m-md blockquote {
+  margin-inline: 0;
+  margin-bottom: 0;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--line);
+  color: var(--muted);
+}
+.lf-markdown .m-md blockquote strong {
+  color: var(--ink);
+}
+.lf-markdown .m-md li > :is(ul, ol) {
+  margin-top: 4px;
+}
+.lf-markdown .m-md li > .m-code {
+  margin-top: 8px;
+}
+.lf-markdown .m-md .contains-task-list {
+  padding-left: 0;
+  list-style: none;
+}
+.lf-markdown .m-md .task-list-item {
   display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.lf-markdown .m-md .task-list-item input {
   flex: none;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  overflow: auto;
-  border-bottom: 1px solid var(--lf-border);
-  scrollbar-width: thin;
+  appearance: none;
+  box-sizing: border-box;
+  margin: 3px 0 0;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 35%, transparent);
+  border-radius: 4px;
+  background: none center / 10px 10px no-repeat;
 }
-.lf-tab {
-  display: flex;
-  align-items: center;
+.lf-markdown .m-md .task-list-item input:checked {
+  border-color: var(--ink);
+  background-color: var(--ink);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 5.2 4.1 7.3 8 2.9' fill='none' stroke='%2318191c' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.desktop[data-theme="light"] .lf-markdown .m-md .task-list-item input:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Cpath d='M2 5.2 4.1 7.3 8 2.9' fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.lf-markdown .m-md .m-table-scroll {
+  overflow-x: auto;
+  margin-inline: 0;
+  margin-bottom: 0;
+  padding: 0;
+}
+.lf-markdown .m-md table {
+  margin: 0;
+}
+.lf-markdown .m-md table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+.lf-markdown .m-md :is(th, td) {
+  padding: 7px 12px 7px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.lf-markdown .m-md th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.lf-markdown .m-md > hr {
+  margin-block: 20px;
+}
+
+
+/* Code card headers: the language's Pierre icon (pierreIcons.ts), 14px, 8px before the name. */
+.lf-markdown .m-md .m-code-label {
+  gap: 8px;
+}
+.lf-markdown .m-md .m-code-label[data-lang="bash"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="sh"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="shell"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="zsh"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="console"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="blade"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="json"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="css"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="go"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="html"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="js"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="javascript"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="md"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="markdown"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="py"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="python"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="ruby"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="rb"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="rs"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="rust"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="swift"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="ts"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="typescript"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="php"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="tsx"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="jsx"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="scss"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="sql"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="vue"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="yaml"]::before,
+.lf-markdown .m-md .m-code-label[data-lang="yml"]::before {
+  content: "";
   flex: none;
-  max-width: 230px;
-  height: 26px;
-  padding-right: 3px;
-  border-radius: 6px;
-  color: var(--lf-muted);
+  width: 14px;
+  height: 14px;
+  background: var(--lf-lang-dark) center / contain no-repeat;
 }
-.lf-tab[data-active="true"] {
-  background: var(--lf-control);
-  color: var(--lf-text);
+.desktop[data-theme="light"] .lf-markdown .m-md .m-code-label::before {
+  background-image: var(--lf-lang-light);
 }
-.lf-tab > button:first-child {
+.lf-markdown .m-md .m-code-label[data-lang="bash"], .lf-markdown .m-md .m-code-label[data-lang="sh"], .lf-markdown .m-md .m-code-label[data-lang="shell"], .lf-markdown .m-md .m-code-label[data-lang="zsh"], .lf-markdown .m-md .m-code-label[data-lang="console"] {
+  --lf-lang-dark: url("./pierre-icons/bash-solid.svg");
+  --lf-lang-light: url("./pierre-icons/bash-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="blade"] {
+  --lf-lang-dark: url("./pierre-icons/blade-conn.svg");
+  --lf-lang-light: url("./pierre-icons/blade-conn-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="json"] {
+  --lf-lang-dark: url("./pierre-icons/braces.svg");
+  --lf-lang-light: url("./pierre-icons/braces-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="css"] {
+  --lf-lang-dark: url("./pierre-icons/lang-css-solid.svg");
+  --lf-lang-light: url("./pierre-icons/lang-css-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="go"] {
+  --lf-lang-dark: url("./pierre-icons/lang-go-color.svg");
+  --lf-lang-light: url("./pierre-icons/lang-go-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="html"] {
+  --lf-lang-dark: url("./pierre-icons/lang-html-solid.svg");
+  --lf-lang-light: url("./pierre-icons/lang-html-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="js"], .lf-markdown .m-md .m-code-label[data-lang="javascript"] {
+  --lf-lang-dark: url("./pierre-icons/lang-javascript-solid.svg");
+  --lf-lang-light: url("./pierre-icons/lang-javascript-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="md"], .lf-markdown .m-md .m-code-label[data-lang="markdown"] {
+  --lf-lang-dark: url("./pierre-icons/lang-markdown.svg");
+  --lf-lang-light: url("./pierre-icons/lang-markdown-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="py"], .lf-markdown .m-md .m-code-label[data-lang="python"] {
+  --lf-lang-dark: url("./pierre-icons/lang-python-color.svg");
+  --lf-lang-light: url("./pierre-icons/lang-python-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="ruby"], .lf-markdown .m-md .m-code-label[data-lang="rb"] {
+  --lf-lang-dark: url("./pierre-icons/lang-ruby-color.svg");
+  --lf-lang-light: url("./pierre-icons/lang-ruby-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="rs"], .lf-markdown .m-md .m-code-label[data-lang="rust"] {
+  --lf-lang-dark: url("./pierre-icons/lang-rust-color.svg");
+  --lf-lang-light: url("./pierre-icons/lang-rust-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="swift"] {
+  --lf-lang-dark: url("./pierre-icons/lang-swift-color.svg");
+  --lf-lang-light: url("./pierre-icons/lang-swift-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="ts"], .lf-markdown .m-md .m-code-label[data-lang="typescript"] {
+  --lf-lang-dark: url("./pierre-icons/lang-typescript-solid.svg");
+  --lf-lang-light: url("./pierre-icons/lang-typescript-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="php"] {
+  --lf-lang-dark: url("./pierre-icons/php-conn.svg");
+  --lf-lang-light: url("./pierre-icons/php-conn-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="tsx"], .lf-markdown .m-md .m-code-label[data-lang="jsx"] {
+  --lf-lang-dark: url("./pierre-icons/react-color.svg");
+  --lf-lang-light: url("./pierre-icons/react-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="scss"] {
+  --lf-lang-dark: url("./pierre-icons/sass-color.svg");
+  --lf-lang-light: url("./pierre-icons/sass-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="sql"] {
+  --lf-lang-dark: url("./pierre-icons/server-solid.svg");
+  --lf-lang-light: url("./pierre-icons/server-solid-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="vue"] {
+  --lf-lang-dark: url("./pierre-icons/vue-color.svg");
+  --lf-lang-light: url("./pierre-icons/vue-color-light.svg");
+}
+.lf-markdown .m-md .m-code-label[data-lang="yaml"], .lf-markdown .m-md .m-code-label[data-lang="yml"] {
+  --lf-lang-dark: url("./pierre-icons/yml-color.svg");
+  --lf-lang-light: url("./pierre-icons/yml-color-light.svg");
+}
+/* Syntax colours: the same palette as the Files source view (.lf-source [data-syntax]). */
+.lf-markdown .m-code-body :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta, .hljs-built_in.hljs-keyword) {
+  color: light-dark(#8340a1, #c792dc);
+}
+.lf-markdown .m-code-body :is(.hljs-variable, .hljs-template-variable, .hljs-params) {
+  color: light-dark(#a13c45, #e48a94);
+}
+.lf-markdown .m-code-body :is(.hljs-string, .hljs-regexp, .hljs-addition) {
+  color: light-dark(#427329, #98c379);
+}
+.lf-markdown .m-code-body :is(.hljs-number, .hljs-literal, .hljs-deletion) {
+  color: light-dark(#995620, #dca778);
+}
+.lf-markdown .m-code-body :is(.hljs-title, .hljs-title.function_, .hljs-function .hljs-title) {
+  color: light-dark(#1a66a2, #72b7ec);
+}
+.lf-markdown .m-code-body :is(.hljs-type, .hljs-built_in, .hljs-title.class_, .hljs-tag, .hljs-name, .hljs-attr) {
+  color: light-dark(#127579, #62bdc6);
+}
+.lf-markdown .m-code-body :is(.hljs-comment, .hljs-quote) {
+  color: var(--muted);
+  font-style: italic;
+}
+.lf-markdown .m-code-body .hljs-operator {
+  color: inherit;
+}
+
+/* Pierre icons (pierreIcons.ts): the dark SVG in dark mode, the light one in light mode, 16px. */
+.theme-icon {
   display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 5px;
-  font-size: 12px;
-  white-space: nowrap;
+  flex: none;
+  width: 16px;
+  height: 16px;
 }
-.lf-tab > button:first-child .icon {
-  width: 13px;
-  height: 13px;
+.theme-icon img {
+  width: 100%;
+  height: 100%;
 }
-.lf-tab .tool {
-  width: 17px;
-  height: 17px;
+.theme-icon-light,
+.desktop[data-theme="light"] .theme-icon-dark {
+  display: none;
 }
-.lf-tab .tool .icon {
-  width: 12px;
-  height: 12px;
+.desktop[data-theme="light"] .theme-icon-light {
+  display: block;
 }

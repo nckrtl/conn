@@ -67,7 +67,7 @@ export function WorkspaceBar({
       ) : (
         <>
           <button className="m-wsbar-circle" onClick={onSettings} aria-label="Open settings">
-            <Icon name="more-horizontal" size={20} />
+            <Icon name="more-horizontal" size={22} />
           </button>
           <div className="m-wsbar-tabs">
             {TABS.map((tab) => {
@@ -100,7 +100,7 @@ export function WorkspaceBar({
             disabled={offline}
             aria-label="New chat"
           >
-            <Icon name="add" size={20} />
+            <Icon name="add" size={22} />
           </button>
         </>
       )}

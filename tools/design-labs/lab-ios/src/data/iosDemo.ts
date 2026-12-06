@@ -6,7 +6,7 @@ export const demoThread: LabThread = {
   project: "Demo",
   branch: "main",
   instanceId: "codex",
-  model: "GPT-6.2 Astra",
+  model: "Astra 6.2",
   minutesAgo: 7,
   entries: [
     {
@@ -15,7 +15,7 @@ export const demoThread: LabThread = {
       minutesAgo: 7,
       text: "DEMO: look at main.rs and plan a greeting",
     },
-    { kind: "work", label: "Worked for 13ms", steps: ["Read main.rs"] },
+    { kind: "work", label: "Worked for 1s", steps: ["Read main.rs"] },
     {
       kind: "assistant",
       minutesAgo: 7,
@@ -39,7 +39,7 @@ export const demoThread: LabThread = {
       minutesAgo: 4,
       text: "DEMO FOLLOWUP: do it, and run the tests",
     },
-    { kind: "work", label: "Worked for 1.2s", steps: ["Edited main.rs", "Ran cargo test"] },
+    { kind: "work", label: "Worked for 1s", steps: ["Edited main.rs", "Ran cargo test"] },
     {
       kind: "assistant",
       minutesAgo: 4,

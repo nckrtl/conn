@@ -1,0 +1,68 @@
+/* Right-panel header tabs, from GPUI `panels/header.rs`: h 28, max 160, px 8, gap 4, radius 8,
+   14/20 text; the 16px surface icon swaps to a close X in a 20px slot while the tab is hovered. */
+.panel-tabs .panel-tab {
+  box-sizing: border-box;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  max-width: 160px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.panel-tabs .panel-tab:hover,
+.panel-tabs .panel-tab[data-active] {
+  color: var(--ink);
+  background: var(--selected);
+}
+.panel-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-tabs .panel-tab-close {
+  position: relative;
+  display: flex;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.panel-tabs .panel-tab-close:hover {
+  background: var(--native-muted, var(--hover));
+}
+.panel-tab-glyph,
+.panel-tab-x {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.panel-tab-glyph .icon,
+.panel-tab-x .icon {
+  width: 16px;
+  height: 16px;
+}
+.panel-tab-x {
+  visibility: hidden;
+  color: var(--ink);
+}
+.panel-tab:hover .panel-tab-x {
+  visibility: visible;
+}
+.panel-tab:hover .panel-tab-glyph {
+  visibility: hidden;
+}

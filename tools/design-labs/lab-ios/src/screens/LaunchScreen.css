@@ -99,6 +99,6 @@
 .m-phone[data-offline="true"] .m-statusbar-icons svg:nth-child(2) {
   visibility: hidden;
 }
-.m-phone[data-offline="true"] :is(.m-thread-bottom[inert], .m-wsbar-circle:disabled) {
+.m-phone[data-offline="true"] :is(.m-thread-bottom[inert] > :not(.m-float), .m-wsbar-circle:disabled) {
   opacity: 0.5;
 }

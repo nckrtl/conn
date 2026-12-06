@@ -70,5 +70,7 @@ export function nativeThemeTokens(
       : `color-mix(in srgb, ${c.text} 5.6%, var(--thread-page))`,
     "--thread-control": light ? c.sidebar : `color-mix(in oklab, ${c.sidebar} 91%, ${c.text})`,
     "--thread-inner-border": light ? "rgb(0 0 0 / 8%)" : "rgb(255 255 255 / 8%)",
+    // conn-theme `shell_raised`: the queued message bubble's fill.
+    "--thread-raised": light ? c.canvas : `color-mix(in oklab, ${c.canvas} 86%, ${c.text})`,
   } as CSSProperties;
 }

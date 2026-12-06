@@ -5,7 +5,7 @@ import { GlassButton } from "./GlassHeader";
 import { Icon, ProviderIcon, type Provider } from "./Icon";
 
 const providers = [
-  { id: "codex", label: "Codex", models: ["GPT-6.2 Astra", "GPT-6.2 Sol"] },
+  { id: "codex", label: "Codex", models: ["Astra 6.2", "Sol 6.2"] },
   {
     id: "claudeAgent",
     label: "Claude",

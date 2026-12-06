@@ -45,7 +45,7 @@
   flex: 1;
   min-width: 0;
   text-align: center;
-  padding: 0 8px;
+  padding: 0 16px;
 }
 .m-header-title-text {
   font-size: var(--m-text-headline);

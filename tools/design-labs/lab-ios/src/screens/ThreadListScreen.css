@@ -170,3 +170,7 @@
   top: -5px;
   height: 27px;
 }
+/* Thread list titles are 14 (native `ThreadListV2RowView`); tasks and PR rows keep 16. */
+.m-thread-list .m-row-title {
+  font-size: 14px;
+}

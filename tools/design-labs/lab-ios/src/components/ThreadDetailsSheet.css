@@ -1,0 +1,180 @@
+/* Native `.presentationDetents([.medium, .large])` in the agents sheet's glass: the system glass
+   tinted with the screen colour at 70%. Medium is half the screen; large stops under the
+   status bar like the other sheets. */
+.m-phone .m-details-sheet {
+  --m-details-fill: color-mix(in srgb, var(--color-foreground) 6%, transparent);
+  --m-details-ring: color-mix(in srgb, var(--color-screen) 88%, var(--color-foreground));
+  inset: 50% 0 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  background: color-mix(in srgb, var(--color-screen) 70%, transparent);
+  backdrop-filter: blur(24px) saturate(1.4);
+  touch-action: none;
+  user-select: none;
+  transition:
+    top 0.42s cubic-bezier(0.32, 0.9, 0.3, 1),
+    background-color 0.42s ease,
+    transform 0.42s cubic-bezier(0.32, 0.9, 0.3, 1);
+}
+/* iOS 26: the sheet turns opaque at the large detent; glass is only for the medium one. */
+.m-phone .m-details-sheet[data-detent="large"] {
+  top: 62px;
+  background: var(--color-screen);
+}
+.m-phone .m-details-sheet[data-dragging] {
+  transition: none;
+}
+.m-phone .m-details-sheet header {
+  position: relative;
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  justify-items: center;
+  padding: 0 16px;
+  background: none;
+  cursor: grab;
+}
+.m-phone .m-details-sheet header > :nth-child(2) {
+  justify-self: start;
+}
+.m-phone .m-details-sheet header > :last-child {
+  justify-self: end;
+}
+.m-details-grabber {
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  width: 36px;
+  height: 5px;
+  margin-left: -18px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-foreground) 28%, transparent);
+}
+.m-phone .m-details-sheet header .m-details-grabber {
+  min-width: 0;
+}
+.m-details-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 16px 40px;
+  animation: m-details-push 0.28s cubic-bezier(0.32, 0.9, 0.3, 1);
+}
+@keyframes m-details-push {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+.m-details-section + .m-details-section {
+  margin-top: 24px;
+}
+.m-details-section h3 {
+  margin: 0;
+  padding: 0 16px 7px;
+  color: var(--color-foreground-muted);
+  font: 500 14px var(--m-font);
+}
+.m-details-group {
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--m-details-fill);
+}
+/* Settings-sheet rows: 48pt, a 20pt icon in a 24pt column, 16pt text, dividers inset to the text. */
+.m-details-row {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 16px;
+  border: 0;
+  background: none;
+  color: var(--color-foreground);
+  font: 400 16px/21px var(--m-font);
+  text-align: left;
+}
+button.m-details-row {
+  cursor: pointer;
+}
+button.m-details-row:active {
+  background: var(--m-hl6);
+}
+.m-details-row + .m-details-row::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 52px;
+  height: 1px;
+  background: color-mix(in srgb, var(--color-foreground) 12%, transparent);
+}
+.m-details-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  color: var(--color-foreground-muted);
+}
+.m-details-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.m-details-label,
+.m-details-meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-details-meta {
+  font-size: var(--m-text-xs);
+  line-height: 17px;
+  color: var(--color-foreground-muted);
+}
+.m-details-row[data-muted="true"] .m-details-label,
+.m-details-row[data-settled="true"] .m-details-label {
+  color: var(--color-foreground-muted);
+}
+.m-details-trailing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 45%;
+  color: var(--color-foreground-muted);
+  font-size: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-details-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-foreground);
+}
+.m-details-project svg {
+  color: var(--color-foreground-muted);
+}
+.m-details-copied {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--color-adaptive-emerald-700-300);
+}
+/* PR state colours as on the thread list rows. */
+.m-details-pr {
+  display: grid;
+  color: var(--color-adaptive-emerald-700-300);
+}
+.m-details-pr[data-state="merged"] {
+  color: var(--color-adaptive-violet-600-400);
+}
+.m-details-pr[data-state="draft"] {
+  color: var(--color-foreground-muted);
+}

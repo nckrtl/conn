@@ -1,6 +1,11 @@
-import { lazy, Suspense, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useState } from "react";
 import { Icon, Tool } from "./Icon";
+import { LabActiveContext, useLabChoice, writeChoice } from "./labState";
+import { EmptyState } from "./EmptyState";
 import { panels, tasks, type Panel } from "./fixtures";
+import { useHasProject } from "./LabProjectContext";
+import { ZedFileIcon } from "./ZedIcon";
+import "./PanelTabs.css";
 import { TASKS } from "../../../lab-ios/src/data/fixtures";
 import { FilesPanel, type FileLocation, type FileSelection } from "./FilesPanel";
 import { PullRequestsPanel } from "./PullRequestsPanel";
@@ -23,6 +28,10 @@ const panelIcons: Record<Panel, string> = {
   MCP: "mcp",
   API: "webhook",
 };
+
+type Surface = Panel | `file:${string}`;
+const isFile = (tab: Surface): tab is `file:${string}` => tab.startsWith("file:");
+const needsProject = (panel: Panel) => panel === "Files" || panel === "MCP" || panel === "API";
 
 export function SidePanel({
   panel,
@@ -57,27 +66,84 @@ export function SidePanel({
   onPanel: (panel: Panel) => void;
   onClose: () => void;
 }) {
-  const [openTabs, setOpenTabs] = useState<Panel[]>([panel]);
-  if (!openTabs.includes(panel)) setOpenTabs([...openTabs, panel]);
+  const hasProject = useHasProject();
+  // Files, MCP and API belong to a project; a thread without one never offers them.
+  const available = panels.filter((p) => hasProject || !needsProject(p));
+  const blocked = !available.includes(panel);
+  const shown = blocked ? available[0]! : panel;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves the URL off a panel this thread cannot show
+  useEffect(() => {
+    if (blocked) onPanel(available[0]!);
+  }, [blocked]);
+  // A file opens as its own tab (`PanelSurface::File`) next to the Files tree tab.
+  const activeFile = shown === "Files" && reveal ? reveal.path : null;
+  const active: Surface = activeFile ? `file:${activeFile}` : shown;
+  const [openTabs, setOpenTabs] = useState<Surface[]>(() => (activeFile ? ["Files", active] : [shown]));
+  const missing = [shown, active].filter((tab, i, all) => all.indexOf(tab) === i && !openTabs.includes(tab));
+  if (missing.length) setOpenTabs([...openTabs, ...missing]);
+  const tabs = openTabs.filter((tab) => (isFile(tab) ? hasProject : available.includes(tab)));
   const [menu, setMenu] = useState(false);
+  function select(tab: Surface) {
+    if (tab === active) return;
+    if (isFile(tab)) onFile({ path: tab.slice(5), start: 1, end: 1 });
+    else onPanel(tab);
+  }
+  function close(tab: Surface) {
+    const remaining = openTabs.filter((t) => t !== tab);
+    setOpenTabs(remaining);
+    if (tab !== active) return;
+    const next = remaining.filter((t) => tabs.includes(t)).at(-1);
+    if (next) select(next);
+    else onClose();
+  }
   return (
     <aside className="panel" aria-label="Right panel">
       {seam}
       <header>
-        <div className="panel-tabs">
-          {openTabs.map((tab) => (
-            <button
-              key={tab}
-              className="panel-tab"
-              aria-pressed={tab === panel}
-              onClick={() => {
-                if (tab !== panel) onPanel(tab);
-              }}
-            >
-              <Icon name={panelIcons[tab]} />
-              {tab}
-            </button>
-          ))}
+        <div className="panel-tabs" role="tablist" aria-label="Right panel tabs">
+          {tabs.map((tab) => {
+            const label = isFile(tab) ? tab.slice(5).split("/").at(-1)! : tab;
+            const file = isFile(tab) ? tab.slice(5) : undefined;
+            return (
+              <div
+                key={tab}
+                role="tab"
+                tabIndex={0}
+                className="panel-tab"
+                aria-selected={tab === active}
+                data-active={tab === active || undefined}
+                onMouseDown={(event) => {
+                  if (event.button === 0) select(tab);
+                  else if (event.button === 1) {
+                    event.preventDefault();
+                    close(tab);
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") select(tab);
+                }}
+              >
+                <button
+                  type="button"
+                  className="panel-tab-close"
+                  aria-label={"Close " + label}
+                  onMouseDown={(event) => {
+                    if (event.button !== 0) return;
+                    event.stopPropagation();
+                    close(tab);
+                  }}
+                >
+                  <span className="panel-tab-glyph">
+                    {file ? <ZedFileIcon path={file} /> : <Icon name={panelIcons[tab as Panel]} />}
+                  </span>
+                  <span className="panel-tab-x">
+                    <Icon name="close" />
+                  </span>
+                </button>
+                <span className="panel-tab-label">{label}</span>
+              </div>
+            );
+          })}
         </div>
         <Tool icon="add" label="Add panel" aria-expanded={menu} onClick={() => setMenu(!menu)} />
         <div className="spacer" />
@@ -89,11 +155,11 @@ export function SidePanel({
         <Tool icon="sidebar-right" label="Close panel" onClick={onClose} />
         {menu && (
           <div className="menu">
-            {panels.map((p) => (
+            {available.map((p) => (
               <button
                 key={p}
                 onClick={() => {
-                  if (p !== panel) onPanel(p);
+                  if (p !== shown || activeFile) onPanel(p);
                   setMenu(false);
                 }}
               >
@@ -105,7 +171,7 @@ export function SidePanel({
         )}
       </header>
       <div className="panel-body">
-        {panel === "Tasks" &&
+        {shown === "Tasks" &&
           (item ? (
             <TaskDetailPanel
               key={item}
@@ -118,7 +184,7 @@ export function SidePanel({
           ) : (
             <TaskBoard onTask={onTask} />
           ))}
-        {panel === "Pull requests" &&
+        {shown === "Pull requests" &&
           (item ? (
             <PullRequestDetailPanel
               key={item}
@@ -132,17 +198,19 @@ export function SidePanel({
           ) : (
             <PullRequestsPanel onOpen={onPr} />
           ))}
-        {panel === "Files" && (
-          <FilesPanel reveal={reveal} onNavigate={onFile} onAddSelection={onAddSelection} />
+        {shown === "Files" && (
+          <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />
         )}
-        {openTabs.map((tab) => {
+        {tabs.map((tab) => {
           if (tab !== "Database" && tab !== "MCP" && tab !== "API") return null;
           const Workspace = workspacePanels[tab];
           return (
-            <div key={tab} hidden={tab !== panel} className="panel-workspace">
-              <Suspense fallback={null}>
-                <Workspace />
-              </Suspense>
+            <div key={tab} hidden={tab !== shown} className="panel-workspace">
+              <LabActiveContext value={tab === shown}>
+                <Suspense fallback={null}>
+                  <Workspace />
+                </Suspense>
+              </LabActiveContext>
             </div>
           );
         })}
@@ -192,6 +260,7 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
   const menuId = useId();
   const [settings, setSettings] = useState(false);
   const [preferences, setPreferences] = useState(readBoard);
+  const data = useLabChoice("Tasks", "data", "Board", taskStates);
   function update(next: BoardPreferences) {
     setPreferences(next);
     try {
@@ -273,6 +342,9 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
           ))}
         </div>
       </header>
+      {data !== "tasks" ? (
+        <TaskNotice data={data} />
+      ) : (
       <div className="board-scroll">
         <TaskInsights period={preferences.period} hidden={preferences.metrics} />
         <div className="board-lanes">
@@ -289,6 +361,9 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
                     <i className="spacer" />
                     {items.length}
                   </header>
+                  {!items.length && (
+                    <p className="board-lane-empty">{filter.trim() ? "No matches" : "Nothing here"}</p>
+                  )}
                   {items.map((t) => (
                     <button className="board-card" key={t.id} onClick={() => onTask(t.id)}>
                       <small>
@@ -309,6 +384,41 @@ function TaskBoard({ onTask }: { onTask: (id: number) => void }) {
             })}
         </div>
       </div>
+      )}
     </div>
+  );
+}
+
+const taskStates = ["tasks", "none", "loading", "no access", "turned off", "unavailable"] as const;
+const retryTasks = () => writeChoice(
+  { kind: "choice", section: "Tasks", key: "data", label: "Board", options: taskStates, fallback: "tasks" },
+  "tasks",
+);
+// The board's notices, with GPUI's titles (`conn-orbit` board.rs `tasks_error_notice`) and icons.
+function TaskNotice({ data }: { data: string }) {
+  if (data === "loading") return <p className="board-loading" role="status">Loading tasks…</p>;
+  if (data === "none")
+    return (
+      <EmptyState icon="checklist" title="No tasks">
+        Tasks Orbit runs for this project show here.
+      </EmptyState>
+    );
+  const retry = { label: "Try again", icon: "refresh", onClick: retryTasks };
+  if (data === "no access")
+    return (
+      <EmptyState icon="lock" title="No access to Orbit" action={retry}>
+        Orbit turned this device away. Ask an Orbit admin for access, then try again.
+      </EmptyState>
+    );
+  if (data === "turned off")
+    return (
+      <EmptyState icon="lock" title="Tasks are turned off in Orbit" action={retry}>
+        Turn on Tasks for this project in Orbit to see them here.
+      </EmptyState>
+    );
+  return (
+    <EmptyState icon="unplug" title="Tasks are unavailable" action={retry}>
+      Orbit didn't answer. Check the connection, then try again.
+    </EmptyState>
   );
 }

@@ -1,8 +1,16 @@
-import Markdown, { type Components } from "react-markdown";
+import Markdown, { type Components, defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { CodeBlock } from "./CodeBlock";
+import { ProjectFavicon } from "./ProjectFavicon";
 import "./Markdown.css";
+
+/** Thread key → project, so a thread link can show its project tile (set by the workspace). */
+export const threadLinkProjects = new Map<string, string>();
+
+function threadLinkKey(href: string | undefined) {
+  return href?.match(/^(?:t3-thread:\/\/v2|conn:\/\/thread)\/[^/]+\/([^/?#]+)/)?.[1];
+}
 
 /** The markdown as plain lines, syntax dropped (apps/mobile markdownPreview.ts). */
 export function markdownPreviewText(markdown: string) {
@@ -54,6 +62,20 @@ const MARKDOWN_COMPONENTS: Components = {
       <table>{children}</table>
     </div>
   ),
+  // A thread link reads like Conn mobile's chip: the project tile, then the title, no underline.
+  a: ({ href, children }) => {
+    const key = threadLinkKey(href);
+    if (!key) return <a href={href}>{children}</a>;
+    const light = document.querySelector(".m-phone")?.getAttribute("data-mobile-theme") === "light";
+    return (
+      <a className="m-md-thread-link" href={href}>
+        <ProjectFavicon project={threadLinkProjects.get(key) ?? "Conn"} light={light}>
+          {null}
+        </ProjectFavicon>
+        {children}
+      </a>
+    );
+  },
   img: ({ src, alt }) => (
     <img className="m-md-img" src={typeof src === "string" ? src : undefined} alt={alt ?? ""} />
   ),
@@ -62,7 +84,12 @@ const MARKDOWN_COMPONENTS: Components = {
 export function MarkdownText(props: { readonly markdown: string; readonly muted?: boolean }) {
   return (
     <div className="m-md" data-muted={props.muted ? "true" : undefined}>
-      <Markdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        components={MARKDOWN_COMPONENTS}
+        // Keep Conn's own thread links, which the default transform strips as unknown schemes.
+        urlTransform={(url) => (threadLinkKey(url) ? url : defaultUrlTransform(url))}
+      >
         {props.markdown}
       </Markdown>
     </div>

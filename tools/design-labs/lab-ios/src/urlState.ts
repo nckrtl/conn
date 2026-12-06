@@ -26,7 +26,10 @@ export const SCREENS = {
     label: "Thread · question",
     states: ["single", "selected", "multi-1", "multi-2", "multi-3", "long", "cant-submit"],
   },
-  thread: { label: "Thread · feed", states: [] },
+  thread: {
+    label: "Thread · feed",
+    states: ["idle", "working", "agents", "agents-approval", "attachments", "queued", "syncing", "history"],
+  },
   "thread-list": { label: "Inbox", states: ["demo", "populated"] },
   "pull-requests": { label: "Pull requests", states: ["populated", "empty"] },
   "task-detail": { label: "Task detail", states: ["overview", "subtasks", "agents"] },
@@ -81,6 +84,13 @@ export type ThemeChoice = "dark-ocean" | "dark-mono" | "light" | "both";
 export const INSIGHT_VARIANTS = ["a", "b", "c"] as const;
 export type InsightVariant = (typeof INSIGHT_VARIANTS)[number];
 
+/** The thread details sheet (`&sheet=details|previous-agents`, `&detent=large`, `&prs=all`). */
+export interface DetailsSheetState {
+  readonly page: "panel" | "previous-agents";
+  readonly large: boolean;
+  readonly prs: boolean;
+}
+
 export interface LabUrlState {
   readonly screen: ScreenId;
   readonly launch: LaunchState;
@@ -93,6 +103,9 @@ export interface LabUrlState {
   readonly state: string;
   readonly scale: number;
   readonly insights?: InsightVariant | undefined;
+  readonly details?: DetailsSheetState | undefined;
+  /** `&git=none`: the thread's project is a plain folder without Git. */
+  readonly noGit?: boolean | undefined;
 }
 
 const DEFAULTS: LabUrlState = {
@@ -138,8 +151,19 @@ function read(): LabUrlState {
       ? (INSIGHT_VARIANTS.find((variant) => variant === route.get("insights")) ??
         (state === "strip" || state === "chart" ? "b" : undefined))
       : undefined;
+  const sheet = resolved === "thread" ? route.get("sheet") : null;
+  const details: DetailsSheetState | undefined =
+    sheet === "details" || sheet === "previous-agents"
+      ? {
+          page: sheet === "details" ? "panel" : "previous-agents",
+          large: route.get("detent") === "large",
+          prs: route.get("prs") === "all",
+        }
+      : undefined;
   return {
     insights,
+    details,
+    noGit: resolved === "thread" && route.get("git") === "none",
     screen: resolved,
     launch: readLaunch(launch),
     connection: connection === "no-network" || connection === "no-gateway" ? connection : "online",
@@ -180,6 +204,10 @@ export function useLabUrlState() {
     (patch: Partial<LabUrlState>) => {
       const next = { ...state, ...patch };
       if (next.screen !== "tasks") next.insights = undefined;
+      if (next.screen !== "thread") {
+        next.details = undefined;
+        next.noGit = false;
+      }
       // A new screen starts at its first state.
       if (patch.screen && patch.state === undefined)
         next.state = next.insights ? "strip" : (SCREENS[patch.screen].states[0] ?? "");
@@ -193,6 +221,12 @@ export function useLabUrlState() {
       params.set("theme", next.theme);
       if (next.state) params.set("state", next.state);
       if (next.screen === "tasks" && next.insights) params.set("insights", next.insights);
+      if (next.noGit) params.set("git", "none");
+      if (next.details) {
+        params.set("sheet", next.details.page === "panel" ? "details" : "previous-agents");
+        if (next.details.large) params.set("detent", "large");
+        if (next.details.prs) params.set("prs", "all");
+      }
       if (next.launch !== "workspace") params.set("launch", next.launch);
       if (next.launch !== "workspace" || next.device === "new") params.set("device", next.device);
       if (

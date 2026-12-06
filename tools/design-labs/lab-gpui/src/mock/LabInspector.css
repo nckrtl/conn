@@ -1,0 +1,154 @@
+.lab-inspector,
+.lab-inspector-tab {
+  --i-bg: color-mix(in oklab, var(--native-sidebar) 88%, black);
+  --i-ink: var(--native-text);
+  --i-muted: var(--native-textMuted);
+  --i-line: rgb(255 255 255 / 0.08);
+  --i-field: rgb(255 255 255 / 0.05);
+  color-scheme: dark;
+  font:
+    500 12px/16px "Inter Variable",
+    -apple-system,
+    system-ui,
+    sans-serif;
+}
+.lab-inspector[data-theme="light"],
+.lab-inspector-tab[data-theme="light"] {
+  --i-bg: color-mix(in oklab, var(--native-sidebar) 70%, white);
+  --i-line: rgb(0 0 0 / 0.08);
+  --i-field: rgb(0 0 0 / 0.04);
+  color-scheme: light;
+}
+.lab-inspector {
+  display: flex;
+  flex: 0 0 264px;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  color: var(--i-ink);
+  background: var(--i-bg);
+  border-left: 1px solid var(--i-line);
+}
+.lab-inspector button {
+  all: unset;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.lab-inspector button:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.lab-inspector header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--i-line);
+  flex: none;
+}
+.lab-inspector header strong {
+  flex: 1;
+  font-weight: 600;
+}
+.lab-inspector header button {
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--i-muted);
+}
+.lab-inspector header button:hover:enabled {
+  background: var(--i-field);
+  color: var(--i-ink);
+}
+.lab-inspector section {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  border-bottom: 1px solid var(--i-line);
+}
+.lab-inspector h3 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--i-ink);
+}
+.lab-inspector-row {
+  display: grid;
+  gap: 6px;
+}
+.lab-inspector-row > span {
+  color: var(--i-muted);
+}
+.lab-inspector-row > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+  gap: 2px;
+  padding: 2px;
+  background: var(--i-field);
+  border-radius: 7px;
+}
+.lab-inspector-row button {
+  padding: 5px 8px;
+  border-radius: 5px;
+  text-align: center;
+  white-space: nowrap;
+  color: var(--i-muted);
+}
+.lab-inspector-row button:hover {
+  color: var(--i-ink);
+}
+.lab-inspector-row button[aria-checked="true"] {
+  background: var(--i-bg);
+  color: var(--i-ink);
+  box-shadow:
+    0 0 0 1px var(--i-line),
+    0 1px 2px rgb(0 0 0 / 0.2);
+}
+.lab-inspector .lab-inspector-action {
+  padding: 6px 10px;
+  border: 1px solid var(--i-line);
+  border-radius: 6px;
+  text-align: center;
+}
+.lab-inspector .lab-inspector-action:hover {
+  background: var(--i-field);
+}
+.lab-inspector-empty {
+  margin: 0;
+  padding: 16px;
+  color: var(--i-muted);
+}
+.lab-inspector footer {
+  margin-top: auto;
+  padding: 12px 16px;
+  color: var(--i-muted);
+  font-weight: 400;
+  font-size: 11px;
+}
+.lab-inspector-tab {
+  all: unset;
+  position: fixed;
+  right: 0;
+  top: 50%;
+  z-index: 2147483000;
+  padding: 10px 6px;
+  writing-mode: vertical-rl;
+  cursor: pointer;
+  color: var(--i-muted);
+  background: var(--i-bg);
+  border: 1px solid var(--i-line);
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+}
+.lab-shell {
+  display: flex;
+  height: 100%;
+  --lab-vw: calc(100vw - 264px);
+}
+.lab-shell:not(:has(.lab-inspector)) {
+  --lab-vw: 100vw;
+}
+.lab-shell > .desktop {
+  flex: 1;
+  min-width: 0;
+}

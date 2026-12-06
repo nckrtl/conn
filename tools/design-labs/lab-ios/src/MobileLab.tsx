@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PhoneFrame, PHONE_HEIGHT, PHONE_WIDTH } from "./components/PhoneFrame";
 import { NativeWorkspace, usePhoneFixtures } from "./NativeWorkspace";
@@ -22,11 +23,25 @@ const THEMES: ReadonlyArray<{ id: ThemeChoice; label: string }> = [
   { id: "both", label: "Both" },
 ];
 const SCALES = [0, 0.5, 0.75, 1, 1.25, 1.5];
+const TEXT_SIZES = [13, 14, 15, 16];
+/** What Polar renders: the native 17 pt base scaled to 15 pt by its smaller text setting. */
+const DEFAULT_TEXT_SIZE = 14;
+const TEXT_SIZE_KEY = "conn.ios-lab.thread-text.v2";
+function readTextSize() {
+  try {
+    const value = Number(localStorage.getItem(TEXT_SIZE_KEY));
+    return TEXT_SIZES.includes(value) ? value : DEFAULT_TEXT_SIZE;
+  } catch {
+    return DEFAULT_TEXT_SIZE;
+  }
+}
 
 export function MobileLab() {
   const fixtures = usePhoneFixtures();
   const toolbar = useRef<HTMLDivElement>(null),
-    [fit, setFit] = useState(1);
+    [fit, setFit] = useState(1),
+    [textSize, setTextSize] = useState(readTextSize),
+    [keyboard, setKeyboard] = useState(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fit the whole phone, including its toolbar, in the preview viewport.
   useLayoutEffect(() => {
     const el = toolbar.current!;
@@ -205,6 +220,11 @@ export function MobileLab() {
             ))}
           </div>
         )}
+        <div className="mlab-segment" role="group" aria-label="Keyboard">
+          <button data-active={keyboard} onClick={() => setKeyboard(!keyboard)}>
+            Keyboard
+          </button>
+        </div>
         <div className="mlab-segment" role="group" aria-label="Theme">
           {THEMES.map((theme) => (
             <button
@@ -213,6 +233,22 @@ export function MobileLab() {
               onClick={() => update({ theme: theme.id })}
             >
               {theme.label}
+            </button>
+          ))}
+        </div>
+        <div className="mlab-segment" role="group" aria-label="Thread text size">
+          {TEXT_SIZES.map((size) => (
+            <button
+              key={size}
+              data-active={textSize === size}
+              onClick={() => {
+                setTextSize(size);
+                try {
+                  localStorage.setItem(TEXT_SIZE_KEY, String(size));
+                } catch {}
+              }}
+            >
+              {size}pt
             </button>
           ))}
         </div>
@@ -226,7 +262,9 @@ export function MobileLab() {
       </div>
       <div
         className="mlab-stage"
+        style={{ "--lab-thread-text": `${textSize}px` } as CSSProperties}
         data-screen={url.screen}
+        data-keyboard={keyboard}
         data-code-cards={url.screen === "thread"}
       >
         {themes.map((theme) => (

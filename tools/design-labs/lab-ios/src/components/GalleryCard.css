@@ -13,7 +13,8 @@
   margin-inline-start: auto;
 }
 .m-gallery-card-header > .m-card-actions:has(> .m-gallery-header-save) {
-  gap: 6px;
+  /* Decline and Save need room between them (native SecretRequestCard: 14). */
+  gap: 14px;
 }
 .m-gallery-header-link {
   min-height: 24px;
@@ -167,7 +168,7 @@
 }
 .m-gallery-inset-message > span {
   white-space: pre-wrap;
-  padding: 7px 13px;
+  padding: 9px 13px 7px;
 }
 .m-gallery-inset-message > :is(.m-code, .m-gallery-file-list) {
   border-radius: calc(var(--thread-card-radius, 14px) - var(--thread-card-inset));
@@ -254,4 +255,8 @@
   aspect-ratio: 16 / 9;
   border-radius: calc(var(--thread-card-radius, 14px) - var(--thread-card-inset));
   background: black;
+}
+/* An answered secret request shows its status in the header, set in 6 from the trailing edge. */
+.m-gallery-status {
+  padding-inline-end: 6px;
 }

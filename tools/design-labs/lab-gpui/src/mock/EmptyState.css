@@ -1,0 +1,118 @@
+.lab-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  overflow: auto;
+  padding: max(32px, 8vh) 24px 24px;
+  text-align: center;
+}
+.lab-empty-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 14px;
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.lab-empty-mark .icon {
+  width: 16px;
+  height: 16px;
+}
+.lab-empty h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+.lab-empty p {
+  max-width: 380px;
+  text-wrap: balance;
+  margin: 0 0 16px;
+  color: var(--muted);
+  line-height: 19px;
+}
+.lab-empty code {
+  font:
+    12px "JetBrains Mono",
+    ui-monospace,
+    monospace;
+  color: var(--ink);
+}
+.lab-empty-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px 0 11px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.lab-empty-action:hover {
+  background: var(--hover);
+}
+.lab-empty-action .icon {
+  width: 14px;
+  height: 14px;
+}
+.lab-empty-list {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  max-width: 300px;
+  margin-top: 32px;
+  text-align: left;
+}
+.lab-empty-list + .lab-empty-list {
+  margin-top: 16px;
+}
+.lab-empty-list h4 {
+  margin: 0 0 6px;
+  padding-inline: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.lab-empty-list button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+}
+.lab-empty-list button:hover {
+  background: var(--hover);
+}
+.lab-empty-list span.icon:first-child {
+  width: 14px;
+  height: 14px;
+  margin-inline: 1px;
+  color: var(--muted);
+}
+.lab-empty-list img {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.lab-empty-list span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lab-empty-list small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.lab-empty-list .icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--muted);
+}

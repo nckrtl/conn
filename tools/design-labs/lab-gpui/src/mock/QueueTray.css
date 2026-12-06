@@ -193,3 +193,85 @@
 .menu.queue-menu button:disabled {
   opacity: 0.64;
 }
+
+/* Lab design (Nick, 2026-12-06): the pile behaves like the question deck. Collapsed, only the
+   first in line shows and up to two cards peek 6px each behind it, 8px and 16px further in.
+   Hovering unfolds every row upward over the thread; the composer stays where it is. */
+.queue-anchor {
+  --peek: 0px;
+  height: calc(var(--peek) + 46px);
+  margin-bottom: -16px;
+  pointer-events: auto;
+  /* Its own stacking layer, so the tray and its cards stay behind the composer (z-index 1). */
+  z-index: 0;
+}
+.queue-anchor[data-layers="1"] {
+  --peek: 6px;
+}
+.queue-anchor[data-layers="2"] {
+  --peek: 12px;
+}
+.queue-anchor > .queue-tray {
+  position: absolute;
+  inset: auto 20px 0;
+  margin: 0;
+  z-index: 2;
+}
+.queue-anchor:is([data-layers="1"], [data-layers="2"])::before,
+.queue-anchor[data-layers="2"]::after {
+  content: "";
+  position: absolute;
+  inset: 6px 28px 0;
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  /* The same fill as the tray (Nick, 2026-12-06): no fading. */
+  background: var(--queue-tray);
+  z-index: 1;
+}
+.queue-anchor[data-layers="1"]::before {
+  inset-block-start: 0;
+}
+.queue-anchor[data-layers="2"]::after {
+  inset: 0 36px 0;
+  z-index: 0;
+}
+.queue-anchor:not(:hover, [data-expanded]) .queue-band:not(:first-child) {
+  display: none;
+}
+.queue-anchor:is(:hover, [data-expanded])::before,
+.queue-anchor:is(:hover, [data-expanded])::after {
+  display: none;
+}
+.queue-anchor:is(:hover, [data-expanded]) > .queue-tray {
+  box-shadow: 0 -12px 32px -12px rgb(0 0 0 / 0.45);
+}
+.desktop[data-theme="light"] .queue-anchor:is(:hover, [data-expanded]) > .queue-tray {
+  box-shadow: 0 -12px 32px -12px rgb(0 0 0 / 0.14);
+}
+/* Unfolded, the pile shows whole rows only (up to 8, then it scrolls), so no half row sits against
+   the composer and reads as if it slips under it. */
+.queue-anchor:is(:hover, [data-expanded]) .queue-rows {
+  max-height: calc(31px * 8 - 1px);
+}
+/* Hover (Nick, 2026-12-06): the dividers above and below stay, and the row turns a clearly
+   lighter grey. */
+.queue-band:has(> .queue-row:is(:hover, [data-hovered], [data-editing])) > .queue-divider,
+.queue-band:has(> .queue-row:is(:hover, [data-hovered], [data-editing]))
+  + .queue-band
+  > .queue-divider {
+  background: var(--line);
+}
+.desktop {
+  --queue-row-hover: color-mix(in srgb, var(--composer-fill) 92%, var(--ink));
+}
+.desktop[data-theme="light"] {
+  --queue-row-hover: color-mix(in srgb, var(--composer-fill) 94%, var(--ink));
+}
+/* Drag to reorder: the row under the pointer shows where the dragged row lands. */
+.queue-row[draggable="true"] {
+  cursor: grab;
+}
+.queue-row[data-drop] {
+  box-shadow: inset 0 2px 0 var(--native-messageAction);
+}

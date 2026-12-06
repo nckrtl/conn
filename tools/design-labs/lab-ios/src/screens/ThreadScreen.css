@@ -3,6 +3,10 @@
   --thread-card-inset: 3px;
   --thread-card-icon-size: 16px;
   --thread-card-icon-gap: 8px;
+  /* One size for every piece of feed text, so prose, cards and footers stay in step. */
+  --thread-text: var(--lab-thread-text, 14px);
+  /* Code blocks keep the 13:16 ratio to prose: 11.5px at the 14px default. */
+  --thread-code: calc(var(--thread-text) * 11.5 / 14);
   position: absolute;
   inset: 0;
   display: flex;
@@ -38,6 +42,11 @@
 [data-code-cards="true"] .m-feed :is(.ios-message-meta, .m-user-meta) {
   gap: 4px;
 }
+/* Under an agent message the icon's left edge is the text's left edge: the 14px icon sits 5px
+   inside its 24px tap target. */
+[data-code-cards="true"] .m-feed .m-feed-text > .ios-message-meta button {
+  margin-inline-start: -5px;
+}
 .m-feed {
   flex: 1;
   min-height: 0;
@@ -58,7 +67,6 @@
     .m-feed-card-title,
     .m-feed-card-preview,
     .m-code-body,
-    .m-md-code,
     .m-agent-row,
     .m-agent-detail,
     .m-working ul,
@@ -74,7 +82,13 @@
     .m-changes-header,
     .m-change-stats
   ) {
-  font-size: var(--m-text-xs, 13px);
+  font-size: var(--thread-text);
+}
+.m-thread .m-feed :is(.m-feed-text, .m-feed-text > .m-msg-menu-target, .m-feed-card-summary) > .m-md,
+.m-thread .m-feed :is(.m-feed-text, .m-feed-text > .m-msg-menu-target, .m-feed-card-summary) > .m-md
+  :is(h1, h2, h3, h4, h5, h6, table) {
+  font-size: var(--thread-text);
+  line-height: 1.6;
 }
 .m-thread .m-feed :is(.m-feed-text, .m-feed-card-summary) > .m-md,
 .m-thread
@@ -91,7 +105,7 @@
   flex-direction: column;
   justify-content: flex-end;
   gap: 14px;
-  padding: 0 16px 14px;
+  padding: 0 12px 14px;
 }
 .m-feed-text {
   padding: 0 4px;
@@ -118,7 +132,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  padding: 0 16px 8px;
+  padding: 0 12px 8px;
 }
 .m-thread-chat {
   display: contents;
@@ -132,4 +146,509 @@
   flex-direction: column;
   padding-top: var(--thread-header-height);
   background: var(--color-screen);
+}
+
+.m-thread .m-feed .m-gallery-card,
+.m-thread .m-feed .m-gallery-card * {
+  font-size: var(--thread-text);
+}
+/* Timestamps under messages stay a step below the thread text. */
+[data-code-cards="true"] .m-thread .m-feed :is(.ios-message-meta, .m-user-meta) {
+  font-size: var(--m-text-xs);
+}
+/* Icons keep their original ratio to the 13pt text they were drawn for. */
+.m-thread .m-feed .m-changes-card .m-change-row > svg:last-of-type {
+  width: calc(var(--thread-text) * 14 / 13);
+  height: calc(var(--thread-text) * 14 / 13);
+}
+.m-thread .m-feed .m-changes-card .m-change-row > svg:first-of-type:not(:last-of-type) {
+  width: calc(var(--thread-text) * 12 / 13);
+  height: calc(var(--thread-text) * 12 / 13);
+}
+.m-thread .m-feed .m-changes-card .m-change-all::before,
+.m-thread .m-feed .m-changes-card .m-change-diff-icon {
+  width: calc(var(--thread-text) * 14 / 13);
+  height: calc(var(--thread-text) * 14 / 13);
+}
+.m-thread .m-feed .m-changes-header strong {
+  font-weight: 500;
+}
+/* Code blocks read a step smaller than prose and get more air than a paragraph. Inline code
+   is a chip at 0.85em of its text (Markdown.css), like desktop. */
+[data-code-cards="true"] .m-thread .m-feed :is(.m-code-body, .m-code-body *) {
+  font-size: var(--thread-code);
+}
+.m-thread .m-feed .m-md > .m-code:not(:first-child) {
+  margin-top: 16px;
+}
+.m-thread .m-feed .m-md > .m-code:not(:last-child) {
+  margin-bottom: 6px;
+}
+/* Keyboard preview: iPhone 16 Pro Max's keyboard with its suggestion bar is 346 pt tall; the
+   prompt box sits 10 pt above it. */
+[data-keyboard="true"] .m-thread,
+.m-phone .m-thread {
+  --lab-keyboard-height: 346px;
+  /* The keyboard's curve 7: a critically damped 22 rad/s spring (KeyboardMotion in the app). */
+  --lab-keyboard-motion: 0.4s
+    linear(0, 0.106, 0.301, 0.491, 0.645, 0.76, 0.841, 0.897, 0.934, 0.958, 0.973, 0.983, 0.99, 0.994, 0.996, 0.998, 1);
+}
+/* The box rises with the keyboard and morphs on the same curve: its width, corners and padding
+   change as one surface, both ways. */
+.m-phone .m-thread .m-thread-bottom {
+  transition: padding var(--lab-keyboard-motion);
+}
+.m-phone .m-thread .m-composer {
+  transition:
+    border-radius var(--lab-keyboard-motion),
+    padding var(--lab-keyboard-motion);
+}
+/* While typing, the prompt box becomes a full-width sheet whose bottom runs behind the keyboard. */
+[data-keyboard="true"] .m-phone .m-thread .m-thread-bottom {
+  padding: 0 0 calc(var(--lab-keyboard-height) - 28px);
+}
+/* The sheet is the pill's own material: the same glass surface and blur, drawn in the sheet's
+   shape, so the pill and the sheet read as one surface morphing. Only the edge changes, from the
+   pill's full 0.5pt outline to a top edge. */
+/* The sheet is wider than the pill, so its controls sit 6 pt further out than the pill's. Of
+   the 31 pt below them, 28 run behind the keyboard: 3 pt show above and below the controls. */
+[data-keyboard="true"] .m-phone .m-thread .m-composer {
+  border-radius: 28px 28px 0 0;
+  padding-inline: 10px;
+  padding-top: 3px;
+  padding-bottom: 31px;
+  background: var(--color-glass-surface);
+  backdrop-filter: blur(24px);
+  box-shadow: inset 0 0.5px 0 var(--color-composer-border);
+}
+[data-keyboard="true"] .m-thread::after,
+.m-phone .m-thread::after {
+  content: "Keyboard";
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 30;
+  height: var(--lab-keyboard-height);
+  display: grid;
+  place-items: center;
+  border-radius: 28px 28px 0 0;
+  background: color-mix(in srgb, var(--color-foreground) 14%, var(--color-screen));
+  color: var(--color-foreground-muted);
+  font: 500 15px var(--m-font);
+}
+/* On the phone the keyboard waits below the screen and slides in. */
+.m-phone .m-thread::after {
+  transform: translateY(100%);
+  transition: transform var(--lab-keyboard-motion);
+  pointer-events: none;
+}
+[data-keyboard="true"] .m-phone .m-thread::after {
+  transform: none;
+}
+/* More air between messages; a user bubble's corner toward its copy button is nearly square, and
+   the copy glyph's right edge sits on the bubble's right edge. */
+.m-thread .m-feed-inner {
+  gap: var(--feed-gap);
+}
+.m-thread {
+  --feed-gap: 36px;
+}
+.m-thread .m-feed .m-user-bubble {
+  border-radius: 20px 20px 10px 20px;
+}
+/* Images 3px inside the bubble follow its corners (20 − 3, tail 10 − 3). */
+.m-thread .m-feed .m-user-gallery {
+  border-radius: 17px 17px 7px 17px;
+}
+.m-thread .m-feed .m-user-meta {
+  padding-inline-end: 0;
+}
+.m-thread .m-feed .m-user-meta button:last-child {
+  margin-inline-end: -4px;
+}
+/* "Working for" / "Worked for": no rule under it, expanded or not. What follows sits a paragraph gap
+   below, the same gap as between the label and the first log row. */
+.m-thread .m-feed .m-working {
+  padding: 0;
+  border-bottom: 0;
+  margin-bottom: calc(var(--thread-text) * 0.85 - var(--feed-gap));
+}
+/* Expanded "Worked for" log: plain rows, no boxes, split by subtle dividers. */
+.m-thread .m-feed .m-working ul.m-work-log {
+  margin: calc(var(--thread-text) * 0.85) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--thread-text);
+  line-height: 1.4;
+  color: var(--color-foreground);
+}
+.m-work-log-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+/* Tool output: a code card that scrolls sideways and stops at 320 pt tall. */
+.m-work-log-detail {
+  padding-bottom: 10px;
+}
+.m-thread .m-feed .m-work-log-detail .m-code-body {
+  max-height: 320px;
+  overflow: auto;
+  font-size: calc(var(--thread-code) - 1px);
+}
+.m-work-log li + li {
+  border-top: 1px solid color-mix(in srgb, var(--thread-divider) 60%, transparent);
+}
+.m-work-log-row > svg:first-child {
+  color: var(--color-foreground-muted);
+  flex: none;
+}
+.m-work-log-title {
+  flex: 1;
+  /* Muted like the "Worked for" label (native WorkLogRow). */
+  color: var(--color-foreground-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-work-log-duration {
+  color: var(--color-foreground-muted);
+  font-variant-numeric: tabular-nums;
+}
+.m-work-log-row > svg:last-child {
+  color: var(--color-foreground-muted);
+  opacity: 0.6;
+  flex: none;
+}
+
+/* The copy and time row sits a paragraph gap under the message text (native assistant entry). */
+.m-thread .m-feed .m-feed-text > .ios-message-meta {
+  margin-top: calc(var(--thread-text) * 1.15 - 5px);
+}
+/* An expanded "Worked for" log opens and closes with a rule. */
+.m-thread .m-feed .m-working ul.m-work-log {
+  border-top: 1px solid var(--thread-divider);
+  border-bottom: 1px solid var(--thread-divider);
+}
+/* Message footers: the time at the thread text size like "Worked for", the copy glyph 16 like the
+   work-log icons (native MessageFooter). */
+.m-thread .m-feed :is(.ios-message-meta, .m-user-meta) {
+  font-size: var(--thread-text);
+}
+/* The opening and closing rules use the row dividers' softer colour. */
+.m-thread .m-feed .m-working ul.m-work-log {
+  border-color: color-mix(in srgb, var(--thread-divider) 60%, transparent);
+}
+/* An expanded log keeps a paragraph's worth of space on both sides of its rules. */
+.m-thread .m-feed .m-working[data-expanded] {
+  padding-bottom: calc(var(--thread-text) * 0.6);
+}
+
+/* Rules, final: a soft rule under "Worked for" and "Working for" (the plain gap below the label);
+   expanded, it opens the log and a rule closes it; a paragraph gap to what follows. A soft rule
+   also sits between each finished agent message's text and its copy and time row. */
+.m-thread .m-feed .m-working,
+.m-thread .m-feed .m-working[data-expanded] {
+  padding: 0;
+  border: 0;
+  margin-bottom: calc(var(--thread-text) * 1.45 - var(--feed-gap));
+}
+.m-thread .m-feed .m-working > .m-working-label {
+  display: flex;
+  width: 100%;
+  padding-bottom: calc(var(--thread-text) * 0.85);
+  border-bottom: 1px solid color-mix(in srgb, var(--thread-divider) 60%, transparent);
+}
+.m-thread .m-feed .m-working ul.m-work-log {
+  margin-top: 0;
+  border-top: 0;
+}
+.m-thread .m-feed .m-feed-text > .ios-message-meta {
+  /* The rule sits between the text and the copy and time row. */
+  border-top: 1px solid color-mix(in srgb, var(--thread-divider) 60%, transparent);
+  padding-top: calc(var(--thread-text) * 0.85 - 5px);
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+/* "Working for": as far above its rule as the live row sits below it. */
+.m-thread .m-feed .m-working > .m-working-label-live {
+  padding-bottom: calc(var(--thread-text) * 1.45);
+}
+/* A user message's copy and time row sits as far under the bubble as an agent message's row sits
+   under its rule. */
+.m-thread .m-feed .m-user-meta {
+  padding-top: calc(var(--thread-text) * 0.85 - 5px);
+}
+/* "Working for": the plain gap above and below its rule, like "Worked for" to its rule. */
+.m-thread .m-feed .m-working > .m-working-label-live {
+  padding-bottom: calc(var(--thread-text) * 0.85);
+}
+.m-thread .m-feed .m-working.m-working-live {
+  margin-bottom: calc(var(--thread-text) * 0.85 - var(--feed-gap));
+}
+/* "Worked for": the message follows its rule by the plain gap, as far as a message's last line
+   sits above its own rule. */
+.m-thread .m-feed .m-working,
+.m-thread .m-feed .m-working[data-expanded] {
+  margin-bottom: calc(var(--thread-text) * 0.85 - var(--feed-gap));
+}
+/* Cards sit 3px wider on each side, so their inner card lines up with the feed's text and the
+   darker ring sits outside the text column (native ThreadCard). */
+.m-thread .m-feed :is(.m-code, .m-agent-message, .m-subagent, .m-orbit-receipt, .m-gallery-card) {
+  margin-inline: calc(-1 * var(--thread-card-inset));
+}
+/* A user message's time is a point smaller and sits closer under the bubble. */
+.m-thread .m-feed .m-user-meta {
+  font-size: calc(var(--thread-text) - 1px);
+  padding-top: calc((var(--thread-text) * 0.85 - 5px) / 2);
+}
+/* An agent message's time sits top right: on its "Worked for" row, else above the text. Taps
+   copy messages, so there are no copy buttons. */
+.m-thread .m-feed .m-working-label {
+  width: 100%;
+}
+.m-thread .m-feed .m-working-time {
+  margin-left: auto;
+  color: var(--color-foreground-muted);
+}
+.m-thread .m-feed .m-message-time {
+  text-align: right;
+  color: var(--color-foreground-muted);
+  font-size: var(--thread-text);
+  margin-bottom: 6px;
+}
+.m-thread .m-feed :is(.m-feed-text, .m-user-bubble) {
+  cursor: copy;
+}
+/* Agent message time: back under the text on the left, the size of a user message's time. */
+.m-thread .m-feed .m-message-time {
+  text-align: left;
+  font-size: calc(var(--thread-text) - 1px);
+  margin: calc((var(--thread-text) * 0.85 - 5px) / 2) 0 0;
+}
+/* Message times: two steps below the thread text (13 at 15). */
+.m-thread .m-feed :is(.m-user-meta, .m-message-time) {
+  font-size: calc(var(--thread-text) - 2px);
+}
+/* Revealed message footers: time 13 at 15, copy 16, close under the message. */
+.m-thread .m-feed .m-feed-text > .ios-message-meta {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: calc((var(--thread-text) * 0.85 - 5px) / 2);
+  font-size: calc(var(--thread-text) - 2px);
+}
+.m-thread .m-feed :is(.m-feed-text, .m-user-bubble) {
+  cursor: pointer;
+}
+/* A user message's time ends where the bubble's 10px bottom-right corner starts to curve. */
+.m-thread .m-feed .m-user-meta {
+  padding-inline-end: 10px;
+}
+/* The user's consecutive messages sit 8px apart and read as one group. */
+.m-thread .m-feed-inner > .m-feed-item[data-kind="user"] + .m-feed-item[data-kind="user"] {
+  margin-top: calc(8px - var(--feed-gap));
+}
+/* User bubbles: 20px on every corner; images 3px inside follow at 17px. */
+.m-thread .m-feed .m-user-bubble {
+  border-radius: 20px;
+}
+.m-thread .m-feed .m-user-gallery {
+  border-radius: 17px;
+}
+.m-thread .m-feed .m-user-meta {
+  padding-inline-end: 14px;
+}
+
+/* 15 → 14 (Nick, 2026-11-26): message times stay 13, one step below the thread text. */
+.m-thread .m-feed :is(.m-user-meta, .m-message-time),
+.m-thread .m-feed .m-feed-text > .ios-message-meta {
+  font-size: calc(var(--thread-text) - 1px);
+}
+
+/* Feed end (native ThreadFeedHost): the last row sits 38 above the composer (the 36 stack gap and
+   a 1 pt end marker), whatever floats above the composer. A thread shorter than the screen sits
+   at the bottom, against the composer (`.m-feed-inner` justify-content). */
+.m-thread .m-feed-inner {
+  padding-bottom: 38px;
+}
+
+/* Work-log rows (a question's "Input requested") right after "Worked for" hang straight off its
+   divider: the paragraph gap below the fold drops to nothing. */
+.m-thread .m-feed-item[data-kind="work"] + .m-feed-item[data-kind="answeredInput"] {
+  margin-top: calc(-0.85 * var(--thread-text));
+}
+.m-thread .m-feed .m-question-row ul.m-work-log {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--thread-text);
+  line-height: 1.4;
+  border-bottom: 1px solid color-mix(in srgb, var(--thread-divider) 60%, transparent);
+}
+.m-thread .m-feed .m-question-row-time {
+  margin-top: calc(var(--thread-text) * 0.85 - 1px);
+  color: var(--color-foreground-muted);
+  font-size: var(--thread-text);
+  line-height: calc(var(--thread-text) * 16 / 13);
+  font-variant-numeric: tabular-nums;
+}
+/* A thought's text, and a question's answers: muted prose at the thread size, 1.6 lines, flush
+   with the row's left edge (native WorkLogRow). */
+.m-thread .m-feed .m-work-log-thought {
+  margin-top: 6px;
+  color: var(--color-foreground-muted);
+  font-size: var(--thread-text);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Notices (native ThreadNotice): a muted work-log row with the glyph and the text at the thread
+   size, wrapping; a warning is one medium line in the warning colour until tapped. */
+.m-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-foreground-muted);
+  font: var(--thread-text) / 1.25 var(--m-font);
+  text-align: start;
+}
+.m-notice-glyph {
+  display: inline-flex;
+  align-items: center;
+  height: 1lh;
+  flex: none;
+}
+.m-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.m-notice[data-warning] {
+  color: var(--thread-warning);
+  font-weight: 500;
+  cursor: pointer;
+}
+.m-notice[data-warning]:not([data-expanded]) .m-notice-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Queued messages (native QueuedMessagesSection, desktop's queued row): right-aligned bubbles on
+   the raised fill with a 1 px dashed border, muted 40% (primary 60% while it is in the composer);
+   12 between rows, 8 above the toggle; each keeps its time under it. */
+.m-queued {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.m-queued-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  width: 100%;
+}
+.m-queued-row + .m-queued-row {
+  margin-top: 12px;
+}
+.m-queued-row:has(+ .m-queued-toggle) {
+  margin-bottom: 8px;
+}
+.m-queued-row > .m-msg-menu-target {
+  max-width: 90%;
+}
+.m-queued-bubble {
+  padding: 11px 15px;
+  border: 1px dashed color-mix(in srgb, var(--color-foreground-muted) 40%, transparent);
+  border-radius: 20px;
+  background: var(--thread-raised);
+  color: var(--color-foreground);
+  font: var(--thread-text) / 1.6 var(--m-font);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.m-queued-bubble[data-editing] {
+  border-color: color-mix(in srgb, var(--color-primary) 60%, transparent);
+}
+.m-queued-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: calc((var(--thread-text) * 0.85 - 1px) / 2);
+  padding-inline-end: 14px;
+  color: var(--color-foreground-muted);
+  font-size: calc(var(--thread-text) - 1px);
+  line-height: calc((var(--thread-text) - 1px) * 16 / 13);
+  font-variant-numeric: tabular-nums;
+}
+.m-queued-editing {
+  padding: 0 4px;
+  color: var(--color-foreground);
+  font-size: calc(var(--thread-text) * 14 / 16);
+}
+.m-queued-meta button,
+.m-queued-toggle {
+  min-height: 32px;
+  border: 0;
+  background: none;
+  color: var(--color-foreground-muted);
+  font: calc(var(--thread-text) * 14 / 16) var(--m-font);
+}
+.m-queued-meta button {
+  padding: 0 6px;
+}
+.m-queued-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 14px 0 0;
+  font-weight: 500;
+}
+
+/* The composer's "Editing queued message" header, and its border at primary 45%. */
+.m-queued-edit-bar {
+  order: -2;
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 0;
+  color: var(--color-foreground-muted);
+  font: 500 calc(var(--thread-text) * 14 / 16) var(--m-font);
+}
+.m-queued-edit-bar > span {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m-queued-edit-bar > button {
+  min-width: 44px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-foreground-muted);
+  font: inherit;
+  font-weight: 400;
+}
+.m-phone .m-composer[data-editing-queued] {
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--color-primary) 45%, transparent),
+    0 6px 20px #0002;
 }

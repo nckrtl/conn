@@ -139,6 +139,7 @@ function PickerSelect({
 
 export function Composer({
   abovePrompt,
+  belowPrompt,
   onSend,
   attachments,
   agentSmoke,
@@ -146,6 +147,8 @@ export function Composer({
   editing,
 }: {
   abovePrompt?: ReactNode;
+  /** Tucked under the composer's bottom edge, like the queue tray above it (the goal). */
+  belowPrompt?: ReactNode;
   onSend: (text: string, followUp: string) => void;
   attachments?: ReactNode;
   agentSmoke: boolean;
@@ -440,6 +443,7 @@ export function Composer({
           </div>
         )}
       </div>
+      {belowPrompt}
     </div>
   );
 }

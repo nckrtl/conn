@@ -14,6 +14,7 @@
   flex: none;
   align-items: center;
   gap: 8px;
+  height: 49px;
   padding: 8px;
   border-bottom: 1px solid var(--line);
 }
@@ -59,6 +60,9 @@
   width: 14px;
   height: 14px;
   flex: none;
+}
+.lab-db-toolbar .tool ~ .tool {
+  margin-inline-start: 0;
 }
 .lab-db-toolbar .tool {
   margin-inline-start: auto;
@@ -375,7 +379,45 @@
   flex-direction: column;
   gap: 12px;
   overflow: auto;
-  padding: 12px 16px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 420px;
+  margin-inline: auto;
+  padding: 16px;
+}
+.lab-db-select {
+  anchor-name: --lab-db-driver;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 32px;
+  padding: 4px 8px;
+  color: var(--ink);
+  text-align: left;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.lab-db-select:hover {
+  background: color-mix(in oklab, var(--raised) 94%, var(--ink));
+}
+.lab-db-select .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.lab-db-menu.lab-db-driver-menu {
+  position-anchor: --lab-db-driver;
+  width: anchor-size(width);
+  max-width: none;
+  margin-top: 4px;
+}
+.lab-db-driver-menu .icon {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
 }
 .lab-db-form label,
 .lab-db-form legend {
@@ -394,7 +436,19 @@
   color: var(--ink);
   background: var(--raised);
   border: 1px solid var(--line);
-  border-radius: 5px;
+  border-radius: 8px;
+}
+.lab-db-form :is(input, .lab-db-select) {
+  transition:
+    border-color 120ms,
+    box-shadow 120ms;
+}
+.lab-db-form input:focus-visible,
+.lab-db-form .lab-db-select:focus-visible,
+.lab-db-form label:has(+ .lab-db-driver-menu:popover-open) .lab-db-select {
+  outline: none;
+  border-color: color-mix(in srgb, var(--ink) 40%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ink) 14%, transparent);
 }
 .lab-db-form fieldset {
   padding: 0;
@@ -424,6 +478,7 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+  margin-top: 12px;
 }
 .lab-db-form-actions button {
   min-height: 30px;
@@ -522,4 +577,16 @@
   border-radius: 8px;
   font-size: 14px;
   line-height: 20px;
+}
+.lab-db-pick {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 24px 24px;
+}
+.lab-db-pick .lab-empty-list:first-child {
+  margin-top: 0;
 }

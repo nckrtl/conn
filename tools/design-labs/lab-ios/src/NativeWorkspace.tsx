@@ -6,6 +6,7 @@ import { GlassButton, GlassHeader } from "./components/GlassHeader";
 import { CurrentSettingsSheet, type PreviewEnvironments } from "./components/CurrentSettingsSheet";
 import { SettingsSheet, type PreviewPreferences } from "./components/SettingsSheet";
 import { Composer } from "./components/Composer";
+import { threadLinkProjects } from "./components/Markdown";
 
 import { ThreadListScreen } from "./screens/ThreadListScreen";
 import { PullRequestsScreen } from "./screens/PullRequestsScreen";
@@ -25,10 +26,13 @@ import {
   type ListSubagent,
 } from "./data/fixtures";
 import { demoThread, listRow, demoFilingProject } from "./data/iosDemo";
+import { THREAD_DETAILS_NO_GIT } from "./data/threadDetails";
 import { PHONE_THREADS_STORAGE_KEY, type LabUrlState } from "./urlState";
 
 const TaskDetailScreen = lazy(() => import("./screens/TaskDetailScreen"));
 const PullRequestDetailScreen = lazy(() => import("./screens/PullRequestDetailScreen"));
+import type { ThreadLiveState } from "./screens/ThreadScreen";
+
 const ThreadScreen = lazy(async () => ({
   default: (await import("./screens/ThreadScreen")).ThreadScreen,
 }));
@@ -63,6 +67,7 @@ export function usePhoneFixtures() {
     }
     return [demoThread];
   });
+  for (const t of threads) threadLinkProjects.set(t.key, t.project);
   function remember(t: LabThread) {
     const next = [t, ...threads.filter((v) => v.key !== t.key)];
     setThreads(next);
@@ -276,9 +281,19 @@ export function NativeWorkspace({
           <ThreadScreen
             key={question ? thread.key + state : thread.key}
             offline={offline}
-            thread={thread}
+            thread={
+              url.noGit ? { ...thread, project: THREAD_DETAILS_NO_GIT.project, branch: "" } : thread
+            }
+            details={screen === "thread" ? url.details : undefined}
+            onDetails={(details) => update({ details })}
+            noGit={!!url.noGit}
+            onOpenPr={(repo, number) => {
+              const linked = requests.find((pr) => pr.repo === repo && pr.number === number);
+              if (linked) openPr(linked);
+            }}
             agentMessageCards={screen === "thread"}
             scenarioId={question ? state : undefined}
+            liveState={screen === "thread" ? (state as ThreadLiveState) : undefined}
             approvalExample={
               screen === "thread-approval"
                 ? state === "long" || state === "session" || state === "two" || state === "six"

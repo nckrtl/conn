@@ -407,3 +407,80 @@ fn a_run_update_refreshes_the_annotation_row() {
     assert_ne!(state.revision, revision);
     assert_eq!(state.queue_rows(&[])[0].text, "Rename it to Save");
 }
+
+/// A steered annotation row that the provider declines comes back first in the queue as a new
+/// run. Its message carries `annotationRun` (`{projectId, annotations}`) and the run carries the
+/// annotation fields again (Conn Server `a_declined_annotation_steer_stays_an_annotation_run`).
+#[test]
+fn a_declined_annotation_steer_comes_back_as_an_annotation_row() {
+    let mut state = mixed_queue();
+    let event = |sequence: i64, kind: &str, payload: Value| {
+        from_json::<conn_contract::OrchestrationV2ThreadStreamItem>(json!({
+            "kind": "event",
+            "sequence": sequence,
+            "event": {
+                "id": format!("ev-{sequence}"),
+                "threadId": THREAD,
+                "occurredAt": "2026-12-06T12:00:02.000Z",
+                "type": kind,
+                "payload": payload
+            }
+        }))
+        .expect("valid event")
+    };
+    // The steer took run-a4 out of the queue.
+    let mut steered = annotation_run("run-a4", 4, 1, ("ann-4", 4, "Rename the button"));
+    steered["status"] = json!("cancelled");
+    steered["queuePosition"] = Value::Null;
+    assert!(state.apply(event(2, "run.updated", steered)));
+    // The declined steer re-dispatches its message as a new run, first in the queue.
+    let mut message = message("run-a4b", "1 annotation is waiting (#4). …prompt…");
+    message["annotationRun"] = json!({
+        "projectId": "proj-1",
+        "annotations": [{ "id": "ann-4", "number": 4, "comment": "Rename the button", "status": "todo" }]
+    });
+    // The message decodes with its extra field; it shows once its run arrives.
+    state.apply(event(3, "message.updated", message));
+    assert!(state.apply(event(
+        4,
+        "run.created",
+        annotation_run("run-a4b", 6, 1, ("ann-4", 4, "Rename the button")),
+    )));
+
+    let rows = state.queue_rows(&[]);
+    assert_eq!(run_ids(&rows), ["run-a4b", "run-m1", "run-a7", "run-m2"]);
+    let row = &rows[0];
+    assert_eq!(row.kind, QueueRowKind::Annotation);
+    assert_eq!(row.text, "Rename the button");
+    let annotation = row.annotation.as_ref().expect("annotation row");
+    assert_eq!(
+        (
+            annotation.id.as_str(),
+            annotation.number,
+            annotation.project_id.as_str()
+        ),
+        ("ann-4", 4, "proj-1")
+    );
+    assert_eq!(annotation.ids, ["ann-4"]);
+    // The same commands as any annotation row.
+    assert_eq!(
+        row.bin(THREAD).rpc(),
+        Some((
+            ANNOTATIONS_REMOVE,
+            json!({ "projectId": "proj-1", "ids": ["ann-4"] })
+        ))
+    );
+    assert!(row.edit_annotation("Rename it").is_some());
+    assert_eq!(
+        row.send_now(THREAD, Some("run-active")),
+        QueueRequest::PromoteToSteer {
+            thread_id: THREAD.to_owned(),
+            run_id: "run-a4b".to_owned(),
+            target_run_id: "run-active".to_owned(),
+        }
+    );
+    assert_eq!(
+        before(move_down(THREAD, &rows, "run-a4b")),
+        Some(Some("run-a7".to_owned()))
+    );
+}

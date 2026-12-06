@@ -4,13 +4,15 @@
   align-items: flex-end;
 }
 .m-user-bubble {
-  max-width: 80%;
-  padding: 10px 16px 12px;
+  max-width: 90%;
+  /* Top and bottom read as equal: the line box centres the text, so the cap-top gap is 12 + 7.6
+     and the baseline gap 12 + 6.7 at 16px. */
+  padding: 12px 16px;
   border-radius: 14px;
   background: var(--ios-message);
   color: var(--ios-message-ink);
-  font-size: var(--m-text-base);
-  line-height: 1.5;
+  font-size: var(--thread-text, var(--m-text-base));
+  line-height: 1.6;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -23,7 +25,8 @@
   border-radius: var(--thread-card-radius, 14px);
 }
 .m-user-bubble[data-images] > span {
-  padding: 7px 13px;
+  /* 3 + 9 above the text, like the text-only bubble; the image follows 7 below. */
+  padding: 9px 13px 7px;
 }
 [data-code-cards="true"] .m-user-bubble[data-images] {
   /* Account for the text baseline when spacing the last line above the images. */
@@ -45,6 +48,12 @@
   aspect-ratio: 4 / 3;
   object-fit: cover;
   border-radius: var(--thread-card-inset);
+}
+/* One image fills the bubble at its own aspect ratio, capped at 320px tall. */
+.m-user-gallery[data-count="1"] img {
+  aspect-ratio: auto;
+  height: auto;
+  max-height: 320px;
 }
 .m-user-meta {
   display: flex;
@@ -71,7 +80,7 @@
 .m-agent-row {
   display: flex;
   align-items: center;
-  padding: 0 4px;
+  padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -95,7 +104,7 @@
 .m-agent-row {
   width: 100%;
   gap: 6px;
-  padding-block: 2px;
+  padding: 2px 4px;
   text-align: left;
   font: 13px/20px var(--m-font);
 }
@@ -335,10 +344,9 @@
 .m-subagent[data-status="failed"] .m-feed-card-summary {
   color: var(--thread-destructive);
 }
+/* Two lines; only longer text fades out over the second line, never an ellipsis. */
 .m-feed-card-preview {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  max-height: calc(2lh);
   overflow: hidden;
   overflow-wrap: anywhere;
   font: 400 var(--m-text-sm)/1.625 var(--m-font);
@@ -365,4 +373,7 @@
 }
 .m-receipt-meta .m-task-pr {
   flex: none;
+}
+.m-feed-card-preview[data-overflows] {
+  mask-image: linear-gradient(to bottom, black 45%, transparent);
 }

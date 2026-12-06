@@ -7,6 +7,8 @@ import "./QueueTray.css";
 export interface QueuedMessage {
   id: string;
   text: string;
+  /** An annotation waiting in the pile: the same row and actions, its own icon. */
+  kind?: "annotation";
 }
 export interface PendingSend {
   id: string;
@@ -59,6 +61,7 @@ export function TurningArc() {
 export function QueueTray({
   rows,
   pending = [],
+  onMoveTo,
   forced,
   editing,
   onSteer,
@@ -68,6 +71,8 @@ export function QueueTray({
 }: {
   rows: QueuedMessage[];
   pending?: PendingSend[];
+  /** Drag and drop: put the row at this index. */
+  onMoveTo?: (id: string, index: number) => void;
   forced?: ForcedHover | undefined;
   editing?: string | undefined;
   onSteer: (id: string) => void;
@@ -76,6 +81,8 @@ export function QueueTray({
   onEdit: (id: string) => void;
 }) {
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<number | null>(null);
   const tray = useRef<HTMLDivElement>(null);
   const forcedMenu = forced?.menu ? rows[forced.row - 1]?.id : undefined;
   const openMenu = menu?.id ?? forcedMenu;
@@ -90,9 +97,20 @@ export function QueueTray({
   }, [menu]);
   if (!rows.length && !pending.length) return null;
   const total = rows.length;
+  // Lab design (Nick, 2026-12-06): like the question deck, only the first in line shows; up to
+  // two cards peek behind it for the rest, and hovering the pile unfolds every row over the thread.
+  const items = rows.length + pending.length;
+  const layers = Math.min(items - 1, 2);
+  const expanded =
+    forced !== undefined || menu !== null || editing !== undefined || dragging !== null;
   return (
-    <div ref={tray} className="queue-anchor">
-      <div className="queue-tray" role="group" aria-label="Queued messages">
+    <div
+      ref={tray}
+      className="queue-anchor"
+      data-layers={layers}
+      data-expanded={expanded || undefined}
+    >
+      <div className="queue-tray" role="group" aria-label="Queued messages and annotations">
         <div className="queue-rows">
           {rows.map((row, index) => {
             const hovered = forced?.row === index + 1;
@@ -103,11 +121,34 @@ export function QueueTray({
                 <div
                   className="queue-row"
                   role="group"
-                  aria-label={`Queued message ${index + 1} of ${total}: ${preview(row.text)}`}
+                  aria-label={`${row.kind === "annotation" ? "Annotation" : "Queued message"} ${index + 1} of ${total}: ${preview(row.text)}`}
+                  data-kind={row.kind}
                   data-hovered={hovered || undefined}
                   data-editing={editing === row.id || undefined}
+                  data-drop={dropAt === index || undefined}
+                  draggable={editing !== row.id}
+                  onDragStart={(event) => {
+                    event.dataTransfer.setData("text/plain", row.id);
+                    event.dataTransfer.effectAllowed = "move";
+                    setDragging(row.id);
+                  }}
+                  onDragEnd={() => {
+                    setDragging(null);
+                    setDropAt(null);
+                  }}
+                  onDragOver={(event) => {
+                    if (!dragging) return;
+                    event.preventDefault();
+                    setDropAt(index);
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    if (dragging) onMoveTo?.(dragging, index);
+                    setDragging(null);
+                    setDropAt(null);
+                  }}
                 >
-                  <Icon name="reply-indent" />
+                  <Icon name={row.kind === "annotation" ? "comment-text" : "reply-indent"} />
                   <span className="queue-text">{preview(row.text)}</span>
                   {editing === row.id ? (
                     <span className="queue-actions">

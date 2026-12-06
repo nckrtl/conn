@@ -9,8 +9,14 @@ import {
   type CSSProperties,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { LabInspector } from "./LabInspector";
 import { observeResize } from "../../../lab-shared/observeResize";
 import { Settings } from "./Settings";
+import { RowStatusBadge, goalBadge, rowStatus } from "./RowStatusBadge";
+import { GoalStrip, useGoalState } from "./GoalStrip";
+import { useAnnotations } from "./AnnotationTray";
+import { NODE_CONVERSATION } from "./nodeConversation";
+import { useLabChoice } from "./labState";
 import { currentTheme } from "./themes";
 import {
   ImageAttachments,
@@ -182,10 +188,21 @@ function DesktopLab() {
   const [queues, setQueues] = useState<Record<string, QueuedMessage[]>>({});
   const [editingQueued, setEditingQueued] = useState<{ id: string; text: string }>();
   const fixtureQueue = readQueue(thread.id);
-  const queue = queues[thread.id] ?? fixtureQueue.rows;
-  const running = queue.length > 0 || fixtureQueue.pending.length > 0;
+  // Annotations wait in the same pile as queued messages; the inspector's count keys the pile.
+  const annotations = useAnnotations(thread.id);
+  const queueKey = thread.id + ":" + annotations.count;
+  const queue = queues[queueKey] ?? [...fixtureQueue.rows, ...annotations.rows];
+  const running =
+    queue.some((row) => row.kind !== "annotation") || fixtureQueue.pending.length > 0;
   function setQueue(next: QueuedMessage[]) {
-    setQueues((all) => ({ ...all, [thread.id]: next }));
+    setQueues((all) => ({ ...all, [queueKey]: next }));
+  }
+  function moveQueuedTo(id: string, index: number) {
+    const from = queue.findIndex((row) => row.id === id);
+    if (from < 0 || from === index) return;
+    const next = [...queue];
+    next.splice(index, 0, next.splice(from, 1)[0]!);
+    setQueue(next);
   }
   function moveQueued(id: string, step: -1 | 1) {
     const from = queue.findIndex((row) => row.id === id);
@@ -312,15 +329,19 @@ function DesktopLab() {
   const parentThread = thread.parentId
     ? comparisonThreads.find((t) => t.id === thread.parentId)
     : undefined;
+  // Lab: the whole server drops; every row shows the red bolt.
+  const server = useLabChoice("Sidebar", "server", "Server", ["connected", "disconnected"]);
+  // The open thread's goal (State inspector › Goal): its row shows the goal's state.
+  const openGoal = useGoalState(thread.id, thread.status === "goal");
   const matched = comparisonThreads.filter(
     (t) =>
       (!project || t.project === project) &&
       (t.title + " " + t.project + " " + t.branch).toLowerCase().includes(query.toLowerCase()),
   );
   return (
+    <div className="lab-shell" style={style}>
     <div
       className="desktop"
-      style={style}
       data-theme={theme.appearance}
       data-opaque={opaque}
       data-sidebar={sidebar}
@@ -438,25 +459,15 @@ function DesktopLab() {
                   >
                     <span className="mark-wrap">
                       {t.mark ? <Icon name={t.mark} /> : <ProjectMark name={t.project} />}
-                      {t.question ? (
-                        <span
-                          className="status-badge"
-                          data-status="question"
-                          title="Waiting on your answer"
-                        >
-                          <Icon name="help" />
-                        </span>
-                      ) : (
-                        active.some((a) => a.status === "working") && (
-                          <span
-                            className="status-badge"
-                            data-status="waiting"
-                            title="Waiting on a subagent"
-                          >
-                            <Icon name="clock" />
-                          </span>
-                        )
-                      )}
+                      {(() => {
+                        const status = rowStatus(
+                          t,
+                          active,
+                          server === "disconnected",
+                          t.id === thread.id ? goalBadge(openGoal) : undefined,
+                        );
+                        return status && <RowStatusBadge status={status} />;
+                      })()}
                     </span>
                     <span className="row-copy">
                       <span className="row-title">
@@ -479,13 +490,22 @@ function DesktopLab() {
                     >
                       <span className="subagent-mark">
                         <Icon name={a.provider} />
-                        <span
-                          className="status-badge"
-                          data-status={a.status}
-                          title={a.status === "working" ? "Working" : "Waiting on another subagent"}
-                        >
-                          <Icon name={a.status === "waiting" ? "clock" : "circle-dot"} />
-                        </span>
+                        <RowStatusBadge
+                          status={
+                            server === "disconnected" || t.disconnected
+                              ? "disconnected"
+                              : a.status === "working"
+                                ? "working"
+                                : "waiting"
+                          }
+                          title={
+                            server === "disconnected" || t.disconnected
+                              ? "Disconnected"
+                              : a.status === "working"
+                                ? "Working"
+                                : "Waiting on another subagent"
+                          }
+                        />
                       </span>
                       <span className="subagent-title">{a.title}</span>
                     </button>
@@ -599,6 +619,18 @@ function DesktopLab() {
                   <p className="bubble">{thread.prompt}</p>
                 )}
                 {thread.reply && <p className="assistant-reply">{thread.reply}</p>}
+                {thread.id === "node" &&
+                  NODE_CONVERSATION.map((m, i) =>
+                    m.role === "user" ? (
+                      <p key={i} className="bubble">
+                        {m.text}
+                      </p>
+                    ) : (
+                      <p key={i} className="assistant-reply">
+                        {m.text}
+                      </p>
+                    ),
+                  )}
                 {thread.id === backgroundThread.id && <BackgroundWorkFeed />}
                 {thread.id === filesThread.id && sourceLink(walkthroughReveal)}
                 {thread.id === "image-attachments" && (
@@ -653,8 +685,10 @@ function DesktopLab() {
                 agentSmoke={thread.id === "delegation-smoke"}
                 running={running}
                 editing={editingQueued}
+                belowPrompt={<GoalStrip threadId={thread.id} hasGoal={thread.status === "goal"} />}
                 abovePrompt={
-                  thread.id === "stalled-threads" ? (
+                  <>
+                  {thread.id === "stalled-threads" ? (
                     <Suspense fallback={null}>
                       <DesktopRequestDock theme={theme} />
                     </Suspense>
@@ -662,6 +696,7 @@ function DesktopLab() {
                     <QueueTray
                       rows={queue}
                       pending={fixtureQueue.pending}
+                      onMoveTo={moveQueuedTo}
                       forced={readForcedHover()}
                       editing={editingQueued?.id}
                       onSteer={(id) => {
@@ -676,7 +711,8 @@ function DesktopLab() {
                         setEditingQueued(row ? { id: row.id, text: row.text } : undefined);
                       }}
                     />
-                  )
+                  )}
+                  </>
                 }
                 attachments={
                   selections.length || (gallery && draftImages.length) ? (
@@ -797,6 +833,8 @@ function DesktopLab() {
           />
         </LabProjectContext.Provider>
       )}
+    </div>
+    <LabInspector appearance={theme.appearance} panel={panel} />
     </div>
   );
 }

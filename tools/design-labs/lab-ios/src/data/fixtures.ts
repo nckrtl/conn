@@ -1,3 +1,4 @@
+import type { WorkGlyphName } from "../components/workGlyphs";
 // Dummy data for the mobile mock. The thread shapes and the question threads are the native lab's
 // (apps/mobile/scripts/lab/fixtures.mts), copied so the web typecheck stays out of apps/mobile.
 // Edit the text here; the screens read it live.
@@ -30,11 +31,20 @@ export interface LabAttachment {
   readonly id: string;
   readonly name: string;
   readonly size: string;
+  /** An image's picture; files have none and keep their chip. */
+  readonly preview?: string | undefined;
+  /** A draft file's upload, which starts when it is attached (the core's `UploadStatus`). */
+  readonly upload?: LabUpload | undefined;
 }
+
+export type LabUpload =
+  | { readonly status: "uploading"; readonly progress: number }
+  | { readonly status: "ready" }
+  | { readonly status: "failed"; readonly reason: string };
 
 export type LabEntry =
   | { readonly kind: "galleryCard"; readonly card: AdditionalThreadCard }
-  | { readonly kind: "work"; readonly label: string; readonly steps: readonly string[] }
+  | { readonly kind: "work"; readonly label: string; readonly steps: readonly WorkStep[] }
   | {
       readonly kind: "user";
       readonly text: string;
@@ -45,6 +55,8 @@ export type LabEntry =
   | {
       readonly kind: "agentMessage";
       readonly from: string;
+      /** The sending agent's `<model> · <effort>`, as on subagent cards. */
+      readonly model?: string;
       readonly text: string;
       readonly minutesAgo: number;
     }
@@ -75,6 +87,18 @@ export type LabEntry =
       readonly kind: "userInput";
       readonly minutesAgo: number;
       readonly questions: ReadonlyArray<LabUserInputQuestion>;
+    }
+  | {
+      /** An answered question: a work-log row ("Input requested") with its answers. */
+      readonly kind: "answeredInput";
+      readonly minutesAgo: number;
+      readonly answers: ReadonlyArray<{ readonly question: string; readonly answer: string }>;
+    }
+  | {
+      /** A system notice ("Command … finished", "Context compacted") or a runtime warning. */
+      readonly kind: "notice";
+      readonly text: string;
+      readonly warning?: boolean;
     };
 
 export interface LabUserInputQuestion {
@@ -101,6 +125,14 @@ export interface LabThread {
   readonly minutesAgo: number;
   readonly entries: ReadonlyArray<LabEntry>;
 }
+
+/** Four queued follow-ups, oldest first: past three the queue shows two and "Show all 4 queued". */
+export const QUEUED_MESSAGES: readonly LabQueuedMessage[] = [
+  { id: "q1", text: "Also check the ingress thread's last deploy.", minutesAgo: 3 },
+  { id: "q2", text: "Then rebase #4812 onto main.", minutesAgo: 2 },
+  { id: "q3", text: "Ping me when CI is green.", minutesAgo: 1 },
+  { id: "q4", text: "And close the delivery-speed thread.", minutesAgo: 0 },
+];
 
 export const LAB_ENVIRONMENT_LABEL = "mini";
 
@@ -143,14 +175,66 @@ export const FEED_THREAD: LabThread = {
       text: "Map every stalled Orbit thread and its PRs. Delegate the checks, then give me one list of what needs me.",
     },
     {
+      kind: "user",
+      minutesAgo: 61,
+      text: "Start with the ones older than a day.",
+    },
+    {
       kind: "work",
-      label: "Worked for 13ms",
-      steps: ["Read the thread list", "Checked linked pull requests"],
+      label: "Worked for 3m 24s",
+      steps: [
+        {
+          title: "I'm reviewing the PR's notable regressions: host rows lose their state and the needs-input flag",
+          icon: "work-thinking",
+          thinking: true,
+          detail:
+            "I'm reviewing the PR's notable regressions: host rows lose their state and the needs-input flag.\n\nThe host row reads its state from the snapshot, so a missing field drops it. I'll check the projection before I blame the client.",
+        },
+        { title: "Link a pull request", duration: "1s", icon: "work-pull-request" },
+        {
+          title: "cd orbit && git fetch -q origin pull/4217/head:pr-4217 && git diff origin/main...pr-4217",
+          duration: "2s",
+          icon: "work-terminal",
+        },
+        {
+          title: "Read a Conn thread",
+          icon: "work-thread",
+          duration: "25s",
+          detail: JSON.stringify({
+            content: JSON.stringify({
+              earlierPosition: 1340,
+              hasMore: true,
+              items: [{ itemId: "turn-item:31", type: "assistant_message", text: "Checked three PRs." }],
+            }),
+            isError: false,
+          }),
+        },
+        {
+          title: "The single shell() call already has a 10-second timeout, which is plenty for the mini model",
+          icon: "work-thinking",
+          thinking: true,
+        },
+      ],
+    },
+    {
+      kind: "answeredInput",
+      minutesAgo: 17,
+      answers: [
+        { question: "Which threads count as stalled?", answer: "No activity for a day" },
+        { question: "Should I nudge their agents?", answer: "No, list them only" },
+      ],
+    },
+    { kind: "notice", text: "Command vp run check:changed finished" },
+    { kind: "notice", text: "Context compacted" },
+    {
+      kind: "notice",
+      warning: true,
+      text: "MCP server orbit failed to start: the Gateway refused the token. Tools from it are not available in this turn.",
     },
     {
       kind: "assistant",
       minutesAgo: 16,
-      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nI'm starting one more task to check the icons work.",
+      text: "The ingress thread sent a full report. Summary:\n\n1. **Three threads are stalled**: workers, ingress and one idle thread\n2. **Two threads are still working**, so I left them alone\n3. **Next steps**\n   - approve PR #4812\n   - settle the delivery-speed thread\n\nThe workers thread is [Plan a greeting in main.rs](t3-thread://v2/mini/greeting); its CI run is on the [checks page](https://example.com/checks/4812).\n\nI'm starting one more task to check the icons work.",
     },
     {
       kind: "user",
@@ -171,6 +255,7 @@ export const FEED_THREAD: LabThread = {
     {
       kind: "agentMessage",
       from: "dlf-leden backlog: one Orbit task per item",
+      model: "Opus 5.5 · high",
       minutesAgo: 15,
       text: "FYI: the dlf-leden backlog now has one Orbit task per item (19 tasks, all queued).",
     },
@@ -180,7 +265,7 @@ export const FEED_THREAD: LabThread = {
       status: "completed",
       elapsed: "48s",
       instanceId: "codex",
-      model: "GPT-6.2 Astra",
+      model: "Astra 6.2",
       effort: "high",
       summary:
         "Checked **three pull requests** against their linked threads.\n\n- Workers is waiting for review on #4812.\n- Ingress has passed its checks and needs an owner.\n- The delivery-speed branch is already merged.\n\nThe remaining threads are still working.",
@@ -224,7 +309,7 @@ export const APPROVAL_THREAD: LabThread = {
   project: "apps",
   branch: "main",
   instanceId: "codex",
-  model: "GPT-6.2 Astra",
+  model: "Astra 6.2",
   minutesAgo: 1,
   entries: [
     { kind: "user", minutesAgo: 1, text: "Run a clean build." },
@@ -401,6 +486,26 @@ export const QUESTION_SCENARIOS: Record<string, QuestionScenario> = {
   long: { thread: QUESTION_THREADS.long, step: 0, picked: {}, custom: {} },
   "cant-submit": { thread: QUESTION_THREADS.multi, step: 2, picked: {}, custom: {} },
 };
+
+/** A step in an expanded "Worked for" log: a title and, for tool calls, how long it ran. */
+export type WorkStep =
+  | string
+  | {
+      readonly title: string;
+      readonly duration?: string;
+      readonly detail?: string;
+      /** Desktop's 16 pt work-log glyph for the step kind (GPUI `tool_icon_path`). */
+      readonly icon?: WorkGlyphName;
+      /** A thought: its detail is muted prose at the thread text size, not a code card. */
+      readonly thinking?: boolean;
+    };
+
+/** A message queued behind the running turn (desktop's queued row). */
+export interface LabQueuedMessage {
+  readonly id: string;
+  readonly text: string;
+  readonly minutesAgo: number;
+}
 
 export interface ListThread {
   readonly key?: string;

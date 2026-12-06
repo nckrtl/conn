@@ -1,0 +1,20 @@
+// A long conversation for "Agent node delegation", so the queue pile can be seen over a full thread.
+export const NODE_CONVERSATION: { role: "user" | "assistant"; text: string }[] = [
+  { role: "user", text: "Which node did the child land on?" },
+  { role: "assistant", text: "It runs on mini. The environment link was already approved, so no connection card was needed. The child started from origin/main in its own worktree." },
+  { role: "user", text: "Good. Ask it to run hostname and report back here." },
+  { role: "assistant", text: "Sent. The child ran `hostname` and answered `mini.local`. It also listed the Rust toolchain: stable 1.92 with the wasm target installed." },
+  { role: "user", text: "Now have it build conn-app with the dev profile." },
+  { role: "assistant", text: "The build started on mini with CARGO_INCREMENTAL=0 and a private target folder. Free disk before the build was 212 GB, well above the floor." },
+  { role: "assistant", text: "The build finished in 6m 12s. Clippy reported two warnings in sidebar/thread_list.rs: an unused import and a needless borrow. Both are in code from #657." },
+  { role: "user", text: "Fix both warnings in the child and run the sidebar tests." },
+  { role: "assistant", text: "Fixed. The sidebar tests ran: 214 passed, 2 failed. The failures are snapshot tests for the Goal badge, which still expect the green target glyph." },
+  { role: "user", text: "Update the snapshots to the pink circle-dashed-dot glyph." },
+  { role: "assistant", text: "Updated. I regenerated the two snapshots and checked them by eye: the badge is the dashed circle in pink-400 at 10px, on the row's mark. All 216 sidebar tests pass now." },
+  { role: "user", text: "Does the turning animation repaint the whole sidebar?" },
+  { role: "assistant", text: "No. The child measured it: only the badge's 12px box repaints, at 30 frames a second while a row is working or pursuing a goal. GPU time stayed under 0.3 ms per frame on mini." },
+  { role: "user", text: "And with twenty working threads?" },
+  { role: "assistant", text: "Twenty turning badges cost about 1.1 ms per frame together. The child suggests one shared timer for all badges so they turn in step and wake the GPU once per frame." },
+  { role: "user", text: "Do that, then send me a short summary." },
+  { role: "assistant", text: "Done. One timer drives every turning badge now. Summary: the child built conn-app on mini, fixed two clippy warnings, updated two Goal snapshots and shared the badge timer. The branch is ready for review." },
+];

@@ -77,7 +77,7 @@
   margin: 0;
 }
 .m-feed .m-md > * + * {
-  margin-top: 10.4px;
+  margin-top: calc(var(--thread-text) * 0.85);
 }
 .m-feed .m-md :is(h1, h2, h3, h4, h5, h6) {
   font-weight: 600;
@@ -85,7 +85,7 @@
   color: var(--color-foreground);
 }
 .m-feed .m-md > * + :is(h1, h2, h3, h4, h5, h6) {
-  margin-top: 20px;
+  margin-top: calc(var(--thread-text) * 20 / 16);
 }
 .m-feed .m-md h1 {
   font-size: 20px;
@@ -102,12 +102,54 @@
 .m-feed .m-md h6 {
   color: var(--color-foreground-muted);
 }
+/* Desktop's chip (`inline_code.rs`): 0.85em code, 0.1em 0.35em padding of the code's own size, a
+   1px transparent border, a 4px radius, a 10% fill. */
 .m-feed .m-md-code {
   font: 0.85em var(--thread-mono);
   padding: 0.1em 0.35em;
+  border: 1px solid transparent;
   border-radius: 4px;
   background: var(--m-hl10);
   box-decoration-break: clone;
+}
+
+/* Feed lists: the bullet sits 6px in from the paragraph's left edge, and the item text starts
+   8px after the marker. The disc is 0.375em across (6 at 16) and centred on the first line's
+   x-height: baseline 1.18em below the line top, x-height 0.508em. */
+.m-feed .m-md :is(ul, ol) {
+  --list-marker: 0.375em;
+  padding: 0 0 0 6px;
+  list-style: none;
+  counter-reset: item;
+}
+.m-feed .m-md ol {
+  --list-marker: 0.8em;
+}
+.m-feed .m-md ol:has(> li:nth-child(10)) {
+  --list-marker: 1.5em;
+}
+.m-feed .m-md li {
+  position: relative;
+  padding-inline-start: calc(var(--list-marker) + 8px);
+  counter-increment: item;
+}
+.m-feed .m-md li::before {
+  position: absolute;
+  inset-inline-start: 0;
+}
+.m-feed .m-md ul > li::before {
+  content: "";
+  top: 0.74em;
+  width: 0.375em;
+  height: 0.375em;
+  border-radius: 50%;
+  background: currentColor;
+}
+.m-feed .m-md ol > li::before {
+  content: counter(item) ".";
+  top: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .m-md blockquote {
   border-left: 2px solid color-mix(in srgb, currentColor 35%, transparent);
@@ -144,4 +186,33 @@
 .m-feed-card-summary .m-md,
 .m-feed-card-summary .m-md strong {
   color: inherit;
+}
+
+/* Thread links: the project tile (0.95em) on the x-height, a thin space, the title at 500. */
+.m-md a.m-md-thread-link {
+  text-decoration: none;
+  font-weight: 500;
+  color: var(--color-foreground);
+}
+.m-md-thread-link .m-favicon-host {
+  width: 0.95em;
+  height: 0.95em;
+  vertical-align: -0.12em;
+  margin-inline-end: 0.25em;
+}
+/* Sized from the host (the text's em), so the tile's own smaller type doesn't shrink it. */
+.m-md-thread-link .m-favicon {
+  width: 100%;
+  height: 100%;
+  border-radius: 0.24em;
+  font-size: 0.46em;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+/* Links read as tappable: underlined, as on desktop; tint unchanged (native `inlineText`). */
+.m-md a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }

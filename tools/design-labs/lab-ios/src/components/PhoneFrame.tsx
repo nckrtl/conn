@@ -2,8 +2,8 @@ import type { ReactNode } from "react";
 import { nativeTheme, type PhoneTheme } from "../nativeTheme";
 import "./PhoneFrame.css";
 
-export const PHONE_WIDTH = 402;
-export const PHONE_HEIGHT = 874;
+export const PHONE_WIDTH = 440;
+export const PHONE_HEIGHT = 956;
 
 function StatusBar() {
   return (
@@ -43,7 +43,7 @@ function StatusBar() {
   );
 }
 
-/** A 402×874pt iPhone: rounded screen, status bar, home indicator. `theme` picks the token set. */
+/** A 440×956pt iPhone 16 Pro Max: rounded screen, status bar, home indicator. `theme` picks the token set. */
 export function PhoneFrame(props: {
   readonly theme: PhoneTheme;
   readonly scale: number;

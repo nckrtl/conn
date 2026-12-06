@@ -36,7 +36,7 @@ const step = (
 const implementer = (assignment: string, state: TaskAgent["state"] = "Working"): TaskAgent => ({
   role: "Implementer",
   provider: "codex",
-  model: "GPT-5.5 Codex",
+  model: "Codex 5.5",
   assignment,
   state,
 });

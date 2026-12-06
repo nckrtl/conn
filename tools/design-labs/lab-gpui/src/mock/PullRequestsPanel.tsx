@@ -1,3 +1,5 @@
+import { EmptyState } from "./EmptyState";
+import { useLabChoice } from "./labState";
 import { useState } from "react";
 import { ProjectFavicon } from "../../../lab-ios/src/components/ProjectFavicon";
 import { StatusDot } from "../../../lab-ios/src/components/StatusDot";
@@ -38,6 +40,38 @@ export function PullRequestsPanel({ onOpen }: { onOpen: (id: string) => void }) 
       .includes(search),
   );
   const rows = candidates.filter((pr) => matches(pr, filter));
+  const data = useLabChoice("Pull requests", "data", "List", [
+    "list",
+    "none",
+    "signed out",
+    "no CLI",
+    "no server",
+  ]);
+  // GPUI's texts: `pull_request/logic.rs` (unavailable reasons) and `pull_request/inbox.rs`.
+  if (data === "none")
+    return (
+      <EmptyState icon="pull-request" title="No pull requests">
+        Pull requests from this workspace's repositories show here.
+      </EmptyState>
+    );
+  if (data === "signed out")
+    return (
+      <EmptyState icon="lock" title="Not signed in">
+        Sign in to your source-control host to view pull requests.
+      </EmptyState>
+    );
+  if (data === "no CLI")
+    return (
+      <EmptyState icon="terminal" title="Source-control CLI missing">
+        The source-control CLI is not installed on this server.
+      </EmptyState>
+    );
+  if (data === "no server")
+    return (
+      <EmptyState icon="unplug" title="Pull requests unavailable">
+        Connect to a Conn server to browse pull requests.
+      </EmptyState>
+    );
 
   return (
     <section className="pr-list" aria-label="Pull requests">

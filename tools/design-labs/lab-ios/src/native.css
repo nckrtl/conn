@@ -1,4 +1,4 @@
-/* Geometry in iPhone points, from the SwiftUI phone chrome and its 402 x 874 capture. */
+/* Geometry in iPhone points, from the SwiftUI phone chrome and a 440 x 956 iPhone 16 Pro Max. */
 .m-phone {
   --ios-header-row-top: 61px;
   --ios-header-row-height: 44px;
@@ -52,8 +52,9 @@
   .m-row-title {
     line-height: 20px;
   }
-  .ios-sparkle {
-    color: #d97957;
+  .ios-row-provider {
+    display: inline-flex;
+    vertical-align: -1px;
   }
   .ios-filter {
     position: relative;
@@ -80,8 +81,11 @@
     padding: 10px 14px;
     font: inherit;
   }
+  /* Conn mobile's WorkspacePhoneBar: a bottom toolbar with 48 pt circles and a 48 pt switcher of
+     64 pt items (256 pt for four), all in UIKit's toolbar glass and centred on one line. */
   .m-wsbar {
-    bottom: 30px;
+    /* Measured on the native bottom toolbar (iPhone 16 Pro Max): centre line at y 904. */
+    bottom: 28px;
     padding: 0 24px;
     gap: 8px;
   }
@@ -91,14 +95,14 @@
     color: var(--color-primary);
   }
   .m-wsbar-tabs {
-    width: min(256px, calc(100% - 116px));
+    width: min(266px, calc(100% - 126px));
     height: 48px;
-    padding: 4px;
+    padding: 4px 5px;
     gap: 0;
   }
   .m-wsbar-tab {
-    width: auto;
-    flex: 1;
+    width: 64px;
+    flex: none;
     height: 40px;
     background: none;
     border: none;
@@ -162,7 +166,7 @@
     resize: none;
     margin: 0;
     padding: 10px 0 10px 12px;
-    font: 16px/24px var(--m-font);
+    font: 14px/21px var(--m-font);
     height: 44px;
     outline: 0;
   }
@@ -207,11 +211,6 @@
     overflow-y: auto;
     left: auto;
     right: 0;
-  }
-  .thread-menu {
-    top: 110px;
-    right: 16px;
-    left: auto;
   }
   .ios-empty {
     text-align: center;
@@ -667,4 +666,42 @@
     text-decoration-thickness: 1px;
     text-decoration-color: var(--color-foreground-muted);
   }
+}
+
+/* Native: every screen keeps one fixed system bar (fix/ios-header-transition). The list header
+   stays put while rows scroll under it with the progressive blur, like the thread header. Title
+   17/22 semibold, subtitle 12 muted. */
+.m-phone .m-list .m-tasks-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  height: 112px;
+  margin-top: -58px;
+  margin-bottom: 4px;
+}
+.m-phone .m-list .m-tasks-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 -16px;
+  z-index: -1;
+  background: linear-gradient(
+    to bottom,
+    var(--color-screen) 0%,
+    var(--color-screen) 70%,
+    color-mix(in srgb, var(--color-screen) 60%, transparent) 86%,
+    transparent 100%
+  );
+  backdrop-filter: blur(10px);
+  mask-image: linear-gradient(to bottom, black 75%, transparent 100%);
+}
+.m-phone .m-list .m-tasks-title {
+  inset: 56px 68px auto;
+}
+.m-phone .m-list .m-tasks-title-text {
+  font-size: 17px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.m-phone .m-list .m-tasks-filter {
+  top: 62px;
 }

@@ -18,6 +18,8 @@ import {
 } from "./databaseFixture";
 import { LabProjectContext } from "./LabProjectContext";
 import { Icon, Tool } from "./Icon";
+import { EmptyState, EmptyStateList } from "./EmptyState";
+import { useLabAction, useLabChoice } from "./labState";
 import "./DatabasePanel.css";
 
 type ProjectDatabaseState = {
@@ -25,8 +27,15 @@ type ProjectDatabaseState = {
   selected: string;
   drafts: Record<string, string>;
 };
-const initialState: ProjectDatabaseState = { saved: [], selected: envDatabase.id, drafts: {} };
-function loadProject(key: string): ProjectDatabaseState {
+type Scenario = { env: boolean; vault: boolean };
+const emptyState = (env: boolean): ProjectDatabaseState => ({
+  saved: [],
+  selected: env ? envDatabase.id : "",
+  drafts: {},
+});
+const storageKeyFor = (project: string, { env, vault }: Scenario) =>
+  "conn.lab.database.v2:" + (env ? "env" : "noenv") + (vault ? "+vault" : "") + ":" + project;
+function loadProject(key: string, env: boolean): ProjectDatabaseState {
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? "null") as ProjectDatabaseState | null;
     if (saved && Array.isArray(saved.saved) && typeof saved.selected === "string" && saved.drafts)
@@ -34,7 +43,7 @@ function loadProject(key: string): ProjectDatabaseState {
   } catch {
     /* A private browser session can still use temporary connections. */
   }
-  return initialState;
+  return emptyState(env);
 }
 const defaultQuery = browseTableSql(envDatabase.driver, "tasks");
 
@@ -48,6 +57,7 @@ function ConnectionEditor({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState(initial);
+  const driverMenu = useRef<HTMLDivElement>(null);
   function field(
     key: "name" | "host" | "database" | "username" | "password",
     label: string,
@@ -75,22 +85,43 @@ function ConnectionEditor({
         onSave({ ...draft, name: draft.name.trim() || connectionTarget(draft), password: "" });
       }}
     >
-      {field("name", "Name", connectionTarget(draft) || "My database")}
-      <fieldset>
-        <legend>Driver</legend>
-        <div className="lab-db-segments">
-          {(Object.keys(DRIVER_LABELS) as DatabaseDriver[]).map((driver) => (
-            <button
-              type="button"
-              key={driver}
-              aria-pressed={draft.driver === driver}
-              onClick={() => setDraft({ ...draft, driver, port: null })}
-            >
-              {DRIVER_LABELS[driver]}
-            </button>
-          ))}
-        </div>
-      </fieldset>
+      {field("name", "Name", draft.database.trim() ? connectionTarget(draft) : "My database")}
+      <label>
+        Driver
+        <button
+          type="button"
+          className="lab-db-select"
+          popoverTarget="lab-db-driver-menu"
+          aria-haspopup="listbox"
+        >
+          <span>{DRIVER_LABELS[draft.driver]}</span>
+          <Icon name="chevron-down" />
+        </button>
+      </label>
+      <div
+        popover="auto"
+        ref={driverMenu}
+        id="lab-db-driver-menu"
+        className="lab-db-menu lab-db-driver-menu"
+        role="listbox"
+        aria-label="Driver"
+      >
+        {(Object.keys(DRIVER_LABELS) as DatabaseDriver[]).map((driver) => (
+          <button
+            type="button"
+            key={driver}
+            role="option"
+            aria-selected={draft.driver === driver}
+            onClick={() => {
+              driverMenu.current?.hidePopover();
+              setDraft({ ...draft, driver, port: null });
+            }}
+          >
+            <span>{DRIVER_LABELS[driver]}</span>
+            {draft.driver === driver && <Icon name="check" />}
+          </button>
+        ))}
+      </div>
       {draft.driver === "sqlite" ? (
         field("database", "File on this Mac", "/Users/me/app/database/database.sqlite")
       ) : (
@@ -128,18 +159,24 @@ function ConnectionEditor({
   );
 }
 
-function ProjectDatabase({ project }: { project: string }) {
-  const storageKey = "conn.lab.database.v1:" + project;
-  const [state, setState] = useState(() => loadProject(storageKey));
+function ProjectDatabase({ project, scenario }: { project: string; scenario: Scenario }) {
+  const noEnv = !scenario.env;
+  const vaultList = scenario.vault ? [vaultDatabase] : [];
+  const storageKey = storageKeyFor(project, scenario);
+  const [state, setState] = useState(() => loadProject(storageKey, scenario.env));
   const [editing, setEditing] = useState<DatabaseConnection | null>(null);
   const [tables, setTables] = useState(() => tableNames(envDatabase));
   const menu = useRef<HTMLDivElement>(null);
   // The menu filters by name and target, and the arrows move a highlight.
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
-  const connection =
-    [envDatabase, ...state.saved, vaultDatabase].find((c) => c.id === state.selected) ??
-    envDatabase;
+  const envList = noEnv ? [] : [envDatabase];
+  // An empty selection means the user disconnected; a stale id falls back to the .env database.
+  const connection: DatabaseConnection | null = state.selected
+    ? ([...envList, ...state.saved, ...vaultList].find((c) => c.id === state.selected) ??
+      envList[0] ??
+      null)
+    : null;
   function update(next: ProjectDatabaseState) {
     try {
       localStorage.setItem(storageKey, JSON.stringify(next));
@@ -159,6 +196,7 @@ function ProjectDatabase({ project }: { project: string }) {
       copy
         ? {
             ...envDatabase,
+            ...(noEnv ? { host: "", port: null, database: "", username: "" } : {}),
             id:
               "manual-" +
               (state.saved.length
@@ -167,21 +205,21 @@ function ProjectDatabase({ project }: { project: string }) {
             name: "",
             source: "manual",
           }
-        : connection,
+        : connection!,
     );
   }
   const q = query.trim().toLowerCase();
   const matches = (item: DatabaseConnection) =>
     !q || (item.name + " " + connectionTarget(item)).toLowerCase().includes(q);
-  const shownConnections = [envDatabase, ...state.saved].filter(matches);
-  const shownVault = [vaultDatabase].filter(matches);
+  const shownConnections = [...envList, ...state.saved].filter(matches);
+  const shownVault = vaultList.filter(matches);
   const shown = [...shownConnections, ...shownVault];
   function connectionOption(item: DatabaseConnection) {
     return (
       <button
         key={item.id}
         type="button"
-        aria-pressed={connection.id === item.id}
+        aria-pressed={connection?.id === item.id}
         data-highlighted={shown[highlight]?.id === item.id || undefined}
         data-tip={item.name + " · " + connectionTarget(item)}
         onClick={() => select(item.id)}
@@ -189,7 +227,7 @@ function ProjectDatabase({ project }: { project: string }) {
         {item.source === "vault" && <img src={vaultIcon} alt="" />}
         <span>{item.name}</span>
         {item.source !== "vault" && <small>{connectionTarget(item)}</small>}
-        {connection.id === item.id && <Icon name="check" />}
+        {connection?.id === item.id && <Icon name="check" />}
       </button>
     );
   }
@@ -201,13 +239,15 @@ function ProjectDatabase({ project }: { project: string }) {
         popoverTarget="lab-db-connections"
         aria-label="Database connection"
       >
-        {connection.source === "vault" ? (
+        {connection?.source === "vault" ? (
           <img src={vaultIcon} alt="Vault" />
         ) : (
           <Icon name="database" />
         )}
-        <strong>{connection.name}</strong>
-        {connection.source !== "vault" && <span>{connectionTarget(connection)}</span>}
+        <strong>{connection?.name ?? "Choose a connection"}</strong>
+        {connection && connection.source !== "vault" && (
+          <span>{connectionTarget(connection)}</span>
+        )}
         <Icon name="chevron-down" />
       </button>
       <div
@@ -257,12 +297,12 @@ function ProjectDatabase({ project }: { project: string }) {
         </div>
         <div className="lab-db-menu-actions">
           <button onClick={() => edit(true)}>Add connection…</button>
-          {connection.source !== "vault" && (
+          {connection && connection.source !== "vault" && (
             <button onClick={() => edit(connection.source === "env")}>
               {connection.source === "env" ? "Copy to a new connection…" : "Edit connection…"}
             </button>
           )}
-          {connection.source === "manual" && (
+          {connection?.source === "manual" && (
             <button
               onClick={() => {
                 menu.current?.hidePopover();
@@ -272,7 +312,7 @@ function ProjectDatabase({ project }: { project: string }) {
                 update({
                   saved: state.saved.filter((c) => c.id !== connection.id),
                   drafts,
-                  selected: envDatabase.id,
+                  selected: envList[0]?.id ?? "",
                 });
               }}
             >
@@ -281,7 +321,11 @@ function ProjectDatabase({ project }: { project: string }) {
           )}
         </div>
       </div>
-      <Tool icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
+      {connection ? (
+        <Tool icon="refresh" label="Refresh" onClick={() => setTables(tableNames(connection))} />
+      ) : (
+        <Tool icon="add" label="Add connection" onClick={() => edit(true)} />
+      )}
     </>
   );
   return (
@@ -303,10 +347,21 @@ function ProjectDatabase({ project }: { project: string }) {
             }}
           />
         </>
+      ) : !connection ? (
+        <>
+          <header className="lab-db-toolbar">{connectionTools}</header>
+          <NoConnection
+            known={[...envList, ...state.saved]}
+            vault={vaultList}
+            onAdd={() => edit(true)}
+            onPick={select}
+          />
+        </>
       ) : (
         <DatabaseWorkspace
           key={connection.id}
           connectionTools={connectionTools}
+          onDisconnect={() => select("")}
           tableList={tables}
           connection={connection}
           sql={state.drafts[connection.id] ?? (connection.source === "env" ? defaultQuery : "")}
@@ -316,8 +371,47 @@ function ProjectDatabase({ project }: { project: string }) {
     </section>
   );
 }
+function NoConnection({
+  known,
+  vault,
+  onAdd,
+  onPick,
+}: {
+  known: readonly DatabaseConnection[];
+  vault: readonly DatabaseConnection[];
+  onAdd: () => void;
+  onPick: (id: string) => void;
+}) {
+  const row = (item: DatabaseConnection) => (
+    <button type="button" key={item.id} onClick={() => onPick(item.id)}>
+      {item.source === "vault" ? <img src={vaultIcon} alt="" /> : <Icon name="database" />}
+      <span>{item.name}</span>
+      <small>{item.source === "vault" ? item.database : connectionTarget(item)}</small>
+      <Icon name="chevron-right" />
+    </button>
+  );
+  // The empty state is only for a project with no database at all; otherwise list what can connect.
+  if (!known.length && !vault.length)
+    return (
+      <EmptyState
+        icon="database"
+        title="No database connected"
+        action={{ label: "Add connection", icon: "add", onClick: onAdd }}
+      >
+        This project's <code>.env</code> has no <code>DB_CONNECTION</code>. Connect a database to
+        browse its tables and run read-only queries.
+      </EmptyState>
+    );
+  return (
+    <div className="lab-db-pick">
+      {known.length > 0 && <EmptyStateList label="Connections">{known.map(row)}</EmptyStateList>}
+      {vault.length > 0 && <EmptyStateList label="Vault">{vault.map(row)}</EmptyStateList>}
+    </div>
+  );
+}
 function DatabaseWorkspace({
   connectionTools,
+  onDisconnect,
   tableList,
   connection,
   sql,
@@ -325,6 +419,7 @@ function DatabaseWorkspace({
 }: {
   connection: DatabaseConnection;
   connectionTools: ReactNode;
+  onDisconnect: () => void;
   tableList: readonly string[];
   sql: string;
   setSql: (sql: string) => void;
@@ -389,6 +484,7 @@ function DatabaseWorkspace({
           <Icon name="play" />
           Run
         </button>
+        <Tool icon="unplug" label="Disconnect" onClick={onDisconnect} />
       </header>
       <div
         className="lab-db-workspace"
@@ -524,5 +620,24 @@ function DatabaseWorkspace({
 }
 export function DatabasePanel() {
   const project = useContext(LabProjectContext);
-  return <ProjectDatabase key={project} project={project} />;
+  const env = useLabChoice("Database", "env", ".env database", ["on", "off"]) === "on";
+  const vault = useLabChoice("Database", "vault", "Vault", ["databases", "none"]) === "databases";
+  const [generation, setGeneration] = useState(0);
+  const scenario = { env, vault };
+  const key = storageKeyFor(project, scenario);
+  useLabAction(
+    "Database",
+    "reset",
+    "Forget saved connections",
+    () => {
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        /* Nothing was stored. */
+      }
+      setGeneration((g) => g + 1);
+    },
+    "Forget saved connections, the selection and query drafts for this state",
+  );
+  return <ProjectDatabase key={key + generation} project={project} scenario={scenario} />;
 }

@@ -19,7 +19,15 @@ export interface Thread {
   question?: boolean;
   /** Set on a subagent thread: the thread that started it. */
   parentId?: string;
+  /** The sidebar row status (GPUI `RowStatus`); `question` above wins. */
+  status?: RowStatus;
+  /** Its server is disconnected: the row shows only the red bolt. */
+  disconnected?: boolean;
 }
+
+/** GPUI `RowStatus` (`sidebar/thread_list.rs`). `done` (an unseen completion) draws no badge. */
+export type RowStatus = "working" | "goal" | "waiting" | "approval" | "failed" | "done";
+
 
 // Direct children only: the list never shows a subagent's own subagents.
 export interface Subagent {
@@ -228,6 +236,16 @@ const referenceSidebar = [
     "Open thread details and choose Zed from the editor menu.",
   ],
 ] as const;
+// One row per GPUI status. `node` pursues a goal, so it keeps Goal while its subagents work.
+const rowStatusById: Record<string, RowStatus> = {
+  "gpui-cache": "working",
+  storage: "goal",
+  node: "goal",
+  "annotator-remarks": "approval",
+  performance: "waiting",
+  "free-space": "failed",
+  "link-mini": "done",
+};
 const capturedThreads: Thread[] = referenceSidebar.map(
   ([id, title, project, branch, age, prompt, reply]) => ({
     id,
@@ -251,6 +269,8 @@ const capturedThreads: Thread[] = referenceSidebar.map(
     group: id === "agent-smoke" ? "General" : project,
     subagents: subagentsByThread[id],
     ...(id === "zed" ? { question: true } : {}),
+    ...(rowStatusById[id] ? { status: rowStatusById[id] } : {}),
+    ...(id === "cached-threads" ? { disconnected: true } : {}),
     ...(id === "server-cache" || id === "ios-cache" ? { pinned: true } : {}),
   }),
 );

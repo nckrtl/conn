@@ -1,6 +1,7 @@
 import "./StatusRing.css";
 import type { CSSProperties } from "react";
 import { BRANDS, ICONS, type IconName } from "../icons.generated";
+import { WORK_GLYPHS, type WorkGlyphName } from "./workGlyphs";
 
 /** A superheroicons 24px solid glyph (add its path to icons.generated.ts). */
 export function Icon(props: {
@@ -73,4 +74,33 @@ export function ProviderIcon(props: {
       ))}
     </svg>
   );
+}
+
+/** Desktop's 16 pt solid glyph (work-log steps, notices, the agent message mark), as native ships it. */
+export function WorkGlyph(props: { readonly name: WorkGlyphName; readonly size?: number }) {
+  const size = props.size ?? 16;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden
+      style={{ flex: "none", display: "block" }}
+      dangerouslySetInnerHTML={{ __html: WORK_GLYPHS[props.name] }}
+    />
+  );
+}
+
+/** Desktop's work-log icon for a step title (GPUI `infer_tool_icon_from_title`, native `WorkLogIcon`). */
+export function workGlyphForTitle(title: string): WorkGlyphName {
+  const lower = title.trim().toLowerCase();
+  const starts = (prefixes: readonly string[]) => prefixes.some((p) => lower.startsWith(p));
+  if (starts(["read ", "view ", "inspect "]) || lower === "read file") return "work-show";
+  if (starts(["edit ", "write ", "create ", "update ", "patch ", "delete "])) return "work-compose";
+  if (starts(["ran ", "run ", "exec ", "shell "])) return "work-terminal";
+  if (starts(["search ", "find ", "grep ", "glob ", "list "])) return "work-search";
+  if (starts(["web ", "fetch "])) return "work-globe";
+  if (starts(["subagent", "delegate"])) return "work-agent";
+  return "work-tool";
 }

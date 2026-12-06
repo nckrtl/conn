@@ -1,0 +1,104 @@
+.m-msg-menu-target {
+  min-width: 0;
+  -webkit-touch-callout: none;
+}
+.m-msg-menu-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+}
+/* iOS context menu: the screen blurs and dims behind the lifted message. */
+.m-msg-menu-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 0.18);
+  backdrop-filter: blur(14px);
+}
+.m-feed.m-msg-menu-preview {
+  position: absolute;
+  flex: none;
+  min-height: 0;
+  overflow: visible;
+  box-sizing: border-box;
+  border-radius: 20px;
+  pointer-events: none;
+}
+.m-feed.m-msg-menu-preview:not([data-bare]) {
+  padding-top: 0;
+}
+/* Agent text has no bubble: the preview gets the screen colour, inset 14 so its 20 pt corners
+   clear the glyphs. */
+.m-msg-menu-preview[data-bare] {
+  background: var(--color-screen);
+}
+.m-msg-menu-preview .m-msg-menu-target {
+  display: contents;
+}
+.m-msg-menu {
+  position: absolute;
+  width: 250px;
+  padding: 0 0 6px;
+  border-radius: 22px;
+  background: var(--color-glass-surface);
+  backdrop-filter: blur(30px) saturate(1.5);
+  box-shadow:
+    inset 0 0 0 0.5px var(--color-border),
+    0 12px 40px rgb(0 0 0 / 0.25);
+  color: var(--color-foreground);
+  overflow: hidden;
+}
+.m-msg-menu-header {
+  padding: 10px 18px 4px;
+  color: var(--color-foreground-muted);
+  font: 13px/16px var(--m-font);
+}
+.m-msg-menu-section + .m-msg-menu-section {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 8px solid color-mix(in srgb, var(--color-foreground) 6%, transparent);
+}
+.m-msg-menu-section button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 17px/22px var(--m-font);
+  text-align: start;
+}
+.m-msg-menu-section button:active {
+  background: color-mix(in srgb, var(--color-foreground) 8%, transparent);
+}
+.m-msg-menu-section button[data-destructive] {
+  color: var(--color-danger-foreground);
+}
+.m-msg-menu-section button:disabled {
+  opacity: 0.4;
+}
+
+.m-select-sheet {
+  inset: 50% 0 0;
+  z-index: 26;
+}
+.m-select-sheet header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  justify-items: center;
+}
+.m-select-sheet header > :last-child {
+  justify-self: end;
+}
+.m-select-sheet-text {
+  padding: 12px 0 24px;
+  font: 16px/1.4 var(--m-font);
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.m-phone .m-select-sheet {
+  inset: 50% 0 0;
+}

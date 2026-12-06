@@ -47,7 +47,7 @@ export function ThreadListScreen({
     },
   ];
   return (
-    <div className="m-list">
+    <div className="m-list m-thread-list">
       <div className="m-tasks-scroll m-scroll">
         <ListHeader
           title="Threads"
@@ -100,7 +100,10 @@ export function ThreadListScreen({
                     <SubagentBadge state={t.state} label={badgeLabel[t.state]} />
                   )
                 }
-              />
+              >
+                <span className="ios-row-provider"><ProviderIcon provider={t.provider} size={12} /></span> · {t.project}
+                {t.branch ? " · " + t.branch : ""} · {t.time}
+              </ProjectListRow>
               {active.map((a) => (
                 <button className="m-subagent" key={a.key} onClick={() => openSubagent(t, a)}>
                   <span className="m-subagent-mark">

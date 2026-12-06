@@ -1,17 +1,34 @@
-import { copyFeedText } from "./copyFeedText";
 import { FileChangesCard, type FileReviewSelection } from "./FileChangesCard";
-import { Icon } from "./Icon";
 import { GalleryCard } from "./GalleryCard";
 import { MarkdownText } from "./Markdown";
 import {
   AgentMessageCard,
   AgentPromptRow,
   OrbitTaskCard,
+  QuestionRow,
   SubagentCard,
+  ThreadNotice,
   UserBubble,
   WorkingDivider,
 } from "./FeedCards";
+import { labClockTime, MessageMenu } from "./MessageMenu";
 import type { LabEntry, LabThread } from "../data/fixtures";
+
+/** An agent message: no time under it; a long press opens its menu (native MessageReveal). */
+function AssistantText(props: {
+  readonly entry: Extract<LabEntry, { kind: "assistant" }>;
+  readonly onReview?: ((selection: FileReviewSelection) => void) | undefined;
+}) {
+  const { entry } = props;
+  return (
+    <div className="m-feed-text">
+      <MessageMenu text={entry.text} minutesAgo={entry.minutesAgo}>
+        <MarkdownText markdown={entry.text} />
+      </MessageMenu>
+      {entry.fileChanges && <FileChangesCard files={entry.fileChanges} onReview={props.onReview} />}
+    </div>
+  );
+}
 
 function FeedEntry(props: {
   readonly entry: LabEntry;
@@ -26,30 +43,18 @@ function FeedEntry(props: {
     case "work":
       return <WorkingDivider label={entry.label} steps={entry.steps} />;
     case "user":
-      return <UserBubble entry={entry} time="4:48 PM" />;
-    case "assistant":
       return (
-        <div className="m-feed-text">
-          <MarkdownText markdown={entry.text} />
-          {entry.fileChanges && (
-            <FileChangesCard files={entry.fileChanges} onReview={props.onReview} />
-          )}
-          <div className="ios-message-meta">
-            <button
-              aria-label="Copy message"
-              onClick={() => {
-                void copyFeedText(entry.text);
-              }}
-            >
-              <Icon name="copy" size={13} />
-            </button>
-            <span>1:45 PM</span>
-          </div>
-        </div>
+        <MessageMenu text={entry.text} minutesAgo={entry.minutesAgo} trailing>
+          <UserBubble entry={entry} time={labClockTime(entry.minutesAgo)} />
+        </MessageMenu>
       );
+    case "assistant":
+      return <AssistantText entry={entry} onReview={props.onReview} />;
     case "agentMessage":
       return props.agentMessageCards ? (
-        <AgentMessageCard entry={entry} />
+        <MessageMenu text={entry.text} minutesAgo={entry.minutesAgo}>
+          <AgentMessageCard entry={entry} />
+        </MessageMenu>
       ) : (
         <AgentPromptRow text={entry.text} />
       );
@@ -57,6 +62,10 @@ function FeedEntry(props: {
       return <OrbitTaskCard task={entry.task} onOpen={() => props.onOpenTask(entry.task.id)} />;
     case "subagent":
       return <SubagentCard entry={entry} />;
+    case "answeredInput":
+      return <QuestionRow answers={entry.answers} time={labClockTime(entry.minutesAgo)} />;
+    case "notice":
+      return <ThreadNotice text={entry.text} warning={entry.warning} />;
     case "delegatedNotice":
     case "userInput":
       return null;
@@ -76,7 +85,7 @@ export function ThreadFeedEntries(props: {
       return null;
     return (
       // oxlint-disable-next-line react/no-array-index-key -- static fixture list
-      <div className="m-feed-item" key={index}>
+      <div className="m-feed-item" data-kind={entry.kind} key={index}>
         <FeedEntry
           onOpenTask={props.onOpenTask}
           entry={entry}

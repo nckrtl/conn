@@ -4,7 +4,7 @@ import demoVideo from "../data/thread-demo.mp4?url";
 import handoffImage from "../../../lab-gpui/image-preview/handoff.webp";
 import type { IconName } from "../icons.generated";
 import { CodeBlock } from "./CodeBlock";
-import { Icon } from "./Icon";
+import { Icon, WorkGlyph } from "./Icon";
 import { MarkdownText } from "./Markdown";
 import { copyFeedText } from "./copyFeedText";
 import "./GalleryCard.css";
@@ -142,16 +142,22 @@ function PlanExample() {
 }
 
 function SecretRequestExample() {
-  const [result, setResult] = useState<string | null>(null);
+  const [result, setResult] = useState<"Saved" | "Declined" | null>(null);
   const [answer, setAnswer] = useState("");
 
   return (
     <ExampleCard
       label="Secret request"
-      icon="pin"
+      // Solid glyphs only (desktop's 16 pt set): a lock, not the outline key.
+      icon={<WorkGlyph name="work-lock" size={14} />}
       title="Review service token"
       action={
-        !result && (
+        result ? (
+          // The header's trailing inset is sized for icon buttons; text takes the leading 11.
+          <span className="m-gallery-status" role="status">
+            {result}
+          </span>
+        ) : (
           <>
             <button
               type="button"
@@ -165,7 +171,7 @@ function SecretRequestExample() {
               type="button"
               className="m-gallery-header-link m-gallery-header-save"
               disabled={!answer.trim()}
-              onClick={() => setResult("Demo token saved")}
+              onClick={() => setResult("Saved")}
             >
               Save
             </button>
@@ -174,15 +180,11 @@ function SecretRequestExample() {
       }
     >
       <p>Enter sample-token to preview how a secret request is answered.</p>
-      {result ? (
-        <p className="m-gallery-result" role="status">
-          <Icon name="check" size={14} />
-          {result}
-        </p>
-      ) : (
+      {!result && (
         <input
           type="password"
           aria-label="Demo token"
+          placeholder="Enter secret…"
           autoComplete="off"
           value={answer}
           onChange={(event) => setAnswer(event.target.value)}

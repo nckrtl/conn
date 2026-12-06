@@ -1,0 +1,1 @@
+Pierre Icons for Zed (https://github.com/pierrecomputer/vscode-icons, zed/; MIT, see LICENSE.md), 'Complete' theme, dark and light. Pierre has no PHP or Blade icon: php-conn*.svg and blade-conn*.svg are Nick's own elephant and Laravel SVGs (2026-11-25), centred in a 16px box. Copied for the design lab.

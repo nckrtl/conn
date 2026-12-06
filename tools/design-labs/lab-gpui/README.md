@@ -12,7 +12,7 @@ thread to update the link, or pass its fixture ID in `?thread=`.
 
 ## Panel references
 
-- [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). Command-click a PHP symbol or Laravel view, or focus it and press Enter. Select lines in the gutter with Shift, then choose Add selection. The source link in chat reveals the Blade template.
+- [Files walkthrough](http://127.0.0.1:5800/?thread=files-walkthrough&panel=files&file=app/Http/Controllers/OrderController.php&start=16&end=20). Command-click a PHP symbol or Laravel view, or focus it and press Enter. Select text in the editor, then choose Add selection. Right-click a tree row for its menu. The source link in chat reveals the Blade template.
 - [Pull requests](http://127.0.0.1:5800/?panel=pull-requests) and [PR #1931 changed files](http://127.0.0.1:5800/?panel=pull-requests&item=nckrtl%2Fconn%231931&section=code).
 - [Thread details](http://127.0.0.1:5800/?thread=stalled-threads&details=1) and [task #476 subtasks](http://127.0.0.1:5800/?thread=stalled-threads&panel=tasks&item=476&section=subtasks).
 

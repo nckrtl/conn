@@ -53,10 +53,10 @@ textarea:focus-visible {
   --pop: var(--native-surfaceOverlay);
   --accent: var(--ink);
   --rail: 54px;
-  --side-col: clamp(153px, min(var(--sidebar-width), calc(100vw - 694px)), 420px);
+  --side-col: clamp(153px, min(var(--sidebar-width), calc(var(--lab-vw, 100vw) - 694px)), 420px);
   --dock: clamp(
     360px,
-    min(var(--panel-width), 70vw, calc(100vw - var(--rail) - var(--side-col) - 360px)),
+    min(var(--panel-width), 70vw, calc(var(--lab-vw, 100vw) - var(--rail) - var(--side-col) - 360px)),
     1000px
   );
   position: relative;
@@ -515,6 +515,35 @@ dt {
 .staged-images .attachment-cell > img {
   border-radius: 7px;
 }
+/* Upload state on a staged image (the core's UploadStatus). */
+.upload-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--ink);
+}
+.upload-overlay circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+.upload-track {
+  opacity: 0.25;
+}
+.upload-failed {
+  cursor: pointer;
+  color: var(--native-errorForeground, #f87171);
+}
+.upload-failed .icon {
+  width: 16px;
+  height: 16px;
+}
+.staged-images .attachment-cell[data-upload="failed"] {
+  border-color: var(--native-errorForeground, #f87171);
+}
 .attachment-cell button {
   position: absolute;
   top: 4px;
@@ -570,7 +599,6 @@ dt {
   margin-left: 6px;
 }
 .composer-wrap {
-  --composer-radius: 16px;
   width: calc(100% - 96px);
   max-width: 736px;
   margin: auto auto 0;
@@ -2043,7 +2071,7 @@ dt {
 .status-badge[data-status="question"] .icon {
   color: #dd9d49;
 }
-/* Working: the still `circle-dot` glyph in blue. */
+/* Working: the still `circle-dashed-dot` glyph in blue. */
 .status-badge[data-status="working"] .icon {
   color: #55a8ee;
 }
@@ -2283,3 +2311,255 @@ dt {
 .messages[hidden] {
   display: none;
 }
+.board-lane-empty {
+  margin: 0;
+  padding: 10px 4px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.board-loading {
+  margin: 0;
+  padding: max(32px, 8vh) 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+/* Row status colours (GPUI `status_badge`): Goal is the success token, Failed the destructive one. */
+/* Fixed meanings (Nick, 2026-12-06): blue is Working, green is done, pink is Goal. */
+.status-badge[data-status="goal"] .icon {
+  color: var(--status-goal);
+}
+.status-badge[data-status="approval"] .icon {
+  color: var(--muted);
+}
+.status-badge[data-status="failed"] .icon,
+.status-badge[data-status="disconnected"] .icon {
+  color: var(--native-error);
+}
+
+/* The `/goal` strip above the composer (GPUI `chat/goal_banner.rs`). The status colours are
+   conn-theme's non-themed `info` (Tailwind blue-500) and `success` (emerald-500). */
+.desktop {
+  /* The composer's corner; the goal strip above it shares it. */
+  --composer-radius: 16px;
+  --status-info: oklch(0.623 0.214 259.815);
+  --status-success: oklch(0.696 0.17 162.48);
+  /* Goal: Tailwind pink-400 (Nick, 2026-12-06). No conn-theme token yet. */
+  --status-goal: oklch(0.718 0.202 349.761);
+  /* `shell_control`: the sidebar, 9% toward the foreground in dark; the sidebar itself in light. */
+  --goal-strip-fill: color-mix(in oklab, var(--native-sidebar) 91%, var(--ink));
+}
+.desktop[data-theme="light"] {
+  --goal-strip-fill: var(--native-sidebar);
+}
+.goal-strip [data-tone="info"] { --tone: var(--status-info); }
+.goal-strip [data-tone="goal"] { --tone: var(--status-goal); }
+.goal-strip [data-tone="success"] { --tone: var(--status-success); }
+.goal-strip [data-tone="muted"] { --tone: var(--muted); }
+.goal-strip [data-tone="destructive"] { --tone: var(--native-error); }
+.goal-strip [data-tone="warning"] { --tone: var(--native-warning); }
+.goal-strip-icon {
+  display: flex;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 5px;
+  color: var(--tone);
+}
+.goal-strip-icon .icon,
+.goal-strip-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.goal-strip-body {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+}
+.goal-strip-headline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.goal-strip-headline strong {
+  flex: none;
+  font-weight: 500;
+}
+.goal-strip-chip {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+.goal-strip-objective {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-strip[data-settled] :is(strong, .goal-strip-objective) {
+  color: var(--muted);
+}
+.goal-strip-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.goal-strip-last {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.goal-strip-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+}
+.goal-strip-actions button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.goal-strip-actions button[aria-label] {
+  padding: 0 5px;
+}
+.goal-strip-actions button:hover {
+  background: var(--hover);
+}
+.goal-strip-actions .icon,
+.goal-strip-actions svg {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+
+/* Working turns slowly (Nick, 2026-12-06): one turn every 8s; still under reduced motion. */
+@keyframes working-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* Goal is the same turning glyph in pink; the strip turns it while a run checks the goal. */
+:is(.status-badge[data-status="working"], .status-badge[data-status="goal"], .goal-strip[data-state="checking"] .goal-strip-icon) .icon svg {
+  animation: working-turn 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.status-badge, .goal-strip-icon) .icon svg {
+    animation: none;
+  }
+}
+/* Editing the goal in place (Nick, 2026-12-06): the objective becomes a field. */
+.goal-strip-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  margin: -2px 0;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  outline: 0;
+  background: var(--composer-fill, var(--raised));
+  color: var(--ink);
+  font: inherit;
+}
+.goal-strip-input:focus {
+  border-color: color-mix(in srgb, var(--status-goal) 60%, transparent);
+}
+.goal-strip-actions .icon,
+.goal-strip-actions svg {
+  width: 14px;
+  height: 14px;
+}
+.goal-strip-actions button[aria-label] {
+  width: 26px;
+  justify-content: center;
+  padding: 0;
+}
+/* The goal's own state on its row (Nick, 2026-12-06): pink while it is set, green when met,
+   red when blocked or its run failed. Only a checking goal turns. */
+.status-badge:is([data-status="goal-idle"], [data-status="goal-paused"], [data-status="goal-limit"]) .icon {
+  color: var(--status-goal);
+}
+.status-badge[data-status="goal-met"] .icon {
+  color: var(--status-success);
+}
+.status-badge:is([data-status="goal-blocked"], [data-status="goal-error"]) .icon {
+  color: var(--native-error);
+}
+
+/* Lab design (Nick, 2026-12-06): the goal is a tray tucked under the composer's bottom edge, the
+   queue tray turned upside down: inset 20px, its top 16px behind the composer. */
+.composer-wrap > .goal-strip {
+  margin: -16px 20px 0;
+  padding: 15px 0 0;
+  border: 1px solid var(--line);
+  border-top: 0;
+  border-radius: 0 0 16px 16px;
+}
+.goal-strip .queue-rows {
+  max-height: none;
+}
+.goal-strip .queue-band:last-child > .queue-row {
+  border-radius: 0 0 15px 15px;
+}
+.goal-strip .queue-band:first-child > .queue-row {
+  border-radius: 0;
+}
+.goal-strip .queue-band:only-child > .queue-row {
+  border-radius: 0 0 15px 15px;
+}
+.goal-row {
+  height: 34px;
+  gap: 6px;
+}
+.goal-row .goal-strip-icon {
+  margin: 0 2px 0 0;
+}
+.goal-strip-title {
+  flex: none;
+  position: relative;
+  top: -1.5px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--ink);
+}
+.goal-row .goal-strip-chip,
+.goal-row .goal-strip-meta {
+  position: relative;
+  top: -1.5px;
+}
+.goal-strip[data-settled] :is(.goal-strip-title, .goal-strip-objective) {
+  color: var(--muted);
+}
+.goal-hint {
+  height: 26px;
+  padding-left: 34px;
+}
+.goal-hint .queue-text {
+  font-size: 12px;
+  color: var(--native-mutedForeground);
+}
+.goal-row .goal-strip-input {
+  margin: 0;
+}
+

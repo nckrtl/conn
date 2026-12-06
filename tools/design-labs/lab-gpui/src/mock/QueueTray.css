@@ -275,3 +275,26 @@
 .queue-row[data-drop] {
   box-shadow: inset 0 2px 0 var(--native-messageAction);
 }
+/* The first in line stays right above the composer (Nick, 2026-12-06): later rows stack upward,
+   so nothing jumps when the pile opens. Each row's divider sits below it, between it and the row
+   nearer the composer. */
+.queue-rows {
+  display: flex;
+  flex-direction: column-reverse;
+}
+.queue-band {
+  flex-direction: column-reverse;
+}
+.queue-band:first-child > .queue-row {
+  border-radius: 0;
+}
+.queue-band:last-child > .queue-row {
+  border-radius: 15px 15px 0 0;
+}
+/* A hovered button sits a step above the hovered row: about 14% foreground in dark. */
+.desktop {
+  --queue-button-hover: color-mix(in srgb, var(--composer-fill) 86%, var(--ink));
+}
+.desktop[data-theme="light"] {
+  --queue-button-hover: color-mix(in srgb, var(--composer-fill) 88%, var(--ink));
+}

@@ -31,6 +31,9 @@ mod steer_fallback;
 #[path = "engine_tests/membership.rs"]
 mod membership;
 
+#[path = "engine_tests/request_order.rs"]
+mod request_order;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

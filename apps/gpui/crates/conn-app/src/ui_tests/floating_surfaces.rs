@@ -13,8 +13,7 @@ use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement,
     ParentElement as _, Point, Render, StatefulInteractiveElement as _, Styled as _,
-    TestAppContext, TestSupportExt as _, Window, WindowBounds, WindowOptions, deferred, div, hsla,
-    px, size,
+    TestAppContext, TestSupportExt as _, Window, WindowBounds, WindowOptions, div, hsla, px, size,
 };
 
 use crate::panels::chrome::FloatingSurfaceExt as _;
@@ -82,7 +81,7 @@ impl Render for Harness {
                     .absolute()
                     .top(px(40.0))
                     .left(px(40.0))
-                    .child(deferred(card).with_priority(1))
+                    .child(conn_ui::overlay::deferred(card).with_priority(1))
                     .into_any_element()
             }
             Popup::AddPanelMenu => {

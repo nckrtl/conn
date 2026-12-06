@@ -4,6 +4,8 @@ pub(crate) use conn_ui::a11y;
 mod app;
 #[cfg(feature = "automation")]
 mod automation;
+#[cfg(all(target_os = "macos", feature = "badge-bench"))]
+mod badge_bench;
 mod colour_space;
 pub(crate) use conn_client::commands;
 mod drafts;
@@ -16,10 +18,12 @@ pub(crate) use conn_ui::icons;
 mod live;
 mod menus;
 mod orbit_sync;
+#[cfg(test)]
+mod overlay_guard_tests;
 mod palette;
 mod panic_log;
 mod preview_host;
-#[cfg(test)]
+#[cfg(any(test, feature = "badge-bench"))]
 mod render_stats;
 mod runtime_warmup;
 mod screen_anchor;
@@ -31,6 +35,7 @@ mod superhero;
 pub(crate) use conn_panel_terminal::settings as terminal_settings;
 mod theme;
 mod theme_boot;
+mod turning;
 #[cfg(test)]
 mod ui_tests;
 mod vibrancy;
@@ -223,6 +228,11 @@ fn main() {
     }
 
     let mut application = gpui_kit::application().with_assets(superhero::AppAssets);
+    // The turning-glyph bench runs as an accessory app: no Dock icon, never activated.
+    #[cfg(all(target_os = "macos", feature = "badge-bench"))]
+    if badge_bench::requested().is_some() {
+        application = application.with_windowing(gpui_kit::WindowingRequest::Headless);
+    }
     application.on_open_urls(move |urls| {
         for url in urls {
             let _ = url_tx.send(url);
@@ -254,6 +264,12 @@ fn main() {
         );
         theme::apply_kit_theme(&tokens, cx);
         vibrancy::sync_appearance(tokens.appearance);
+        #[cfg(all(target_os = "macos", feature = "badge-bench"))]
+        if let Some(turning) = badge_bench::requested() {
+            app::register_keybindings(cx);
+            badge_bench::run(turning, theme.id, tokens, cx);
+            return;
+        }
         let server = live::startup_server();
         app::register_keybindings(cx);
         terminal_settings::init(cx);

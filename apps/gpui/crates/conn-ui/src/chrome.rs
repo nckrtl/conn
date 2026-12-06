@@ -15,8 +15,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, BoxShadow, ClickEvent, Context, Div, ElementId, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, Role,
-    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Window, deferred, div,
-    img, point, px,
+    SharedString, SharedUri, Stateful, StatefulInteractiveElement, Styled, Window, div, img, point,
+    px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -95,7 +95,8 @@ impl Render for ConnTooltip {
         };
 
         // Offset from the pointer so the popup sits clear of the cursor, matching gpui-kit.
-        div().m(px(12.0)).child(popup.child(self.text.clone()))
+        // An overlay: Core Animation content under it hides while it shows.
+        crate::overlay::cover(div().m(px(12.0)).child(popup.child(self.text.clone())))
     }
 }
 
@@ -710,7 +711,7 @@ pub fn dropdown_menu(
             }
         }
     }
-    deferred(
+    crate::overlay::deferred(
         div()
             .absolute()
             .top(px(top_px + 6.0))

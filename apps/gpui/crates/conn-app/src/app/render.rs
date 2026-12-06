@@ -252,7 +252,7 @@ impl ConnApp {
                 self.geometry.shell_inset_px
             };
             column = column.child(
-                gpui_kit::deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .top(px(
@@ -582,7 +582,7 @@ impl ConnApp {
         let hover_environment_label = self.hover_environment_label(hover_open_for);
         let hover_server_config = self.active_server_config();
         let machine_icons = self.linked.machine_icons();
-        let turning = self.regions.badges.read(cx).badges().clone();
+        let turning = self.regions.sidebar_badges.clone();
         div()
             .flex()
             .flex_row()
@@ -682,7 +682,7 @@ impl Render for ConnApp {
         self.sync_details_schedules(cx);
         self.refresh_workspace_images();
         RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "badge-bench"))]
         crate::render_stats::rendered(|c| &mut c.root);
         // Another thread on screen drops the viewer, as web drops its preview.
         if self.image_viewer.as_ref().is_some_and(|viewer| {
@@ -846,8 +846,6 @@ impl Render for ConnApp {
             let width = crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
-                // Over the cached rows, under everything drawn after them.
-                .child(self.regions.badges.clone())
                 .child(self.render_seam(false, viewport_w, cx));
         }
 
@@ -959,41 +957,56 @@ impl Render for ConnApp {
             );
         }
 
+        // The root's overlays, drawn over everything else. Every one goes in this list: the
+        // turning glyphs' Core Animation layers sit above every GPUI pixel, so they hide while
+        // one is open (`overlay_guard_tests.rs` keeps it so).
+        let mut overlays: Vec<gpui_kit::AnyElement> = Vec::new();
         if let Some(anchor) = &self.thread_menu
             && let Some(items) = self.thread_menu_items(anchor)
         {
             let anchor = anchor.clone();
-            root = root.child(render_thread_action_menu(
-                &items,
-                &anchor,
-                viewport,
-                &self.thread_menu_focus,
-                &self.tokens,
-                cx,
-            ));
+            overlays.push(
+                render_thread_action_menu(
+                    &items,
+                    &anchor,
+                    viewport,
+                    &self.thread_menu_focus,
+                    &self.tokens,
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
-
         if let Some(anchor) = &self.rail_menu {
             let anchor = anchor.clone();
-            root = root.child(crate::sidebar::rail::render_rail_menu(
-                &anchor,
-                &self.tokens,
-                cx,
-            ));
+            overlays.push(
+                crate::sidebar::rail::render_rail_menu(&anchor, &self.tokens, cx)
+                    .into_any_element(),
+            );
         }
-
         if let Some(viewer) = &self.image_viewer {
-            root = root.child(crate::chat::image_viewer::render_overlay(viewer));
+            overlays.push(crate::chat::image_viewer::render_overlay(viewer).into_any_element());
         }
         if let Some(modal) = &self.settings_modal {
-            root = root.child(crate::settings::render_overlay(modal));
+            overlays.push(crate::settings::render_overlay(modal).into_any_element());
         }
         if let Some(editor) = &self.workspace_editor {
-            root = root.child(editor.clone());
+            overlays.push(editor.clone().into_any_element());
         }
         if let Some(palette) = &self.command_palette {
-            root = root.child(crate::palette::render_overlay(palette));
+            overlays.push(crate::palette::render_overlay(palette).into_any_element());
         }
+
+        // The turning glyphs, after every region and under the overlays. A closed sidebar paints
+        // no badges: its slots are cleared so the host takes their layers away.
+        if !self.layout.sidebar_open {
+            self.regions.sidebar_badges.begin();
+        }
+        let turning = &self.regions.turning;
+        turning.read(cx).set_covered(!overlays.is_empty());
+        root = root.child(turning.clone());
+        // OVERLAYS: nothing is added to `root` below this line but `overlays`.
+        root = root.children(overlays);
 
         root
     }

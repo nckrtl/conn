@@ -8,8 +8,7 @@ use conn_theme::Tokens;
 use conn_web::{ContextMenuReply, ContextMenuRequest, MenuEntry};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels,
-    Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred,
-    div, px,
+    Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -227,7 +226,7 @@ pub(super) fn render_context_menu<T: 'static>(
         }
     }
 
-    deferred(
+    conn_ui::overlay::deferred(
         anchored()
             .position(origin)
             .snap_to_window_with_margin(px(8.0))

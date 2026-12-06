@@ -27,7 +27,7 @@ use gpui_kit::{
     ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage, Role,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    TestSupportExt as _, Window, anchored, deferred, div, img, point, px,
+    TestSupportExt as _, Window, anchored, div, img, point, px,
 };
 
 use super::attachment_thumb::load_viewer_image;
@@ -1028,7 +1028,7 @@ impl Render for ImageViewer {
         }
 
         let root = root.focus_trap("image-viewer-focus", &self.focus);
-        deferred(anchored().position(point(px(0.0), px(0.0))).child(root))
+        conn_ui::overlay::deferred(anchored().position(point(px(0.0), px(0.0))).child(root))
             .with_priority(crate::panels::chrome::MODAL_LAYER_PRIORITY)
     }
 }

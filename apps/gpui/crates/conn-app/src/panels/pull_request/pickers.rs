@@ -19,8 +19,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, point,
-    px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
 use super::super::chrome::{
@@ -223,7 +222,8 @@ pub(super) fn render_reviewer_picker(
             .child(list);
 
         anchor = anchor.child(
-            deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup)).with_priority(4),
+            conn_ui::overlay::deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup))
+                .with_priority(4),
         );
     }
 
@@ -413,7 +413,8 @@ pub(super) fn render_label_picker(
             .child(list);
 
         anchor = anchor.child(
-            deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup)).with_priority(4),
+            conn_ui::overlay::deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup))
+                .with_priority(4),
         );
     }
 
@@ -522,7 +523,8 @@ pub(super) fn render_base_branch_freshness(
         }
 
         anchor = anchor.child(
-            deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup)).with_priority(4),
+            conn_ui::overlay::deferred(div().absolute().top(px(28.0)).left(px(0.0)).child(popup))
+                .with_priority(4),
         );
     }
 
@@ -710,8 +712,10 @@ pub(super) fn render_reaction_bar(
             }
 
             picker_anchor = picker_anchor.child(
-                deferred(div().absolute().bottom(px(30.0)).left(px(0.0)).child(row))
-                    .with_priority(4),
+                conn_ui::overlay::deferred(
+                    div().absolute().bottom(px(30.0)).left(px(0.0)).child(row),
+                )
+                .with_priority(4),
             );
         }
 

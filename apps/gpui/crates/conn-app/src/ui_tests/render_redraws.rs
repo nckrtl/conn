@@ -450,98 +450,234 @@ fn deactivate(ctx: &mut HeadlessAppContext) {
     activate(ctx, other.0);
 }
 
-/// The turning badge of `label`, as the screen shows it.
-fn badge_pixels(
-    ctx: &mut HeadlessAppContext,
-    window: AnyWindowHandle,
-    label: &str,
-) -> Vec<image::Rgba<u8>> {
-    let (scale, bounds) = ctx
-        .update_window(window, |_, window, _| {
-            (
-                window.scale_factor(),
-                badge_glyph(window, label, "superhero/circle-dashed-dot.svg"),
-            )
-        })
-        .expect("the window is open");
-    let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
-    let (x0, y0) = (
-        (f32::from(bounds.origin.x) * scale) as u32,
-        (f32::from(bounds.origin.y) * scale) as u32,
-    );
-    let side = (10.0 * scale) as u32;
-    (x0..x0 + side)
-        .flat_map(|x| (y0..y0 + side).map(move |y| (x, y)))
-        .map(|(x, y)| *screenshot.get_pixel(x, y))
-        .collect()
+/// The badges' layers, recorded: the headless window has no Core Animation.
+type Recorded = std::rc::Rc<std::cell::RefCell<crate::turning::testing::Recorded>>;
+
+/// [`mount_thread_in`] with a recorder in place of the turning glyphs' Core Animation layers.
+fn mount_with_layers(
+    shell: ShellState,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    Recorded,
+) {
+    let (mut ctx, window, app) = mount_thread_in("dark-ocean", shell, ThreadState::new("idle"));
+    let recorded = Recorded::default();
+    ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.update(cx, |host, cx| {
+            host.set_layers_for_test(Box::new(crate::turning::testing::Recorder(
+                recorded.clone(),
+            )));
+            cx.notify();
+        });
+    });
+    // The new layers take the badges over once they have stood still.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 2);
+    (ctx, window, app, recorded)
 }
 
-/// The working badges turn at [`FRAMES_PER_SECOND`] while the window is active, and each tick
-/// redraws only the badge layer and the root: the sidebar and the header keep their cached
-/// frames. In a window at the back, or with reduced motion, nothing ticks and the badges stand
-/// still.
-#[test]
-fn turning_badges_tick_only_while_the_window_is_active_and_motion_is_allowed() {
-    use crate::sidebar::badge_motion::FRAMES_PER_SECOND;
-    const WORKING: &str = "Working: Write the cache schema migration";
-    let (mut ctx, window, _app) = mount_thread_in(
-        "dark-ocean",
-        super::sidebar::agent_sidebar_shell(),
-        ThreadState::new("idle"),
-    );
+/// Whether GPUI painted the turning glyphs in the last frame.
+fn gpui_painted(ctx: &mut HeadlessAppContext, app: &Entity<ConnApp>) -> bool {
+    ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.read(cx).gpui_painted_for_test()
+    })
+}
 
-    // At the back: still.
-    let before = badge_pixels(&mut ctx, window, WORKING);
+/// Core Animation turns the working badges, so GPUI draws no frame for them, with the window in
+/// front or at the back. In front they turn; at the back, and with reduced motion, they stand.
+#[test]
+fn turning_badges_draw_no_gpui_frames() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    let slots = |layers: &Recorded| layers.borrow().slots.len();
+    assert_eq!(slots(&layers), 2, "the two working agents have layers");
+    assert!(!gpui_painted(&mut ctx, &app), "Core Animation draws them");
+    assert!(!layers.borrow().hidden);
+
+    // At the back: still, no frames.
     let drawn = run_display(&mut ctx, window, VSYNCS_PER_SECOND);
     assert!(drawn.frames <= 1, "a window at the back: {drawn}");
-    assert_eq!(
-        badge_pixels(&mut ctx, window, WORKING),
-        before,
-        "it stands still"
+    assert!(
+        !layers.borrow().running,
+        "a window at the back stands still"
     );
 
-    // Reduced motion: still, even in front.
-    ctx.update(|cx| cx.set_reduce_motion(true));
+    // In front: turning, still no frames.
     activate(&mut ctx, window);
     run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(layers.borrow().running, "a window in front turns");
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    assert!(drawn.frames <= 1, "a window in front: {drawn}");
+    assert!(!gpui_painted(&mut ctx, &app));
+
+    // Reduced motion: still.
+    ctx.update(|cx| cx.set_reduce_motion(true));
+    deactivate(&mut ctx);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().running, "reduced motion stands still");
     let drawn = run_display(&mut ctx, window, VSYNCS_PER_SECOND);
     assert!(drawn.frames <= 1, "reduced motion: {drawn}");
 
-    // In front: it turns, at its own rate, and only the badges redraw.
+    // Back again: it stops at once.
     ctx.update(|cx| cx.set_reduce_motion(false));
     deactivate(&mut ctx);
     activate(&mut ctx, window);
     run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
-    let still = badge_pixels(&mut ctx, window, WORKING);
-    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
-    eprintln!("render_redraws: turning badges: {drawn}");
-    let per_second = drawn.per_second(u64::from(drawn.frames));
-    assert!(
-        (f64::from(FRAMES_PER_SECOND) - 1.0..=f64::from(FRAMES_PER_SECOND) + 1.0)
-            .contains(&per_second),
-        "the badges tick {FRAMES_PER_SECOND} times a second: {drawn}"
-    );
-    assert!(
-        drawn.renders.sidebar <= 1,
-        "ticks reuse the sidebar: {drawn}"
-    );
-    assert!(drawn.renders.header <= 1, "ticks reuse the header: {drawn}");
-    assert_ne!(
-        badge_pixels(&mut ctx, window, WORKING),
-        still,
-        "the badge turned"
-    );
-
-    // Back again: it stops.
+    assert!(layers.borrow().running);
     deactivate(&mut ctx);
-    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
-    let stopped = badge_pixels(&mut ctx, window, WORKING);
-    let drawn = run_display(&mut ctx, window, VSYNCS_PER_SECOND);
-    assert!(drawn.frames <= 1, "a window sent to the back: {drawn}");
-    assert_eq!(badge_pixels(&mut ctx, window, WORKING), stopped);
+    assert!(!layers.borrow().running, "a window sent to the back stops");
 }
 
-/// With no turning badge on screen nothing ticks, even in front.
+/// GPUI paints the badges while an overlay covers them (Core Animation's layers sit above every
+/// GPUI pixel and hide), and hands them back once it closes: a root menu, a hover card a cached
+/// region draws, and a tooltip.
+#[test]
+fn an_overlay_hides_the_layers_and_gpui_paints_the_badges() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let covered = |ctx: &mut HeadlessAppContext, layers: &Recorded| {
+        (gpui_painted(ctx, &app), layers.borrow().hidden)
+    };
+    assert_eq!(covered(&mut ctx, &layers), (false, false));
+
+    type Open = Box<dyn Fn(&mut ConnApp, &mut gpui_kit::Context<'_, ConnApp>)>;
+    let overlays: [(&str, Open, Open); 2] = [
+        (
+            "thread menu",
+            Box::new(|app, cx| {
+                app.open_thread_menu(
+                    "cache".to_owned(),
+                    gpui_kit::point(px(120.0), px(140.0)),
+                    cx,
+                );
+            }),
+            Box::new(|app, cx| app.close_thread_menu_for_test(cx)),
+        ),
+        (
+            "hover card",
+            Box::new(|app, cx| app.open_thread_hover_for_test("cache", cx)),
+            Box::new(|app, cx| app.dismiss_thread_hover(cx)),
+        ),
+    ];
+    for (name, open, close) in overlays {
+        ctx.update(|cx| app.update(cx, |app, cx| open(app, cx)));
+        run_display(&mut ctx, window, 4);
+        assert_eq!(covered(&mut ctx, &layers), (true, true), "{name} open");
+        assert!(!layers.borrow().running, "{name}: covered badges stand");
+        ctx.update(|cx| app.update(cx, |app, cx| close(app, cx)));
+        run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+        assert_eq!(covered(&mut ctx, &layers), (false, false), "{name} closed");
+        assert!(layers.borrow().running, "{name}: they turn again");
+    }
+}
+
+/// The goal objective's tooltip on a turning goal badge covers the badges while it shows.
+#[test]
+fn the_goal_tooltip_on_a_badge_hides_the_layers() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::goal_sidebar_shell());
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden);
+    let badge = ctx
+        .update_window(window, |_, window, _| {
+            window
+                .find_by_label("Goal: Write the cache schema migration")
+                .bounds()
+        })
+        .expect("the window is open");
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(badge.center(), None, cx);
+    })
+    .expect("the window is open");
+    // Past the tooltip's 600 ms delay.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints the badges under it"
+    );
+    assert!(layers.borrow().hidden, "the layers hide");
+
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(gpui_kit::point(px(1200.0), px(800.0)), None, cx);
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden, "tooltip gone: the layers are back");
+    assert!(!gpui_painted(&mut ctx, &app));
+}
+
+/// While rows move, GPUI paints the badges in the same frame as their rows, and Core
+/// Animation takes them back once nothing has moved for [`crate::turning::SETTLE`], with one
+/// frame of overlap.
+#[test]
+fn a_moving_badge_is_painted_by_gpui_until_it_settles() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    assert!(!gpui_painted(&mut ctx, &app));
+    let before = layers.borrow().slots.clone();
+    // Unpinning the first thread moves it, and the agent under it, below the other pinned one.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = super::sidebar::agent_sidebar_shell();
+            for thread in &mut shell.threads {
+                if thread.id == "cache" {
+                    thread.pinned_at = None;
+                }
+            }
+            app.set_shell(shell, cx);
+        });
+    });
+    run_display(&mut ctx, window, 1);
+    assert_ne!(layers.borrow().slots, before, "the badges moved");
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints the badges while they move"
+    );
+    assert!(
+        !layers.borrow().hidden,
+        "the first moving frame keeps the layers under GPUI's glyphs"
+    );
+    // It moves on (pinned again): GPUI alone.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(super::sidebar::agent_sidebar_shell(), cx)
+        });
+    });
+    run_display(&mut ctx, window, 1);
+    assert_eq!(layers.borrow().slots, before, "back in place");
+    assert!(gpui_painted(&mut ctx, &app));
+    assert!(layers.borrow().hidden, "then GPUI alone");
+    // Standing still for the settle time: one frame of both, then Core Animation alone.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        !gpui_painted(&mut ctx, &app),
+        "settled: Core Animation again"
+    );
+    assert!(!layers.borrow().hidden);
+    assert_eq!(layers.borrow().slots.len(), 2);
+}
+
+/// Closing the sidebar takes its badges' layers away; opening it brings them back.
+#[test]
+fn collapsing_the_sidebar_clears_its_slots() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    assert_eq!(layers.borrow().slots.len(), 2);
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        layers.borrow().slots.is_empty(),
+        "no layers for a closed sidebar"
+    );
+    assert!(!gpui_painted(&mut ctx, &app));
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert_eq!(layers.borrow().slots.len(), 2, "back with the sidebar");
+}
+
+/// With no turning badge on screen nothing draws, even in front.
 #[test]
 fn a_sidebar_without_a_turning_badge_draws_no_frames() {
     use conn_contract::OrchestrationV2ShellThreadStatus as Status;
@@ -552,7 +688,7 @@ fn a_sidebar_without_a_turning_badge_draws_no_frames() {
         }
         thread.activity_run_status = None;
     }
-    let (mut ctx, window, _app) = mount_thread_in("dark-ocean", shell, ThreadState::new("idle"));
+    let (mut ctx, window, _app, layers) = mount_with_layers(shell);
     activate(&mut ctx, window);
     ctx.update_window(window, |_, window, _| {
         assert!(
@@ -566,6 +702,8 @@ fn a_sidebar_without_a_turning_badge_draws_no_frames() {
     run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
     let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
     assert!(drawn.frames <= 1, "nothing turns: {drawn}");
+    assert!(layers.borrow().slots.is_empty());
+    assert!(!layers.borrow().running);
 }
 
 /// With the cached regions, a change to the app still reaches the sidebar and the header on the
@@ -769,329 +907,5 @@ fn render_agent_sidebar_screenshots() {
         })
         .join()
         .expect("the screenshot thread finishes");
-    }
-}
-
-/// CPU time the process spent, user and system, on every thread (the Metal driver's too).
-///
-/// GPU time is not here: `task_gpu_utilisation` reads zero on current macOS. The PR measured it
-/// from each command buffer's `GPUEndTime - GPUStartTime` with a probe in the vendored renderer.
-fn cpu_time() -> Duration {
-    // SAFETY: `getrusage` writes one `rusage` into the zeroed value it is given.
-    unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &raw mut usage);
-        let time = |t: libc::timeval| {
-            Duration::from_secs(t.tv_sec.unsigned_abs())
-                + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
-        };
-        time(usage.ru_utime) + time(usage.ru_stime)
-    }
-}
-
-/// The kitchen sink with `badges` working threads, and nothing else that moves.
-fn badge_shell(badges: usize) -> ShellState {
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    let mut shell = kitchen_sink_shell();
-    for thread in &mut shell.threads {
-        if thread.status == Status::Running {
-            thread.status = Status::Completed;
-            thread.activity_run_status = None;
-        }
-    }
-    let ids: Vec<(String, String)> = (0..badges)
-        .map(|n| {
-            (
-                format!("thread-turning-{n}"),
-                format!("Turning thread number {n}"),
-            )
-        })
-        .collect();
-    let mut threads = shell.threads.clone();
-    threads.extend(ids.iter().map(|(id, title)| {
-        make_thread_shell(ThreadSeedSpec {
-            id,
-            project_id: "proj-parity",
-            title,
-            status: "running",
-            activity_run_status: Some("running"),
-            pinned_at: None,
-            settled_at: None,
-            pending_kind: None,
-        })
-    }));
-    ShellState::from_parts(shell.projects, threads, Vec::new(), Some(100))
-}
-
-/// What one tick asks the window to redraw.
-#[derive(Clone, Copy, Debug)]
-enum Tick {
-    /// The badge layer alone (the chosen design): the root and the uncached chat column render,
-    /// the sidebar and the header reuse their cached frames.
-    BadgeLayer,
-    /// The cached sidebar, as a turning glyph drawn inside the rows would need.
-    SidebarRows,
-    /// Every view, as `window.refresh()` or `request_animation_frame` would.
-    Refresh,
-}
-
-/// Prints what a tick of the turning badges costs, per frame and per second at 8, 4 and 2 ticks
-/// a second, for 1 and 10 badges, with the kitchen-sink timeline open and with an empty one.
-///
-/// `cargo test -p conn-app turning_badge_frame_cost -- --ignored --nocapture --test-threads=1`
-#[test]
-#[ignore = "benchmark: prints frame costs"]
-fn turning_badge_frame_cost() {
-    const FRAMES: u32 = 240;
-    for timeline in [true, false] {
-        for badges in [1_usize, 10] {
-            for tick in [Tick::BadgeLayer, Tick::SidebarRows, Tick::Refresh] {
-                std::thread::spawn(move || {
-                    let mut thread = if timeline {
-                        kitchen_sink_thread()
-                    } else {
-                        ThreadState::new("thread-selected")
-                    };
-                    thread.thread_id = "thread-selected".to_owned();
-                    thread.working = false;
-                    let (mut ctx, window, app) =
-                        mount_thread_in("dark-ocean", badge_shell(badges), thread);
-                    // Ticks come from this loop alone.
-                    ctx.update(|cx| cx.set_reduce_motion(true));
-                    let (badge_layer, sidebar) = ctx.update(|cx| {
-                        let app = app.read(cx);
-                        (app.badge_motion_for_test(), app.sidebar_region_for_test())
-                    });
-                    let draw = |ctx: &mut HeadlessAppContext| {
-                        ctx.update_window(window, |_, window, cx| match tick {
-                            Tick::BadgeLayer => cx.notify(badge_layer),
-                            Tick::SidebarRows => cx.notify(sidebar),
-                            Tick::Refresh => window.refresh(),
-                        })
-                        .expect("the window is open");
-                        ctx.run_until_parked();
-                        ctx.update_window(window, |_, window, cx| {
-                            window.simulate_next_frame(cx);
-                        })
-                        .expect("the window is open");
-                        ctx.run_until_parked();
-                    };
-                    for _ in 0..20 {
-                        draw(&mut ctx);
-                    }
-                    let renders = render_stats::snapshot();
-                    let cpu = cpu_time();
-                    let wall = Instant::now();
-                    for _ in 0..FRAMES {
-                        draw(&mut ctx);
-                    }
-                    let wall = wall.elapsed();
-                    let cpu = cpu_time().saturating_sub(cpu);
-                    let renders = render_stats::snapshot() - renders;
-                    let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(FRAMES);
-                    let (cpu, wall) = (per_frame(cpu), per_frame(wall));
-                    eprintln!(
-                        "BADGE_COST timeline={} badges={badges:>2} tick={tick:?}: per frame: \
-                         {wall:.3} ms wall, {cpu:.3} ms CPU; renders/frame: root {:.2} \
-                         sidebar {:.2} chat {:.2}; % of one core at 8/4/2 fps: \
-                         {:.2}/{:.2}/{:.2}",
-                        if timeline { "kitchen-sink" } else { "empty" },
-                        renders.root as f64 / f64::from(FRAMES),
-                        renders.sidebar as f64 / f64::from(FRAMES),
-                        renders.chat as f64 / f64::from(FRAMES),
-                        cpu * 8.0 / 10.0,
-                        cpu * 4.0 / 10.0,
-                        cpu * 2.0 / 10.0,
-                    );
-                })
-                .join()
-                .expect("the benchmark thread finishes");
-            }
-        }
-    }
-}
-
-/// How a glyph turns in [`GlyphBench`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Turn {
-    /// One atlas sprite, rotated by a transform each frame (the chosen design).
-    Transform,
-    /// One atlas sprite per rotation step, rasterised from a rotated copy of the SVG.
-    Prerendered,
-}
-
-/// Paints `count` turning glyphs at `step` of [`STEPS`].
-struct GlyphBench {
-    turn: Turn,
-    count: usize,
-    step: u32,
-    /// The glyph rotated to each step, with its atlas key.
-    steps: std::rc::Rc<[(gpui_kit::SharedString, Vec<u8>)]>,
-    painted: std::rc::Rc<std::cell::Cell<u32>>,
-}
-
-/// Rotation steps of a pre-rendered turn: 6-fold symmetry repeats every 60°, so 6 steps of 10°.
-const STEPS: u32 = 6;
-
-/// The glyph rotated to each of [`STEPS`], rasterised once each.
-fn rotated_steps(svg: &[u8]) -> Vec<(gpui_kit::SharedString, Vec<u8>)> {
-    let text = String::from_utf8_lossy(svg);
-    (0..STEPS)
-        .map(|step| {
-            let degrees = 60.0 * step as f32 / STEPS as f32;
-            let rotated = text
-                .replacen(
-                    "<path",
-                    &format!("<g transform=\"rotate({degrees} 8 8)\"><path"),
-                    1,
-                )
-                .replacen("</svg>", "</g></svg>", 1);
-            (
-                format!("superhero/circle-dashed-dot.svg#{step}").into(),
-                rotated.into_bytes(),
-            )
-        })
-        .collect()
-}
-
-impl gpui_kit::Render for GlyphBench {
-    fn render(
-        &mut self,
-        _: &mut gpui_kit::Window,
-        _: &mut gpui_kit::Context<'_, Self>,
-    ) -> impl gpui_kit::IntoElement {
-        use gpui_kit::Styled as _;
-        let (turn, count, step) = (self.turn, self.count, self.step);
-        let (steps, painted) = (self.steps.clone(), self.painted.clone());
-        gpui_kit::canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
-                painted.set(painted.get() + 1);
-                let angle = std::f32::consts::TAU / 6.0 * step as f32 / STEPS as f32;
-                let color = gpui_kit::hsla(0.6, 0.8, 0.6, 1.0);
-                let scale = window.scale_factor();
-                for n in 0..count {
-                    let glyph = Bounds::new(
-                        bounds.origin
-                            + Point::new(px(12.0 * (n % 40) as f32), px(12.0 * (n / 40) as f32)),
-                        size(px(10.0), px(10.0)),
-                    );
-                    let result = match turn {
-                        Turn::Transform => {
-                            let center = glyph.center();
-                            let transform = gpui_kit::TransformationMatrix::unit()
-                                .translate(center.scale(scale))
-                                .rotate(gpui_kit::Radians(angle))
-                                .translate(center.scale(-scale));
-                            window.paint_svg(
-                                glyph,
-                                "superhero/circle-dashed-dot.svg".into(),
-                                None,
-                                transform,
-                                color,
-                                cx,
-                            )
-                        }
-                        Turn::Prerendered => {
-                            let (key, bytes) = &steps[step as usize];
-                            window.paint_svg(
-                                glyph,
-                                key.clone(),
-                                Some(bytes),
-                                gpui_kit::TransformationMatrix::unit(),
-                                color,
-                                cx,
-                            )
-                        }
-                    };
-                    result.expect("the glyph paints");
-                }
-            },
-        )
-        .size(px(600.0))
-    }
-}
-
-/// Prints what painting turning glyphs costs per frame, rotated by a transform or pre-rendered
-/// per step, for 10 and 400 glyphs in a window with nothing else.
-///
-/// `cargo test -p conn-app turning_glyph_paint_cost -- --ignored --nocapture --test-threads=1`
-#[test]
-#[ignore = "benchmark: prints glyph paint costs"]
-fn turning_glyph_paint_cost() {
-    const FRAMES: u32 = 480;
-    for count in [10_usize, 400] {
-        for turn in [Turn::Transform, Turn::Prerendered] {
-            std::thread::spawn(move || {
-                let mut ctx = HeadlessAppContext::with_platform(
-                    std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
-                    std::sync::Arc::new(crate::superhero::AppAssets),
-                    gpui_kit::platform::current_headless_renderer,
-                );
-                let svg = gpui_kit::AssetSource::load(
-                    &crate::superhero::AppAssets,
-                    "superhero/circle-dashed-dot.svg",
-                )
-                .ok()
-                .flatten()
-                .expect("the glyph ships");
-                let steps: std::rc::Rc<[_]> = rotated_steps(&svg).into();
-                let painted = std::rc::Rc::new(std::cell::Cell::new(0));
-                let (window, bench) = ctx.update(|cx| {
-                    gpui_kit::open_window(
-                        WindowOptions {
-                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                                Point::default(),
-                                size(px(600.0), px(200.0)),
-                            ))),
-                            focus: false,
-                            show: false,
-                            ..Default::default()
-                        },
-                        cx,
-                        |_, cx| {
-                            cx.new(|_| GlyphBench {
-                                turn,
-                                count,
-                                step: 0,
-                                steps: steps.clone(),
-                                painted: painted.clone(),
-                            })
-                        },
-                    )
-                    .expect("a window")
-                });
-                let frame = |ctx: &mut HeadlessAppContext, step: u32| {
-                    ctx.update(|cx| {
-                        bench.update(cx, |bench, cx| {
-                            bench.step = step;
-                            cx.notify();
-                        });
-                    });
-                    ctx.run_until_parked();
-                    ctx.update_window(window, |_, window, cx| {
-                        window.simulate_next_frame(cx);
-                    })
-                    .expect("the window is open");
-                    ctx.run_until_parked();
-                };
-                for step in 0..STEPS * 2 {
-                    frame(&mut ctx, step % STEPS);
-                }
-                let cpu = cpu_time();
-                let before = painted.get();
-                for n in 0..FRAMES {
-                    frame(&mut ctx, n % STEPS);
-                }
-                assert_eq!(painted.get() - before, FRAMES, "one paint a frame");
-                let cpu = cpu_time().saturating_sub(cpu);
-                eprintln!(
-                    "GLYPH_COST glyphs={count:>3} turn={turn:?}: per frame {:.4} ms CPU",
-                    cpu.as_secs_f64() * 1000.0 / f64::from(FRAMES),
-                );
-            })
-            .join()
-            .expect("the benchmark thread finishes");
-        }
     }
 }

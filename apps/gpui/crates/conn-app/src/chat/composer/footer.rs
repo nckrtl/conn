@@ -204,7 +204,7 @@ pub(super) fn render_permissions_chip(
             render_permissions_section(runtime_mode, options, preview, "footer", tokens, cx);
         slot =
             slot.child(
-                gpui_kit::deferred(
+                conn_ui::overlay::deferred(
                     div().absolute().bottom_full().left_0().mb(px(4.0)).child(
                         popover_surface("composer-permissions-popup", tokens).child(section),
                     ),

@@ -16,8 +16,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, point,
-    px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
 use super::super::chrome::{
@@ -407,7 +406,8 @@ pub(super) fn render_timeline_tab_trailing(
             ));
 
         filter_anchor = filter_anchor.child(
-            deferred(div().absolute().top(px(34.0)).right(px(0.0)).child(menu)).with_priority(3),
+            conn_ui::overlay::deferred(div().absolute().top(px(34.0)).right(px(0.0)).child(menu))
+                .with_priority(3),
         );
     }
 

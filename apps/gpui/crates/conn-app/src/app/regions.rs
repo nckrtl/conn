@@ -22,7 +22,8 @@ use gpui_kit::{
 };
 
 use super::ConnApp;
-use crate::sidebar::badge_motion::BadgeMotion;
+use crate::turning::{TurningHost, TurningSlots};
+use conn_ui::overlay::Covers;
 
 /// Which slice of the root a [`ShellRegion`] draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub(crate) enum RegionKind {
 pub(crate) struct ShellRegion {
     app: WeakEntity<ConnApp>,
     kind: RegionKind,
+    /// The overlays it draws, kept while its frame is reused (`conn_ui::overlay`).
+    covers: Covers,
     _app_notified: Subscription,
 }
 
@@ -49,10 +52,16 @@ impl std::fmt::Debug for ShellRegion {
 }
 
 impl ShellRegion {
-    pub(crate) fn new(app: &Entity<ConnApp>, kind: RegionKind, cx: &mut Context<'_, Self>) -> Self {
+    pub(crate) fn new(
+        app: &Entity<ConnApp>,
+        kind: RegionKind,
+        covers: Covers,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         Self {
             app: app.downgrade(),
             kind,
+            covers,
             _app_notified: cx.observe(app, |_, _, cx| cx.notify()),
         }
     }
@@ -61,12 +70,15 @@ impl ShellRegion {
 impl Render for ShellRegion {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let kind = self.kind;
-        self.app
-            .update(cx, |app, cx| match kind {
-                RegionKind::Sidebar => app.render_sidebar_region(window, cx),
-                RegionKind::Header => app.render_header_region(cx),
-            })
-            .unwrap_or_else(|_| div().into_any_element())
+        self.covers.begin();
+        conn_ui::overlay::scoped(&self.covers, || {
+            self.app
+                .update(cx, |app, cx| match kind {
+                    RegionKind::Sidebar => app.render_sidebar_region(window, cx),
+                    RegionKind::Header => app.render_header_region(cx),
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+        })
     }
 }
 
@@ -74,17 +86,27 @@ impl Render for ShellRegion {
 pub(crate) struct ShellRegions {
     pub(crate) sidebar: Entity<ShellRegion>,
     pub(crate) header: Entity<ShellRegion>,
-    /// The turning badges, drawn over the cached sidebar: a tick redraws them alone.
-    pub(crate) badges: Entity<BadgeMotion>,
+    /// The window's turning glyphs (`crate::turning`), drawn after every region.
+    pub(crate) turning: Entity<TurningHost>,
+    /// Where the sidebar's turning badges are.
+    pub(crate) sidebar_badges: TurningSlots,
 }
 
 impl ShellRegions {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, ConnApp>) -> Self {
         let app = cx.entity();
+        let (sidebar_covers, header_covers) = (Covers::default(), Covers::default());
+        let turning = cx.new(|cx| TurningHost::new(window, cx));
+        let sidebar_badges = turning.update(cx, |host, _| {
+            host.watch(sidebar_covers.clone());
+            host.watch(header_covers.clone());
+            host.slots()
+        });
         Self {
-            sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, cx)),
-            header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, cx)),
-            badges: cx.new(|cx| BadgeMotion::new(window, cx)),
+            sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, sidebar_covers, cx)),
+            header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, header_covers, cx)),
+            turning,
+            sidebar_badges,
         }
     }
 }
@@ -119,5 +141,34 @@ impl ConnApp {
         window.on_next_frame(move |_, cx| {
             let _ = sidebar.update(cx, |_, cx| cx.notify());
         });
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "badge-bench"))]
+impl ConnApp {
+    /// Bench: selects a still thread with an empty, loaded timeline (no spinner on screen).
+    pub(crate) fn select_bench_thread(&mut self, cx: &mut Context<'_, Self>) {
+        let id = "thread-row-0".to_owned();
+        let mut thread = conn_state::ThreadState::new(&id);
+        thread.synchronized = true;
+        self.insert_local_thread(id.clone(), thread);
+        self.layout.selected_thread_id = Some(id.clone());
+        if let Some(shell_thread) = self.shell.find_thread(&id) {
+            self.layout.selected_project_id = Some(shell_thread.project_id.clone());
+        }
+        self.sync_chat(cx);
+        cx.notify();
+    }
+
+    /// Bench: whether the sidebar is open.
+    pub(crate) fn sidebar_open_for_bench(&self) -> bool {
+        self.layout.sidebar_open
+    }
+
+    /// Bench: the glyphs turn in the bench's window, which is never activated.
+    pub(crate) fn turning_ignores_focus(&mut self, cx: &mut Context<'_, Self>) {
+        self.regions
+            .turning
+            .update(cx, |host, _| host.ignore_focus());
     }
 }

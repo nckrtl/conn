@@ -11,7 +11,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::approval_state::ApprovalView;
@@ -661,7 +661,7 @@ impl ChatView {
             );
             if open {
                 anchor = anchor.child(
-                    deferred(
+                    conn_ui::overlay::deferred(
                         div()
                             .absolute()
                             .bottom_full()

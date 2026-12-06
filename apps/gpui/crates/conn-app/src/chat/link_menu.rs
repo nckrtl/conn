@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement as _, KeyDownEvent,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, anchored, deferred, div, px,
+    Window, anchored, div, px,
 };
 
 use super::selection::MessageMenuRequest;
@@ -719,7 +719,7 @@ impl ChatView {
         #[cfg(test)]
         let list = gpui_kit::TestSupportExt::test_support(list);
         Some(
-            deferred(
+            conn_ui::overlay::deferred(
                 anchored()
                     .position(menu.position)
                     .snap_to_window_with_margin(px(8.0))

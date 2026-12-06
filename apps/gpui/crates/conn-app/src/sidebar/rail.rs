@@ -30,7 +30,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, Bounds, Context, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WindowControlArea, anchored, canvas, deferred, div, point, px,
+    TestSupportExt as _, WindowControlArea, anchored, canvas, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -160,7 +160,7 @@ fn render_held_tile(
         |_, _, _| {},
     )
     .opacity(0.7);
-    deferred(
+    conn_ui::overlay::deferred(
         anchored()
             .position(point(px(drag.left()), px(drag.top())))
             .snap_to_window_with_margin(px(0.0))
@@ -258,7 +258,7 @@ pub(crate) fn render_rail_menu(
         .a11y(gpui_kit::Role::Menu, "rail.menu", "Workspace actions")
         .child(edit)
         .child(remove);
-    deferred(
+    conn_ui::overlay::deferred(
         anchored()
             .position(anchor.position)
             .snap_to_window_with_margin(px(8.0))

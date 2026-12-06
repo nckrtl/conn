@@ -36,6 +36,8 @@ struct ThreadView: View {
     @State private var historyNotice: String?
     @State private var scrollRequest: FeedScrollRequest?
     @State private var historyRequest = UUID()
+    /// The outline's prompt the feed scrolls to once its row is drawn (`readPrompt`).
+    @State private var pendingJump: String?
     /// When this thread opened, for the first-frame log.
     @State private var openedAt = Date.distantPast
     /// The open whose first frame was logged (`logFirstFrame`); a class, so body may set it.
@@ -122,6 +124,7 @@ struct ThreadView: View {
 
     private func latest() {
         historyRequest = UUID()
+        pendingJump = nil
         readingWindow = nil
         historyNotice = nil
         scrollRequest = FeedScrollRequest(target: .end)
@@ -132,11 +135,35 @@ struct ThreadView: View {
         store.loadEarlier(threadId: threadId)
     }
 
-    /// Shows the window around a prompt from the outline.
+    /// Scrolls to a prompt from the outline. The core draws the feed down from it, loading older
+    /// rows from the device, then the server, until it is in; when it cannot, the server's window
+    /// around the prompt shows instead.
     private func readPrompt(_ prompt: String) {
-        guard let reader = store.offlineReader else { return }
         let request = UUID()
         historyRequest = request
+        readingWindow = nil
+        historyNotice = nil
+        Task {
+            let shown = await store.loadTo(threadId: threadId, entryId: prompt)
+            guard request == historyRequest, store.openThreadId == threadId else { return }
+            if shown {
+                pendingJump = "e:" + prompt
+            } else {
+                readWindow(prompt, request: request)
+            }
+        }
+    }
+
+    /// The prompt's row is in the feed: scroll to it.
+    private var jumpReady: Bool {
+        guard let pendingJump, let entries = store.openThread?.entries,
+              store.openThread?.threadId == threadId else { return false }
+        return entries.contains { "e:" + $0.entryId == pendingJump }
+    }
+
+    /// Shows the server's window around a prompt from the outline, apart from the live feed.
+    private func readWindow(_ prompt: String, request: UUID) {
+        guard let reader = store.offlineReader else { return }
         let online = store.status == .connected
         Task {
             do {
@@ -278,6 +305,11 @@ struct ThreadView: View {
                 .task { await loadOutline() }
             }
         }
+        .onChange(of: jumpReady) { _, ready in
+            guard ready, let pendingJump else { return }
+            self.pendingJump = nil
+            scrollRequest = FeedScrollRequest(target: .item(pendingJump))
+        }
         .onChange(of: store.status) { _, status in
             // The feed keeps the reader's row in place on its own; freezing a copy here left the
             // composer disabled until Jump.
@@ -370,14 +402,6 @@ struct ThreadView: View {
                 .padding(.vertical, 48)
             }
             return rows
-        }
-        if canReadEarlier {
-            let loading = snapshot.loadingEarlier
-            add("earlier", key: loading.hashValue) {
-                Button("Earlier messages") { loadEarlier() }
-                    .disabled(loading)
-                    .font(.kitDetail)
-            }
         }
         if let setup, setup.threadId == threadId, readingWindow == nil {
             add("worktree", key: setup.hashValue) { ThreadWorktreeCard(setup: setup) }
@@ -510,6 +534,9 @@ struct ThreadView: View {
     /// tap, so it wins; "Not connected" hides "Syncing".
     private var floatingStatus: FeedFloatingControl.Status? {
         if let historyNotice { return .history(historyNotice) }
+        if readingWindow == nil, snapshot?.earlierFailed == true {
+            return .history(store.status == .connected ? "Couldn't load earlier messages." : "Reconnect to load earlier messages.")
+        }
         if store.showsOffline && !store.showsSavedConnectionAlert { return .offline }
         if snapshot.map({ !$0.synchronized }) ?? false && readingWindow == nil { return .syncing }
         return nil

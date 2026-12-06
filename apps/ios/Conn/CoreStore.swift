@@ -464,6 +464,12 @@ final class CoreStore {
         core?.loadEarlier(threadId: threadId)
     }
 
+    /// Draws the open thread down from prompt `entryId`; false when the core cannot reach it.
+    func loadTo(threadId: String, entryId: String) async -> Bool {
+        guard let core else { return false }
+        return await core.loadTo(threadId: threadId, entryId: entryId)
+    }
+
     func closeThread(_ threadId: String) {
         if openThreadId == threadId {
             openThreadId = nil

@@ -287,3 +287,72 @@ mod tests {
         assert_eq!(failed_count, 1, "expected 1 failed thread");
     }
 }
+
+/// A sidebar for the turning-glyph bench (`badge_bench.rs`): `rows` threads in one project, `turning`
+/// of them running and spread evenly down the list, and `newer` extra threads that sort above
+/// the rest (a row reflow pushes every badge down).
+#[cfg(all(target_os = "macos", feature = "badge-bench"))]
+#[must_use]
+pub(crate) fn badge_bench_shell(rows: usize, turning: usize, newer: usize) -> ShellState {
+    let projects = vec![project_json(
+        "proj-bench",
+        "bench",
+        "/tmp/ca-spike/bench",
+        "2026-11-20T09:00:00.000Z",
+    )];
+    let every = rows
+        .checked_div(turning)
+        .map_or(usize::MAX, |every| every.max(1));
+    let mut threads_json = Vec::new();
+    for n in 0..newer {
+        let id = format!("thread-newer-{n}");
+        let title = format!("Newer thread {n}");
+        threads_json.push(thread_json(ThreadSeed {
+            id: &id,
+            project_id: "proj-bench",
+            title: &title,
+            branch: None,
+            status: "completed",
+            activity_run_status: None,
+            pending_request: false,
+            updated_at: &format!(
+                "2026-12-01T{:02}:{:02}:00.000Z",
+                23 - n / 60 % 24,
+                59 - n % 60
+            ),
+        }));
+    }
+    for n in 0..rows {
+        let runs = turning > 0 && n % every == 1 && n / every < turning;
+        let id = format!("thread-row-{n}");
+        let title = if runs {
+            format!("Turning thread {n}")
+        } else {
+            format!("Still thread {n}")
+        };
+        threads_json.push(thread_json(ThreadSeed {
+            id: &id,
+            project_id: "proj-bench",
+            title: &title,
+            branch: None,
+            status: if runs { "running" } else { "completed" },
+            activity_run_status: runs.then_some("running"),
+            pending_request: false,
+            updated_at: &format!(
+                "2026-11-{:02}T{:02}:{:02}:00.000Z",
+                28 - n / 1440 % 28,
+                23 - n / 60 % 24,
+                59 - n % 60
+            ),
+        }));
+    }
+    let projects: Vec<ProjectShell> = projects
+        .into_iter()
+        .filter_map(|value| from_json::<ProjectShell>(value).ok())
+        .collect();
+    let threads: Vec<ThreadShell> = threads_json
+        .into_iter()
+        .filter_map(|value| from_json::<ThreadShell>(value).ok())
+        .collect();
+    ShellState::from_parts(projects, threads, Vec::new(), Some(42))
+}

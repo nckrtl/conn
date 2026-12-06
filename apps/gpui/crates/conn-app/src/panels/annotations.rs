@@ -19,7 +19,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, BoxShadow, Context, Entity, FontWeight, ParentElement, SharedString, Styled,
-    Subscription, Window, deferred, div, point, px,
+    Subscription, Window, div, point, px,
 };
 
 use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
@@ -1053,7 +1053,9 @@ pub(crate) fn render_queue_popover(
         QueuePopoverAnchor::LeftOfRail => div().absolute().top(px(0.0)).right(px(44.0)).child(card),
     };
 
-    deferred(positioned).with_priority(3).into_any_element()
+    conn_ui::overlay::deferred(positioned)
+        .with_priority(3)
+        .into_any_element()
 }
 
 /// Renders the numbered `#N` pins overlay and optional active-annotate banner over a viewport.
@@ -1519,5 +1521,9 @@ pub(crate) fn render_pin_composer(
             ),
     );
 
-    Some(deferred(card).with_priority(4).into_any_element())
+    Some(
+        conn_ui::overlay::deferred(card)
+            .with_priority(4)
+            .into_any_element(),
+    )
 }

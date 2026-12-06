@@ -36,7 +36,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, canvas,
-    deferred, div, px,
+    div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -44,7 +44,6 @@ use crate::app::{ConnApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, WORKSPACE_RAIL_WIDTH_PX, inset_card};
-use crate::sidebar::badge_motion::{self, TurningBadges};
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
@@ -54,6 +53,7 @@ pub(crate) use crate::sidebar::row_status::{
 use crate::sidebar::tree::{RowFocus, SidebarTree, focus_ring};
 use crate::sidebar::{ThreadProject, render_project_favicon};
 use crate::theme::{hsla, hsla_alpha};
+use crate::turning::TurningSlots;
 
 /// `--sidebar-content-inset: 0.5rem` (`8px`).
 const SIDEBAR_CONTENT_INSET_PX: f32 = 8.0;
@@ -84,6 +84,8 @@ const HEADER_GROUP_PADDING_PX: f32 = 3.0;
 /// `size-4` (`16px`) for `ProjectFavicon` / `ProjectMonogram` in thread rows.
 const ROW_FAVICON_PX: f32 = 16.0;
 const BADGE_RADIUS_PX: f32 = 6.5;
+/// The side of a status badge's glyph.
+const BADGE_GLYPH_PX: f32 = 10.0;
 const BADGE_CORNER_INSET_PX: f32 = 1.0;
 /// Gap between the favicon and the title. Conn web uses `gap-1.5` (`6px`); we add `2px` (#278).
 const CARD_ICON_TITLE_GAP_PX: f32 = 8.0;
@@ -205,7 +207,7 @@ pub(crate) fn render_thread_sidebar(
     filter_menu_open: bool,
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
-    turning: &TurningBadges,
+    turning: &TurningSlots,
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
@@ -992,7 +994,9 @@ fn render_project_filter_menu(
         );
     }
 
-    deferred(menu).with_priority(3).into_any_element()
+    conn_ui::overlay::deferred(menu)
+        .with_priority(3)
+        .into_any_element()
 }
 
 /// `MiddleTruncate`: keeps the branch prefix and its unique tail (`feat/…-fix`).
@@ -1034,7 +1038,7 @@ struct RowCtx<'a> {
     environment_icon: &'static str,
     status: Option<RowStatus>,
     /// Where the row's badge records itself when it turns.
-    turning: &'a TurningBadges,
+    turning: &'a TurningSlots,
     /// The row is held, or swept over.
     drag: RowDrag,
     /// What the row needs to take the keyboard.
@@ -1732,20 +1736,20 @@ fn row_mark<E: gpui_kit::IntoElement>(
     let Some(badge) = status_badge(status, tokens) else {
         return slot.child(mark()).into_any_element();
     };
-    // A turning glyph is drawn over the cached rows by `BadgeMotion`; its slot keeps the place.
+    // A turning glyph is a Core Animation layer (`crate::turning`); its slot keeps the place.
     let icon = if status.turns() {
         row.turning
-            .slot(badge.glyph, hsla(badge.color))
+            .slot(badge.glyph, hsla(badge.color), px(BADGE_GLYPH_PX))
             .into_any_element()
     } else {
-        icons::concept(badge.glyph, badge_motion::GLYPH_PX, hsla(badge.color)).into_any_element()
+        icons::concept(badge.glyph, BADGE_GLYPH_PX, hsla(badge.color)).into_any_element()
     };
     #[cfg(test)]
     let icon = div()
         .id(badge.glyph)
         .test_support()
         .flex_none()
-        .size(px(badge_motion::GLYPH_PX))
+        .size(px(BADGE_GLYPH_PX))
         .child(icon);
     slot.child(clipped_row_mark(row.scale_factor, mark))
         .child(

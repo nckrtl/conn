@@ -850,10 +850,21 @@ fn sweep_files(dir: &Path, now: i64) -> Result<(), SecretError> {
                     > i128::from(TTL_MS)
             });
         if expired {
-            std::fs::remove_file(entry.path()).map_err(|_| SecretError("store_failed"))?;
+            remove_swept(&entry.path())?;
         }
     }
     Ok(())
+}
+
+/// Removes an expired file. A file that is already gone counts as removed: sweeps run
+/// concurrently (the hourly task, `answer`, `save_pasted`), so another sweep may delete it
+/// between `read_dir` and this call.
+fn remove_swept(path: &Path) -> Result<(), SecretError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(SecretError("store_failed")),
+    }
 }
 
 #[cfg(test)]
@@ -1349,6 +1360,49 @@ pub(crate) mod tests {
             SecretError("ref_unavailable")
         );
 
+        app.shutdown().await;
+    }
+
+    #[test]
+    fn sweep_treats_an_already_removed_file_as_swept() {
+        let dir = TempDir::new("sweep-gone");
+        let gone = dir.0.join("0123456789abcdef0123456789abcdef");
+        assert_eq!(super::remove_swept(&gone), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn concurrent_sweeps_both_succeed() {
+        let dir = TempDir::new("sweep-concurrent");
+        let files_dir = dir.0.join("secrets").join("files");
+        std::fs::create_dir_all(&files_dir).expect("create files dir");
+        for i in 0..64 {
+            std::fs::write(files_dir.join(format!("{i:032x}.tmp-1")), b"x").expect("write");
+        }
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_millis(),
+        )
+        .expect("now_ms")
+            + TTL_MS
+            + 60_000;
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("boot app");
+        let engine = Arc::new(TestEngine {
+            records: std::sync::Mutex::new(json!({})),
+            fail_record: false,
+        });
+        let secrets = SecretRequests::new(
+            app.clone(),
+            &dir.0,
+            engine,
+            Arc::new(TestClock::new(now_ms)),
+        );
+        let (a, b) = tokio::join!(secrets.sweep(), secrets.sweep());
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert_eq!(std::fs::read_dir(&files_dir).expect("read").count(), 0);
         app.shutdown().await;
     }
 

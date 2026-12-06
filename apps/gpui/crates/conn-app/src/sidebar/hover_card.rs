@@ -18,8 +18,7 @@ use conn_state::{ProjectShell, ThreadShell};
 use conn_theme::Tokens;
 use gpui_kit::{
     AnyElement, BoxShadow, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, TestSupportExt as _, WeakEntity, anchored, canvas, deferred, div,
-    point, px,
+    SharedString, Styled as _, TestSupportExt as _, WeakEntity, anchored, canvas, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -432,7 +431,7 @@ pub(crate) fn render_thread_hover_card(
 
     wrapper
         .child(
-            deferred(
+            conn_ui::overlay::deferred(
                 anchored()
                     .position(point(px(card_x), px(card_y)))
                     .snap_to_window_with_margin(px(COLLISION_PADDING_PX))

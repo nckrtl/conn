@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, MouseButton,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, anchored, deferred, div, px,
+    TestSupportExt as _, anchored, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -554,7 +554,9 @@ pub(crate) fn render_thread_details_card(
                 app.close_details_copy_menu(cx);
             })),
         );
-        card = card.child(deferred(anchored().position(*position).child(menu)).with_priority(7));
+        card = card.child(
+            conn_ui::overlay::deferred(anchored().position(*position).child(menu)).with_priority(7),
+        );
     }
     card.into_any_element()
 }

@@ -20,7 +20,7 @@ use gpui_kit::{
     Focusable, FontWeight, Image, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    TestSupportExt as _, Window, anchored, deferred, div, img, point, px,
+    TestSupportExt as _, Window, anchored, div, img, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -930,7 +930,7 @@ impl Render for WorkspaceEditor {
             )
             .child(footer);
 
-        deferred(
+        conn_ui::overlay::deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
                 div()
                     .id("conn-workspace-editor-backdrop")

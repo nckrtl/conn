@@ -18,7 +18,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DragMoveEvent, FocusHandle, Hsla,
     InteractiveElement as _, IntoElement as _, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, div, px,
 };
 
 use super::{ChatEvent, ChatView, icons};
@@ -843,7 +843,7 @@ impl ChatView {
         #[cfg(test)]
         let list = gpui_kit::TestSupportExt::test_support(list);
         Some(
-            deferred(
+            conn_ui::overlay::deferred(
                 anchored()
                     .position(position)
                     .snap_to_window_with_margin(px(8.0))

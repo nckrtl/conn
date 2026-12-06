@@ -3354,7 +3354,7 @@ impl BrowserPanel {
             .child(dev_tools)
             .child(open_external);
 
-        gpui_kit::deferred(
+        conn_ui::overlay::deferred(
             div()
                 .absolute()
                 .top(px(TOOLBAR_HEIGHT_PX + 6.0))

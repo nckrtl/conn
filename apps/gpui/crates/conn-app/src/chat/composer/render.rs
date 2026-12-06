@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    deferred, div, px,
+    div, px,
 };
 
 use super::super::attachment_thumb;
@@ -1016,7 +1016,7 @@ impl Render for Composer {
                 cx,
             );
             root = root.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .bottom_full()
@@ -1080,7 +1080,7 @@ impl Render for Composer {
                 cx,
             );
             root = root.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .bottom_full()

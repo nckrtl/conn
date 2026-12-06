@@ -12,7 +12,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    Window, WindowControlArea, deferred, div, px,
+    Window, WindowControlArea, div, px,
 };
 
 use super::addons::{DEFAULT_ADDON_ICON, PanelAddon};
@@ -918,7 +918,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
             .top(px(ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX))
             .right_0()
             .child(
-                deferred(
+                conn_ui::overlay::deferred(
                     gpui_kit::anchored()
                         .snap_to_window_with_margin(px(8.0))
                         .child(list),
@@ -1133,7 +1133,7 @@ pub(crate) fn render_add_panel_menu(
         .top(px(ADD_BUTTON_SIZE_PX + MENU_SIDE_OFFSET_PX))
         .left_0()
         .child(
-            deferred(
+            conn_ui::overlay::deferred(
                 gpui_kit::anchored()
                     .snap_to_window_with_margin(px(8.0))
                     .child(list),

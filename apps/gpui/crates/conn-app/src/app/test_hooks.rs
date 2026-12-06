@@ -273,16 +273,16 @@ impl ConnApp {
         self.chat.clone()
     }
 
-    /// The view that draws the turning sidebar badges.
-    #[must_use]
-    pub(crate) fn badge_motion_for_test(&self) -> gpui_kit::EntityId {
-        self.regions.badges.entity_id()
+    /// Closes the Thread Actions menu, as Escape would.
+    pub(crate) fn close_thread_menu_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.thread_menu = None;
+        cx.notify();
     }
 
-    /// The cached sidebar region.
+    /// The window's turning glyphs.
     #[must_use]
-    pub(crate) fn sidebar_region_for_test(&self) -> gpui_kit::EntityId {
-        self.regions.sidebar.entity_id()
+    pub(crate) fn turning_for_test(&self) -> Entity<crate::turning::TurningHost> {
+        self.regions.turning.clone()
     }
 
     /// Keeps drafts in `path` for this test, as a run with a config directory does.

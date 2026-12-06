@@ -1005,7 +1005,7 @@ impl ConnApp {
 
     /// Replaces the shell snapshot (projects and threads).
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "badge-bench")),
         expect(
             dead_code,
             reason = "programmatic state hook for conn-client snapshots and future automation"

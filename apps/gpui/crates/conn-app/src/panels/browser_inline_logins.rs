@@ -22,7 +22,7 @@ use gpui_kit::{
     AnyElement, BoxShadow, Context, FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _,
     IntoElement as _, MouseButton, ObjectFit, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
-    anchored, deferred, div, hsla, img, point, px, rgb, rgba, svg,
+    anchored, div, hsla, img, point, px, rgb, rgba, svg,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1065,7 +1065,7 @@ pub(super) fn render_picker<T: 'static>(
         }
     }
 
-    deferred(
+    conn_ui::overlay::deferred(
         anchored()
             .position(point(px(origin.0), px(origin.1)))
             .snap_to_window_with_margin(px(EDGE_MARGIN_PX))

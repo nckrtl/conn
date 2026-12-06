@@ -148,7 +148,7 @@ impl ConnApp {
     }
 
     /// Holds a thread no engine owns (the automation fixture, tests).
-    #[cfg(any(test, feature = "automation"))]
+    #[cfg(any(test, feature = "automation", feature = "badge-bench"))]
     pub(super) fn insert_local_thread(&mut self, id: String, state: ThreadState) {
         self.threads.local.insert(id, state);
     }

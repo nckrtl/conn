@@ -11,7 +11,7 @@ use conn_theme::Tokens;
 use gpui_kit::{
     AnyElement, Context, FocusHandle, InteractiveElement as _, IntoElement as _, MouseButton,
     ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, anchored, deferred, div, px,
+    TestSupportExt as _, anchored, div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -423,7 +423,7 @@ pub(crate) fn render_thread_action_menu(
         tokens,
         cx,
     );
-    deferred(
+    conn_ui::overlay::deferred(
         anchored()
             .position(anchor.position)
             .snap_to_window_with_margin(px(8.0))

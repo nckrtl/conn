@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, FocusHandle, InteractiveElement as _, IntoElement as _,
     KeyDownEvent, MouseButton, ParentElement as _, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, div, point, px,
 };
 
 use super::super::color::{hsla, hsla_alpha};
@@ -818,7 +818,7 @@ fn render_select(
         };
         cell = cell.child(
             spot.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     anchored()
                         .anchor(corner)
                         .snap_to_window_with_margin(px(WINDOW_MARGIN_PX))

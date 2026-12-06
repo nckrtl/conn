@@ -15,7 +15,7 @@ use conn_theme::Tokens;
 use gpui_kit::{
     AnimationExt as _, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, SharedString, SpringAnimation, SpringConfig,
-    StatefulInteractiveElement, Styled, deferred, div, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::cache::TocEntry;
@@ -322,7 +322,7 @@ pub(super) fn render_toc_overlay(
         ));
 
     Some(
-        deferred(
+        conn_ui::overlay::deferred(
             div()
                 .absolute()
                 .top_0()
@@ -354,7 +354,7 @@ pub(super) fn render_scroll_to_bottom_pill(
     let fg = hsla(tokens.foreground);
     let muted = hsla(tokens.muted_foreground);
 
-    deferred(
+    conn_ui::overlay::deferred(
         div()
             .absolute()
             .left_0()

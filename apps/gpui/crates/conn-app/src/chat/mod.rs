@@ -62,7 +62,9 @@ mod question_panel;
 mod queue_tray;
 #[cfg(test)]
 pub(crate) use self::annotation_banner::AnnotationBanner;
-pub(crate) use self::annotation_banner::annotation_banner;
+pub(crate) use self::annotation_banner::{
+    annotation_banner, build_annotation_prompt, waiting_ids_to_send,
+};
 pub(crate) use self::goal_banner::GoalInput;
 #[cfg(test)]
 pub(crate) use self::goal_banner::{CLEARED_MARKER_FOR as GOAL_CLEARED_MARKER_FOR, GoalBanner};

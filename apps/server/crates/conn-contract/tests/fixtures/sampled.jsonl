@@ -1709,6 +1709,19 @@
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"AnnotationProjectNotFoundError","projectId":"a"}}
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"AnnotationStoreError","reason":"0"}}
 {"key":"rpc::annotations::subscribe::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"\n","requiredScope":"filesystem:read"}}
+{"key":"rpc::annotations::create::Payload","value":{"projectId":"p","annotation":{"id":"a-2","comment":"Pin"},"threadId":"t"}}
+{"key":"rpc::annotations::create::Success","value":{"annotation":{"id":"a-2","comment":"Pin","projectId":"p","number":4,"revision":9,"status":"todo","hasScreenshot":false,"createdAt":"2026-12-06T10:00:00.000Z","queuedThreadId":"t"}}}
+{"key":"rpc::annotations::enqueue::Payload","value":{"projectId":"p","threadId":"t","annotationIds":["a-1","b"]}}
+{"key":"rpc::annotations::enqueue::Success","value":{"runIds":["run:t:3"]}}
+{"key":"rpc::annotations::enqueue::Success","value":{"runIds":[]}}
+{"key":"rpc::annotations::enqueue::Error","value":{"_tag":"AnnotationRemovedError","id":"a-1"}}
+{"key":"rpc::annotations::enqueue::Error","value":{"_tag":"AnnotationInvalidError","reason":"Thread t does not exist."}}
+{"key":"rpc::annotations::update::Payload","value":{"projectId":"p","id":"a-1","comment":"Tighter padding"}}
+{"key":"rpc::annotations::update::Success","value":{"annotation":{"id":"a-1","comment":"Tighter padding","projectId":"p","number":3,"revision":7,"status":"todo","hasScreenshot":false,"createdAt":"2026-12-06T10:00:00.000Z"}}}
+{"key":"rpc::annotations::update::Error","value":{"_tag":"AnnotationProjectNotFoundError","projectId":"p"}}
+{"key":"OrchestrationV2RunAnnotation","value":{"id":"a-1","number":3,"comment":"x","status":"done","question":true}}
+{"key":"OrchestrationV2RunKind","value":"annotation"}
+{"key":"OrchestrationV2Run","value":{"id":"x","threadId":"be","ordinal":2,"providerInstanceId":"E","modelSelection":{"instanceId":"e53u","model":"o="},"providerThreadId":"�","userMessageId":"bH","rootNodeId":"_RqD","activeAttemptId":null,"status":"preparing","requestedAt":"-195070-01-08T07:21:15.014Z","startedAt":"-169355-08-26T01:55:54.927Z","completedAt":"-079886-05-19T16:13:52.265Z","checkpointId":null,"contextHandoffId":"3","kind":"annotation","annotationProjectId":"p","annotationIds":["a-1"],"annotations":[{"id":"a-1","number":1,"comment":"","status":"todo"}]}}
 {"key":"rpc::assets::create_url::Payload","value":{"resource":{"_tag":"tool-output-image","threadId":"aaYM","itemId":"�","index":4}}}
 {"key":"rpc::assets::create_url::Error","value":{"_tag":"AssetGitHubMediaUrlValidationError"}}
 {"key":"rpc::assets::create_url::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"\t","requiredScope":"relay:read","requiredPermission":"\n"}}

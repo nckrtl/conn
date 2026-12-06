@@ -17,6 +17,11 @@
       "origin": "fork"
     },
     {
+      "tag": "annotations.enqueue",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
       "tag": "annotations.remove",
       "stream": false,
       "origin": "fork"
@@ -24,6 +29,11 @@
     {
       "tag": "annotations.subscribe",
       "stream": true,
+      "origin": "fork"
+    },
+    {
+      "tag": "annotations.update",
+      "stream": false,
       "origin": "fork"
     },
     {

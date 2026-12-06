@@ -273,6 +273,18 @@ impl ConnApp {
         self.chat.clone()
     }
 
+    /// The view that draws the turning sidebar badges.
+    #[must_use]
+    pub(crate) fn badge_motion_for_test(&self) -> gpui_kit::EntityId {
+        self.regions.badges.entity_id()
+    }
+
+    /// The cached sidebar region.
+    #[must_use]
+    pub(crate) fn sidebar_region_for_test(&self) -> gpui_kit::EntityId {
+        self.regions.sidebar.entity_id()
+    }
+
     /// Keeps drafts in `path` for this test, as a run with a config directory does.
     pub(crate) fn set_drafts_path_for_test(&mut self, path: std::path::PathBuf) {
         self.drafts_path = Some(path);

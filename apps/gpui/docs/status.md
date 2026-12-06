@@ -6,7 +6,7 @@ Keep this file accurate. Update it whenever a milestone lands, a proof passes, o
 
 ## Desktop sidebar and shell corners
 
-Working threads and subagents show a still blue circle-dot. The first row sits 16px below search. Badge rings show the row surface through a cutout in the project or provider icon. The 1px divider sits 16px from the nearest pinned and active rows and appears only when both sections have rows. Exposed shell cards use 24px top corners around the inset pill toolbars and 14px bottom corners.
+Sidebar badges (2026-12-06): blue is work, green is done, pink is the goal, red is a failure or a lost connection. Working and a goal a run is checking turn a `circle-dashed-dot` once every 8 s, at 4 ticks a second, drawn by a badge layer over the cached sidebar; it ticks only while such a badge is on screen, the window is active and visible, and reduced motion is off. A goal shows its own state (set, paused, limit, blocked, run failed, met until opened). Rows of an environment that is switched on but lost wear a red bolt; Off and on-demand environments never do. Priority: Disconnected, Approval, Question, goal, Failed, the rest. The first row sits 16px below search. Badge rings show the row surface through a cutout in the project or provider icon. The 1px divider sits 16px from the nearest pinned and active rows and appears only when both sections have rows. Exposed shell cards use 24px top corners around the inset pill toolbars and 14px bottom corners.
 
 ## Orbit profile panel catalog
 

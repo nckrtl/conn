@@ -67,12 +67,15 @@ fn open_goal_scene(
 /// The strip's bounds: the status element labelled with its full description.
 fn strip_bounds(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Bounds<Pixels> {
     ctx.update_window(window, |_, w, _| {
+        // The strip reads `Goal <status>. <objective>`; a sidebar badge `Goal set: <title>`.
         w.elements()
             .iter()
             .find(|element| {
-                element
-                    .label()
-                    .is_some_and(|l| l.to_string().starts_with("Goal "))
+                element.label().is_some_and(|l| {
+                    l.strip_prefix("Goal ")
+                        .and_then(|rest| rest.split_once(". "))
+                        .is_some_and(|(status, _)| !status.contains(':'))
+                })
             })
             .map(|element| element.bounds())
             .unwrap_or_else(|| panic!("no goal strip"))

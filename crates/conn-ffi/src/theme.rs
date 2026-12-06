@@ -121,6 +121,8 @@ pub struct FfiThemeTokens {
     pub info_foreground: FfiColor,
     pub success: FfiColor,
     pub success_foreground: FfiColor,
+    /// A thread's `/goal`: Tailwind pink-400 in every theme.
+    pub goal: FfiColor,
     pub sidebar: FfiColor,
     pub sidebar_foreground: FfiColor,
     pub sidebar_muted_foreground: FfiColor,
@@ -198,6 +200,7 @@ fn derive_ffi_tokens(theme: &ThemeDefinition) -> FfiThemeTokens {
         info_foreground,
         success,
         success_foreground,
+        goal,
         sidebar,
         sidebar_foreground,
         sidebar_muted_foreground,
@@ -273,6 +276,7 @@ fn derive_ffi_tokens(theme: &ThemeDefinition) -> FfiThemeTokens {
         info_foreground: info_foreground.into(),
         success: success.into(),
         success_foreground: success_foreground.into(),
+        goal: goal.into(),
         sidebar: sidebar.into(),
         sidebar_foreground: sidebar_foreground.into(),
         sidebar_muted_foreground: sidebar_muted_foreground.into(),
@@ -392,6 +396,7 @@ mod tests {
             info_foreground: _,
             success: _,
             success_foreground: _,
+            goal: _,
             sidebar: _,
             sidebar_foreground: _,
             sidebar_muted_foreground: _,
@@ -438,7 +443,7 @@ mod tests {
             diff_removed: _,
             diff_removed_background: _,
         } = t;
-        72
+        73
     }
 
     fn count_ffi_token_fields(t: &FfiThemeTokens) -> usize {
@@ -470,6 +475,7 @@ mod tests {
             info_foreground,
             success,
             success_foreground,
+            goal,
             sidebar,
             sidebar_foreground,
             sidebar_muted_foreground,
@@ -555,6 +561,7 @@ mod tests {
             info_foreground,
             success,
             success_foreground,
+            goal,
             sidebar,
             sidebar_foreground,
             sidebar_muted_foreground,
@@ -601,7 +608,7 @@ mod tests {
             diff_removed,
             diff_removed_background,
         ];
-        // 1 appearance + 71 FfiColor fields = 72 Tokens fields.
+        // 1 appearance + 72 FfiColor fields = 73 Tokens fields.
         1 + colors.len()
     }
 

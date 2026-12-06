@@ -139,6 +139,8 @@ pub struct Tokens {
     pub info_foreground: Rgba,
     pub success: Rgba,
     pub success_foreground: Rgba,
+    /// A thread's `/goal`: Tailwind pink-400 in every theme.
+    pub goal: Rgba,
     pub sidebar: Rgba,
     pub sidebar_foreground: Rgba,
     pub sidebar_muted_foreground: Rgba,
@@ -255,6 +257,16 @@ mod tests {
             "{label}: expected alpha {expected_alpha}, got {}",
             actual.a
         );
+    }
+
+    /// The goal colour is Tailwind pink-400 (`#fb64b6`) in every theme, light or dark, like the
+    /// other status colours.
+    #[test]
+    fn goal_is_pink_400_in_every_theme() {
+        for theme in builtin_themes() {
+            let tokens = Tokens::derive(&theme);
+            assert_rgba_near(tokens.goal, "#fb64b6", 1.0, &format!("{} goal", theme.id));
+        }
     }
 
     fn assert_unit_rgba(c: Rgba, label: &str) {
@@ -381,6 +393,7 @@ mod tests {
                 ("info_foreground", tokens.info_foreground),
                 ("success", tokens.success),
                 ("success_foreground", tokens.success_foreground),
+                ("goal", tokens.goal),
                 ("sidebar", tokens.sidebar),
                 ("sidebar_foreground", tokens.sidebar_foreground),
                 ("sidebar_muted_foreground", tokens.sidebar_muted_foreground),

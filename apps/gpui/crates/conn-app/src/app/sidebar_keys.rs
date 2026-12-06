@@ -1091,8 +1091,11 @@ impl ConnApp {
             &[],
             pending,
         );
-        let agents =
-            crate::sidebar::thread_list::SidebarAgents::new(&self.shell, |id| self.thread(id));
+        let agents = crate::sidebar::thread_list::SidebarAgents::new(
+            &self.shell,
+            |id| self.thread(id),
+            self.offline_environments(),
+        );
         let shelf = self.settled_shelf_rows();
         let mut order = Vec::new();
         for id in pinned

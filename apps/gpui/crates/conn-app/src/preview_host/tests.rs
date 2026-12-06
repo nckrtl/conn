@@ -88,6 +88,9 @@ impl FakeServer {
             .filter(|(_, _, live)| live.load(Ordering::SeqCst))
             .count()
     }
+    /// Registrations so far. The host opens a registration's request stream only after the
+    /// registration returns, so a test that sends a request or counts streams waits on
+    /// [`Self::live_streams`] instead.
     pub(crate) fn registrations(&self) -> Vec<(String, String)> {
         self.registered.lock().unwrap().clone()
     }
@@ -356,8 +359,11 @@ async fn each_environment_registers_its_threads_tabs_on_its_own_connection() {
         envs.clone(),
         vec![Fixture::tab("thread-a", 1, ""), linked_tab.clone()],
     );
+    // A tab subscribes to its request stream only after it registers.
     eventually("both registrations", || {
-        primary.registrations().len() == 1 && linked.registrations().len() == 1
+        primary.registrations().len() == 1
+            && linked.registrations().len() == 1
+            && linked.live_streams() == 1
     })
     .await;
     assert_eq!(primary.registrations()[0].0, "thread-a");
@@ -954,7 +960,11 @@ async fn tabs_of_every_thread_stay_registered_when_the_shown_thread_changes() {
             Fixture::tab("thread-b", 2, ""),
         ],
     );
-    eventually("B's registration", || fx.server.registrations().len() == 2).await;
+    // A tab subscribes to its request stream only after it registers.
+    eventually("B's registration", || {
+        fx.server.registrations().len() == 2 && fx.server.live_streams() == 2
+    })
+    .await;
     assert_eq!(
         fx.server.registrations(),
         [
@@ -1168,7 +1178,7 @@ async fn a_status_request_for_a_tab_without_a_page_answers_from_what_the_tab_hol
         vec![fx.env(true)],
         vec![Fixture::tab("thread-a", 1, "http://localhost:3000/docs")],
     );
-    eventually("the registration", || fx.server.registrations().len() == 1).await;
+    eventually("the registration", || fx.server.live_streams() == 1).await;
     let tx = fx.server.streams.lock().unwrap()[0].1.clone();
     tx.send(PreviewAutomationStreamEvent::Request(
         PreviewAutomationStreamEventRequest {
@@ -1209,7 +1219,7 @@ async fn a_request_for_a_tab_without_a_page_asks_the_window_to_make_it() {
     let mut fx = Fixture::new();
     fx.host
         .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 7, "")]);
-    eventually("the registration", || fx.server.registrations().len() == 1).await;
+    eventually("the registration", || fx.server.live_streams() == 1).await;
     let tx = fx.server.streams.lock().unwrap()[0].1.clone();
     tx.send(PreviewAutomationStreamEvent::Request(
         PreviewAutomationStreamEventRequest {
@@ -1246,7 +1256,7 @@ async fn an_open_without_reuse_answers_with_a_new_browser_tabs_record() {
     let mut fx = Fixture::new();
     fx.host
         .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
-    eventually("the registration", || fx.server.registrations().len() == 1).await;
+    eventually("the registration", || fx.server.live_streams() == 1).await;
     let tx = fx.server.streams.lock().unwrap()[0].1.clone();
     tx.send(PreviewAutomationStreamEvent::Request(
         PreviewAutomationStreamEventRequest {

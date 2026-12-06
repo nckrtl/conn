@@ -27,7 +27,7 @@ use crate::model_picker::{
 use crate::types::{
     FfiApprovalDecision, FfiConnectionStatus, FfiCredential, FfiError, FfiSavedSession,
     FfiSendMode, FfiShellSnapshot, FfiThreadSnapshot, FfiUserInputSubmission, ThreadSnapshotMeta,
-    build_shell_snapshot, build_thread_snapshot,
+    build_shell_snapshot, build_thread_snapshot_from,
 };
 use conn_state::thread_models::{
     WORKSPACE_SCAN_RETRY_COOLDOWN_MS, WorkspaceScanState, fail_workspace_scan, plan_workspace_scan,
@@ -122,7 +122,15 @@ enum PumpControl {
         read_ms: f64,
     },
     CloseThread(String),
+    /// The reader neared the top: draw the next turns, from memory or an older page.
     LoadEarlier(String),
+    /// Grow the window to entry `entry_id`, fetching older pages until it is in memory. The
+    /// reply says whether it is drawn.
+    LoadTo {
+        thread_id: String,
+        entry_id: String,
+        reply: oneshot::Sender<bool>,
+    },
     /// Saves the thread list for the next launch now (the app goes to the background).
     SaveShell,
     /// The window [`conn_cache::Engine::older`] read.
@@ -825,13 +833,35 @@ impl ConnCore {
         let _ = self.ctrl_tx.send(PumpControl::CloseThread(thread_id));
     }
 
-    /// Loads older rows above an open thread: from the device, else from the server. The next
-    /// snapshot carries them.
+    /// The reader neared the top of an open thread: the next snapshot draws its next turns,
+    /// from rows in memory, else from an older page read from the device or the server.
     pub fn load_earlier(&self, thread_id: String) {
         if self.disconnected.load(Ordering::Acquire) {
             return;
         }
         let _ = self.ctrl_tx.send(PumpControl::LoadEarlier(thread_id));
+    }
+
+    /// Draws an open thread down from prompt `entry_id` (from the outline), loading older rows
+    /// from the device, else the server, until it is in memory. `false` when it was not found,
+    /// a page failed, or the thread closed; the next snapshot carries the rows when `true`.
+    pub async fn load_to(&self, thread_id: String, entry_id: String) -> bool {
+        if self.disconnected.load(Ordering::Acquire) {
+            return false;
+        }
+        let (reply, rx) = oneshot::channel();
+        if self
+            .ctrl_tx
+            .send(PumpControl::LoadTo {
+                thread_id,
+                entry_id,
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     /// Dispatches a user message to `thread_id` via `orchestration.dispatchCommand`.
@@ -1524,6 +1554,15 @@ struct PumpState {
     coalescer: SnapshotCoalescer,
     /// The last thread snapshot handed to the listener, per open thread.
     published: HashMap<String, FfiThreadSnapshot>,
+    /// The drawn turns of each open thread: the newest few on open, more as the reader nears
+    /// the top.
+    windows: HashMap<String, conn_state::TurnWindow>,
+    /// Open threads whose older page is on its way.
+    earlier_in_flight: HashSet<String>,
+    /// Open threads whose last older page could not be read.
+    earlier_failed: HashSet<String>,
+    /// A prompt to draw, per open thread, and who waits for it ([`PumpControl::LoadTo`]).
+    seeks: HashMap<String, (String, oneshot::Sender<bool>)>,
     /// Replies on their way, per thread.
     outbox: HashMap<String, Vec<crate::outbox::PendingSend>>,
     /// The server's clock minus ours (ms), from the config's `serverTime`.
@@ -1574,6 +1613,10 @@ impl PumpState {
             pending_older_page: None,
             coalescer: SnapshotCoalescer::default(),
             published: HashMap::new(),
+            windows: HashMap::new(),
+            earlier_in_flight: HashSet::new(),
+            earlier_failed: HashSet::new(),
+            seeks: HashMap::new(),
             outbox: HashMap::new(),
             server_clock_offset_ms: 0,
             status_changed_at_ms: now_epoch_ms(),
@@ -1816,6 +1859,11 @@ impl PumpState {
             PumpControl::OpenThread(thread_id) => {
                 self.open_threads.insert(thread_id.clone());
                 self.ended_threads.remove(&thread_id);
+                // Every open starts on the newest turns, whatever an earlier open drew.
+                self.windows
+                    .insert(thread_id.clone(), conn_state::TurnWindow::new());
+                self.seeks.remove(&thread_id);
+                self.earlier_failed.remove(&thread_id);
                 if conn_client::perf::enabled() {
                     self.perf_drawn_pending.insert(thread_id.clone());
                 }
@@ -1848,6 +1896,9 @@ impl PumpState {
             PumpControl::CloseThread(thread_id) => {
                 self.open_threads.remove(&thread_id);
                 self.ended_threads.remove(&thread_id);
+                self.windows.remove(&thread_id);
+                self.seeks.remove(&thread_id);
+                self.earlier_failed.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
                 self.published.remove(&thread_id);
                 if let Some(engine) = &mut self.engine {
@@ -1860,23 +1911,36 @@ impl PumpState {
                 true
             }
             PumpControl::LoadEarlier(thread_id) => {
-                if let Some(pending) = self.engine.as_mut().and_then(|e| e.older(&thread_id)) {
-                    self.coalescer.mark_thread(&thread_id);
-                    let tx = self.ctrl_tx.clone();
-                    tokio::spawn(async move {
-                        let window = pending.await.ok().flatten();
-                        let _ = tx.send(PumpControl::FinishEarlier { thread_id, window });
-                    });
+                self.load_earlier(&thread_id);
+                true
+            }
+            PumpControl::LoadTo {
+                thread_id,
+                entry_id,
+                reply,
+            } => {
+                if self.open_threads.contains(&thread_id) {
+                    self.seeks.insert(thread_id.clone(), (entry_id, reply));
+                    self.continue_seek(&thread_id, true);
+                } else {
+                    let _ = reply.send(false);
                 }
                 true
             }
             PumpControl::FinishEarlier { thread_id, window } => {
+                self.earlier_in_flight.remove(&thread_id);
+                if window.is_none() {
+                    self.earlier_failed.insert(thread_id.clone());
+                }
                 if let Some(engine) = &mut self.engine {
                     let added = engine.finish_older(&thread_id, window);
                     conn_client::perf_log!("ffi.earlier thread={thread_id} added={added}");
                     if self.open_threads.contains(&thread_id) {
                         self.coalescer.force_thread(&thread_id);
                     }
+                    // A page that added nothing ends a seek, so a failing server is not asked
+                    // again and again.
+                    self.continue_seek(&thread_id, added > 0);
                 }
                 true
             }
@@ -1949,6 +2013,8 @@ impl PumpState {
                 }
                 self.open_threads.insert(thread_id.clone());
                 self.ended_threads.remove(&thread_id);
+                self.windows
+                    .insert(thread_id.clone(), conn_state::TurnWindow::new());
                 self.published.remove(&thread_id);
                 self.open_in_engine(&thread_id);
                 let _ = reply.send(());
@@ -2401,20 +2467,100 @@ impl PumpState {
         self.publish_shell(build_shell_snapshot(&self.shell));
     }
 
-    /// Builds an open thread's snapshot, with its pending replies, and hands it over unless it
-    /// equals the last one.
+    /// The reader neared the top of `thread_id`: draws its next turns in memory, or asks the
+    /// engine for an older page (the device, else the server) and draws turns of it on arrival.
+    fn load_earlier(&mut self, thread_id: &str) {
+        let Some(state) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.thread(thread_id))
+        else {
+            return;
+        };
+        let window = self.windows.entry(thread_id.to_owned()).or_default();
+        match window.earlier(&state.entries, state.has_more_history) {
+            conn_state::Earlier::Revealed => self.coalescer.force_thread(thread_id),
+            conn_state::Earlier::Fetch => {
+                self.fetch_earlier(thread_id);
+            }
+            conn_state::Earlier::Exhausted => {}
+        }
+    }
+
+    /// Asks the engine for an older page of `thread_id`. Whether one is on its way now.
+    fn fetch_earlier(&mut self, thread_id: &str) -> bool {
+        if self.earlier_in_flight.contains(thread_id) {
+            return true;
+        }
+        let Some(pending) = self.engine.as_mut().and_then(|e| e.older(thread_id)) else {
+            return false;
+        };
+        self.earlier_in_flight.insert(thread_id.to_owned());
+        self.earlier_failed.remove(thread_id);
+        self.coalescer.mark_thread(thread_id);
+        let tx = self.ctrl_tx.clone();
+        let thread_id = thread_id.to_owned();
+        tokio::spawn(async move {
+            let window = pending.await.ok().flatten();
+            let _ = tx.send(PumpControl::FinishEarlier { thread_id, window });
+        });
+        true
+    }
+
+    /// Moves the seek of `thread_id` on: draws its prompt once in memory, else fetches another
+    /// older page while `may_fetch`. A seek that cannot go on answers `false`.
+    fn continue_seek(&mut self, thread_id: &str, may_fetch: bool) {
+        let Some((entry_id, _)) = self.seeks.get(thread_id) else {
+            return;
+        };
+        let step = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.thread(thread_id))
+            .map(|state| {
+                self.windows.entry(thread_id.to_owned()).or_default().seek(
+                    &state.entries,
+                    entry_id,
+                    state.has_more_history,
+                )
+            });
+        let done = match step {
+            Some(conn_state::Seek::Shown) => {
+                self.coalescer.force_thread(thread_id);
+                Some(true)
+            }
+            Some(conn_state::Seek::Fetch) if may_fetch && self.fetch_earlier(thread_id) => None,
+            _ => Some(false),
+        };
+        if let Some(shown) = done
+            && let Some((_, reply)) = self.seeks.remove(thread_id)
+        {
+            let _ = reply.send(shown);
+        }
+    }
+
+    /// Builds an open thread's snapshot of its window's turns, with its pending replies, and
+    /// hands it over unless it equals the last one.
     fn publish_thread(&mut self, thread_id: &str) {
         if !self.open_threads.contains(thread_id) {
             return;
         }
-        let Some(state) = self.thread(thread_id) else {
+        let Some(state) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.thread(thread_id))
+        else {
             return;
         };
+        let window = self.windows.entry(thread_id.to_owned()).or_default();
+        window.settle(&state.entries);
+        let start = window.start(&state.entries);
         let meta = self.resolve_thread_meta(thread_id);
         let mut snapshot =
-            build_thread_snapshot(state, meta.as_ref(), self.server_config.catalog());
+            build_thread_snapshot_from(state, meta.as_ref(), self.server_config.catalog(), start);
         self.stats.projections += 1;
         snapshot.server_clock_offset_ms = self.server_clock_offset_ms;
+        snapshot.earlier_failed = self.earlier_failed.contains(thread_id);
         if let Some(sends) = self.outbox.get_mut(thread_id) {
             crate::outbox::apply(&mut snapshot, sends);
             if sends.is_empty() {

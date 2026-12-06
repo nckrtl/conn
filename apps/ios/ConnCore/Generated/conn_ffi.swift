@@ -788,8 +788,8 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func launchThread(projectId: String, text: String) async throws  -> String
     
     /**
-     * Loads older rows above an open thread: from the device, else from the server. The next
-     * snapshot carries them.
+     * The reader neared the top of an open thread: the next snapshot draws its next turns,
+     * from rows in memory, else from an older page read from the device or the server.
      */
     func loadEarlier(threadId: String) 
     
@@ -797,6 +797,13 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Reads one server-owned settled cursor without blocking incoming shell changes.
      */
     func loadOlderSettled() async throws 
+    
+    /**
+     * Draws an open thread down from prompt `entry_id` (from the outline), loading older rows
+     * from the device, else the server, until it is in memory. `false` when it was not found,
+     * a page failed, or the thread closed; the next snapshot carries the rows when `true`.
+     */
+    func loadTo(threadId: String, entryId: String) async  -> Bool
     
     /**
      * Marks `thread_id` unread so it appears as unseen (`thread.mark-unread`).
@@ -1378,8 +1385,8 @@ open func launchThread(projectId: String, text: String)async throws  -> String  
 }
     
     /**
-     * Loads older rows above an open thread: from the device, else from the server. The next
-     * snapshot carries them.
+     * The reader neared the top of an open thread: the next snapshot draws its next turns,
+     * from rows in memory, else from an older page read from the device or the server.
      */
 open func loadEarlier(threadId: String)  {try! rustCall() {
         uniffiCallStatus in
@@ -1406,6 +1413,28 @@ open func loadOlderSettled()async throws   {
             freeFunc: ffi_conn_ffi_rust_future_free_void,
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Draws an open thread down from prompt `entry_id` (from the outline), loading older rows
+     * from the device, else the server, until it is in memory. `false` when it was not found,
+     * a page failed, or the thread closed; the next snapshot carries the rows when `true`.
+     */
+open func loadTo(threadId: String, entryId: String)async  -> Bool  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_conncore_load_to(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(threadId),FfiConverterString.lower(entryId)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_i8,
+            completeFunc: ffi_conn_ffi_rust_future_complete_i8,
+            freeFunc: ffi_conn_ffi_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: nil
+            
         )
 }
     
@@ -3718,7 +3747,7 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 
 
 /**
- * UniFFI handle to the Orbit Gateway client, Reverb realtime follower, and Tokio runtime.
+ * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and Tokio runtime.
  */
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
@@ -3900,13 +3929,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func startProjectThread(target: FfiOrbitProjectTarget, text: String, listener: CoreListener) async throws  -> FfiStartedOrbitThread
     
     /**
-     * Starts Orbit's Reverb WebSocket + 30 s fallback poll follower (`conn_orbit::realtime`)
-     * and forwards task/fleet/profile invalidations to `listener`. Replaces any active follower.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
+     * `PROFILE_NOTICES`, plus a
+     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
+     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Replaces any active follower.
      */
     func startRealtime(listener: OrbitListener) 
     
     /**
-     * Stops the active Reverb realtime follower, if any. Safe to call more than once.
+     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
      */
     func stopRealtime() 
     
@@ -3952,7 +3984,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
 }
 /**
- * UniFFI handle to the Orbit Gateway client, Reverb realtime follower, and Tokio runtime.
+ * UniFFI handle to the Orbit Gateway client, NATS realtime follower, and Tokio runtime.
  */
 open class OrbitCore: OrbitCoreProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -4443,8 +4475,11 @@ open func startProjectThread(target: FfiOrbitProjectTarget, text: String, listen
 }
     
     /**
-     * Starts Orbit's Reverb WebSocket + 30 s fallback poll follower (`conn_orbit::realtime`)
-     * and forwards task/fleet/profile invalidations to `listener`. Replaces any active follower.
+     * Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
+     * `PROFILE_NOTICES`, plus a
+     * 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds
+     * the private profile channel from `GET /api/v1/conn/me` and renews it every 5 minutes.
+     * Replaces any active follower.
      */
 open func startRealtime(listener: OrbitListener)  {try! rustCall() {
         uniffiCallStatus in
@@ -4456,7 +4491,7 @@ open func startRealtime(listener: OrbitListener)  {try! rustCall() {
 }
     
     /**
-     * Stops the active Reverb realtime follower, if any. Safe to call more than once.
+     * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
      */
 open func stopRealtime()  {try! rustCall() {
         uniffiCallStatus in
@@ -4627,13 +4662,13 @@ public protocol OrbitListener: AnyObject, Sendable {
     func onTasksChanged(taskId: Int64?) 
     
     /**
-     * Fired when the Reverb realtime follower transitions between `Connecting`, `Live`, and
+     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
      * `Polling`.
      */
     func onRealtimeStatus(status: FfiTasksLiveStatus) 
     
     /**
-     * Fired when a Node or Instance changed on the shared `private-orbit` Reverb channel.
+     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
      */
     func onFleetChanged() 
     
@@ -4716,7 +4751,7 @@ open func onTasksChanged(taskId: Int64?)  {try! rustCall() {
 }
     
     /**
-     * Fired when the Reverb realtime follower transitions between `Connecting`, `Live`, and
+     * Fired when the Orbit NATS realtime follower transitions between `Connecting`, `Live`, and
      * `Polling`.
      */
 open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
@@ -4729,7 +4764,7 @@ open func onRealtimeStatus(status: FfiTasksLiveStatus)  {try! rustCall() {
 }
     
     /**
-     * Fired when a Node or Instance changed on the shared `private-orbit` Reverb channel.
+     * Fired when a Node or Instance changed on the Orbit NATS `EVENTS` stream.
      */
 open func onFleetChanged()  {try! rustCall() {
         uniffiCallStatus in
@@ -12116,6 +12151,10 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
      */
     public var hasEarlier: Bool
     public var loadingEarlier: Bool
+    /**
+     * The last older page could not be read (offline, or the server failed): nothing came in.
+     */
+    public var earlierFailed: Bool
     public var threadId: String
     public var projectId: String?
     public var title: String?
@@ -12160,7 +12199,10 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
     public init(
         /**
          * Older rows exist above the first entry ([`crate::ConnCore::load_earlier`] reads them).
-         */hasEarlier: Bool, loadingEarlier: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
+         */hasEarlier: Bool, loadingEarlier: Bool, 
+        /**
+         * The last older page could not be read (offline, or the server failed): nothing came in.
+         */earlierFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
         /**
          * Approvals still waiting for an answer, in timeline order; the card above the composer
          * shows the first (Conn mobile's `activePendingApproval`).
@@ -12183,6 +12225,7 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          */turnAgents: FfiTurnAgents?) {
         self.hasEarlier = hasEarlier
         self.loadingEarlier = loadingEarlier
+        self.earlierFailed = earlierFailed
         self.threadId = threadId
         self.projectId = projectId
         self.title = title
@@ -12221,6 +12264,7 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
             try FfiThreadSnapshot(
                 hasEarlier: FfiConverterBool.read(from: &buf), 
                 loadingEarlier: FfiConverterBool.read(from: &buf), 
+                earlierFailed: FfiConverterBool.read(from: &buf), 
                 threadId: FfiConverterString.read(from: &buf), 
                 projectId: FfiConverterOptionString.read(from: &buf), 
                 title: FfiConverterOptionString.read(from: &buf), 
@@ -12245,6 +12289,7 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
     public static func write(_ value: FfiThreadSnapshot, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.hasEarlier, into: &buf)
         FfiConverterBool.write(value.loadingEarlier, into: &buf)
+        FfiConverterBool.write(value.earlierFailed, into: &buf)
         FfiConverterString.write(value.threadId, into: &buf)
         FfiConverterOptionString.write(value.projectId, into: &buf)
         FfiConverterOptionString.write(value.title, into: &buf)
@@ -20969,10 +21014,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_launch_thread() != 45360) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_load_earlier() != 32483) {
+    if (uniffi_conn_ffi_checksum_method_conncore_load_earlier() != 28746) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_load_older_settled() != 10868) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_conncore_load_to() != 18768) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_mark_thread_unread() != 59744) {
@@ -21149,10 +21197,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 57216) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 13160) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 64214) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 49359) {
@@ -21170,10 +21218,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed() != 39529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 9989) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_realtime_status() != 18806) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 3275) {
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed() != 28361) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 28485) {

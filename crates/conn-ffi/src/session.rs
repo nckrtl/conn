@@ -1451,7 +1451,16 @@ impl ConnSession {
                         .as_ref()
                         .and_then(|shell| shell.find_thread(&thread.thread_id))
                         .map(crate::types::ThreadSnapshotMeta::from_shell);
-                    crate::types::build_thread_snapshot(&thread, meta.as_ref(), &catalog)
+                    // The newest turns, as the open thread draws them.
+                    let mut window = conn_state::TurnWindow::new();
+                    window.settle(&thread.entries);
+                    let start = window.start(&thread.entries);
+                    crate::types::build_thread_snapshot_from(
+                        &thread,
+                        meta.as_ref(),
+                        &catalog,
+                        start,
+                    )
                 });
                 Some(FfiLaunchView {
                     shell: peek.shell.as_ref().map(crate::types::build_shell_snapshot),

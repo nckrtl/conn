@@ -26,7 +26,17 @@ const projects = ["conn", "orbit"].map((name) => ({
 }));
 const now = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
+// "long": 200 finished turns of a question, four commands and a reply. It is windowed like the
+// real server: the snapshot holds the newest 10 turns (at most 75 items) with a history cursor,
+// older pages come from `/api/orchestration/threads/long/history` (at most 20 turns, 75 items),
+// and the outline and prompt window answer for every prompt.
+const LONG_TURNS = Number(process.env.LONG_TURNS ?? 200);
+const LONG_COMMANDS = 4;
+const commandTemplate = read("thread_permission_stream.json")
+  .map((item) => item.event?.payload)
+  .find((p) => p?.type === "command_execution" && p.status === "completed");
 const threadDefs = [
+  { id: "long", title: "Feed: 200 turns with tools", pairs: LONG_TURNS, running: false, long: true },
   { id: "feed", title: "Feed: long finished thread", pairs: 30, running: false },
   { id: "stream", title: "Feed: streaming reply", pairs: 20, running: true },
   { id: "tall", title: "Feed: tall rows and images", pairs: 14, running: false, tall: true },
@@ -52,6 +62,7 @@ let olderHistory = false;
 let held = [];
 const sockets = new Set();
 let refuseUntil = 0;
+let historyRequests = 0;
 
 // A 300 x 900 PNG, so a loaded image is taller than the 4:3 tile it shows before it loads.
 function png(width, height) {
@@ -165,7 +176,91 @@ function buildProjection(id) {
   return p;
 }
 
+// The long thread's turns, each its run, messages and items in order.
+let longTurns = null;
+function buildLongTurns() {
+  const p = structuredClone(stream.projection);
+  const template = p.runs[0];
+  const id = "long";
+  const turns = [];
+  let ordinal = 0;
+  for (let n = 0; n < LONG_TURNS; n++) {
+    ordinal++;
+    const at = iso(now - (LONG_TURNS - n) * 3 * 60_000);
+    const run = { ...template, id: "run:long:" + n, ordinal, status: "completed", completedAt: at, threadId: id,
+      userMessageId: "lu" + n, requestedAt: at, startedAt: at, queuePosition: null, rootNodeId: "node:run:long:" + n + ":root" };
+    const user = "Question " + (n + 1) + ": " + (n % 3 === 0 ? "why does the feed keep its place when rows above it change height?" : "keep going.");
+    const items = [turnItem(run, "lu" + n, "user", user, at, id, ordinal * 1000000 + 1)];
+    const messages = [message(run, "lu" + n, "user", user, at, id)];
+    for (let c = 0; c < LONG_COMMANDS; c++) {
+      items.push({ ...commandTemplate, id: "turn-item:lc" + n + "-" + c, input: "cargo test -p conn-state -- turn" + n + " case" + c,
+        output: "running 12 tests\ntest result: ok. 12 passed; 0 failed", ordinal: ordinal * 1000000 + 2 + c, runId: run.id,
+        threadId: id, nodeId: run.rootNodeId, nativeItemRef: null, providerThreadId: null, providerTurnId: null,
+        startedAt: at, completedAt: at, updatedAt: at });
+    }
+    const reply = [paragraph(n + 1), "", ...Array.from({ length: 2 + (n % 4) }, (_, k) => "- Point " + (k + 1) + " of reply " + (n + 1) + ".")].join("\n");
+    items.push(turnItem(run, "la" + n, "assistant", reply, at, id, ordinal * 1000000 + 2 + LONG_COMMANDS));
+    messages.push(message(run, "la" + n, "assistant", reply, at, id));
+    turns.push({ run, items, messages, user, reply });
+  }
+  return turns;
+}
+
+// The turns before `end` the server would send: back to `maxTurns` turns or `maxItems` items.
+function longWindow(end, maxTurns, maxItems) {
+  let start = end;
+  let count = 0;
+  while (start > 0 && end - start < maxTurns && count + longTurns[start - 1].items.length <= maxItems) {
+    start--;
+    count += longTurns[start].items.length;
+  }
+  return start;
+}
+
+function longProjection(start, end) {
+  const p = structuredClone(stream.projection);
+  const thread = threads.find((t) => t.id === "long");
+  Object.assign(p.thread, { id: "long", title: thread.title, projectId: thread.projectId, branch: thread.branch });
+  const slice = longTurns.slice(start, end);
+  p.runs = slice.map((t) => t.run);
+  p.turnItems = slice.flatMap((t) => t.items);
+  p.messages = slice.flatMap((t) => t.messages);
+  p.subagents = [];
+  p.visibleTurnItems = [];
+  return p;
+}
+
+function longPage(cursor) {
+  const end = Number(String(cursor).split(":")[1] ?? 0);
+  const start = longWindow(end, 20, 75);
+  const items = longTurns.slice(start, end).flatMap((t) => t.items).map((item, i) => ({
+    position: i, visibility: "local", sourceThreadId: "long", sourceItemId: item.id, item }));
+  return { snapshotSequence: sequences.get("long") ?? 1, items, nextCursor: start > 0 ? "long:" + start : null, hasMoreHistory: start > 0 };
+}
+
+// The prompt window: the turn of `entryId` and the turns around it.
+function longPromptWindow(entryId) {
+  const n = longTurns.findIndex((t) => t.items[0].id === entryId);
+  const start = Math.max(0, n - 2);
+  const end = Math.min(longTurns.length, n + 3);
+  const items = longTurns.slice(start, end).flatMap((t) => t.items).map((item, i) => ({
+    position: i, visibility: "local", sourceThreadId: "long", sourceItemId: item.id, item }));
+  return { snapshotSequence: 1, items, nextCursor: start > 0 ? "long:" + start : null, hasMoreHistory: start > 0 };
+}
+
+function longOutline() {
+  return { snapshotSequence: 1, markers: longTurns.map((t) => ({ entryId: t.items[0].id, preview: t.user,
+    assistantPreview: t.reply.slice(0, 80), isAgentPrompt: false, hasCheckpoint: false, hasError: false })) };
+}
+
 function snapshot(id) {
+  if (id === "long") {
+    longTurns ??= buildLongTurns();
+    sequences.set(id, sequences.get(id) ?? 1);
+    const start = longWindow(longTurns.length, 10, 75);
+    return { kind: "snapshot", snapshotSequence: sequences.get(id), projection: longProjection(start, longTurns.length),
+      ...(start > 0 ? { historyCursor: "long:" + start, hasMoreHistory: true } : {}) };
+  }
   if (!projections.has(id)) {
     projections.set(id, buildProjection(id));
     sequences.set(id, sequences.get(id) ?? 1);
@@ -235,6 +330,20 @@ const server = Bun.serve({
       return Response.json({ extra: extraReplies });
     }
     if (path.startsWith("/assets/")) return new Response(tallImage, { headers: { "content-type": "image/png" } });
+    if (path === "/api/orchestration/threads/long/history") {
+      longTurns ??= buildLongTurns();
+      historyRequests++;
+      return Response.json(longPage(url.searchParams.get("cursor")));
+    }
+    if (path === "/api/orchestration/threads/long/window") {
+      longTurns ??= buildLongTurns();
+      return Response.json(longPromptWindow(url.searchParams.get("entryId")));
+    }
+    if (path === "/api/orchestration/threads/long/outline") {
+      longTurns ??= buildLongTurns();
+      return Response.json(longOutline());
+    }
+    if (path === "/stats") return Response.json({ historyRequests });
     if (path.endsWith("/outline")) return Response.json({ snapshotSequence: 1, markers: [] });
     if (path === "/api/auth/session") return Response.json({ authenticated: true });
     if (path === "/oauth/token") return Response.json({ access_token: "fixture" });

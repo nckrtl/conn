@@ -627,6 +627,11 @@ void uniffi_conn_ffi_fn_method_conncore_load_earlier(uint64_t ptr, RustBuffer th
 uint64_t uniffi_conn_ffi_fn_method_conncore_load_older_settled(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_TO
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_TO
+uint64_t uniffi_conn_ffi_fn_method_conncore_load_to(uint64_t ptr, RustBuffer thread_id, RustBuffer entry_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_MARK_THREAD_UNREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_MARK_THREAD_UNREAD
 uint64_t uniffi_conn_ffi_fn_method_conncore_mark_thread_unread(uint64_t ptr, RustBuffer thread_id
@@ -1870,6 +1875,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_load_earlier(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
 uint16_t uniffi_conn_ffi_checksum_method_conncore_load_older_settled(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_TO
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_TO
+uint16_t uniffi_conn_ffi_checksum_method_conncore_load_to(void
     
 );
 #endif

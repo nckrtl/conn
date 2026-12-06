@@ -752,6 +752,35 @@ pub trait Engine: Send + Sync {
         )))
     }
 
+    /// `annotations.enqueue`: queues one annotation run per record of `annotations` (the
+    /// project's `AnnotationRecord`s, in order) on `thread_id`. Returns the runs it queued; a
+    /// done or already queued annotation gets none. `Rejected` holds the reason the thread
+    /// refused them (missing or archived).
+    fn enqueue_annotations(
+        &self,
+        _thread_id: String,
+        _project_id: String,
+        _annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<Vec<String>, EngineError<String>>> {
+        unsupported("annotation runs")
+    }
+
+    /// Brings every queued annotation run of `project_id` up to date with `annotations`, the
+    /// project's `AnnotationRecord`s now: a removed one leaves its run, and a run left empty is
+    /// cancelled.
+    fn refresh_annotation_runs(
+        &self,
+        _project_id: String,
+        _annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// The projects with a queued annotation run, for a refresh at start.
+    fn annotation_run_projects(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
     /// Records a secret card without exposing an internal command through client dispatch.
     fn record_secret_request(&self, _input: Value) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Err(

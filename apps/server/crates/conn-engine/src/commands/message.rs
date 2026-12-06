@@ -60,6 +60,11 @@ pub(super) struct MessageDispatch {
     /// The run's provider instance's capabilities, which the engine adds before the command
     /// reaches its handler (`ensureContextHandoff` for a provider switch).
     pub(super) target_capabilities: Option<Value>,
+    /// Set by `annotation.enqueue` only (`{projectId, annotations}`): the run is an annotation
+    /// run, and it always queues. A client's `message.dispatch` never carries it: the contract
+    /// command has no such field.
+    #[serde(default)]
+    pub(super) annotation_run: Option<Value>,
 }
 
 /// How a message reaches the thread, after the busy-thread rules.
@@ -432,6 +437,9 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     };
     let (delivery, interrupt) = if hold_follow_up {
         (Delivery::Queue { first: true }, None)
+    } else if c.annotation_run.is_some() {
+        // An annotation queues behind what is there; `annotation.enqueue` starts the queue.
+        (Delivery::Queue { first: false }, None)
     } else {
         delivery(tx, &mut c, goal.as_ref())?
     };
@@ -651,6 +659,9 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
     if fresh {
         run["freshContext"] = json!(true);
     }
+    if let Some(annotation_run) = &c.annotation_run {
+        super::annotations::run_fields(&mut run, annotation_run);
+    }
     // An explicit steer into a turn whose provider turn is not running yet waits as a queued
     // run and becomes a steer once it runs (`deliverDeferredSteers`).
     let explicit_steer = c.dispatch_mode.kind == "steer_active"
@@ -750,6 +761,10 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         if c.model_selection.is_none() {
             message["followsThreadSelection"] = json!(true);
         }
+    }
+    // An annotation run follows the thread's selection when it starts.
+    if c.annotation_run.is_some() && c.model_selection.is_none() {
+        message["followsThreadSelection"] = json!(true);
     }
     sender_fields(&mut message, &c);
     if let Some(mode) = &c.idle_compaction {

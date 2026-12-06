@@ -1,0 +1,171 @@
+//! The request stack of the open thread puts an approval before a question, whatever came first.
+//! Answering the approval shows the question next, and no waiting request is ever dropped.
+
+use conn_state::{PendingRequest, ThreadState, TimelineEntry};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
+
+use super::{kitchen_sink_shell, kitchen_sink_thread, mount_app};
+use crate::app::ConnApp;
+
+const THREAD: &str = "thread-selected";
+const APPROVAL_ENTRY: &str = "approval-1";
+const APPROVAL_REQUEST: &str = "req-approval-1";
+/// The kitchen sink's pending question.
+const QUESTION_ENTRY: &str = "input-1";
+
+/// The kitchen sink thread with its pending question only.
+fn with_question() -> ThreadState {
+    let mut thread = kitchen_sink_thread();
+    thread
+        .entries
+        .retain(|entry| !matches!(entry, TimelineEntry::SecretRequest { .. }));
+    thread
+}
+
+/// The kitchen sink thread with its pending question removed.
+fn without_question() -> ThreadState {
+    let mut thread = with_question();
+    thread
+        .entries
+        .retain(|entry| !matches!(entry, TimelineEntry::UserInputRequest { .. }));
+    thread
+}
+
+/// Adds a pending approval at the end of the timeline, so it is the newest entry.
+fn add_approval(thread: &mut ThreadState) {
+    thread.entries.push(TimelineEntry::Approval {
+        id: APPROVAL_ENTRY.to_owned(),
+        title: "cargo test -p conn-app".to_owned(),
+        detail: Some("command".to_owned()),
+    });
+    thread
+        .approval_requests
+        .insert(APPROVAL_ENTRY.to_owned(), APPROVAL_REQUEST.to_owned());
+    thread.pending_requests.insert(
+        APPROVAL_REQUEST.to_owned(),
+        PendingRequest {
+            answerable: true,
+            supports_feedback: false,
+        },
+    );
+}
+
+/// The server resolved the approval: its entry stays, but nothing waits for it.
+fn resolve_approval(thread: &mut ThreadState) {
+    thread.pending_requests.remove(APPROVAL_REQUEST);
+}
+
+fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
+    (window, app)
+}
+
+/// Shows `thread` as the server's next update of the open thread: a new revision, as every
+/// change of its requests brings.
+fn show(cx: &mut TestAppContext, app: &Entity<ConnApp>, mut thread: ThreadState) {
+    static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread.revision = REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test(THREAD.to_owned(), thread, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// The stack, top first, and which panel the window shows on top.
+fn stack(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) -> Vec<String> {
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let order = cx.read(|cx| chat.read(cx).request_stack_order_for_test());
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let approval_shown = window
+            .try_find(format!("approval-accept-{APPROVAL_REQUEST}"))
+            .is_some();
+        let question_shown = window
+            .try_find(format!("question-banner-{QUESTION_ENTRY}"))
+            .is_some();
+        match order.first().map(String::as_str) {
+            Some(top) if top.starts_with("approval:") => {
+                assert!(approval_shown && !question_shown, "{order:?}");
+            }
+            Some(top) if top.starts_with("question:") => {
+                assert!(question_shown && !approval_shown, "{order:?}");
+            }
+            _ => assert!(!approval_shown && !question_shown, "{order:?}"),
+        }
+    });
+    order
+}
+
+fn approval_then_question() -> Vec<String> {
+    vec![
+        format!("approval:{APPROVAL_ENTRY}"),
+        format!("question:{QUESTION_ENTRY}"),
+    ]
+}
+
+#[gpui_kit::test]
+fn an_approval_after_a_question_shows_on_top(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    show(cx, &app, with_question());
+    assert_eq!(
+        stack(cx, window, &app),
+        [format!("question:{QUESTION_ENTRY}")]
+    );
+
+    let mut thread = with_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread);
+    assert_eq!(stack(cx, window, &app), approval_then_question());
+}
+
+#[gpui_kit::test]
+fn an_approval_before_a_question_stays_on_top(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    let mut thread = without_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread);
+    assert_eq!(
+        stack(cx, window, &app),
+        [format!("approval:{APPROVAL_ENTRY}")]
+    );
+
+    // The question arrives later and waits behind the approval.
+    let mut thread = with_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread);
+    assert_eq!(stack(cx, window, &app), approval_then_question());
+}
+
+#[gpui_kit::test]
+fn answering_the_approval_shows_the_question_and_drops_nothing(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    show(cx, &app, with_question());
+    let mut thread = with_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread.clone());
+    // Both wait: the approval on top, the question behind it as one back layer.
+    assert_eq!(stack(cx, window, &app), approval_then_question());
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    assert_eq!(cx.read(|cx| chat.read(cx).request_stack_for_test()), (2, 1));
+
+    resolve_approval(&mut thread);
+    show(cx, &app, thread.clone());
+    assert_eq!(
+        stack(cx, window, &app),
+        [format!("question:{QUESTION_ENTRY}")]
+    );
+    assert_eq!(cx.read(|cx| chat.read(cx).request_stack_for_test()), (1, 0));
+
+    // Answering the question empties the stack.
+    for entry in &mut thread.entries {
+        if let TimelineEntry::UserInputRequest { pending, .. } = entry {
+            *pending = false;
+        }
+    }
+    show(cx, &app, thread);
+    assert!(stack(cx, window, &app).is_empty());
+}

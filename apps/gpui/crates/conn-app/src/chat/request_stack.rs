@@ -3,8 +3,10 @@
 //! showing behind it for the requests that wait their turn. Styled after the mobile composer
 //! panels of the approved desktop lab, with the desktop's 16px radius.
 //!
-//! The order is stable: a request keeps its slot until it is answered, and a new one joins at the
-//! back, so the card under the pointer never changes into another request.
+//! Approvals come before questions, as on the server's shell row: an approval of the thread or of
+//! a child shows on top, and questions and secret requests wait behind every approval. Within each
+//! group the newest request shows first, as the server picks it. No request hides or drops
+//! another: each stays in the stack until it is answered, and the next one then moves up.
 
 use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab};
 use gpui_kit::TestSupportExt as _;
@@ -44,23 +46,37 @@ pub(super) enum RequestKey {
     Child(String),
 }
 
-/// Keeps the requests in the order they arrived.
+impl RequestKey {
+    /// True for an approval, of the open thread or of a child. Questions and secret requests
+    /// wait behind every approval.
+    fn is_approval(&self) -> bool {
+        matches!(self, Self::Approval(_) | Self::Child(_))
+    }
+}
+
+/// Remembers when each waiting request arrived, to put the stack in order.
 #[derive(Debug, Default)]
 pub(super) struct RequestOrder {
-    known: Vec<RequestKey>,
+    /// The waiting requests, oldest first.
+    arrived: Vec<RequestKey>,
 }
 
 impl RequestOrder {
-    /// Takes the requests that wait now, in any order. Answered ones leave, new ones join at the
-    /// back in the order given, and the rest keep their places.
+    /// Takes the requests that wait now, oldest first. Answered ones leave, and new ones arrive
+    /// in the order given. Returns the stack: approvals first, then questions and secret requests,
+    /// each group newest first (`PENDING_REQUEST_SQL` in the server's `shell.rs`).
     pub(super) fn sync(&mut self, present: &[RequestKey]) -> Vec<RequestKey> {
-        self.known.retain(|key| present.contains(key));
+        self.arrived.retain(|key| present.contains(key));
         for key in present {
-            if !self.known.contains(key) {
-                self.known.push(key.clone());
+            if !self.arrived.contains(key) {
+                self.arrived.push(key.clone());
             }
         }
-        self.known.clone()
+        let newest_first = self.arrived.iter().rev();
+        let (mut stack, questions): (Vec<RequestKey>, Vec<RequestKey>) =
+            newest_first.cloned().partition(RequestKey::is_approval);
+        stack.extend(questions);
+        stack
     }
 }
 
@@ -101,6 +117,20 @@ impl ChatView {
             self.request_stack.len(),
             back_layers(self.request_stack.len()),
         )
+    }
+
+    /// The waiting requests, top first, as `approval:<entry>`, `question:<entry>`,
+    /// `secret:<entry>` or `child:<request>`.
+    pub(crate) fn request_stack_order_for_test(&self) -> Vec<String> {
+        self.request_stack
+            .iter()
+            .map(|key| match key {
+                RequestKey::Approval(id) => format!("approval:{id}"),
+                RequestKey::Question(id) => format!("question:{id}"),
+                RequestKey::Secret(id) => format!("secret:{id}"),
+                RequestKey::Child(id) => format!("child:{id}"),
+            })
+            .collect()
     }
 
     /// Types `value` into the masked field of the pending secret request `id`.
@@ -856,41 +886,85 @@ mod tests {
         assert_eq!((0..5).map(back_layers).collect::<Vec<_>>(), [0, 0, 1, 2, 2]);
     }
 
+    fn question(id: &str) -> RequestKey {
+        RequestKey::Question(id.to_owned())
+    }
+
+    fn secret(id: &str) -> RequestKey {
+        RequestKey::Secret(id.to_owned())
+    }
+
     #[test]
-    fn a_new_request_joins_at_the_back_and_never_takes_the_front() {
+    fn an_approval_shows_before_a_question_whatever_came_first() {
+        let mut order = RequestOrder::default();
+        assert_eq!(order.sync(&[question("q1")]), [question("q1")]);
+        assert_eq!(
+            order.sync(&[question("q1"), approval("a1")]),
+            [approval("a1"), question("q1")]
+        );
+
+        let mut order = RequestOrder::default();
+        assert_eq!(order.sync(&[approval("a1")]), [approval("a1")]);
+        assert_eq!(
+            order.sync(&[approval("a1"), question("q1")]),
+            [approval("a1"), question("q1")]
+        );
+    }
+
+    #[test]
+    fn a_childs_approval_also_shows_before_the_threads_question_and_secret() {
+        let mut order = RequestOrder::default();
+        order.sync(&[question("q1"), secret("s1")]);
+        assert_eq!(
+            order.sync(&[question("q1"), secret("s1"), child("c1")]),
+            [child("c1"), secret("s1"), question("q1")]
+        );
+    }
+
+    #[test]
+    fn each_group_shows_its_newest_request_first() {
+        let mut order = RequestOrder::default();
+        order.sync(&[approval("a1"), question("q1")]);
+        assert_eq!(
+            order.sync(&[approval("a1"), question("q1"), child("c1"), question("q2")]),
+            [child("c1"), approval("a1"), question("q2"), question("q1")]
+        );
+        // Requests that are waiting together on the first sync arrive in timeline order.
         let mut order = RequestOrder::default();
         assert_eq!(
-            order.sync(&[child("c1"), approval("a1")]),
-            [child("c1"), approval("a1")]
-        );
-        // The thread's own approval comes first in the timeline, but arrived later.
-        assert_eq!(
-            order.sync(&[approval("a2"), child("c1"), approval("a1")]),
-            [child("c1"), approval("a1"), approval("a2")]
+            order.sync(&[approval("a1"), question("q1"), approval("a2")]),
+            [approval("a2"), approval("a1"), question("q1")]
         );
     }
 
     #[test]
     fn an_answered_request_leaves_and_the_next_one_moves_up() {
         let mut order = RequestOrder::default();
-        order.sync(&[approval("a1"), approval("a2"), child("c1")]);
+        order.sync(&[question("q1"), approval("a1"), child("c1")]);
         assert_eq!(
-            order.sync(&[approval("a2"), child("c1")]),
-            [approval("a2"), child("c1")]
+            order.sync(&[question("q1"), approval("a1")]),
+            [approval("a1"), question("q1")]
         );
-        assert_eq!(order.sync(&[child("c1")]), [child("c1")]);
+        assert_eq!(order.sync(&[question("q1")]), [question("q1")]);
         assert!(order.sync(&[]).is_empty());
     }
 
     #[test]
-    fn a_released_request_waits_at_the_back_again() {
+    fn nothing_waiting_is_ever_dropped() {
         let mut order = RequestOrder::default();
-        order.sync(&[approval("a1"), approval("a2")]);
-        // The typing guard holds a1 for a moment.
-        assert_eq!(order.sync(&[approval("a2")]), [approval("a2")]);
-        assert_eq!(
-            order.sync(&[approval("a1"), approval("a2")]),
-            [approval("a2"), approval("a1")]
-        );
+        let mut present = Vec::new();
+        for key in [
+            question("q1"),
+            approval("a1"),
+            secret("s1"),
+            child("c1"),
+            question("q2"),
+            approval("a2"),
+        ] {
+            present.push(key);
+            let stack = order.sync(&present);
+            assert_eq!(stack.len(), present.len());
+            assert!(present.iter().all(|key| stack.contains(key)), "{stack:?}");
+        }
     }
 }

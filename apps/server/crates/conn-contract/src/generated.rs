@@ -5158,6 +5158,38 @@ pub struct OrchestrationV2Run {
     pub workspace_preparation: Option<OrchestrationV2ThreadLaunchWorkspaceStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_context: Option<bool>,
+    /// Conn: `annotation` for a run that sends annotations. Absent for a message run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OrchestrationV2RunKind>,
+    /// Conn: the project on this server whose annotations an annotation run sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_project_id: Option<String>,
+    /// Conn: the annotations an annotation run sends, in order. While queued, the ids it was
+    /// enqueued with, less removed ones; once started, the ones its prompt named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_ids: Option<Vec<String>>,
+    /// Conn: each of `annotationIds` as the server last read it, for the queue's rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Vec<OrchestrationV2RunAnnotation>>,
+}
+
+/// Conn: what an `OrchestrationV2Run` sends. A run without `kind` sends its message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrchestrationV2RunKind {
+    #[serde(rename = "annotation")]
+    Annotation,
+}
+
+/// Conn: one annotation of an annotation run, as the server last read it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2RunAnnotation {
+    pub id: String,
+    pub number: i64,
+    pub comment: String,
+    pub status: AnnotationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -10381,6 +10413,31 @@ pub struct AnnotationProjectInput {
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationList {
     pub annotations: Vec<AnnotationRecord>,
+}
+
+/// Conn: `annotations.enqueue`. Queues one annotation run per id on `threadId`, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationEnqueueInput {
+    pub project_id: String,
+    pub thread_id: String,
+    pub annotation_ids: Vec<String>,
+}
+
+/// Conn: the runs `annotations.enqueue` queued. An id already queued, or done, gets none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationEnqueueResult {
+    pub run_ids: Vec<String>,
+}
+
+/// Conn: `annotations.update`. Replaces one annotation's comment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationUpdateInput {
+    pub project_id: String,
+    pub id: String,
+    pub comment: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25005,6 +25062,13 @@ pub mod rpc {
             pub type Success = AnnotationCreateResult;
             pub type Error = AnnotationsCreateError;
         }
+        /// `annotations.enqueue` (Conn)
+        pub mod enqueue {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationEnqueueInput;
+            pub type Success = AnnotationEnqueueResult;
+            pub type Error = AnnotationsCreateError;
+        }
         /// `annotations.remove`
         pub mod remove {
             use crate::{support::*, *};
@@ -25018,6 +25082,13 @@ pub mod rpc {
             pub type Payload = AnnotationProjectInput;
             pub type Item = AnnotationList;
             pub type Error = AnnotationsRemoveError;
+        }
+        /// `annotations.update` (Conn)
+        pub mod update {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationUpdateInput;
+            pub type Success = AnnotationCreateResult;
+            pub type Error = AnnotationsCreateError;
         }
     }
     pub mod assets {

@@ -181,6 +181,11 @@ pub(crate) trait Layers {
     fn set_running(&mut self, run: bool);
     /// The current turn, for a still glyph GPUI paints in a layer's place.
     fn turns(&self) -> f64;
+    /// The root layer's timing, `(speed, timeOffset, shown turn)`, where there is one.
+    #[cfg(feature = "badge-bench")]
+    fn root_timing(&self) -> Option<(f32, f64, f64)> {
+        None
+    }
 }
 
 /// What the host's motion state carries between frames.
@@ -193,8 +198,8 @@ struct Motion {
 }
 
 /// Whether glyphs may turn in `window` now.
-fn may_turn(window: &Window, cx: &App, ignore_focus: bool) -> bool {
-    (ignore_focus || window.is_window_active() && window.is_visible()) && !cx.reduce_motion()
+fn may_turn(window: &Window, cx: &App) -> bool {
+    window.is_window_active() && window.is_visible() && !cx.reduce_motion()
 }
 
 /// Paints each slot's glyph still, turned `turns` of a full turn.
@@ -235,8 +240,6 @@ pub(crate) struct TurningHost {
     layers: SharedLayers,
     attach_tried: Rc<Cell<bool>>,
     motion: Rc<RefCell<Motion>>,
-    /// The bench turns glyphs in a window it never activates.
-    ignore_focus: bool,
     /// Whether GPUI painted the glyphs in the last frame, for tests.
     #[cfg(test)]
     gpui_painted: Rc<Cell<bool>>,
@@ -253,7 +256,6 @@ impl TurningHost {
             layers: Rc::default(),
             attach_tried: Rc::default(),
             motion: Rc::default(),
-            ignore_focus: false,
             #[cfg(test)]
             gpui_painted: Rc::default(),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -290,10 +292,13 @@ impl TurningHost {
         self.covered.set(covered);
     }
 
-    /// The bench's window is never activated; its glyphs turn anyway.
+    /// The Core Animation root's timing, `(speed, timeOffset, shown turn)`, for the bench.
     #[cfg(feature = "badge-bench")]
-    pub(crate) fn ignore_focus(&mut self) {
-        self.ignore_focus = true;
+    pub(crate) fn root_timing(&self) -> Option<(f32, f64, f64)> {
+        self.layers
+            .borrow()
+            .as_ref()
+            .and_then(|layers| layers.root_timing())
     }
 
     /// Uses `layers` instead of Core Animation's (tests).
@@ -311,7 +316,7 @@ impl TurningHost {
 
     /// Stops the turn without waiting for a frame: a hidden window may draw none.
     fn stop_now(&self, window: &Window, cx: &App) {
-        if !may_turn(window, cx, self.ignore_focus)
+        if !may_turn(window, cx)
             && let Some(layers) = self.layers.borrow_mut().as_mut()
         {
             layers.set_running(false);
@@ -327,7 +332,6 @@ impl Render for TurningHost {
         let layers = Rc::clone(&self.layers);
         let attach_tried = Rc::clone(&self.attach_tried);
         let motion = Rc::clone(&self.motion);
-        let ignore_focus = self.ignore_focus;
         #[cfg(test)]
         let gpui_painted = Rc::clone(&self.gpui_painted);
         let this = cx.weak_entity();
@@ -343,7 +347,7 @@ impl Render for TurningHost {
                     || overlays > 0
                     || watched.iter().any(Covers::any)
                     || cx.has_active_drag();
-                let run = !slots.is_empty() && may_turn(window, cx, ignore_focus);
+                let run = !slots.is_empty() && may_turn(window, cx);
                 let mut layers = layers.borrow_mut();
                 if layers.is_none() && !attach_tried.replace(true) {
                     #[cfg(target_os = "macos")]

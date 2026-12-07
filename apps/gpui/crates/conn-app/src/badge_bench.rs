@@ -2,13 +2,13 @@
 //! `CONN_BADGE_BENCH=<turning badges>`). Never in a release build.
 //!
 //! Opens a `ConnApp` window on the demo path (no server; point `HOME` somewhere disposable),
-//! never activates the app (its glyphs turn anyway), and runs a fixed script: idle, a
-//! WindowServer A/B (turning vs stopped), scroll, resize, sidebar collapse and row reflow. Each
+//! and runs a fixed script: unfocused and focused (each turning, then held by reduced motion),
+//! scroll, resize, sidebar collapse and row reflow. Only `focused` activates the app. Each
 //! phase prints one `BENCH` line: app CPU (`getrusage`, all threads), GPUI frames (root renders)
 //! and WindowServer CPU (`ps`).
 //!
 //! - `CONN_GPUI_WINDOW=x,y,w,h` places the window (the bench used a side display).
-//! - `CONN_BADGE_PHASES=idle,ab,scroll,resize,collapse,reflow` picks phases.
+//! - `CONN_BADGE_PHASES=unfocused,focused,scroll,resize,collapse,reflow` picks phases.
 //! - `CONN_BADGE_REF=1` makes GPUI paint a magenta box around each turning slot, and
 //!   `CONN_BADGE_CAPTURE=<helper>` starts a ScreenCaptureKit helper on the phase
 //!   `CONN_BADGE_CAPTURE_PHASE` names, which checks the glyph sits in its box in every composite.
@@ -212,7 +212,6 @@ pub(crate) fn run(turning: usize, theme_id: String, tokens: Tokens, cx: &mut App
     app.update(cx, |app, cx| {
         app.set_shell(crate::fixture::badge_bench_shell(ROWS, turning, 0), cx);
         app.select_bench_thread(cx);
-        app.turning_ignores_focus(cx);
     });
     let number = window
         .update(cx, |_, window, _| window_number(window))
@@ -222,7 +221,7 @@ pub(crate) fn run(turning: usize, theme_id: String, tokens: Tokens, cx: &mut App
 
     cx.spawn(async move |cx| {
         let phases = std::env::var("CONN_BADGE_PHASES")
-            .unwrap_or_else(|_| "idle,ab,scroll,resize,collapse,reflow".to_owned());
+            .unwrap_or_else(|_| "unfocused,scroll,resize,collapse,reflow".to_owned());
         let has = |p: &str| phases.split(',').any(|q| q == p);
         // `CONN_BADGE_STILL=1`: reduced motion from the start, so the layers stand at phase 0
         // (the glyph's own angle), for a pixel comparison with GPUI's glyph.
@@ -239,31 +238,54 @@ pub(crate) fn run(turning: usize, theme_id: String, tokens: Tokens, cx: &mut App
             .update_window(window, |_, window, _| window.is_visible())
             .unwrap_or(false);
         eprintln!("BENCH visible_not_occluded={visible}");
-        if has("idle") {
-            let sample = begin();
-            sleep(cx, 10.0).await;
-            end("idle", turning, &sample);
-        }
-
-        if has("ab") {
-            // WindowServer while turning vs stopped (reduced motion holds the layers still).
-            for round in 0..4 {
-                for (label, still) in [("ab_turning", false), ("ab_still", true)] {
-                    let _ = cx.update_window(window, |_, window, cx| {
-                        cx.set_reduce_motion(still);
-                        window.refresh();
-                    });
-                    sleep(cx, 0.5).await;
-                    let sample = begin();
-                    sleep(cx, 5.0).await;
-                    end(&format!("{label}#{round}"), turning, &sample);
-                }
+        // Each state measures the glyphs turning (as the app would) and held by reduced motion,
+        // in the same run, and logs the Core Animation root's timing. Unfocused first: the
+        // window has never been activated.
+        for state in ["unfocused", "focused"] {
+            if !has(state) {
+                continue;
+            }
+            if state == "focused" {
+                // The only phase that takes focus; `batch.sh` checks Nick is away first and
+                // gives focus back after.
+                let _ = cx.update_window(window, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                });
+                sleep(cx, 1.0).await;
+            }
+            for (label, still) in [("turning", false), ("still", true)] {
+                let _ = cx.update_window(window, |_, window, cx| {
+                    cx.set_reduce_motion(still);
+                    window.refresh();
+                });
+                sleep(cx, 1.0).await;
+                let active = cx
+                    .update_window(window, |_, window, _| window.is_window_active())
+                    .unwrap_or(false);
+                let timing =
+                    |cx: &mut AsyncApp| cx.update(|cx| app.read(cx).turning_root_timing(cx));
+                let before = timing(cx);
+                let sample = begin();
+                sleep(cx, 6.0).await;
+                end(&format!("{state}_{label}"), turning, &sample);
+                let after = timing(cx);
+                eprintln!(
+                    "BENCH timing state={state}_{label} active={active} before={before:?} \
+                     after={after:?}"
+                );
             }
             let _ = cx.update_window(window, |_, window, cx| {
                 cx.set_reduce_motion(false);
                 window.refresh();
             });
-            sleep(cx, 0.5).await;
+            if state == "focused" {
+                // Give focus up at once.
+                cx.update(|cx| cx.hide());
+                sleep(cx, 1.0).await;
+                let after = cx.update(|cx| app.read(cx).turning_root_timing(cx));
+                eprintln!("BENCH timing state=after_focus active=false root={after:?}");
+            }
         }
 
         if has("scroll") {

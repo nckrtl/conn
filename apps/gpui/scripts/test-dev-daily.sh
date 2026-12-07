@@ -153,6 +153,9 @@ else
     || fail "install: Info.plist does not declare the conn-dev URL scheme"
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "com.nckrtl.conn.dev" ]] \
     || fail "install: wrong URL type name"
+  # Chromium's self-check hashes the canonical XML of the info dictionary (-67030 otherwise).
+  plutil -convert xml1 -o - "$dest/Contents/Info.plist" | cmp -s - "$dest/Contents/Info.plist" \
+    || fail "install: Info.plist is not in canonical XML form"
   codesign --verify --deep --strict "$dest" 2> "$repo/verify.log" \
     || fail "install: the bundle does not verify: $(cat "$repo/verify.log")"
   signed_id="$(codesign -dv "$dest" 2>&1 | sed -n 's/^Identifier=//p' || true)"

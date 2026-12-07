@@ -176,9 +176,9 @@ pub(super) struct LinkedEnvironments {
     /// Where the snapshots and the user's choices live; none in tests and demo runs.
     store: Option<LinkedStore>,
     /// The user's choices: environments switched off, Instances chosen for linking.
-    settings: LinkedEnvironmentSettings,
+    pub(super) settings: LinkedEnvironmentSettings,
     /// Connection state of each held environment, for Settings.
-    statuses: HashMap<String, ConnectionStatus>,
+    pub(super) statuses: HashMap<String, ConnectionStatus>,
     /// When each known server was first missing from the Gateway's list (`GONE_CONFIRM_MS`).
     missing_since_ms: HashMap<String, i64>,
     /// Environments whose live shell changed since it was last saved.
@@ -1859,6 +1859,7 @@ impl ConnApp {
                 self.stop_engine(environment_id);
             }
             self.linked.statuses.remove(environment_id);
+            self.forget_connection(Some(environment_id));
             self.linked.shells.remove(environment_id);
         }
         self.remerge_linked_shells();
@@ -2156,6 +2157,7 @@ impl ConnApp {
         self.linked.opened_thread = None;
         self.linked.opened_scratch = None;
         self.linked.statuses.clear();
+        self.connection_watch.forget_linked();
         self.linked.dirty.clear();
         self.linked.saved_at.clear();
         if let Some(store) = &self.linked.store {
@@ -2206,6 +2208,7 @@ impl ConnApp {
                 self.stop_engine(environment_id);
             }
             self.linked.statuses.remove(environment_id);
+            self.forget_connection(Some(environment_id));
             // An asleep or unreachable environment keeps listing its saved threads; one the user
             // switched off does not list at all.
             if !self.linked.settings.is_enabled(environment_id) {
@@ -2234,6 +2237,7 @@ impl ConnApp {
             }
             changed |= self.linked.shells.remove(environment_id);
             self.linked.statuses.remove(environment_id);
+            self.forget_connection(Some(environment_id));
             self.linked.dirty.remove(environment_id);
             self.linked.saved_at.remove(environment_id);
             self.linked.settings.disabled.remove(environment_id);
@@ -2361,6 +2365,7 @@ impl ConnApp {
         if connected {
             self.linked.pair_failures.remove(&environment_id);
         }
+        self.watch_linked_status(&environment_id, &status, cx);
         self.linked.statuses.insert(environment_id.clone(), status);
         if connected
             && let (Some(pending), Some((clicked, at))) =

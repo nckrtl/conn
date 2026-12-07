@@ -76,7 +76,7 @@ fn slide_into(start: Pixels, length: Pixels, extent: Pixels, margin: Pixels) -> 
 /// Wraps `child`, an absolutely positioned submenu, so it draws in the window layer next to the
 /// row it is a child of. The row must be a positioned (`relative`) ancestor.
 pub(crate) fn placed_submenu(child: impl IntoElement) -> gpui_kit::Deferred {
-    gpui_kit::deferred(SubmenuPlacement {
+    conn_ui::overlay::deferred(SubmenuPlacement {
         child: child.into_any_element(),
     })
 }

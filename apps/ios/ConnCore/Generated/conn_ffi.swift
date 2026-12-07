@@ -11840,6 +11840,10 @@ public struct FfiThemeTokens: Equatable, Hashable {
     public var infoForeground: FfiColor
     public var success: FfiColor
     public var successForeground: FfiColor
+    /**
+     * A thread's `/goal`: Tailwind pink-400 in every theme.
+     */
+    public var goal: FfiColor
     public var sidebar: FfiColor
     public var sidebarForeground: FfiColor
     public var sidebarMutedForeground: FfiColor
@@ -11889,7 +11893,10 @@ public struct FfiThemeTokens: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(appearance: FfiAppearance, background: FfiColor, foreground: FfiColor, card: FfiColor, cardForeground: FfiColor, popover: FfiColor, popoverForeground: FfiColor, primary: FfiColor, primaryForeground: FfiColor, secondary: FfiColor, secondaryForeground: FfiColor, muted: FfiColor, mutedForeground: FfiColor, accent: FfiColor, accentForeground: FfiColor, border: FfiColor, input: FfiColor, ring: FfiColor, placeholder: FfiColor, destructive: FfiColor, destructiveForeground: FfiColor, warning: FfiColor, warningForeground: FfiColor, info: FfiColor, infoForeground: FfiColor, success: FfiColor, successForeground: FfiColor, sidebar: FfiColor, sidebarForeground: FfiColor, sidebarMutedForeground: FfiColor, sidebarBorder: FfiColor, toolbarControl: FfiColor, toolbarControlHover: FfiColor, codeBackground: FfiColor, codeForeground: FfiColor, terminalBackground: FfiColor, terminalForeground: FfiColor, terminalCursor: FfiColor, terminalSelection: FfiColor, messageSurface: FfiColor, messageForeground: FfiColor, shellFill: FfiColor, shellPanel: FfiColor, shellCard: FfiColor, shellInnerFill: FfiColor, shellInnerBorder: FfiColor, shellRaised: FfiColor, shellOverlay: FfiColor, shellHighlight: FfiColor, shellTile: FfiColor, shellTileBorder: FfiColor, shellField: FfiColor, shellControl: FfiColor, shellControlRaised: FfiColor, shellControlRaisedBorder: FfiColor, shellDivider: FfiColor, shellDividerHeader: FfiColor, shellDividerRaised: FfiColor, shellSettingsCard: FfiColor, shellSettingsCardBorder: FfiColor, shellHeaderControl: FfiColor, shellHeaderControlHover: FfiColor, glassDivider: FfiColor, mutedForegroundRaised: FfiColor, switchOn: FfiColor, sidebarRowHover: FfiColor, sidebarRowSelected: FfiColor, sidebarRowActive: FfiColor, diffAdded: FfiColor, diffAddedBackground: FfiColor, diffRemoved: FfiColor, diffRemovedBackground: FfiColor, geometry: FfiShellGeometry) {
+    public init(appearance: FfiAppearance, background: FfiColor, foreground: FfiColor, card: FfiColor, cardForeground: FfiColor, popover: FfiColor, popoverForeground: FfiColor, primary: FfiColor, primaryForeground: FfiColor, secondary: FfiColor, secondaryForeground: FfiColor, muted: FfiColor, mutedForeground: FfiColor, accent: FfiColor, accentForeground: FfiColor, border: FfiColor, input: FfiColor, ring: FfiColor, placeholder: FfiColor, destructive: FfiColor, destructiveForeground: FfiColor, warning: FfiColor, warningForeground: FfiColor, info: FfiColor, infoForeground: FfiColor, success: FfiColor, successForeground: FfiColor, 
+        /**
+         * A thread's `/goal`: Tailwind pink-400 in every theme.
+         */goal: FfiColor, sidebar: FfiColor, sidebarForeground: FfiColor, sidebarMutedForeground: FfiColor, sidebarBorder: FfiColor, toolbarControl: FfiColor, toolbarControlHover: FfiColor, codeBackground: FfiColor, codeForeground: FfiColor, terminalBackground: FfiColor, terminalForeground: FfiColor, terminalCursor: FfiColor, terminalSelection: FfiColor, messageSurface: FfiColor, messageForeground: FfiColor, shellFill: FfiColor, shellPanel: FfiColor, shellCard: FfiColor, shellInnerFill: FfiColor, shellInnerBorder: FfiColor, shellRaised: FfiColor, shellOverlay: FfiColor, shellHighlight: FfiColor, shellTile: FfiColor, shellTileBorder: FfiColor, shellField: FfiColor, shellControl: FfiColor, shellControlRaised: FfiColor, shellControlRaisedBorder: FfiColor, shellDivider: FfiColor, shellDividerHeader: FfiColor, shellDividerRaised: FfiColor, shellSettingsCard: FfiColor, shellSettingsCardBorder: FfiColor, shellHeaderControl: FfiColor, shellHeaderControlHover: FfiColor, glassDivider: FfiColor, mutedForegroundRaised: FfiColor, switchOn: FfiColor, sidebarRowHover: FfiColor, sidebarRowSelected: FfiColor, sidebarRowActive: FfiColor, diffAdded: FfiColor, diffAddedBackground: FfiColor, diffRemoved: FfiColor, diffRemovedBackground: FfiColor, geometry: FfiShellGeometry) {
         self.appearance = appearance
         self.background = background
         self.foreground = foreground
@@ -11917,6 +11924,7 @@ public struct FfiThemeTokens: Equatable, Hashable {
         self.infoForeground = infoForeground
         self.success = success
         self.successForeground = successForeground
+        self.goal = goal
         self.sidebar = sidebar
         self.sidebarForeground = sidebarForeground
         self.sidebarMutedForeground = sidebarMutedForeground
@@ -12008,6 +12016,7 @@ public struct FfiConverterTypeFfiThemeTokens: FfiConverterRustBuffer {
                 infoForeground: FfiConverterTypeFfiColor.read(from: &buf), 
                 success: FfiConverterTypeFfiColor.read(from: &buf), 
                 successForeground: FfiConverterTypeFfiColor.read(from: &buf), 
+                goal: FfiConverterTypeFfiColor.read(from: &buf), 
                 sidebar: FfiConverterTypeFfiColor.read(from: &buf), 
                 sidebarForeground: FfiConverterTypeFfiColor.read(from: &buf), 
                 sidebarMutedForeground: FfiConverterTypeFfiColor.read(from: &buf), 
@@ -12085,6 +12094,7 @@ public struct FfiConverterTypeFfiThemeTokens: FfiConverterRustBuffer {
         FfiConverterTypeFfiColor.write(value.infoForeground, into: &buf)
         FfiConverterTypeFfiColor.write(value.success, into: &buf)
         FfiConverterTypeFfiColor.write(value.successForeground, into: &buf)
+        FfiConverterTypeFfiColor.write(value.goal, into: &buf)
         FfiConverterTypeFfiColor.write(value.sidebar, into: &buf)
         FfiConverterTypeFfiColor.write(value.sidebarForeground, into: &buf)
         FfiConverterTypeFfiColor.write(value.sidebarMutedForeground, into: &buf)

@@ -11,7 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Stateful, Styled,
-    Window, deferred, div, point, px,
+    Window, div, point, px,
 };
 
 use super::super::chrome::{
@@ -650,7 +650,9 @@ pub(super) fn device_dropdown_menu(
         MenuAnchor::BelowEnd(h) => div().absolute().top(px(h + 6.0)).right(px(0.0)).child(list),
         MenuAnchor::BelowStart(h) => div().absolute().top(px(h + 6.0)).left(px(0.0)).child(list),
     };
-    deferred(positioned).with_priority(3).into_any_element()
+    conn_ui::overlay::deferred(positioned)
+        .with_priority(3)
+        .into_any_element()
 }
 
 /// Simple select dropdown delegating to [`chrome::dropdown_menu`] or [`device_dropdown_menu`].
@@ -785,7 +787,7 @@ pub(super) fn device_discovery_warning(
     if details_open {
         let shadow = dropdown_shadow(tokens);
         details_anchor = details_anchor.child(
-            deferred(
+            conn_ui::overlay::deferred(
                 div()
                     .absolute()
                     .top(px(MICRO_BUTTON_HEIGHT_PX + 6.0))

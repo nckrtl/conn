@@ -23,10 +23,9 @@ use conn_state::sidebar_drag::{
 };
 use conn_state::thread_search::find_search_token_ranges;
 use conn_state::{
-    LayoutState, MoreState, PendingSubagentRequest, ProjectShell, SETTLED_MORE_ROW,
-    SETTLED_SHELF_ROW, ShelfInput, ShelfView, ShellState, ThreadSelection, ThreadShell, TreeRow,
-    jump_hint_label, jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active,
-    sort_pinned,
+    LayoutState, MoreState, ProjectShell, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput,
+    ShelfView, ShellState, ThreadSelection, ThreadShell, TreeRow, jump_hint_label,
+    jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active, sort_pinned,
 };
 use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::Focusable as _;
@@ -37,7 +36,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Entity, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, canvas,
-    deferred, div, px,
+    div, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -48,9 +47,13 @@ use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, WORKSPACE_RAIL_WIDTH
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
+pub(crate) use crate::sidebar::row_status::{
+    Offline, RowStatus, resolve_listed_row_status, status_badge, thread_goal,
+};
 use crate::sidebar::tree::{RowFocus, SidebarTree, focus_ring};
 use crate::sidebar::{ThreadProject, render_project_favicon};
 use crate::theme::{hsla, hsla_alpha};
+use crate::turning::TurningSlots;
 
 /// `--sidebar-content-inset: 0.5rem` (`8px`).
 const SIDEBAR_CONTENT_INSET_PX: f32 = 8.0;
@@ -81,6 +84,8 @@ const HEADER_GROUP_PADDING_PX: f32 = 3.0;
 /// `size-4` (`16px`) for `ProjectFavicon` / `ProjectMonogram` in thread rows.
 const ROW_FAVICON_PX: f32 = 16.0;
 const BADGE_RADIUS_PX: f32 = 6.5;
+/// The side of a status badge's glyph.
+const BADGE_GLYPH_PX: f32 = 10.0;
 const BADGE_CORNER_INSET_PX: f32 = 1.0;
 /// Gap between the favicon and the title. Conn web uses `gap-1.5` (`6px`); we add `2px` (#278).
 const CARD_ICON_TITLE_GAP_PX: f32 = 8.0;
@@ -202,12 +207,14 @@ pub(crate) fn render_thread_sidebar(
     filter_menu_open: bool,
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
+    turning: &TurningSlots,
     tokens: &Tokens,
     geometry: &ShellGeometry,
     window: &mut Window,
     cx: &mut Context<'_, ConnApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     tree.begin();
+    turning.begin();
     #[cfg(test)]
     crate::render_stats::rendered(|c| &mut c.sidebar);
     let fg = hsla(tokens.sidebar_foreground);
@@ -507,6 +514,7 @@ pub(crate) fn render_thread_sidebar(
             catalog: hover.catalog,
             environment_icon: hover.environment_icon_of(&thread.id),
             status: agents.thread_status(shell, thread),
+            turning,
             drag: row_drag(marks, &thread.id),
             focus,
             tokens,
@@ -528,11 +536,11 @@ pub(crate) fn render_thread_sidebar(
             let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
             let mut row = row_of(agent, next_agent_key, focus);
             next_agent_key += 1;
-            if !matches!(
-                (row.status, status),
-                (Some(RowStatus::Input | RowStatus::Approval), _)
-                    | (Some(RowStatus::Goal), RowStatus::Working)
-            ) {
+            // The agent's own lost connection, request or goal wins over what its work says.
+            if !row
+                .status
+                .is_some_and(|own| own.beats_working_children() && own != RowStatus::Failed)
+            {
                 row.status = Some(*status);
             }
             group = group.child(render_subagent(&row, index == 0, cx));
@@ -986,99 +994,9 @@ fn render_project_filter_menu(
         );
     }
 
-    deferred(menu).with_priority(3).into_any_element()
-}
-
-/// Status pill in the card's top-right slot (`topStatus` in `SidebarThreadRow.tsx`).
-/// `Request`, `Limited`, and `Woke` are out of scope (`docs/scope.md` #3, #9, #27).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RowStatus {
-    Working,
-    Goal,
-    Waiting,
-    Approval,
-    Input,
-    Failed,
-    Done,
-}
-
-/// [`resolve_listed_row_status`] for a thread whose subagents ask nothing.
-#[must_use]
-#[cfg(test)]
-pub(crate) fn resolve_row_status(thread: &ThreadShell) -> Option<RowStatus> {
-    resolve_listed_row_status(thread, None)
-}
-
-/// Port of `resolveSidebarThreadStatus` plus the unseen-completion `Done` pill
-/// (`hasUnseenCompletion`: the latest run completed after the last visit). What a subagent, side
-/// chat or delegated task asks of the user counts as the thread's own request
-/// (`pendingSubagentRequest`).
-#[must_use]
-pub(crate) fn resolve_listed_row_status(
-    thread: &ThreadShell,
-    subagent: Option<PendingSubagentRequest>,
-) -> Option<RowStatus> {
-    use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
-    if subagent == Some(PendingSubagentRequest::Approval)
-        || own.is_some_and(|kind| !matches!(kind, Kind::UserInput | Kind::AuthRefresh))
-    {
-        return Some(RowStatus::Approval);
-    }
-    if subagent == Some(PendingSubagentRequest::UserInput) || own == Some(Kind::UserInput) {
-        return Some(RowStatus::Input);
-    }
-    // Work the agent waits on (a subagent, a background task) parks the thread at `idle`, which
-    // reads as Waiting whatever its run says (`shellRuntime` `parkAtIdle`).
-    if conn_state::sidebar_rows::parks_at_idle(thread) {
-        return Some(RowStatus::Waiting);
-    }
-    if thread.status == Status::Failed {
-        return Some(RowStatus::Failed);
-    }
-    if thread.status == Status::Waiting
-        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
-    {
-        return Some(RowStatus::Waiting);
-    }
-    if conn_state::thread_details::shell_thread_live(thread) {
-        return Some(if active_goal(thread).is_some() {
-            RowStatus::Goal
-        } else {
-            RowStatus::Working
-        });
-    }
-    has_unseen_completion(thread).then_some(RowStatus::Done)
-}
-
-/// The goal the thread pursues now: the shell's goal while its status is `active`.
-#[must_use]
-pub(crate) fn active_goal(
-    thread: &ThreadShell,
-) -> Option<&conn_contract::OrchestrationV2ProviderGoal> {
-    thread
-        .goal
-        .as_ref()
-        .and_then(Option::as_ref)
-        .filter(|g| g.status == conn_contract::OrchestrationV2ProviderGoalStatus::Active)
-}
-
-/// `hasUnseenCompletion`: completion after the last visit (never for unvisited threads).
-#[must_use]
-pub(crate) fn has_unseen_completion(thread: &ThreadShell) -> bool {
-    let Some(completed) = thread
-        .latest_run_completed_at
-        .as_ref()
-        .and_then(Option::as_deref)
-        .and_then(parse_iso8601_unix_secs)
-    else {
-        return false;
-    };
-    let Some(visited) = thread.last_visited_at.as_ref().and_then(Option::as_deref) else {
-        return false;
-    };
-    parse_iso8601_unix_secs(visited).is_none_or(|v| completed > v)
+    conn_ui::overlay::deferred(menu)
+        .with_priority(3)
+        .into_any_element()
 }
 
 /// `MiddleTruncate`: keeps the branch prefix and its unique tail (`feat/…-fix`).
@@ -1119,6 +1037,8 @@ struct RowCtx<'a> {
     /// The machine icon of the environment the thread lives on, for its hover card.
     environment_icon: &'static str,
     status: Option<RowStatus>,
+    /// Where the row's badge records itself when it turns.
+    turning: &'a TurningSlots,
     /// The row is held, or swept over.
     drag: RowDrag,
     /// What the row needs to take the keyboard.
@@ -1613,12 +1533,17 @@ fn render_pin_indicator(
 }
 
 /// Active direct agents in shell order. A server wait alone never makes a waiting agent row.
-pub(crate) struct SidebarAgents<'a>(HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>);
+pub(crate) struct SidebarAgents<'a> {
+    agents: HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>,
+    /// The environments that are switched on but lost.
+    offline: Offline<'a>,
+}
 
 impl<'a> SidebarAgents<'a> {
     pub(crate) fn new<'p>(
         shell: &'a ShellState,
         projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+        offline: Offline<'a>,
     ) -> Self {
         use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
         use conn_state::thread_details::ThreadAgentState;
@@ -1639,12 +1564,13 @@ impl<'a> SidebarAgents<'a> {
                 Some((parent, child, state, working))
             })
             .collect();
+        // A child on a lost machine may have stopped long ago: it holds no parent at Waiting.
         let working_for: HashSet<_> = children
             .iter()
-            .filter(|(_, _, _, working)| *working)
+            .filter(|(_, child, _, working)| *working && !offline.holds(&child.id))
             .map(|(parent, _, _, _)| *parent)
             .collect();
-        let mut agents = Self(HashMap::new());
+        let mut agents: HashMap<&str, Vec<(&ThreadShell, RowStatus)>> = HashMap::new();
         for (parent, child, state, working) in children {
             let can_wait = match state {
                 ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
@@ -1669,29 +1595,39 @@ impl<'a> SidebarAgents<'a> {
             } else {
                 continue;
             };
-            agents.0.entry(parent).or_default().push((child, status));
+            let status = if offline.holds(&child.id) {
+                RowStatus::Disconnected
+            } else {
+                status
+            };
+            agents.entry(parent).or_default().push((child, status));
         }
-        agents
+        Self { agents, offline }
     }
 
     pub(crate) fn children(&self, id: &str) -> &[(&'a ThreadShell, RowStatus)] {
-        self.0.get(id).map_or(&[], Vec::as_slice)
+        self.agents.get(id).map_or(&[], Vec::as_slice)
     }
 
-    fn thread_status(&self, shell: &ShellState, thread: &ThreadShell) -> Option<RowStatus> {
+    /// The status of a listed thread's row. A lost connection beats everything; the user's
+    /// requests, the goal's state and a failure beat a working agent, which otherwise turns the
+    /// row Waiting.
+    pub(crate) fn thread_status(
+        &self,
+        shell: &ShellState,
+        thread: &ThreadShell,
+    ) -> Option<RowStatus> {
+        if self.offline.holds(&thread.id) {
+            return Some(RowStatus::Disconnected);
+        }
         let status = resolve_listed_row_status(thread, shell.subagent_request(&thread.id));
-        if matches!(
-            status,
-            Some(RowStatus::Input | RowStatus::Approval | RowStatus::Failed)
-        ) {
+        if status.is_some_and(RowStatus::beats_working_children) {
             return status;
         }
-        // A thread that pursues a goal keeps its Goal badge while its agents work for it.
-        if status != Some(RowStatus::Goal)
-            && self
-                .children(&thread.id)
-                .iter()
-                .any(|(_, s)| *s == RowStatus::Working)
+        if self
+            .children(&thread.id)
+            .iter()
+            .any(|(_, s)| *s == RowStatus::Working)
         {
             Some(RowStatus::Waiting)
         } else {
@@ -1776,25 +1712,6 @@ fn clipped_row_mark<E: gpui_kit::IntoElement>(scale: f32, mark: impl Fn() -> E) 
     clipped
 }
 
-/// The badge a row status draws over the thread mark: label, glyph and colour. `Done` has none.
-/// Goal has its own target glyph in the success colour, so a thread that pursues a goal reads
-/// apart from one that only works on a turn.
-fn status_badge(
-    status: RowStatus,
-    tokens: &Tokens,
-) -> Option<(&'static str, &'static str, conn_theme::Rgba)> {
-    Some(match status {
-        RowStatus::Working => ("Working", "superhero/circle-dot.svg", tokens.info),
-        RowStatus::Goal => ("Goal", "superhero/target.svg", tokens.success),
-        RowStatus::Waiting | RowStatus::Approval => {
-            ("Waiting", "superhero/clock.svg", tokens.muted_foreground)
-        }
-        RowStatus::Input => ("Question", "superhero/help.svg", tokens.warning),
-        RowStatus::Failed => ("Failed", "superhero/error-circle.svg", tokens.destructive),
-        RowStatus::Done => return None,
-    })
-}
-
 fn row_mark<E: gpui_kit::IntoElement>(
     row: &RowCtx<'_>,
     mark: impl Fn() -> E,
@@ -1813,13 +1730,27 @@ fn row_mark<E: gpui_kit::IntoElement>(
         format!("test.sidebar.mark.{}", row.thread.id),
         format!("Thread mark: {}", row.thread.id),
     );
-    let Some((label, glyph, color)) = row.status.and_then(|status| status_badge(status, tokens))
-    else {
+    let Some(status) = row.status else {
         return slot.child(mark()).into_any_element();
     };
-    let icon = icons::concept(glyph, 10.0, hsla(color));
+    let Some(badge) = status_badge(status, tokens) else {
+        return slot.child(mark()).into_any_element();
+    };
+    // A turning glyph is a Core Animation layer (`crate::turning`); its slot keeps the place.
+    let icon = if status.turns() {
+        row.turning
+            .slot(badge.glyph, hsla(badge.color), px(BADGE_GLYPH_PX))
+            .into_any_element()
+    } else {
+        icons::concept(badge.glyph, BADGE_GLYPH_PX, hsla(badge.color)).into_any_element()
+    };
     #[cfg(test)]
-    let icon = icon.id(glyph).test_support();
+    let icon = div()
+        .id(badge.glyph)
+        .test_support()
+        .flex_none()
+        .size(px(BADGE_GLYPH_PX))
+        .child(icon);
     slot.child(clipped_row_mark(row.scale_factor, mark))
         .child(
             div()
@@ -1828,7 +1759,7 @@ fn row_mark<E: gpui_kit::IntoElement>(
                 .a11y(
                     gpui_kit::Role::Image,
                     format!("sidebar.thread.{}.status", row.thread.id),
-                    format!("{label}: {}", row.thread.title),
+                    format!("{}: {}", badge.label, row.thread.title),
                 )
                 .absolute()
                 .top(px(BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX))
@@ -1838,11 +1769,10 @@ fn row_mark<E: gpui_kit::IntoElement>(
                 .items_center()
                 .justify_center()
                 .when_some(
-                    (row.status == Some(RowStatus::Goal))
-                        .then(|| active_goal(row.thread))
+                    matches!(status, RowStatus::Goal(_))
+                        .then(|| thread_goal(row.thread))
                         .flatten()
-                        .map(|goal| goal.objective.trim())
-                        .filter(|objective| !objective.is_empty()),
+                        .map(|goal| goal.objective.trim()),
                     |badge, objective| badge.conn_tooltip(format!("Goal: {objective}"), tokens),
                 )
                 .child(icon),
@@ -3022,235 +2952,6 @@ mod tests {
         assert!(out.starts_with("feat/wa"));
         assert!(out.ends_with("header"));
         assert!(out.contains('…'));
-    }
-
-    #[test]
-    fn a_pending_request_resolves_to_input_or_approval_unless_auth_refresh() {
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummary as Request;
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-        let shell = crate::fixture::demo_shell_state();
-        let mut thread = shell
-            .find_thread("thread-theme-tokens")
-            .expect("fixture thread with a pending request")
-            .clone();
-        let request = |kind| {
-            Some(Request {
-                id: "req".to_owned(),
-                kind,
-                created_at: "2026-11-21T00:54:00.000Z".to_owned(),
-                blocking: Some(true),
-                user_only: None,
-            })
-        };
-        thread.pending_runtime_request = request(Kind::UserInput);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Input));
-        thread.pending_runtime_request = request(Kind::Permission);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Approval));
-        thread.pending_runtime_request = request(Kind::McpElicitation);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Approval));
-        thread.pending_runtime_request = request(Kind::AuthRefresh);
-        assert_ne!(resolve_row_status(&thread), Some(RowStatus::Approval));
-    }
-
-    #[test]
-    fn a_subagents_request_counts_as_the_threads_own_and_the_stronger_one_wins() {
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummary as Request;
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-        let shell = crate::fixture::demo_shell_state();
-        let mut thread = shell
-            .find_thread("thread-sqlite-wal")
-            .expect("fixture thread")
-            .clone();
-        thread.pending_runtime_request = None;
-        assert_eq!(
-            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::Approval)),
-            Some(RowStatus::Approval)
-        );
-        assert_eq!(
-            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::UserInput)),
-            Some(RowStatus::Input)
-        );
-        // Its own approval is stronger than a question one of its subagents asks.
-        thread.pending_runtime_request = Some(Request {
-            id: "req".to_owned(),
-            kind: Kind::Permission,
-            created_at: "2026-11-21T00:54:00.000Z".to_owned(),
-            blocking: Some(true),
-            user_only: None,
-        });
-        assert_eq!(
-            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::UserInput)),
-            Some(RowStatus::Approval)
-        );
-    }
-
-    fn goal(status: &str) -> Option<Option<conn_contract::OrchestrationV2ProviderGoal>> {
-        Some(Some(
-            serde_json::from_value(serde_json::json!({
-                "objective": "Ship the sidebar goal badge",
-                "status": status,
-            }))
-            .expect("goal decodes"),
-        ))
-    }
-
-    #[test]
-    fn a_live_thread_with_an_active_goal_reads_goal_below_requests_failures_and_waits() {
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummary as Request;
-        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-        use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-        let shell = crate::fixture::demo_shell_state();
-        let mut thread = shell
-            .find_thread("thread-sqlite-wal")
-            .expect("fixture thread")
-            .clone();
-        thread.pending_runtime_request = None;
-        thread.pending_background_tasks = None;
-        thread.blocked_on_thread_wait = None;
-        thread.status = Status::Running;
-        thread.goal = goal("active");
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Goal));
-
-        // Only an active goal counts; any other goal state reads as plain work.
-        for other in [
-            "paused",
-            "blocked",
-            "usage_limited",
-            "budget_limited",
-            "complete",
-        ] {
-            thread.goal = goal(other);
-            assert_eq!(
-                resolve_row_status(&thread),
-                Some(RowStatus::Working),
-                "{other}"
-            );
-        }
-        thread.goal = Some(None);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Working));
-        thread.goal = goal("active");
-
-        // A question or an approval the user owes always wins, the thread's own or a subagent's.
-        let request = |kind| {
-            Some(Request {
-                id: "req".to_owned(),
-                kind,
-                created_at: "2026-11-21T00:54:00.000Z".to_owned(),
-                blocking: Some(true),
-                user_only: None,
-            })
-        };
-        thread.pending_runtime_request = request(Kind::UserInput);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Input));
-        thread.pending_runtime_request = request(Kind::Permission);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Approval));
-        thread.pending_runtime_request = None;
-        assert_eq!(
-            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::UserInput)),
-            Some(RowStatus::Input)
-        );
-        assert_eq!(
-            resolve_listed_row_status(&thread, Some(PendingSubagentRequest::Approval)),
-            Some(RowStatus::Approval)
-        );
-        // An auth refresh is no request of the user's: the goal still shows.
-        thread.pending_runtime_request = request(Kind::AuthRefresh);
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Goal));
-        thread.pending_runtime_request = None;
-
-        // A server wait and a failure say more than the goal.
-        thread.status = Status::Waiting;
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Waiting));
-        thread.status = Status::Failed;
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Failed));
-
-        // A finished, unseen run reads Done (unread) like any other; the goal badge is for work.
-        thread.status = Status::Completed;
-        thread.activity_run_status = None;
-        thread.latest_run_completed_at = Some(Some("2026-11-21T02:00:00.000Z".to_owned()));
-        thread.last_visited_at = Some(Some("2026-11-21T01:00:00.000Z".to_owned()));
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Done));
-    }
-
-    #[test]
-    fn the_goal_badge_has_its_own_label_glyph_and_colour_in_light_and_dark() {
-        for theme_id in ["dark-ocean", "t3-code-light"] {
-            let theme = conn_theme::theme_by_id(theme_id).expect("a built-in theme");
-            let tokens = Tokens::derive(&theme);
-            let goal = status_badge(RowStatus::Goal, &tokens).expect("a goal badge");
-            let working = status_badge(RowStatus::Working, &tokens).expect("a working badge");
-            assert_eq!(
-                goal,
-                ("Goal", "superhero/target.svg", tokens.success),
-                "{theme_id}"
-            );
-            assert_ne!(goal.0, working.0, "{theme_id}");
-            assert_ne!(goal.1, working.1, "{theme_id}");
-            assert_ne!(goal.2, working.2, "{theme_id}");
-            for other in [
-                RowStatus::Waiting,
-                RowStatus::Approval,
-                RowStatus::Input,
-                RowStatus::Failed,
-            ] {
-                let badge = status_badge(other, &tokens).expect("a badge");
-                assert_ne!(goal.1, badge.1, "{theme_id} {other:?}");
-                assert_ne!(goal.2, badge.2, "{theme_id} {other:?}");
-            }
-            assert!(
-                gpui_kit::AssetSource::load(&crate::superhero::AppAssets, goal.1)
-                    .ok()
-                    .flatten()
-                    .is_some(),
-                "the target glyph ships"
-            );
-        }
-    }
-
-    #[test]
-    fn work_the_agent_waits_on_parks_a_finished_thread_at_waiting() {
-        use conn_contract::OrchestrationV2PendingBackgroundTask as Task;
-        use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-        let task = |json: serde_json::Value| -> Task {
-            serde_json::from_value(json).expect("task decodes")
-        };
-        let shell = crate::fixture::demo_shell_state();
-        let mut thread = shell
-            .find_thread("thread-sqlite-wal")
-            .expect("fixture thread")
-            .clone();
-        thread.pending_runtime_request = None;
-        thread.status = Status::Completed;
-        thread.activity_run_status = None;
-        thread.latest_run_completed_at = Some(Some("2026-11-21T01:00:00.000Z".to_owned()));
-        thread.last_visited_at = Some(Some("2026-11-21T02:00:00.000Z".to_owned()));
-        assert_eq!(
-            resolve_row_status(&thread),
-            None,
-            "a visited, finished thread is quiet"
-        );
-
-        thread.pending_background_tasks = Some(Some(vec![task(
-            serde_json::json!({ "kind": "subagent", "taskId": "s" }),
-        )]));
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Waiting));
-
-        thread.pending_background_tasks = Some(Some(vec![task(
-            serde_json::json!({ "kind": "command", "taskId": "c" }),
-        )]));
-        assert_eq!(
-            resolve_row_status(&thread),
-            None,
-            "a command the agent does not wait on holds nothing"
-        );
-        thread.pending_background_tasks = Some(Some(vec![task(
-            serde_json::json!({ "kind": "command", "taskId": "c", "awaited": true }),
-        )]));
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Waiting));
-
-        // A failure is not parked.
-        thread.status = Status::Failed;
-        assert_eq!(resolve_row_status(&thread), Some(RowStatus::Failed));
     }
 
     #[test]

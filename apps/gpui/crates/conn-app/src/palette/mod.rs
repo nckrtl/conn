@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, actions, anchored, deferred, div, point, px,
+    TestSupportExt as _, Window, actions, anchored, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -651,7 +651,7 @@ impl Render for CommandPalette {
             .child(self.render_results(list_max_h, cx))
             .child(self.render_footer());
 
-        deferred(
+        conn_ui::overlay::deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
                 div()
                     .id("conn-palette-backdrop")

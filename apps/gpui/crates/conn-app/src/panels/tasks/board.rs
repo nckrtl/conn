@@ -20,7 +20,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, BoxShadow, Entity, FontWeight, Hsla, MouseButton, Pixels,
-    ScrollHandle, SharedString, Window, deferred, div, point, px,
+    ScrollHandle, SharedString, Window, div, point, px,
 };
 
 use super::format::{
@@ -394,7 +394,7 @@ fn render_settings_menu(
         ));
     }
 
-    deferred(
+    conn_ui::overlay::deferred(
         div()
             .absolute()
             .top(px(chrome::CONTROL_HEIGHT_PX + 4.0))

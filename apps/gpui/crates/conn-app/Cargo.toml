@@ -67,11 +67,13 @@ core-text = "21.0"
 # Tag each window's CAMetalLayer as sRGB (`colour_space.rs`), matching
 # `.refs/threadbear/desktop/gpui/Cargo.toml`. Already in the build via GPUI.
 objc2 = "0.6"
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics"] }
-objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGColorSpace"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-metal", "objc2-core-foundation", "objc2-core-graphics", "CABase", "CAAnimation", "CAMediaTiming", "CAFrameRateRange"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGColorSpace", "CGColor", "CGImage", "CGDataProvider"] }
+# Turning glyphs as Core Animation layers (`turning/layers.rs`). Already in the build via GPUI.
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSValue", "NSNull", "NSDictionary", "NSObject"] }
 # The AVFoundation video fallback (`chat/embedded_document/av_player.rs`) hands decoded frames to
 # GPUI's `Window::paint_surface`, which takes these types. Same versions GPUI already builds.
-objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFData", "CFCGTypes"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -110,6 +112,8 @@ automation = ["gpui-kit/test-support", "conn-panel-files/automation"]
 hot-reload = ["dep:gpui-pre"]
 # A counting global allocator for the retained-memory bench (`ui_tests/memory_bench.rs`).
 memory-bench = []
+# The real-window bench of the turning glyphs (`badge_bench.rs`, `CONN_BADGE_BENCH=<n>`).
+badge-bench = []
 
 [lints]
 workspace = true

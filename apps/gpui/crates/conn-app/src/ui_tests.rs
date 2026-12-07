@@ -30,7 +30,7 @@ use crate::app::{ConnApp, register_keybindings};
 use crate::live::RT;
 use crate::theme::apply_kit_theme;
 
-mod annotation_banner;
+pub(crate) mod annotation_queue;
 mod annotations_popover;
 #[cfg(feature = "automation")]
 mod browser_commands;
@@ -68,6 +68,7 @@ mod seams;
 mod selection_perf;
 mod sidebar;
 mod sidebar_keys;
+mod status_badges;
 mod terminal_environment;
 mod theme_boot;
 mod timeline;

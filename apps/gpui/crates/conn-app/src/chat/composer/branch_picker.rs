@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
     IntoElement as _, MouseButton, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, deferred, div, px,
+    Styled as _, Subscription, Window, div, px,
 };
 
 use super::super::color::hsla;
@@ -400,7 +400,7 @@ impl Composer {
         let mut slot = div().relative().min_w_0().child(trigger);
         if open {
             slot = slot.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .bottom_full()
@@ -586,7 +586,7 @@ impl Composer {
         let mut slot = div().relative().min_w_0().child(trigger);
         if open {
             slot = slot.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .bottom_full()

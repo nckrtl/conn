@@ -37,6 +37,7 @@ mod hover_prefetch;
 mod linked;
 mod messages;
 mod navigation;
+mod offline;
 mod orbit;
 mod popovers;
 mod preview;
@@ -282,6 +283,8 @@ pub(crate) struct ConnApp {
     theme_id: String,
     connection: Option<Connection>,
     status: Option<ConnectionStatus>,
+    /// When each connection went down, for the sidebar's Disconnected badge.
+    connection_watch: offline::ConnectionWatch,
     /// Messages sent but not yet taken by the server, and the ids of messages that came back
     /// to the composer, for a resend that must not post them twice.
     sends: send_pending::PendingSends,
@@ -466,12 +469,11 @@ pub(crate) struct ConnApp {
     files_subscription: Option<FilesSubscription>,
     /// Live annotations queue for `annotation_subscription`.
     annotations: Vec<conn_state::AnnotationRecord>,
-    /// Threads with automatic annotation Watch enabled.
-    annotation_watching_threads: HashSet<String>,
-    /// Waiting annotation ids already sent to each thread (prevents Watch re-send loops).
-    annotation_last_sent: HashMap<String, Vec<String>>,
-    /// Annotation prompts on their way, by thread (see [`annotations::AnnotationSend`]).
-    annotation_sends: HashMap<String, annotations::AnnotationSend>,
+    /// Pins made in new-thread drafts: they queue in the thread once it launches.
+    draft_annotation_pins: conn_state::DraftAnnotationPins,
+    /// Drafts that launched, with their thread and its connection, so a pin whose create was
+    /// still on its way at launch queues there too.
+    launched_draft_threads: HashMap<String, (String, conn_client::Connection)>,
 }
 
 impl std::fmt::Debug for ConnApp {
@@ -682,15 +684,6 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenProviderSetup(instance_id) => {
                     app.open_provider_setup(instance_id, window, cx);
                 }
-                crate::chat::ChatEvent::SendWaitingAnnotations => {
-                    app.handle_annotation_action(
-                        crate::panels::annotations::AnnotationAction::SendWaiting,
-                        cx,
-                    );
-                }
-                crate::chat::ChatEvent::StopWatchingAnnotations => {
-                    app.stop_watching_annotations(cx);
-                }
                 crate::chat::ChatEvent::StartNewThread => {
                     app.start_general_draft(Some(window), cx).detach();
                 }
@@ -773,8 +766,11 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::SendPrompt(prompt) => {
                     app.send_prompt(prompt.clone(), cx);
                 }
-                crate::panels::RightPanelEvent::Annotation(action) => {
-                    app.handle_annotation_action(action.clone(), cx);
+                crate::panels::RightPanelEvent::Annotation { browser, action } => {
+                    // The pin belongs to the thread that owns the tab it was made in, named now:
+                    // a thread switch while it saves never moves it.
+                    let owner = app.annotation_owner(*browser);
+                    app.handle_annotation_action(action.clone(), owner, cx);
                 }
                 crate::panels::RightPanelEvent::OpenPanelBrowserTab {
                     owner,
@@ -850,7 +846,7 @@ impl ConnApp {
         });
         let threads = threads::Threads::new(connection.is_some());
         let (preview_ui_tx, preview_ui_rx) = tokio::sync::mpsc::unbounded_channel();
-        let regions = regions::ShellRegions::new(cx);
+        let regions = regions::ShellRegions::new(window, cx);
         let mut app = Self {
             tokens,
             geometry: ShellGeometry::default(),
@@ -863,6 +859,7 @@ impl ConnApp {
             theme_id,
             connection,
             status: None,
+            connection_watch: offline::ConnectionWatch::default(),
             sends: send_pending::PendingSends::default(),
             env_pinned_server,
             threads,
@@ -964,9 +961,8 @@ impl ConnApp {
             annotation_subscription: None,
             files_subscription: None,
             annotations: Vec::new(),
-            annotation_watching_threads: HashSet::new(),
-            annotation_last_sent: HashMap::new(),
-            annotation_sends: HashMap::new(),
+            draft_annotation_pins: conn_state::DraftAnnotationPins::default(),
+            launched_draft_threads: HashMap::new(),
         };
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);
@@ -1001,7 +997,7 @@ impl ConnApp {
 
     /// Replaces the shell snapshot (projects and threads).
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "badge-bench")),
         expect(
             dead_code,
             reason = "programmatic state hook for conn-client snapshots and future automation"

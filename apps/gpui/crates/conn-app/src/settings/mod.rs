@@ -28,7 +28,7 @@ use gpui_kit::{
     Focusable, FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
     MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
-    actions, anchored, deferred, div, point, px,
+    actions, anchored, div, point, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -2233,7 +2233,7 @@ impl Render for SettingsModal {
             .child(self.render_header(cx))
             .child(body);
 
-        deferred(
+        conn_ui::overlay::deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
                 div()
                     .id("conn-settings-backdrop")

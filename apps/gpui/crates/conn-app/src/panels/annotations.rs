@@ -19,7 +19,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, BoxShadow, Context, Entity, FontWeight, ParentElement, SharedString, Styled,
-    Subscription, Window, deferred, div, point, px,
+    Subscription, Window, div, point, px,
 };
 
 use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
@@ -40,14 +40,39 @@ const COMPOSER_WIDTH_PX: f32 = 296.0;
 /// Actions emitted by a panel's annotation controls up to `RightPanel` -> `ConnApp`.
 #[derive(Clone, Debug)]
 pub(crate) enum AnnotationAction {
-    /// Persist a new annotation on the active project via `annotations.create`.
-    Create(AnnotationCapture),
+    /// A new pin. The shell stamps the thread that owns the panel tab it was made in as the
+    /// event arrives, and `annotations.create` queues it in that thread (or, for a new-thread
+    /// draft, keeps it until the thread launches). `reply` hears the saved record, or why it
+    /// was not saved, so the panel keeps the pin when it was refused.
+    Create {
+        capture: AnnotationCapture,
+        reply: Option<CreateReply>,
+    },
     /// Remove the given annotation ids via `annotations.remove`.
     Remove { ids: Vec<String> },
-    /// Dispatch waiting annotations to the active thread with Conn's orchestrator prompt.
-    SendWaiting,
-    /// Toggle automatic Watch dispatch for the active thread.
-    ToggleWatch,
+}
+
+/// Tells the panel that made a pin how `annotations.create` went: the saved record, or the
+/// error to show next to the pin.
+#[derive(Clone)]
+pub(crate) struct CreateReply(Rc<dyn Fn(Result<AnnotationRecord, String>, &mut gpui_kit::App)>);
+
+impl CreateReply {
+    pub(crate) fn new(
+        reply: impl Fn(Result<AnnotationRecord, String>, &mut gpui_kit::App) + 'static,
+    ) -> Self {
+        Self(Rc::new(reply))
+    }
+
+    pub(crate) fn send(&self, result: Result<AnnotationRecord, String>, cx: &mut gpui_kit::App) {
+        (self.0)(result, cx);
+    }
+}
+
+impl std::fmt::Debug for CreateReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CreateReply")
+    }
 }
 
 /// Which surface the annotation overlay is mounted on.
@@ -118,7 +143,6 @@ impl AnnotationDictation {
 pub(crate) struct AnnotationUiState {
     pub(crate) subject: AnnotationSubject,
     pub(crate) annotations: Vec<AnnotationRecord>,
-    pub(crate) watching: bool,
     pub(crate) project_ready: bool,
     pub(crate) annotating: bool,
     pub(crate) queue_open: bool,
@@ -128,6 +152,10 @@ pub(crate) struct AnnotationUiState {
     pub(crate) comment_input: Entity<InputState>,
     pub(crate) dictation: AnnotationDictation,
     pub(crate) dictation_error: Option<String>,
+    /// The pending pin is on its way to the server: it stays open until the server answers.
+    pub(crate) saving: bool,
+    /// Why the server did not save the pending pin. The pin and its comment stay.
+    pub(crate) save_error: Option<String>,
     next_seq: u64,
     _input_sub: Subscription,
 }
@@ -154,7 +182,6 @@ impl AnnotationUiState {
         Self {
             subject,
             annotations: Vec::new(),
-            watching: false,
             project_ready: false,
             annotating: false,
             queue_open: false,
@@ -164,19 +191,15 @@ impl AnnotationUiState {
             comment_input,
             dictation: AnnotationDictation::Idle,
             dictation_error: None,
+            saving: false,
+            save_error: None,
             next_seq: 1,
             _input_sub: input_sub,
         }
     }
 
-    pub(crate) fn sync(
-        &mut self,
-        annotations: Vec<AnnotationRecord>,
-        watching: bool,
-        project_ready: bool,
-    ) {
+    pub(crate) fn sync(&mut self, annotations: Vec<AnnotationRecord>, project_ready: bool) {
         self.annotations = annotations;
-        self.watching = watching;
         self.project_ready = project_ready;
         if !project_ready {
             self.annotating = false;
@@ -221,6 +244,8 @@ impl AnnotationUiState {
         self.queue_open = false;
         self.confirming_remove = false;
         self.dictation_error = None;
+        self.saving = false;
+        self.save_error = None;
         self.pending_pin = Some(draft);
         self.comment_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -238,6 +263,8 @@ impl AnnotationUiState {
             });
         }
         self.dictation_error = None;
+        self.saving = false;
+        self.save_error = None;
         self.pending_pin = None;
     }
 
@@ -446,8 +473,6 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
 /// Callbacks wired into the floating Annotation Queue popover.
 pub(crate) struct QueuePopoverCallbacks {
     pub(crate) on_toggle_annotating: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_send_waiting: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_toggle_watch: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
     pub(crate) on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
     pub(crate) on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
     pub(crate) on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
@@ -582,7 +607,6 @@ pub(crate) fn render_queue_popover(
     anchor: QueuePopoverAnchor,
     callbacks: QueuePopoverCallbacks,
 ) -> AnyElement {
-    let counts = state.counts();
     let done_ids: Vec<String> = state
         .annotations
         .iter()
@@ -605,23 +629,9 @@ pub(crate) fn render_queue_popover(
     let hover_bg = to_hsla(tokens.shell_highlight);
     let primary = to_hsla(tokens.primary);
     let primary_fg = to_hsla(tokens.primary_foreground);
-    let success_fg = to_hsla(tokens.success_foreground);
     let destructive = to_hsla(tokens.destructive);
 
     let mut header_actions = h_flex().items_center().gap(px(4.0));
-    if state.watching {
-        header_actions = header_actions.child(
-            div()
-                .rounded(px(9999.0))
-                .bg(chrome::alpha(tokens.success, 0.16))
-                .px(px(7.0))
-                .py(px(2.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(success_fg)
-                .child("Watching"),
-        );
-    }
     if !done_ids.is_empty() {
         let on_remove = callbacks.on_remove_ids.clone();
         let ids = done_ids.clone();
@@ -973,52 +983,7 @@ pub(crate) fn render_queue_popover(
         card = card.child(list);
     }
 
-    // Send action or Watch notice.
-    if state.watching {
-        let mut msg = "New annotations go to this thread when it is idle.".to_owned();
-        if counts.question > 0 {
-            msg.push_str(" Questions wait for your answer in the thread.");
-        }
-        card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
-            div()
-                .px(px(18.0))
-                .py(px(8.0))
-                .text_size(px(SM_TEXT_PX))
-                .line_height(px(SM_LINE_HEIGHT_PX))
-                .text_color(muted)
-                .child(msg),
-        );
-    } else if counts.waiting > 0 {
-        let on_send = callbacks.on_send_waiting.clone();
-        card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
-            div().px(px(8.0)).py(px(8.0)).child(
-                div()
-                    .id("ann-queue-send-waiting")
-                    .a11y_button(
-                        "annotations.queue.send",
-                        format!("Send {} annotations to this thread", counts.waiting),
-                    )
-                    .h(px(28.0))
-                    .w_full()
-                    .rounded(px(POPOVER_ROW_RADIUS_PX))
-                    .bg(primary)
-                    .text_color(primary_fg)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .text_size(px(SM_TEXT_PX))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| on_send(window, cx))
-                    .child(superhero_icon("superhero/send.svg", 13.0, primary_fg))
-                    .child(format!("Send {} to this thread", counts.waiting)),
-            ),
-        );
-    }
-
-    // The two switches, together as one group: Annotate (the mode) and Watch.
+    // The Annotate switch: the mode. A new pin queues in this thread on its own.
     let annotate_subline = match state.subject {
         AnnotationSubject::Page => "Click elements on the page to leave an annotation".to_owned(),
         AnnotationSubject::Device => "Click the screen to leave an annotation".to_owned(),
@@ -1036,15 +1001,6 @@ pub(crate) fn render_queue_popover(
                 state.project_ready,
                 tokens,
                 callbacks.on_toggle_annotating.clone(),
-            ))
-            .child(annotation_switch_row(
-                "watch",
-                "Watch",
-                "Send new annotations automatically".to_owned(),
-                state.watching,
-                state.project_ready,
-                tokens,
-                callbacks.on_toggle_watch.clone(),
             )),
     );
 
@@ -1053,7 +1009,9 @@ pub(crate) fn render_queue_popover(
         QueuePopoverAnchor::LeftOfRail => div().absolute().top(px(0.0)).right(px(44.0)).child(card),
     };
 
-    deferred(positioned).with_priority(3).into_any_element()
+    conn_ui::overlay::deferred(positioned)
+        .with_priority(3)
+        .into_any_element()
 }
 
 /// Renders the numbered `#N` pins overlay and optional active-annotate banner over a viewport.
@@ -1434,6 +1392,22 @@ pub(crate) fn render_pin_composer(
                 ),
         );
 
+    if let Some(err) = state.save_error.as_deref() {
+        card = card.child(
+            div()
+                .id("ann-composer-save-error")
+                .a11y(
+                    gpui_kit::Role::Alert,
+                    "annotations.composer.save-error",
+                    err.to_owned(),
+                )
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .text_color(destructive)
+                .child(err.to_owned()),
+        );
+    }
+
     if let Some(err) = state.dictation_error.as_deref() {
         card = card.child(
             div()
@@ -1519,5 +1493,9 @@ pub(crate) fn render_pin_composer(
             ),
     );
 
-    Some(deferred(card).with_priority(4).into_any_element())
+    Some(
+        conn_ui::overlay::deferred(card)
+            .with_priority(4)
+            .into_any_element(),
+    )
 }

@@ -293,114 +293,489 @@ fn status_badge_rings_show_the_row_through_project_and_provider_marks() {
     }
 }
 
-/// The goal badge draws the target glyph in the theme's success colour, in light and dark, while
-/// the working badge beside it keeps its info-coloured dot.
-#[test]
-fn the_goal_badge_draws_its_target_in_the_success_colour_in_light_and_dark() {
+/// The nearest distance of any pixel inside `bounds` to `color`, by the sum of channel gaps.
+fn nearest_ink(
+    screenshot: &image::RgbaImage,
+    scale: f32,
+    bounds: Bounds<gpui_kit::Pixels>,
+    color: conn_theme::Rgba,
+) -> i32 {
     let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as i32;
-    let distance = |pixel: &image::Rgba<u8>, color: conn_theme::Rgba| {
-        (i32::from(pixel[0]) - channel(color.r)).abs()
-            + (i32::from(pixel[1]) - channel(color.g)).abs()
-            + (i32::from(pixel[2]) - channel(color.b)).abs()
-    };
+    let (x0, y0) = (
+        f32::from(bounds.origin.x) * scale,
+        f32::from(bounds.origin.y) * scale,
+    );
+    let (w, h) = (
+        f32::from(bounds.size.width) * scale,
+        f32::from(bounds.size.height) * scale,
+    );
+    (x0 as u32..(x0 + w) as u32)
+        .flat_map(|x| (y0 as u32..(y0 + h) as u32).map(move |y| (x, y)))
+        .map(|(x, y)| {
+            let p = screenshot.get_pixel(x, y);
+            (i32::from(p[0]) - channel(color.r)).abs()
+                + (i32::from(p[1]) - channel(color.g)).abs()
+                + (i32::from(p[2]) - channel(color.b)).abs()
+        })
+        .min()
+        .unwrap_or(i32::MAX)
+}
+
+/// The glyph `path` inside the badge labelled `label`.
+fn badge_glyph(
+    window: &mut gpui_kit::Window,
+    label: &str,
+    path: &'static str,
+) -> Bounds<gpui_kit::Pixels> {
+    let badge = window.find_by_label(label);
+    window
+        .find_all(path)
+        .iter()
+        .find(|icon| icon.path().starts_with(badge.path()))
+        .unwrap_or_else(|| panic!("{path} in {label}"))
+        .bounds()
+}
+
+/// Each badge draws its glyph in its colour, in light and dark: blue work, pink goal, amber
+/// question, red failure. The turning ones are drawn by the badge layer over the cached rows.
+#[test]
+fn badges_draw_their_glyphs_in_their_colours_in_light_and_dark() {
+    let dashed = "superhero/circle-dashed-dot.svg";
     for theme_id in ["dark-ocean", "t3-code-light"] {
         let tokens = Tokens::derive(&conn_theme::theme_by_id(theme_id).expect("a built-in theme"));
-        let (mut ctx, window, _) = mount_thread_in(
-            theme_id,
-            super::sidebar::goal_sidebar_shell(),
-            ThreadState::new("idle"),
-        );
-        let (scale, glyphs) = ctx
-            .update_window(window, |_, window, _| {
-                let glyph = |label: &'static str, path: &'static str| {
-                    let badge = window.find_by_label(label);
-                    window
-                        .find_all(path)
+        let scenes = [
+            (
+                super::sidebar::goal_sidebar_shell(),
+                vec![
+                    (
+                        "Goal: Write the cache schema migration",
+                        dashed,
+                        tokens.goal,
+                        tokens.info,
+                    ),
+                    (
+                        "Goal paused: Foreground sync on resume",
+                        "superhero/pause.svg",
+                        tokens.goal,
+                        tokens.info,
+                    ),
+                    (
+                        "Question: Review cache invalidation",
+                        "superhero/help.svg",
+                        tokens.warning,
+                        tokens.goal,
+                    ),
+                    (
+                        "Failed: Failed thread",
+                        "superhero/error-circle.svg",
+                        tokens.destructive,
+                        tokens.goal,
+                    ),
+                ],
+            ),
+            (
+                super::sidebar::agent_sidebar_shell(),
+                vec![(
+                    "Working: Write the cache schema migration",
+                    dashed,
+                    tokens.info,
+                    tokens.goal,
+                )],
+            ),
+        ];
+        for (shell, badges) in scenes {
+            let (mut ctx, window, _) = mount_thread_in(theme_id, shell, ThreadState::new("idle"));
+            let (scale, glyphs) = ctx
+                .update_window(window, |_, window, _| {
+                    let glyphs: Vec<_> = badges
                         .iter()
-                        .find(|icon| icon.path().starts_with(badge.path()))
-                        .unwrap_or_else(|| panic!("{path} in {label}"))
-                        .bounds()
-                };
-                (
-                    window.scale_factor(),
-                    [
-                        (
-                            glyph(
-                                "Goal: Write the cache schema migration",
-                                "superhero/target.svg",
-                            ),
-                            tokens.success,
-                            tokens.info,
-                        ),
-                        (
-                            glyph(
-                                "Working: Foreground sync on resume",
-                                "superhero/circle-dot.svg",
-                            ),
-                            tokens.info,
-                            tokens.success,
-                        ),
-                    ],
-                )
-            })
-            .expect("the window is open");
-        let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
-        for (bounds, ink, other) in glyphs {
-            let (x0, y0) = (
-                f32::from(bounds.origin.x) * scale,
-                f32::from(bounds.origin.y) * scale,
-            );
-            let (w, h) = (
-                f32::from(bounds.size.width) * scale,
-                f32::from(bounds.size.height) * scale,
-            );
-            let pixels: Vec<_> = (x0 as u32..(x0 + w) as u32)
-                .flat_map(|x| (y0 as u32..(y0 + h) as u32).map(move |y| (x, y)))
-                .map(|(x, y)| *screenshot.get_pixel(x, y))
-                .collect();
-            let nearest = |color| {
-                pixels
-                    .iter()
-                    .map(|p| distance(p, color))
-                    .min()
-                    .unwrap_or(i32::MAX)
-            };
-            assert!(nearest(ink) <= 24, "{theme_id}: glyph ink is {ink:?}");
-            assert!(nearest(other) > 60, "{theme_id}: no {other:?} in the glyph");
+                        .map(|(label, path, ink, other)| {
+                            let bounds = badge_glyph(window, label, path);
+                            assert_eq!(bounds.size, size(px(10.0), px(10.0)), "{label}");
+                            (*label, bounds, *ink, *other)
+                        })
+                        .collect();
+                    (window.scale_factor(), glyphs)
+                })
+                .expect("the window is open");
+            let screenshot = ctx.capture_screenshot(window).expect("a screenshot");
+            for (label, bounds, ink, other) in glyphs {
+                assert!(
+                    nearest_ink(&screenshot, scale, bounds, ink) <= 24,
+                    "{theme_id} {label}: glyph ink is {ink:?}"
+                );
+                assert!(
+                    nearest_ink(&screenshot, scale, bounds, other) > 60,
+                    "{theme_id} {label}: no {other:?} in the glyph"
+                );
+            }
         }
     }
 }
 
-#[test]
-fn a_sidebar_with_a_working_agent_does_not_keep_drawing_frames() {
-    let (mut ctx, window, _app) = mount_thread_in(
-        "dark-ocean",
-        super::sidebar::agent_sidebar_shell(),
-        ThreadState::new("idle"),
-    );
-    ctx.update_window(window, |_, window, _| {
-        let icons = window.find_all("superhero/circle-dot.svg");
-        for label in [
-            "Working: Write the cache schema migration",
-            "Working: Foreground sync on resume",
-        ] {
-            let badge = window.find_by_label(label);
-            let icon = icons
-                .iter()
-                .find(|icon| icon.path().starts_with(badge.path()))
-                .expect("a circle-dot in the working badge");
-            assert!(icon.visible());
-            assert_eq!(icon.bounds().size, size(px(10.0), px(10.0)));
-        }
-    })
-    .expect("the window is open");
+/// An empty window to take the activation away from the app's.
+struct Elsewhere;
 
+impl gpui_kit::Render for Elsewhere {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<'_, Self>,
+    ) -> impl gpui_kit::IntoElement {
+        gpui_kit::div()
+    }
+}
+
+/// Activates `window`, as clicking into it would.
+fn activate(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) {
+    ctx.update_window(window, |_, window, _| window.activate_window())
+        .expect("the window is open");
+    ctx.run_until_parked();
+}
+
+/// Moves the activation to another window.
+fn deactivate(ctx: &mut HeadlessAppContext) {
+    let other = ctx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            |_, cx| cx.new(|_| Elsewhere),
+        )
+        .expect("a window")
+    });
+    activate(ctx, other.0);
+}
+
+/// The badges' layers, recorded: the headless window has no Core Animation.
+type Recorded = std::rc::Rc<std::cell::RefCell<crate::turning::testing::Recorded>>;
+
+/// [`mount_thread_in`] with a recorder in place of the turning glyphs' Core Animation layers.
+fn mount_with_layers(
+    shell: ShellState,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    Recorded,
+) {
+    mount_thread_with_layers(shell, ThreadState::new("idle"))
+}
+
+/// [`mount_with_layers`] with `thread` open.
+fn mount_thread_with_layers(
+    shell: ShellState,
+    thread: ThreadState,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    Recorded,
+) {
+    let (mut ctx, window, app) = mount_thread_in("dark-ocean", shell, thread);
+    let recorded = Recorded::default();
+    ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.update(cx, |host, cx| {
+            host.set_layers_for_test(Box::new(crate::turning::testing::Recorder(
+                recorded.clone(),
+            )));
+            cx.notify();
+        });
+    });
+    // The new layers take the badges over once they have stood still.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 2);
+    (ctx, window, app, recorded)
+}
+
+/// Whether GPUI painted the turning glyphs in the last frame.
+fn gpui_painted(ctx: &mut HeadlessAppContext, app: &Entity<ConnApp>) -> bool {
+    ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.read(cx).gpui_painted_for_test()
+    })
+}
+
+/// Core Animation turns the working badges, so GPUI draws no frame for them, with the window in
+/// front or at the back. In front they turn; at the back, and with reduced motion, they stand.
+#[test]
+fn turning_badges_draw_no_gpui_frames() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    let slots = |layers: &Recorded| layers.borrow().slots.len();
+    assert_eq!(slots(&layers), 2, "the two working agents have layers");
+    assert!(!gpui_painted(&mut ctx, &app), "Core Animation draws them");
+    assert!(!layers.borrow().hidden);
+
+    // At the back: still, no frames.
+    let drawn = run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+    assert!(drawn.frames <= 1, "a window at the back: {drawn}");
+    assert!(
+        !layers.borrow().running,
+        "a window at the back stands still"
+    );
+
+    // In front: turning, still no frames.
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(layers.borrow().running, "a window in front turns");
     let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
-    // Relative ages can refresh once if the sample crosses a minute boundary.
+    assert!(drawn.frames <= 1, "a window in front: {drawn}");
+    assert!(!gpui_painted(&mut ctx, &app));
+
+    // Reduced motion: still.
+    ctx.update(|cx| cx.set_reduce_motion(true));
+    deactivate(&mut ctx);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().running, "reduced motion stands still");
+    let drawn = run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+    assert!(drawn.frames <= 1, "reduced motion: {drawn}");
+
+    // Back again: it stops at once.
+    ctx.update(|cx| cx.set_reduce_motion(false));
+    deactivate(&mut ctx);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(layers.borrow().running);
+    deactivate(&mut ctx);
+    assert!(!layers.borrow().running, "a window sent to the back stops");
+}
+
+/// GPUI paints the badges while an overlay covers them (Core Animation's layers sit above every
+/// GPUI pixel and hide), and hands them back once it closes: a root menu, a hover card a cached
+/// region draws, and a tooltip.
+#[test]
+fn an_overlay_hides_the_layers_and_gpui_paints_the_badges() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let covered = |ctx: &mut HeadlessAppContext, layers: &Recorded| {
+        (gpui_painted(ctx, &app), layers.borrow().hidden)
+    };
+    assert_eq!(covered(&mut ctx, &layers), (false, false));
+
+    type Open = Box<dyn Fn(&mut ConnApp, &mut gpui_kit::Context<'_, ConnApp>)>;
+    let overlays: [(&str, Open, Open); 2] = [
+        (
+            "thread menu",
+            Box::new(|app, cx| {
+                app.open_thread_menu(
+                    "cache".to_owned(),
+                    gpui_kit::point(px(120.0), px(140.0)),
+                    cx,
+                );
+            }),
+            Box::new(|app, cx| app.close_thread_menu_for_test(cx)),
+        ),
+        (
+            "hover card",
+            Box::new(|app, cx| app.open_thread_hover_for_test("cache", cx)),
+            Box::new(|app, cx| app.dismiss_thread_hover(cx)),
+        ),
+    ];
+    for (name, open, close) in overlays {
+        ctx.update(|cx| app.update(cx, |app, cx| open(app, cx)));
+        run_display(&mut ctx, window, 4);
+        assert_eq!(covered(&mut ctx, &layers), (true, true), "{name} open");
+        assert!(!layers.borrow().running, "{name}: covered badges stand");
+        ctx.update(|cx| app.update(cx, |app, cx| close(app, cx)));
+        run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+        assert_eq!(covered(&mut ctx, &layers), (false, false), "{name} closed");
+        assert!(layers.borrow().running, "{name}: they turn again");
+    }
+}
+
+/// The turn list (two prompts or more) is an overlay at the chat's left edge. It cannot reach
+/// the sidebar, so the sidebar's badges keep turning under Core Animation: no GPUI frames and no
+/// hidden layers.
+#[test]
+fn the_turn_list_leaves_the_sidebar_badges_turning() {
+    use conn_state::{ItemStatus, TimelineEntry};
+    // Two turns: prompt, reply, prompt, reply.
+    let mut thread = ThreadState::new("idle");
+    thread.synchronized = true;
+    for turn in 1..=2 {
+        thread.entries.push(TimelineEntry::User {
+            id: format!("u-{turn}"),
+            text: format!("Prompt number {turn}"),
+            created_by_agent: false,
+            sender: None,
+            created_at: Some(format!("2026-11-22T15:0{turn}:00.000Z")),
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some(format!("run-{turn}")),
+        });
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-{turn}"),
+            markdown: format!("Reply number {turn}"),
+            streaming: false,
+            created_at: Some(format!("2026-11-22T15:0{turn}:30.000Z")),
+            run_id: Some(format!("run-{turn}")),
+            status: ItemStatus::Completed,
+        });
+    }
+    let (mut ctx, window, app, layers) =
+        mount_thread_with_layers(super::sidebar::agent_sidebar_shell(), thread);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    // The turn list registers as an overlay (the only one), and reaches no badge.
+    let overlays = ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.read(cx).last_overlays_for_test()
+    });
+    assert_eq!(overlays.len(), 1, "the turn list is drawn: {overlays:?}");
+    let slots = layers.borrow().slots.clone();
+    assert!(
+        slots
+            .iter()
+            .all(|slot| !overlays[0].intersects(&slot.bounds)),
+        "the turn list at the chat's edge reaches no sidebar badge: {overlays:?}"
+    );
+    assert_eq!(layers.borrow().slots.len(), 2);
+    assert!(!layers.borrow().hidden, "the layers show");
+    assert!(layers.borrow().running, "and turn");
+    assert!(!gpui_painted(&mut ctx, &app), "GPUI paints no badge");
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
     assert!(
         drawn.frames <= 1,
-        "an idle chat with a working agent: {drawn}"
+        "the turning badges draw no frames: {drawn}"
     );
+    assert!(!layers.borrow().hidden && layers.borrow().running);
+}
+
+/// The goal objective's tooltip on a turning goal badge covers the badges while it shows.
+#[test]
+fn the_goal_tooltip_on_a_badge_hides_the_layers() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::goal_sidebar_shell());
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden);
+    let badge = ctx
+        .update_window(window, |_, window, _| {
+            window
+                .find_by_label("Goal: Write the cache schema migration")
+                .bounds()
+        })
+        .expect("the window is open");
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(badge.center(), None, cx);
+    })
+    .expect("the window is open");
+    // Past the tooltip's 600 ms delay.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints the badges under it"
+    );
+    assert!(layers.borrow().hidden, "the layers hide");
+
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(gpui_kit::point(px(1200.0), px(800.0)), None, cx);
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden, "tooltip gone: the layers are back");
+    assert!(!gpui_painted(&mut ctx, &app));
+}
+
+/// While rows move, GPUI paints the badges in the same frame as their rows, and Core
+/// Animation takes them back once nothing has moved for [`crate::turning::SETTLE`], with one
+/// frame of overlap.
+#[test]
+fn a_moving_badge_is_painted_by_gpui_until_it_settles() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    assert!(!gpui_painted(&mut ctx, &app));
+    let before = layers.borrow().slots.clone();
+    // Unpinning the first thread moves it, and the agent under it, below the other pinned one.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = super::sidebar::agent_sidebar_shell();
+            for thread in &mut shell.threads {
+                if thread.id == "cache" {
+                    thread.pinned_at = None;
+                }
+            }
+            app.set_shell(shell, cx);
+        });
+    });
+    run_display(&mut ctx, window, 1);
+    assert_ne!(layers.borrow().slots, before, "the badges moved");
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints the badges while they move"
+    );
+    assert!(
+        !layers.borrow().hidden,
+        "the first moving frame keeps the layers under GPUI's glyphs"
+    );
+    // It moves on (pinned again): GPUI alone.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(super::sidebar::agent_sidebar_shell(), cx)
+        });
+    });
+    run_display(&mut ctx, window, 1);
+    assert_eq!(layers.borrow().slots, before, "back in place");
+    assert!(gpui_painted(&mut ctx, &app));
+    assert!(layers.borrow().hidden, "then GPUI alone");
+    // Standing still for the settle time: one frame of both, then Core Animation alone.
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        !gpui_painted(&mut ctx, &app),
+        "settled: Core Animation again"
+    );
+    assert!(!layers.borrow().hidden);
+    assert_eq!(layers.borrow().slots.len(), 2);
+}
+
+/// Closing the sidebar takes its badges' layers away; opening it brings them back.
+#[test]
+fn collapsing_the_sidebar_clears_its_slots() {
+    let (mut ctx, window, app, layers) = mount_with_layers(super::sidebar::agent_sidebar_shell());
+    assert_eq!(layers.borrow().slots.len(), 2);
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        layers.borrow().slots.is_empty(),
+        "no layers for a closed sidebar"
+    );
+    assert!(!gpui_painted(&mut ctx, &app));
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert_eq!(layers.borrow().slots.len(), 2, "back with the sidebar");
+}
+
+/// With no turning badge on screen nothing draws, even in front.
+#[test]
+fn a_sidebar_without_a_turning_badge_draws_no_frames() {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    let mut shell = super::sidebar::agent_sidebar_shell();
+    for thread in &mut shell.threads {
+        if matches!(thread.status, Status::Running | Status::Starting) {
+            thread.status = Status::Completed;
+        }
+        thread.activity_run_status = None;
+    }
+    let (mut ctx, window, _app, layers) = mount_with_layers(shell);
+    activate(&mut ctx, window);
+    ctx.update_window(window, |_, window, _| {
+        assert!(
+            window
+                .find_all("superhero/circle-dashed-dot.svg")
+                .is_empty(),
+            "no turning badge"
+        );
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    assert!(drawn.frames <= 1, "nothing turns: {drawn}");
+    assert!(layers.borrow().slots.is_empty());
+    assert!(!layers.borrow().running);
 }
 
 /// With the cached regions, a change to the app still reaches the sidebar and the header on the

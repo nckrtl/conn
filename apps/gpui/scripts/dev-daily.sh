@@ -9,9 +9,8 @@
 #
 # Why not `dev-hot.sh` every day:
 # - `dx` builds into `target/dx/.../ConnApp.app`, a symlink to `/Applications/Conn.app`, and
-#   starts the app through that link. macOS then fails `sandbox_extension_issue_file_to_process`
-#   and Chromium's helper check fails with -67030 (`errSecCSInfoPlistFailed`). This script
-#   installs a real folder and runs the binary from its real path.
+#   starts the app through that link. macOS then fails `sandbox_extension_issue_file_to_process`.
+#   This script installs a real folder and runs the binary from its real path.
 # - The `dev` profile's opt-level 0 gives conn-app a `__eh_frame` over 16 MiB, past what Apple's
 #   arm64 unwinder can address, so `catch_unwind` fails. `dev-daily` stays under it; the build
 #   stops here if it ever does not.
@@ -248,6 +247,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Chromium checks its own signature against NSBundle's Info.plist re-serialized as XML. A
+# hand-formatted file has other bytes, so that check fails with -67030 (errSecCSInfoPlistFailed).
+# Seal the canonical form instead.
+plutil -convert xml1 "$APP/Contents/Info.plist"
 chmod -R u+rwX,go+rX,go-w "$APP"
 
 # Inner binaries first, then the bundle, each with an explicit identifier and no hardened

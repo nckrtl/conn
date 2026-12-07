@@ -36,8 +36,8 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context, Entity,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Transformation, Window, anchored, deferred, div,
-    percentage, point, px,
+    Subscription, Task, TestSupportExt as _, Transformation, Window, anchored, div, percentage,
+    point, px,
 };
 use serde_json::{Value, json};
 
@@ -1817,7 +1817,7 @@ impl PasswordsView {
 
         let card = card.child(footer).test_support();
 
-        deferred(
+        conn_ui::overlay::deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
                 div()
                     .id("conn-test-login-dialog-backdrop")

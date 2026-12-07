@@ -602,8 +602,21 @@ fn an_unlisted_parent_on_the_primary_stays_selected_until_its_stream_refuses_it(
     assert_eq!(open_thread(cx, &app).as_deref(), Some("thread-selected"));
 }
 
+/// A Node the Gateway lists, registered.
+pub(super) fn node_target(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
+    use conn_desktop::orbit::OrbitTargetKind;
+    conn_desktop::orbit::OrbitServerTarget {
+        kind: OrbitTargetKind::Node {
+            node_name: server_id.to_owned(),
+            roles: Vec::new(),
+            is_primary_agent: false,
+        },
+        ..unlinked_instance(server_id)
+    }
+}
+
 /// An Orbit Instance nobody linked, awake, as the Gateway lists it.
-fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
+pub(super) fn unlinked_instance(server_id: &str) -> conn_desktop::orbit::OrbitServerTarget {
     use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
     OrbitServerTarget {
         server_id: server_id.to_owned(),

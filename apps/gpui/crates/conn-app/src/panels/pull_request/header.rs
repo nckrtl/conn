@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClipboardItem, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window, deferred, div, point, px, relative,
+    Window, div, point, px, relative,
 };
 
 use super::super::chrome::{
@@ -1039,7 +1039,7 @@ fn render_actions_menu(
         ));
     }
 
-    deferred(div().absolute().top(px(30.0)).right(px(0.0)).child(list))
+    conn_ui::overlay::deferred(div().absolute().top(px(30.0)).right(px(0.0)).child(list))
         .with_priority(3)
         .into_any_element()
 }

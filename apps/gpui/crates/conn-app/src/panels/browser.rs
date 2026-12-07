@@ -229,7 +229,6 @@ static NEXT_ANNOTATOR_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct BrowserChromeSnapshot {
     pub(crate) annotating: bool,
     pub(crate) queue_open: bool,
-    pub(crate) watching: bool,
     pub(crate) project_ready: bool,
     pub(crate) confirming_remove: bool,
     pub(crate) annotations_revision: u64,
@@ -331,6 +330,9 @@ pub(crate) struct BrowserPanel {
     /// `__connAnnotationsChanged` calls, CEF view or not, so tests can count them.
     #[cfg(test)]
     annotation_scripts: Cell<usize>,
+    /// What the page's overlay was answered, by request id, so tests can read it.
+    #[cfg(test)]
+    overlay_replies: std::cell::RefCell<Vec<(String, Result<serde_json::Value, String>)>>,
     /// A page loaded while hidden; its bridge and pins go in when it shows.
     load_injection_pending: bool,
     /// A page started loading while hidden; the debug bar's host script goes in when it shows.
@@ -507,6 +509,8 @@ impl BrowserPanel {
             reported_url: String::new(),
             #[cfg(test)]
             annotation_scripts: Cell::new(0),
+            #[cfg(test)]
+            overlay_replies: std::cell::RefCell::default(),
             load_injection_pending: false,
             host_script_pending: false,
             #[cfg(test)]
@@ -686,6 +690,27 @@ impl BrowserPanel {
     #[cfg(test)]
     pub(crate) fn focus_for_test(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         window.focus(&self.focus_handle, cx);
+    }
+
+    /// A request from the page's annotation overlay (`__CONN_ANNOTATIONS__.submit` and the
+    /// others), as the page sends it.
+    #[cfg(test)]
+    pub(crate) fn overlay_rpc_for_test(
+        &mut self,
+        request_id: &str,
+        op: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_overlay_rpc(request_id.to_owned(), op.to_owned(), payload, cx);
+    }
+
+    /// What the page's overlay was answered so far.
+    #[cfg(test)]
+    pub(crate) fn overlay_replies_for_test(
+        &self,
+    ) -> Vec<(String, Result<serde_json::Value, String>)> {
+        self.overlay_replies.borrow().clone()
     }
 
     #[cfg(test)]
@@ -876,7 +901,6 @@ impl BrowserPanel {
         BrowserChromeSnapshot {
             annotating: self.annotations.annotating,
             queue_open: self.annotations.queue_open,
-            watching: self.annotations.watching,
             project_ready: self.annotations.project_ready,
             confirming_remove: self.annotations.confirming_remove,
             annotations_revision: self.annotations_revision,
@@ -969,17 +993,15 @@ impl BrowserPanel {
     pub(crate) fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
-        watching: bool,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
         if self.annotations.annotations == annotations
-            && self.annotations.watching == watching
             && self.annotations.project_ready == project_ready
         {
             return;
         }
-        self.annotations.sync(annotations, watching, project_ready);
+        self.annotations.sync(annotations, project_ready);
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
         self.notify_overlay_annotations_changed();
         self.maybe_show_existing_pins();
@@ -1806,6 +1828,10 @@ impl BrowserPanel {
     }
 
     fn reply_overlay_rpc(&self, request_id: &str, result: Result<serde_json::Value, String>) {
+        #[cfg(test)]
+        self.overlay_replies
+            .borrow_mut()
+            .push((request_id.to_owned(), result.clone()));
         let guard = self.view.borrow();
         let Some(view) = guard.as_ref() else {
             return;
@@ -1868,15 +1894,6 @@ impl BrowserPanel {
                 self.reply_overlay_rpc(&request_id, result);
             }
             "submit" => {
-                let (Some(conn), Some(project_id)) =
-                    (self.connection.clone(), self.project_id.clone())
-                else {
-                    self.reply_overlay_rpc(
-                        &request_id,
-                        Err("Select a thread to save annotations.".to_owned()),
-                    );
-                    return;
-                };
                 let capture: conn_contract::AnnotationCapture =
                     match serde_json::from_value(payload) {
                         Ok(c) => c,
@@ -1888,31 +1905,22 @@ impl BrowserPanel {
                             return;
                         }
                     };
-                let input = conn_contract::AnnotationCreateInput {
-                    project_id,
-                    annotation: capture,
-                    thread_id: None,
-                };
-                cx.spawn(async move |this, cx| {
-                    let outcome = crate::live::RT
-                        .spawn(async move {
-                            conn.call::<conn_contract::AnnotationCreateInput, conn_contract::AnnotationCreateResult>(
-                                "annotations.create",
-                                &input,
-                            )
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|res| {
-                                serde_json::to_value(&res.annotation).map_err(|e| e.to_string())
-                            })
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                    let _ = this.update(cx, |panel, _| {
+                // The shell saves the pin in the thread that owns this tab and answers here. A
+                // refusal reaches the page's overlay, which keeps the pin with the error.
+                let panel = cx.entity().downgrade();
+                let reply = super::annotations::CreateReply::new(move |result, cx| {
+                    let outcome = result.and_then(|record| {
+                        serde_json::to_value(&record).map_err(|e| e.to_string())
+                    });
+                    let request_id = request_id.clone();
+                    let _ = panel.update(cx, |panel, _| {
                         panel.reply_overlay_rpc(&request_id, outcome);
                     });
-                })
-                .detach();
+                });
+                cx.emit(AnnotationAction::Create {
+                    capture,
+                    reply: Some(reply),
+                });
             }
             "remove" => {
                 let (Some(conn), Some(project_id)) =
@@ -3355,7 +3363,7 @@ impl BrowserPanel {
             .child(dev_tools)
             .child(open_external);
 
-        gpui_kit::deferred(
+        conn_ui::overlay::deferred(
             div()
                 .absolute()
                 .top(px(TOOLBAR_HEIGHT_PX + 6.0))
@@ -3421,7 +3429,7 @@ impl BrowserPanel {
         )
     }
 
-    /// Renders the toolbar Annotations button (comment icon, active/watching tint, waiting badge).
+    /// Renders the toolbar Annotations button (comment icon, active tint, waiting badge).
     pub(crate) fn render_annotations_button(
         &self,
         cx: &mut Context<'_, Self>,
@@ -3467,13 +3475,7 @@ impl BrowserPanel {
             .child(superhero_icon(
                 "superhero/comment-text.svg",
                 NAV_ICON_SIZE_PX,
-                if annotating {
-                    primary
-                } else if self.annotations.watching {
-                    to_hsla(self.tokens.success_foreground)
-                } else {
-                    fg
-                },
+                if annotating { primary } else { fg },
             ))
             .when(counts.waiting > 0, |el| {
                 el.child(
@@ -3510,24 +3512,6 @@ impl BrowserPanel {
                 Rc::new(move |window, cx| {
                     entity.update(cx, |this, cx| {
                         this.toggle_annotating_mode(window, cx);
-                    });
-                })
-            },
-            on_send_waiting: {
-                let entity = entity.clone();
-                Rc::new(move |_, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.annotations.queue_open = false;
-                        cx.emit(AnnotationAction::SendWaiting);
-                        cx.notify();
-                    });
-                })
-            },
-            on_toggle_watch: {
-                let entity = entity.clone();
-                Rc::new(move |_, cx| {
-                    entity.update(cx, |_, cx| {
-                        cx.emit(AnnotationAction::ToggleWatch);
                     });
                 })
             },

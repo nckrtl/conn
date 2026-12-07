@@ -167,6 +167,9 @@ gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # faces are untouched.
 # The shadow fragment also dithers its 8-bit output (vendor/gpui-pre-apple/src/shaders.metal,
 # `interleaved_gradient_noise`), so a soft shadow over a dark background shows no grey bands.
+# It also keeps a `presentsWithTransaction` the app set on the window's Metal layer (Conn's turning
+# glyphs, `conn-app/src/turning/layers.rs`) across a live resize, and presents through the
+# transaction while it is on (vendor/gpui-pre-apple/src/metal_renderer.rs).
 gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and

@@ -190,48 +190,28 @@ impl ConnApp {
         cx.notify();
     }
 
-    /// Test helper: flips Watch for the open thread, as the Browser popover's switch does.
-    pub(crate) fn toggle_annotation_watch_for_test(&mut self, cx: &mut Context<'_, Self>) {
-        self.handle_annotation_action(
-            crate::panels::annotations::AnnotationAction::ToggleWatch,
-            cx,
-        );
-    }
-
     /// Test helper: how many message sends still wait for the server's answer.
     #[must_use]
     pub(crate) fn sends_in_flight_for_test(&self) -> usize {
         self.sends.in_flight_for_test()
     }
 
-    /// Test helper: whether an annotation prompt still waits for the server's answer.
-    #[must_use]
-    pub(crate) fn annotation_sends_pending_for_test(&self) -> bool {
-        !self.annotation_sends.is_empty()
-    }
-
-    /// Test helper: runs an annotation action, as the Browser popover or overlay does.
+    /// Test helper: runs an annotation action from the shown panel (the Device panel, or the
+    /// browser tab `browser`), as the panel's event does.
     pub(crate) fn annotation_action_for_test(
         &mut self,
+        browser: Option<conn_state::BrowserTabId>,
         action: crate::panels::annotations::AnnotationAction,
         cx: &mut Context<'_, Self>,
     ) {
-        self.handle_annotation_action(action, cx);
+        let owner = self.annotation_owner(browser);
+        self.handle_annotation_action(action, owner, cx);
     }
 
-    /// Test helper: whether Watch is on for `thread_id`.
+    /// Test helper: the pin ids draft `draft_id` keeps until it launches.
     #[must_use]
-    pub(crate) fn annotation_watching_for_test(&self, thread_id: &str) -> bool {
-        self.annotation_watching_threads.contains(thread_id)
-    }
-
-    /// Test helper: the waiting ids last sent to `thread_id`.
-    #[must_use]
-    pub(crate) fn annotation_last_sent_for_test(&self, thread_id: &str) -> Vec<String> {
-        self.annotation_last_sent
-            .get(thread_id)
-            .cloned()
-            .unwrap_or_default()
+    pub(crate) fn draft_annotation_pins_for_test(&self, draft_id: &str) -> Vec<String> {
+        self.draft_annotation_pins.ids(draft_id).to_vec()
     }
 
     /// Test helper: injects a synthetic [`ThreadState`], selects it, and syncs the chat timeline.
@@ -271,6 +251,18 @@ impl ConnApp {
     #[must_use]
     pub(crate) fn chat_for_test(&self) -> Entity<crate::chat::ChatView> {
         self.chat.clone()
+    }
+
+    /// Closes the Thread Actions menu, as Escape would.
+    pub(crate) fn close_thread_menu_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.thread_menu = None;
+        cx.notify();
+    }
+
+    /// The window's turning glyphs.
+    #[must_use]
+    pub(crate) fn turning_for_test(&self) -> Entity<crate::turning::TurningHost> {
+        self.regions.turning.clone()
     }
 
     /// Keeps drafts in `path` for this test, as a run with a config directory does.

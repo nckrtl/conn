@@ -692,119 +692,203 @@ impl Inner {
         to: u64,
         ignore_whitespace: bool,
     ) -> Result<Value, Value> {
-        let tid = thread_id.to_owned();
-        let context = self
-            .db(move |store| -> StoreResult<Option<DiffContext>> {
-                let tx = store.tx()?;
-                let read = (|| {
-                    if tx.thread(&tid)?.is_none() {
-                        return Ok(None);
-                    }
-                    Ok(Some(DiffContext {
-                        checkpoints: tx.entities(&tid, "checkpoints")?,
-                        scopes: tx.entities(&tid, "checkpointScopes")?,
-                        completed_runs: tx
-                            .entities_where(&tid, "runs", "status", "completed")?
-                            .iter()
-                            .filter_map(|r| r["id"].as_str().map(str::to_owned))
-                            .collect(),
-                    }))
-                })();
-                tx.rollback();
-                read
-            })
-            .await
-            .map_err(|e| cause("ProjectionRepositoryError", e))?;
-        let Some(ctx) = context else {
-            return Err(cause(
-                "CheckpointThreadNotFoundError",
-                format!(
-                    "Checkpoint invariant violation in {TURN_DIFF}: Thread '{thread_id}' not found."
-                ),
-            ));
+        let Some(context) = self.diff_context(thread_id).await? else {
+            return Err(thread_not_found(thread_id));
         };
-        let ready: Vec<&Value> = ctx
-            .checkpoints
-            .iter()
-            .filter(|c| {
-                c["status"] == "ready"
-                    && c["appRunOrdinal"].is_u64()
-                    && c["runId"]
-                        .as_str()
-                        .is_some_and(|r| ctx.completed_runs.contains(r))
-            })
-            .collect();
-        let max = ready
-            .iter()
-            .filter_map(|c| c["appRunOrdinal"].as_u64())
-            .max()
-            .unwrap_or(0);
-        if to > max {
-            return Err(cause(
-                "CheckpointTurnRangeUnavailableError",
-                format!(
-                    "Checkpoint unavailable for thread {thread_id} turn {to}: Turn diff range exceeds current turn count: requested {to}, current {max}."
-                ),
-            ));
-        }
-        let unavailable = |n: u64| {
-            cause(
-                "CheckpointRefUnavailableError",
-                format!(
-                    "Checkpoint unavailable for thread {thread_id} turn {n}: Checkpoint ref is unavailable for turn {n}."
-                ),
-            )
-        };
-        let Some(to_checkpoint) = ready.iter().find(|c| c["appRunOrdinal"] == to) else {
-            return Err(unavailable(to));
-        };
-        let Some(scope) = ctx
-            .scopes
-            .iter()
-            .find(|s| s["id"] == to_checkpoint["scopeId"])
-        else {
-            return Err(cause(
-                "CheckpointWorkspacePathMissingError",
-                format!(
-                    "Checkpoint invariant violation in {TURN_DIFF}: Workspace path missing for thread '{thread_id}' when computing turn diff."
-                ),
-            ));
-        };
-        // Capture compares with the scope's previous ordinal, even a stopped run's.
-        let parent = (from + 1 == to)
-            .then(|| {
-                let ordinal = to_checkpoint["ordinalWithinScope"].as_u64().unwrap_or(0);
-                ctx.checkpoints.iter().find(|c| {
-                    c["status"] == "ready"
-                        && c["scopeId"] == to_checkpoint["scopeId"]
-                        && ordinal
-                            .checked_sub(1)
-                            .is_some_and(|p| c["ordinalWithinScope"] == p)
-                })
-            })
-            .flatten();
-        let from_ref = if from == 0 {
-            ctx.scopes
-                .iter()
-                .find(|s| s["kind"] == "root_run")
-                .and_then(|s| s["id"].as_str())
-                .map(|id| git::checkpoint_ref(id, 0))
-        } else {
-            parent
-                .or_else(|| ready.iter().find(|c| c["appRunOrdinal"] == from).copied())
-                .and_then(|c| c["ref"].as_str())
-                .map(str::to_owned)
-        };
-        let Some(from_ref) = from_ref else {
-            return Err(unavailable(from));
-        };
-        let to_ref = to_checkpoint["ref"].as_str().unwrap_or_default().to_owned();
-        let cwd = PathBuf::from(scope["cwd"].as_str().unwrap_or_default());
+        let (cwd, from_ref, to_ref) = diff_range(&context, thread_id, from, to)?;
         let diff = patch(&cwd, &from_ref, &to_ref, ignore_whitespace)
             .await
             .map_err(|e| cause("VcsProcessExitError", e.to_string()))?;
         Ok(diff_result(thread_id, from, to, diff))
     }
+
+    /// Lines added and removed from before a thread's first turn to its latest completed turn
+    /// (the range `getFullThreadDiff` shows), without files a pull brought. `None` for an
+    /// unknown thread.
+    pub(crate) async fn line_diff(&self, thread_id: &str) -> Result<Option<Value>, String> {
+        let Some(context) = self
+            .diff_context(thread_id)
+            .await
+            .map_err(|c| c["message"].as_str().unwrap_or_default().to_owned())?
+        else {
+            return Ok(None);
+        };
+        let turns = latest_turn(&context);
+        let empty = json!({"threadId": thread_id, "turns": turns, "files": 0,
+            "additions": 0, "deletions": 0});
+        if turns == 0 {
+            return Ok(Some(empty));
+        }
+        let (cwd, from_ref, to_ref) = diff_range(&context, thread_id, 0, turns)
+            .map_err(|c| c["message"].as_str().unwrap_or_default().to_owned())?;
+        let files = numstat(&cwd, &from_ref, &to_ref)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (additions, deletions) = files
+            .iter()
+            .fold((0u64, 0u64), |(a, d), f| (a + f.additions, d + f.deletions));
+        Ok(Some(
+            json!({"threadId": thread_id, "turns": turns, "files": files.len(),
+            "additions": additions, "deletions": deletions}),
+        ))
+    }
+
+    async fn diff_context(&self, thread_id: &str) -> Result<Option<DiffContext>, Value> {
+        let tid = thread_id.to_owned();
+        self.db(move |store| -> StoreResult<Option<DiffContext>> {
+            let tx = store.tx()?;
+            let read = (|| {
+                if tx.thread(&tid)?.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(DiffContext {
+                    checkpoints: tx.entities(&tid, "checkpoints")?,
+                    scopes: tx.entities(&tid, "checkpointScopes")?,
+                    completed_runs: tx
+                        .entities_where(&tid, "runs", "status", "completed")?
+                        .iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect(),
+                }))
+            })();
+            tx.rollback();
+            read
+        })
+        .await
+        .map_err(|e| cause("ProjectionRepositoryError", e))
+    }
+}
+
+fn thread_not_found(thread_id: &str) -> Value {
+    cause(
+        "CheckpointThreadNotFoundError",
+        format!("Checkpoint invariant violation in {TURN_DIFF}: Thread '{thread_id}' not found."),
+    )
+}
+
+/// Ready checkpoints of completed runs: the turns a diff can name.
+fn ready_checkpoints(ctx: &DiffContext) -> Vec<&Value> {
+    ctx.checkpoints
+        .iter()
+        .filter(|c| {
+            c["status"] == "ready"
+                && c["appRunOrdinal"].is_u64()
+                && c["runId"]
+                    .as_str()
+                    .is_some_and(|r| ctx.completed_runs.contains(r))
+        })
+        .collect()
+}
+
+/// The latest turn a diff can reach; 0 when none.
+fn latest_turn(ctx: &DiffContext) -> u64 {
+    ready_checkpoints(ctx)
+        .iter()
+        .filter_map(|c| c["appRunOrdinal"].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The folder and the two checkpoint refs between turn `from` and turn `to`.
+fn diff_range(
+    ctx: &DiffContext,
+    thread_id: &str,
+    from: u64,
+    to: u64,
+) -> Result<(PathBuf, String, String), Value> {
+    let ready = ready_checkpoints(ctx);
+    let max = ready
+        .iter()
+        .filter_map(|c| c["appRunOrdinal"].as_u64())
+        .max()
+        .unwrap_or(0);
+    if to > max {
+        return Err(cause(
+            "CheckpointTurnRangeUnavailableError",
+            format!(
+                "Checkpoint unavailable for thread {thread_id} turn {to}: Turn diff range exceeds current turn count: requested {to}, current {max}."
+            ),
+        ));
+    }
+    let unavailable = |n: u64| {
+        cause(
+            "CheckpointRefUnavailableError",
+            format!(
+                "Checkpoint unavailable for thread {thread_id} turn {n}: Checkpoint ref is unavailable for turn {n}."
+            ),
+        )
+    };
+    let Some(to_checkpoint) = ready.iter().find(|c| c["appRunOrdinal"] == to) else {
+        return Err(unavailable(to));
+    };
+    let Some(scope) = ctx
+        .scopes
+        .iter()
+        .find(|s| s["id"] == to_checkpoint["scopeId"])
+    else {
+        return Err(cause(
+            "CheckpointWorkspacePathMissingError",
+            format!(
+                "Checkpoint invariant violation in {TURN_DIFF}: Workspace path missing for thread '{thread_id}' when computing turn diff."
+            ),
+        ));
+    };
+    // Capture compares with the scope's previous ordinal, even a stopped run's.
+    let parent = (from + 1 == to)
+        .then(|| {
+            let ordinal = to_checkpoint["ordinalWithinScope"].as_u64().unwrap_or(0);
+            ctx.checkpoints.iter().find(|c| {
+                c["status"] == "ready"
+                    && c["scopeId"] == to_checkpoint["scopeId"]
+                    && ordinal
+                        .checked_sub(1)
+                        .is_some_and(|p| c["ordinalWithinScope"] == p)
+            })
+        })
+        .flatten();
+    let from_ref = if from == 0 {
+        ctx.scopes
+            .iter()
+            .find(|s| s["kind"] == "root_run")
+            .and_then(|s| s["id"].as_str())
+            .map(|id| git::checkpoint_ref(id, 0))
+    } else {
+        parent
+            .or_else(|| ready.iter().find(|c| c["appRunOrdinal"] == from).copied())
+            .and_then(|c| c["ref"].as_str())
+            .map(str::to_owned)
+    };
+    let Some(from_ref) = from_ref else {
+        return Err(unavailable(from));
+    };
+    let to_ref = to_checkpoint["ref"].as_str().unwrap_or_default().to_owned();
+    let cwd = PathBuf::from(scope["cwd"].as_str().unwrap_or_default());
+    Ok((cwd, from_ref, to_ref))
+}
+
+/// The files changed between two checkpoints, without the ones a pull brought.
+async fn numstat(
+    cwd: &Path,
+    from_ref: &str,
+    to_ref: &str,
+) -> conn_vcs::VcsResult<Vec<git::FileSummary>> {
+    let authored = git::authored_paths(cwd, from_ref, to_ref)
+        .await
+        .unwrap_or(None);
+    let numstat = git::diff(git::DiffRequest {
+        cwd,
+        from_ref,
+        to_ref,
+        ignore_whitespace: false,
+        format: git::DiffFormat::Numstat,
+        max_output_bytes: git::DIFF_MAX_OUTPUT_BYTES,
+        file_paths: None,
+    })
+    .await?;
+    Ok(git::parse_numstat(&numstat)
+        .into_iter()
+        .filter(|f| !git::is_git_import(f, authored.as_ref()))
+        .collect())
 }
 
 /// The patch between two checkpoints, without imported files, cut at 10 MB.

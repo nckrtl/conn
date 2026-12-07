@@ -10,6 +10,7 @@ mod assets;
 mod device_hub;
 mod hooks;
 pub mod mcp;
+mod orbit;
 pub(crate) mod preview;
 pub(crate) mod preview_tunnel;
 
@@ -19,6 +20,7 @@ pub fn router() -> Router<AppState> {
         .merge(assets::router())
         .merge(device_hub::router())
         .merge(hooks::router())
+        .merge(orbit::router())
         .merge(preview::router())
         .merge(preview_tunnel::router())
 }

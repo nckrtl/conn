@@ -27,6 +27,7 @@
 //! - `goal-continued`: a run of two provider turns, as a goal run Codex continued.
 //! - `large-context:<iso>`: answers from a 250,000-token context whose prompt cache expires at
 //!   `<iso>` (the provider turn's `tokenUsage`).
+//! - `usage`: answers `counted`; its provider turn reports `turnTokenUsage` on `fake-model`.
 //! - anything else: streams `echo: <text>` in three chunks and completes.
 //!
 //! A steer into a running turn reports `steer.updated` pending then completed, answers
@@ -1325,6 +1326,24 @@ impl Session for FakeSession {
                             "startedAt": now, "completedAt": now,
                             "tokenUsage": {"usedTokens": 250_000, "promptCacheExpiresAt": expires,
                                            "updatedAt": now},
+                        }})));
+                    started.push(terminal(&turn, TurnStatus::Completed, None));
+                }
+                // `usage`: an answer whose provider turn reports its tokens, as a Claude turn's
+                // result does (`turnTokenUsage`), on model `fake-model`.
+                "usage" => {
+                    started.extend(assistant(&turn, &format!("{}:a", turn.run_id), "counted", false));
+                    let now = now_iso();
+                    started.push(event(json!({"type": "provider_turn.updated", "threadId": turn.thread_id,
+                        "providerTurn": {
+                            "id": format!("turn:{}", turn.run_id), "providerThreadId": turn.provider_thread_id,
+                            "nodeId": turn.root, "runAttemptId": format!("{}:attempt:1", turn.run_id),
+                            "nativeTurnRef": null, "ordinal": turn.ordinal, "status": "completed",
+                            "startedAt": now, "completedAt": now, "model": "fake-model",
+                            "turnTokenUsage": {"usageScope": "main_agent", "hasSubagents": false,
+                                "usageStatus": "complete", "inputTokens": 1200,
+                                "cachedInputTokens": 800, "cacheCreationTokens": 100,
+                                "outputTokens": 300, "reasoningTokens": 50},
                         }})));
                     started.push(terminal(&turn, TurnStatus::Completed, None));
                 }

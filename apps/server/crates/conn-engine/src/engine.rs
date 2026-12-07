@@ -2871,6 +2871,20 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn thread_usage(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.thread_usage(&thread_id))
+                .await
+        })
+    }
+
+    fn thread_line_diff(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move { self.inner.line_diff(&thread_id).await })
+    }
+
     fn thread_ever_deleted(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move {

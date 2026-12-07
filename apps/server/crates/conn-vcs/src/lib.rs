@@ -38,6 +38,7 @@ pub mod repo;
 pub mod review;
 pub mod setup;
 pub mod status;
+pub mod work;
 pub mod worktree;
 
 pub use error::{VcsError, VcsResult};

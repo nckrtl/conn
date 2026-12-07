@@ -29,6 +29,15 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Orbit sidecar API (2026-12-07):** Orbit's agent in a task instance follows and pulls; the
+server never calls the Gateway for it. `GET /api/orbit/events` streams thread and turn events
+(started, waiting for input, input resolved, finished, failed, interrupted) as server-sent
+events, derived from the shell stream with the attention rules. `GET
+/api/orbit/threads/{id}/usage` sums tokens by provider and model; `.../line-diff` counts the
+lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushed commits,
+uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
+[`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
+
 **Annotations as queued runs (2026-12-06):** an annotation is a queued message. A run of
 kind `annotation` carries `annotationProjectId`, `annotationIds` and a snapshot of each
 annotation, and sits in its thread's queue like any message: reorder, cancel, send now and

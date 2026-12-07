@@ -121,6 +121,14 @@ pub(crate) fn need(shell: &Value) -> Option<Need> {
     })
 }
 
+/// What a thread's shell row asks of the user now, for readers outside the engine (the
+/// sidecar event stream, `conn-server`'s `orbit_events`): the kind, the pending request, and
+/// the request or run it is about. The same rule as the attention outbox, before eligibility,
+/// snooze and dedupe.
+pub fn shell_need(shell: &Value) -> Option<(ConnAttentionKind, Option<String>, String)> {
+    need(shell).map(|n| (n.kind, n.request_id, n.subject))
+}
+
 /// `monitorHoldsWakeCompletion`: a background wake's run, while a Monitor (not a pull request
 /// watch) still runs.
 fn monitor_holds_wake_completion(shell: &Value) -> bool {

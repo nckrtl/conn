@@ -28,6 +28,7 @@ mod clock;
 mod commands;
 mod composer_context;
 mod effect_worker;
+mod usage;
 pub use commands::{completed_without_result, provider_stop_reason_id};
 mod engine;
 mod feedback;
@@ -83,7 +84,7 @@ mod transcript;
 pub use conn_provider::tool_output;
 mod visibility;
 
-pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS};
+pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS, shell_need};
 pub use background_wait::{BackgroundWait, BackgroundWaitError};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
@@ -589,6 +590,22 @@ pub trait Engine: Send + Sync {
     /// thread's rows. An engine that cannot tell answers `true`.
     fn thread_ever_deleted(&self, _thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
         Box::pin(std::future::ready(Ok(true)))
+    }
+
+    /// One thread's token usage by provider and model, summed from its provider turns
+    /// (`usage.rs`). `None` for an unknown or deleted thread.
+    fn thread_usage(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no thread usage".to_owned()
+        )))
+    }
+
+    /// Lines added and removed from before one thread's first turn to its latest completed
+    /// turn, read from its checkpoints. `None` for an unknown or deleted thread.
+    fn thread_line_diff(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no checkpoints".to_owned()
+        )))
     }
 
     /// Every thread's committed `command_execution` item updates and run updates, from now on,

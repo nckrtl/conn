@@ -23,6 +23,7 @@ pub mod methods;
 pub mod model_manifest;
 pub mod models;
 pub mod oauth;
+pub mod orbit_events;
 pub mod orbit_link;
 pub mod peers;
 mod project;

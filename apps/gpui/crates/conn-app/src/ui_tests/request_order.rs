@@ -1,13 +1,14 @@
 //! The request stack of the open thread puts an approval before a question, whatever came first.
 //! Within a kind the oldest request stays on top, so a new approval never replaces the approval
 //! card about to be clicked. Answering the approval shows the next request, and no waiting
-//! request is ever dropped.
+//! request is ever dropped. While the user types an answer to the question on top, an approval
+//! that arrives waits behind it, so the answer and the card stay put.
 
 use conn_state::{PendingRequest, ThreadState, TimelineEntry};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
-use super::{kitchen_sink_shell, kitchen_sink_thread, mount_app};
+use super::{kitchen_sink_shell, kitchen_sink_thread, mount_app, press};
 use crate::app::ConnApp;
 
 const THREAD: &str = "thread-selected";
@@ -15,8 +16,11 @@ const APPROVAL_ENTRY: &str = "approval-1";
 const APPROVAL_REQUEST: &str = "req-approval-1";
 const LATER_ENTRY: &str = "approval-2";
 const LATER_REQUEST: &str = "req-approval-2";
-/// The kitchen sink's pending question.
+/// The kitchen sink's pending question, and its one sub-question.
 const QUESTION_ENTRY: &str = "input-1";
+const SUB_QUESTION: &str = "q1";
+const CHILD_THREAD: &str = "thread-child";
+const CHILD_REQUEST: &str = "req-child-1";
 
 /// The kitchen sink thread with its pending question only.
 fn with_question() -> ThreadState {
@@ -89,16 +93,19 @@ fn stack(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>
     let order = cx.read(|cx| chat.read(cx).request_stack_order_for_test());
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let approval_shown = [APPROVAL_REQUEST, LATER_REQUEST].iter().any(|request| {
-            window
-                .try_find(format!("approval-accept-{request}"))
-                .is_some()
-        });
+        let approval_shown =
+            [APPROVAL_REQUEST, LATER_REQUEST, CHILD_REQUEST]
+                .iter()
+                .any(|request| {
+                    window
+                        .try_find(format!("approval-accept-{request}"))
+                        .is_some()
+                });
         let question_shown = window
             .try_find(format!("question-banner-{QUESTION_ENTRY}"))
             .is_some();
         match order.first().map(String::as_str) {
-            Some(top) if top.starts_with("approval:") => {
+            Some(top) if top.starts_with("approval:") || top.starts_with("child:") => {
                 assert!(approval_shown && !question_shown, "{order:?}");
             }
             Some(top) if top.starts_with("question:") => {
@@ -117,6 +124,24 @@ fn approval_then_question() -> Vec<String> {
     ]
 }
 
+fn composer_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    let composer = cx.read(|cx| chat.read(cx).composer_for_test());
+    cx.read(|cx| composer.read(cx).draft_text_for_test(cx))
+}
+
+fn add_child_approval(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    cx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_child_approvals_for_test(CHILD_THREAD, &[CHILD_REQUEST], cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+/// Nobody is answering the question: an approval of the thread, and then one of a child, take
+/// the top from it.
 #[gpui_kit::test]
 fn an_approval_after_a_question_shows_on_top(cx: &mut TestAppContext) {
     let (window, app) = mount(cx);
@@ -125,11 +150,94 @@ fn an_approval_after_a_question_shows_on_top(cx: &mut TestAppContext) {
         stack(cx, window, &app),
         [format!("question:{QUESTION_ENTRY}")]
     );
+    assert_eq!(composer_text(cx, &app), "", "no answer is typed");
 
     let mut thread = with_question();
     add_approval(&mut thread);
     show(cx, &app, thread);
     assert_eq!(stack(cx, window, &app), approval_then_question());
+
+    add_child_approval(cx, &app);
+    assert_eq!(
+        stack(cx, window, &app),
+        [
+            format!("approval:{APPROVAL_ENTRY}"),
+            format!("child:{CHILD_REQUEST}"),
+            format!("question:{QUESTION_ENTRY}"),
+        ]
+    );
+}
+
+/// While the user types an answer, approvals of the thread and of a child that arrive wait
+/// behind the question: its card and the answer stay put, and keystrokes and Enter go to the
+/// answer. Once it is sent, the approval is on top.
+#[gpui_kit::test]
+fn an_approval_waits_behind_a_question_being_answered(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    show(cx, &app, with_question());
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        window.render_frame(cx);
+        window.input("headless", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(composer_text(cx, &app), "headless");
+
+    let mut thread = with_question();
+    add_approval(&mut thread);
+    show(cx, &app, thread);
+    let answering = || {
+        vec![
+            format!("question:{QUESTION_ENTRY}"),
+            format!("approval:{APPROVAL_ENTRY}"),
+        ]
+    };
+    assert_eq!(stack(cx, window, &app), answering());
+    assert_eq!(composer_text(cx, &app), "headless");
+
+    add_child_approval(cx, &app);
+    let mut with_child = answering();
+    with_child.push(format!("child:{CHILD_REQUEST}"));
+    assert_eq!(stack(cx, window, &app), with_child);
+    assert_eq!(composer_text(cx, &app), "headless");
+
+    // More keystrokes go to the answer, and Enter sends it as the question's answer.
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.input(" please", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(composer_text(cx, &app), "headless please");
+    assert_eq!(stack(cx, window, &app), with_child);
+    press(cx, window, "enter");
+    cx.run_until_parked();
+    let answer = cx.read(|cx| {
+        chat.read(cx)
+            .question_answer_for_test(QUESTION_ENTRY, SUB_QUESTION)
+    });
+    assert!(
+        answer
+            .as_deref()
+            .is_some_and(|answer| answer.contains("headless please")),
+        "Enter answers the question: {answer:?}"
+    );
+    assert_eq!(composer_text(cx, &app), "");
+    assert!(
+        cx.read(|cx| chat.read(cx).pending_sends_for_test())
+            .is_empty(),
+        "Enter sent no message"
+    );
+
+    // The answer is sent: approvals are on top again, and nothing was dropped.
+    assert_eq!(
+        stack(cx, window, &app),
+        [
+            format!("approval:{APPROVAL_ENTRY}"),
+            format!("child:{CHILD_REQUEST}"),
+            format!("question:{QUESTION_ENTRY}"),
+        ]
+    );
 }
 
 #[gpui_kit::test]
@@ -233,4 +341,23 @@ fn a_new_approval_never_replaces_the_approval_on_top(cx: &mut TestAppContext) {
         stack(cx, window, &app),
         [format!("question:{QUESTION_ENTRY}")]
     );
+}
+
+/// A child's approval that arrives while the user types a prompt is held, like the thread's own,
+/// so the next keystroke or Enter never lands on a card they have not seen.
+#[gpui_kit::test]
+fn a_childs_approval_is_held_while_the_user_types_a_prompt(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    show(cx, &app, without_question());
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        window.render_frame(cx);
+        window.input("refactor the loader", cx);
+        window.render_frame(cx);
+    });
+    add_child_approval(cx, &app);
+    assert!(stack(cx, window, &app).is_empty(), "held while typing");
+    assert_eq!(composer_text(cx, &app), "refactor the loader");
 }

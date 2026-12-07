@@ -8,6 +8,10 @@
 //! group the oldest request stays on top, so a new approval never replaces the approval card under
 //! the pointer. (The server's row shows the newest request of a group instead.) No request hides
 //! or drops another: each stays in the stack until it is answered, and the next one then moves up.
+//!
+//! One exception keeps the user's work in place: while the composer holds an answer to the
+//! question on top, that question stays on top. An approval that arrives meanwhile waits right
+//! behind it, and takes the top once the answer is sent or the draft is emptied.
 
 use conn_theme::{Appearance, Rgba, Tokens, color_mix_oklab};
 use gpui_kit::TestSupportExt as _;
@@ -138,6 +142,36 @@ impl ChatView {
             .collect()
     }
 
+    /// Shows `request_ids` as pending approvals of the open thread's child `thread_id`, as the
+    /// shell sync hands them over.
+    pub(crate) fn set_child_approvals_for_test(
+        &mut self,
+        thread_id: &str,
+        request_ids: &[&str],
+        cx: &mut Context<'_, Self>,
+    ) {
+        let cards = request_ids
+            .iter()
+            .map(|request_id| ChildApprovalCard::for_test(thread_id, request_id))
+            .collect();
+        self.set_child_approvals(cards, cx);
+    }
+
+    /// The answer the question of timeline entry `entry_id` holds for its sub-question
+    /// `question_id`, as its draft's debug text.
+    pub(crate) fn question_answer_for_test(
+        &self,
+        entry_id: &str,
+        question_id: &str,
+    ) -> Option<String> {
+        let draft = self
+            .user_input_cards
+            .get(entry_id)?
+            .drafts
+            .get(question_id)?;
+        Some(format!("{draft:?}"))
+    }
+
     /// Types `value` into the masked field of the pending secret request `id`.
     pub(crate) fn set_secret_input_for_test(
         &mut self,
@@ -261,7 +295,10 @@ impl ChatView {
 
     /// Lays the stack out again from the waiting requests, and tells the composer whether the
     /// current request is a question, so a send answers only a question the user sees.
-    pub(super) fn refresh_request_stack(&mut self) {
+    ///
+    /// The typing guard holds requests, of the thread and of its children, that arrive while the
+    /// user types a prompt. A question being answered stays on top (see the module doc).
+    pub(super) fn refresh_request_stack(&mut self, cx: &gpui_kit::App) {
         let held = self.typing_guard.held();
         let mut present: Vec<RequestKey> = self
             .incoming_requests
@@ -272,9 +309,24 @@ impl ChatView {
         present.extend(
             self.child_approvals
                 .iter()
+                .filter(|card| !held.contains(&card.request_id))
                 .map(|card| RequestKey::Child(card.request_id.clone())),
         );
-        self.request_stack = self.request_order.sync(&present);
+        let answering = match self.request_stack.first() {
+            Some(key @ RequestKey::Question(entry_id))
+                if present.contains(key)
+                    && self.composer.read(cx).is_answering_question(entry_id, cx) =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
+        };
+        let mut stack = self.request_order.sync(&present);
+        if let Some(question) = answering {
+            stack.retain(|key| *key != question);
+            stack.insert(0, question);
+        }
+        self.request_stack = stack;
         self.pending_question_id = match self.request_stack.first() {
             Some(RequestKey::Question(entry_id)) => Some(entry_id.clone()),
             _ => None,

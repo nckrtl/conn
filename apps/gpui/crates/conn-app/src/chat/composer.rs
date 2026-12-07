@@ -825,6 +825,14 @@ impl Composer {
         }
     }
 
+    /// True while the editor shows a non-empty answer to the question of timeline entry
+    /// `entry_id`: the user is answering it, so the request stack keeps it on top.
+    pub(crate) fn is_answering_question(&self, entry_id: &str, cx: &gpui_kit::App) -> bool {
+        self.drafts.active_key()
+            == Some(super::composer_state::question_answer_draft_key(entry_id).as_str())
+            && !self.textarea.read(cx).value().trim().is_empty()
+    }
+
     /// Sets the pending approval or question a send answers.
     pub(crate) fn set_pending_request(
         &mut self,

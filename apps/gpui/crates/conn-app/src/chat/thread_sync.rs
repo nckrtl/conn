@@ -199,23 +199,7 @@ impl ChatView {
             })
             .collect();
         self.sync_incoming_requests(thread);
-        let request_ids: Vec<String> = self
-            .incoming_approvals
-            .iter()
-            .map(|approval| approval.request_id.clone())
-            .chain(thread.entries.iter().filter_map(|entry| match entry {
-                TimelineEntry::UserInputRequest {
-                    request_id,
-                    pending: true,
-                    ..
-                } => Some(request_id.clone()),
-                _ => None,
-            }))
-            .collect();
-        self.typing_guard
-            .requests(&request_ids, std::time::Instant::now());
-        self.apply_typing_guard(cx);
-        self.schedule_typing_guard_idle(cx);
+        self.guard_pending_requests(cx);
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
         if self.anchored_prompt.is_none() {
@@ -429,8 +413,32 @@ impl ChatView {
             self.typing_guard.held(),
         );
         self.pending_approval = approval;
-        self.refresh_request_stack();
+        self.refresh_request_stack(cx);
         cx.notify();
+    }
+
+    /// Gives the typing guard every pending request: the thread's approvals and questions and
+    /// its children's approvals. One that arrives while the user types a prompt is held.
+    pub(super) fn guard_pending_requests(&mut self, cx: &mut Context<'_, Self>) {
+        let request_ids: Vec<String> = self
+            .incoming_approvals
+            .iter()
+            .map(|approval| approval.request_id.clone())
+            .chain(
+                self.incoming_questions
+                    .iter()
+                    .map(|(_, request_id)| request_id.clone()),
+            )
+            .chain(
+                self.child_approvals
+                    .iter()
+                    .map(|card| card.request_id.clone()),
+            )
+            .collect();
+        self.typing_guard
+            .requests(&request_ids, std::time::Instant::now());
+        self.apply_typing_guard(cx);
+        self.schedule_typing_guard_idle(cx);
     }
 
     /// Releases held requests once typing pauses (`useComposerTypingGuard` idle timer).

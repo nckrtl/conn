@@ -62,6 +62,7 @@ mod preview_host;
 mod queue_tray;
 #[cfg(target_os = "macos")]
 mod render_redraws;
+mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]
 mod selection_perf;

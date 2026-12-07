@@ -152,6 +152,7 @@ pub(crate) mod tests {
             active_work_started_at_ms: None,
             server_clock_offset_ms: 0,
             turn_agents: None,
+            queue_rows: Vec::new(),
         }
     }
 

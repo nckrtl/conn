@@ -96,6 +96,13 @@ impl TurnWindow {
         }
     }
 
+    /// Whether the current step still waits for turns from older rows: a page came in with no
+    /// prompt in it (one long turn fills a page), so the caller fetches the next one.
+    #[must_use]
+    pub fn wants_older(&self) -> bool {
+        self.pending > 0
+    }
+
     /// Whether rows in memory are held back above the window.
     #[must_use]
     pub fn holds_back(&self, entries: &[TimelineEntry]) -> bool {
@@ -112,8 +119,11 @@ impl TurnWindow {
         // Prompts above the window.
         let above = prompts.partition_point(|&index| index < start);
         if self.pending > 0 && above > 0 {
-            start = prompts[above - self.pending.min(above)];
-            self.pending = 0;
+            // A page may bring fewer turns than the step asked for (a long turn fills it):
+            // the rest stay due, and the caller fetches on.
+            let take = self.pending.min(above);
+            start = prompts[above - take];
+            self.pending -= take;
         }
         let shown = prompts.len() - prompts.partition_point(|&index| index < start);
         // A whole thread shorter than a page stays unpinned, so the newest page still fills it
@@ -354,6 +364,28 @@ mod tests {
         entries.splice(0..0, turns(176, 188));
         window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u185");
+    }
+
+    #[test]
+    fn a_page_short_of_the_step_leaves_the_rest_due() {
+        let mut entries = turns(195, 200);
+        let mut window = TurnWindow::new();
+        window.settle(&entries, true);
+        assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
+        // A page of rows with no prompt (one long turn): nothing new, all five still due.
+        entries.splice(0..0, [notice("long-1"), notice("long-2")]);
+        window.settle(&entries, true);
+        assert_eq!(first_id(&window, &entries), "u195");
+        assert!(window.wants_older());
+        // Its prompt and one more turn: two drawn, three still due.
+        entries.splice(0..0, turns(193, 195));
+        window.settle(&entries, true);
+        assert_eq!(first_id(&window, &entries), "u193");
+        assert!(window.wants_older());
+        entries.splice(0..0, turns(185, 193));
+        window.settle(&entries, true);
+        assert_eq!(first_id(&window, &entries), "u190");
+        assert!(!window.wants_older());
     }
 
     #[test]

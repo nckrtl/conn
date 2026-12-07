@@ -2073,9 +2073,13 @@ impl PumpState {
                     if self.open_threads.contains(&thread_id) {
                         self.coalescer.force_thread(&thread_id);
                     }
-                    // A page that added nothing ends a seek, so a failing server is not asked
-                    // again and again.
+                    // A page that added nothing ends a seek or a step, so a failing server is
+                    // not asked again and again.
+                    let seeking = self.seeks.contains_key(&thread_id);
                     self.continue_seek(&thread_id, added > 0);
+                    if !seeking && added > 0 {
+                        self.continue_earlier(&thread_id);
+                    }
                 }
                 true
             }
@@ -2697,6 +2701,24 @@ impl PumpState {
             let _ = tx.send(PumpControl::FinishEarlier { thread_id, window });
         });
         true
+    }
+
+    /// A page came in for a step of `thread_id`. When it held no prompt (one long turn fills a
+    /// page), the step's turns are still due: fetch the next page rather than wait for another
+    /// scroll that would see nothing new.
+    fn continue_earlier(&mut self, thread_id: &str) {
+        let Some(state) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.thread(thread_id))
+        else {
+            return;
+        };
+        let window = self.windows.entry(thread_id.to_owned()).or_default();
+        window.settle(&state.entries, state.synchronized);
+        if window.wants_older() && state.has_more_history {
+            self.fetch_earlier(thread_id);
+        }
     }
 
     /// Moves the seek of `thread_id` on: draws its prompt once in memory, else fetches another

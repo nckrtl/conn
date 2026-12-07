@@ -1094,7 +1094,8 @@ fn earlier(
     ctrl: &mut Ctrl,
 ) -> FfiThreadSnapshot {
     let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
-    if state.earlier_in_flight.contains(LONG) {
+    // A page with no prompt in it is followed by the next one, until the step is drawn.
+    while state.earlier_in_flight.contains(LONG) {
         let page = rt
             .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
             .expect("page in time")
@@ -1343,4 +1344,68 @@ fn a_stale_device_copy_opens_on_the_newest_five_turns() {
     let current = published(&mut state);
     assert_eq!(drawn_turns(&current), (25..30).collect::<Vec<_>>());
     assert!(current.has_earlier);
+}
+
+/// The stream's snapshot of `turns` turns of five rows, where turn `long` also has `extra`
+/// commands: one turn longer than a device page.
+fn snapshot_with_long_turn(turns: usize, long: usize, extra: usize) -> Value {
+    let base = Turns::new(turns);
+    let mut rows = Vec::new();
+    for (index, row) in base.rows.iter().enumerate() {
+        let mut row = row.clone();
+        let ordinal = row["item"]["ordinal"].as_i64().unwrap_or(0) * 1000;
+        row["item"]["ordinal"] = json!(ordinal);
+        rows.push(row.clone());
+        // After the long turn's prompt: its extra commands, between it and the next row.
+        if index == long * 5 {
+            let command = &base.rows[long * 5 + 1];
+            for n in 0..extra {
+                let mut extra_row = command.clone();
+                let id = format!("turn-item:long-cmd-{n}");
+                extra_row["sourceItemId"] = json!(id);
+                extra_row["item"]["id"] = json!(id);
+                extra_row["item"]["ordinal"] = json!(ordinal + 1 + i64::try_from(n).unwrap_or(0));
+                rows.push(extra_row);
+            }
+        }
+    }
+    for (position, row) in rows.iter_mut().enumerate() {
+        row["position"] = json!(position);
+    }
+    let mut value = base.template.clone();
+    value["projection"]["thread"]["id"] = json!(LONG);
+    value["projection"]["visibleTurnItems"] = Value::Array(rows);
+    value["projection"]["messages"] = Value::Array(base.messages);
+    value["hasMoreHistory"] = json!(false);
+    value
+}
+
+/// A turn longer than a device page sits above the window: its first page holds no prompt and
+/// draws nothing new, so the next page follows at once, and scrolling up reaches it and the
+/// turns before it instead of stopping there for good.
+#[test]
+fn scrolling_up_passes_a_turn_longer_than_a_page() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
+    // Turn 2 has 120 rows; turns 3..8 are the newest five.
+    state.handle_event(thread(LONG, snapshot_with_long_turn(8, 2, 120)));
+    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
+    open(&rt, &mut state, &mut ctrl, LONG);
+    let first = published(&mut state);
+    assert_eq!(drawn_turns(&first), (3..8).collect::<Vec<_>>());
+    assert!(first.has_earlier);
+
+    let next = earlier(&rt, &mut state, &mut ctrl);
+    assert_eq!(
+        drawn_turns(&next),
+        (0..8).collect::<Vec<_>>(),
+        "past the long turn to the turns before it"
+    );
+    assert!(
+        next.entries.len() > 120,
+        "the long turn is drawn whole: {} entries",
+        next.entries.len()
+    );
 }

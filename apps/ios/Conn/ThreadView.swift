@@ -317,6 +317,11 @@ struct ThreadView: View {
                 .task { await loadOutline() }
             }
         }
+        .onChange(of: snapshot?.loadingEarlier ?? false) { was, loading in
+            // A load ended: the next scroll to the top may ask again, even if the page drew
+            // nothing new, so paging never stops for good on an unchanged snapshot.
+            if was && !loading { earlierAskedOn = nil }
+        }
         .onChange(of: jumpReady) { _, ready in
             guard ready, let pendingJump else { return }
             self.pendingJump = nil

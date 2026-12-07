@@ -729,3 +729,46 @@ async fn a_turn_that_ends_with_a_follow_up_queued_still_ends() {
     let failed = events.iter().find(|e| e["type"] == "turn_failed").unwrap();
     assert_eq!(failed["errorClass"], "provider_error");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn gone_thread_worktrees_do_not_fill_the_checkout_limit() {
+    let dir = TempDir::new();
+    clean_repo(&dir.0.join("project"));
+    let root = dir.0.join("project").join("repo");
+    // A live thread's worktree folder that exists but is no repository.
+    let plain = dir.0.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    // More deleted threads than the limit, whose worktree folders are gone: their rows stay.
+    let mut threads: Vec<Value> = (0..70)
+        .map(|n| {
+            json!({"id": format!("gone-{n}"), "projectId": "p1", "deleted": true,
+                "worktreePath": dir.0.join(format!("gone-{n}")).to_string_lossy()})
+        })
+        .collect();
+    threads.push(json!({"id": "live", "projectId": "p1",
+        "worktreePath": plain.to_string_lossy()}));
+    let known = json!({
+        "projects": [{"id": "p1", "workspaceRoot": root.to_string_lossy()}],
+        "threads": threads,
+    });
+
+    let (all, incomplete) = super::checkouts(&known).await;
+    assert!(!incomplete);
+    let body = super::read_work(all, super::MAX_CHECKOUTS, incomplete).await;
+    assert_eq!(body["truncated"], false, "{body}");
+    assert_eq!(body["state"], "clean", "{body}");
+    let paths: Vec<&str> = body["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            plain.to_string_lossy().as_ref(),
+            root.to_string_lossy().as_ref()
+        ],
+        "only folders that exist: {body}"
+    );
+}

@@ -143,6 +143,8 @@ struct Checkout {
     thread_ids: Vec<String>,
     /// The folder exists.
     exists: bool,
+    /// A project names it as its root, or git lists it as a worktree.
+    listed: bool,
 }
 
 /// A path as it was named, with the project and thread that named it.
@@ -150,6 +152,8 @@ struct Named {
     path: String,
     project_id: Value,
     thread_id: Option<String>,
+    /// Named by a project root or by `git worktree list`, not only by a thread.
+    listed: bool,
 }
 
 /// Every checkout that may hold work, by canonical path: each project's root and every git
@@ -169,6 +173,7 @@ async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
             path: root.to_owned(),
             project_id: project_id.clone(),
             thread_id: None,
+            listed: true,
         });
         let root_path = std::path::Path::new(root);
         match conn_vcs::worktree::list_worktrees(root_path).await {
@@ -176,6 +181,7 @@ async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
                 path: worktree.path.to_string_lossy().into_owned(),
                 project_id: project_id.clone(),
                 thread_id: None,
+                listed: true,
             })),
             // A project folder that is no repository has no worktrees to miss.
             Err(_) if conn_vcs::repo::is_plain_folder(root_path).await => {}
@@ -197,6 +203,7 @@ async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
             path: path.to_owned(),
             project_id: thread["projectId"].clone(),
             thread_id: Some(id.to_owned()),
+            listed: false,
         });
     }
     // Git and the store may spell one folder two ways (a symlink, `..`): key by the real path.
@@ -217,6 +224,7 @@ async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
     for (key, exists, named) in resolved {
         let entry = out.entry(key).or_default();
         entry.exists |= exists;
+        entry.listed |= named.listed;
         if entry.project_id.is_null() {
             entry.project_id = named.project_id;
         }
@@ -226,6 +234,10 @@ async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
             entry.thread_ids.push(id);
         }
     }
+    // A folder only a thread names and that is gone holds nothing: drop it before the limit,
+    // or old deleted threads (their rows stay) would fill it and keep the state `unknown`.
+    // Git still lists a removed worktree until it is pruned; that one stays, as `missing`.
+    out.retain(|_, checkout| checkout.exists || checkout.listed);
     (out, incomplete)
 }
 

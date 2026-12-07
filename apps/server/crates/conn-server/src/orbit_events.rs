@@ -131,8 +131,8 @@ impl Tracker {
         let Some(thread_id) = text(row, "id") else {
             return Vec::new();
         };
-        if !followed(row) {
-            self.threads.remove(thread_id);
+        let follow = followed(row);
+        if !follow && !self.threads.contains_key(thread_id) {
             return Vec::new();
         }
         let seen = self.threads.entry(thread_id.to_owned()).or_default();
@@ -185,14 +185,29 @@ impl Tracker {
             && outcome["runId"] == open.as_str()
             && let Some(kind) = outcome["status"].as_str().and_then(end_kind)
         {
-            let ran = !outcome["startedAt"].is_null();
-            if kind != "turn_interrupted" || ran {
+            // A `turn_started` was sent for it, so it ends even if it was stopped before the
+            // provider started (`startedAt` null).
+            let error = (kind == "turn_failed")
+                .then(|| (outcome["errorClass"].clone(), outcome["errorCode"].clone()));
+            let at = outcome["completedAt"].as_str();
+            end(seen, &mut events, kind, &open, at, error);
+            seen.open = None;
+        }
+
+        // A thread that is no longer followed (archived, say) still ends the run it opened,
+        // then is forgotten. Archiving cancels a run that was still preparing.
+        if !follow {
+            if let Some(open) = seen.open.clone()
+                && row_ends(row, &open)
+                && let Some(kind) = text(row, "status").and_then(end_kind)
+            {
                 let error = (kind == "turn_failed")
-                    .then(|| (outcome["errorClass"].clone(), outcome["errorCode"].clone()));
-                let at = outcome["completedAt"].as_str();
+                    .then(|| (row["lastErrorClass"].clone(), row["lastErrorCode"].clone()));
+                let at = text(row, "latestRunCompletedAt");
                 end(seen, &mut events, kind, &open, at, error);
             }
-            seen.open = None;
+            self.threads.remove(thread_id);
+            return events;
         }
 
         if let Some((run, at)) = running_run(row)
@@ -252,14 +267,15 @@ impl Tracker {
             _ => {}
         }
 
-        // A stopped run that had started: the attention rules raise nothing for it, but a
-        // task must know its turn ended.
+        // A stopped run: the attention rules raise nothing for it, but a task must know its
+        // turn ended. That holds for a run that had started, and for any run a `turn_started`
+        // was sent for, even one stopped while it prepared (`startedAt` null).
         if let Some(run) = latest
             && matches!(
                 text(row, "status"),
                 Some("interrupted" | "cancelled" | "rolled_back")
             )
-            && !row["latestRunStartedAt"].is_null()
+            && (!row["latestRunStartedAt"].is_null() || seen.open.as_deref() == Some(run))
         {
             let at = text(row, "latestRunCompletedAt");
             end(seen, &mut events, "turn_interrupted", run, at, None);
@@ -407,6 +423,64 @@ mod tests {
             types(&tracker.observe(&done, false, NOW, None)),
             ["turn_finished"]
         );
+    }
+
+    /// A run that is preparing: active, with no start time yet.
+    fn preparing(run: &str) -> Value {
+        let mut row = row("preparing", Some(run));
+        row["activeRunId"] = json!(run);
+        row["latestRunStartedAt"] = Value::Null;
+        row
+    }
+
+    #[test]
+    fn a_run_stopped_while_it_prepared_still_ends() {
+        let mut tracker = Tracker::new();
+        let events = tracker.observe(&preparing("r1"), false, NOW, None);
+        assert_eq!(types(&events), ["turn_started"]);
+        assert_eq!(events[0]["occurredAt"], NOW, "no start time yet");
+
+        // Stopped before the provider started: interrupted, `startedAt` still null.
+        let mut stopped = row("interrupted", Some("r1"));
+        stopped["latestRunStartedAt"] = Value::Null;
+        stopped["latestRunCompletedAt"] = json!("2026-12-07T09:01:00.000Z");
+        let events = tracker.observe(&stopped, false, NOW, None);
+        assert_eq!(types(&events), ["turn_interrupted"]);
+        assert_eq!(events[0]["runId"], "r1");
+        assert!(tracker.observe(&stopped, false, NOW, None).is_empty());
+
+        // A run cancelled before it was ever announced stays silent.
+        let mut queued_cancel = row("cancelled", Some("r9"));
+        queued_cancel["latestRunStartedAt"] = Value::Null;
+        assert!(tracker.observe(&queued_cancel, false, NOW, None).is_empty());
+    }
+
+    #[test]
+    fn a_preparing_run_the_row_moved_past_still_ends() {
+        let mut tracker = Tracker::new();
+        tracker.observe(&preparing("r1"), false, NOW, None);
+        let mut next = row("running", Some("r2"));
+        next["activeRunId"] = json!("r2");
+        assert_eq!(tracker.stale_run(&next).unwrap().1, "r1");
+        let stopped = json!({"runId": "r1", "status": "interrupted", "startedAt": null,
+            "completedAt": NOW, "errorClass": null, "errorCode": null});
+        let events = tracker.observe(&next, false, NOW, Some(&stopped));
+        assert_eq!(types(&events), ["turn_interrupted", "turn_started"]);
+        assert_eq!(events[0]["runId"], "r1");
+    }
+
+    #[test]
+    fn archiving_a_thread_ends_its_preparing_run() {
+        let mut tracker = Tracker::new();
+        tracker.observe(&preparing("r1"), false, NOW, None);
+        let mut archived = row("cancelled", Some("r1"));
+        archived["latestRunStartedAt"] = Value::Null;
+        archived["archivedAt"] = json!(NOW);
+        let events = tracker.observe(&archived, false, NOW, None);
+        assert_eq!(types(&events), ["turn_interrupted"]);
+        assert_eq!(events[0]["runId"], "r1");
+        assert!(tracker.is_empty(), "the archived thread is forgotten");
+        assert!(tracker.observe(&archived, false, NOW, None).is_empty());
     }
 
     #[test]

@@ -89,7 +89,7 @@ fn ink_extent(
 
 /// Moves the pointer onto the tray, which opens the pile over the thread, and draws it.
 fn open_pile(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) {
-    let tray = bounds_of(ctx, window, "Queued messages");
+    let tray = bounds_of(ctx, window, "Queued messages and annotations");
     hover(ctx, window, point(tray.center().x, tray.top() + px(16.0)));
 }
 
@@ -102,7 +102,7 @@ fn first_more_button(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) -> B
 
 /// Saves the tray and the space around it (where the menu opens) as `<name>.png`.
 fn save_tray(ctx: &mut HeadlessAppContext, window: AnyWindowHandle, dir: &Path, name: &str) {
-    let tray = bounds_of(ctx, window, "Queued messages");
+    let tray = bounds_of(ctx, window, "Queued messages and annotations");
     let composer = bounds_of(ctx, window, "Message input card");
     let image = ctx
         .capture_screenshot(window)
@@ -316,7 +316,7 @@ fn the_cards_behind_peek_out_in_the_tray_fill_in_dark_and_light() {
             );
             let fill = super::queue_tray::tray_fill(&tokens);
             let fill = [fill.r, fill.g, fill.b].map(|c| (c * 255.0).round() as i32);
-            let tray = bounds_of(&mut ctx, window, "Queued messages");
+            let tray = bounds_of(&mut ctx, window, "Queued messages and annotations");
             let composer = bounds_of(&mut ctx, window, "Message input card");
             let image = ctx
                 .capture_screenshot(window)
@@ -441,7 +441,7 @@ fn the_more_button_hover_box_is_concentric_with_the_tray_corner() {
             HEIGHT_PX,
             queued_thread(count, 0),
         );
-        let tray = bounds_of(&mut ctx, window, "Queued messages");
+        let tray = bounds_of(&mut ctx, window, "Queued messages and annotations");
         let more = first_more_button(&mut ctx, window);
         assert!((f32::from(more.size.width) - ICON_BUTTON_PX).abs() < 0.01);
         assert!((f32::from(more.size.height) - ICON_BUTTON_PX).abs() < 0.01);
@@ -462,4 +462,174 @@ fn inner(button: Bounds<Pixels>) -> (f32, f32) {
         f32::from(button.left()) + 1.0,
         f32::from(button.right()) - 1.0,
     )
+}
+
+/// A running thread with annotation #4 first in line and a message behind it.
+fn annotation_and_message_thread() -> conn_state::ThreadState {
+    use crate::ui_tests::annotation_queue::{Queued, queued_thread};
+    queued_thread(
+        "thread-selected",
+        true,
+        &[
+            Queued::Annotation("ann-4", 4, "Rename the gray button for typing"),
+            Queued::Message("Then apply the styles quickly"),
+        ],
+    )
+}
+
+const ANNOTATION_ROW: &str = "Annotation 1 of 2: Rename the gray button for typing";
+const MESSAGE_ROW: &str = "Queued message 2 of 2: Then apply the styles quickly";
+
+/// Which pixels of `image` in the icon slot of `row` (12..26 in, the whole band) are ink, as a
+/// mask the same size for every row.
+fn icon_mask(image: &RgbaImage, scale: f32, row: Bounds<Pixels>) -> Vec<bool> {
+    let dev = |points: f32| (points * scale).round() as u32;
+    let left = f32::from(row.left());
+    let (x_from, x_to) = (dev(left + 11.0), dev(left + 27.0));
+    let (y_from, y_to) = (dev(f32::from(row.top())), dev(f32::from(row.top()) + 30.0));
+    let fill_x = dev(left + 30.0);
+    (y_from..y_to)
+        .flat_map(|y| (x_from..x_to).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let fill = image.get_pixel(fill_x, y);
+            let p = image.get_pixel(x, y);
+            (0..3).any(|c| (i32::from(p[c]) - i32::from(fill[c])).abs() > INK_THRESHOLD)
+        })
+        .collect()
+}
+
+/// In dark and light, an annotation row is a queued row of the same height, with its icon,
+/// comment and buttons centred in its band like a message row, and its icon is the
+/// `comment-text` glyph, not the message row's ↳.
+#[test]
+fn an_annotation_row_matches_a_message_row_with_its_own_icon() {
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        let (window, _) = open_thread_scene(
+            &mut ctx,
+            theme_id,
+            WIDTH_PX,
+            HEIGHT_PX,
+            annotation_and_message_thread(),
+        );
+        open_pile(&mut ctx, window);
+        let annotation = bounds_of(&mut ctx, window, ANNOTATION_ROW);
+        let message = bounds_of(&mut ctx, window, MESSAGE_ROW);
+        assert!(
+            (f32::from(annotation.size.height) - f32::from(message.size.height)).abs() < 0.01,
+            "{theme}: the annotation row is {:?} tall, a message row {:?}",
+            annotation.size.height,
+            message.size.height
+        );
+        assert!(
+            message.bottom() <= annotation.top() + px(1.5),
+            "{theme}: first in line is lowest"
+        );
+        let composer = bounds_of(&mut ctx, window, "Message input card");
+        let steer = all_bounds(&mut ctx, window, STEER_LABEL);
+        let remove = all_bounds(&mut ctx, window, REMOVE_LABEL);
+        let more = all_bounds(&mut ctx, window, MORE_LABEL);
+        assert_eq!(
+            (steer.len(), remove.len(), more.len()),
+            (2, 2, 2),
+            "{theme}: same actions"
+        );
+        let image = ctx
+            .capture_screenshot(window)
+            .unwrap_or_else(|error| panic!("no screenshot: {error}"));
+        let scale = image.width() as f32 / WIDTH_PX;
+
+        // The annotation row is the lower one, by the composer: its band ends at the composer.
+        let band = (
+            f32::from(annotation.top()) + 0.5,
+            f32::from(composer.top()) - 0.5,
+        );
+        let left = f32::from(annotation.left());
+        let fill_x = left + 30.0;
+        for (name, columns) in [
+            ("the comment-text icon", (left + 11.0, left + 27.0)),
+            (
+                "the comment",
+                (left + 33.0, f32::from(steer[1].left()) - 4.0),
+            ),
+            ("Steer", inner(steer[1])),
+            ("trash", inner(remove[1])),
+            ("…", inner(more[1])),
+        ] {
+            let (top, bottom) = ink_extent(&image, scale, columns, band, fill_x)
+                .unwrap_or_else(|| panic!("{theme}: the annotation row has no {name}"));
+            let above = top - band.0 + 0.5;
+            let below = band.1 + 0.5 - bottom;
+            assert!(
+                (above - below).abs() <= 1.0,
+                "{theme}: {name} sits {above}px below the band's top and {below}px above its \
+                 bottom"
+            );
+        }
+
+        let ours = icon_mask(&image, scale, annotation);
+        let theirs = icon_mask(&image, scale, message);
+        let ink = ours.iter().filter(|ink| **ink).count();
+        let differ = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+        assert!(
+            ink > 20,
+            "{theme}: the annotation icon draws ({ink} ink pixels)"
+        );
+        assert!(
+            differ * 5 > ink,
+            "{theme}: the annotation icon is the message row's ↳ ({differ} of {ink} ink pixels \
+             differ)"
+        );
+    }
+}
+
+/// Renders the pile with an annotation row and a message row in dark and light, closed, open
+/// and with the annotation row hovered.
+///
+/// `CONN_QUEUE_SHOTS_DIR=<dir> CONN_QUEUE_SHOTS_PREFIX=after cargo test -p conn-app
+/// render_annotation_row_screenshots -- --ignored`
+#[test]
+#[ignore = "writes PNGs; set CONN_QUEUE_SHOTS_DIR"]
+fn render_annotation_row_screenshots() {
+    let Some(dir) = std::env::var_os("CONN_QUEUE_SHOTS_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap_or_else(|error| panic!("no output folder: {error}"));
+    let prefix = std::env::var("CONN_QUEUE_SHOTS_PREFIX").unwrap_or_else(|_| "after".to_owned());
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        let (window, _) = open_thread_scene(
+            &mut ctx,
+            theme_id,
+            WIDTH_PX,
+            HEIGHT_PX,
+            annotation_and_message_thread(),
+        );
+        save_tray(
+            &mut ctx,
+            window,
+            dir,
+            &format!("{prefix}-{theme}-annotation-closed"),
+        );
+        open_pile(&mut ctx, window);
+        save_tray(
+            &mut ctx,
+            window,
+            dir,
+            &format!("{prefix}-{theme}-annotation-open"),
+        );
+        let row = bounds_of(&mut ctx, window, ANNOTATION_ROW);
+        hover(
+            &mut ctx,
+            window,
+            point(row.left() + px(60.0), row.center().y),
+        );
+        save_tray(
+            &mut ctx,
+            window,
+            dir,
+            &format!("{prefix}-{theme}-annotation-hover"),
+        );
+    }
 }

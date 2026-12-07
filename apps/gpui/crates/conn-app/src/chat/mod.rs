@@ -1,7 +1,6 @@
 //! Conn chat card view: messages timeline, collapsible thinking/tool rows,
 //! working indicator, empty state, and bottom composer.
 
-mod annotation_banner;
 mod approval_state;
 mod artifact_template;
 mod attachment_thumb;
@@ -60,11 +59,6 @@ mod provider_banner;
 mod question_logic;
 mod question_panel;
 mod queue_tray;
-#[cfg(test)]
-pub(crate) use self::annotation_banner::AnnotationBanner;
-pub(crate) use self::annotation_banner::{
-    annotation_banner, build_annotation_prompt, waiting_ids_to_send,
-};
 pub(crate) use self::goal_banner::GoalInput;
 #[cfg(test)]
 pub(crate) use self::goal_banner::{CLEARED_MARKER_FOR as GOAL_CLEARED_MARKER_FOR, GoalBanner};
@@ -294,10 +288,6 @@ pub(crate) enum ChatEvent {
     Branch(composer::BranchAction),
     /// `Open provider setup` for an instance (the status banner, the model picker).
     OpenProviderSetup(String),
-    /// `Send` on the annotation strip: send the waiting annotations to the thread.
-    SendWaitingAnnotations,
-    /// `Stop` on the annotation strip: turn the thread's Watch off.
-    StopWatchingAnnotations,
     /// Start a new thread from the empty state CTA.
     StartNewThread,
     /// Open Settings → Connections from the empty/offline state.
@@ -358,10 +348,6 @@ pub(crate) struct ChatView {
     /// Banner keys the user dismissed this session.
     dismissed_provider_banners: HashSet<String>,
     provider_refreshing: bool,
-    /// The open thread's annotation strip above the composer (`set_annotation_banner`).
-    annotation_banner: Option<annotation_banner::AnnotationBanner>,
-    /// The annotation strip's Send / Stop button: a Tab stop.
-    annotation_banner_focus: gpui_kit::FocusHandle,
     /// The open thread's `/goal` strip above the composer (`set_goal`).
     goal: goal_banner::GoalState,
     /// The goal strip's Clear, Pause/Resume and dismiss buttons: Tab stops.
@@ -407,6 +393,9 @@ pub(crate) struct ChatView {
     editing_queued_run_id: Option<String>,
     /// The queued-message tray above the composer: its menu, drag and scroll.
     queue: queue_tray::QueueState,
+    /// The queued annotations of the open thread: each annotation run's comment, by run id. The
+    /// pile draws those runs as annotation rows.
+    queued_annotations: std::collections::HashMap<String, String>,
     /// Messages on their way to the server, which the tray shows below the queued ones.
     pending_sends: Vec<PendingSendRow>,
     composer: Entity<Composer>,
@@ -684,8 +673,6 @@ impl ChatView {
             environment_key: None,
             dismissed_provider_banners: HashSet::new(),
             provider_refreshing: false,
-            annotation_banner: None,
-            annotation_banner_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             goal: goal_banner::GoalState::default(),
             goal_focus: [
                 cx.focus_handle().tab_index(0).tab_stop(true),
@@ -723,6 +710,7 @@ impl ChatView {
             toc_pinned_slot: None,
             editing_queued_run_id: None,
             queue: queue_tray::QueueState::new(),
+            queued_annotations: std::collections::HashMap::new(),
             pending_sends: Vec::new(),
             composer,
             _input_sub: input_sub,

@@ -7,6 +7,11 @@
 //! composer. A row has `Steer` (send it into the running turn now), a trash button, and a `…`
 //! menu (`Edit`, `Move up`, `Move down`). Any row drags up or down to change its place.
 //!
+//! An annotation pinned in the thread's Browser or Device panel is a queued message too: the
+//! same row, size and actions in the same order, with the `comment-text` icon and its comment as
+//! the text. Its trash button removes the annotation (`annotations.remove`) and `Edit` changes the
+//! comment (`annotations.update`). It leaves the pile when its run starts.
+//!
 //! Like the question and approval deck, the pile shows only the first in line. One or two cards
 //! peek out behind it for the rest. Hovering the pile, an open `…` menu, an edit in progress or a
 //! drag opens it upward over the thread, in whole rows; the composer never moves.
@@ -329,6 +334,7 @@ impl QueueState {
 struct QueueDrag {
     run_id: String,
     label: SharedString,
+    icon: &'static str,
     colors: DragColors,
 }
 
@@ -374,7 +380,7 @@ impl Render for QueueDragPreview {
             .text_size(px(13.0))
             .line_height(px(18.0))
             .text_color(colors.fg)
-            .child(icons::icon(icons::REPLY_INDENT, 14.0, colors.muted))
+            .child(icons::icon(self.drag.icon, 14.0, colors.muted))
             .child(div().min_w_0().truncate().child(self.drag.label.clone()))
     }
 }
@@ -386,7 +392,7 @@ enum Band<'a> {
     Pending(usize, &'a PendingSendRow),
 }
 
-/// One queued message as the tray draws it.
+/// One queued message or annotation as the tray draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct QueueRow {
     /// The timeline entry id.
@@ -395,6 +401,27 @@ pub(super) struct QueueRow {
     /// confirmed yet, which only shows.
     pub(super) run_id: String,
     pub(super) preview: String,
+    /// An annotation's run: its comment is the text.
+    pub(super) annotation: bool,
+}
+
+impl QueueRow {
+    fn icon(&self) -> &'static str {
+        if self.annotation {
+            icons::COMMENT_TEXT
+        } else {
+            icons::REPLY_INDENT
+        }
+    }
+
+    /// What the row is, for its accessible label.
+    fn noun(&self) -> &'static str {
+        if self.annotation {
+            "Annotation"
+        } else {
+            "Queued message"
+        }
+    }
 }
 
 /// A message on its way to the server, as the tray shows it below the queued ones.
@@ -497,10 +524,19 @@ impl ChatView {
         let mut rows: Vec<QueueRow> = self
             .cache
             .queued_runs()
-            .map(|queued| QueueRow {
-                id: queued.id.to_owned(),
-                run_id: queued.run_id.to_owned(),
-                preview: preview_text(queued.text, queued.attachment_count),
+            .map(|queued| match self.queued_annotations.get(queued.run_id) {
+                Some(comment) => QueueRow {
+                    id: queued.id.to_owned(),
+                    run_id: queued.run_id.to_owned(),
+                    preview: preview_text(comment, 0),
+                    annotation: true,
+                },
+                None => QueueRow {
+                    id: queued.id.to_owned(),
+                    run_id: queued.run_id.to_owned(),
+                    preview: preview_text(queued.text, queued.attachment_count),
+                    annotation: false,
+                },
             })
             .collect();
         if let Some(over) = self
@@ -621,7 +657,16 @@ impl ChatView {
 
     // ----- actions -------------------------------------------------------------------------
 
-    /// `Edit`: loads the queued message into the composer.
+    /// The kind of each row the tray shows, by run id: whether it is an annotation.
+    #[cfg(test)]
+    pub(crate) fn queue_tray_annotation_runs_for_test(&self) -> Vec<(String, bool)> {
+        self.queue_rows()
+            .into_iter()
+            .map(|row| (row.run_id, row.annotation))
+            .collect()
+    }
+
+    /// `Edit`: loads the queued message, or an annotation's comment, into the composer.
     pub(super) fn edit_queued_run(
         &mut self,
         run_id: &str,
@@ -646,6 +691,11 @@ impl ChatView {
             _ => None,
         }) else {
             return;
+        };
+        // An annotation edits its comment; the run's message is the server's prompt.
+        let (text, attachments) = match self.queued_annotations.get(run_id) {
+            Some(comment) => (comment.clone(), Vec::new()),
+            None => (text, attachments),
         };
         self.begin_edit_queued(found, run_id.to_owned(), text, attachments, window, cx);
     }
@@ -1051,7 +1101,7 @@ impl ChatView {
         };
         // The tray floats over the timeline; a press on it (a row drag) is its own.
         let tray = super::selection::owns_presses(div().id("chat-queue-tray"))
-            .a11y_group("chat.queue", "Queued messages")
+            .a11y_group("chat.queue", "Queued messages and annotations")
             // Pinned to the pile's bottom: open, it grows upward over the thread.
             .absolute()
             .bottom_0()
@@ -1352,7 +1402,7 @@ impl ChatView {
             border: tray_border,
         };
         let label = SharedString::from(row.preview.clone());
-        let a11y_label = format!("Queued message {} of {total}: {}", index + 1, row.preview);
+        let a11y_label = format!("{} {} of {total}: {}", row.noun(), index + 1, row.preview);
 
         let row_el = div()
             .id(SharedString::from(format!("chat-queue-row-{index}-{id}")))
@@ -1379,7 +1429,7 @@ impl ChatView {
             }))
             .when(is_dragged, |el| el.opacity(0.4))
             .child(icons::icon(
-                icons::REPLY_INDENT,
+                row.icon(),
                 14.0,
                 hsla_alpha(tokens.muted_foreground, 0.8),
             ))
@@ -1404,6 +1454,7 @@ impl ChatView {
             let drag = QueueDrag {
                 run_id,
                 label,
+                icon: row.icon(),
                 colors: drag_colors,
             };
             row_el

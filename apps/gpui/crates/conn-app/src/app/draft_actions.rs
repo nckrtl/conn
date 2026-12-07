@@ -733,6 +733,8 @@ impl ConnApp {
                             app.drafts.set_frozen_active(None);
                         }
                         app.drafts.forget(&draft_id);
+                        // Pins made in the draft's Browser or Device panel queue in its thread.
+                        app.queue_draft_pins(&draft_id, &final_thread_id, connection.clone(), cx);
                         let draft_owner = app.panel_owner_of_draft(&draft_id, &project_id);
                         app.thread_panels
                             .rename(&draft_owner, final_thread_id.clone());

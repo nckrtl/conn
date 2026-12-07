@@ -349,7 +349,10 @@ pub fn move_down(thread_id: &str, rows: &[QueueRow], run_id: &str) -> Option<Que
     reorder_to(thread_id, rows, run_id, from + 1)
 }
 
-/// `annotations.create` that also queues the pin in `thread_id`.
+/// `annotations.create` that also queues the pin in `thread_id`. The session needs
+/// `orchestration:operate` (a create without a thread needs only `preview:operate`), or the
+/// server refuses it with `EnvironmentAuthorizationError` before writing anything. A retry of a
+/// create whose pin already queued only updates the pin; it does not queue it again.
 #[must_use]
 pub fn create_annotation_in_thread(
     project_id: &str,
@@ -364,6 +367,7 @@ pub fn create_annotation_in_thread(
 }
 
 /// `annotations.enqueue`: queues existing annotations in `thread_id`, one run each, in order.
+/// Needs `orchestration:operate`. An annotation that is done or already queued gets no run.
 #[must_use]
 pub fn enqueue_annotations(project_id: &str, thread_id: &str, ids: Vec<String>) -> QueueRequest {
     QueueRequest::EnqueueAnnotations(AnnotationEnqueueInput {

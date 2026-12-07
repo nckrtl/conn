@@ -1352,7 +1352,7 @@ impl ConnCore {
 
     /// Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
     /// thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
-    /// already queued or done gets none.
+    /// already queued or done gets none. The session needs `orchestration:operate`.
     ///
     /// # Errors
     ///

@@ -750,7 +750,7 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     /**
      * Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
      * thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
-     * already queued or done gets none.
+     * already queued or done gets none. The session needs `orchestration:operate`.
      *
      * # Errors
      *
@@ -1337,7 +1337,7 @@ open func editQueuedMessage(threadId: String, runId: String, text: String, keptA
     /**
      * Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
      * thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
-     * already queued or done gets none.
+     * already queued or done gets none. The session needs `orchestration:operate`.
      *
      * # Errors
      *
@@ -21537,7 +21537,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_edit_queued_message() != 22144) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_enqueue_annotations() != 3061) {
+    if (uniffi_conn_ffi_checksum_method_conncore_enqueue_annotations() != 46239) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_ensure_scratch_project() != 24904) {

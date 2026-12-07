@@ -1562,6 +1562,8 @@ impl Inner {
             Some(crate::families::remote_complete as commands::Handler)
         } else if command_type == "delegated_task.remote.stop" {
             Some(crate::families::remote_stop as commands::Handler)
+        } else if command_type == "delegated_task.remote.pending" {
+            Some(crate::families::remote_pending as commands::Handler)
         } else if command_type == "thread.subagent.adopt" {
             Some(crate::membership::adopt as commands::Handler)
         } else if command_type == "thread.subagent.promote" {
@@ -2404,6 +2406,7 @@ fn receipt_thread_id(command: &Value) -> String {
         | "delegated_task.remote.request"
         | "delegated_task.remote.complete"
         | "delegated_task.remote.stop"
+        | "delegated_task.remote.pending"
         | "delegated_task.wake-policy"
         | "delegated_task.completion-delivery.acknowledge"
         | "delegated_task.completion-delivery.dispose"
@@ -2704,6 +2707,7 @@ impl Engine for SqliteEngine {
                         | "delegated_task.remote.request"
                         | "delegated_task.remote.complete"
                         | "delegated_task.remote.stop"
+                        | "delegated_task.remote.pending"
                 )
             ) {
                 return Err("Not a remote task command.".into());

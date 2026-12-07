@@ -10481,14 +10481,46 @@ async fn an_answered_delegated_task_question_cancels_its_queued_wake() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_delegated_task_approval_does_not_wake_its_parent() {
+async fn a_delegated_task_approval_wakes_its_parent_once_until_it_is_decided() {
     let db = TempDb::new("delegate-approval");
     let (engine, _) = open(&db);
     hanging_parent(&engine).await;
     dispatch(&engine, delegate("d1", "ask", Some("always"))).await;
-    let request = until_pending_request(&engine, "thread:delegated-task:d1").await;
+    let child = "thread:delegated-task:d1";
+    let request = until_pending_request(&engine, child).await;
     assert_eq!(request["kind"], "command");
-    assert!(question_wakes(&projection(&engine, "t1").await).is_empty());
+    let parent = projection(&engine, "t1").await;
+    let wakes = question_wakes(&parent);
+    assert_eq!(wakes.len(), 1);
+    let text = wakes[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "Delegated task node:delegated-task:d1 is blocked on a command approval and cannot continue"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "approve or decline request {} in thread {child}",
+            request["id"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        wakes[0]["notification"]["summary"],
+        "Delegated task \"Helper\" needs an approval"
+    );
+    assert_eq!(wake_run(&parent, &wakes[0])["status"], "queued");
+
+    dispatch(
+        &engine,
+        json!({"type": "runtime-request.respond", "commandId": "c3", "threadId": child,
+               "requestId": request["id"], "decision": "accept"}),
+    )
+    .await;
+    let parent = projection(&engine, "t1").await;
+    assert_eq!(question_wakes(&parent).len(), 1);
+    assert_eq!(wake_run(&parent, &wakes[0])["status"], "cancelled");
 }
 
 #[tokio::test(flavor = "current_thread")]

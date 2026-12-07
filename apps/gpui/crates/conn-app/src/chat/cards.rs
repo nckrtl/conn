@@ -3132,6 +3132,7 @@ mod subagent_model_tests {
                     run_id: None,
                     stopped_there: None,
                     stop_count: None,
+                    pending_request: None,
                 }),
             ),
             subagent_entry("card-unknown", Some("child-missing"), None),

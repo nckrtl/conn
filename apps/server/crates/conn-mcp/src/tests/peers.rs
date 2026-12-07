@@ -61,6 +61,15 @@ impl Peers for StandIn {
 
     fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>> {
         if self.gone {
+            // The follower's read of what the thread waits on fails at once and is not counted.
+            if call.tool == "conn_thread_read" {
+                return Box::pin(async {
+                    Err(PeerFailure {
+                        code: "thread_not_found".into(),
+                        message: "Thread gone".into(),
+                    })
+                });
+            }
             let call = self
                 .gone_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1887,4 +1896,160 @@ async fn attach_subagent_propagates_a_missing_remote_thread() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The parent's messages that wake it for a request of its remote task `task`, and the
+/// status of each one's queued run.
+async fn remote_request_wakes(f: &Fixture, parent: &str, task: &str) -> Vec<(Value, Value)> {
+    let projection = f
+        .service
+        .config
+        .engine
+        .get_thread_projection(parent.into())
+        .await
+        .unwrap();
+    let prefix = format!("message:delegated-task-remote-request:{parent}:{task}:");
+    projection["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["id"].as_str().is_some_and(|id| id.starts_with(&prefix)))
+        .map(|m| {
+            let run = projection["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["userMessageId"] == m["id"])
+                .map_or(Value::Null, |r| r["status"].clone());
+            (m.clone(), run)
+        })
+        .collect()
+}
+
+async fn report_pending(f: &Fixture, parent: &str, task: &str, id: &str, request: Value) {
+    f.service
+        .config
+        .engine
+        .remote_task(json!({
+            "type": "delegated_task.remote.pending", "commandId": id, "threadId": parent,
+            "parentThreadId": parent, "taskId": task, "request": request,
+        }))
+        .await
+        .unwrap();
+}
+
+/// A remote child that asks a question or waits on an approval wakes its parent here once,
+/// and `task_status` shows it. The request clearing there cancels the queued wake; the task
+/// settling cancels one still queued.
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_childs_question_or_approval_wakes_its_parent_once() {
+    for kind in ["user_input", "command"] {
+        let mut read = remote_read("first");
+        read["thread"]["pendingRequests"] = json!([{"requestId": "request-1", "kind": kind}]);
+        let (f, peers, parent) = attachment_fixture(&format!("remote-request-{kind}"), read).await;
+        let task = remote_task(&f, &parent, "first").await;
+        let follow = f.service.follow_for_test(&parent, &task);
+        let check = async {
+            // The follower records the request before it waits there.
+            tokio::time::timeout(Duration::from_secs(5), peers.waiting.notified())
+                .await
+                .unwrap();
+            let (row, _, _) = stored_task(&f, &parent, &task);
+            assert_eq!(
+                row["remoteChild"]["pendingRequest"],
+                json!({"requestId": "request-1", "kind": kind})
+            );
+            let wakes = remote_request_wakes(&f, &parent, &task).await;
+            assert_eq!(wakes.len(), 1, "{kind}");
+            assert_eq!(wakes[0].1, "queued");
+            let text = wakes[0].0["text"].as_str().unwrap();
+            assert!(
+                text.contains("[Remote spike](conn://thread/env-peer/shared)")
+                    || text.contains("conn://thread/env-peer/shared"),
+                "{text}"
+            );
+            if kind == "user_input" {
+                assert!(text.contains("conn_pending_request action read, environmentId env-peer, threadId shared, and requestId request-1."), "{text}");
+                assert_eq!(
+                    wakes[0].0["notification"]["summary"],
+                    "Delegated task \"first\" has a question"
+                );
+            } else {
+                assert!(
+                    text.contains("blocked on a command approval in the linked environment Peer"),
+                    "{text}"
+                );
+                assert_eq!(
+                    wakes[0].0["notification"]["summary"],
+                    "Delegated task \"first\" needs an approval"
+                );
+            }
+
+            let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+            let status = agent.ok("task_status", json!({"taskId": task})).await;
+            if kind == "user_input" {
+                assert_eq!(status["hasPendingQuestion"], true, "{status}");
+                assert!(status["pendingApproval"].is_null(), "{status}");
+            } else {
+                assert_eq!(status["hasPendingQuestion"], false, "{status}");
+                assert_eq!(
+                    status["pendingApproval"],
+                    json!({"requestId": "request-1", "kind": kind, "runId": "first"})
+                );
+            }
+
+            // The same request reported again wakes nobody again.
+            report_pending(
+                &f,
+                &parent,
+                &task,
+                "again",
+                json!({"requestId": "request-1", "kind": kind}),
+            )
+            .await;
+            assert_eq!(remote_request_wakes(&f, &parent, &task).await.len(), 1);
+
+            if kind == "user_input" {
+                // Answered there: the next step reports no request, which cancels the wake.
+                report_pending(&f, &parent, &task, "answered", Value::Null).await;
+                let wakes = remote_request_wakes(&f, &parent, &task).await;
+                assert_eq!(wakes[0].1, "cancelled");
+                let status = agent.ok("task_status", json!({"taskId": task})).await;
+                assert_eq!(status["hasPendingQuestion"], false, "{status}");
+            }
+            peers.release.notify_one();
+        };
+        tokio::join!(follow, check);
+        let (row, results, _) = stored_task(&f, &parent, &task);
+        assert_eq!(row["status"], "completed", "{row}");
+        assert_eq!(results, 1);
+        // Settling cancels a wake still queued.
+        let wakes = remote_request_wakes(&f, &parent, &task).await;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1, "cancelled", "{kind}");
+        f.service.stop_remote_tasks().await;
+    }
+}
+
+/// A blocking `delegate_task` wait on a remote task returns when its thread there asks.
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocking_wait_on_a_remote_task_ends_on_its_question() {
+    let (f, _peers, parent) = attachment_fixture("remote-request-wait", remote_read("first")).await;
+    let task = remote_task(&f, &parent, "first").await;
+    let caller = agent_of(&f, &parent);
+    let cx = tools::Cx {
+        service: &f.service,
+        caller: &caller,
+        origin: None,
+    };
+    let wait = crate::remote_tasks::wait_for_result(&cx, &parent, &task, Duration::from_secs(5));
+    let ask = report_pending(
+        &f,
+        &parent,
+        &task,
+        "asked",
+        json!({"requestId": "request-1", "kind": "user_input"}),
+    );
+    let (timed_out, ()) = tokio::join!(wait, ask);
+    assert!(!timed_out.unwrap(), "the question ends the wait");
 }

@@ -536,6 +536,58 @@ impl McpService {
         }
     }
 
+    /// Records the first request the task's thread there waits on, a question or an approval,
+    /// when it changed (`delegated_task.remote.pending`): a new one wakes the parent here, one
+    /// that cleared cancels that wake. A failed read changes nothing; the next step reads
+    /// again. A thread there on a server that does not list its requests reports none.
+    async fn report_pending(&self, scope: &Scope, parent: &str, task: &str, remote: &Value) {
+        let environment = remote["environmentId"].as_str().unwrap_or_default();
+        let mut args = Map::new();
+        args.insert("threadId".into(), remote["threadId"].clone());
+        args.insert("limit".into(), json!(1));
+        args.insert("runLimit".into(), json!(1));
+        let read = match self
+            .there(scope, environment, "conn_thread_read", args)
+            .await
+        {
+            Ok(read) => read,
+            Err(failure) => {
+                eprintln!(
+                    "conn-mcp: reading the requests of remote task {task} failed: {}",
+                    failure.message
+                );
+                return;
+            }
+        };
+        let request = read["thread"]["pendingRequests"]
+            .as_array()
+            .and_then(|requests| requests.first())
+            .filter(|r| r["requestId"].is_string() && r["kind"].is_string())
+            .map_or(
+                Value::Null,
+                |r| json!({"requestId": r["requestId"], "kind": r["kind"]}),
+            );
+        if remote["pendingRequest"] == request {
+            return;
+        }
+        let command = json!({
+            "type": "delegated_task.remote.pending",
+            "commandId": format!("command:remote-task-pending:{task}:{}", conn_support::uuid_v4()),
+            "threadId": parent,
+            "parentThreadId": parent,
+            "taskId": task,
+            "request": request,
+            "link": crate::links::chip(
+                environment,
+                remote["threadId"].as_str().unwrap_or_default(),
+                remote["title"].as_str().unwrap_or_default(),
+            ),
+        });
+        if let Err(error) = self.submit(command).await {
+            eprintln!("conn-mcp: recording the requests of remote task {task} failed: {error}");
+        }
+    }
+
     /// Whether the task is done here: nothing is left to stop there.
     async fn remote_settled(&self, parent: &str, task: &str) -> StepResult<bool> {
         Ok(self
@@ -713,6 +765,9 @@ impl McpService {
             .await?;
             return self.remote_settled(parent, task).await;
         }
+        // A question or approval there blocks its run, so the wait below only times out:
+        // each step first records what the thread there waits on.
+        self.report_pending(&scope, parent, task, &remote).await;
         let environment = remote["environmentId"].as_str().unwrap_or_default();
         let mut args = Map::new();
         args.insert("threadId".into(), remote["threadId"].clone());
@@ -820,6 +875,17 @@ type ParentStream = conn_engine::Subscription<
 /// Resolves when the parent's stream reports a result for `task` (`endedHere`). A stream that
 /// ends never resolves: the wait there ends the step instead.
 async fn ended_here(stream: &mut Option<ParentStream>, task: &str) {
+    updated_here(stream, task, |row| !row["result"].is_null()).await
+}
+
+/// A blocking wait on a remote task also ends on a question or approval its thread there
+/// waits on, as a local task's does.
+fn ended_or_asked(row: &Value) -> bool {
+    !row["result"].is_null() || row["remoteChild"]["pendingRequest"].is_object()
+}
+
+/// Resolves when the parent's stream reports a row of `task` that meets `done`.
+async fn updated_here(stream: &mut Option<ParentStream>, task: &str, done: fn(&Value) -> bool) {
     let Some(stream) = stream else {
         return std::future::pending().await;
     };
@@ -830,7 +896,7 @@ async fn ended_here(stream: &mut Option<ParentStream>, task: &str) {
                 let event = &item["event"];
                 if event["type"] == "subagent.updated"
                     && event["payload"]["id"] == task
-                    && !event["payload"]["result"].is_null()
+                    && done(&event["payload"])
                 {
                     return;
                 }
@@ -1686,6 +1752,7 @@ pub(crate) async fn read_task(
             ));
         }
     }
+    let pending = &row["remoteChild"]["pendingRequest"];
     let mut out = json!({
         "taskId": row["id"],
         "childThreadId": null,
@@ -1704,8 +1771,12 @@ pub(crate) async fn read_task(
         "latestTerminalSummary": if terminal { row["result"].clone() } else { Value::Null },
         "latestTerminalResultContextTransferId": null,
         // Its questions and approvals are answered in the environment it runs in.
-        "hasPendingQuestion": false,
-        "pendingApproval": null,
+        "hasPendingQuestion": !terminal && pending["kind"] == "user_input",
+        "pendingApproval": if !terminal && pending.is_object() && pending["kind"] != "user_input" {
+            json!({"requestId": pending["requestId"], "kind": pending["kind"], "runId": row["remoteChild"]["runId"]})
+        } else {
+            Value::Null
+        },
         "waitTimedOut": wait_timed_out,
     });
     if let Some(remote) = remote_child(row) {
@@ -1724,8 +1795,8 @@ pub(crate) async fn read_task(
     Ok(out)
 }
 
-/// `awaitTask` for a remote task: waits until its row here has a result, at most `timeout`.
-/// Returns whether the wait timed out.
+/// `awaitTask` for a remote task: waits until its row here has a result, or its thread there
+/// waits on a question or approval, at most `timeout`. Returns whether the wait timed out.
 pub(crate) async fn wait_for_result(
     cx: &Cx<'_>,
     parent: &str,
@@ -1746,12 +1817,12 @@ pub(crate) async fn wait_for_result(
         projection["subagents"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == task))
-            .is_none_or(|row| !row["result"].is_null())
+            .is_none_or(ended_or_asked)
     };
     if done(&cx.projection(parent).await?) {
         return Ok(false);
     }
-    match tokio::time::timeout_at(deadline, ended_here(&mut stream, task)).await {
+    match tokio::time::timeout_at(deadline, updated_here(&mut stream, task, ended_or_asked)).await {
         Ok(()) => Ok(false),
         Err(_) => Ok(true),
     }

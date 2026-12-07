@@ -795,7 +795,8 @@ pub trait Engine: Send + Sync {
         )))
     }
 
-    /// A task in a linked environment (`delegated_task.remote.request`, `.complete`, `.stop`):
+    /// A task in a linked environment (`delegated_task.remote.request`, `.complete`, `.stop`,
+    /// `.pending`):
     /// internal commands, so they never go through [`Engine::dispatch`]. `Err` when the engine
     /// refused it or it changed nothing; the caller reads the task to learn which.
     fn remote_task(&self, _command: Value) -> BoxFuture<'_, Result<(), String>> {

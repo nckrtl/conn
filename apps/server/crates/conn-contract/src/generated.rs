@@ -5457,6 +5457,17 @@ pub struct OrchestrationV2RemoteTaskChild {
     pub stopped_there: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_count: Option<i64>,
+    /// The first question or approval its thread there waits on, as its follower last saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request: Option<OrchestrationV2RemoteTaskPendingRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2RemoteTaskPendingRequest {
+    pub request_id: String,
+    /// `user_input` for a question; any other kind is an approval.
+    pub kind: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

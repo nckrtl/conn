@@ -301,7 +301,10 @@ fn clean_repo(dir: &std::path::Path) {
     std::fs::write(repo.join("a.txt"), "a\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);
-    git(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    git(
+        &repo,
+        &["remote", "add", "origin", &remote.to_string_lossy()],
+    );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
 }
 
@@ -315,7 +318,10 @@ async fn work_past_the_limit_is_never_clean() {
         ["a", "b", "c"]
             .map(|name| {
                 let repo = dir.0.join(name).join("repo");
-                (repo.to_string_lossy().into_owned(), super::Checkout::default())
+                (
+                    repo.to_string_lossy().into_owned(),
+                    super::Checkout::default(),
+                )
             })
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>()

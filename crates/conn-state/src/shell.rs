@@ -1796,6 +1796,75 @@ mod tests {
         );
     }
 
+    /// The server's row shows a child's approval before its question. On the parent, an
+    /// approval from any child wins over another child's question, whichever child is listed
+    /// first, and a child's question rolls up again once its approval is answered.
+    #[test]
+    fn a_childs_approval_rolls_up_before_any_question() {
+        let side_chat = |id: &str, kind: &str| {
+            let (id, kind) = (id.to_owned(), kind.to_owned());
+            thread_json(&id.clone(), "p", move |t| {
+                t["lineage"]["parentThreadId"] = json!("root");
+                t["lineage"]["relationshipToParent"] = json!("fork");
+                t["lineage"]["sideChat"] = json!(true);
+                t["pendingRuntimeRequest"] = json!({"id": format!("{id}-r"), "kind": kind,
+                    "createdAt": "2026-11-13T09:00:00.000Z"});
+            })
+        };
+        let approver = || thread_json("approver", "p", child_of("root", |_| {}));
+        for threads in [
+            vec![
+                thread_json("root", "p", |_| {}),
+                side_chat("chat", "user_input"),
+                approver(),
+            ],
+            vec![
+                thread_json("root", "p", |_| {}),
+                approver(),
+                side_chat("chat", "user_input"),
+            ],
+            vec![
+                thread_json("root", "p", |_| {}),
+                side_chat("chat", "user_input"),
+                side_chat("chat-2", "command"),
+            ],
+        ] {
+            let state = snapshot(threads, None);
+            assert_eq!(
+                state.subagent_request("root"),
+                Some(PendingSubagentRequest::Approval)
+            );
+        }
+        // A side chat with an approval lists it; once answered, its question rolls up instead.
+        let answered = snapshot(
+            vec![
+                thread_json("root", "p", |_| {}),
+                side_chat("chat", "command"),
+            ],
+            None,
+        );
+        let approvals = answered.child_approval_threads("root");
+        assert_eq!(
+            approvals
+                .iter()
+                .map(|c| (c.id.as_str(), c.request_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("chat", "chat-r")]
+        );
+        let next = snapshot(
+            vec![
+                thread_json("root", "p", |_| {}),
+                side_chat("chat", "user_input"),
+            ],
+            None,
+        );
+        assert!(next.child_approval_threads("root").is_empty());
+        assert_eq!(
+            next.subagent_request("root"),
+            Some(PendingSubagentRequest::UserInput)
+        );
+    }
+
     #[test]
     fn child_approval_threads_walk_subagents_side_chats_and_delegated_tasks() {
         let state = snapshot(

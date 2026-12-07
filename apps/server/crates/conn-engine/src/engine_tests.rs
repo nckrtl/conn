@@ -31,6 +31,12 @@ mod steer_fallback;
 #[path = "engine_tests/membership.rs"]
 mod membership;
 
+#[path = "engine_tests/annotations.rs"]
+mod annotations;
+
+#[path = "engine_tests/request_order.rs"]
+mod request_order;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);
@@ -108,7 +114,15 @@ async fn command_events(engine: &SqliteEngine, id: &'static str) -> Vec<Value> {
 }
 
 async fn next<T: serde::Serialize, E: serde::Serialize>(stream: &mut Subscription<T, E>) -> Value {
-    let item = timeout(Duration::from_secs(5), stream.recv())
+    next_within(stream, Duration::from_secs(5)).await
+}
+
+/// [`next`] with its own limit, for an item whose write has a lot of work to do.
+async fn next_within<T: serde::Serialize, E: serde::Serialize>(
+    stream: &mut Subscription<T, E>,
+    limit: Duration,
+) -> Value {
+    let item = timeout(limit, stream.recv())
         .await
         .expect("stream item in time")
         .expect("stream open");
@@ -122,9 +136,17 @@ async fn next<T: serde::Serialize, E: serde::Serialize>(stream: &mut Subscriptio
 async fn until_run_ends<E: serde::Serialize>(
     stream: &mut Subscription<conn_contract::ThreadStreamItem, E>,
 ) -> Vec<(String, Value)> {
+    until_run_ends_within(stream, Duration::from_secs(5)).await
+}
+
+/// [`until_run_ends`] with its own limit for each event.
+async fn until_run_ends_within<E: serde::Serialize>(
+    stream: &mut Subscription<conn_contract::ThreadStreamItem, E>,
+    limit: Duration,
+) -> Vec<(String, Value)> {
     let mut seen = vec![];
     loop {
-        let item = next(stream).await;
+        let item = next_within(stream, limit).await;
         assert_eq!(item["kind"], "event", "{item}");
         let event = &item["event"];
         let ty = event["type"].as_str().unwrap().to_owned();
@@ -3665,7 +3687,8 @@ async fn a_confirmed_stop_ends_every_open_child_node_and_item_of_the_run() {
     assert_eq!(item["streaming"], false);
 }
 
-/// A run's chain of nested native subagents is followed to its end, however long.
+/// A run's chain of nested native subagents is followed to its end, however long. The depth
+/// is above the 256-thread cap the cascade once had.
 #[tokio::test(flavor = "current_thread")]
 async fn a_confirmed_stop_follows_a_long_chain_of_nested_subagents() {
     const DEPTH: usize = 300;
@@ -3714,7 +3737,17 @@ async fn a_confirmed_stop_follows_a_long_chain_of_nested_subagents() {
         })
         .await
         .unwrap();
-    stop_t1(&engine, &mut thread).await;
+    // The run's end settles the whole chain in one write, about 1 ms per level in a debug
+    // build. A loaded machine running the whole suite made it 25 times slower, past the 5 s
+    // one event gets elsewhere, so this wait scales with the chain instead.
+    dispatch(
+        &engine,
+        json!({"type": "run.interrupt", "commandId": "c3", "threadId": "t1", "runId": "run:t1:1"}),
+    )
+    .await;
+    let per_level = Duration::from_millis(200);
+    let ended = until_run_ends_within(&mut thread, per_level * DEPTH as u32).await;
+    assert_eq!(ended.last().unwrap().1["status"], "interrupted");
     assert_eq!(
         row_status(
             &engine,

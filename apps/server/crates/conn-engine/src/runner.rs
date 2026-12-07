@@ -3433,6 +3433,8 @@ impl Inner {
             "scheduledTaskId",
             "senderThreadId",
             "linkedSender",
+            // An annotation run stays one (`commands::annotations`).
+            "annotationRun",
         ] {
             if message[field].is_object() || message[field].is_string() {
                 command[field] = message[field].clone();

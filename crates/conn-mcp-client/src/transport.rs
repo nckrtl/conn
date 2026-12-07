@@ -1018,6 +1018,27 @@ mod tests {
             HashMap::from([("PATH".to_owned(), path.to_owned())])
         }
 
+        /// Spawns `spec`, retrying while a candidate is briefly `ETXTBSY`.
+        ///
+        /// These tests write a script and then exec it. Other test threads spawn children at the
+        /// same time. A child forked while `write_script` holds its write fd keeps a copy of that
+        /// fd until it execs (`O_CLOEXEC` closes it only at exec), so Linux can reject our exec
+        /// with "Text file busy". The fd goes away within microseconds, so a short retry is enough.
+        fn spawn_retrying_text_file_busy(spec: &StdioSpawn<'_>) -> Result<Child, SpawnError> {
+            let busy = std::io::Error::from(nix::errno::Errno::ETXTBSY).to_string();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match spawn_resolved_candidates(spec) {
+                    Err(SpawnError::Other(message))
+                        if message.contains(&busy) && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    result => return result,
+                }
+            }
+        }
+
         #[test]
         fn resolves_absolute_executable_and_preserves_symlinks() {
             let dir = TempDir::new("abs");
@@ -1382,7 +1403,7 @@ mod tests {
                 cwd: dir.path(),
             };
             let mut child =
-                spawn_resolved_candidates(&spec).expect("falls through broken shebang to good");
+                spawn_retrying_text_file_busy(&spec).expect("falls through broken shebang to good");
             let mut stdout = child.stdout.take().expect("stdout");
             let mut output = String::new();
             stdout.read_to_string(&mut output).await.expect("read");
@@ -1403,7 +1424,7 @@ mod tests {
                 )),
                 cwd: dir.path(),
             };
-            let error = spawn_resolved_candidates(&failing_spec)
+            let error = spawn_retrying_text_file_busy(&failing_spec)
                 .expect_err("must fail when no candidate spawns");
             assert!(
                 matches!(error, SpawnError::Other(ref msg) if msg.to_ascii_lowercase().contains("permission denied")),
@@ -1434,7 +1455,7 @@ mod tests {
                 env: env_with_path(&format!("{}:{}", first.display(), second.display())),
                 cwd: dir.path(),
             };
-            let error = spawn_resolved_candidates(&spec)
+            let error = spawn_retrying_text_file_busy(&spec)
                 .expect_err("must fail when entry #1 denies at spawn and entry #2 is a directory");
             let first_str = first_script.to_string_lossy();
             let second_str = second_dir_match.to_string_lossy();

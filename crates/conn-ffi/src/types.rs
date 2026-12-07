@@ -554,6 +554,10 @@ pub struct FfiThreadSnapshot {
     /// (Conn mobile's `deriveThreadTurnSubagents`); `None` when the capsule hides.
     #[serde(default)]
     pub turn_agents: Option<FfiTurnAgents>,
+    /// The queue's rows, messages and annotations, in the server's queue order. A row's
+    /// `QueuedUser` entry is also in `entries`.
+    #[serde(default)]
+    pub queue_rows: Vec<crate::queued::FfiQueueRow>,
 }
 
 /// The agents capsule above the composer and its sheet.
@@ -1168,6 +1172,11 @@ pub(crate) fn build_thread_snapshot_from(
         active_work_started_at_ms: thread.active_work_started_at_ms(),
         server_clock_offset_ms: 0,
         turn_agents,
+        queue_rows: thread
+            .queue_rows(&[])
+            .iter()
+            .map(crate::queued::FfiQueueRow::from)
+            .collect(),
     }
 }
 

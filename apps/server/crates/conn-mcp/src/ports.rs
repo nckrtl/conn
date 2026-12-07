@@ -22,6 +22,16 @@ pub trait AnnotationsPort: Send + Sync {
         project_id: &str,
         id: Option<String>,
     ) -> BoxFuture<'_, Result<Option<Value>, String>>;
+    /// [`Self::claim`] for the agent of `caller_thread_id`: without an id it skips annotations
+    /// queued in another thread.
+    fn claim_as(
+        &self,
+        project_id: &str,
+        id: Option<String>,
+        _caller_thread_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        self.claim(project_id, id)
+    }
     fn screenshot_path(
         &self,
         project_id: &str,

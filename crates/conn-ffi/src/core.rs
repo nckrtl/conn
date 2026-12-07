@@ -502,6 +502,22 @@ impl ConnCore {
         }
     }
 
+    /// Sends a queue control's request.
+    async fn send_queue_request(
+        &self,
+        request: &conn_state::QueueRequest,
+    ) -> Result<serde_json::Value, FfiError> {
+        match crate::queued::queue_call(request)
+            .map_err(|err| map_build_error("queue request", err))?
+        {
+            crate::queued::QueueCall::Command(command) => {
+                self.dispatch_command(command).await?;
+                Ok(serde_json::Value::Null)
+            }
+            crate::queued::QueueCall::Rpc(method, payload) => self.call_json(method, payload).await,
+        }
+    }
+
     async fn dispatch_command(&self, command: OrchestrationV2Command) -> Result<(), FfiError> {
         self.ensure_connected()?;
         let connection = self.connection.clone();
@@ -1308,6 +1324,107 @@ impl ConnCore {
         self.dispatch_command(command).await
     }
 
+    /// Bin on an annotation row: removes `ids` (the row's `annotation.ids`), which cancels its
+    /// queued run (`annotations.remove`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
+    pub async fn remove_queued_annotations(
+        &self,
+        project_id: String,
+        ids: Vec<String>,
+    ) -> Result<(), FfiError> {
+        let request =
+            conn_state::QueueRequest::RemoveAnnotations(conn_contract::AnnotationRemoveInput {
+                project_id,
+                ids: Some(ids),
+                scope: None,
+            });
+        self.send_queue_request(&request).await.map(|_| ())
+    }
+
+    /// Edit on an annotation row: replaces the annotation's comment (`annotations.update`). The
+    /// queued run picks it up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidInput`] for a blank comment; otherwise the mapped
+    /// transport/RPC error.
+    pub async fn update_queued_annotation(
+        &self,
+        project_id: String,
+        annotation_id: String,
+        comment: String,
+    ) -> Result<(), FfiError> {
+        let comment = comment.trim().to_owned();
+        if comment.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "An annotation needs a comment.".to_owned(),
+            });
+        }
+        let request =
+            conn_state::QueueRequest::UpdateAnnotation(conn_contract::AnnotationUpdateInput {
+                project_id,
+                id: annotation_id,
+                comment,
+            });
+        self.send_queue_request(&request).await.map(|_| ())
+    }
+
+    /// Moves a queued run of either kind to sit right before `before_run_id`, or last when it is
+    /// `None` (`queued-run.reorder`). Move up, move down and drag all use it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
+    pub async fn reorder_queued_run(
+        &self,
+        thread_id: String,
+        run_id: String,
+        before_run_id: Option<String>,
+    ) -> Result<(), FfiError> {
+        let request = conn_state::QueueRequest::Reorder {
+            thread_id,
+            run_id,
+            before_run_id,
+        };
+        self.send_queue_request(&request).await.map(|_| ())
+    }
+
+    /// Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
+    /// thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
+    /// already queued or done gets none. The session needs `orchestration:operate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
+    pub async fn enqueue_annotations(
+        &self,
+        project_id: String,
+        thread_id: String,
+        annotation_ids: Vec<String>,
+    ) -> Result<Vec<String>, FfiError> {
+        let request = conn_state::enqueue_annotations(&project_id, &thread_id, annotation_ids);
+        let reply = self.send_queue_request(&request).await?;
+        conn_contract::from_json::<conn_contract::AnnotationEnqueueResult>(reply)
+            .map(|result| result.run_ids)
+            .map_err(|err| FfiError::Rpc {
+                message: format!("annotations.enqueue reply: {err}"),
+            })
+    }
+
+    /// Follows `project_id`'s annotation list (`annotations.subscribe`), so its queue rows get
+    /// page labels. Resubscribes after a reconnect.
+    pub fn follow_annotations(&self, project_id: String) {
+        self.connection.subscribe_annotations(&project_id);
+    }
+
+    /// Stops following `project_id`'s annotation list.
+    pub fn unfollow_annotations(&self, project_id: String) {
+        self.connection.unsubscribe_annotations(&project_id);
+    }
+
     /// Saves an edited queued message (`queued-run.edit`). `kept_attachment_ids` lists the
     /// message's files still wanted (`None` keeps them all); `files` are new ones to upload.
     ///
@@ -1582,6 +1699,9 @@ struct PumpState {
     outbox: HashMap<String, Vec<crate::outbox::PendingSend>>,
     /// The server's clock minus ours (ms), from the config's `serverTime`.
     server_clock_offset_ms: i64,
+    /// The annotation list of each followed project (`annotations.subscribe`), for the queue's
+    /// page labels.
+    annotation_records: HashMap<String, Vec<conn_contract::AnnotationRecord>>,
     /// When this connection last changed status: the config request goes out after it.
     status_changed_at_ms: i64,
     thread_runs: Arc<RwLock<HashMap<String, ThreadRunMeta>>>,
@@ -1635,6 +1755,7 @@ impl PumpState {
             seeks: HashMap::new(),
             outbox: HashMap::new(),
             server_clock_offset_ms: 0,
+            annotation_records: HashMap::new(),
             status_changed_at_ms: now_epoch_ms(),
             thread_runs,
             shell_watch,
@@ -2317,7 +2438,21 @@ impl PumpState {
                     self.listener.on_providers_changed();
                 }
             }
-            ClientEvent::PanelRequest(_) | ClientEvent::Annotations { .. } => {}
+            ClientEvent::Annotations {
+                project_id,
+                annotations,
+            } => {
+                for thread_id in &self.open_threads {
+                    let in_project = self.published.get(thread_id).is_some_and(|snapshot| {
+                        snapshot.project_id.as_deref() == Some(&project_id)
+                    });
+                    if in_project {
+                        self.coalescer.mark_thread(thread_id);
+                    }
+                }
+                self.annotation_records.insert(project_id, annotations);
+            }
+            ClientEvent::PanelRequest(_) => {}
         }
     }
 
@@ -2618,6 +2753,7 @@ impl PumpState {
         self.stats.projections += 1;
         snapshot.server_clock_offset_ms = self.server_clock_offset_ms;
         snapshot.earlier_failed = self.earlier_failed.contains(thread_id);
+        crate::queued::label_pages(&mut snapshot.queue_rows, &self.annotation_records);
         if let Some(sends) = self.outbox.get_mut(thread_id) {
             crate::outbox::apply(&mut snapshot, sends);
             if sends.is_empty() {

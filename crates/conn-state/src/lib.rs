@@ -31,6 +31,7 @@ pub mod provider_auth;
 pub mod provider_settings;
 pub mod providers;
 mod question;
+mod queue;
 mod review_comment;
 mod scheduled;
 mod settled_shelf;
@@ -67,9 +68,14 @@ pub use conn_contract::{
 pub use crate::agent_wakeups::{AgentWakeup, CLAUDE_WAKEUP_TASK_ID, WakeupContext, WakeupKind};
 pub use crate::annotations::{
     AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState, DetectedDomElement,
-    DetectedPoint, DetectedRect, annotation_state, build_annotation_prompt,
-    build_browser_annotation_capture, build_device_annotation_capture, count_annotations,
-    waiting_ids_to_send,
+    DetectedPoint, DetectedRect, annotation_state, build_browser_annotation_capture,
+    build_device_annotation_capture, count_annotations,
+};
+pub use crate::queue::{
+    ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE, ANNOTATIONS_REMOVE, ANNOTATIONS_UPDATE, AnnotationRow,
+    DraftAnnotationPins, QueueRequest, QueueRow, QueueRowKind, QueuedAnnotation,
+    QueuedAnnotationRun, annotation_page_label, create_annotation_in_thread, enqueue_annotations,
+    move_down, move_up, reorder_to, send_now,
 };
 pub use crate::scheduled::{
     DEFAULT_WEBHOOK_SIGNATURE_HEADER, DEFAULT_WEBHOOK_SIGNATURE_PREFIX,

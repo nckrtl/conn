@@ -104,8 +104,12 @@ fn tray_order(cx: &mut TestAppContext, chat: &Entity<ChatView>) -> Vec<String> {
     chat.read_with(cx, |chat, _| chat.queue_tray_run_ids_for_test())
 }
 
-/// Clicks the element `id` and lets the view settle.
+/// Clicks the element `id` and lets the view settle. A queued row's button is in the pile, so the
+/// pointer opens the pile first, as it does on its way to the button.
 fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
+    if id.starts_with("chat-queue-") && !id.starts_with("chat-queue-menu-") {
+        open_pile(cx, window);
+    }
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.click(id, cx);
@@ -113,6 +117,94 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
     .expect("mounted window");
     settle_timeline(cx, window);
 }
+
+/// Moves the pointer onto the tray, which opens the pile, and lets it draw.
+fn open_pile(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("chat-queue-tray", cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, window);
+}
+
+/// Moves the pointer away from the pile, over the thread.
+fn leave_pile(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    use gpui_kit::test::TestEventExt as _;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_move(point(px(400.0), px(120.0)), None, cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, window);
+}
+
+fn pile_open(cx: &mut TestAppContext, chat: &Entity<ChatView>) -> bool {
+    chat.read_with(cx, |chat, _| chat.queue_pile_open_for_test())
+}
+
+/// The bounds of every element labelled `label`, top to bottom.
+fn all_labelled(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    label: &str,
+) -> Vec<gpui_kit::Bounds<gpui_kit::Pixels>> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let mut found: Vec<_> = window
+            .elements()
+            .iter()
+            .filter(|element| element.label().is_some_and(|l| l == label))
+            .map(|element| element.bounds())
+            .collect();
+        found.sort_by(|a, b| f32::from(a.top()).total_cmp(&f32::from(b.top())));
+        found
+    })
+    .expect("mounted window")
+}
+
+/// The tray's and the composer's bounds.
+fn tray_and_composer(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+) -> (
+    gpui_kit::Bounds<gpui_kit::Pixels>,
+    gpui_kit::Bounds<gpui_kit::Pixels>,
+) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        (
+            window.find_by_label("Queued messages").bounds(),
+            window.find_by_label("Message input card").bounds(),
+        )
+    })
+    .expect("mounted window")
+}
+
+/// The labels of the queued rows the tray draws, top to bottom.
+fn shown_rows(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let mut rows: Vec<(f32, String)> = window
+            .elements()
+            .iter()
+            .filter_map(|element| {
+                let label = element.label()?;
+                (label.starts_with("Queued message ") && label.contains(" of "))
+                    .then(|| (f32::from(element.bounds().top()), label.to_string()))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, label)| label).collect()
+    })
+    .expect("mounted window")
+}
+
+/// How far each card behind peeks out, and how much narrower it is on each side.
+const PEEK: f32 = 6.0;
+const PEEK_INSET_STEP: f32 = 8.0;
+/// The open pile shows this many whole rows, then scrolls.
+const OPEN_ROWS: usize = 8;
 
 fn reorder(run_id: &str, before: Option<&str>) -> ChatEvent {
     ChatEvent::ReorderQueuedMessage {
@@ -131,6 +223,7 @@ fn the_tray_tucks_behind_the_composer_with_one_row_per_queued_message_in_send_or
 ) {
     let texts = ["first in line", "second in line", "third in line"];
     let mounted = mount_with_queue(cx, &texts);
+    open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         let tray = window.find_by_label("Queued messages").bounds();
@@ -179,10 +272,15 @@ fn the_tray_tucks_behind_the_composer_with_one_row_per_queued_message_in_send_or
             );
             assert!(row.top() >= tray.top() && row.bottom() <= composer.top() + px(0.6));
         }
+        // The first in line sits right above the composer; later rows stack upward.
+        assert!(
+            (f32::from(composer.top() - rows[0].bottom())).abs() <= 0.6,
+            "the first in line ends at the composer's top edge"
+        );
         for pair in rows.windows(2) {
             assert!(
-                pair[0].bottom() <= pair[1].top() + px(0.6),
-                "rows run top to bottom in send order"
+                pair[1].bottom() <= pair[0].top() + px(0.6),
+                "rows run bottom to top in send order"
             );
         }
     })
@@ -258,6 +356,7 @@ fn a_full_width_hairline_divides_each_pair_of_rows_and_none_sits_at_the_ends(
     let mut tray_heights = Vec::new();
     for count in 1..=texts.len() {
         let mounted = mount_with_queue(cx, &texts[..count]);
+        open_pile(cx, mounted.window);
         let dividers = tray_dividers(cx, mounted.window);
         assert_eq!(
             dividers.len(),
@@ -266,9 +365,14 @@ fn a_full_width_hairline_divides_each_pair_of_rows_and_none_sits_at_the_ends(
             dividers.len()
         );
         let (tray, rows, _) = tray_layout(cx, mounted.window, &texts[..count]);
+        let mut dividers = dividers;
+        dividers.sort_by(|a, b| f32::from(a.1.top()).total_cmp(&f32::from(b.1.top())));
+        // Top to bottom, the rows are the queue backwards.
+        let rows: Vec<_> = rows.into_iter().rev().collect();
         for (index, (label, divider)) in dividers.iter().enumerate() {
             assert_eq!(label, "Queued row divider", "divider {index} shows");
-            // Between two rows: right under one, right over the next.
+            // Each row's hairline sits right under it, between it and the row below it, nearer
+            // the composer, which is the message before it in line.
             assert!((f32::from(divider.top() - rows[index].bottom())).abs() < 0.01);
             assert!((f32::from(rows[index + 1].top() - divider.bottom())).abs() < 0.01);
             assert!((f32::from(divider.size.height) - LINE).abs() < 0.01);
@@ -307,8 +411,11 @@ fn every_row_band_is_the_same_height_down_to_the_composer(cx: &mut TestAppContex
     ];
     for count in 1..=texts.len() {
         let mounted = mount_with_queue(cx, &texts[..count]);
+        open_pile(cx, mounted.window);
         let dividers = tray_dividers(cx, mounted.window);
         let (tray, rows, composer) = tray_layout(cx, mounted.window, &texts[..count]);
+        // Top to bottom, the rows are the queue backwards.
+        let rows: Vec<_> = rows.into_iter().rev().collect();
         // The clear space between lines: below the tray's top border, between hairlines, and
         // above the composer's top edge.
         let mut edges = vec![f32::from(tray.top()) + LINE];
@@ -479,6 +586,7 @@ fn the_trash_button_removes_the_message_from_the_queue(cx: &mut TestAppContext) 
     });
     settle_timeline(cx, mounted.window);
     assert_eq!(tray_order(cx, &mounted.chat), ["run-q-1", "run-q-3"]);
+    open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -551,6 +659,9 @@ fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut 
 
     // Cancel gives the row back its buttons and empties the composer.
     click(cx, mounted.window, "chat-queue-cancel-edit-1-q-2");
+    // The composer drops the edit and gets shorter, so the pile moves out from under the pointer;
+    // hover it again.
+    open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("chat-queue-steer-1-q-2").is_some());
@@ -566,11 +677,13 @@ fn the_more_menu_lists_edit_and_edit_opens_the_message_in_the_composer(cx: &mut 
 
 #[gpui_kit::test]
 fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
+    // Later messages sit higher in the pile: `Move up` is one step later in line, `Move down`
+    // one step earlier, toward the composer.
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
 
-    // Move down on the first message: before the run after the next one.
+    // Move up on the first message (by the composer): after the next one, before the third.
     click(cx, mounted.window, "chat-queue-more-0-q-1");
-    click(cx, mounted.window, "chat-queue-menu-2");
+    click(cx, mounted.window, "chat-queue-menu-1");
     assert_eq!(
         mounted.take_events(),
         vec![reorder("run-q-1", Some("run-q-3"))]
@@ -580,10 +693,20 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
         ["run-q-2", "run-q-1", "run-q-3"],
         "the tray shows the new order at once"
     );
+    // On screen, the message went up: it now sits above the one that passed it.
+    open_pile(cx, mounted.window);
+    let moved = all_labelled(cx, mounted.window, &row_label(2, 3, "first in line"));
+    let passed = all_labelled(cx, mounted.window, &row_label(1, 3, "second in line"));
+    assert!(
+        moved[0].bottom() <= passed[0].top() + px(0.6),
+        "Move up moved the row up: {:?} over {:?}",
+        moved[0],
+        passed[0]
+    );
 
-    // Move up on the last message: before the run above it (now `run-q-1`).
+    // Move down on the last message (the top row): before the run below it (now `run-q-1`).
     click(cx, mounted.window, "chat-queue-more-2-q-3");
-    click(cx, mounted.window, "chat-queue-menu-1");
+    click(cx, mounted.window, "chat-queue-menu-2");
     assert_eq!(
         mounted.take_events(),
         vec![reorder("run-q-3", Some("run-q-1"))]
@@ -593,9 +716,9 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
         ["run-q-2", "run-q-3", "run-q-1"]
     );
 
-    // Move down on the middle message (`run-q-3` now) goes past the last one, to the end.
+    // Move up on the middle message (`run-q-3` now) goes past the last one, to the end: the top.
     click(cx, mounted.window, "chat-queue-more-1-q-3");
-    click(cx, mounted.window, "chat-queue-menu-2");
+    click(cx, mounted.window, "chat-queue-menu-1");
     assert_eq!(mounted.take_events(), vec![reorder("run-q-3", None)]);
     assert_eq!(
         tray_order(cx, &mounted.chat),
@@ -607,12 +730,12 @@ fn move_down_and_move_up_reorder_and_stop_at_the_ends(cx: &mut TestAppContext) {
 fn the_ends_of_the_queue_cannot_move_past_the_ends(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
 
-    // The first message: `Move up` is off.
+    // The first message sits by the composer: `Move down` is off.
     click(cx, mounted.window, "chat-queue-more-0-q-1");
-    click(cx, mounted.window, "chat-queue-menu-1");
+    click(cx, mounted.window, "chat-queue-menu-2");
     assert!(
         mounted.take_events().is_empty(),
-        "the first message cannot move up"
+        "the first message cannot move down"
     );
     assert_eq!(
         tray_order(cx, &mounted.chat),
@@ -621,18 +744,18 @@ fn the_ends_of_the_queue_cannot_move_past_the_ends(cx: &mut TestAppContext) {
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find_by_label("Move up").is_some(),
+            window.try_find_by_label("Move down").is_some(),
             "a disabled row stays in the menu"
         );
     })
     .expect("mounted window");
     // A press outside the menu closes it; this one opens the last message's menu.
-    // The last message: `Move down` is off.
+    // The last message is the top row: `Move up` is off.
     click(cx, mounted.window, "chat-queue-more-2-q-3");
-    click(cx, mounted.window, "chat-queue-menu-2");
+    click(cx, mounted.window, "chat-queue-menu-1");
     assert!(
         mounted.take_events().is_empty(),
-        "the last message cannot move down"
+        "the last message cannot move up"
     );
     assert_eq!(
         tray_order(cx, &mounted.chat),
@@ -641,13 +764,64 @@ fn the_ends_of_the_queue_cannot_move_past_the_ends(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_pile_emptied_under_the_pointer_starts_closed_when_messages_queue_again(
+    cx: &mut TestAppContext,
+) {
+    let mounted = mount_with_queue(cx, &["only one"]);
+    // Hover the pile and Steer its only message; the server drops it from the queue.
+    click(cx, mounted.window, "chat-queue-steer-0-q-1");
+    assert!(pile_open(cx, &mounted.chat), "the pointer is on the pile");
+    let set_queue = |cx: &mut TestAppContext, messages: &[&str], revision: u64| {
+        cx.update(|cx| {
+            mounted.app.update(cx, |app, cx| {
+                let mut thread = working_thread_with_queue(messages);
+                thread.revision += revision;
+                app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+            })
+        });
+        settle_timeline(cx, mounted.window);
+    };
+    set_queue(cx, &[], 1);
+    assert!(tray_order(cx, &mounted.chat).is_empty());
+    leave_pile(cx, mounted.window);
+
+    // Two new messages queue: the pile starts closed, not open from the old hover.
+    set_queue(cx, &["next one", "and another"], 2);
+    assert!(!pile_open(cx, &mounted.chat), "the new pile starts closed");
+    assert_eq!(
+        shown_rows(cx, mounted.window),
+        [row_label(1, 2, "next one")]
+    );
+}
+
+#[gpui_kit::test]
 fn dragging_a_row_to_another_reorders_the_queue(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
 
-    // Drop the first row on the middle of the third: the gap above the third row.
+    // Drop the first in line on the middle of the third, the top row: its upper half is the gap
+    // above it, the end of the queue.
+    open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-2-q-3", cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(mounted.take_events(), vec![reorder("run-q-1", None)]);
+    assert_eq!(
+        tray_order(cx, &mounted.chat),
+        ["run-q-2", "run-q-3", "run-q-1"]
+    );
+
+    // And back: the last in line dropped on the middle of the first goes into the gap above it,
+    // second in line. The pile is still open: the pointer is where the row was dropped.
+    assert!(
+        pile_open(cx, &mounted.chat),
+        "the pile stays open after a drop"
+    );
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.drag_to("chat-queue-row-2-q-1", "chat-queue-row-0-q-2", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, mounted.window);
@@ -659,27 +833,12 @@ fn dragging_a_row_to_another_reorders_the_queue(cx: &mut TestAppContext) {
         tray_order(cx, &mounted.chat),
         ["run-q-2", "run-q-1", "run-q-3"]
     );
-
-    // And back up: the last row dropped on the first goes to the top.
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.drag_to("chat-queue-row-2-q-3", "chat-queue-row-0-q-2", cx);
-    })
-    .expect("mounted window");
-    settle_timeline(cx, mounted.window);
-    assert_eq!(
-        mounted.take_events(),
-        vec![reorder("run-q-3", Some("run-q-2"))]
-    );
-    assert_eq!(
-        tray_order(cx, &mounted.chat),
-        ["run-q-3", "run-q-2", "run-q-1"]
-    );
 }
 
 #[gpui_kit::test]
 fn dropping_a_row_back_where_it_was_sends_nothing(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
+    open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-0-q-1", cx);
@@ -694,7 +853,7 @@ fn dropping_a_row_back_where_it_was_sends_nothing(cx: &mut TestAppContext) {
 fn a_reorder_the_server_refuses_puts_the_servers_order_back(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
     click(cx, mounted.window, "chat-queue-more-0-q-1");
-    click(cx, mounted.window, "chat-queue-menu-2");
+    click(cx, mounted.window, "chat-queue-menu-1");
     assert_eq!(tray_order(cx, &mounted.chat), ["run-q-2", "run-q-1"]);
     mounted
         .chat
@@ -706,7 +865,7 @@ fn a_reorder_the_server_refuses_puts_the_servers_order_back(cx: &mut TestAppCont
 fn the_servers_new_order_replaces_the_optimistic_one(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &["first in line", "second in line"]);
     click(cx, mounted.window, "chat-queue-more-0-q-1");
-    click(cx, mounted.window, "chat-queue-menu-2");
+    click(cx, mounted.window, "chat-queue-menu-1");
     assert_eq!(tray_order(cx, &mounted.chat), ["run-q-2", "run-q-1"]);
     // The server's queue now has them the other way round, as it was asked.
     cx.update(|cx| {
@@ -733,99 +892,326 @@ fn the_servers_new_order_replaces_the_optimistic_one(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_long_queue_caps_the_tray_height_and_scrolls(cx: &mut TestAppContext) {
-    let texts: Vec<String> = (1..=8).map(|n| format!("message number {n}")).collect();
-    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let mounted = mount_with_queue(cx, &refs);
+fn one_queued_message_shows_alone_with_no_deck_behind_it(cx: &mut TestAppContext) {
+    let mounted = mount_with_queue(cx, &["only one"]);
+    assert!(all_labelled(cx, mounted.window, "Queued card behind").is_empty());
+    assert_eq!(
+        shown_rows(cx, mounted.window),
+        [row_label(1, 1, "only one")]
+    );
+    let (tray, composer) = tray_and_composer(cx, mounted.window);
+    assert!(
+        (f32::from(composer.top() - tray.top()) - LINE - ROW_HEIGHT).abs() <= 0.6,
+        "one whole row shows above the composer"
+    );
+}
 
-    let (tray_height, first_top) = cx
-        .update_window(mounted.window, |_, window, cx| {
-            window.render_frame(cx);
-            let tray = window.find_by_label("Queued messages").bounds();
-            let first = window
-                .find_by_label(&row_label(1, texts.len(), &texts[0]))
-                .bounds();
-            (f32::from(tray.size.height), f32::from(first.top()))
-        })
-        .expect("mounted window");
-    let all_rows = ROW_HEIGHT * texts.len() as f32;
-    assert!(
-        tray_height < all_rows,
-        "{} rows would be {all_rows}px tall, the tray is {tray_height}px",
-        texts.len()
-    );
-    // About four and a half rows, plus the padding and the tucked part.
-    assert!(
-        tray_height <= ROW_HEIGHT * 5.0 + 8.0 + TUCK + 2.0,
-        "the tray is {tray_height}px tall"
-    );
-    assert!(
-        mounted
-            .chat
-            .read_with(cx, |chat, _| chat.queue_tray_max_scroll_for_test())
-            > 0.0
-    );
-
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.scroll(
-            "chat-queue-rows",
-            ScrollDelta::Pixels(point(px(0.0), px(-ROW_HEIGHT * 2.0))),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .expect("mounted window");
-    settle_timeline(cx, mounted.window);
-    assert!(
-        mounted
-            .chat
-            .read_with(cx, |chat, _| chat.queue_tray_scrolled_for_test())
-            > 0.0,
-        "the rows scroll"
-    );
-    let scrolled_top = cx
-        .update_window(mounted.window, |_, window, cx| {
-            window.render_frame(cx);
-            f32::from(
-                window
-                    .find_by_label(&row_label(1, texts.len(), &texts[0]))
-                    .bounds()
-                    .top(),
-            )
-        })
-        .expect("mounted window");
-    assert!(
-        scrolled_top < first_top,
-        "the first row moved up out of the tray ({first_top} -> {scrolled_top})"
-    );
-    // The last row can be reached.
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.scroll(
-            "chat-queue-rows",
-            ScrollDelta::Pixels(point(px(0.0), px(-ROW_HEIGHT * 20.0))),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .expect("mounted window");
-    settle_timeline(cx, mounted.window);
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.render_frame(cx);
-        let tray = window.find_by_label("Queued messages").bounds();
-        let last = window
-            .find_by_label(&row_label(
-                texts.len(),
-                texts.len(),
-                &texts[texts.len() - 1],
-            ))
-            .bounds();
+#[gpui_kit::test]
+fn a_longer_queue_shows_the_first_in_line_with_one_or_two_cards_peeking_behind(
+    cx: &mut TestAppContext,
+) {
+    let texts = ["first in line", "second", "third", "fourth", "fifth"];
+    for (count, cards) in [(2, 1), (3, 2), (5, 2)] {
+        let mounted = mount_with_queue(cx, &texts[..count]);
         assert!(
-            last.bottom() <= tray.bottom() + px(0.6),
-            "the last row scrolled into the tray"
+            !pile_open(cx, &mounted.chat),
+            "{count}: the pile starts closed"
+        );
+        // Only the first in line shows, like the question deck.
+        assert_eq!(
+            shown_rows(cx, mounted.window),
+            [row_label(1, count, "first in line")],
+            "{count} queued"
+        );
+        let (tray, composer) = tray_and_composer(cx, mounted.window);
+        let peeks = all_labelled(cx, mounted.window, "Queued card behind");
+        assert_eq!(peeks.len(), cards, "{count} queued: {cards} cards peek out");
+        // Back to front: each card peeks 6px above the one in front, 8px narrower on each side,
+        // and runs down behind the tray and the composer.
+        for (index, card) in peeks.iter().enumerate() {
+            let depth = cards - index;
+            let peek = f32::from(tray.top() - card.top());
+            assert!(
+                (peek - PEEK * depth as f32).abs() <= 0.6,
+                "{count} queued: card {depth} back peeks {peek}px above the tray"
+            );
+            let inset = TRAY_INSET + PEEK_INSET_STEP * depth as f32;
+            assert!(
+                (f32::from(card.left() - composer.left()) - inset).abs() <= 0.6
+                    && (f32::from(composer.right() - card.right()) - inset).abs() <= 0.6,
+                "{count} queued: card {depth} back sits {inset}px inside the composer"
+            );
+            assert!(
+                card.bottom() > composer.top(),
+                "the card runs behind the composer"
+            );
+        }
+        // The pile sits behind the composer: its tray still tucks under the composer's top edge.
+        let tucked = f32::from(tray.bottom() - composer.top());
+        assert!((tucked - TUCK).abs() <= 0.6, "the tray tucks {tucked}px");
+    }
+}
+
+#[gpui_kit::test]
+fn hovering_the_pile_opens_it_over_the_thread_without_moving_the_composer(cx: &mut TestAppContext) {
+    let texts = [
+        "first in line",
+        "second in line",
+        "third in line",
+        "fourth in line",
+    ];
+    let mounted = mount_with_queue(cx, &texts);
+    let (closed_tray, closed_composer) = tray_and_composer(cx, mounted.window);
+    let first = row_label(1, texts.len(), texts[0]);
+    let closed_first = all_labelled(cx, mounted.window, &first);
+
+    open_pile(cx, mounted.window);
+    assert!(pile_open(cx, &mounted.chat));
+    let (tray, composer) = tray_and_composer(cx, mounted.window);
+    assert_eq!(composer, closed_composer, "the composer does not move");
+    assert_eq!(
+        tray.bottom(),
+        closed_tray.bottom(),
+        "the tray keeps its foot"
+    );
+    let grown = f32::from(closed_tray.top() - tray.top());
+    assert!(
+        (grown - 3.0 * (ROW_HEIGHT + LINE)).abs() <= 0.6,
+        "the tray grows upward by the three hidden rows, not {grown}px"
+    );
+    let labels: Vec<String> = texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| row_label(index + 1, texts.len(), text))
+        .collect();
+    assert_eq!(
+        shown_rows(cx, mounted.window),
+        labels.iter().rev().cloned().collect::<Vec<_>>(),
+        "every row shows, the first in line at the bottom"
+    );
+    // Nothing jumps: the first in line is the same row in the same place, right above the
+    // composer, before and after the pile opens.
+    assert_eq!(
+        all_labelled(cx, mounted.window, &first),
+        closed_first,
+        "the first in line stays where it was"
+    );
+    let (_, rows, _) = tray_layout(cx, mounted.window, &texts);
+    assert!(
+        (f32::from(composer.top() - rows[0].bottom())).abs() <= 0.6,
+        "the first in line ends at the composer's top edge"
+    );
+    assert!(
+        all_labelled(cx, mounted.window, "Queued card behind").is_empty(),
+        "open, no cards peek out"
+    );
+
+    // The pointer leaves: the pile folds back, and the composer still has not moved.
+    leave_pile(cx, mounted.window);
+    assert!(!pile_open(cx, &mounted.chat));
+    assert_eq!(shown_rows(cx, mounted.window), labels[..1]);
+    assert_eq!(all_labelled(cx, mounted.window, &first), closed_first);
+    let (tray, composer) = tray_and_composer(cx, mounted.window);
+    assert_eq!(composer, closed_composer);
+    assert_eq!(tray, closed_tray);
+
+    // The composer covers the tray's tucked foot: the pointer on the composer leaves it closed.
+    cx.update_window(mounted.window, |_, window, cx| {
+        use gpui_kit::test::TestEventExt as _;
+        window.pointer_move(
+            point(composer.center().x, composer.top() + px(8.0)),
+            None,
+            cx,
         );
     })
     .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert!(
+        !pile_open(cx, &mounted.chat),
+        "the pointer on the composer does not open the pile"
+    );
+}
+
+#[gpui_kit::test]
+fn an_open_menu_and_an_edit_keep_the_pile_open(cx: &mut TestAppContext) {
+    let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
+    click(cx, mounted.window, "chat-queue-more-1-q-2");
+    leave_pile(cx, mounted.window);
+    assert!(
+        pile_open(cx, &mounted.chat),
+        "the ⋯ menu keeps the pile open"
+    );
+    assert_eq!(shown_rows(cx, mounted.window).len(), 3);
+
+    // `Edit`: the pointer is on the menu, away from the tray; the edit keeps the pile open.
+    click(cx, mounted.window, "chat-queue-menu-0");
+    leave_pile(cx, mounted.window);
+    assert!(
+        pile_open(cx, &mounted.chat),
+        "an edit in progress keeps the pile open"
+    );
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("chat-queue-cancel-edit-1-q-2").is_some());
+    })
+    .expect("mounted window");
+
+    click(cx, mounted.window, "chat-queue-cancel-edit-1-q-2");
+    leave_pile(cx, mounted.window);
+    assert!(
+        !pile_open(cx, &mounted.chat),
+        "with nothing holding it, the pile closes"
+    );
+    assert_eq!(shown_rows(cx, mounted.window).len(), 1);
+}
+
+#[gpui_kit::test]
+fn an_open_pile_shows_up_to_eight_whole_rows_then_scrolls(cx: &mut TestAppContext) {
+    for count in [OPEN_ROWS, OPEN_ROWS + 3] {
+        let texts: Vec<String> = (1..=count).map(|n| format!("message number {n}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mounted = mount_with_queue(cx, &refs);
+        open_pile(cx, mounted.window);
+        let (tray, composer) = tray_and_composer(cx, mounted.window);
+        // The visible rows area runs from inside the tray's top border to the composer's top.
+        let visible = f32::from(composer.top() - tray.top()) - LINE;
+        let eight = OPEN_ROWS as f32 * (ROW_HEIGHT + LINE) - LINE;
+        assert!(
+            (visible - eight).abs() <= 0.6,
+            "{count} rows: the open pile shows {visible}px of rows, expected {eight}px"
+        );
+        let max_scroll = mounted
+            .chat
+            .read_with(cx, |chat, _| chat.queue_tray_max_scroll_for_test());
+        let hidden = (count - OPEN_ROWS) as f32 * (ROW_HEIGHT + LINE);
+        assert!(
+            (max_scroll - hidden).abs() <= 0.6,
+            "{count} rows: it scrolls {max_scroll}px, expected {hidden}px"
+        );
+
+        // Whole rows only: every row is all in view or all out of it, never half against the
+        // composer, at the top and after scrolling to the end.
+        let whole_rows = |cx: &mut TestAppContext| {
+            let (_, rows, _) = tray_layout(cx, mounted.window, &refs);
+            let (top, bottom) = (tray.top() + px(LINE), composer.top());
+            let mut shown = 0;
+            for (index, row) in rows.iter().enumerate() {
+                let inside = row.top() >= top - px(0.6) && row.bottom() <= bottom + px(0.6);
+                let outside = row.bottom() <= top + px(0.6) || row.top() >= bottom - px(0.6);
+                assert!(
+                    inside || outside,
+                    "{count} rows: row {index} at {:?}..{:?} is cut by {top:?}..{bottom:?}",
+                    row.top(),
+                    row.bottom()
+                );
+                shown += usize::from(inside);
+            }
+            (shown, rows)
+        };
+        let (shown, rows) = whole_rows(cx);
+        assert_eq!(shown, OPEN_ROWS, "{count} rows: eight whole rows show");
+        // The first in line stays anchored at the composer; the later rows scroll above it.
+        assert!(
+            (f32::from(composer.top() - rows[0].bottom())).abs() <= 0.6,
+            "{count} rows: the first in line ends at the composer's top edge"
+        );
+        assert!(
+            (f32::from(rows[OPEN_ROWS - 1].top() - tray.top()) - LINE).abs() <= 0.6,
+            "{count} rows: the eighth in line is the whole top row"
+        );
+        if count > OPEN_ROWS {
+            cx.update_window(mounted.window, |_, window, cx| {
+                window.scroll(
+                    "chat-queue-rows",
+                    ScrollDelta::Pixels(point(px(0.0), px(ROW_HEIGHT * 20.0))),
+                    cx,
+                );
+            })
+            .expect("mounted window");
+            settle_timeline(cx, mounted.window);
+            let (shown, rows) = whole_rows(cx);
+            assert_eq!(shown, OPEN_ROWS, "scrolled up, eight whole rows show");
+            assert!(
+                (f32::from(rows[count - 1].top() - tray.top()) - LINE).abs() <= 0.6,
+                "the last in line scrolls into the top row"
+            );
+            assert!(
+                (f32::from(composer.top() - rows[count - OPEN_ROWS].bottom())).abs() <= 0.6,
+                "a whole row sits against the composer"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_dragged_row_marks_its_landing_with_an_accent_line_and_hover_keeps_the_dividers(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestEventExt as _;
+    let texts = ["first in line", "second in line", "third in line"];
+    let mounted = mount_with_queue(cx, &texts);
+    open_pile(cx, mounted.window);
+
+    // A hovered row keeps the hairlines above and below it.
+    let (_, rows, _) = tray_layout(cx, mounted.window, &texts);
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.pointer_move(rows[1].center(), None, cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    let dividers = tray_dividers(cx, mounted.window);
+    assert_eq!(dividers.len(), 2);
+    assert!(
+        dividers
+            .iter()
+            .all(|(label, _)| label == "Queued row divider"),
+        "the hairlines beside a hovered row stay: {dividers:?}"
+    );
+
+    // Press the last in line (the top row) and drag it over the lower half of the first in line,
+    // right above the composer.
+    let (_, rows, _) = tray_layout(cx, mounted.window, &texts);
+    let from = rows[2].center();
+    let to = point(rows[0].center().x, rows[0].bottom() - px(8.0));
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.pointer_move(from, None, cx);
+        window.pointer_down(from, gpui_kit::MouseButton::Left, cx);
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            window.pointer_move(
+                point(from.x, from.y + (to.y - from.y) * t),
+                Some(gpui_kit::MouseButton::Left),
+                cx,
+            );
+        }
+    })
+    .expect("mounted window");
+    cx.run_until_parked();
+    assert!(pile_open(cx, &mounted.chat), "a drag keeps the pile open");
+    let (_, rows, _) = tray_layout(cx, mounted.window, &texts);
+    let lines = all_labelled(cx, mounted.window, "Queued drop line");
+    assert_eq!(lines.len(), 1, "one accent line shows where the row lands");
+    assert!(
+        (f32::from(lines[0].bottom() - rows[0].bottom())).abs() <= 0.6,
+        "the line runs along the lower edge of the first in line: {:?} vs {:?}",
+        lines[0],
+        rows[0]
+    );
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.pointer_up(to, gpui_kit::MouseButton::Left, cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted.take_events(),
+        vec![reorder("run-q-3", Some("run-q-1"))],
+        "the drop uses the same reorder command as Move down"
+    );
+    assert_eq!(
+        tray_order(cx, &mounted.chat),
+        ["run-q-3", "run-q-1", "run-q-2"]
+    );
+    assert!(all_labelled(cx, mounted.window, "Queued drop line").is_empty());
 }
 
 #[gpui_kit::test]
@@ -949,16 +1335,17 @@ async fn a_drag_and_the_menu_send_queued_run_reorder_to_the_server_in_that_order
     });
     settle_timeline(cx, window);
 
-    // Drag the first message down onto the third: before `run-q-3`.
+    // Drag the first message onto the middle of the third (the top row): to the end.
+    open_pile(cx, window);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.drag_to("chat-queue-row-0-q-1", "chat-queue-row-2-q-3", cx);
     })
     .expect("mounted window");
     settle_timeline(cx, window);
-    // Then `Move up` on the last message (now `run-q-3`, below `run-q-1`): before `run-q-1`.
-    click(cx, window, "chat-queue-more-2-q-3");
-    click(cx, window, "chat-queue-menu-1");
+    // Then `Move down` on the last message (now `run-q-1`, the top row): before `run-q-3`.
+    click(cx, window, "chat-queue-more-2-q-1");
+    click(cx, window, "chat-queue-menu-2");
 
     let mut commands = Vec::new();
     while commands.len() < 2 {
@@ -984,15 +1371,11 @@ async fn a_drag_and_the_menu_send_queued_run_reorder_to_the_server_in_that_order
     assert_eq!(
         wire,
         vec![
+            ("queued-run.reorder".to_owned(), "run-q-1".to_owned(), None),
             (
                 "queued-run.reorder".to_owned(),
                 "run-q-1".to_owned(),
                 Some("run-q-3".to_owned())
-            ),
-            (
-                "queued-run.reorder".to_owned(),
-                "run-q-3".to_owned(),
-                Some("run-q-1".to_owned())
             ),
         ],
         "the server gets the moves in the order they were made, each naming the run it goes before"
@@ -1005,6 +1388,7 @@ async fn a_drag_and_the_menu_send_queued_run_reorder_to_the_server_in_that_order
 fn a_row_drag_in_the_tray_is_not_a_transcript_selection(cx: &mut TestAppContext) {
     use gpui_kit::test::TestEventExt as _;
     let mounted = mount_with_queue(cx, &["first in line", "second in line", "third in line"]);
+    open_pile(cx, mounted.window);
     let (from, to) = cx
         .update_window(mounted.window, |_, window, cx| {
             window.render_frame(cx);
@@ -1038,7 +1422,7 @@ fn a_row_drag_in_the_tray_is_not_a_transcript_selection(cx: &mut TestAppContext)
     settle_timeline(cx, mounted.window);
     assert_eq!(
         mounted.take_events(),
-        vec![reorder("run-q-1", Some("run-q-3"))],
+        vec![reorder("run-q-1", None)],
         "the row drag still reorders"
     );
 }

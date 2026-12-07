@@ -801,7 +801,7 @@ impl Render for ChatView {
         }
 
         self.clear_stale_queue_drag(cx);
-        self.refresh_request_stack();
+        self.refresh_request_stack(cx);
         let draft_key = if let Some(draft) = &self.draft {
             Some(composer_state::new_thread_draft_key(&draft.draft_id))
         } else {

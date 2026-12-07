@@ -174,7 +174,7 @@ impl ConnApp {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let to_send =
-            conn_state::waiting_ids_to_send(watching, thread_idle, &self.annotations, last_sent);
+            crate::chat::waiting_ids_to_send(watching, thread_idle, &self.annotations, last_sent);
         if to_send.is_empty() {
             return;
         }
@@ -209,7 +209,7 @@ impl ConnApp {
             }
             return;
         };
-        let prompt = conn_state::build_annotation_prompt(&self.annotations);
+        let prompt = crate::chat::build_annotation_prompt(&self.annotations);
         let previous = self.annotation_last_sent.insert(thread_id.clone(), ids);
         if retry {
             self.annotation_sends.insert(
@@ -288,6 +288,7 @@ impl ConnApp {
                 let input = conn_contract::AnnotationCreateInput {
                     project_id,
                     annotation,
+                    thread_id: None,
                 };
                 cx.spawn(async move |_, _| {
                     let _ = crate::live::RT
@@ -354,7 +355,7 @@ impl ConnApp {
                     }
                     // A new-thread draft launches with the prompt.
                     _ => {
-                        let prompt = conn_state::build_annotation_prompt(&self.annotations);
+                        let prompt = crate::chat::build_annotation_prompt(&self.annotations);
                         self.send_prompt(prompt, cx);
                     }
                 }

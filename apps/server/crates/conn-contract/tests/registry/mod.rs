@@ -468,6 +468,8 @@ pub(crate) fn round_trip(
             go::<conn_contract::OrchestrationV2RunBackgroundWorkCancelled>(value)
         }
         "OrchestrationV2RunJson" => go::<conn_contract::OrchestrationV2RunJson>(value),
+        "OrchestrationV2RunAnnotation" => go::<conn_contract::OrchestrationV2RunAnnotation>(value),
+        "OrchestrationV2RunKind" => go::<conn_contract::OrchestrationV2RunKind>(value),
         "OrchestrationV2RunStatus" => go::<conn_contract::OrchestrationV2RunStatus>(value),
         "OrchestrationV2RuntimePolicyCapabilities" => {
             go::<conn_contract::OrchestrationV2RuntimePolicyCapabilities>(value)
@@ -752,6 +754,15 @@ pub(crate) fn round_trip(
         "rpc::annotations::create::Success" => {
             go::<conn_contract::rpc::annotations::create::Success>(value)
         }
+        "rpc::annotations::enqueue::Error" => {
+            go::<conn_contract::rpc::annotations::enqueue::Error>(value)
+        }
+        "rpc::annotations::enqueue::Payload" => {
+            go::<conn_contract::rpc::annotations::enqueue::Payload>(value)
+        }
+        "rpc::annotations::enqueue::Success" => {
+            go::<conn_contract::rpc::annotations::enqueue::Success>(value)
+        }
         "rpc::annotations::remove::Error" => {
             go::<conn_contract::rpc::annotations::remove::Error>(value)
         }
@@ -769,6 +780,15 @@ pub(crate) fn round_trip(
         }
         "rpc::annotations::subscribe::Payload" => {
             go::<conn_contract::rpc::annotations::subscribe::Payload>(value)
+        }
+        "rpc::annotations::update::Error" => {
+            go::<conn_contract::rpc::annotations::update::Error>(value)
+        }
+        "rpc::annotations::update::Payload" => {
+            go::<conn_contract::rpc::annotations::update::Payload>(value)
+        }
+        "rpc::annotations::update::Success" => {
+            go::<conn_contract::rpc::annotations::update::Success>(value)
         }
         "rpc::assets::create_url::Error" => {
             go::<conn_contract::rpc::assets::create_url::Error>(value)

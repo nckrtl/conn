@@ -131,6 +131,28 @@ impl ChildApprovalCard {
     }
 }
 
+#[cfg(test)]
+impl ChildApprovalCard {
+    /// A live command approval of child `thread_id` with the default answers.
+    pub(crate) fn for_test(thread_id: &str, request_id: &str) -> Self {
+        Self {
+            thread_id: thread_id.to_owned(),
+            request_id: request_id.to_owned(),
+            entry_id: None,
+            title: format!("Child {thread_id}"),
+            detail: "cargo build".to_owned(),
+            hint: None,
+            app_name: None,
+            reason: None,
+            full_access_note: None,
+            answerable: true,
+            responding: false,
+            error: None,
+            choices: default_choices(),
+        }
+    }
+}
+
 /// `DEFAULT_APPROVAL_OPTIONS`.
 fn default_choices() -> Vec<ApprovalChoice> {
     [
@@ -182,8 +204,8 @@ impl ChatView {
             return;
         }
         self.child_approvals = cards;
-        self.refresh_request_stack();
-        cx.notify();
+        // The guard notes the new ones, and `apply_typing_guard` lays the stack out again.
+        self.guard_pending_requests(cx);
     }
 
     /// An answer to an approval of the open thread failed: its buttons work again, with the

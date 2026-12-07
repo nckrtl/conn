@@ -851,17 +851,29 @@ impl Render for Composer {
                 },
             ))
             .capture_action(cx.listener(|composer, _: &Undo, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 composer.begin_history_replay(window, cx);
             }))
             .capture_action(cx.listener(|composer, _: &Redo, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 composer.begin_history_replay(window, cx);
             }))
             .capture_action(cx.listener(|composer, _: &Paste, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 if composer.try_paste_attachments(window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|composer, _: &Escape, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 if let Some(session_id) = composer.dictation.session_id().map(str::to_owned) {
                     composer.cancel_dictation(session_id, cx);
                     cx.stop_propagation();
@@ -879,6 +891,9 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|composer, _: &MoveUp, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 if composer.stash.menu_open {
                     composer.stash.move_highlight(-1);
                     cx.notify();
@@ -891,6 +906,9 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|composer, _: &MoveDown, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 if composer.stash.menu_open {
                     composer.stash.move_highlight(1);
                     cx.notify();
@@ -903,6 +921,9 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|composer, _: &Enter, window, cx| {
+                if composer.focus_below_card(window, cx) {
+                    return;
+                }
                 if composer.stash.menu_open {
                     composer.restore_highlighted_stash_entry(window, cx);
                     cx.stop_propagation();
@@ -925,6 +946,10 @@ impl Render for Composer {
             ))
             .capture_key_down(cx.listener(
                 |composer, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // The goal tray's edit field keeps its keys.
+                    if composer.focus_below_card(window, cx) {
+                        return;
+                    }
                     // The picker's settings column takes its keys first (`Tab` in, arrows, `Escape`).
                     if composer.model_picker_open && composer.handle_settings_key(event, window, cx)
                     {
@@ -984,7 +1009,32 @@ impl Render for Composer {
                 },
                 |el, surface| el.child(surface),
             )
-            .child(card);
+            .child(match self.below_card.clone().filter(|_| !self.is_draft) {
+                // The tray comes first so the card paints over its tucked top; the reversed
+                // column still shows it below the card.
+                Some(tray) => div()
+                    .flex()
+                    .flex_col_reverse()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("chat-composer-below-card")
+                            .w_full()
+                            // Files dropped on the tray are not the composer's attachments.
+                            .on_drop(cx.listener(|_, _: &ExternalPaths, _, cx| {
+                                cx.stop_propagation();
+                            }))
+                            .on_drop(cx.listener(
+                                |_, _: &crate::panels::file_path::FileMentionDrag, _, cx| {
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(tray),
+                    )
+                    .child(card)
+                    .into_any_element(),
+                None => card.into_any_element(),
+            });
         if !self.is_draft {
             root = if self.persist_context_strip {
                 root.child(self.render_context_strip(&tokens, cx))

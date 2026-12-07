@@ -348,10 +348,18 @@ pub(crate) struct ChatView {
     /// Banner keys the user dismissed this session.
     dismissed_provider_banners: HashSet<String>,
     provider_refreshing: bool,
-    /// The open thread's `/goal` strip above the composer (`set_goal`).
+    /// The open thread's `/goal` tray under the composer card (`set_goal`).
     goal: goal_banner::GoalState,
-    /// The goal strip's Clear, Pause/Resume and dismiss buttons: Tab stops.
-    goal_focus: [gpui_kit::FocusHandle; 3],
+    /// The goal tray's buttons (`goal_banner::FOCUS_*`): Tab stops.
+    goal_focus: [gpui_kit::FocusHandle; goal_banner::FOCUS_COUNT],
+    /// The goal's objective while it is edited in place.
+    goal_edit: Option<goal_banner::GoalEdit>,
+    /// Whether the goal tray's last render asked its glyph to turn.
+    #[cfg(test)]
+    goal_glyph_turning: std::cell::Cell<bool>,
+    /// The goal tray's turning-glyph slots on the window's turning host (`set_goal_turning`).
+    /// The chat begins them each render; a Checking glyph adds its slot as it paints.
+    goal_turning: Option<crate::turning::TurningSlots>,
     thread_id: Option<String>,
     thread_title: Option<String>,
     synchronized: bool,
@@ -571,6 +579,21 @@ impl ChatView {
         });
 
         let composer = cx.new(|cx| Composer::new(tokens.clone(), connection.clone(), window, cx));
+        // The goal tray tucks under the composer card.
+        let goal_tray = cx.new({
+            let chat = cx.weak_entity();
+            |_| goal_banner::GoalTray::new(chat)
+        });
+        let tray_focused: composer::BelowCardFocused = {
+            let chat = cx.weak_entity();
+            Rc::new(move |window, cx| {
+                chat.upgrade()
+                    .is_some_and(|chat| chat.read(cx).goal_tray_focused(window, cx))
+            })
+        };
+        composer.update(cx, |composer, _| {
+            composer.set_below_card(Some(goal_tray.into()), Some(tray_focused))
+        });
         let input_sub = cx.subscribe(
             &composer,
             |this, _, event: &ComposerEvent, cx| match event {
@@ -674,11 +697,11 @@ impl ChatView {
             dismissed_provider_banners: HashSet::new(),
             provider_refreshing: false,
             goal: goal_banner::GoalState::default(),
-            goal_focus: [
-                cx.focus_handle().tab_index(0).tab_stop(true),
-                cx.focus_handle().tab_index(0).tab_stop(true),
-                cx.focus_handle().tab_index(0).tab_stop(true),
-            ],
+            goal_focus: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
+            goal_edit: None,
+            #[cfg(test)]
+            goal_glyph_turning: std::cell::Cell::new(false),
+            goal_turning: None,
             thread_id: None,
             thread_title: None,
             synchronized: true,

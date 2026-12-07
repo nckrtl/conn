@@ -79,6 +79,7 @@ impl ChatView {
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
+            self.queue.forget_pointer();
             self.working_started_at_ms = None;
             self.reset_card_state();
         } else if self.has_thread

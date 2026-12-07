@@ -1079,7 +1079,7 @@ impl Annotations {
     /// `create` with a thread: the annotation is created, then queued in `thread_id` in the
     /// same call. On an idle thread its run starts at once. The record returned names the
     /// thread. A thread that refuses it fails the call; the annotation stays, unqueued, and
-    /// `annotations.enqueue` can queue it again.
+    /// `annotations.enqueue` can queue it again. A pin queued before is not queued again.
     pub async fn create_in_thread(
         &self,
         project_id: &str,
@@ -1087,7 +1087,13 @@ impl Annotations {
         thread_id: String,
     ) -> Result<Value, AnnotationError> {
         let id = capture.id.clone();
-        self.create(project_id, capture).await?;
+        let created = self.create(project_id, capture).await?;
+        // A retry of a create that already queued its pin (the record names a thread) only
+        // updates the capture: queuing it again would send it twice while its run is active or
+        // its steer in flight. `annotations.enqueue` is the way to queue it again.
+        if created["queuedThreadId"].is_string() {
+            return Ok(created);
+        }
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
         self.enqueue_locked(project_id, thread_id, vec![id.clone()])

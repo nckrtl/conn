@@ -123,6 +123,23 @@ impl Fixture {
         handler(CallContext::default(), input).await
     }
 
+    /// The call as a session that holds only `scopes`.
+    async fn call_as(&self, scopes: &[&str], method: &str, input: Value) -> Result<Value, Failure> {
+        let Some(Handler::Unary(handler)) = self.table.get(method) else {
+            panic!("{method} is not registered");
+        };
+        let ctx = CallContext {
+            principal: Some(Arc::new(crate::auth::Principal {
+                session_id: "session".into(),
+                subject: "test".into(),
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                expires_at_ms: u64::MAX,
+            })),
+            ..CallContext::default()
+        };
+        handler(ctx, input).await
+    }
+
     async fn record(&self, id: &str) -> Value {
         self.annotations.list(&self.project).await.unwrap()["annotations"]
             .as_array()
@@ -244,6 +261,97 @@ async fn create_with_a_thread_queues_the_pin_and_starts_an_idle_thread() {
             && text.contains("- #2 (id a2): Bigger title")
             && text.contains("Claim by id only"),
         "{text}"
+    );
+    f.close().await;
+}
+
+/// A pin with a thread starts agent work, so it needs `orchestration:operate`, as
+/// `annotations.enqueue` does. A narrower grant is refused before anything is written; it can
+/// still create a pin without a thread.
+#[tokio::test(flavor = "current_thread")]
+async fn create_with_a_thread_needs_orchestration_operate() {
+    let f = Fixture::new("create-scope").await;
+    f.thread("t1").await;
+    let narrow = ["orchestration:read", "preview:operate"];
+    let refused = f
+        .call_as(
+            &narrow,
+            "annotations.create",
+            json!({"projectId": f.project, "threadId": "t1",
+                   "annotation": {"id": "a1", "comment": "Tighten padding"}}),
+        )
+        .await;
+    let error = failure(refused);
+    assert_eq!(error["_tag"], "EnvironmentAuthorizationError");
+    assert_eq!(error["requiredPermission"], "orchestration:operate");
+    assert!(
+        f.projection("t1").await["runs"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "no run starts"
+    );
+    let listed = f.annotations.list(&f.project).await.unwrap();
+    assert!(
+        listed["annotations"].as_array().unwrap().is_empty(),
+        "nothing is created"
+    );
+
+    // Without a thread, the narrow grant creates the pin and queues nothing.
+    let created = f
+        .call_as(
+            &narrow,
+            "annotations.create",
+            json!({"projectId": f.project,
+                   "annotation": {"id": "a1", "comment": "Tighten padding"}}),
+        )
+        .await
+        .unwrap();
+    assert!(created["annotation"]["queuedThreadId"].is_null());
+    assert!(
+        f.projection("t1").await["runs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // With `orchestration:operate`, the same call queues and starts it.
+    f.call_as(
+        &["orchestration:operate", "preview:operate"],
+        "annotations.create",
+        json!({"projectId": f.project, "threadId": "t1",
+               "annotation": {"id": "a2", "comment": "Bigger title"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.run("t1", "run:t1:1").await["kind"], "annotation");
+    f.close().await;
+}
+
+/// A retried create of a pin that already queued only updates it: it is not queued again while
+/// its run is active, nor while it is held as a steer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retried_create_does_not_queue_the_pin_again() {
+    let f = Fixture::new("create-retry").await;
+    f.busy_thread("t1").await;
+    let create = json!({"projectId": f.project, "threadId": "t1",
+                        "annotation": {"id": "a1", "comment": "Tighten padding"}});
+    f.call("annotations.create", create.clone()).await.unwrap();
+    assert_eq!(f.run("t1", "run:t1:2").await["status"], "queued");
+    // ↑: the queued run is cancelled and its annotation steered into the running turn.
+    f.dispatch(
+        json!({"type": "queued-message.promote-to-steer", "commandId": "steer-a1",
+        "threadId": "t1", "queuedRunId": "run:t1:2", "targetRunId": "run:t1:1"}),
+    )
+    .await;
+    let retried = f.call("annotations.create", create).await.unwrap();
+    assert_eq!(retried["annotation"]["queuedThreadId"], "t1");
+    let runs = f.projection("t1").await["runs"].as_array().unwrap().clone();
+    assert!(
+        !runs
+            .iter()
+            .any(|r| r["status"] == "queued" && r["kind"] == "annotation"),
+        "the retry queued the pin again: {runs:?}"
     );
     f.close().await;
 }

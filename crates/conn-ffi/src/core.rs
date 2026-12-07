@@ -1691,6 +1691,9 @@ struct PumpState {
     parked_windows: std::collections::VecDeque<(String, conn_state::TurnWindow)>,
     /// Open threads whose older page is on its way.
     earlier_in_flight: HashSet<String>,
+    /// Rows the current step for earlier turns has fetched, per thread, so a step that finds no
+    /// prompt stops after a bounded amount and waits for the next scroll.
+    earlier_chain: HashMap<String, usize>,
     /// Open threads whose last older page could not be read.
     earlier_failed: HashSet<String>,
     /// A prompt to draw, per open thread, and who waits for it ([`PumpControl::LoadTo`]).
@@ -1751,6 +1754,7 @@ impl PumpState {
             windows: HashMap::new(),
             parked_windows: std::collections::VecDeque::new(),
             earlier_in_flight: HashSet::new(),
+            earlier_chain: HashMap::new(),
             earlier_failed: HashSet::new(),
             seeks: HashMap::new(),
             outbox: HashMap::new(),
@@ -2030,6 +2034,7 @@ impl PumpState {
                 }
                 self.seeks.remove(&thread_id);
                 self.earlier_failed.remove(&thread_id);
+                self.earlier_chain.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
                 self.published.remove(&thread_id);
                 if let Some(engine) = &mut self.engine {
@@ -2078,7 +2083,7 @@ impl PumpState {
                     let seeking = self.seeks.contains_key(&thread_id);
                     self.continue_seek(&thread_id, added > 0);
                     if !seeking && added > 0 {
-                        self.continue_earlier(&thread_id);
+                        self.continue_earlier(&thread_id, added);
                     }
                 }
                 true
@@ -2640,7 +2645,9 @@ impl PumpState {
             .and_then(|index| self.parked_windows.remove(index))
             .map(|(_, window)| window);
         let window = if resume {
-            self.windows.remove(&thread_id).or(parked)
+            // The window parked at close. A window left in `windows` for a closed thread would be
+            // a stray one, never the reader's.
+            parked.or_else(|| self.windows.remove(&thread_id))
         } else {
             None
         };
@@ -2674,7 +2681,15 @@ impl PumpState {
         else {
             return;
         };
-        let window = self.windows.entry(thread_id.to_owned()).or_default();
+        // A closed thread's window is parked: a late request leaves it alone.
+        let Some(window) = self
+            .windows
+            .get_mut(thread_id)
+            .filter(|_| self.open_threads.contains(thread_id))
+        else {
+            return;
+        };
+        self.earlier_chain.insert(thread_id.to_owned(), 0);
         match window.earlier(&state.entries, state.has_more_history) {
             conn_state::Earlier::Revealed => self.coalescer.force_thread(thread_id),
             conn_state::Earlier::Fetch => {
@@ -2706,7 +2721,10 @@ impl PumpState {
     /// A page came in for a step of `thread_id`. When it held no prompt (one long turn fills a
     /// page), the step's turns are still due: fetch the next page rather than wait for another
     /// scroll that would see nothing new.
-    fn continue_earlier(&mut self, thread_id: &str) {
+    fn continue_earlier(&mut self, thread_id: &str, added: usize) {
+        // Rows a step may chain through before it waits for the next scroll: a thread with no
+        // prompts would otherwise load its whole history at once.
+        const STEP_ROWS: usize = 300;
         let Some(state) = self
             .engine
             .as_ref()
@@ -2714,9 +2732,19 @@ impl PumpState {
         else {
             return;
         };
-        let window = self.windows.entry(thread_id.to_owned()).or_default();
+        // A page that lands after the thread closed (a child opened over it) only fills the
+        // engine; the parked window takes it when the reader comes back.
+        let Some(window) = self
+            .windows
+            .get_mut(thread_id)
+            .filter(|_| self.open_threads.contains(thread_id))
+        else {
+            return;
+        };
         window.settle(&state.entries, state.synchronized);
-        if window.wants_older() && state.has_more_history {
+        let chained = self.earlier_chain.entry(thread_id.to_owned()).or_default();
+        *chained += added;
+        if window.wants_older() && state.has_more_history && *chained < STEP_ROWS {
             self.fetch_earlier(thread_id);
         }
     }
@@ -2731,12 +2759,12 @@ impl PumpState {
             .engine
             .as_ref()
             .and_then(|engine| engine.thread(thread_id))
-            .map(|state| {
-                self.windows.entry(thread_id.to_owned()).or_default().seek(
+            .and_then(|state| {
+                Some(self.windows.get_mut(thread_id)?.seek(
                     &state.entries,
                     entry_id,
                     state.has_more_history,
-                )
+                ))
             });
         let done = match step {
             Some(conn_state::Seek::Shown) => {

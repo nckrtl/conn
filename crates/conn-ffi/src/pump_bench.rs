@@ -1409,3 +1409,68 @@ fn scrolling_up_passes_a_turn_longer_than_a_page() {
         next.entries.len()
     );
 }
+
+/// A page asked for before a child thread opened over this one lands while it is covered: it
+/// fills the engine but leaves the parked window alone, so Back returns to the reader's turns
+/// (the asked-for step included), not to the newest five.
+#[test]
+fn a_page_landing_while_a_child_is_open_keeps_the_parents_window() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
+    let read = earlier(&rt, &mut state, &mut ctrl);
+    assert_eq!(drawn_turns(&read), (50..60).collect::<Vec<_>>());
+
+    // The next step's page is on its way when a child thread opens over this one.
+    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
+    assert!(state.earlier_in_flight.contains(LONG));
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    let _ = state.handle_control(PumpControl::OpenThread(OTHER.into()));
+    let page = rt
+        .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
+        .expect("page in time")
+        .expect("page");
+    assert!(matches!(page, PumpControl::FinishEarlier { .. }));
+    let _ = state.handle_control(page);
+    assert!(
+        !state.windows.contains_key(LONG),
+        "no window comes back for the closed thread"
+    );
+    // A late request for the closed thread leaves it alone too.
+    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
+    assert!(!state.windows.contains_key(LONG));
+
+    // Back.
+    let _ = state.handle_control(PumpControl::CloseThread(OTHER.into()));
+    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
+    let back = published(&mut state);
+    assert_eq!(
+        drawn_turns(&back),
+        (45..60).collect::<Vec<_>>(),
+        "the reader's turns and the step that landed while away"
+    );
+}
+
+/// A thread with no prompts at all: one scroll fetches a bounded number of rows, not its whole
+/// history, and the next scroll goes on.
+#[test]
+fn a_step_without_prompts_stops_after_a_bounded_number_of_rows() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
+    // One turn of 1,200 rows: nothing but its prompt at the very top.
+    state.handle_event(thread(LONG, snapshot_with_long_turn(1, 0, 1200)));
+    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
+    open(&rt, &mut state, &mut ctrl, LONG);
+    let first = published(&mut state).entries.len();
+    let once = earlier(&rt, &mut state, &mut ctrl).entries.len();
+    assert!(once > first, "the scroll fetched rows");
+    assert!(
+        once < 600,
+        "one scroll fetched a bounded number of rows, not all 1,200: {once}"
+    );
+    let twice = earlier(&rt, &mut state, &mut ctrl).entries.len();
+    assert!(twice > once, "the next scroll goes on");
+}

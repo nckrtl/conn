@@ -1158,3 +1158,67 @@ fn the_tray_glyph_stays_placed_while_the_chat_scrolls_or_the_composer_grows() {
     assert!(!layers.borrow().hidden);
     assert_eq!(tray_slots(&mut ctx, window, &layers), moved, "in the tray");
 }
+
+/// A run ending (Checking → Active) takes the tray's turning layer away: the glyph stands still.
+#[test]
+fn a_goal_going_from_checking_to_active_drops_its_turning_layer() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    assert_eq!(tray_slots(&mut ctx, window, &layers).len(), 1);
+    // The run ends: the shell says so, and the chat takes the thread's goal again.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(goal_shell(false), cx);
+            let mut thread = ThreadState::new(GOAL_THREAD);
+            thread.synchronized = true;
+            app.set_thread_for_test(GOAL_THREAD.to_owned(), thread, cx);
+        })
+    });
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let status = ctx.update(|cx| {
+        app.read(cx)
+            .chat_for_test()
+            .read(cx)
+            .goal_banner_for_test()
+            .map(|b| b.status.label())
+    });
+    assert_eq!(status, Some("Active"));
+    assert!(
+        tray_slots(&mut ctx, window, &layers).is_empty(),
+        "an active goal has no turning layer"
+    );
+}
+
+/// A maximized right panel hides the chat: the tray's turning layer goes with it, and comes back
+/// with the chat.
+#[test]
+fn a_maximized_panel_clears_the_tray_glyph() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    let placed = tray_slots(&mut ctx, window, &layers);
+    assert_eq!(placed.len(), 1);
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_right_panel(cx);
+            app.toggle_right_panel_maximized(cx);
+        })
+    });
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        !layers
+            .borrow()
+            .slots
+            .iter()
+            .any(|slot| slot.glyph == placed[0].glyph
+                && slot.color == placed[0].color
+                && slot.bounds.size == placed[0].bounds.size
+                && slot.bounds.origin.y == placed[0].bounds.origin.y),
+        "no tray layer behind the maximized panel: {:?}",
+        layers.borrow().slots
+    );
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel_maximized(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert_eq!(
+        tray_slots(&mut ctx, window, &layers).len(),
+        1,
+        "back with the chat"
+    );
+}

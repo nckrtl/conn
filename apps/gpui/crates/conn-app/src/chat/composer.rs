@@ -242,6 +242,9 @@ pub(crate) struct Composer {
     /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
     /// top.
     below_card: Option<gpui_kit::AnyView>,
+    /// Tracks focus inside the below-card view: while it holds the focus (the goal's edit
+    /// field), the composer's keys, paste and drops leave it alone.
+    below_card_focus: gpui_kit::FocusHandle,
     submitting: bool,
     runtime_mode: String,
     /// The user's default permission mode; the footer chip hides while the thread matches it.
@@ -444,6 +447,7 @@ impl Composer {
             is_draft: false,
             persist_context_strip: false,
             below_card: None,
+            below_card_focus: cx.focus_handle(),
             submitting: false,
             runtime_mode: "full-access".to_owned(),
             default_runtime_mode: "full-access".to_owned(),
@@ -693,6 +697,12 @@ impl Composer {
     /// Sets what tucks under the card's bottom edge (the goal tray).
     pub(crate) fn set_below_card(&mut self, view: Option<gpui_kit::AnyView>) {
         self.below_card = view;
+    }
+
+    /// Whether the focus is inside the below-card view (the goal tray's edit field). The root's
+    /// capture handlers then do nothing: the keys belong to that view.
+    pub(super) fn focus_below_card(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.below_card_focus.contains_focused(window, cx)
     }
 
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {

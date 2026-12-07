@@ -437,15 +437,16 @@ impl ChatView {
             state.select_all(window, cx);
             state
         });
-        let enter = cx.subscribe_in(
-            &input,
-            window,
-            |chat, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } => chat.save_goal_edit(cx),
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
-        );
+        let enter =
+            cx.subscribe_in(
+                &input,
+                window,
+                |chat, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => chat.save_goal_edit(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            );
         input.update(cx, |state, cx| state.focus(window, cx));
         self.goal_edit = Some(GoalEdit {
             thread_id,
@@ -458,10 +459,11 @@ impl ChatView {
 
     /// Enter or ✓: sends `/goal <text>`, which replaces the goal (`conn_provider::goal` →
     /// `Set`) and restarts goal work on the thread.
-    fn save_goal_edit(&mut self, cx: &mut Context<'_, Self>) {
+    fn save_goal_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(edit) = self.goal_edit.take() else {
             return;
         };
+        self.focus_composer_after_goal_edit(window, cx);
         let text = edit.input.read(cx).value();
         if let Some(command) = replace_command(&text, &edit.original) {
             cx.emit(ChatEvent::GoalCommand {
@@ -473,10 +475,17 @@ impl ChatView {
     }
 
     /// Esc or ×: the objective comes back as it was; nothing is sent.
-    fn cancel_goal_edit(&mut self, cx: &mut Context<'_, Self>) {
+    fn cancel_goal_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.goal_edit.take().is_some() {
+            self.focus_composer_after_goal_edit(window, cx);
             cx.notify();
         }
+    }
+
+    /// The edit is over: the keyboard goes back to the prompt.
+    fn focus_composer_after_goal_edit(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus_input(window, cx));
     }
 
     /// The tray under the composer card: one line with the goal's glyph, title, status chip,
@@ -539,8 +548,8 @@ impl ChatView {
                         command: command.to_owned(),
                     }),
                     TrayAction::Edit => chat.start_goal_edit(window, cx),
-                    TrayAction::Save => chat.save_goal_edit(cx),
-                    TrayAction::Cancel => chat.cancel_goal_edit(cx),
+                    TrayAction::Save => chat.save_goal_edit(window, cx),
+                    TrayAction::Cancel => chat.cancel_goal_edit(window, cx),
                     TrayAction::Dismiss => chat.dismiss_goal(cx),
                 }))
                 .conn_tooltip(tip, tokens)
@@ -772,10 +781,10 @@ impl ChatView {
             .line_height(px(UI_LINE_HEIGHT_PX))
             // Esc leaves an edit before the field or anything else sees it.
             .when(editing.is_some(), |tray| {
-                tray.capture_key_down(cx.listener(|chat, event: &KeyDownEvent, _, cx| {
+                tray.capture_key_down(cx.listener(|chat, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        chat.cancel_goal_edit(cx);
+                        chat.cancel_goal_edit(window, cx);
                     }
                 }))
             })

@@ -587,3 +587,187 @@ async fn escape_or_cancel_ends_the_edit_and_sends_nothing(cx: &mut TestAppContex
         Some(OBJECTIVE.to_owned())
     );
 }
+
+/// The composer's draft.
+fn draft(cx: &mut TestAppContext, mounted: &Mounted) -> String {
+    mounted.app.read_with(cx, |app, cx| {
+        app.chat_for_test()
+            .read(cx)
+            .composer_for_test()
+            .read(cx)
+            .draft_text_for_test(cx)
+    })
+}
+
+/// Presses `key` in the window.
+fn press(cx: &mut TestAppContext, mounted: &Mounted, key: &str) {
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(key, cx);
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+}
+
+/// Focuses the composer's prompt, as a click into it would.
+fn focus_composer(cx: &mut TestAppContext, mounted: &Mounted) {
+    cx.update_window(mounted.window, |_, window, cx| {
+        let chat = mounted.app.read(cx).chat_for_test();
+        let composer = chat.read(cx).composer_for_test();
+        composer.update(cx, |composer, cx| composer.focus_input(window, cx));
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+}
+
+/// ↑ in the goal's field stays in the field: the empty composer recalls no prompt. In the
+/// composer itself, ↑ does recall the last prompt, so the thread has history to recall.
+#[gpui_kit::test]
+async fn up_in_the_goal_field_leaves_the_composer_history_alone(cx: &mut TestAppContext) {
+    let (mounted, _dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    focus_composer(cx, &mounted);
+    press(cx, &mounted, "up");
+    let recalled = draft(cx, &mounted);
+    assert!(!recalled.is_empty(), "the composer recalls a prompt on ↑");
+    press(cx, &mounted, "down");
+    assert_eq!(draft(cx, &mounted), "", "and ↓ returns to the empty prompt");
+
+    click(cx, &mounted, "chat-goal-banner-edit");
+    press(cx, &mounted, "up");
+    assert_eq!(
+        draft(cx, &mounted),
+        "",
+        "↑ in the goal field recalls nothing"
+    );
+    assert!(
+        mounted.shows(cx, "Save goal"),
+        "the goal field is still open"
+    );
+    press(cx, &mounted, "down");
+    assert_eq!(draft(cx, &mounted), "");
+}
+
+/// Enter in the goal's field saves the goal and nothing else: the composer's draft stays and
+/// is not sent. The keyboard then goes back to the composer.
+#[gpui_kit::test]
+async fn enter_in_the_goal_field_saves_the_goal_and_never_sends_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let (mounted, dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    cx.update_window(mounted.window, |_, window, cx| {
+        let chat = mounted.app.read(cx).chat_for_test();
+        let composer = chat.read(cx).composer_for_test();
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test("a draft that stays", window, cx);
+        });
+    })
+    .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+
+    click(cx, &mounted, "chat-goal-banner-edit");
+    type_and_press(cx, &mounted, "Ship the tray", "enter");
+    let command = next_dispatch(cx, &dispatched);
+    assert_eq!(command["text"], "/goal Ship the tray");
+    assert_no_dispatch(cx, &dispatched);
+    assert_eq!(draft(cx, &mounted), "a draft that stays");
+
+    // Focus is back in the composer: typing lands in its draft (at the caret, which the test's
+    // restore left at the start).
+    cx.update_window(mounted.window, |_, window, cx| window.input("!", cx))
+        .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(draft(cx, &mounted), "!a draft that stays");
+}
+
+/// Esc and × also hand the keyboard back to the composer.
+#[gpui_kit::test]
+async fn cancelling_the_edit_returns_focus_to_the_composer(cx: &mut TestAppContext) {
+    let (mounted, _dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    click(cx, &mounted, "chat-goal-banner-edit");
+    press(cx, &mounted, "escape");
+    cx.update_window(mounted.window, |_, window, cx| window.input("a", cx))
+        .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        draft(cx, &mounted),
+        "a",
+        "Esc: the composer has the keyboard"
+    );
+
+    click(cx, &mounted, "chat-goal-banner-edit");
+    click(cx, &mounted, "chat-goal-banner-cancel");
+    cx.update_window(mounted.window, |_, window, cx| window.input("b", cx))
+        .expect("mounted window");
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        draft(cx, &mounted),
+        "ab",
+        "×: the composer has the keyboard"
+    );
+}
+
+/// A tiny PNG on the clipboard.
+fn clipboard_png() -> gpui_kit::ClipboardItem {
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("a PNG");
+    gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        bytes,
+    ))
+}
+
+/// The composer's attachments.
+fn attachments(cx: &mut TestAppContext, mounted: &Mounted) -> usize {
+    mounted.app.read_with(cx, |app, cx| {
+        app.chat_for_test()
+            .read(cx)
+            .composer_for_test()
+            .read(cx)
+            .attachment_states_for_test()
+            .len()
+    })
+}
+
+/// An image pasted in the goal's field is not attached to the composer; pasted in the composer,
+/// it is.
+#[gpui_kit::test]
+async fn paste_in_the_goal_field_attaches_nothing_to_the_composer(cx: &mut TestAppContext) {
+    let (mounted, _dispatched) = mount_with_server(cx, "claudeAgent", claude_goal(1, None));
+    click(cx, &mounted, "chat-goal-banner-edit");
+    cx.update(|cx| cx.write_to_clipboard(clipboard_png()));
+    press(cx, &mounted, "cmd-v");
+    assert_eq!(
+        attachments(cx, &mounted),
+        0,
+        "nothing attached from the goal field"
+    );
+    assert!(mounted.shows(cx, "Save goal"), "still editing");
+
+    press(cx, &mounted, "escape");
+    cx.update(|cx| cx.write_to_clipboard(clipboard_png()));
+    press(cx, &mounted, "cmd-v");
+    assert_eq!(
+        attachments(cx, &mounted),
+        1,
+        "the composer takes a pasted image"
+    );
+}
+
+/// Opening another thread ends an edit: its goal field does not follow.
+#[gpui_kit::test]
+fn opening_another_thread_ends_the_goal_edit(cx: &mut TestAppContext) {
+    let mut mounted = mount(cx);
+    mounted.push(cx, "claudeAgent", claude_goal(1, None));
+    click(cx, &mounted, "chat-goal-banner-edit");
+    assert!(mounted.shows(cx, "Save goal"));
+    mounted.app.update(cx, |app, cx| {
+        app.select_thread("thread-failed".to_owned(), cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert!(!mounted.shows(cx, "Save goal"), "the edit ended");
+}

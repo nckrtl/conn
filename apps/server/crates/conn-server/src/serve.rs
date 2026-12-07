@@ -751,6 +751,28 @@ async fn feature_services(
             start_timer: !inert,
         })
         .await?;
+    let annotations = crate::services::annotations::Annotations::new(
+        laravel_app.clone(),
+        state_dir,
+        Arc::new(crate::services::clock::SystemClock),
+        Arc::new(crate::services::annotations::EngineProjects(engine.clone())),
+    );
+    // An annotation is a queued run in a thread of this server's engine.
+    annotations.set_runs(Arc::new(crate::services::annotations::EngineProjects(
+        engine.clone(),
+    )));
+    if !inert {
+        // A change whose refresh died with the last process still reaches its queued runs.
+        let (annotations, engine) = (annotations.clone(), engine.clone());
+        tokio::spawn(async move {
+            match engine.annotation_run_projects().await {
+                Ok(projects) => annotations.refresh_all_runs(projects).await,
+                Err(error) => {
+                    eprintln!("conn-server: could not read the queued annotation runs: {error}");
+                }
+            }
+        });
+    }
     // Every field by name: a new service fails to compile until it has its line here.
     Ok(crate::feature_ports::ServerFeatures {
         preview: Some(conn_preview::tabs::Preview::new(state_dir.to_owned())),
@@ -761,12 +783,7 @@ async fn feature_services(
             state_dir,
         )),
         scheduled_tasks: Some(scheduled_tasks),
-        annotations: Some(crate::services::annotations::Annotations::new(
-            laravel_app.clone(),
-            state_dir,
-            Arc::new(crate::services::clock::SystemClock),
-            Arc::new(crate::services::annotations::EngineProjects(engine.clone())),
-        )),
+        annotations: Some(annotations),
         devices: Some(crate::methods::devices::start(environment.clone())),
         tool_results: Some(tool_results),
     })

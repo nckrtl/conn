@@ -516,6 +516,13 @@ pub enum EngineError<E> {
     Internal(String),
 }
 
+/// A run [`Engine::enqueue_annotations`] queued, and the annotation it was queued for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedAnnotation {
+    pub run_id: String,
+    pub annotation_id: String,
+}
+
 pub trait Engine: Send + Sync {
     /// The project's provider policy, before selecting an instance by driver.
     fn provider_instance_enabled(&self, _project_id: &str, _instance_id: &str) -> bool {
@@ -750,6 +757,35 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Err(
             "Pull request watches are not supported.".into(),
         )))
+    }
+
+    /// `annotations.enqueue`: queues one annotation run per record of `annotations` (the
+    /// project's `AnnotationRecord`s, in order) on `thread_id`. Returns each run it queued with
+    /// its annotation id; a done or already queued annotation gets none. `Rejected` holds the
+    /// reason the thread refused them (it does not exist here).
+    fn enqueue_annotations(
+        &self,
+        _thread_id: String,
+        _project_id: String,
+        _annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<Vec<QueuedAnnotation>, EngineError<String>>> {
+        unsupported("annotation runs")
+    }
+
+    /// Brings every queued annotation run of `project_id` up to date with `annotations`, the
+    /// project's `AnnotationRecord`s now: a removed one leaves its run, and a run left empty is
+    /// cancelled.
+    fn refresh_annotation_runs(
+        &self,
+        _project_id: String,
+        _annotations: Vec<Value>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// The projects with a queued annotation run, for a refresh at start.
+    fn annotation_run_projects(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
     /// Records a secret card without exposing an internal command through client dispatch.

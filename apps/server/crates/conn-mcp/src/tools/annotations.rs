@@ -81,13 +81,24 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     Ok(list)
 }
 
-/// `annotations_claim`: the oldest waiting one, or one by id, with its screenshot's path.
+/// `annotations_claim`: the oldest waiting one that no other thread queued, or one by id, with
+/// its screenshot's path.
 pub(super) async fn claim(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?;
     acting_caller(cx).await?;
     let project = caller_project(cx).await?;
+    let caller = cx
+        .require_thread("Annotations")
+        .map_err(plain)?
+        .thread_id
+        .clone();
     let store = store(cx)?;
-    let Some(mut claimed) = store.claim(&project, id).await.map_err(tagged)? else {
+    // Without an id, only annotations no other thread queued.
+    let Some(mut claimed) = store
+        .claim_as(&project, id, &caller)
+        .await
+        .map_err(tagged)?
+    else {
         return Ok(json!({ "annotation": null }));
     };
     let claimed_id = claimed["id"].as_str().unwrap_or_default().to_owned();

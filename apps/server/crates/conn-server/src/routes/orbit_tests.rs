@@ -291,6 +291,60 @@ async fn work_lists_unpushed_commits_and_uncommitted_changes() {
     assert_eq!(work["uncommitted"]["paths"], json!(["c.txt"]));
 }
 
+/// A repository whose one commit is pushed to a bare remote: clean.
+fn clean_repo(dir: &std::path::Path) {
+    let remote = dir.join("remote.git");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(dir, &["init", "-q", "--bare", "remote.git"]);
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_past_the_limit_is_never_clean() {
+    let dir = TempDir::new();
+    for name in ["a", "b", "c"] {
+        clean_repo(&dir.0.join(name));
+    }
+    let all = || {
+        ["a", "b", "c"]
+            .map(|name| {
+                let repo = dir.0.join(name).join("repo");
+                (repo.to_string_lossy().into_owned(), super::Checkout::default())
+            })
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    let body = super::read_work(all(), 3).await;
+    assert_eq!(body["state"], "clean", "{body}");
+    assert_eq!(body["truncated"], false);
+
+    // Two of three read: the third is unread, so the answer is unknown, not clean.
+    let body = super::read_work(all(), 2).await;
+    assert_eq!(body["state"], "unknown", "{body}");
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["checkouts"].as_array().unwrap().len(), 2);
+    assert!(
+        body["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["work"]["state"] == "clean")
+    );
+
+    // A dirty listed checkout still makes the answer dirty.
+    std::fs::write(dir.0.join("a").join("repo").join("new.txt"), "n\n").unwrap();
+    let body = super::read_work(all(), 2).await;
+    assert_eq!(body["state"], "dirty", "{body}");
+    assert_eq!(body["truncated"], true);
+}
+
 /// Reads server-sent events from `stream` until `done` holds for the events so far.
 async fn read_events(
     stream: &mut tokio::net::TcpStream,

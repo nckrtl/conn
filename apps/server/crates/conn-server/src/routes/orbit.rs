@@ -142,7 +142,8 @@ struct Checkout {
     thread_ids: Vec<String>,
 }
 
-/// The checkouts the shell names, by path: project roots first, then thread worktrees.
+/// The checkouts the shell names, sorted by path: project roots and the worktrees of every
+/// thread, archived ones included.
 fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
     let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
     let projects = shell["projects"].as_array().into_iter().flatten();
@@ -181,11 +182,16 @@ async fn work(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(shell) => shell,
         Err(error) => return failed("orbit_work_failed", &format!("{error:?}")),
     };
-    let all = checkouts(&shell);
-    let truncated = all.len() > MAX_CHECKOUTS;
-    let (mut dirty, mut unknown) = (false, false);
+    Json(read_work(checkouts(&shell), MAX_CHECKOUTS).await).into_response()
+}
+
+/// The `/work` answer for the first `limit` checkouts. When some were left out and none of the
+/// listed ones is dirty, the top state is `unknown`: an unread checkout may hold work.
+async fn read_work(all: BTreeMap<String, Checkout>, limit: usize) -> Value {
+    let truncated = all.len() > limit;
+    let (mut dirty, mut unknown) = (false, truncated);
     let mut rows = Vec::new();
-    for (path, checkout) in all.into_iter().take(MAX_CHECKOUTS) {
+    for (path, checkout) in all.into_iter().take(limit) {
         let (work, reason) = match conn_vcs::work::unpushed_work(std::path::Path::new(&path)).await
         {
             Ok(Some(work)) => {
@@ -214,13 +220,12 @@ async fn work(State(state): State<AppState>, headers: HeaderMap) -> Response {
     } else {
         "clean"
     };
-    Json(json!({
+    json!({
         "readAt": conn_support::time::now_iso(),
         "state": state,
         "checkouts": rows,
         "truncated": truncated,
-    }))
-    .into_response()
+    })
 }
 
 /// A body fed by a channel of text frames.

@@ -106,7 +106,8 @@ folder that is not a git repository. `404` as above.
 ## 3. Unpushed work: `GET /api/orbit/work`
 
 Served by the Instance's own Conn Server. It reads every checkout the server knows: each
-project's root and each live thread's worktree, at most 32.
+project's root and the worktree of each thread, archived threads included. It reads at most
+32, in path order; `truncated` is `true` when it left some out.
 
 ```json
 {
@@ -144,7 +145,8 @@ project's root and each live thread's worktree, at most 32.
   branches; `commits` lists HEAD's newest 20.
 - `uncommitted` counts changed and untracked paths (at most 100 listed).
 - A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
-  stashes. The top `state` is `dirty` when any checkout is, `unknown` when none is but one
-  could not be read, else `clean`.
+  stashes. The top `state` is `dirty` when any listed checkout is, `unknown` when none is but
+  one could not be read or `truncated` is `true`, else `clean`. `clean` therefore means every
+  checkout was read and none holds work.
 - `work` is `null` with `reason` `not_a_repository` or `git_failed` when a checkout cannot be
   read.

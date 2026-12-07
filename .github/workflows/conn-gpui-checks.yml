@@ -135,11 +135,17 @@ jobs:
 
       - name: Provision pinned CEF runtime
         run: |
-          # Persist Cargo's target dir across runs on the self-hosted runner, capped at 30 GiB.
+          # Persist Cargo's target dir across runs on the self-hosted runner. Start it over when it
+          # is over 20 GiB or the volume has under 30 GiB free: a cold GPUI build needs about 25 GB.
           target_root="$RUNNER_WORKSPACE/conn-gpui-target"
-          if [ -d "$target_root" ] && [ "$(du -sk "$target_root" | cut -f 1)" -gt $((30 * 1024 * 1024)) ]; then
-            echo "Target folder over 30 GiB; starting it over."
+          mkdir -p "$target_root"
+          target_kib="$(du -sk "$target_root" | cut -f 1)"
+          free_kib="$(df -Pk "$RUNNER_WORKSPACE" | awk 'NR == 2 { print $4 }')"
+          echo "conn-gpui-target: $((target_kib / 1024 / 1024)) GiB; free on volume: $((free_kib / 1024 / 1024)) GiB."
+          if [ "$target_kib" -gt $((20 * 1024 * 1024)) ] || [ "$free_kib" -lt $((30 * 1024 * 1024)) ]; then
+            echo "Target folder over 20 GiB or under 30 GiB free; starting it over."
             rm -rf "$target_root"
+            echo "Free after cleanup: $(( $(df -Pk "$RUNNER_WORKSPACE" | awk 'NR == 2 { print $4 }') / 1024 / 1024 )) GiB."
           fi
           export CARGO_TARGET_DIR="$target_root"
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"

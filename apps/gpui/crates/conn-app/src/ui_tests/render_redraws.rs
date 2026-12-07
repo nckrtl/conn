@@ -462,7 +462,20 @@ fn mount_with_layers(
     Entity<ConnApp>,
     Recorded,
 ) {
-    let (mut ctx, window, app) = mount_thread_in("dark-ocean", shell, ThreadState::new("idle"));
+    mount_thread_with_layers(shell, ThreadState::new("idle"))
+}
+
+/// [`mount_with_layers`] with `thread` open.
+fn mount_thread_with_layers(
+    shell: ShellState,
+    thread: ThreadState,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    Recorded,
+) {
+    let (mut ctx, window, app) = mount_thread_in("dark-ocean", shell, thread);
     let recorded = Recorded::default();
     ctx.update(|cx| {
         let host = app.read(cx).turning_for_test();
@@ -573,6 +586,65 @@ fn an_overlay_hides_the_layers_and_gpui_paints_the_badges() {
         assert_eq!(covered(&mut ctx, &layers), (false, false), "{name} closed");
         assert!(layers.borrow().running, "{name}: they turn again");
     }
+}
+
+/// The turn list (two prompts or more) is an overlay at the chat's left edge. It cannot reach
+/// the sidebar, so the sidebar's badges keep turning under Core Animation: no GPUI frames and no
+/// hidden layers.
+#[test]
+fn the_turn_list_leaves_the_sidebar_badges_turning() {
+    use conn_state::{ItemStatus, TimelineEntry};
+    // Two turns: prompt, reply, prompt, reply.
+    let mut thread = ThreadState::new("idle");
+    thread.synchronized = true;
+    for turn in 1..=2 {
+        thread.entries.push(TimelineEntry::User {
+            id: format!("u-{turn}"),
+            text: format!("Prompt number {turn}"),
+            created_by_agent: false,
+            sender: None,
+            created_at: Some(format!("2026-11-22T15:0{turn}:00.000Z")),
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some(format!("run-{turn}")),
+        });
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-{turn}"),
+            markdown: format!("Reply number {turn}"),
+            streaming: false,
+            created_at: Some(format!("2026-11-22T15:0{turn}:30.000Z")),
+            run_id: Some(format!("run-{turn}")),
+            status: ItemStatus::Completed,
+        });
+    }
+    let (mut ctx, window, app, layers) =
+        mount_thread_with_layers(super::sidebar::agent_sidebar_shell(), thread);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    // The turn list registers as an overlay (the only one), and reaches no badge.
+    let overlays = ctx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.read(cx).last_overlays_for_test()
+    });
+    assert_eq!(overlays.len(), 1, "the turn list is drawn: {overlays:?}");
+    let slots = layers.borrow().slots.clone();
+    assert!(
+        slots
+            .iter()
+            .all(|slot| !overlays[0].intersects(&slot.bounds)),
+        "the turn list at the chat's edge reaches no sidebar badge: {overlays:?}"
+    );
+    assert_eq!(layers.borrow().slots.len(), 2);
+    assert!(!layers.borrow().hidden, "the layers show");
+    assert!(layers.borrow().running, "and turn");
+    assert!(!gpui_painted(&mut ctx, &app), "GPUI paints no badge");
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    assert!(
+        drawn.frames <= 1,
+        "the turning badges draw no frames: {drawn}"
+    );
+    assert!(!layers.borrow().hidden && layers.borrow().running);
 }
 
 /// The goal objective's tooltip on a turning goal badge covers the badges while it shows.

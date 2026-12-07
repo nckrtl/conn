@@ -3,8 +3,9 @@
 //! A row wears the red bolt only for an environment the user keeps connected: the primary
 //! connection, a linked machine, or an Instance chosen for linking. An environment switched off
 //! or connected only while work needs it ([`ConnApp::linked_demand`]) never does. Lost means the
-//! connection failed, a reconnect is past its first attempt, or it has not connected for
-//! [`GRACE`]: a blip while a laptop wakes is not worth a badge.
+//! connection failed, or it has not connected for [`GRACE`], however many reconnect attempts
+//! that took: a server restart or a laptop waking is not worth a badge (and the bolt would hide
+//! an Approval or a Question meanwhile).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -92,7 +93,6 @@ fn lost(status: Option<&ConnectionStatus>, past_grace: bool) -> bool {
     match status {
         None | Some(ConnectionStatus::Connected) => false,
         Some(ConnectionStatus::Failed(_)) => true,
-        Some(ConnectionStatus::Reconnecting { attempt }) if *attempt >= 2 => true,
         Some(ConnectionStatus::Connecting | ConnectionStatus::Reconnecting { .. }) => past_grace,
     }
 }
@@ -187,20 +187,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_failure_a_second_attempt_or_a_long_wait_counts_as_lost() {
+    fn only_a_failure_or_a_wait_past_the_grace_counts_as_lost() {
         assert!(!lost(None, true), "no connection yet");
         assert!(!lost(Some(&ConnectionStatus::Connected), true));
-        assert!(lost(
-            Some(&ConnectionStatus::Failed("refused".into())),
-            false
-        ));
+        assert!(
+            lost(Some(&ConnectionStatus::Failed("refused".into())), false),
+            "a failure needs no grace"
+        );
         let attempt = |attempt| ConnectionStatus::Reconnecting { attempt };
-        assert!(!lost(Some(&attempt(1)), false), "a first retry is a blip");
-        assert!(lost(Some(&attempt(2)), false));
-        for status in [ConnectionStatus::Connecting, attempt(1)] {
+        for status in [
+            ConnectionStatus::Connecting,
+            attempt(1),
+            attempt(2),
+            attempt(9),
+        ] {
             assert!(!lost(Some(&status), false), "inside the grace: {status:?}");
             assert!(lost(Some(&status), true), "past the grace: {status:?}");
         }
+    }
+
+    /// A server restart sends retries in quick succession: none of them is a bolt before the
+    /// grace has passed.
+    #[test]
+    fn quick_retries_stay_inside_the_grace() {
+        let mut watch = ConnectionWatch::default();
+        let key = None;
+        let mut spell = None;
+        for attempt in 1..=3 {
+            let status = ConnectionStatus::Reconnecting { attempt };
+            spell = spell.or(watch.note(key.clone(), &status));
+            assert!(!watch.lost(&key, Some(&status)), "attempt {attempt}");
+        }
+        let spell = spell.expect("the first retry starts the spell");
+        assert!(watch.expire(&key, spell));
+        assert!(watch.lost(&key, Some(&ConnectionStatus::Reconnecting { attempt: 3 })));
     }
 
     #[test]

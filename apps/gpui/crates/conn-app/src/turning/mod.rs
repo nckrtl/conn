@@ -14,9 +14,10 @@
 //! - One [`TurningHost`] per window draws every region's slots. It is mounted after every
 //!   region and before the root's overlays.
 //! - The app calls [`TurningHost::set_covered`] with whether a root overlay (menu, modal,
-//!   palette) is open. Deferred overlays and tooltips say so themselves
-//!   (`conn_ui::overlay`), a drag ghost through `App::has_active_drag`, and a cached region
-//!   hands the host its `Covers` ([`TurningHost::watch`]).
+//!   palette) is open. Deferred overlays and tooltips say where they reach themselves
+//!   (`conn_ui::overlay`), and cover the glyphs only there; a drag ghost covers through
+//!   `App::has_active_drag`, and a cached region hands the host its `Covers`
+//!   ([`TurningHost::watch`]).
 //!
 //! # Who draws a glyph
 //!
@@ -243,6 +244,9 @@ pub(crate) struct TurningHost {
     /// Whether GPUI painted the glyphs in the last frame, for tests.
     #[cfg(test)]
     gpui_painted: Rc<Cell<bool>>,
+    /// Where the unscoped overlays of the last frame drawn reach, for tests.
+    #[cfg(test)]
+    last_overlays: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     _activation: Subscription,
     _visibility: Subscription,
 }
@@ -258,6 +262,8 @@ impl TurningHost {
             motion: Rc::default(),
             #[cfg(test)]
             gpui_painted: Rc::default(),
+            #[cfg(test)]
+            last_overlays: Rc::default(),
             _activation: cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     gpui_kit::base::apply_system_reduce_motion(cx);
@@ -308,6 +314,12 @@ impl TurningHost {
         self.attach_tried.set(true);
     }
 
+    /// Where the unscoped overlays of the last frame drawn reach.
+    #[cfg(test)]
+    pub(crate) fn last_overlays_for_test(&self) -> Vec<Bounds<Pixels>> {
+        self.last_overlays.borrow().clone()
+    }
+
     /// Whether GPUI painted the glyphs in the last frame drawn.
     #[cfg(test)]
     pub(crate) fn gpui_painted_for_test(&self) -> bool {
@@ -334,6 +346,8 @@ impl Render for TurningHost {
         let motion = Rc::clone(&self.motion);
         #[cfg(test)]
         let gpui_painted = Rc::clone(&self.gpui_painted);
+        #[cfg(test)]
+        let last_overlays = Rc::clone(&self.last_overlays);
         let this = cx.weak_entity();
         canvas(
             |_, _, _| {},
@@ -342,11 +356,17 @@ impl Render for TurningHost {
                     .iter()
                     .flat_map(|region| region.0.borrow().clone())
                     .collect();
+                // An overlay covers the glyphs only where it reaches one of them: the turn list
+                // in the chat leaves the sidebar's badges turning.
                 let overlays = conn_ui::overlay::take_frame(window.window_handle().window_id());
+                #[cfg(test)]
+                last_overlays.replace(overlays.clone());
                 let covered = covered.get()
-                    || overlays > 0
-                    || watched.iter().any(Covers::any)
-                    || cx.has_active_drag();
+                    || cx.has_active_drag()
+                    || slots.iter().any(|slot| {
+                        overlays.iter().any(|reach| reach.intersects(&slot.bounds))
+                            || watched.iter().any(|covers| covers.reaches(&slot.bounds))
+                    });
                 let run = !slots.is_empty() && may_turn(window, cx);
                 let mut layers = layers.borrow_mut();
                 if layers.is_none() && !attach_tried.replace(true) {

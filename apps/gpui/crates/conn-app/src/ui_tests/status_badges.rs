@@ -87,9 +87,9 @@ fn report(cx: &mut TestAppContext, app: &Entity<ConnApp>, status: ConnectionStat
 
 const MINI: &str = "Mini diagnostics";
 
-/// A machine the user keeps linked that loses its connection: its rows wear the red bolt once a
-/// reconnect is past its first attempt, the connection failed, or it stayed down for the grace;
-/// the other machines' rows keep their own status.
+/// A machine the user keeps linked that loses its connection: its rows wear the red bolt once the
+/// connection failed, or it stayed down for the grace however many retries that took; the other
+/// machines' rows keep their own status.
 #[gpui_kit::test]
 fn a_lost_linked_machine_marks_its_rows_disconnected_after_the_grace(cx: &mut TestAppContext) {
     let (window, app) = mount_with_mini(cx, true);
@@ -97,9 +97,17 @@ fn a_lost_linked_machine_marks_its_rows_disconnected_after_the_grace(cx: &mut Te
     render(cx, window);
     assert!(labelled(cx, window, &format!("Working: {MINI}")));
 
-    // A blip: inside the grace nothing changes.
-    report(cx, &app, ConnectionStatus::Reconnecting { attempt: 1 });
-    cx.executor().advance_clock(Duration::from_secs(4));
+    // A server restart: retries in quick succession, and inside the grace nothing changes.
+    for attempt in 1..=3 {
+        report(cx, &app, ConnectionStatus::Reconnecting { attempt });
+        cx.executor().advance_clock(Duration::from_millis(300));
+        render(cx, window);
+        assert!(
+            labelled(cx, window, &format!("Working: {MINI}")),
+            "no bolt at attempt {attempt}"
+        );
+    }
+    cx.executor().advance_clock(Duration::from_millis(3_100));
     render(cx, window);
     assert!(
         labelled(cx, window, &format!("Working: {MINI}")),
@@ -123,11 +131,10 @@ fn a_lost_linked_machine_marks_its_rows_disconnected_after_the_grace(cx: &mut Te
     render(cx, window);
     assert!(labelled(cx, window, &format!("Working: {MINI}")), "back");
 
-    // A second attempt or a failure needs no grace.
+    // A second attempt alone is no bolt; a failure needs no grace.
     report(cx, &app, ConnectionStatus::Reconnecting { attempt: 2 });
     render(cx, window);
-    assert!(labelled(cx, window, &format!("Disconnected: {MINI}")));
-    report(cx, &app, ConnectionStatus::Connected);
+    assert!(labelled(cx, window, &format!("Working: {MINI}")));
     report(cx, &app, ConnectionStatus::Failed("refused".to_owned()));
     render(cx, window);
     assert!(labelled(cx, window, &format!("Disconnected: {MINI}")));

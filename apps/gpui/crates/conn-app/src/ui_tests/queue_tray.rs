@@ -174,7 +174,9 @@ fn tray_and_composer(
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         (
-            window.find_by_label("Queued messages").bounds(),
+            window
+                .find_by_label("Queued messages and annotations")
+                .bounds(),
             window.find_by_label("Message input card").bounds(),
         )
     })
@@ -226,7 +228,7 @@ fn the_tray_tucks_behind_the_composer_with_one_row_per_queued_message_in_send_or
     open_pile(cx, mounted.window);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        let tray = window.find_by_label("Queued messages").bounds();
+        let tray = window.find_by_label("Queued messages and annotations").bounds();
         let composer = window.find_by_label("Message input card").bounds();
 
         // Narrower than the composer: inset on both sides, a card peeking out from behind it.
@@ -327,7 +329,9 @@ fn tray_layout(
 ) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let tray = window.find_by_label("Queued messages").bounds();
+        let tray = window
+            .find_by_label("Queued messages and annotations")
+            .bounds();
         let composer = window.find_by_label("Message input card").bounds();
         let rows = texts
             .iter()
@@ -463,7 +467,9 @@ fn a_long_message_truncates_inside_the_narrower_row(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &[long, "short one"]);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        let tray = window.find_by_label("Queued messages").bounds();
+        let tray = window
+            .find_by_label("Queued messages and annotations")
+            .bounds();
         let composer = window.find_by_label("Message input card").bounds();
         let folded = long.split_whitespace().collect::<Vec<_>>().join(" ");
         let row = window
@@ -490,7 +496,11 @@ fn an_empty_queue_has_no_tray(cx: &mut TestAppContext) {
     let mounted = mount_with_queue(cx, &[]);
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find_by_label("Queued messages").is_none());
+        assert!(
+            window
+                .try_find_by_label("Queued messages and annotations")
+                .is_none()
+        );
         assert!(window.try_find_by_label("Message input card").is_some());
     })
     .expect("mounted window");
@@ -1222,7 +1232,9 @@ fn the_tray_leaves_the_last_timeline_row_clear_of_the_composer(cx: &mut TestAppC
     let (tray_top, work_bottom) = cx
         .update_window(queued.window, |_, window, cx| {
             window.render_frame(cx);
-            let tray = window.find_by_label("Queued messages").bounds();
+            let tray = window
+                .find_by_label("Queued messages and annotations")
+                .bounds();
             let work = window
                 .elements()
                 .iter()

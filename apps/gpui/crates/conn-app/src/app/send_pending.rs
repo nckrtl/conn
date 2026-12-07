@@ -249,8 +249,6 @@ impl ConnApp {
             let _ = this.update(cx, |app, cx| {
                 app.sends.finish(pending);
                 app.sync_pending_sends(cx);
-                let sent = matches!(outcome, SendOutcome::Sent);
-                let annotation_prompt = app.settle_annotation_send(&thread_id, &text, sent, cx);
                 let (message, keep_ids) = match outcome {
                     SendOutcome::Sent => return,
                     SendOutcome::Refused(message) => (message, false),
@@ -260,9 +258,9 @@ impl ConnApp {
                 if app.connection_gen != generation {
                     return;
                 }
-                if annotation_prompt || origin == SendOrigin::Generated {
+                if origin == SendOrigin::Generated {
                     // Nobody typed it, so it stays out of the thread's composer draft and its
-                    // retry ids. An annotation prompt's annotations show Send again.
+                    // retry ids.
                     if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
                         app.chat
                             .update(cx, |chat, cx| chat.set_error(Some(message), cx));

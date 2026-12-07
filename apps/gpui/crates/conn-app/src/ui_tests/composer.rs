@@ -1928,7 +1928,7 @@ fn compact_against_a_refusing_server(
     gpui_kit::AnyWindowHandle,
     gpui_kit::Entity<crate::app::ConnApp>,
 ) {
-    use super::annotation_banner::{DispatchReply, Seen, spawn_mock_server};
+    use super::annotation_queue::{DispatchReply, Seen, spawn_mock_server};
 
     cx.executor().allow_parking();
     let (http_base_url, seen) =

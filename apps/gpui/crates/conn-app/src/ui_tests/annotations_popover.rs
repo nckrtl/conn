@@ -1,8 +1,5 @@
-//! The Browser toolbar's single Annotations button and the popover it opens: the Annotate and
-//! Watch switches, the status dot on the numbered circle, and the `Cmd/Ctrl+Shift+A` shortcut.
-
-use std::cell::RefCell;
-use std::rc::Rc;
+//! The Browser toolbar's single Annotations button and the popover it opens: the Annotate
+//! switch, the status dot on the numbered circle, and the `Cmd/Ctrl+Shift+A` shortcut.
 
 use conn_contract::AnnotationStatus;
 use conn_contract::support::JsNumber;
@@ -10,7 +7,7 @@ use conn_state::{AnnotationQueueState, AnnotationRecord, AnnotationRecordSource}
 
 use super::*;
 use crate::panels::annotations::{
-    AnnotationAction, NUMBER_BADGE_PX, annotation_status, is_annotation_toggle_shortcut,
+    NUMBER_BADGE_PX, annotation_status, is_annotation_toggle_shortcut,
 };
 use crate::panels::chrome::STATUS_DOT_OUTER_PX;
 
@@ -77,7 +74,6 @@ type Page = gpui_kit::WeakEntity<crate::panels::BrowserPanelHandle>;
 fn mount_browser(
     cx: &mut TestAppContext,
     records: Vec<AnnotationRecord>,
-    watching: bool,
     project_ready: bool,
 ) -> (AnyWindowHandle, Entity<ConnApp>, Page) {
     let (window, app) = mount_two_thread_app(cx);
@@ -85,7 +81,7 @@ fn mount_browser(
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(records, watching, project_ready, cx);
+            p.set_annotations(records, project_ready, cx);
         });
     });
     render_frames(cx, window);
@@ -138,7 +134,7 @@ fn switch_checked(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str)
 
 #[gpui_kit::test]
 fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         // One button, named for the queue; the old annotate and list buttons are gone.
@@ -172,7 +168,7 @@ fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_annotate_switch_turns_annotation_mode_on_and_off(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     assert_eq!(switch_checked(cx, window, "Annotate"), Some(false));
 
@@ -195,7 +191,7 @@ fn the_annotate_switch_turns_annotation_mode_on_and_off(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn the_shortcut_toggles_annotation_mode_and_the_switch_follows(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     focus_page(cx, window, &page);
 
@@ -236,74 +232,28 @@ fn the_shortcut_toggles_annotation_mode_and_the_switch_follows(cx: &mut TestAppC
     assert!(!state(cx, &page, |a| a.annotating));
 }
 
+/// One switch is left, Annotate, below the list. Watch is gone: a pin queues in its thread
+/// on its own.
 #[gpui_kit::test]
-fn the_watch_switch_still_toggles_watch(cx: &mut TestAppContext) {
-    let (window, app, page) = mount_browser(cx, queue(), false, true);
-    let actions: Rc<RefCell<Vec<&'static str>>> = Rc::default();
-    let sink = actions.clone();
-    cx.update(|cx| {
-        let page = page.upgrade().expect("alive");
-        cx.subscribe(&page, move |_, event: &AnnotationAction, _| {
-            if matches!(event, AnnotationAction::ToggleWatch) {
-                sink.borrow_mut().push("watch");
-            }
-        })
-        .detach();
-    });
-    open_popover(cx, window, &page);
-    assert_eq!(switch_checked(cx, window, "Watch"), Some(false));
-
-    click(cx, window, "annotations-watch-row");
-    assert_eq!(actions.borrow().len(), 1, "the row toggles");
-    assert!(state(cx, &page, |a| a.queue_open), "the popover stays open");
-    // The app answers a toggle with a project sync, which has no project in this test: give the
-    // popover its ready project back.
-    cx.update(|cx| {
-        let panel = app.read(cx).right_panel_for_test().clone();
-        panel.update(cx, |p, cx| p.set_annotations(queue(), false, true, cx));
-    });
-    render_frames(cx, window);
-    click(cx, window, "annotations-watch-switch");
-    assert_eq!(
-        actions.borrow().len(),
-        2,
-        "one click on the switch, one toggle"
-    );
-
-    // Watch on: the switch shows it.
-    cx.update(|cx| {
-        let panel = app.read(cx).right_panel_for_test().clone();
-        panel.update(cx, |p, cx| p.set_annotations(queue(), true, true, cx));
-    });
-    render_frames(cx, window);
-    assert_eq!(switch_checked(cx, window, "Watch"), Some(true));
-}
-
-#[gpui_kit::test]
-fn the_two_switches_sit_together_below_the_list(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+fn the_annotate_switch_sits_alone_below_the_list(cx: &mut TestAppContext) {
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let annotate = window.find("annotations-annotate-row").bounds();
-        let watch = window.find("annotations-watch-row").bounds();
         let last_row = window.find(ann_id("ann-badge", "ask")).bounds();
-        assert_eq!(
-            f32::from(annotate.bottom()),
-            f32::from(watch.top()),
-            "no gap between the two rows"
-        );
-        assert!(annotate.top() < watch.top(), "Annotate comes first");
+        assert!(window.try_find("annotations-watch-row").is_none());
+        assert!(window.try_find("ann-queue-send-waiting").is_none());
         assert!(
             last_row.bottom() < annotate.top(),
-            "the list is above the switches"
+            "the list is above the switch"
         );
     });
 }
 
 #[gpui_kit::test]
 fn done_annotations_show_a_status_dot_not_text(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -341,7 +291,7 @@ fn done_annotations_show_a_status_dot_not_text(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_number_circle_keeps_its_size_for_one_and_two_digits(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), false, true);
+    let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -355,7 +305,7 @@ fn the_number_circle_keeps_its_size_for_one_and_two_digits(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn the_toolbar_button_shows_the_waiting_count_and_stays_one_button(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, Vec::new(), false, true);
+    let (window, _app, page) = mount_browser(cx, Vec::new(), true);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find_all_by_label("Annotations").len(), 1);

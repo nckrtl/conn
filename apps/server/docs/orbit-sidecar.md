@@ -50,13 +50,19 @@ Fields on every thread event:
 
 | `type` | Extra fields | When |
 | --- | --- | --- |
-| `turn_started` | `runId` | The thread's latest run is starting, running or capturing its result. |
+| `turn_started` | `runId` | A run starts: the thread's active run, or its latest run while it starts, runs or captures its result. A queued follow-up does not count until it starts. |
 | `waiting_for_input` | `kind` (`approval` or `input`), `requestId`, `runId` | The run waits on an approval, a question or a secret. |
 | `input_resolved` | `requestId` | That request was answered or dropped. |
 | `turn_finished` | `runId` | The run completed with nothing pending. A run whose completion a Monitor holds back is not finished yet. |
 | `turn_failed` | `runId`, `errorClass`, `errorCode` | The run failed. No error message is sent. |
 | `turn_interrupted` | `runId` | A run that had started was interrupted or cancelled. |
 | `synchronized` | (only `version`, `eventId`, `type`, `occurredAt`) | The initial state is complete. |
+
+Every `turn_started` is followed by exactly one end event (`turn_finished`, `turn_failed` or
+`turn_interrupted`) for the same `runId`, before the next run's `turn_started`. When a
+follow-up was queued, the shell row names the queued run as its latest run, so the row no
+longer shows how the earlier run ended. The server then reads that run's stored state and
+sends its end event, with its `errorClass` and `errorCode` and its own `occurredAt`.
 
 `waiting_for_input`, `turn_finished` and `turn_failed` follow the attention rules
 (`conn_engine::shell_need`), the same moments that raise an iOS push; snooze and "opened"
@@ -105,11 +111,19 @@ folder that is not a git repository. `404` as above.
 
 ## 3. Unpushed work: `GET /api/orbit/work`
 
-Served by the Instance's own Conn Server. It reads every checkout the server knows: each
-project's root and the worktree of every thread that is not deleted, archived threads
-included (archiving keeps the worktree). It does not read deleted threads: a deleted
-thread's worktree that is still on disk can hold work this answer does not show. It reads at
-most 32, in path order; `truncated` is `true` when it left some out.
+Served by the Instance's own Conn Server. It reads every checkout that may hold work, at
+most 64:
+
+- each project's root;
+- every git worktree of each project root (`git worktree list`), including worktrees made
+  outside Conn and folders git still lists after they were removed;
+- the worktree of every live, archived and deleted thread. Worktree cleanup is off by
+  default, so these folders stay on disk after their thread is archived or deleted.
+
+Checkouts are keyed by their real path and listed in path order. `threadIds` lists the
+live, archived and deleted threads that work in a checkout; it is empty for a worktree no
+thread names. A deleted thread is named only when it kept a branch; its detached worktree
+is still listed through `git worktree list`.
 
 ```json
 {
@@ -146,9 +160,11 @@ most 32, in path order; `truncated` is `true` when it left some out.
 - `unpushed.count` covers every local branch; `head` only HEAD. `branches` checks at most 50
   branches; `commits` lists HEAD's newest 20.
 - `uncommitted` counts changed and untracked paths (at most 100 listed).
-- A checkout's `state` is `dirty` when it has unpushed commits, uncommitted changes or
-  stashes. The top `state` is `dirty` when any listed checkout is, `unknown` when none is but
-  one could not be read or `truncated` is `true`, else `clean`. `clean` therefore means every
-  checkout was read and none holds work.
-- `work` is `null` with `reason` `not_a_repository` or `git_failed` when a checkout cannot be
-  read.
+- A checkout's `state` is `dirty` when it has unpushed commits (a detached HEAD's commits
+  count), uncommitted changes or stashes. The top `state` is `dirty` when any checkout is.
+  It is `unknown` when none is but a checkout could not be read, a project's worktrees could
+  not be listed, or more than 64 checkouts exist (`truncated: true`). Otherwise `clean`, which
+  therefore means every checkout was read and none holds work.
+- `work` is `null` with `reason` `missing` (the folder is gone), `not_a_repository` or
+  `git_failed` when a checkout cannot be read. A missing folder does not make the state
+  `unknown`: nothing is left there to lose.

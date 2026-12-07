@@ -132,15 +132,28 @@ impl Server {
     }
 
     async fn create(&self, thread: &str) {
+        self.create_in(thread, Value::Null, Value::Null).await;
+    }
+
+    async fn create_in(&self, thread: &str, branch: Value, worktree: Value) {
         let create = json!({
             "type": "thread.create", "commandId": format!("{thread}:create"), "threadId": thread,
             "projectId": self.project_id(), "title": "Secret title",
             "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
             "runtimeMode": "full-access", "interactionMode": "default",
-            "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
+            "branch": branch, "worktreePath": worktree, "createdBy": "user",
+            "creationSource": "web",
         });
         self.engine
             .dispatch(from_json(create).unwrap())
+            .await
+            .ok()
+            .unwrap();
+    }
+
+    async fn command(&self, command: Value) {
+        self.engine
+            .dispatch(from_json(command).unwrap())
             .await
             .ok()
             .unwrap();
@@ -295,6 +308,132 @@ async fn work_lists_unpushed_commits_and_uncommitted_changes() {
     assert_eq!(work["uncommitted"]["paths"], json!(["c.txt"]));
 }
 
+/// The checkout entry for `path` in a work answer.
+fn checkout<'a>(body: &'a Value, path: &std::path::Path) -> &'a Value {
+    let path = path.to_string_lossy();
+    body["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == path.as_ref())
+        .unwrap_or_else(|| panic!("no checkout {path} in {body}"))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_finds_worktrees_of_archived_and_deleted_threads_and_outside_conn() {
+    let server = serve().await;
+    // A remote that holds `main`, so the project root itself is clean.
+    let origin = server._dir.0.join("origin.git");
+    git(
+        &server._dir.0,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &server.root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&server.root, &["push", "-q", "-u", "origin", "main"]);
+
+    // An archived thread's detached worktree: a commit on no branch, and an uncommitted edit.
+    let archived = server._dir.0.join("wt-archived");
+    git(
+        &server.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            archived.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(archived.join("a.txt"), "detached\n").unwrap();
+    git(&archived, &["commit", "-qam", "detached work"]);
+    std::fs::write(archived.join("draft.txt"), "draft\n").unwrap();
+    server
+        .create_in("ta", Value::Null, json!(archived.to_string_lossy()))
+        .await;
+    server
+        .command(json!({"type": "thread.archive", "commandId": "archive", "threadId": "ta"}))
+        .await;
+
+    // A deleted thread's branch worktree with an uncommitted edit.
+    let deleted = server._dir.0.join("wt-deleted");
+    git(
+        &server.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task",
+            deleted.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(deleted.join("a.txt"), "deleted thread edit\n").unwrap();
+    server
+        .create_in("td", json!("task"), json!(deleted.to_string_lossy()))
+        .await;
+    server
+        .command(json!({"type": "thread.delete", "commandId": "delete", "threadId": "td"}))
+        .await;
+
+    // A worktree made with `git worktree add`, outside Conn.
+    let outside = server._dir.0.join("wt-outside");
+    git(
+        &server.root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "manual",
+            outside.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(outside.join("new.txt"), "new\n").unwrap();
+
+    let (status, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "dirty", "{body}");
+    assert_eq!(
+        checkout(&body, &server.root)["work"]["state"],
+        "clean",
+        "{body}"
+    );
+
+    let row = checkout(&body, &archived);
+    assert_eq!(row["threadIds"], json!(["ta"]), "{body}");
+    assert_eq!(row["work"]["state"], "dirty");
+    assert_eq!(row["work"]["branch"], Value::Null);
+    assert_eq!(row["work"]["unpushed"]["head"], 1);
+    assert_eq!(
+        row["work"]["unpushed"]["commits"][0]["subject"],
+        "detached work"
+    );
+    assert_eq!(row["work"]["uncommitted"]["paths"], json!(["draft.txt"]));
+
+    let row = checkout(&body, &deleted);
+    assert_eq!(row["threadIds"], json!(["td"]), "{body}");
+    assert_eq!(row["work"]["uncommitted"]["paths"], json!(["a.txt"]));
+
+    let row = checkout(&body, &outside);
+    assert_eq!(row["threadIds"], json!([]));
+    assert_eq!(row["projectId"], server.project_id());
+    assert_eq!(row["work"]["uncommitted"]["paths"], json!(["new.txt"]));
+
+    // A worktree folder removed by hand: listed by git, reported missing, not clean.
+    std::fs::remove_dir_all(&outside).unwrap();
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(checkout(&body, &outside)["reason"], "missing");
+}
+
 /// A repository whose one commit is pushed to a bare remote: clean.
 fn clean_repo(dir: &std::path::Path) {
     let remote = dir.join("remote.git");
@@ -324,19 +463,22 @@ async fn work_past_the_limit_is_never_clean() {
                 let repo = dir.0.join(name).join("repo");
                 (
                     repo.to_string_lossy().into_owned(),
-                    super::Checkout::default(),
+                    super::Checkout {
+                        exists: true,
+                        ..super::Checkout::default()
+                    },
                 )
             })
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>()
     };
 
-    let body = super::read_work(all(), 3).await;
+    let body = super::read_work(all(), 3, false).await;
     assert_eq!(body["state"], "clean", "{body}");
     assert_eq!(body["truncated"], false);
 
     // Two of three read: the third is unread, so the answer is unknown, not clean.
-    let body = super::read_work(all(), 2).await;
+    let body = super::read_work(all(), 2, false).await;
     assert_eq!(body["state"], "unknown", "{body}");
     assert_eq!(body["truncated"], true);
     assert_eq!(body["checkouts"].as_array().unwrap().len(), 2);
@@ -350,7 +492,7 @@ async fn work_past_the_limit_is_never_clean() {
 
     // A dirty listed checkout still makes the answer dirty.
     std::fs::write(dir.0.join("a").join("repo").join("new.txt"), "n\n").unwrap();
-    let body = super::read_work(all(), 2).await;
+    let body = super::read_work(all(), 2, false).await;
     assert_eq!(body["state"], "dirty", "{body}");
     assert_eq!(body["truncated"], true);
 }
@@ -410,6 +552,23 @@ async fn work_reads_an_archived_threads_worktree() {
     assert_eq!(row["threadIds"], json!(["archived"]));
     assert_eq!(row["projectId"], server.project_id());
     assert_eq!(row["work"]["uncommitted"]["paths"], json!(["new.txt"]));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_whose_worktrees_could_not_all_be_listed_is_never_clean() {
+    let dir = TempDir::new();
+    clean_repo(&dir.0.join("a"));
+    let repo = dir.0.join("a").join("repo");
+    let all = std::collections::BTreeMap::from([(
+        repo.to_string_lossy().into_owned(),
+        super::Checkout {
+            exists: true,
+            ..super::Checkout::default()
+        },
+    )]);
+    let body = super::read_work(all, 64, true).await;
+    assert_eq!(body["state"], "unknown", "{body}");
+    assert_eq!(body["checkouts"][0]["work"]["state"], "clean");
 }
 
 /// Reads server-sent events from `stream` until `done` holds for the events so far.
@@ -489,4 +648,84 @@ async fn events_give_the_current_state_then_live_turns() {
     assert_eq!(asking["initial"], false);
     assert!(asking["requestId"].is_string());
     assert!(!seen.contains("Secret title"), "no titles on the wire");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_that_ends_with_a_follow_up_queued_still_ends() {
+    let server = serve().await;
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!(
+        "GET /api/orbit/events HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
+        server.token
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut seen = String::new();
+    read_events(&mut stream, &mut seen, |e| {
+        e.iter().any(|e| e["type"] == "synchronized")
+    })
+    .await;
+
+    // r1 asks for an approval; r2 is queued behind it, so `latestRunId` names r2.
+    server.create("t1").await;
+    server.send("t1", 1, "ask").await;
+    let events = read_events(&mut stream, &mut seen, |e| {
+        has(e, "waiting_for_input", "t1")
+    })
+    .await;
+    let asking = events
+        .iter()
+        .find(|e| e["type"] == "waiting_for_input")
+        .unwrap()
+        .clone();
+    let first = asking["runId"].as_str().unwrap().to_owned();
+    server
+        .command(json!({
+            "type": "message.dispatch", "commandId": "t1:send:2", "threadId": "t1",
+            "messageId": "message:t1:2", "text": "fail", "attachments": [],
+            "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": "user", "creationSource": "web",
+        }))
+        .await;
+    server
+        .command(
+            json!({"type": "runtime-request.respond", "commandId": "approve",
+            "threadId": "t1", "requestId": asking["requestId"], "decision": "accept"}),
+        )
+        .await;
+
+    // r1 completes, r2 starts and fails: both runs end, r1 first.
+    let events = read_events(&mut stream, &mut seen, |e| {
+        e.iter()
+            .any(|e| e["type"] == "turn_failed" && e["runId"] != first.as_str())
+    })
+    .await;
+    let order: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e["threadId"] == "t1")
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap_or_default().to_owned(),
+                e["runId"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .filter(|(kind, _)| kind.starts_with("turn_"))
+        .collect();
+    let second = order
+        .iter()
+        .find(|(kind, run)| kind == "turn_failed" && *run != first)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(
+        order,
+        [
+            ("turn_started".to_owned(), first.clone()),
+            ("turn_finished".to_owned(), first),
+            ("turn_started".to_owned(), second.clone()),
+            ("turn_failed".to_owned(), second),
+        ],
+        "{seen}"
+    );
+    let failed = events.iter().find(|e| e["type"] == "turn_failed").unwrap();
+    assert_eq!(failed["errorClass"], "provider_error");
 }

@@ -600,6 +600,19 @@ pub trait Engine: Send + Sync {
         )))
     }
 
+    /// One run's final state for a sidecar whose shell row moved on to a newer run:
+    /// `{runId, status, startedAt, completedAt, errorClass, errorCode}`. `None` when the run
+    /// is unknown.
+    fn run_outcome(
+        &self,
+        _thread_id: &str,
+        _run_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no runs".to_owned()
+        )))
+    }
+
     /// Lines added and removed from before one thread's first turn to its latest completed
     /// turn, read from its checkpoints. `None` for an unknown or deleted thread.
     fn thread_line_diff(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
@@ -687,8 +700,9 @@ pub trait Engine: Send + Sync {
     }
 
     /// The checkouts `GET /api/orbit/work` reads: `{projects, threads}`, with the live
-    /// projects and every live or archived thread (not deleted ones). An engine without its
-    /// own read takes them from the shell snapshot, archived threads included.
+    /// projects and every thread with a worktree path: live, archived and deleted ones (a
+    /// deleted one has `"deleted": true`), since their worktrees outlive them. An engine
+    /// without its own read takes them from the shell snapshot, archived threads included.
     fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             let shell = self

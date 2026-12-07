@@ -52,6 +52,58 @@ impl StoreRead<'_> {
         entities(self.conn, thread_id, kind)
     }
 
+    /// One run's state as a sidecar needs it once the shell row has moved on to a newer run:
+    /// `{runId, status, startedAt, completedAt, errorClass, errorCode}`. The error fields come
+    /// from the run's root failure, as the shell row's `lastErrorClass` does. `None` when the
+    /// run is unknown.
+    pub(crate) fn run_outcome(&self, thread_id: &str, run_id: &str) -> StoreResult<Option<Value>> {
+        let Some(run) = self
+            .conn
+            .prepare_cached(
+                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'runs' AND id = ?2",
+            )
+            .map_err(err)?
+            .query_row(params![thread_id, run_id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(err)?
+            .map(parse)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let failure = if run["status"] == "failed" {
+            self.conn
+                .prepare_cached(
+                    "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
+                     AND json_extract(body, '$.type') = 'error'
+                     AND json_extract(body, '$.status') = 'failed'
+                     AND json_extract(body, '$.runId') = ?2 AND json_extract(body, '$.nodeId') = ?3
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .map_err(err)?
+                .query_row(
+                    params![thread_id, run_id, run["rootNodeId"].as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(err)?
+                .map(parse)
+                .transpose()?
+                .map(|item| item["failure"].clone())
+        } else {
+            None
+        };
+        let failure = failure.unwrap_or(Value::Null);
+        Ok(Some(json!({
+            "runId": run_id,
+            "status": run["status"],
+            "startedAt": run["startedAt"],
+            "completedAt": run["completedAt"],
+            "errorClass": failure["class"],
+            "errorCode": failure["code"],
+        })))
+    }
+
     pub(crate) fn thread_ever_deleted(&self, thread_id: &str) -> StoreResult<bool> {
         self.conn
             .prepare_cached(

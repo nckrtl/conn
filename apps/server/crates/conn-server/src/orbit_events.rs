@@ -22,8 +22,10 @@ pub const EVENTS_VERSION: u32 = 1;
 /// What the tracker last said about one thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Seen {
-    /// The run a `turn_started` was sent for.
+    /// The run the last `turn_started` was sent for.
     started: Option<String>,
+    /// A run with a `turn_started` and no end event yet.
+    open: Option<String>,
     /// The request a `waiting_for_input` is open for.
     waiting: Option<String>,
     /// The ID of the last end event (`turn_finished`, `turn_failed`, `turn_interrupted`).
@@ -50,6 +52,44 @@ fn followed(row: &Value) -> bool {
         && row["deletedAt"].is_null()
 }
 
+/// The run the row shows at work now, with its start time. `latestRunId` names the newest
+/// run, a queued follow-up included, so the active run comes first.
+fn running_run(row: &Value) -> Option<(&str, Option<&str>)> {
+    if let Some(active) = text(row, "activeRunId") {
+        let at = text(row, "activityRunStartedAt").or_else(|| {
+            (text(row, "latestRunId") == Some(active))
+                .then(|| text(row, "latestRunStartedAt"))
+                .flatten()
+        });
+        return Some((active, at));
+    }
+    let latest = text(row, "latestRunId")?;
+    matches!(
+        text(row, "status"),
+        Some("starting" | "running" | "waiting")
+    )
+    .then(|| (latest, text(row, "latestRunStartedAt")))
+}
+
+/// Whether the row itself tells how `run` ended: it is the latest run and is over.
+fn row_ends(row: &Value, run: &str) -> bool {
+    text(row, "latestRunId") == Some(run)
+        && matches!(
+            text(row, "status"),
+            Some("completed" | "failed" | "interrupted" | "cancelled" | "rolled_back")
+        )
+}
+
+/// The end event a run's final status calls for, if it is final.
+fn end_kind(status: &str) -> Option<&'static str> {
+    match status {
+        "completed" => Some("turn_finished"),
+        "failed" => Some("turn_failed"),
+        "interrupted" | "cancelled" | "rolled_back" => Some("turn_interrupted"),
+        _ => None,
+    }
+}
+
 impl Tracker {
     pub fn new() -> Self {
         Self::default()
@@ -69,9 +109,25 @@ impl Tracker {
         self.threads.remove(thread_id);
     }
 
+    /// A started run with no end event that `row` no longer describes: the row moved on to a
+    /// newer run. The caller reads its final state (`Engine::run_outcome`) and passes it to
+    /// [`Tracker::observe`], so the end event is not lost.
+    pub fn stale_run(&self, row: &Value) -> Option<(String, String)> {
+        let thread_id = text(row, "id")?;
+        let open = self.threads.get(thread_id)?.open.as_deref()?;
+        let still_running = running_run(row).is_some_and(|(run, _)| run == open);
+        (!still_running && !row_ends(row, open)).then(|| (thread_id.to_owned(), open.to_owned()))
+    }
+
     /// The events one shell row causes. `initial` marks the state a new connection starts
-    /// from.
-    pub fn observe(&mut self, row: &Value, initial: bool, now: &str) -> Vec<Value> {
+    /// from. `outcome` is the final state of [`Tracker::stale_run`]'s run, when there is one.
+    pub fn observe(
+        &mut self,
+        row: &Value,
+        initial: bool,
+        now: &str,
+        outcome: Option<&Value>,
+    ) -> Vec<Value> {
         let Some(thread_id) = text(row, "id") else {
             return Vec::new();
         };
@@ -99,19 +155,57 @@ impl Tracker {
             event.insert("initial".into(), json!(initial));
             event
         };
+        // Sends one end event once, and closes the run it ends.
+        let end = |seen: &mut Seen,
+                   events: &mut Vec<Value>,
+                   kind: &str,
+                   run: &str,
+                   at: Option<&str>,
+                   error: Option<(Value, Value)>| {
+            let id = format!("{thread_id}:{kind}:{run}");
+            if seen.ended.as_deref() == Some(id.as_str()) {
+                return;
+            }
+            let mut event = base(kind, run, at);
+            event.insert("runId".into(), json!(run));
+            if let Some((class, code)) = error {
+                event.insert("errorClass".into(), class);
+                event.insert("errorCode".into(), code);
+            }
+            events.push(Value::Object(event));
+            seen.ended = Some(id);
+            if seen.open.as_deref() == Some(run) {
+                seen.open = None;
+            }
+        };
 
-        let run = text(row, "latestRunId");
-        let status = text(row, "status").unwrap_or("idle");
-        if let Some(run) = run
-            && matches!(status, "starting" | "running" | "waiting")
+        // An earlier run the row moved past: its end comes first, from its stored state.
+        if let Some(outcome) = outcome
+            && let Some(open) = seen.open.clone()
+            && outcome["runId"] == open.as_str()
+            && let Some(kind) = outcome["status"].as_str().and_then(end_kind)
+        {
+            let ran = !outcome["startedAt"].is_null();
+            if kind != "turn_interrupted" || ran {
+                let error = (kind == "turn_failed")
+                    .then(|| (outcome["errorClass"].clone(), outcome["errorCode"].clone()));
+                let at = outcome["completedAt"].as_str();
+                end(seen, &mut events, kind, &open, at, error);
+            }
+            seen.open = None;
+        }
+
+        if let Some((run, at)) = running_run(row)
             && seen.started.as_deref() != Some(run)
         {
-            let mut event = base("turn_started", run, text(row, "latestRunStartedAt"));
+            let mut event = base("turn_started", run, at);
             event.insert("runId".into(), json!(run));
             events.push(Value::Object(event));
             seen.started = Some(run.to_owned());
+            seen.open = Some(run.to_owned());
         }
 
+        let latest = text(row, "latestRunId");
         let need = conn_engine::shell_need(row);
         let open_request = match &need {
             Some((ConnAttentionKind::Approval | ConnAttentionKind::Input, Some(id), _)) => {
@@ -138,7 +232,10 @@ impl Tracker {
                 let mut event = base("waiting_for_input", &id, at);
                 event.insert("kind".into(), json!(kind.as_str()));
                 event.insert("requestId".into(), json!(id));
-                event.insert("runId".into(), json!(run));
+                event.insert(
+                    "runId".into(),
+                    json!(running_run(row).map(|(run, _)| run).or(latest)),
+                );
                 events.push(Value::Object(event));
                 seen.waiting = Some(id);
             }
@@ -147,35 +244,25 @@ impl Tracker {
                 _,
                 run,
             )) => {
-                let name = kind.as_str();
-                let id = format!("{thread_id}:{name}:{run}");
-                if seen.ended.as_deref() != Some(id.as_str()) {
-                    let mut event = base(name, &run, text(row, "latestRunCompletedAt"));
-                    event.insert("runId".into(), json!(run));
-                    if kind == ConnAttentionKind::TurnFailed {
-                        event.insert("errorClass".into(), row["lastErrorClass"].clone());
-                        event.insert("errorCode".into(), row["lastErrorCode"].clone());
-                    }
-                    events.push(Value::Object(event));
-                    seen.ended = Some(id);
-                }
+                let error = (kind == ConnAttentionKind::TurnFailed)
+                    .then(|| (row["lastErrorClass"].clone(), row["lastErrorCode"].clone()));
+                let at = text(row, "latestRunCompletedAt");
+                end(seen, &mut events, kind.as_str(), &run, at, error);
             }
             _ => {}
         }
 
         // A stopped run that had started: the attention rules raise nothing for it, but a
         // task must know its turn ended.
-        if let Some(run) = run
-            && matches!(status, "interrupted" | "cancelled")
+        if let Some(run) = latest
+            && matches!(
+                text(row, "status"),
+                Some("interrupted" | "cancelled" | "rolled_back")
+            )
             && !row["latestRunStartedAt"].is_null()
         {
-            let id = format!("{thread_id}:turn_interrupted:{run}");
-            if seen.ended.as_deref() != Some(id.as_str()) {
-                let mut event = base("turn_interrupted", run, text(row, "latestRunCompletedAt"));
-                event.insert("runId".into(), json!(run));
-                events.push(Value::Object(event));
-                seen.ended = Some(id);
-            }
+            let at = text(row, "latestRunCompletedAt");
+            end(seen, &mut events, "turn_interrupted", run, at, None);
         }
         events
     }
@@ -215,19 +302,19 @@ mod tests {
     fn a_turn_starts_asks_resumes_and_finishes() {
         let mut tracker = Tracker::new();
         let running = row("running", Some("r1"));
-        let events = tracker.observe(&running, false, NOW);
+        let events = tracker.observe(&running, false, NOW, None);
         assert_eq!(types(&events), ["turn_started"]);
         assert_eq!(events[0]["eventId"], "t1:turn_started:r1");
         assert_eq!(events[0]["occurredAt"], "2026-12-07T09:00:00.000Z");
         assert!(
-            tracker.observe(&running, false, NOW).is_empty(),
+            tracker.observe(&running, false, NOW, None).is_empty(),
             "no repeat"
         );
 
         let mut asking = running.clone();
         asking["pendingRuntimeRequest"] =
             json!({"id": "q1", "kind": "user_input", "createdAt": "2026-12-07T09:01:00.000Z"});
-        let events = tracker.observe(&asking, false, NOW);
+        let events = tracker.observe(&asking, false, NOW, None);
         assert_eq!(types(&events), ["waiting_for_input"]);
         assert_eq!(events[0]["kind"], "input");
         assert_eq!(events[0]["requestId"], "q1");
@@ -235,30 +322,91 @@ mod tests {
 
         let mut approval = running.clone();
         approval["pendingRuntimeRequest"] = json!({"id": "a1", "kind": "command_approval"});
-        let events = tracker.observe(&approval, false, NOW);
+        let events = tracker.observe(&approval, false, NOW, None);
         assert_eq!(types(&events), ["input_resolved", "waiting_for_input"]);
         assert_eq!(events[0]["requestId"], "q1");
         assert_eq!(events[1]["kind"], "approval");
 
-        let events = tracker.observe(&running, false, NOW);
+        let events = tracker.observe(&running, false, NOW, None);
         assert_eq!(types(&events), ["input_resolved"]);
 
         let mut done = row("completed", Some("r1"));
         done["latestRunCompletedAt"] = json!("2026-12-07T09:05:00.000Z");
-        let events = tracker.observe(&done, false, NOW);
+        let events = tracker.observe(&done, false, NOW, None);
         assert_eq!(types(&events), ["turn_finished"]);
         assert_eq!(events[0]["occurredAt"], "2026-12-07T09:05:00.000Z");
-        assert!(tracker.observe(&done, false, NOW).is_empty());
+        assert!(tracker.observe(&done, false, NOW, None).is_empty());
 
         // The next turn starts and fails.
-        tracker.observe(&row("running", Some("r2")), false, NOW);
+        tracker.observe(&row("running", Some("r2")), false, NOW, None);
         let mut failed = row("failed", Some("r2"));
         failed["lastErrorClass"] = json!("provider_error");
         failed["lastErrorCode"] = json!("overloaded");
-        let events = tracker.observe(&failed, false, NOW);
+        let events = tracker.observe(&failed, false, NOW, None);
         assert_eq!(types(&events), ["turn_failed"]);
         assert_eq!(events[0]["errorClass"], "provider_error");
         assert_eq!(events[0]["errorCode"], "overloaded");
+    }
+
+    #[test]
+    fn a_run_that_ends_behind_a_queued_follow_up_still_ends() {
+        let mut tracker = Tracker::new();
+        let mut running = row("running", Some("r1"));
+        running["activeRunId"] = json!("r1");
+        assert_eq!(
+            types(&tracker.observe(&running, false, NOW, None)),
+            ["turn_started"]
+        );
+
+        // A follow-up is queued: `latestRunId` names it while r1 still runs.
+        let mut queued = row("queued", Some("r2"));
+        queued["activeRunId"] = json!("r1");
+        queued["latestRunStartedAt"] = Value::Null;
+        assert_eq!(tracker.stale_run(&queued), None, "r1 still runs");
+        assert!(tracker.observe(&queued, false, NOW, None).is_empty());
+
+        // r1 captures its result; the row shows only the queued run.
+        queued["activeRunId"] = Value::Null;
+        let stale = tracker.stale_run(&queued).unwrap();
+        assert_eq!(stale, ("t1".to_owned(), "r1".to_owned()));
+        let capturing = json!({"runId": "r1", "status": "waiting",
+            "startedAt": "2026-12-07T09:00:00.000Z", "completedAt": null,
+            "errorClass": null, "errorCode": null});
+        assert!(
+            tracker
+                .observe(&queued, false, NOW, Some(&capturing))
+                .is_empty()
+        );
+
+        // r1 failed and r2 started: r1's end comes first, with its error class.
+        let mut next = row("running", Some("r2"));
+        next["activeRunId"] = json!("r2");
+        assert_eq!(tracker.stale_run(&next).unwrap().1, "r1");
+        let failed = json!({"runId": "r1", "status": "failed",
+            "startedAt": "2026-12-07T09:00:00.000Z", "completedAt": "2026-12-07T09:03:00.000Z",
+            "errorClass": "provider_error", "errorCode": "overloaded"});
+        let events = tracker.observe(&next, false, NOW, Some(&failed));
+        assert_eq!(types(&events), ["turn_failed", "turn_started"]);
+        assert_eq!(events[0]["runId"], "r1");
+        assert_eq!(events[0]["errorClass"], "provider_error");
+        assert_eq!(events[0]["errorCode"], "overloaded");
+        assert_eq!(events[0]["occurredAt"], "2026-12-07T09:03:00.000Z");
+        assert_eq!(events[1]["runId"], "r2");
+        assert_eq!(tracker.stale_run(&next), None);
+
+        // r2 is interrupted behind r3; then r3 completes on its own row.
+        let mut third = row("running", Some("r3"));
+        third["activeRunId"] = json!("r3");
+        let interrupted = json!({"runId": "r2", "status": "interrupted",
+            "startedAt": NOW, "completedAt": NOW, "errorClass": null, "errorCode": null});
+        let events = tracker.observe(&third, false, NOW, Some(&interrupted));
+        assert_eq!(types(&events), ["turn_interrupted", "turn_started"]);
+        let done = row("completed", Some("r3"));
+        assert_eq!(tracker.stale_run(&done), None, "the row itself ends r3");
+        assert_eq!(
+            types(&tracker.observe(&done, false, NOW, None)),
+            ["turn_finished"]
+        );
     }
 
     #[test]
@@ -266,7 +414,7 @@ mod tests {
         let mut tracker = Tracker::new();
         let mut failed = row("failed", Some("r1"));
         failed["lastErrorClass"] = json!("provider_error");
-        let events = tracker.observe(&failed, false, NOW);
+        let events = tracker.observe(&failed, false, NOW, None);
         let wire = serde_json::to_string(&events).unwrap();
         assert!(!wire.contains("Secret plan"), "{wire}");
         assert!(!wire.contains("sk-live"), "{wire}");
@@ -275,18 +423,18 @@ mod tests {
     #[test]
     fn an_interrupted_turn_ends_once_and_a_queued_cancel_says_nothing() {
         let mut tracker = Tracker::new();
-        tracker.observe(&row("running", Some("r1")), false, NOW);
-        let events = tracker.observe(&row("interrupted", Some("r1")), false, NOW);
+        tracker.observe(&row("running", Some("r1")), false, NOW, None);
+        let events = tracker.observe(&row("interrupted", Some("r1")), false, NOW, None);
         assert_eq!(types(&events), ["turn_interrupted"]);
         assert!(
             tracker
-                .observe(&row("interrupted", Some("r1")), false, NOW)
+                .observe(&row("interrupted", Some("r1")), false, NOW, None)
                 .is_empty()
         );
 
         let mut never_started = row("cancelled", Some("r2"));
         never_started["latestRunStartedAt"] = Value::Null;
-        assert!(tracker.observe(&never_started, false, NOW).is_empty());
+        assert!(tracker.observe(&never_started, false, NOW, None).is_empty());
     }
 
     #[test]
@@ -299,12 +447,15 @@ mod tests {
         ] {
             let mut skipped = row("running", Some("r1"));
             skipped[field] = value;
-            assert!(tracker.observe(&skipped, false, NOW).is_empty(), "{field}");
+            assert!(
+                tracker.observe(&skipped, false, NOW, None).is_empty(),
+                "{field}"
+            );
         }
         assert!(tracker.is_empty());
         let mut delegated = row("running", Some("r1"));
         delegated["delegatedFrom"] = json!({"threadId": "parent"});
-        let events = tracker.observe(&delegated, true, NOW);
+        let events = tracker.observe(&delegated, true, NOW, None);
         assert_eq!(events[0]["delegated"], true);
         assert_eq!(events[0]["initial"], true);
         tracker.removed("t1");

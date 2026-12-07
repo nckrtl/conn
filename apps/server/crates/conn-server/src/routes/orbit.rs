@@ -44,7 +44,7 @@ const SCOPE: &str = "orchestration:read";
 /// A comment line this often keeps proxies and the reader's idle timer from closing the stream.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Checkouts `GET /api/orbit/work` reads, at most.
-const MAX_CHECKOUTS: usize = 32;
+const MAX_CHECKOUTS: usize = 64;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -135,24 +135,57 @@ async fn line_diff(
     }
 }
 
-/// One checkout to read: a project's root or a thread's worktree.
+/// One checkout to read: a project's root, a git worktree of it, or a thread's worktree.
 #[derive(Default)]
 struct Checkout {
     project_id: Value,
+    /// Live, archived and deleted threads that work in it.
     thread_ids: Vec<String>,
+    /// The folder exists.
+    exists: bool,
 }
 
-/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots and the
-/// worktree of every live or archived thread. Deleted threads are not read.
-fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
-    let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
-    let projects = shell["projects"].as_array().into_iter().flatten();
+/// A path as it was named, with the project and thread that named it.
+struct Named {
+    path: String,
+    project_id: Value,
+    thread_id: Option<String>,
+}
+
+/// Every checkout that may hold work, by canonical path: each project's root and every git
+/// worktree of it (`git worktree list`, so worktrees made outside Conn count), plus the
+/// worktree of every live, archived and deleted thread (cleanup is off by default, so their
+/// folders stay). The second value is true when a project's worktrees could not be listed.
+async fn checkouts(known: &Value) -> (BTreeMap<String, Checkout>, bool) {
+    let mut named: Vec<Named> = Vec::new();
+    let mut incomplete = false;
+    let projects = known["projects"].as_array().into_iter().flatten();
     for project in projects {
-        if let Some(root) = project["workspaceRoot"].as_str().filter(|r| !r.is_empty()) {
-            out.entry(root.to_owned()).or_default().project_id = project["id"].clone();
+        let Some(root) = project["workspaceRoot"].as_str().filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        let project_id = project["id"].clone();
+        named.push(Named {
+            path: root.to_owned(),
+            project_id: project_id.clone(),
+            thread_id: None,
+        });
+        let root_path = std::path::Path::new(root);
+        match conn_vcs::worktree::list_worktrees(root_path).await {
+            Ok(worktrees) => named.extend(worktrees.into_iter().map(|worktree| Named {
+                path: worktree.path.to_string_lossy().into_owned(),
+                project_id: project_id.clone(),
+                thread_id: None,
+            })),
+            // A project folder that is no repository has no worktrees to miss.
+            Err(_) if conn_vcs::repo::is_plain_folder(root_path).await => {}
+            Err(error) => {
+                eprintln!("conn-server: orbit work worktree listing failed: {error}");
+                incomplete = true;
+            }
         }
     }
-    let threads = shell["threads"].as_array().into_iter().flatten();
+    let threads = known["threads"].as_array().into_iter().flatten();
     for thread in threads {
         let (Some(path), Some(id)) = (
             thread["worktreePath"].as_str().filter(|p| !p.is_empty()),
@@ -160,13 +193,40 @@ fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
         ) else {
             continue;
         };
-        let entry = out.entry(path.to_owned()).or_default();
-        if entry.project_id.is_null() {
-            entry.project_id = thread["projectId"].clone();
-        }
-        entry.thread_ids.push(id.to_owned());
+        named.push(Named {
+            path: path.to_owned(),
+            project_id: thread["projectId"].clone(),
+            thread_id: Some(id.to_owned()),
+        });
     }
-    out
+    // Git and the store may spell one folder two ways (a symlink, `..`): key by the real path.
+    let resolved = tokio::task::spawn_blocking(move || {
+        named
+            .into_iter()
+            .map(|n| {
+                let real = std::fs::canonicalize(&n.path).ok();
+                let exists = real.is_some();
+                let key = real.map_or_else(|| n.path.clone(), |p| p.to_string_lossy().into_owned());
+                (key, exists, n)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
+    for (key, exists, named) in resolved {
+        let entry = out.entry(key).or_default();
+        entry.exists |= exists;
+        if entry.project_id.is_null() {
+            entry.project_id = named.project_id;
+        }
+        if let Some(id) = named.thread_id
+            && !entry.thread_ids.contains(&id)
+        {
+            entry.thread_ids.push(id);
+        }
+    }
+    (out, incomplete)
 }
 
 /// `GET /api/orbit/work`.
@@ -182,22 +242,29 @@ async fn work(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(known) => known,
         Err(error) => return failed("orbit_work_failed", &error),
     };
-    Json(read_work(checkouts(&known), MAX_CHECKOUTS).await).into_response()
+    let (all, incomplete) = checkouts(&known).await;
+    Json(read_work(all, MAX_CHECKOUTS, incomplete).await).into_response()
 }
 
-/// The `/work` answer for the first `limit` checkouts. When some were left out and none of the
-/// listed ones is dirty, the top state is `unknown`: an unread checkout may hold work.
-async fn read_work(all: BTreeMap<String, Checkout>, limit: usize) -> Value {
+/// The `/work` answer for the first `limit` checkouts. When some were left out, or a
+/// project's worktrees could not be listed (`incomplete`), and none of the listed checkouts
+/// is dirty, the top state is `unknown`: an unread checkout may hold work.
+async fn read_work(all: BTreeMap<String, Checkout>, limit: usize, incomplete: bool) -> Value {
     let truncated = all.len() > limit;
-    let (mut dirty, mut unknown) = (false, truncated);
+    let (mut dirty, mut unknown) = (false, incomplete || truncated);
     let mut rows = Vec::new();
     for (path, checkout) in all.into_iter().take(limit) {
-        let (work, reason) = match conn_vcs::work::unpushed_work(std::path::Path::new(&path)).await
-        {
+        let read = if checkout.exists {
+            conn_vcs::work::unpushed_work(std::path::Path::new(&path)).await
+        } else {
+            Ok(None)
+        };
+        let (work, reason) = match read {
             Ok(Some(work)) => {
                 dirty |= work.state == conn_vcs::work::WorkState::Dirty;
                 (serde_json::to_value(&work).unwrap_or(Value::Null), None)
             }
+            Ok(None) if !checkout.exists => (Value::Null, Some("missing")),
             Ok(None) => (Value::Null, Some("not_a_repository")),
             Err(error) => {
                 eprintln!("conn-server: orbit work read failed: {error}");
@@ -239,23 +306,47 @@ impl futures_core::Stream for Frames {
     }
 }
 
+/// The events of one shell row. When the row moved past a run that started and has no end
+/// event yet, that run's stored state is read first, so its end is not lost.
+async fn observe(
+    engine: &dyn Engine,
+    tracker: &mut Tracker,
+    row: &Value,
+    initial: bool,
+) -> Vec<Value> {
+    let outcome = match tracker.stale_run(row) {
+        Some((thread_id, run_id)) => match engine.run_outcome(&thread_id, &run_id).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("conn-server: orbit events run read failed: {error}");
+                None
+            }
+        },
+        None => None,
+    };
+    let now = conn_support::time::now_iso();
+    tracker.observe(row, initial, &now, outcome.as_ref())
+}
+
 /// Sends the events one shell item causes. False when the reader is gone.
 async fn forward(
+    engine: &dyn Engine,
     tracker: &mut Tracker,
     item: &Value,
     initial: bool,
     tx: &mpsc::Sender<String>,
 ) -> bool {
-    let now = conn_support::time::now_iso();
     let mut events = Vec::new();
     match item["kind"].as_str() {
         Some("snapshot") => {
             let threads = item["snapshot"]["threads"].as_array().into_iter().flatten();
             for row in threads {
-                events.extend(tracker.observe(row, initial, &now));
+                events.extend(observe(engine, tracker, row, initial).await);
             }
         }
-        Some("thread.updated") => events.extend(tracker.observe(&item["thread"], initial, &now)),
+        Some("thread.updated") => {
+            events.extend(observe(engine, tracker, &item["thread"], initial).await);
+        }
         Some("thread.removed") => {
             if let Some(id) = item["threadId"].as_str() {
                 tracker.removed(id);
@@ -322,7 +413,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                         }
                         continue;
                     }
-                    if !forward(&mut tracker, &item, initial, &tx).await {
+                    if !forward(engine.as_ref(), &mut tracker, &item, initial, &tx).await {
                         return;
                     }
                 }

@@ -35,7 +35,9 @@ server never calls the Gateway for it. `GET /api/orbit/events` streams thread an
 events, derived from the shell stream with the attention rules. `GET
 /api/orbit/threads/{id}/usage` sums tokens by provider and model; `.../line-diff` counts the
 lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushed commits,
-uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
+uncommitted changes and stashes per checkout, including every git worktree and the worktrees
+of archived and deleted threads. Each started run gets one end event, also when a queued
+follow-up replaced it as the latest run. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
 
 **Annotations as queued runs (2026-12-06):** an annotation is a queued message. A run of

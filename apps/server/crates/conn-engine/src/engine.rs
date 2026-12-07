@@ -2880,6 +2880,19 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn run_outcome(
+        &self,
+        thread_id: &str,
+        run_id: &str,
+    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let (thread_id, run_id) = (thread_id.to_owned(), run_id.to_owned());
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.run_outcome(&thread_id, &run_id))
+                .await
+        })
+    }
+
     fn thread_line_diff(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move { self.inner.line_diff(&thread_id).await })
@@ -3161,7 +3174,17 @@ impl Engine for SqliteEngine {
             self.inner
                 .read(|store| {
                     let projects = store.projects_snapshot()?;
-                    let threads = store.work_threads()?;
+                    let mut threads = store.work_threads()?;
+                    // Deleted threads that had a worktree: deleting keeps it on disk too.
+                    let (_, deleted) = store.cleanup_threads()?;
+                    threads.extend(deleted.into_iter().map(|thread| {
+                        serde_json::json!({
+                            "id": thread["id"],
+                            "projectId": thread["projectId"],
+                            "worktreePath": thread["worktreePath"],
+                            "deleted": true,
+                        })
+                    }));
                     Ok(serde_json::json!({"projects": projects, "threads": threads}))
                 })
                 .await

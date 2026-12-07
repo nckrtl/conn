@@ -1002,6 +1002,10 @@ impl Render for ConnApp {
         if !self.layout.sidebar_open {
             self.regions.sidebar_badges.begin();
         }
+        // A hidden chat column paints no goal glyph either.
+        if self.layout.right_panel_open && self.right_panel_maximized {
+            self.regions.goal_glyph.begin();
+        }
         let turning = &self.regions.turning;
         turning.read(cx).set_covered(!overlays.is_empty());
         root = root.child(turning.clone());

@@ -783,6 +783,10 @@ impl Render for ChatView {
         self.log_first_paint();
         #[cfg(test)]
         crate::render_stats::rendered(|c| &mut c.chat);
+        // The goal tray, drawn in this frame's layout, adds its turning glyph again.
+        if let Some(slots) = &self.goal_turning {
+            slots.begin();
+        }
         self.sweep_thumb_loads(cx);
         if !self.pending_card_ids.is_empty()
             || !self.user_input_cards.is_empty()
@@ -982,7 +986,6 @@ impl Render for ChatView {
 
         let provider_banner = self.render_provider_banner(cx);
         let request_stack = self.render_request_stack(window, cx);
-        let goal_banner = self.render_goal_banner(cx);
         let queue_tray = self.render_queue_tray(cx);
         let queue_menu = self.render_queue_menu(window, cx);
 
@@ -1037,8 +1040,6 @@ impl Render for ChatView {
                     .size_full(),
                 )
                 .when_some(request_stack, |lane, stack| lane.child(stack))
-                // The goal strip: what the thread works toward, nearest the prompt box.
-                .when_some(goal_banner, |lane, banner| lane.child(banner))
                 // The queued messages sit in a tray whose bottom edge tucks behind the composer.
                 .when_some(queue_tray, |lane, tray| lane.child(tray))
                 .child(self.composer.clone()),

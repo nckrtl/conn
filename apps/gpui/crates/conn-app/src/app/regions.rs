@@ -90,6 +90,8 @@ pub(crate) struct ShellRegions {
     pub(crate) turning: Entity<TurningHost>,
     /// Where the sidebar's turning badges are.
     pub(crate) sidebar_badges: TurningSlots,
+    /// Where the chat's goal tray turns its Checking glyph.
+    pub(crate) goal_glyph: TurningSlots,
 }
 
 impl ShellRegions {
@@ -97,16 +99,17 @@ impl ShellRegions {
         let app = cx.entity();
         let (sidebar_covers, header_covers) = (Covers::default(), Covers::default());
         let turning = cx.new(|cx| TurningHost::new(window, cx));
-        let sidebar_badges = turning.update(cx, |host, _| {
+        let (sidebar_badges, goal_glyph) = turning.update(cx, |host, _| {
             host.watch(sidebar_covers.clone());
             host.watch(header_covers.clone());
-            host.slots()
+            (host.slots(), host.slots())
         });
         Self {
             sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, sidebar_covers, cx)),
             header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, header_covers, cx)),
             turning,
             sidebar_badges,
+            goal_glyph,
         }
     }
 }

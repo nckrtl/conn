@@ -36,6 +36,11 @@ impl ChatView {
         self.goal.banner().cloned()
     }
 
+    /// Test helper: whether the goal tray's last render asked its glyph to turn.
+    pub(crate) fn goal_glyph_turning_for_test(&self) -> bool {
+        self.goal_glyph_turning.get()
+    }
+
     /// The neutral notice above the composer (`set_notice`), as shown on the open thread.
     pub(crate) fn notice_for_test(&self) -> Option<&str> {
         self.visible_notice()

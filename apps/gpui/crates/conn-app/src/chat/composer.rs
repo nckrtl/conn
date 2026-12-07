@@ -38,6 +38,9 @@ pub(crate) use self::context_meter::ContextWindowSnapshot;
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+
+/// Whether the view under the composer card holds the focus.
+pub(crate) type BelowCardFocused = Rc<dyn Fn(&Window, &gpui_kit::App) -> bool>;
 use std::sync::Arc;
 
 use conn_client::Connection;
@@ -239,6 +242,13 @@ pub(crate) struct Composer {
     is_draft: bool,
     /// Mirrors Conn's `settings.persistComposerContextStrip` (`BranchToolbar.logic.ts:72`).
     persist_context_strip: bool,
+    /// What tucks under the card's bottom edge: the chat's goal tray. The card paints over its
+    /// top.
+    below_card: Option<gpui_kit::AnyView>,
+    /// Whether the below-card view holds the focus (a goal tray button or its edit field):
+    /// the composer's keys and paste then leave it alone. The view says so itself, so a click
+    /// on the rest of it never takes the focus from the prompt.
+    below_card_focused: Option<BelowCardFocused>,
     submitting: bool,
     runtime_mode: String,
     /// The user's default permission mode; the footer chip hides while the thread matches it.
@@ -440,6 +450,8 @@ impl Composer {
             worktree_active: false,
             is_draft: false,
             persist_context_strip: false,
+            below_card: None,
+            below_card_focused: None,
             submitting: false,
             runtime_mode: "full-access".to_owned(),
             default_runtime_mode: "full-access".to_owned(),
@@ -686,6 +698,24 @@ impl Composer {
     }
 
     /// Replaces active theme tokens.
+    /// Sets what tucks under the card's bottom edge (the goal tray).
+    pub(crate) fn set_below_card(
+        &mut self,
+        view: Option<gpui_kit::AnyView>,
+        focused: Option<BelowCardFocused>,
+    ) {
+        self.below_card = view;
+        self.below_card_focused = focused;
+    }
+
+    /// Whether the focus is inside the below-card view (the goal tray's edit field). The root's
+    /// capture handlers then do nothing: the keys belong to that view.
+    pub(super) fn focus_below_card(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.below_card_focused
+            .as_ref()
+            .is_some_and(|focused| focused(window, cx))
+    }
+
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         if self.tokens == tokens {
             return;

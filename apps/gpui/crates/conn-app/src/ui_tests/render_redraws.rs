@@ -981,3 +981,313 @@ fn render_agent_sidebar_screenshots() {
         .expect("the screenshot thread finishes");
     }
 }
+
+/// The kitchen-sink shell with a goal on its selected thread, which a run is checking when
+/// `checking`.
+fn goal_shell(checking: bool) -> ShellState {
+    let mut shell = kitchen_sink_shell();
+    let thread = shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == GOAL_THREAD)
+        .expect("the kitchen-sink thread");
+    thread.provider_instance_id = "claudeAgent".to_owned();
+    thread.status = conn_contract::from_json(serde_json::json!(if checking {
+        "running"
+    } else {
+        "completed"
+    }))
+    .expect("a thread status");
+    thread.goal = Some(
+        conn_contract::from_json(serde_json::json!({
+            "status": "active", "objective": "Make every test in the suite pass", "checks": 2
+        }))
+        .expect("a goal row"),
+    );
+    shell
+}
+
+const GOAL_THREAD: &str = "thread-selected";
+
+/// The goal tray's bounds: the status element `Goal <status>. …`.
+fn goal_tray(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Bounds<gpui_kit::Pixels> {
+    ctx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .elements()
+            .iter()
+            .find(|e| {
+                e.label().is_some_and(|l| {
+                    l.starts_with("Goal checking. ") || l.starts_with("Goal active. ")
+                })
+            })
+            .map(|e| e.bounds())
+            .expect("a goal tray")
+    })
+    .expect("the window is open")
+}
+
+/// The recorded layers inside the goal tray.
+fn tray_slots(
+    ctx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    layers: &Recorded,
+) -> Vec<crate::turning::Slot> {
+    let tray = goal_tray(ctx, window);
+    layers
+        .borrow()
+        .slots
+        .iter()
+        .filter(|slot| tray.contains(&slot.bounds.center()))
+        .cloned()
+        .collect()
+}
+
+fn mount_goal(
+    checking: bool,
+) -> (
+    HeadlessAppContext,
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    Recorded,
+) {
+    let mut thread = ThreadState::new(GOAL_THREAD);
+    thread.synchronized = true;
+    mount_thread_with_layers(goal_shell(checking), thread)
+}
+
+/// A checking goal's glyph is one turning layer in the tray, the goal pink, 14px square: Core
+/// Animation turns it and GPUI draws no frame for it, in front or at the back.
+#[test]
+fn a_checking_goal_turns_its_tray_glyph_without_gpui_frames() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    let slots = tray_slots(&mut ctx, window, &layers);
+    assert_eq!(slots.len(), 1, "one turning glyph in the tray: {slots:?}");
+    let slot = &slots[0];
+    assert_eq!(slot.glyph.as_ref(), "superhero/circle-dashed-dot.svg");
+    assert_eq!(f32::from(slot.bounds.size.width), 14.0);
+    let tokens = ctx.update(|cx| app.read(cx).tokens_for_test().clone());
+    assert_eq!(slot.color, crate::theme::hsla(tokens.goal));
+    assert!(!gpui_painted(&mut ctx, &app), "Core Animation draws it");
+
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(layers.borrow().running, "it turns in front");
+    let drawn = run_display(&mut ctx, window, 2 * VSYNCS_PER_SECOND);
+    assert!(drawn.frames <= 1, "no GPUI frames while it turns: {drawn}");
+    assert!(!gpui_painted(&mut ctx, &app));
+}
+
+/// An active goal (no run checking it) keeps a still GPUI glyph: no turning layer in the tray.
+#[test]
+fn an_active_goal_registers_no_turning_glyph() {
+    let (mut ctx, window, _app, layers) = mount_goal(false);
+    assert!(tray_slots(&mut ctx, window, &layers).is_empty());
+    ctx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let label = window
+            .elements()
+            .iter()
+            .filter_map(|e| e.label().map(|l| l.to_string()))
+            .find(|l| l.starts_with("Goal active. "))
+            .expect("an active goal tray");
+        // A still GPUI glyph inside the tray.
+        badge_glyph(window, &label, "superhero/circle-dashed-dot.svg");
+    })
+    .expect("the window is open");
+}
+
+/// The tray glyph hides under a menu (GPUI paints it there) and comes back to Core Animation
+/// once it closes; a tooltip out of its reach leaves it turning.
+#[test]
+fn the_tray_glyph_hides_under_a_menu_or_tooltip() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden);
+
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_thread_menu(
+                GOAL_THREAD.to_owned(),
+                gpui_kit::point(px(120.0), px(140.0)),
+                cx,
+            );
+        })
+    });
+    run_display(&mut ctx, window, 4);
+    assert!(layers.borrow().hidden, "a menu hides the layers");
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints the glyph under it"
+    );
+    ctx.update(|cx| app.update(cx, |app, cx| app.close_thread_menu_for_test(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden && !gpui_painted(&mut ctx, &app));
+
+    // The Edit button's tooltip.
+    let edit = ctx
+        .update_window(window, |_, window, _| {
+            window.find_by_label("Edit goal").bounds()
+        })
+        .expect("the window is open");
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(edit.center(), None, cx);
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND);
+    // An overlay hides only the glyphs it can reach (`conn_ui::overlay::reach`): Edit's tip,
+    // at the tray's far end, does not reach the glyph at its start, which keeps turning.
+    let tray = goal_tray(&mut ctx, window);
+    assert!(
+        edit.center().x - tray.left() > px(300.0),
+        "the Edit button sits far from the glyph"
+    );
+    assert!(
+        !layers.borrow().hidden,
+        "a tooltip out of reach leaves the layer"
+    );
+    assert!(!gpui_painted(&mut ctx, &app));
+    ctx.update_window(window, |_, window, cx| {
+        window.pointer_move(gpui_kit::point(px(1200.0), px(100.0)), None, cx);
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(!layers.borrow().hidden, "tooltip gone: the layer is back");
+}
+
+/// The tray sits at the chat's bottom edge: the timeline scrolling and the composer growing
+/// (the card grows upward) leave its glyph's layer where it was, in the tray, with Core
+/// Animation drawing it. When the tray does move (the sidebar closing shifts the chat), GPUI
+/// paints the glyph in the same frame, then hands it back once it stands still.
+#[test]
+fn the_tray_glyph_stays_placed_while_the_chat_scrolls_or_the_composer_grows() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    activate(&mut ctx, window);
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let placed = tray_slots(&mut ctx, window, &layers);
+    assert_eq!(placed.len(), 1);
+
+    ctx.update(|cx| {
+        let chat = app.read(cx).chat_for_test();
+        chat.update(cx, |chat, cx| chat.scroll_timeline_by_for_test(-400.0, cx));
+    });
+    run_display(&mut ctx, window, 2);
+    assert_eq!(tray_slots(&mut ctx, window, &layers), placed, "scrolled");
+    assert!(!gpui_painted(&mut ctx, &app));
+
+    let card_before = ctx
+        .update_window(window, |_, w, _| {
+            w.find_by_label("Message input card").bounds()
+        })
+        .expect("the window is open");
+    ctx.update_window(window, |_, window, cx| {
+        let chat = app.read(cx).chat_for_test();
+        let composer = chat.read(cx).composer_for_test();
+        composer.update(cx, |composer, cx| {
+            composer.set_text_for_test("one\ntwo\nthree\nfour\nfive\nsix", window, cx);
+        });
+    })
+    .expect("the window is open");
+    run_display(&mut ctx, window, 4);
+    let card_after = ctx
+        .update_window(window, |_, w, _| {
+            w.find_by_label("Message input card").bounds()
+        })
+        .expect("the window is open");
+    assert!(
+        card_after.size.height > card_before.size.height,
+        "the composer grew: {card_before:?} -> {card_after:?}"
+    );
+    assert_eq!(
+        tray_slots(&mut ctx, window, &layers),
+        placed,
+        "composer grew"
+    );
+    assert!(!gpui_painted(&mut ctx, &app));
+
+    // The sidebar closes: the chat, and the tray with it, move left.
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+    run_display(&mut ctx, window, 1);
+    let moved = layers.borrow().slots.clone();
+    assert_eq!(moved.len(), 1, "only the tray glyph is left: {moved:?}");
+    assert!(
+        moved[0].bounds.origin.x < placed[0].bounds.origin.x,
+        "it moved"
+    );
+    assert!(
+        gpui_painted(&mut ctx, &app),
+        "GPUI paints it while it moves"
+    );
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        !gpui_painted(&mut ctx, &app),
+        "settled: Core Animation again"
+    );
+    assert!(!layers.borrow().hidden);
+    assert_eq!(tray_slots(&mut ctx, window, &layers), moved, "in the tray");
+}
+
+/// A run ending (Checking → Active) takes the tray's turning layer away: the glyph stands still.
+#[test]
+fn a_goal_going_from_checking_to_active_drops_its_turning_layer() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    assert_eq!(tray_slots(&mut ctx, window, &layers).len(), 1);
+    // The run ends: the shell says so, and the chat takes the thread's goal again.
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(goal_shell(false), cx);
+            let mut thread = ThreadState::new(GOAL_THREAD);
+            thread.synchronized = true;
+            app.set_thread_for_test(GOAL_THREAD.to_owned(), thread, cx);
+        })
+    });
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    let status = ctx.update(|cx| {
+        app.read(cx)
+            .chat_for_test()
+            .read(cx)
+            .goal_banner_for_test()
+            .map(|b| b.status.label())
+    });
+    assert_eq!(status, Some("Active"));
+    assert!(
+        tray_slots(&mut ctx, window, &layers).is_empty(),
+        "an active goal has no turning layer"
+    );
+}
+
+/// A maximized right panel hides the chat: the tray's turning layer goes with it, and comes back
+/// with the chat.
+#[test]
+fn a_maximized_panel_clears_the_tray_glyph() {
+    let (mut ctx, window, app, layers) = mount_goal(true);
+    let placed = tray_slots(&mut ctx, window, &layers);
+    assert_eq!(placed.len(), 1);
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_right_panel(cx);
+            app.toggle_right_panel_maximized(cx);
+        })
+    });
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert!(
+        !layers
+            .borrow()
+            .slots
+            .iter()
+            .any(|slot| slot.glyph == placed[0].glyph
+                && slot.color == placed[0].color
+                && slot.bounds.size == placed[0].bounds.size
+                && slot.bounds.origin.y == placed[0].bounds.origin.y),
+        "no tray layer behind the maximized panel: {:?}",
+        layers.borrow().slots
+    );
+    ctx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel_maximized(cx)));
+    run_display(&mut ctx, window, VSYNCS_PER_SECOND / 4);
+    assert_eq!(
+        tray_slots(&mut ctx, window, &layers).len(),
+        1,
+        "back with the chat"
+    );
+}

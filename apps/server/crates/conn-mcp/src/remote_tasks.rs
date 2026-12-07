@@ -1472,6 +1472,52 @@ pub(crate) async fn attach(cx: &Cx<'_>, args: &Args) -> Result<String, ToolError
     Ok(task)
 }
 
+/// A forwarded `conn_pending_request` respond answered `request` there: each of the caller's
+/// open tasks on that thread that waits on that request reports none, which cancels the wake
+/// it queued. The follower would see it only after its wait there returns. Approvals have no
+/// such path: no tool here grants one there.
+pub(crate) async fn answered(cx: &Cx<'_>, environment: &str, request: &Args) {
+    let Caller::Thread(caller) = cx.caller else {
+        return;
+    };
+    let (Some(thread), Some(request_id)) = (
+        request.get("threadId").and_then(Value::as_str),
+        request.get("requestId").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let Ok(parent) = cx.projection(&caller.thread_id).await else {
+        return;
+    };
+    let tasks: Vec<String> = parent["subagents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["result"].is_null()
+                && row["remoteChild"]["environmentId"] == environment
+                && row["remoteChild"]["threadId"] == thread
+                && row["remoteChild"]["pendingRequest"]["requestId"] == request_id
+        })
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    for task in tasks {
+        let command = json!({
+            "type": "delegated_task.remote.pending",
+            "commandId": format!("command:remote-task-answered:{task}:{}", conn_support::uuid_v4()),
+            "threadId": caller.thread_id,
+            "parentThreadId": caller.thread_id,
+            "taskId": task,
+            "request": Value::Null,
+        });
+        if let Err(error) = cx.service.config.engine.remote_task(command).await {
+            eprintln!(
+                "conn-mcp: clearing the answered request of remote task {task} failed: {error}"
+            );
+        }
+    }
+}
+
 /// `RemoteDelegation.followUp`: a forwarded send that started or queued a run on the thread of
 /// one of this thread's finished tasks there is a new task. Any other send returns as it came.
 pub(crate) async fn follow_up(

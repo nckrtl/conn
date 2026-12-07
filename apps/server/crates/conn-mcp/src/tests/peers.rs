@@ -142,6 +142,7 @@ impl Peers for StandIn {
                     "threadId": "thread-4225", "messageId": "message-second",
                     "runId": "second", "delivery": "started", "status": "starting",
                 })),
+                "conn_pending_request" => Ok(json!({"sequence": 1})),
                 _ => Ok(json!({"threads": [], "total": 0})),
             }
         })
@@ -2052,4 +2053,65 @@ async fn a_blocking_wait_on_a_remote_task_ends_on_its_question() {
     );
     let (timed_out, ()) = tokio::join!(wait, ask);
     assert!(!timed_out.unwrap(), "the question ends the wait");
+}
+
+/// The parent answering its remote child's question through `conn_pending_request` clears it
+/// here at once: the queued wake is cancelled and `task_status` shows no question, without
+/// waiting for the follower's next step.
+#[tokio::test(flavor = "current_thread")]
+async fn answering_a_remote_childs_question_cancels_its_wake() {
+    let mut read = remote_read("first");
+    read["thread"]["pendingRequests"] = json!([{"requestId": "request-1", "kind": "user_input"}]);
+    let (f, peers, parent) = attachment_fixture("remote-request-answered", read).await;
+    let task = remote_task(&f, &parent, "first").await;
+    let follow = f.service.follow_for_test(&parent, &task);
+    let check = async {
+        tokio::time::timeout(Duration::from_secs(5), peers.waiting.notified())
+            .await
+            .unwrap();
+        let wakes = remote_request_wakes(&f, &parent, &task).await;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1, "queued");
+
+        let mut agent = Client::open(&f.service, agent_of(&f, &parent)).await;
+        // Another request id on the same thread leaves the question as it is.
+        agent
+            .ok(
+                "conn_pending_request",
+                json!({"action": "respond", "environmentId": "env-peer", "threadId": "shared",
+                    "requestId": "request-0", "answers": {"q": "a"}}),
+            )
+            .await;
+        let status = agent.ok("task_status", json!({"taskId": task})).await;
+        assert_eq!(status["hasPendingQuestion"], true, "{status}");
+        assert_eq!(
+            remote_request_wakes(&f, &parent, &task).await[0].1,
+            "queued"
+        );
+
+        agent
+            .ok(
+                "conn_pending_request",
+                json!({"action": "respond", "environmentId": "env-peer", "threadId": "shared",
+                    "requestId": "request-1", "answers": {"q": "a"}}),
+            )
+            .await;
+        assert!(
+            crate::lock(&peers.calls)
+                .iter()
+                .any(|call| call.tool == "conn_pending_request"
+                    && call.arguments["requestId"] == "request-1"),
+            "the answer goes there"
+        );
+        let wakes = remote_request_wakes(&f, &parent, &task).await;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1, "cancelled");
+        let status = agent.ok("task_status", json!({"taskId": task})).await;
+        assert_eq!(status["hasPendingQuestion"], false, "{status}");
+        let (row, _, _) = stored_task(&f, &parent, &task);
+        assert!(row["remoteChild"]["pendingRequest"].is_null(), "{row}");
+        peers.release.notify_one();
+    };
+    tokio::join!(follow, check);
+    f.service.stop_remote_tasks().await;
 }

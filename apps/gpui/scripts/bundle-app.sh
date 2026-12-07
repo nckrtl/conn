@@ -108,6 +108,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Seal the canonical XML that Chromium re-serializes from NSBundle; see dev-daily.sh.
+plutil -convert xml1 "$APP/Contents/Info.plist"
 
 pick_signing_identity() {
   if [[ -n "${CONN_DEV_SIGNING_IDENTITY:-}" ]]; then

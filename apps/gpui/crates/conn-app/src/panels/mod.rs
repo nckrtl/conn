@@ -206,8 +206,13 @@ pub(crate) enum RightPanelEvent {
     InsertMention(String),
     /// A surface asked to send an agent prompt to the active thread (e.g. PR agent actions).
     SendPrompt(String),
-    /// Browser or Device panel emitted a project annotation queue action.
-    Annotation(annotations::AnnotationAction),
+    /// Browser or Device panel emitted a project annotation action. `browser` is the browser
+    /// tab it came from (`None`: the Device panel, or the declarative browser), so the shell can
+    /// name the thread that owns that tab.
+    Annotation {
+        browser: Option<BrowserTabId>,
+        action: annotations::AnnotationAction,
+    },
     /// A surface or a page asked to show `url` in a new browser tab (`openUrlInPreview`).
     OpenPanelBrowserTab {
         owner: Option<conn_state::PanelOwner>,
@@ -331,7 +336,7 @@ pub struct RightPanel {
     /// reads and feeds the history under them.
     history_project: Option<String>,
     history_hostname: Option<String>,
-    annotations: Option<(Vec<AnnotationRecord>, bool, bool)>,
+    annotations: Option<(Vec<AnnotationRecord>, bool)>,
     #[cfg(feature = "panel-api")]
     api: Option<Entity<ApiPanel>>,
     #[cfg(feature = "panel-api")]
@@ -664,7 +669,10 @@ impl RightPanel {
                         });
                     }
                     declarative_browser::DeclarativeBrowserEvent::Annotation(action) => {
-                        cx.emit(RightPanelEvent::Annotation(action.clone()));
+                        cx.emit(RightPanelEvent::Annotation {
+                            browser: None,
+                            action: action.clone(),
+                        });
                     }
                     #[cfg(feature = "panel-laravel-toolbar")]
                     declarative_browser::DeclarativeBrowserEvent::OpenDatabaseQuery(sql) => {
@@ -709,8 +717,8 @@ impl RightPanel {
                 p.set_environment(environment, cx);
             }
             p.set_history_context(history.0, history.1, cx);
-            if let Some((records, watching, ready)) = annotations {
-                p.sync_annotations(records, watching, ready, cx);
+            if let Some((records, ready)) = annotations {
+                p.sync_annotations(records, ready, cx);
             }
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
             for (tab, url, source) in pending_others {
@@ -816,8 +824,11 @@ impl RightPanel {
             cx.new(|cx| BrowserPanel::new(tokens, connection, self.card_clip.clone(), window, cx));
         cx.subscribe(
             &browser,
-            |_, _, action: &annotations::AnnotationAction, cx| {
-                cx.emit(RightPanelEvent::Annotation(action.clone()));
+            move |_, _, action: &annotations::AnnotationAction, cx| {
+                cx.emit(RightPanelEvent::Annotation {
+                    browser: Some(id),
+                    action: action.clone(),
+                });
             },
         )
         .detach();
@@ -874,8 +885,8 @@ impl RightPanel {
             }
             // Before the pending address: opening it records the visit under the project.
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, watching, ready)) = annotations {
-                b.sync_annotations(records, watching, ready, cx);
+            if let Some((records, ready)) = annotations {
+                b.sync_annotations(records, ready, cx);
             }
             match pending {
                 Some((_, url, Navigation::User)) => b.navigate(url, cx),
@@ -2004,7 +2015,10 @@ impl RightPanel {
         cx.subscribe(
             &device,
             |_, _, action: &annotations::AnnotationAction, cx| {
-                cx.emit(RightPanelEvent::Annotation(action.clone()));
+                cx.emit(RightPanelEvent::Annotation {
+                    browser: None,
+                    action: action.clone(),
+                });
             },
         )
         .detach();
@@ -2017,8 +2031,8 @@ impl RightPanel {
                 p.set_server_config(config, cx);
             }
             p.set_thread(root, thread, cx);
-            if let Some((records, watching, ready)) = annotations {
-                p.sync_annotations(records, watching, ready, cx);
+            if let Some((records, ready)) = annotations {
+                p.sync_annotations(records, ready, cx);
             }
             p.set_visible(visible, cx);
         });
@@ -2306,19 +2320,27 @@ impl RightPanel {
         self.tasks.read(cx).set_orbit_profile_channel(channel);
     }
 
-    /// Syncs the active project's live annotations queue and Watch state into Browser and Device.
+    /// The annotations the Browser and Device panels show.
+    #[cfg(test)]
+    pub(crate) fn annotations_for_test(&self) -> Vec<conn_state::AnnotationRecord> {
+        self.annotations
+            .as_ref()
+            .map(|(records, _)| records.clone())
+            .unwrap_or_default()
+    }
+
+    /// Syncs the active project's live annotations into Browser and Device.
     pub fn set_annotations(
         &mut self,
         annotations: Vec<conn_state::AnnotationRecord>,
-        watching: bool,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations = Some((annotations.clone(), watching, project_ready));
+        self.annotations = Some((annotations.clone(), project_ready));
         self.refresh_shown_browser(cx);
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| {
-                p.sync_annotations(annotations, watching, project_ready, cx);
+                p.sync_annotations(annotations, project_ready, cx);
             });
         }
     }
@@ -2556,8 +2578,8 @@ impl RightPanel {
             if let Some(panel) = &self.declarative_browser {
                 let annotations = self.annotations.clone();
                 panel.update(cx, |p, cx| {
-                    if let Some((records, watching, ready)) = annotations {
-                        p.sync_annotations(records, watching, ready, cx);
+                    if let Some((records, ready)) = annotations {
+                        p.sync_annotations(records, ready, cx);
                     } else {
                         p.refresh_active_surface_context(cx);
                     }
@@ -2573,8 +2595,8 @@ impl RightPanel {
         browser.update(cx, |p, cx| {
             p.set_project(project, cx);
             p.set_workspace_root(root, cx);
-            if let Some((annotations, watching, ready)) = annotations {
-                p.sync_annotations(annotations, watching, ready, cx);
+            if let Some((annotations, ready)) = annotations {
+                p.sync_annotations(annotations, ready, cx);
             }
         });
     }

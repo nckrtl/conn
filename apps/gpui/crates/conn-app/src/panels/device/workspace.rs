@@ -922,24 +922,6 @@ fn render_controls_rail(
                     });
                 })
             },
-            on_send_waiting: {
-                let entity = entity.clone();
-                Rc::new(move |_, cx| {
-                    entity.update(cx, |p, cx| {
-                        p.annotations.queue_open = false;
-                        cx.emit(AnnotationAction::SendWaiting);
-                        cx.notify();
-                    });
-                })
-            },
-            on_toggle_watch: {
-                let entity = entity.clone();
-                Rc::new(move |_, cx| {
-                    entity.update(cx, |_, cx| {
-                        cx.emit(AnnotationAction::ToggleWatch);
-                    });
-                })
-            },
             on_remove_ids: {
                 let entity = entity.clone();
                 Rc::new(move |ids, _, cx| {

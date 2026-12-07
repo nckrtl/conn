@@ -1019,7 +1019,6 @@ impl Render for Composer {
                     .child(
                         div()
                             .id("chat-composer-below-card")
-                            .track_focus(&self.below_card_focus)
                             .w_full()
                             // Files dropped on the tray are not the composer's attachments.
                             .on_drop(cx.listener(|_, _: &ExternalPaths, _, cx| {

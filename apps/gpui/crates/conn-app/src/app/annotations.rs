@@ -1,9 +1,16 @@
-//! Annotations: the project's annotation state and the actions on it.
+//! Annotations: the project's annotation list, and the pins made in the Browser and Device panels.
+//!
+//! An annotation is a queued message. A pin goes to `annotations.create` with the thread that owns
+//! the panel tab it was made in, and Conn Server queues it in that thread's queue (starting it at
+//! once when the thread is idle). The queue pile draws it as a row. A new-thread draft keeps its
+//! pins until the thread launches, then queues them with `annotations.enqueue`.
 
 use conn_client::Connection;
+use conn_state::{BrowserTabId, PanelOwner, QueueRequest};
 use gpui_kit::Context;
 
 use super::ConnApp;
+use crate::panels::annotations::{AnnotationAction, CreateReply};
 
 /// The project queue the app follows: the open thread's project on the environment that owns
 /// it (`None` is the primary server), and the connection it subscribed on.
@@ -31,17 +38,44 @@ impl AnnotationSubscription {
     }
 }
 
-/// An annotation prompt on its way to a thread: the ids it sends and the ids the thread had
-/// before, put back when the server never takes it so the annotations can be sent again.
-pub(super) struct AnnotationSend {
-    prompt: String,
-    previous: Option<Vec<String>>,
+/// Where a new pin goes: the connection and project of the thread (or draft) that owns the panel
+/// it was made in.
+struct PinTarget {
+    connection: Connection,
+    project_id: String,
+    queue: PinQueue,
+}
+
+enum PinQueue {
+    /// `annotations.create` queues it in this thread.
+    Thread(String),
+    /// It waits for this new-thread draft to launch.
+    Draft(String),
+}
+
+/// What the app says when a pin cannot be saved because no server is reachable.
+const NOT_CONNECTED: &str = "Could not save the annotation: not connected.";
+
+/// The message for a create or enqueue the server refused. A session without
+/// `orchestration:operate` may make pins but not queue them in a thread.
+fn queue_error(err: &conn_client::ClientError) -> String {
+    let refused_scope = matches!(err, conn_client::ClientError::Rpc(value)
+        if value.to_string().contains("EnvironmentAuthorizationError"));
+    if refused_scope {
+        "Could not queue the annotation: this connection may not run agents \
+         (it lacks orchestration:operate)."
+            .to_owned()
+    } else {
+        format!(
+            "Could not save the annotation: {}",
+            crate::commands::format_client_error(err)
+        )
+    }
 }
 
 impl ConnApp {
     /// Synchronizes `annotations.subscribe` for the active project on the environment that owns
-    /// the open thread, pushes the queue into the Browser and Device panels and the chat's strip,
-    /// and runs Watch auto-dispatch when the active thread is idle.
+    /// the open thread, and pushes the list into the Browser and Device panels.
     pub(super) fn sync_annotations_state(
         &mut self,
         project_id: Option<&str>,
@@ -65,7 +99,7 @@ impl ConnApp {
             {
                 conn.unsubscribe_annotations(&old.project_id);
             }
-            // Another environment's or project's queue is never shown for this one.
+            // Another environment's or project's annotations are never shown for this one.
             self.annotations.clear();
             if let Some(project_id) = project_id {
                 if let Some(conn) = &connection {
@@ -79,24 +113,17 @@ impl ConnApp {
             }
         }
 
-        let thread_id = self.layout.selected_thread_id.clone();
-        let watching = thread_id
-            .as_deref()
-            .is_some_and(|id| self.annotation_watching_threads.contains(id));
         let project_ready = self
             .annotation_subscription
             .as_ref()
             .is_some_and(|subscription| subscription.connection.is_some());
 
         self.right_panel.update(cx, |panel, cx| {
-            panel.set_annotations(self.annotations.clone(), watching, project_ready, cx);
+            panel.set_annotations(self.annotations.clone(), project_ready, cx);
         });
-
-        self.maybe_auto_send_annotations(cx);
-        self.push_annotation_banner(cx);
     }
 
-    /// Takes a queue snapshot from `environment` (`None` is the primary server). Only the
+    /// Takes a list snapshot from `environment` (`None` is the primary server). Only the
     /// followed project on that same environment counts: two environments can share a project id.
     pub(super) fn apply_annotation_snapshot(
         &mut self,
@@ -116,263 +143,279 @@ impl ConnApp {
         }
     }
 
-    /// Forgets the followed queue, as a new primary connection starts.
+    /// Forgets the followed list, as a new primary connection starts. Launched drafts' threads
+    /// were reached over the old connection, so a late pin cannot queue there any more.
     pub(super) fn reset_annotations(&mut self) {
         self.annotation_subscription = None;
         self.annotations.clear();
-        self.annotation_last_sent.clear();
-        self.annotation_sends.clear();
+        self.launched_draft_threads.clear();
     }
 
-    /// Hands the open thread's annotation strip to the chat: hidden without a thread or project,
-    /// so switching threads never leaves the previous thread's strip behind.
-    fn push_annotation_banner(&mut self, cx: &mut Context<'_, Self>) {
-        let banner = self
-            .layout
-            .selected_thread_id
-            .as_deref()
-            .filter(|_| self.annotation_subscription.is_some() && self.draft.is_none())
-            .and_then(|thread_id| {
-                let watching = self.annotation_watching_threads.contains(thread_id);
-                let last_sent = self
-                    .annotation_last_sent
-                    .get(thread_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                crate::chat::annotation_banner(watching, None, &self.annotations, last_sent)
+    /// The thread (or draft) that owns the panel an annotation action came from: the one holding
+    /// browser tab `browser`, else the panel on screen (the Device panel).
+    pub(super) fn annotation_owner(&self, browser: Option<BrowserTabId>) -> Option<PanelOwner> {
+        match browser {
+            Some(id) => self
+                .thread_panels
+                .owner_of_browser(id, &self.right_panel_tabs),
+            None => self.thread_panels.owner().cloned(),
+        }
+    }
+
+    /// Where a pin made in `owner`'s panel goes. Only `owner`'s own environment counts: a thread
+    /// with the same id elsewhere never gets it.
+    fn pin_target(&self, owner: &PanelOwner) -> Result<PinTarget, String> {
+        if let Some(draft) = self.draft_session(&owner.thread) {
+            if self.panel_owner_of_draft(&draft.draft_id, &draft.project_id) != *owner {
+                return Err(NOT_CONNECTED.to_owned());
+            }
+            let connection = self
+                .connection_for_project(&draft.project_id)
+                .ok_or_else(|| NOT_CONNECTED.to_owned())?;
+            return Ok(PinTarget {
+                connection,
+                project_id: draft.project_id.clone(),
+                queue: PinQueue::Draft(draft.draft_id.clone()),
             });
-        self.chat
-            .update(cx, |chat, cx| chat.set_annotation_banner(banner, cx));
-    }
-
-    /// `Stop` on the chat's annotation strip: turns Watch off for the open thread.
-    pub(super) fn stop_watching_annotations(&mut self, cx: &mut Context<'_, Self>) {
-        let watching = self
-            .layout
-            .selected_thread_id
-            .as_deref()
-            .is_some_and(|id| self.annotation_watching_threads.contains(id));
-        if watching {
-            self.handle_annotation_action(
-                crate::panels::annotations::AnnotationAction::ToggleWatch,
-                cx,
-            );
         }
-    }
-
-    pub(super) fn maybe_auto_send_annotations(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(thread_id) = self.layout.selected_thread_id.clone() else {
-            return;
-        };
-        let watching = self.annotation_watching_threads.contains(&thread_id);
-        let thread_idle = !self
-            .thread(&thread_id)
-            .is_some_and(|timeline| timeline.working);
-        let last_sent = self
-            .annotation_last_sent
-            .get(&thread_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let to_send =
-            conn_state::waiting_ids_to_send(watching, thread_idle, &self.annotations, last_sent);
-        if to_send.is_empty() {
-            return;
+        if self.panel_owner_of_thread(&owner.thread) != *owner {
+            return Err(NOT_CONNECTED.to_owned());
         }
-        // Watch sends once per set of ids: a refused send is not retried on every sync.
-        self.dispatch_annotations(thread_id, to_send, false, cx);
+        let project_id = self
+            .shell
+            .find_thread(&owner.thread)
+            .map(|thread| thread.project_id.clone())
+            // A linked thread opened before its environment's list arrived: the followed
+            // project is the open thread's.
+            .or_else(|| {
+                (self.layout.selected_thread_id.as_deref() == Some(owner.thread.as_str()))
+                    .then(|| {
+                        self.annotation_subscription
+                            .as_ref()
+                            .map(|subscription| subscription.project_id.clone())
+                    })
+                    .flatten()
+            })
+            .ok_or_else(|| "Could not save the annotation: its thread is gone.".to_owned())?;
+        let connection = self
+            .connection_for_thread(&owner.thread)
+            .ok_or_else(|| NOT_CONNECTED.to_owned())?;
+        Ok(PinTarget {
+            connection,
+            project_id,
+            queue: PinQueue::Thread(owner.thread.clone()),
+        })
     }
 
-    /// Sends the orchestrator prompt for the waiting annotations `ids` to `thread_id` and marks
-    /// them sent, unless one is still on its way to that thread. Without a connection nothing is marked, so they stay waiting. With `retry`, a
-    /// send the server refuses or never answers marks them unsent again.
-    fn dispatch_annotations(
+    /// Shows `error` in the chat when `owner`'s thread or draft is still on screen; the panel
+    /// shows it next to the pin either way.
+    fn show_annotation_error(
         &mut self,
-        thread_id: String,
-        ids: Vec<String>,
-        retry: bool,
+        owner: Option<&PanelOwner>,
+        error: String,
         cx: &mut Context<'_, Self>,
     ) {
-        // One annotation prompt at a time per thread: a second Send (the Browser popover still
-        // offers it) while the first waits for the server would overwrite what a refusal puts
-        // back, and both prompts carry the same annotations.
-        if self.annotation_sends.contains_key(&thread_id) {
+        if owner.is_some_and(|owner| self.thread_panels.owner() != Some(owner)) {
             return;
         }
-        let Some(connection) = self.context_connection() else {
-            if retry {
-                self.chat.update(cx, |chat, cx| {
-                    chat.set_error(
-                        Some("Could not send annotations: not connected.".to_owned()),
-                        cx,
-                    );
-                });
-            }
-            return;
-        };
-        let prompt = conn_state::build_annotation_prompt(&self.annotations);
-        let previous = self.annotation_last_sent.insert(thread_id.clone(), ids);
-        if retry {
-            self.annotation_sends.insert(
-                thread_id.clone(),
-                AnnotationSend {
-                    prompt: prompt.clone(),
-                    previous,
-                },
-            );
-        }
-        self.dispatch_message(
-            connection,
-            thread_id,
-            prompt,
-            Vec::new(),
-            crate::chat::SendDispatch::Auto,
-            None,
-            cx,
-        );
-    }
-
-    /// The send of `text` to `thread_id` ended. When it was an annotation prompt that did not
-    /// reach the thread, its annotations wait to be sent again. Returns whether it was one: the
-    /// prompt was never typed, so a failure must not put it in the thread's composer draft.
-    pub(super) fn settle_annotation_send(
-        &mut self,
-        thread_id: &str,
-        text: &str,
-        sent: bool,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        if self
-            .annotation_sends
-            .get(thread_id)
-            .is_none_or(|send| send.prompt != text)
-        {
-            return false;
-        }
-        let Some(send) = self.annotation_sends.remove(thread_id) else {
-            return false;
-        };
-        if sent {
-            return true;
-        }
-        match send.previous {
-            Some(previous) => self
-                .annotation_last_sent
-                .insert(thread_id.to_owned(), previous),
-            None => self.annotation_last_sent.remove(thread_id),
-        };
-        self.push_annotation_banner(cx);
-        true
-    }
-
-    /// The connection and project of the followed queue, for `annotations.create` / `.remove`.
-    fn annotation_target(&self) -> Option<(Connection, String)> {
-        let subscription = self.annotation_subscription.as_ref()?;
-        Some((
-            subscription.connection.clone()?,
-            subscription.project_id.clone(),
-        ))
+        self.chat
+            .update(cx, |chat, cx| chat.set_error(Some(error), cx));
     }
 
     pub(super) fn handle_annotation_action(
         &mut self,
-        action: crate::panels::annotations::AnnotationAction,
+        action: AnnotationAction,
+        owner: Option<PanelOwner>,
         cx: &mut Context<'_, Self>,
     ) {
-        use crate::panels::annotations::AnnotationAction;
-
         match action {
-            AnnotationAction::Create(annotation) => {
-                let Some((conn, project_id)) = self.annotation_target() else {
-                    return;
-                };
-                let input = conn_contract::AnnotationCreateInput {
-                    project_id,
-                    annotation,
-                };
-                cx.spawn(async move |_, _| {
-                    let _ = crate::live::RT
-                        .spawn(async move {
-                            let res = conn
-                                .call::<conn_contract::AnnotationCreateInput, conn_contract::AnnotationCreateResult>(
-                                    "annotations.create",
-                                    &input,
-                                )
-                                .await;
-                            if let Err(err) = res {
-                                eprintln!("annotations.create failed: {err}");
-                            }
-                        })
-                        .await;
-                })
-                .detach();
+            AnnotationAction::Create { capture, reply } => {
+                self.create_annotation(capture, owner, reply, cx);
             }
             AnnotationAction::Remove { ids } => {
                 if ids.is_empty() {
                     return;
                 }
-                let Some((conn, project_id)) = self.annotation_target() else {
+                let Some(target) = owner.as_ref().and_then(|o| self.pin_target(o).ok()) else {
                     return;
                 };
-                let input = conn_contract::AnnotationRemoveInput {
-                    project_id,
-                    ids: Some(ids),
-                    scope: None,
-                };
-                cx.spawn(async move |_, _| {
-                    let _ = crate::live::RT
-                        .spawn(async move {
-                            let res = conn
-                                .call::<conn_contract::AnnotationRemoveInput, conn_contract::AnnotationRemoveResult>(
-                                    "annotations.remove",
-                                    &input,
-                                )
-                                .await;
-                            if let Err(err) = res {
-                                eprintln!("annotations.remove failed: {err}");
-                            }
-                        })
-                        .await;
-                })
-                .detach();
-            }
-            AnnotationAction::SendWaiting => {
-                let waiting_ids: Vec<String> = self
-                    .annotations
-                    .iter()
-                    .filter(|r| {
-                        conn_state::annotation_state(r) == conn_state::AnnotationQueueState::Waiting
-                    })
-                    .map(|r| r.id.clone())
-                    .collect();
-                if waiting_ids.is_empty() {
-                    return;
-                }
-                match (self.draft.is_some(), self.layout.selected_thread_id.clone()) {
-                    (false, Some(thread_id)) => {
-                        self.dispatch_annotations(thread_id, waiting_ids, true, cx);
-                        self.push_annotation_banner(cx);
-                    }
-                    // A new-thread draft launches with the prompt.
-                    _ => {
-                        let prompt = conn_state::build_annotation_prompt(&self.annotations);
-                        self.send_prompt(prompt, cx);
+                if let PinQueue::Draft(draft_id) = &target.queue {
+                    for id in &ids {
+                        self.draft_annotation_pins.remove(draft_id, id);
                     }
                 }
-            }
-            AnnotationAction::ToggleWatch => {
-                let Some(thread_id) = self.layout.selected_thread_id.clone() else {
-                    return;
-                };
-                if !self.annotation_watching_threads.remove(&thread_id) {
-                    self.annotation_watching_threads.insert(thread_id);
-                }
-                let project_id = self
-                    .annotation_subscription
-                    .as_ref()
-                    .map(|subscription| subscription.project_id.clone());
-                self.sync_annotations_state(project_id.as_deref(), cx);
-                cx.notify();
+                let request =
+                    QueueRequest::RemoveAnnotations(conn_contract::AnnotationRemoveInput {
+                        project_id: target.project_id,
+                        ids: Some(ids),
+                        scope: None,
+                    });
+                self.send_annotation_request(target.connection, request, None, cx);
             }
         }
+    }
+
+    /// Saves a pin made in `owner`'s panel: queued in that thread, or kept for the draft.
+    fn create_annotation(
+        &mut self,
+        capture: conn_contract::AnnotationCapture,
+        owner: Option<PanelOwner>,
+        reply: Option<CreateReply>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let target = owner
+            .as_ref()
+            .ok_or_else(|| NOT_CONNECTED.to_owned())
+            .and_then(|owner| self.pin_target(owner));
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => {
+                if let Some(reply) = &reply {
+                    reply.send(Err(error.clone()), cx);
+                }
+                self.show_annotation_error(owner.as_ref(), error, cx);
+                return;
+            }
+        };
+        let request = match &target.queue {
+            PinQueue::Thread(thread_id) => {
+                conn_state::create_annotation_in_thread(&target.project_id, capture, thread_id)
+            }
+            // A draft has no thread yet: the pin waits, unqueued, until it launches.
+            PinQueue::Draft(_) => {
+                QueueRequest::CreateAnnotation(Box::new(conn_contract::AnnotationCreateInput {
+                    project_id: target.project_id.clone(),
+                    annotation: capture,
+                    thread_id: None,
+                }))
+            }
+        };
+        let Some((method, payload)) = request.rpc() else {
+            return;
+        };
+        let connection = target.connection.clone();
+        let generation = self.connection_gen;
+        cx.spawn(async move |this, cx| {
+            let result = crate::live::RT
+                .spawn(async move { connection.call_json(method, payload).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let outcome = match result {
+                    Ok(Ok(value)) => {
+                        conn_contract::from_json::<conn_contract::AnnotationCreateResult>(value)
+                            .map(|created| created.annotation)
+                            .map_err(|err| format!("Could not save the annotation: {err}"))
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!("annotations.create failed: {err}");
+                        Err(queue_error(&err))
+                    }
+                    Err(err) => Err(format!("Could not save the annotation: {err}")),
+                };
+                match &outcome {
+                    Ok(record) => {
+                        if let PinQueue::Draft(draft_id) = &target.queue
+                            && app.connection_gen == generation
+                        {
+                            app.keep_draft_pin(draft_id, &target.project_id, &record.id, cx);
+                        }
+                    }
+                    Err(error) => app.show_annotation_error(owner.as_ref(), error.clone(), cx),
+                }
+                if let Some(reply) = &reply {
+                    reply.send(outcome, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A draft's pin was saved: it waits for the draft's thread, or queues there now when the
+    /// draft launched while the pin was on its way.
+    fn keep_draft_pin(
+        &mut self,
+        draft_id: &str,
+        project_id: &str,
+        annotation_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match self.launched_draft_threads.get(draft_id).cloned() {
+            Some((thread_id, connection)) => {
+                let request = conn_state::enqueue_annotations(
+                    project_id,
+                    &thread_id,
+                    vec![annotation_id.to_owned()],
+                );
+                self.send_annotation_request(connection, request, None, cx);
+            }
+            None => self
+                .draft_annotation_pins
+                .add(draft_id, project_id, annotation_id),
+        }
+    }
+
+    /// Draft `draft_id` launched as `thread_id` over `connection`: its pins queue there, in the
+    /// order they were made.
+    pub(super) fn queue_draft_pins(
+        &mut self,
+        draft_id: &str,
+        thread_id: &str,
+        connection: Connection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.launched_draft_threads.insert(
+            draft_id.to_owned(),
+            (thread_id.to_owned(), connection.clone()),
+        );
+        if let Some(request) = self.draft_annotation_pins.launched(draft_id, thread_id) {
+            self.send_annotation_request(connection, request, None, cx);
+        }
+    }
+
+    /// Sends an annotation request from the queue (`annotations.remove`, `.update`, `.enqueue`)
+    /// and shows a refusal in the chat. `failed` is what the chat says before the server's reason.
+    pub(super) fn send_annotation_request(
+        &mut self,
+        connection: Connection,
+        request: QueueRequest,
+        failed: Option<&'static str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some((method, payload)) = request.rpc() else {
+            return;
+        };
+        let generation = self.connection_gen;
+        cx.spawn(async move |this, cx| {
+            let result = crate::live::RT
+                .spawn(async move { connection.call_json(method, payload).await })
+                .await;
+            let error = match result {
+                Ok(Ok(_)) => return,
+                Ok(Err(err)) => {
+                    eprintln!("{method} failed: {err}");
+                    match (method, failed) {
+                        (conn_state::ANNOTATIONS_ENQUEUE, _) => queue_error(&err),
+                        (_, Some(failed)) => {
+                            format!("{failed}: {}", crate::commands::format_client_error(&err))
+                        }
+                        (_, None) => {
+                            format!(
+                                "Could not change the annotation: {}",
+                                crate::commands::format_client_error(&err)
+                            )
+                        }
+                    }
+                }
+                Err(err) => format!("Could not change the annotation: {err}"),
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.connection_gen != generation && method != conn_state::ANNOTATIONS_ENQUEUE {
+                    return;
+                }
+                app.chat
+                    .update(cx, |chat, cx| chat.set_error(Some(error), cx));
+            });
+        })
+        .detach();
     }
 }

@@ -805,7 +805,7 @@ impl Render for ChatView {
         }
 
         self.clear_stale_queue_drag(cx);
-        self.refresh_request_stack();
+        self.refresh_request_stack(cx);
         let draft_key = if let Some(draft) = &self.draft {
             Some(composer_state::new_thread_draft_key(&draft.draft_id))
         } else {
@@ -986,7 +986,6 @@ impl Render for ChatView {
 
         let provider_banner = self.render_provider_banner(cx);
         let request_stack = self.render_request_stack(window, cx);
-        let annotation_banner = self.render_annotation_banner(cx);
         let queue_tray = self.render_queue_tray(cx);
         let queue_menu = self.render_queue_menu(window, cx);
 
@@ -1041,8 +1040,6 @@ impl Render for ChatView {
                     .size_full(),
                 )
                 .when_some(request_stack, |lane, stack| lane.child(stack))
-                // The annotation strip sits right above the prompt box (and its queue tray).
-                .when_some(annotation_banner, |lane, banner| lane.child(banner))
                 // The queued messages sit in a tray whose bottom edge tucks behind the composer.
                 .when_some(queue_tray, |lane, tray| lane.child(tray))
                 .child(self.composer.clone()),

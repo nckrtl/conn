@@ -310,6 +310,73 @@ fn hovering_the_objective_shows_no_last_check_reason() {
     }
 }
 
+/// The queue pile (#673: an annotation and a message) above the card and the goal tray under it
+/// share the composer lane: the pile tucks behind the card's top, the tray behind its bottom.
+#[test]
+fn the_pile_and_the_goal_tray_share_the_composer_lane() {
+    use crate::ui_tests::annotation_queue::{Queued, queued_thread};
+    let mut ctx = headless_context();
+    for (theme_id, theme) in THEMES {
+        let mut thread = queued_thread(
+            THREAD,
+            true,
+            &[
+                Queued::Annotation("ann-4", 4, "Rename the gray button for typing"),
+                Queued::Message("Then apply the styles quickly"),
+            ],
+        );
+        thread.synchronized = true;
+        let (window, _) =
+            open_thread_scene_with(&mut ctx, theme_id, WIDTH_PX, HEIGHT_PX, thread, |shell| {
+                let row = shell
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == THREAD)
+                    .unwrap_or_else(|| panic!("no kitchen-sink thread"));
+                row.provider_instance_id = "claudeAgent".to_owned();
+                row.goal = Some(
+                    conn_contract::from_json(json!({
+                        "status": "active", "objective": "Make every test in the suite pass",
+                        "checks": 1
+                    }))
+                    .unwrap_or_else(|error| panic!("bad goal row: {error}")),
+                );
+            });
+        settle(&mut ctx, window);
+        let card = bounds_of(&mut ctx, window, "Message input card");
+        let annotation = bounds_of(
+            &mut ctx,
+            window,
+            "Annotation 1 of 2: Rename the gray button for typing",
+        );
+        let tray = strip_bounds(&mut ctx, window);
+        assert!(
+            annotation.bottom() <= card.top() + gpui_kit::px(1.0)
+                && annotation.bottom() > card.top() - gpui_kit::px(40.0),
+            "{theme}: the pile's first row sits on the card: {annotation:?} over {card:?}"
+        );
+        assert!(
+            (f32::from(tray.top()) - (f32::from(card.bottom()) - TUCK_PX)).abs() <= 1.0,
+            "{theme}: the tray tucks under the card: {tray:?} under {card:?}"
+        );
+        if let Some(dir) = std::env::var_os("CONN_GOAL_SHOTS_DIR") {
+            let image = ctx
+                .capture_screenshot(window)
+                .unwrap_or_else(|error| panic!("no screenshot: {error}"));
+            let scale = image.width() as f32 / WIDTH_PX;
+            let dev = |points: f32| (points * scale).round().max(0.0) as u32;
+            let top = dev(f32::from(annotation.top()) - 40.0);
+            let bottom = dev(f32::from(tray.bottom()) + 12.0).min(image.height());
+            let left = dev(f32::from(card.left()) - 24.0);
+            let right = dev(f32::from(card.right()) + 24.0).min(image.width());
+            image::imageops::crop_imm(&image, left, top, right - left, bottom - top)
+                .to_image()
+                .save(Path::new(&dir).join(format!("pile-and-tray-{theme}.png")))
+                .unwrap_or_else(|error| panic!("no PNG: {error}"));
+        }
+    }
+}
+
 /// Renders each goal scene in dark and light to `<dir>/<prefix>-<theme>-<scene>.png`.
 ///
 /// `CONN_GOAL_SHOTS_DIR=<dir> CONN_GOAL_SHOTS_PREFIX=after cargo test -p conn-app

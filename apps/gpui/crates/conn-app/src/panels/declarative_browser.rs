@@ -364,7 +364,7 @@ pub(crate) struct DeclarativeBrowserPanel {
     environment_id: Option<String>,
     history_project: Option<String>,
     history_hostname: Option<String>,
-    annotations: Option<(Vec<AnnotationRecord>, bool, bool)>,
+    annotations: Option<(Vec<AnnotationRecord>, bool)>,
     owner_key: String,
     thread_id: Option<String>,
     project_id: Option<String>,
@@ -543,11 +543,10 @@ impl DeclarativeBrowserPanel {
     pub(crate) fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
-        watching: bool,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations = Some((annotations, watching, project_ready));
+        self.annotations = Some((annotations, project_ready));
         self.refresh_active_surface_context(cx);
         cx.notify();
     }
@@ -570,8 +569,8 @@ impl DeclarativeBrowserPanel {
         browser.update(cx, |b, cx| {
             b.set_project(project, cx);
             b.set_workspace_root(root, cx);
-            if let Some((records, watching, ready)) = annotations {
-                b.sync_annotations(records, watching, ready, cx);
+            if let Some((records, ready)) = annotations {
+                b.sync_annotations(records, ready, cx);
             }
         });
     }
@@ -773,8 +772,8 @@ impl DeclarativeBrowserPanel {
                 b.set_environment(environment, cx);
             }
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, watching, ready)) = annotations {
-                b.sync_annotations(records, watching, ready, cx);
+            if let Some((records, ready)) = annotations {
+                b.sync_annotations(records, ready, cx);
             }
         });
 
@@ -2861,7 +2860,7 @@ mod tests {
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
-                p.sync_annotations(Vec::new(), false, true, cx);
+                p.sync_annotations(Vec::new(), true, cx);
                 p.handle_child_outbound(
                     PanelOutbound::Render {
                         tree: sample_tree(""),

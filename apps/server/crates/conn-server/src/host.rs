@@ -697,6 +697,10 @@ impl EngineHost for Host {
         let tasks = deleted
             .then(|| features.and_then(|f| f.scheduled_tasks.clone()))
             .flatten();
+        // A deleted thread holds no annotations: they stay, without its `queuedThreadId`.
+        let annotations = deleted
+            .then(|| features.and_then(|f| f.annotations.clone()))
+            .flatten();
         let thread_id = thread_id.to_owned();
         Box::pin(async move {
             // Each step runs whatever the others did; their errors come back together, so the
@@ -720,6 +724,11 @@ impl EngineHost for Host {
                 && let Err(e) = tasks.delete_for_thread(&thread_id).await
             {
                 errors.push(format!("deleting the thread's scheduled tasks: {e}"));
+            }
+            if let Some(annotations) = annotations
+                && let Err(e) = annotations.thread_deleted(&thread_id).await
+            {
+                errors.push(format!("releasing the thread's annotations: {e}"));
             }
             if let Some(devices) = devices {
                 match tokio::time::timeout(

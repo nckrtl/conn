@@ -29,6 +29,19 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Annotations as queued runs (2026-12-06):** an annotation is a queued message. A run of
+kind `annotation` carries `annotationProjectId`, `annotationIds` and a snapshot of each
+annotation, and sits in its thread's queue like any message: reorder, cancel, send now and
+restart use the queue's own commands. `annotations.create` with `threadId` queues the new pin
+in that thread in the same call, and `annotations.enqueue` queues existing ids (recovery, a new
+thread's draft pins). When an annotation run starts, the annotation runs of the same project
+right behind it join it, done annotations drop out, and the server builds one orchestrator
+prompt (ids named, claims by id only). A run with only done annotations is skipped. Every
+annotation change refreshes the queued runs under the project lock, and the server refreshes
+them once at start. `annotations.update` edits a comment; `annotations.remove` cancels an
+emptied run. `queuedThreadId` on the record scopes a claim without an id; deleting the thread
+clears it. Not done yet: the GPUI and iPhone clients still build their own prompt.
+
 **Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
 Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.
 `conn_environment_links` merges `GET /environments` (5 s bound; stored links alone when the
@@ -1587,6 +1600,7 @@ builder with a test that fails without the fix.
 - **Release `conn-server-v0.6.6`**: consume Orbit Relay over NATS WSS for managed revocations and realtime events (#592); rename `conn-wire` to `conn-ws` (#591); scoped project/annotation/local-launch fixes (#587, #588, #589, #590). The version bump is its own PR.
 - **Release `conn-server-v0.7.0`**: migrate `conn-server` app layer to `laravel-rust` with `app.sqlite` migrations and encrypted secret/session storage (#595, #596); four rounds of persistence, auth, import, and process-boundary hardening (#597, #598). The version bump is its own PR.
 - **Release `conn-server-v0.7.1`**: reach Orbit environments on demand through held sessions with authenticated `orbitHeld` provenance and default-on linking on Orbit servers (#617); remove `conn_environment_link` and connection cards (#605); rename `orbit-relay` to `orbit-nats` (#603), move Orbit profile sync to NATS `PROFILE_NOTICES` (#608), and drop the legacy Reverb fallback (#619); steer/engine and MCP host-bridge/scoping fixes (#564, #606, #610, #615, #616, #618). The version bump is its own PR.
+- **Release `conn-server-v0.7.2`**: annotations as queued runs (`annotations.create` with `threadId`, `annotations.update`, `annotations.enqueue`; #661); show a pending approval before a pending question in the shell row (#666); let concurrent secret sweeps tolerate already-removed files (#662); adopt and promote subagents on the same server (#635); delegate fixes (#634, #637); serde_json 1.0.157 for RUSTSEC-2026-0649 (#674); test fixes (#669, #670, #671). The version bump is its own PR.
 
 ## Partly followed to Conn `444f032be7` (the 2026-11-18 sync)
 

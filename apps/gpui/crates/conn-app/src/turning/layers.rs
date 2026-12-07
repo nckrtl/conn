@@ -4,7 +4,7 @@
 //! (`masksToBounds`, the slot's content mask) and in it a glyph layer: the glyph colour as its
 //! background and the SVG, rasterised at the screen's scale, as its mask. A
 //! `transform.rotation.z` animation on each glyph layer turns it once every
-//! [`TURN_SECONDS`](super::TURN_SECONDS), hinted at 15 frames a second; the render server runs
+//! [`TURN_SECONDS`](super::TURN_SECONDS), hinted at 8 frames a second; the render server runs
 //! it.
 //!
 //! Every glyph shares one phase: the root layer's timeline. Stopping sets the root's `speed` to
@@ -32,6 +32,11 @@ use super::{Layers, Phase, Slot, TURN_SECONDS, snap};
 /// The root timeline's time at phase 0. Any positive value: the animations begin here.
 const T0: f64 = 1.0;
 const ANIMATION_KEY: &str = "conn.turning";
+/// The turn's frame-rate hint (Nick, 2026-12-07: about 8 a second), and the range the system
+/// may pick from.
+const FRAME_RATE: f32 = 8.0;
+const MIN_FRAME_RATE: f32 = 6.0;
+const MAX_FRAME_RATE: f32 = 12.0;
 
 /// Layer property changes that must not animate implicitly.
 const STILL_KEYS: [&str; 12] = [
@@ -88,7 +93,11 @@ impl CaLayers {
         // SAFETY: `-[NSView layer]` takes no arguments and returns a `CALayer` or nil.
         let layer: Option<Retained<AnyObject>> = unsafe { objc2::msg_send![view, layer] };
         let host = layer?.downcast::<CAMetalLayer>().ok()?;
+        Some(Self::on_host(host))
+    }
 
+    /// Adds the root layer to `host`.
+    fn on_host(host: Retained<CAMetalLayer>) -> Self {
         let keys: Vec<Retained<NSString>> =
             STILL_KEYS.iter().map(|k| NSString::from_str(k)).collect();
         let null = NSNull::null();
@@ -117,7 +126,15 @@ impl CaLayers {
             root_frame: CGRect::default(),
         };
         layers.apply_phase();
-        Some(layers)
+        layers
+    }
+
+    /// The root layer's timing now: `(speed, timeOffset, the turn its local time shows)`.
+    #[cfg(any(test, feature = "badge-bench"))]
+    pub(crate) fn root_timing(&self) -> (f32, f64, f64) {
+        let local = self.root.convertTime_fromLayer(CACurrentMediaTime(), None);
+        let turns = ((local - T0) / f64::from(TURN_SECONDS)).rem_euclid(1.0);
+        (self.root.speed(), self.root.timeOffset(), turns)
     }
 
     /// Maps the phase onto the root's timing: running, its local time reads
@@ -162,8 +179,13 @@ impl CaLayers {
         turn.setRepeatCount(f32::INFINITY);
         turn.setBeginTime(T0);
         turn.setRemovedOnCompletion(false);
-        // A slow turn needs few frames: 11.25° a frame at 15 Hz is under a pixel at the rim.
-        turn.setPreferredFrameRateRange(CAFrameRateRange::new(8.0, 30.0, 15.0));
+        // A slow turn needs few frames: at 8 Hz the glyph turns 5.6° a frame, under half a
+        // pixel at a 10 pt glyph's rim.
+        turn.setPreferredFrameRateRange(CAFrameRateRange::new(
+            MIN_FRAME_RATE,
+            MAX_FRAME_RATE,
+            FRAME_RATE,
+        ));
         glyph.addAnimation_forKey(&turn, Some(&NSString::from_str(ANIMATION_KEY)));
         clip.addSublayer(&glyph);
         clip.setHidden(true);
@@ -320,6 +342,11 @@ impl Layers for CaLayers {
     fn turns(&self) -> f64 {
         self.phase.at(CACurrentMediaTime())
     }
+
+    #[cfg(feature = "badge-bench")]
+    fn root_timing(&self) -> Option<(f32, f64, f64)> {
+        Some(CaLayers::root_timing(self))
+    }
 }
 
 impl Drop for CaLayers {
@@ -363,4 +390,66 @@ fn srgb(color: Hsla) -> CFRetained<CGColor> {
         f64::from(rgba.b),
         f64::from(rgba.a),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The turn as the root layer's own clock shows it, against the phase the app keeps.
+    fn shown(layers: &CaLayers) -> f64 {
+        layers.root_timing().2
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        let d = (a - b).rem_euclid(1.0);
+        d.min(1.0 - d) < 0.005
+    }
+
+    /// Stopping pauses the root layer (`speed` 0) at the angle it had, it stays there however
+    /// long the window is at the back, and starting again carries on from that angle.
+    #[test]
+    fn the_root_layer_pauses_at_its_angle_and_resumes_from_it() {
+        let mut layers = CaLayers::on_host(CAMetalLayer::new());
+        let (speed, _, _) = layers.root_timing();
+        assert_eq!(
+            speed, 0.0,
+            "a new window's glyphs stand until it is in front"
+        );
+
+        layers.set_running(true);
+        assert_eq!(layers.root_timing().0, 1.0, "in front: the root runs");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            near(shown(&layers), layers.turns()),
+            "the layer shows the app's phase while it runs"
+        );
+        assert!(layers.turns() > 0.04, "it turned: {}", layers.turns());
+
+        layers.set_running(false);
+        let paused = layers.turns();
+        let (speed, offset, at) = layers.root_timing();
+        assert_eq!(speed, 0.0, "at the back: the root is paused");
+        assert!(
+            (offset - (T0 + paused * f64::from(TURN_SECONDS))).abs() < 1e-6,
+            "paused at its angle: timeOffset {offset}"
+        );
+        assert!(near(at, paused));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(near(shown(&layers), paused), "it stands while paused");
+        assert!(near(layers.turns(), paused));
+
+        layers.set_running(true);
+        assert_eq!(layers.root_timing().0, 1.0);
+        assert!(
+            near(shown(&layers), paused),
+            "it carries on from the same angle: {} vs {paused}",
+            shown(&layers)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(near(shown(&layers), layers.turns()));
+        assert!(!near(layers.turns(), paused), "and turns on");
+    }
 }

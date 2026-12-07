@@ -18,6 +18,8 @@ pub struct Annotation {
     pub claimed_at_iso: Option<String>,
     pub completed_at_iso: Option<String>,
     pub payload_json: String,
+    /// The thread whose queue the annotation was last put in.
+    pub queued_thread_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

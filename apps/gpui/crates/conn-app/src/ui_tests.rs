@@ -30,7 +30,7 @@ use crate::app::{ConnApp, register_keybindings};
 use crate::live::RT;
 use crate::theme::apply_kit_theme;
 
-mod annotation_banner;
+pub(crate) mod annotation_queue;
 mod annotations_popover;
 #[cfg(feature = "automation")]
 mod browser_commands;
@@ -62,6 +62,7 @@ mod preview_host;
 mod queue_tray;
 #[cfg(target_os = "macos")]
 mod render_redraws;
+mod request_order;
 mod seams;
 #[cfg(target_os = "macos")]
 mod selection_perf;

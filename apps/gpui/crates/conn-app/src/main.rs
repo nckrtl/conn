@@ -228,7 +228,7 @@ fn main() {
     }
 
     let mut application = gpui_kit::application().with_assets(superhero::AppAssets);
-    // The turning-glyph bench runs as an accessory app: no Dock icon, never activated.
+    // The turning-glyph bench runs as an accessory app: no Dock icon; only its `focused` phase activates it.
     #[cfg(all(target_os = "macos", feature = "badge-bench"))]
     if badge_bench::requested().is_some() {
         application = application.with_windowing(gpui_kit::WindowingRequest::Headless);

@@ -289,19 +289,21 @@ impl DevicePanel {
     pub(crate) fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
-        watching: bool,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations.sync(annotations, watching, project_ready);
+        self.annotations.sync(annotations, project_ready);
         cx.notify();
     }
 
     pub(super) fn submit_pending_annotation(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.annotations.saving {
+            return;
+        }
         let Some(point) = self.annotations.pending_pin.as_ref().map(|d| d.point) else {
             return;
         };
@@ -325,11 +327,25 @@ impl DevicePanel {
         let id = self.annotations.next_annotation_id();
         let capture =
             build_device_annotation_capture(id, comment, device_label, device_pathname, point);
-        self.annotations.cancel_pin();
-        self.annotations.comment_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+        // The pin stays open until the server saves it: a refusal keeps it, and its comment,
+        // with the error.
+        self.annotations.saving = true;
+        self.annotations.save_error = None;
+        let panel = cx.entity().downgrade();
+        let reply = super::annotations::CreateReply::new(move |result, cx| {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.annotations.saving = false;
+                match result {
+                    Ok(_) => panel.annotations.cancel_pin(),
+                    Err(error) => panel.annotations.save_error = Some(error),
+                }
+                cx.notify();
+            });
         });
-        cx.emit(AnnotationAction::Create(capture));
+        cx.emit(AnnotationAction::Create {
+            capture,
+            reply: Some(reply),
+        });
         cx.notify();
     }
 

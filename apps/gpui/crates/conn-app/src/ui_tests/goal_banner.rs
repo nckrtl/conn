@@ -118,6 +118,16 @@ impl Mounted {
         })
     }
 
+    /// The tray's accessible label in `window` as drawn.
+    fn strip_label_now(&self, window: &gpui_kit::Window) -> String {
+        window
+            .elements()
+            .iter()
+            .filter_map(|e| e.label().map(|l| l.to_string()))
+            .find(|l| l.starts_with("Goal active. "))
+            .expect("an active goal tray")
+    }
+
     /// The strip's accessible label, which carries everything it shows.
     fn strip_label(&self, cx: &mut TestAppContext) -> Option<String> {
         self.banner(cx).map(|b| b.a11y_label())
@@ -770,4 +780,48 @@ fn opening_another_thread_ends_the_goal_edit(cx: &mut TestAppContext) {
     });
     settle_timeline(cx, mounted.window);
     assert!(!mounted.shows(cx, "Save goal"), "the edit ended");
+}
+
+/// A click on the tray's background, glyph, title or objective leaves the composer's focus
+/// alone: only the buttons and the edit field take the keyboard.
+#[gpui_kit::test]
+fn clicking_the_tray_outside_its_controls_keeps_the_composer_focused(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+    let mut mounted = mount(cx);
+    mounted.push(cx, "claudeAgent", claude_goal(1, None));
+    let tray = cx
+        .update_window(mounted.window, |_, window, cx| {
+            window.render_frame(cx);
+            let label = mounted.strip_label_now(window);
+            window.find_by_label(&label).bounds()
+        })
+        .expect("mounted window");
+    let row_y = tray.bottom() - gpui_kit::px(18.0);
+    let spots = [
+        ("the glyph", tray.left() + gpui_kit::px(20.0)),
+        ("the title", tray.left() + gpui_kit::px(45.0)),
+        ("the objective", tray.left() + gpui_kit::px(200.0)),
+        ("the background", tray.right() - gpui_kit::px(90.0)),
+    ];
+    let mut typed = String::new();
+    for (name, x) in spots {
+        focus_composer(cx, &mounted);
+        let at = gpui_kit::point(x, row_y);
+        cx.update_window(mounted.window, |_, window, cx| {
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        })
+        .expect("mounted window");
+        settle_timeline(cx, mounted.window);
+        cx.update_window(mounted.window, |_, window, cx| window.input("x", cx))
+            .expect("mounted window");
+        settle_timeline(cx, mounted.window);
+        typed.push('x');
+        assert_eq!(
+            draft(cx, &mounted),
+            typed,
+            "a click on {name} kept the focus"
+        );
+    }
 }

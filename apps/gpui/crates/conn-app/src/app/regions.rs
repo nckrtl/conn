@@ -168,10 +168,8 @@ impl ConnApp {
         self.layout.sidebar_open
     }
 
-    /// Bench: the glyphs turn in the bench's window, which is never activated.
-    pub(crate) fn turning_ignores_focus(&mut self, cx: &mut Context<'_, Self>) {
-        self.regions
-            .turning
-            .update(cx, |host, _| host.ignore_focus());
+    /// Bench: the Core Animation root's timing, `(speed, timeOffset, shown turn)`.
+    pub(crate) fn turning_root_timing(&self, cx: &gpui_kit::App) -> Option<(f32, f64, f64)> {
+        self.regions.turning.read(cx).root_timing()
     }
 }

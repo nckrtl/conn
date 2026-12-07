@@ -380,6 +380,15 @@ impl Render for GoalTray {
 }
 
 impl ChatView {
+    /// Whether a tray button or the edit field holds the focus.
+    pub(super) fn goal_tray_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.goal_focus.iter().any(|focus| focus.is_focused(window))
+            || self
+                .goal_edit
+                .as_ref()
+                .is_some_and(|edit| edit.input.focus_handle(cx).contains_focused(window, cx))
+    }
+
     /// Gives the chat its goal tray's turning-glyph slots on the window's turning host.
     pub(crate) fn set_goal_turning(&mut self, slots: crate::turning::TurningSlots) {
         self.goal_turning = Some(slots);
@@ -765,6 +774,11 @@ impl ChatView {
             .child(actions);
 
         let tray = super::selection::owns_presses(div().id("chat-goal-banner"))
+            // A press on the tray outside its buttons and field keeps the focus where it is:
+            // the buttons and field take it themselves first, and no ancestor takes it after.
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
             .a11y(gpui_kit::Role::Status, "chat.goal.banner", banner.a11y_label())
             // The queue tray upside down: inset from the card's sides, its top behind the card.
             .mx(px(queue_tray::TRAY_INSET_PX))

@@ -46,6 +46,8 @@ pub(super) const REFRESH: &str = "superhero/refresh.svg";
 pub(super) const REDO: &str = "superhero/redo.svg";
 /// `CornerDownRight`, the arrow into a reply: a queued message's glyph and the `Steer` button.
 pub(super) const REPLY_INDENT: &str = "superhero/reply-indent.svg";
+/// A queued annotation's row in the queue pile.
+pub(super) const COMMENT_TEXT: &str = "superhero/comment-text.svg";
 /// `Trash2` (remove a queued message).
 pub(super) const DELETE: &str = "superhero/delete.svg";
 /// `Ellipsis` (a queued message's `…` menu).

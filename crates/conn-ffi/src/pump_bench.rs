@@ -1207,7 +1207,8 @@ fn jumping_to_an_older_prompt_loads_up_to_it() {
 }
 
 /// Past the device's copy with no server to answer, the snapshot says the page failed, so the
-/// app can say why nothing came in; the next request clears it.
+/// app can say why nothing came in. Asking again keeps it up (no flicker on every scroll); a
+/// reconnect clears it.
 #[test]
 fn an_older_page_that_cannot_be_read_says_so() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
@@ -1227,12 +1228,119 @@ fn an_older_page_that_cannot_be_read_says_so() {
     assert_eq!(drawn_turns(&failed), (15..20).collect::<Vec<_>>());
     assert!(failed.has_earlier, "still worth asking again");
 
+    // Asking again while it fails keeps the notice up the whole time.
     let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
     assert!(state.earlier_in_flight.contains(LONG));
-    // Past the coalescing window of the last flush.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        published(&mut state).earlier_failed,
+        "no flicker while it asks"
+    );
+    let again = rt
+        .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
+        .expect("page in time")
+        .expect("page");
+    let _ = state.handle_control(again);
+    assert!(published(&mut state).earlier_failed);
+
+    // Connected again: the page may load now.
+    state.handle_event(ClientEvent::Status(
+        conn_client::ConnectionStatus::Connected,
+    ));
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         !published(&mut state).earlier_failed,
-        "asking again clears it"
+        "a reconnect clears it"
     );
+}
+
+/// Back from a thread opened from this one returns to the turns the reader had drawn; a fresh
+/// open starts on the newest five again.
+#[test]
+fn back_from_a_child_thread_keeps_the_drawn_turns() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
+    earlier(&rt, &mut state, &mut ctrl);
+    let read = earlier(&rt, &mut state, &mut ctrl);
+    assert_eq!(drawn_turns(&read), (45..60).collect::<Vec<_>>());
+
+    // A child thread in the same scope closes this one; Back resumes it.
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    let _ = state.handle_control(PumpControl::OpenThread(OTHER.into()));
+    let _ = state.handle_control(PumpControl::CloseThread(OTHER.into()));
+    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
+    let back = published(&mut state);
+    assert_eq!(
+        drawn_turns(&back),
+        (45..60).collect::<Vec<_>>(),
+        "the same turns"
+    );
+
+    // Opened anew from the list: the newest five.
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    let _ = state.handle_control(PumpControl::OpenThread(LONG.into()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        drawn_turns(&published(&mut state)),
+        (55..60).collect::<Vec<_>>()
+    );
+
+    // A resume with nothing kept (another connection) opens on the newest five too.
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    state.parked_windows.clear();
+    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        drawn_turns(&published(&mut state)),
+        (55..60).collect::<Vec<_>>()
+    );
+}
+
+/// One `turn-item.updated` event carrying the turn row `row`.
+fn turn_item_event(row: &Value, sequence: i64) -> Value {
+    let item = &row["item"];
+    json!({
+        "kind": "event",
+        "sequence": sequence,
+        "event": {
+            "id": format!("event:catch-up:{sequence}"),
+            "occurredAt": "2026-11-13T13:37:17.953Z",
+            "runId": item["runId"],
+            "threadId": LONG,
+            "type": "turn-item.updated",
+            "payload": item,
+        }
+    })
+}
+
+/// A device copy several prompts behind opens on the newest five turns once its catch-up lands,
+/// not on the five it drew first with the catch-up's turns added under them.
+#[test]
+fn a_stale_device_copy_opens_on_the_newest_five_turns() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let turns = Turns::new(30);
+    let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
+    // The device holds turns 10..20; ten more prompts were made elsewhere since.
+    let snapshot = turns.snapshot(LONG, 10, 20);
+    let sequence = snapshot["snapshotSequence"].as_i64().unwrap_or(0);
+    state.handle_event(thread(LONG, snapshot));
+    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
+    open(&rt, &mut state, &mut ctrl, LONG);
+    let stale = published(&mut state);
+    assert_eq!(drawn_turns(&stale), (15..20).collect::<Vec<_>>());
+
+    // The catch-up: the ten new turns, then the stream is current.
+    for (n, row) in turns.rows[20 * 5..30 * 5].iter().enumerate() {
+        let seq = sequence + 1 + i64::try_from(n).unwrap_or(0);
+        state.handle_event(thread(LONG, turn_item_event(row, seq)));
+    }
+    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
+    std::thread::sleep(Duration::from_millis(100));
+    let current = published(&mut state);
+    assert_eq!(drawn_turns(&current), (25..30).collect::<Vec<_>>());
+    assert!(current.has_earlier);
 }

@@ -175,6 +175,9 @@ pub(crate) enum Effect<C> {
     OpenThread {
         core: C,
         thread_id: String,
+        /// The app returns to the thread (Back from a thread opened from it, a reconnect): it
+        /// keeps the turns it drew. Otherwise it opens on the newest turns.
+        resume: bool,
     },
     /// From now on, the connection sends its bearer only to this environment.
     ExpectEnvironment {
@@ -645,6 +648,11 @@ impl<C: SessionCore> Machine<C> {
     /// The user opened a thread. Like the app, a scope shows one thread at a time, so another
     /// open thread is closed. It is subscribed now if connected, and on every later connection.
     pub(crate) fn open_thread(&mut self, thread_id: String) -> Effects<C> {
+        self.open_thread_as(thread_id, false)
+    }
+
+    /// [`Self::open_thread`]; `resume` keeps the turns the thread drew when it was last open.
+    pub(crate) fn open_thread_as(&mut self, thread_id: String, resume: bool) -> Effects<C> {
         let mut fx = Vec::new();
         let previous = self.open_thread.replace(thread_id.clone());
         if let Some(core) = self.core() {
@@ -654,7 +662,11 @@ impl<C: SessionCore> Machine<C> {
                     thread_id: previous,
                 });
             }
-            fx.push(Effect::OpenThread { core, thread_id });
+            fx.push(Effect::OpenThread {
+                core,
+                thread_id,
+                resume,
+            });
         }
         fx
     }
@@ -706,6 +718,7 @@ impl<C: SessionCore> Machine<C> {
                 .map(|thread_id| Effect::OpenThread {
                     core: core.clone(),
                     thread_id,
+                    resume: true,
                 }),
         );
         if manual {
@@ -1158,7 +1171,17 @@ impl ConnSession {
                     }
                 });
             }
-            Effect::OpenThread { core, thread_id } => core.open_thread(thread_id),
+            Effect::OpenThread {
+                core,
+                thread_id,
+                resume,
+            } => {
+                if resume {
+                    core.resume_thread(thread_id);
+                } else {
+                    core.open_thread(thread_id);
+                }
+            }
             Effect::CloseThread { core, thread_id } => core.close_thread(thread_id),
             Effect::ExpectEnvironment {
                 core,
@@ -1453,7 +1476,7 @@ impl ConnSession {
                         .map(crate::types::ThreadSnapshotMeta::from_shell);
                     // The newest turns, as the open thread draws them.
                     let mut window = conn_state::TurnWindow::new();
-                    window.settle(&thread.entries);
+                    window.settle(&thread.entries, thread.synchronized);
                     let start = window.start(&thread.entries);
                     crate::types::build_thread_snapshot_from(
                         &thread,
@@ -1654,6 +1677,12 @@ impl ConnSession {
     /// this session's connections.
     pub fn open_thread(&self, thread_id: String) {
         self.step(|m| m.open_thread(thread_id));
+    }
+
+    /// The user came back to this thread (Back from a thread opened from it): like
+    /// [`Self::open_thread`], keeping the turns it drew and where the reader was.
+    pub fn resume_thread(&self, thread_id: String) {
+        self.step(|m| m.open_thread_as(thread_id, true));
     }
 
     /// The user left this thread: unsubscribe it.

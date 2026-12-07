@@ -521,6 +521,45 @@ final class FeedScrollUITests: XCTestCase {
         XCTAssertEqual(device.pages, 0, "no older page without scrolling")
     }
 
+    /// Back from a thread opened from a link in an older turn returns to that turn, with the
+    /// turns drawn before; it does not reopen on the newest five.
+    func test12BackFromALinkedThreadKeepsThePlace() throws {
+        try openLong("back")
+        let feed = app.descendants(matching: .any)["thread.feed"]
+        let linkText = "Open child thread 188"
+        let link = app.links.matching(NSPredicate(format: "label CONTAINS %@", linkText)).firstMatch
+        let text = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", linkText)).firstMatch
+        for _ in 0..<8 where !(link.exists && link.isHittable) && !(text.exists && text.isHittable) {
+            feed.swipeDown(velocity: .slow)
+            wait(1.0)
+        }
+        let target = link.exists ? link : text
+        XCTAssertTrue(target.waitForExistence(timeout: 5), "the link in reply 188")
+        // Bring it well into view, away from the bars.
+        for _ in 0..<4 where target.frame.minY < 200 { drag(from: 0.4, to: 0.55) }
+        wait(1.0)
+        let rows = try probe().rows
+        let y = target.frame.minY
+        XCTAssertGreaterThan(rows, 15, "older turns were drawn")
+        shot("feed-12-before-link")
+        if link.exists { link.tap() } else {
+            text.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.5)).tap()
+        }
+        let child = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Filler thread 0")).firstMatch
+        XCTAssertTrue(child.waitForExistence(timeout: 10), "the linked thread opened")
+        wait(1.0)
+        app.buttons["Back"].firstMatch.tap()
+        wait(2.0)
+        let back = try probe()
+        shot("feed-12-after-back")
+        print("FEEDPROOF back probe=\(probeElement.value as? String ?? "")")
+        XCTAssertTrue(target.waitForExistence(timeout: 10), "back on the turn with the link")
+        print("FEEDPROOF back rows=\(rows)->\(back.rows) y=\(y)->\(target.frame.minY)")
+        XCTAssertEqual(back.rows, rows, "the same turns are drawn")
+        XCTAssertTrue(target.isHittable, "the link is still in view")
+        XCTAssertEqual(target.frame.minY, y, accuracy: 30, "where it was")
+    }
+
     /// Scrolling up draws five more turns at a time, from memory first and then from the server's
     /// pages, keeping the row in view where it was; the outline's older prompt loads down to it.
     func test11LongThreadPagesAndJumps() throws {

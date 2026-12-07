@@ -199,8 +199,11 @@ function buildLongTurns() {
         startedAt: at, completedAt: at, updatedAt: at });
     }
     const reply = [paragraph(n + 1), "", ...Array.from({ length: 2 + (n % 4) }, (_, k) => "- Point " + (k + 1) + " of reply " + (n + 1) + ".")].join("\n");
-    items.push(turnItem(run, "la" + n, "assistant", reply, at, id, ordinal * 1000000 + 2 + LONG_COMMANDS));
-    messages.push(message(run, "la" + n, "assistant", reply, at, id));
+    // A link to another thread in the same scope, thirteen turns from the end: past the first
+    // five turns, so reaching it takes paging, and Back from it should return to it.
+    const linked = n === LONG_TURNS - 13 ? "\n\nSee [Open child thread " + (n + 1) + "](conn://thread/primary/f0)." : "";
+    items.push(turnItem(run, "la" + n, "assistant", reply + linked, at, id, ordinal * 1000000 + 2 + LONG_COMMANDS));
+    messages.push(message(run, "la" + n, "assistant", reply + linked, at, id));
     turns.push({ run, items, messages, user, reply });
   }
   return turns;

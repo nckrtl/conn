@@ -38,6 +38,12 @@ struct ThreadView: View {
     @State private var historyRequest = UUID()
     /// The outline's prompt the feed scrolls to once its row is drawn (`readPrompt`).
     @State private var pendingJump: String?
+    /// The thread this view opened; when it appears again (Back from a thread opened from it),
+    /// it resumes with the turns it drew.
+    @State private var openedThread: String?
+    /// The snapshot the last request for earlier turns was made on: one request per snapshot,
+    /// so a scroll that reports the top many times asks once.
+    @State private var earlierAskedOn: String?
     /// When this thread opened, for the first-frame log.
     @State private var openedAt = Date.distantPast
     /// The open whose first frame was logged (`logFirstFrame`); a class, so body may set it.
@@ -84,6 +90,9 @@ struct ThreadView: View {
     private var snapshot: FfiThreadSnapshot? {
         if let readingWindow, readingWindow.threadId == threadId { return readingWindow }
         if let current = store.openThread, current.threadId == threadId { return current }
+        // Just covered by a thread opened from this one: its last feed, until `onDisappear`
+        // keeps its own copy. Without it the feed emptied for a moment and lost its place.
+        if let covered = store.coveredThread, covered.threadId == threadId { return covered }
         // Covered by a thread opened from a link: keep the feed, so Back returns to the same spot.
         return retainedSnapshot?.threadId == threadId ? retainedSnapshot : nil
     }
@@ -131,7 +140,10 @@ struct ThreadView: View {
     }
 
     private func loadEarlier() {
-        guard canReadEarlier, snapshot?.loadingEarlier != true else { return }
+        guard canReadEarlier, let snapshot, !snapshot.loadingEarlier else { return }
+        let key = "\(snapshot.entries.first?.entryId ?? "")|\(snapshot.entries.count)|\(snapshot.earlierFailed)"
+        guard key != earlierAskedOn else { return }
+        earlierAskedOn = key
         store.loadEarlier(threadId: threadId)
     }
 
@@ -340,7 +352,9 @@ struct ThreadView: View {
         }
         .task(id: threadId) {
             openedAt = Date()
-            store.openThread(threadId)
+            let resume = openedThread == threadId
+            openedThread = threadId
+            store.openThread(threadId, resume: resume)
         }
         .task(id: "\(threadId)|\(store.providersRevision)|\(snapshot?.modelLabel ?? "")") {
             modelPicker = await store.modelPicker(threadId: threadId)

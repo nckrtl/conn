@@ -2,8 +2,10 @@
 //! draws a few more, first from rows already in memory, then from rows the caller fetches (the
 //! device, then the server). A turn is a user prompt and everything up to the next one.
 //!
-//! The window starts at a prompt and keeps that prompt as its first row, so prompts arriving at
-//! the end never push the top out of view while the reader is there.
+//! Once the thread is current, or once the reader went up, the window starts at a prompt and
+//! keeps that prompt as its first row, so prompts arriving at the end never push the top out of
+//! view while the reader is there. Until then it is the newest few turns: a stale device copy
+//! that catches up opens on the newest turns, not on turns the catch-up pushed down.
 
 use crate::TimelineEntry;
 
@@ -45,6 +47,9 @@ pub struct TurnWindow {
     turns: usize,
     /// Turns to take from the next older rows that arrive, asked for by [`Self::earlier`].
     pending: usize,
+    /// The reader went up ([`Self::earlier`]) or to a prompt ([`Self::seek`]): the window
+    /// keeps its first prompt even before the thread is current.
+    engaged: bool,
 }
 
 impl Default for TurnWindow {
@@ -69,6 +74,7 @@ impl TurnWindow {
             first: None,
             turns: page,
             pending: 0,
+            engaged: false,
         }
     }
 
@@ -98,8 +104,9 @@ impl TurnWindow {
 
     /// Fixes the window to the current entries before they are drawn: it keeps its first prompt,
     /// takes the turns asked for from older rows that arrived, and finds its place again in a
-    /// fresh set of entries.
-    pub fn settle(&mut self, entries: &[TimelineEntry]) {
+    /// fresh set of entries. `synchronized` is whether the entries are current (the stream
+    /// caught up); before that the window pins its first prompt only once the reader went up.
+    pub fn settle(&mut self, entries: &[TimelineEntry], synchronized: bool) {
         let prompts = prompt_indices(entries);
         let mut start = self.start(entries);
         // Prompts above the window.
@@ -110,8 +117,10 @@ impl TurnWindow {
         }
         let shown = prompts.len() - prompts.partition_point(|&index| index < start);
         // A whole thread shorter than a page stays unpinned, so the newest page still fills it
-        // when a fuller snapshot replaces the rows.
-        if (start > 0 || shown >= self.page)
+        // when a fuller snapshot replaces the rows; so does a stale copy, whose catch-up adds
+        // turns at the end.
+        if (synchronized || self.engaged)
+            && (start > 0 || shown >= self.page)
             && let Some(entry) = entries.get(start)
         {
             self.first = Some(entry.id().to_owned());
@@ -124,6 +133,7 @@ impl TurnWindow {
     pub fn earlier(&mut self, entries: &[TimelineEntry], more_history: bool) -> Earlier {
         let prompts = prompt_indices(entries);
         let start = self.start(entries);
+        self.engaged = true;
         let above = prompts.partition_point(|&index| index < start);
         if above >= self.page {
             let first = prompts[above - self.page];
@@ -153,6 +163,7 @@ impl TurnWindow {
     /// Grows the window to the turn of entry `id` (a prompt from the outline), or says to fetch
     /// older rows to find it.
     pub fn seek(&mut self, entries: &[TimelineEntry], id: &str, more_history: bool) -> Seek {
+        self.engaged = true;
         let Some(index) = entries.iter().position(|entry| entry.id() == id) else {
             return if more_history {
                 Seek::Fetch
@@ -233,7 +244,7 @@ mod tests {
     fn opens_on_the_newest_five_turns() {
         let entries = turns(0, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u195");
         assert_eq!(entries.len() - window.start(&entries), 15);
         assert!(window.holds_back(&entries));
@@ -243,7 +254,7 @@ mod tests {
     fn a_short_thread_shows_whole() {
         let entries = turns(0, 3);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.start(&entries), 0);
         assert!(!window.holds_back(&entries));
     }
@@ -252,13 +263,13 @@ mod tests {
     fn scrolling_up_draws_five_more_from_memory() {
         let entries = turns(0, 12);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u2");
         // Two turns are left: both come in, and the other three of the step are fetched.
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.start(&entries), 0);
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
         assert_eq!(window.earlier(&entries, false), Earlier::Exhausted);
@@ -268,10 +279,10 @@ mod tests {
     fn the_last_turns_in_memory_come_in_when_nothing_older_exists() {
         let entries = turns(0, 7);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u2");
         assert_eq!(window.earlier(&entries, false), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.start(&entries), 0);
     }
 
@@ -279,19 +290,19 @@ mod tests {
     fn a_step_short_of_five_takes_the_rest_from_the_fetched_page() {
         let mut entries = turns(188, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u190");
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(
             first_id(&window, &entries),
             "u188",
             "the two held back come in at once"
         );
         entries.splice(0..0, turns(176, 188));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(
             first_id(&window, &entries),
             "u185",
@@ -304,26 +315,26 @@ mod tests {
         // The device held 5 turns; all are drawn.
         let mut entries = turns(195, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
         // The device's next page: 5 turns, all drawn.
         entries.splice(0..0, turns(190, 195));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u190");
         // The device ran out; the server's page has 12 turns: 5 drawn, 7 held back.
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
         entries.splice(0..0, turns(178, 190));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u185");
         assert!(window.holds_back(&entries));
         // The rest of that page comes from memory, without a fetch.
         assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u180");
         // Two are left: they come in and the next page gives three.
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
         entries.splice(0..0, turns(166, 178));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u175");
     }
 
@@ -331,17 +342,17 @@ mod tests {
     fn asking_again_while_the_page_is_on_its_way_keeps_the_step() {
         let mut entries = turns(188, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         // Two come in now and three are due from the page.
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
-        window.settle(&entries);
+        window.settle(&entries, true);
         // The reader is still near the top and asks again before the page lands.
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
-        window.settle(&entries);
+        window.settle(&entries, true);
         entries.splice(0..0, turns(176, 188));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u185");
     }
 
@@ -349,12 +360,12 @@ mod tests {
     fn a_failed_fetch_asks_again_for_one_page() {
         let mut entries = turns(195, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Fetch);
         entries.splice(0..0, turns(180, 195));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u190");
     }
 
@@ -362,24 +373,60 @@ mod tests {
     fn new_turns_at_the_end_keep_the_first_turn() {
         let mut entries = turns(0, 20);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u15");
         entries.extend(turns(20, 23));
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u15");
+    }
+
+    #[test]
+    fn a_stale_copy_that_catches_up_opens_on_the_newest_five() {
+        // The device's copy: 8 turns, drawn before the stream caught up.
+        let mut entries = turns(0, 8);
+        let mut window = TurnWindow::new();
+        window.settle(&entries, false);
+        assert_eq!(first_id(&window, &entries), "u3");
+        // The catch-up adds ten prompts made elsewhere, then the stream is current.
+        entries.extend(turns(8, 18));
+        window.settle(&entries, false);
+        assert_eq!(first_id(&window, &entries), "u13");
+        window.settle(&entries, true);
+        assert_eq!(first_id(&window, &entries), "u13");
+        // Current now: new prompts keep the first one.
+        entries.extend(turns(18, 20));
+        window.settle(&entries, true);
+        assert_eq!(first_id(&window, &entries), "u13");
+    }
+
+    #[test]
+    fn going_up_before_the_catch_up_keeps_the_readers_turns() {
+        let mut entries = turns(0, 12);
+        let mut window = TurnWindow::new();
+        window.settle(&entries, false);
+        assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
+        window.settle(&entries, false);
+        assert_eq!(first_id(&window, &entries), "u2");
+        entries.extend(turns(12, 20));
+        window.settle(&entries, false);
+        assert_eq!(
+            first_id(&window, &entries),
+            "u2",
+            "the reader's place stays"
+        );
     }
 
     #[test]
     fn a_fresh_snapshot_keeps_as_many_newest_turns() {
         let mut window = TurnWindow::new();
         let entries = turns(0, 30);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.earlier(&entries, true), Earlier::Revealed);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u20");
         // A reconnect's snapshot no longer holds u20: the newest ten turns again.
         let fresh = turns(25, 40);
-        window.settle(&fresh);
+        window.settle(&fresh, true);
         assert_eq!(first_id(&window, &fresh), "u30");
     }
 
@@ -387,17 +434,17 @@ mod tests {
     fn seeking_a_prompt_in_memory_grows_the_window_to_it() {
         let entries = turns(0, 50);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.seek(&entries, "u12", true), Seek::Shown);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u12");
         // A row inside a turn draws from its prompt.
         assert_eq!(window.seek(&entries, "b7", true), Seek::Shown);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u7");
         // A prompt already drawn changes nothing.
         assert_eq!(window.seek(&entries, "u40", true), Seek::Shown);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u7");
     }
 
@@ -405,10 +452,10 @@ mod tests {
     fn seeking_an_older_prompt_fetches_until_it_is_in_memory() {
         let mut entries = turns(195, 200);
         let mut window = TurnWindow::new();
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(window.seek(&entries, "u170", true), Seek::Fetch);
         entries.splice(0..0, turns(183, 195));
-        window.settle(&entries);
+        window.settle(&entries, true);
         // A seek's page is not drawn five turns at a time: it waits for the prompt.
         assert_eq!(first_id(&window, &entries), "u195");
         assert_eq!(window.seek(&entries, "u170", true), Seek::Fetch);
@@ -416,7 +463,7 @@ mod tests {
         assert_eq!(window.seek(&entries, "u170", true), Seek::Fetch);
         entries.splice(0..0, turns(159, 171));
         assert_eq!(window.seek(&entries, "u170", true), Seek::Shown);
-        window.settle(&entries);
+        window.settle(&entries, true);
         assert_eq!(first_id(&window, &entries), "u170");
         assert!(window.holds_back(&entries));
         assert_eq!(window.seek(&entries, "gone", false), Seek::Missing);

@@ -823,6 +823,7 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     
     /**
      * Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
+     * It opens on the newest turns.
      */
     func openThread(threadId: String) 
     
@@ -880,6 +881,12 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
      */
     func respondUserInput(threadId: String, requestId: String, answers: [FfiUserInputSubmission]) async throws 
+    
+    /**
+     * [`Self::open_thread`] for a thread the app returns to: it keeps the turns it drew when
+     * it was last open on this connection.
+     */
+    func resumeThread(threadId: String) 
     
     /**
      * Save in the thread settings sheet: switches `thread_id` to `model` on provider
@@ -1485,6 +1492,7 @@ open func modelPicker(threadId: String, query: String, toggled: [String], pendin
     
     /**
      * Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
+     * It opens on the newest turns.
      */
 open func openThread(threadId: String)  {try! rustCall() {
         uniffiCallStatus in
@@ -1638,6 +1646,19 @@ open func respondUserInput(threadId: String, requestId: String, answers: [FfiUse
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * [`Self::open_thread`] for a thread the app returns to: it keeps the turns it drew when
+     * it was last open on this connection.
+     */
+open func resumeThread(threadId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_resume_thread(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2053,6 +2074,12 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func restore(saved: FfiSavedSession?) 
     
+    /**
+     * The user came back to this thread (Back from a thread opened from it): like
+     * [`Self::open_thread`], keeping the turns it drew and where the reader was.
+     */
+    func resumeThread(threadId: String) 
+    
     func retry() 
     
     func signOut() 
@@ -2338,6 +2365,19 @@ open func restore(saved: FfiSavedSession?)  {try! rustCall() {
     uniffi_conn_ffi_fn_method_connsession_restore(
             self.uniffiCloneHandle(),
         FfiConverterOptionTypeFfiSavedSession.lower(saved),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The user came back to this thread (Back from a thread opened from it): like
+     * [`Self::open_thread`], keeping the turns it drew and where the reader was.
+     */
+open func resumeThread(threadId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_resume_thread(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),uniffiCallStatus
     )
 }
 }
@@ -21029,7 +21069,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_model_picker() != 26213) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_open_thread() != 64642) {
+    if (uniffi_conn_ffi_checksum_method_conncore_open_thread() != 64436) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_pin_thread() != 33458) {
@@ -21051,6 +21091,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_respond_user_input() != 18282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_conncore_resume_thread() != 3103) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_save_thread_model() != 11309) {
@@ -21279,6 +21322,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_restore() != 5191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_resume_thread() != 54225) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_retry() != 5291) {

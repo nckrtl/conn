@@ -51,6 +51,9 @@ final class CoreStore {
     }
     private let publications: InboxPublications
     private(set) var openThread: FfiThreadSnapshot?
+    /// The last snapshot of the thread another one replaced, so a thread covered by one opened
+    /// from it keeps drawing its feed (and its place) while the new one pushes over it.
+    private(set) var coveredThread: FfiThreadSnapshot?
     /// The last session state lines (`logState`), newest last, for the offline pill's details.
     private(set) var sessionHistory: [String] = []
     private(set) var openThreadId: String?
@@ -448,15 +451,24 @@ final class CoreStore {
         return try core.worktreeSetup(threadId: thread)
     }
 
-    func openThread(_ threadId: String) {
+    /// `resume`: the app returns to a thread it showed (Back from a thread opened from it), which
+    /// keeps the turns it drew; otherwise it opens on the newest turns.
+    func openThread(_ threadId: String, resume: Bool = false) {
         perfMark(stage: "swift.open_thread_call")
-        if openThreadId != threadId { openThread = nil }
+        if openThreadId != threadId {
+            if let openThread { coveredThread = openThread }
+            openThread = nil
+        }
         Self.openLog.info("open thread=\(threadId, privacy: .public)")
         firstSnapshotLog = threadId
         openThreadId = threadId
         // The session closes the scope's other thread, and subscribes this one now or as soon as
         // a connection attaches.
-        session?.openThread(threadId: threadId)
+        if resume {
+            session?.resumeThread(threadId: threadId)
+        } else {
+            session?.openThread(threadId: threadId)
+        }
     }
 
     /// Older rows above the open thread; its next snapshot carries them.
@@ -956,6 +968,7 @@ final class CoreStore {
             discoveredPrimary = nil
             hasPrimaryInventory = false
             openThread = nil
+            coveredThread = nil
             openThreadId = nil
         }
         // The pump may publish its first inventory before the session attaches its core.

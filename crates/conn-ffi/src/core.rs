@@ -113,6 +113,8 @@ enum PumpControl {
     /// The device database is open: the engine and the image reader on it.
     EnableEngine(Box<conn_cache::Engine>, Arc<crate::OfflineReader>),
     OpenThread(String),
+    /// [`PumpControl::OpenThread`], keeping the turns the thread drew when it was last open.
+    ResumeThread(String),
     /// The session learned which environment this core serves.
     NameEnvironment(String),
     /// The window [`conn_cache::Engine::open_thread`] read from the device.
@@ -818,11 +820,21 @@ impl ConnCore {
     }
 
     /// Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
+    /// It opens on the newest turns.
     pub fn open_thread(&self, thread_id: String) {
         if self.disconnected.load(Ordering::Acquire) {
             return;
         }
         let _ = self.ctrl_tx.send(PumpControl::OpenThread(thread_id));
+    }
+
+    /// [`Self::open_thread`] for a thread the app returns to: it keeps the turns it drew when
+    /// it was last open on this connection.
+    pub fn resume_thread(&self, thread_id: String) {
+        if self.disconnected.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.ctrl_tx.send(PumpControl::ResumeThread(thread_id));
     }
 
     /// Leaves `thread_id`; the last few closed threads stay in memory for a quick return.
@@ -1557,6 +1569,9 @@ struct PumpState {
     /// The drawn turns of each open thread: the newest few on open, more as the reader nears
     /// the top.
     windows: HashMap<String, conn_state::TurnWindow>,
+    /// The windows of the last few closed threads, newest first, for a return to one
+    /// ([`PumpControl::ResumeThread`]).
+    parked_windows: std::collections::VecDeque<(String, conn_state::TurnWindow)>,
     /// Open threads whose older page is on its way.
     earlier_in_flight: HashSet<String>,
     /// Open threads whose last older page could not be read.
@@ -1614,6 +1629,7 @@ impl PumpState {
             coalescer: SnapshotCoalescer::default(),
             published: HashMap::new(),
             windows: HashMap::new(),
+            parked_windows: std::collections::VecDeque::new(),
             earlier_in_flight: HashSet::new(),
             earlier_failed: HashSet::new(),
             seeks: HashMap::new(),
@@ -1857,19 +1873,11 @@ impl PumpState {
                 true
             }
             PumpControl::OpenThread(thread_id) => {
-                self.open_threads.insert(thread_id.clone());
-                self.ended_threads.remove(&thread_id);
-                // Every open starts on the newest turns, whatever an earlier open drew.
-                self.windows
-                    .insert(thread_id.clone(), conn_state::TurnWindow::new());
-                self.seeks.remove(&thread_id);
-                self.earlier_failed.remove(&thread_id);
-                if conn_client::perf::enabled() {
-                    self.perf_drawn_pending.insert(thread_id.clone());
-                }
-                // The app shows nothing for this thread yet: the first snapshot always goes out.
-                self.published.remove(&thread_id);
-                self.open_in_engine(&thread_id);
+                self.open_thread(thread_id, false);
+                true
+            }
+            PumpControl::ResumeThread(thread_id) => {
+                self.open_thread(thread_id, true);
                 true
             }
             PumpControl::FinishOpen {
@@ -1896,7 +1904,9 @@ impl PumpState {
             PumpControl::CloseThread(thread_id) => {
                 self.open_threads.remove(&thread_id);
                 self.ended_threads.remove(&thread_id);
-                self.windows.remove(&thread_id);
+                if let Some(window) = self.windows.remove(&thread_id) {
+                    self.park_window(thread_id.clone(), window);
+                }
                 self.seeks.remove(&thread_id);
                 self.earlier_failed.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
@@ -1929,7 +1939,11 @@ impl PumpState {
             }
             PumpControl::FinishEarlier { thread_id, window } => {
                 self.earlier_in_flight.remove(&thread_id);
-                if window.is_none() {
+                // Only a page that came in clears a failure: asking again while offline keeps
+                // the notice up instead of flickering it.
+                if window.is_some() {
+                    self.earlier_failed.remove(&thread_id);
+                } else {
                     self.earlier_failed.insert(thread_id.clone());
                 }
                 if let Some(engine) = &mut self.engine {
@@ -2119,6 +2133,14 @@ impl PumpState {
                 self.perf_shell_pending = true;
                 self.status_changed_at_ms = now_epoch_ms();
                 let ffi_status: FfiConnectionStatus = status.into();
+                // Connected again: a page that failed offline may load now.
+                if matches!(ffi_status, FfiConnectionStatus::Connected) {
+                    for thread_id in std::mem::take(&mut self.earlier_failed) {
+                        if self.open_threads.contains(&thread_id) {
+                            self.coalescer.force_thread(&thread_id);
+                        }
+                    }
+                }
                 self.status_watch.send_replace(ffi_status.clone());
                 self.listener.on_status(ffi_status);
             }
@@ -2467,6 +2489,42 @@ impl PumpState {
         self.publish_shell(build_shell_snapshot(&self.shell));
     }
 
+    /// Opens `thread_id`: on its newest turns, or, when `resume`, on the turns it drew when it
+    /// was last open (Back from a thread opened from it).
+    fn open_thread(&mut self, thread_id: String, resume: bool) {
+        self.open_threads.insert(thread_id.clone());
+        self.ended_threads.remove(&thread_id);
+        let parked = self
+            .parked_windows
+            .iter()
+            .position(|(id, _)| *id == thread_id)
+            .and_then(|index| self.parked_windows.remove(index))
+            .map(|(_, window)| window);
+        let window = if resume {
+            self.windows.remove(&thread_id).or(parked)
+        } else {
+            None
+        };
+        self.windows
+            .insert(thread_id.clone(), window.unwrap_or_default());
+        self.seeks.remove(&thread_id);
+        self.earlier_failed.remove(&thread_id);
+        if conn_client::perf::enabled() {
+            self.perf_drawn_pending.insert(thread_id.clone());
+        }
+        // The app shows nothing for this thread yet: the first snapshot always goes out.
+        self.published.remove(&thread_id);
+        self.open_in_engine(&thread_id);
+    }
+
+    /// Keeps a closed thread's window for a return to it, the last few only.
+    fn park_window(&mut self, thread_id: String, window: conn_state::TurnWindow) {
+        const PARKED_WINDOWS: usize = 8;
+        self.parked_windows.retain(|(id, _)| *id != thread_id);
+        self.parked_windows.push_front((thread_id, window));
+        self.parked_windows.truncate(PARKED_WINDOWS);
+    }
+
     /// The reader neared the top of `thread_id`: draws its next turns in memory, or asks the
     /// engine for an older page (the device, else the server) and draws turns of it on arrival.
     fn load_earlier(&mut self, thread_id: &str) {
@@ -2496,7 +2554,6 @@ impl PumpState {
             return false;
         };
         self.earlier_in_flight.insert(thread_id.to_owned());
-        self.earlier_failed.remove(thread_id);
         self.coalescer.mark_thread(thread_id);
         let tx = self.ctrl_tx.clone();
         let thread_id = thread_id.to_owned();
@@ -2553,7 +2610,7 @@ impl PumpState {
             return;
         };
         let window = self.windows.entry(thread_id.to_owned()).or_default();
-        window.settle(&state.entries);
+        window.settle(&state.entries, state.synchronized);
         let start = window.start(&state.entries);
         let meta = self.resolve_thread_meta(thread_id);
         let mut snapshot =

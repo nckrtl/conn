@@ -29,7 +29,7 @@ use conn_theme::{Tokens, color_mix_srgb};
 use gpui_kit::{
     Anchor, AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    anchored, deferred, div, point, px,
+    anchored, div, point, px,
 };
 
 use super::ChatView;
@@ -772,7 +772,7 @@ impl ChatView {
             Side::Below => (Anchor::TopCenter, placement.edge_y),
         };
         Some(
-            deferred(
+            conn_ui::overlay::deferred(
                 anchored()
                     .anchor(corner)
                     .position(point(px(placement.center_x), px(edge_y)))

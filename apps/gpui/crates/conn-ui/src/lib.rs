@@ -10,6 +10,7 @@ pub mod editors;
 pub mod empty_state;
 pub mod file_icons;
 pub mod icons;
+pub mod overlay;
 pub mod prefs;
 pub mod text;
 pub mod theme;

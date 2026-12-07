@@ -10,7 +10,7 @@ use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, deferred, div, px,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use super::super::color::{hsla, hsla_alpha};
@@ -448,7 +448,7 @@ fn render_implement_split(
                     }))
                     .child("Implement in a new thread"),
             );
-        slot = slot.child(deferred(menu).with_priority(3));
+        slot = slot.child(conn_ui::overlay::deferred(menu).with_priority(3));
     }
     slot.into_any_element()
 }

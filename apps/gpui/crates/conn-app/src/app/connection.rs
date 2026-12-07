@@ -65,6 +65,9 @@ impl ConnApp {
         self.server_url = Some(config.http_base_url.to_string());
         self.server_label = label;
         self.status = Some(ConnectionStatus::Connecting);
+        // Another server: its connection starts its own grace.
+        self.forget_connection(None);
+        self.watch_primary_status(&ConnectionStatus::Connecting, cx);
         self.orbit.active_server_id = orbit_server_id.clone();
         self.orbit.connecting_server_id = orbit_server_id.clone();
         self.orbit.notice = None;

@@ -489,6 +489,7 @@ impl ConnApp {
                     self.primary_confirmed = false;
                 }
                 self.perf_shell_pending = true;
+                self.watch_primary_status(&status, cx);
                 self.status = Some(status);
             }
             ClientEvent::BearerIssued(token) => {

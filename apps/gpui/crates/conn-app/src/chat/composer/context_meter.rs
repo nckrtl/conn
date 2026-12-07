@@ -12,7 +12,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, PathBuilder, Role, StatefulInteractiveElement as _, Styled as _, canvas,
-    deferred, div, point, px,
+    div, point, px,
 };
 
 use super::super::cards::outline_button_surface;
@@ -414,7 +414,7 @@ pub(super) fn render_context_meter(
 
     if open {
         slot = slot.child(
-            deferred(
+            conn_ui::overlay::deferred(
                 // The 6px gap is padding of the hover area, so the pointer can cross it from the
                 // trigger to the popover without leaving both.
                 div()

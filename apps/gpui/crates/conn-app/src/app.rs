@@ -37,6 +37,7 @@ mod hover_prefetch;
 mod linked;
 mod messages;
 mod navigation;
+mod offline;
 mod orbit;
 mod popovers;
 mod preview;
@@ -282,6 +283,8 @@ pub(crate) struct ConnApp {
     theme_id: String,
     connection: Option<Connection>,
     status: Option<ConnectionStatus>,
+    /// When each connection went down, for the sidebar's Disconnected badge.
+    connection_watch: offline::ConnectionWatch,
     /// Messages sent but not yet taken by the server, and the ids of messages that came back
     /// to the composer, for a resend that must not post them twice.
     sends: send_pending::PendingSends,
@@ -850,7 +853,7 @@ impl ConnApp {
         });
         let threads = threads::Threads::new(connection.is_some());
         let (preview_ui_tx, preview_ui_rx) = tokio::sync::mpsc::unbounded_channel();
-        let regions = regions::ShellRegions::new(cx);
+        let regions = regions::ShellRegions::new(window, cx);
         let mut app = Self {
             tokens,
             geometry: ShellGeometry::default(),
@@ -863,6 +866,7 @@ impl ConnApp {
             theme_id,
             connection,
             status: None,
+            connection_watch: offline::ConnectionWatch::default(),
             sends: send_pending::PendingSends::default(),
             env_pinned_server,
             threads,
@@ -1001,7 +1005,7 @@ impl ConnApp {
 
     /// Replaces the shell snapshot (projects and threads).
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "badge-bench")),
         expect(
             dead_code,
             reason = "programmatic state hook for conn-client snapshots and future automation"

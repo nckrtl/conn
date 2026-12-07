@@ -42,7 +42,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Context, Entity, EventEmitter, FontWeight,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Transformation,
-    Window, deferred, div, percentage, px,
+    Window, div, percentage, px,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
@@ -2199,7 +2199,7 @@ impl DeclarativeBrowserPanel {
             }
 
             wrapper = wrapper.child(
-                deferred(
+                conn_ui::overlay::deferred(
                     div()
                         .absolute()
                         .top(px(TOOLBAR_BUTTON_SIZE_PX + TOOLBAR_INNER_PADDING_PX + 7.0))

@@ -131,6 +131,8 @@ pub struct MetalRenderer {
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
+    /// The layer's `presentsWithTransaction` before a live resize turned it on.
+    layer_presents_with_transaction: Option<bool>,
     display_link_mode: DisplayLinkMode,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
@@ -418,6 +420,7 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
+            layer_presents_with_transaction: None,
             display_link_mode: DisplayLinkMode::Detached,
             is_apple_gpu,
             is_unified_memory,
@@ -498,10 +501,19 @@ impl MetalRenderer {
         };
     }
 
+    /// conn-gpui patch: a live resize turns transaction presents on for its frames and then
+    /// restores what the layer had, so an app that keeps the layer's `presentsWithTransaction`
+    /// on (Core Animation layers over the Metal layer) keeps it after the resize.
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
         self.presents_with_transaction = presents_with_transaction;
         if let Some(layer) = &self.layer {
-            layer.setPresentsWithTransaction(presents_with_transaction);
+            if presents_with_transaction {
+                self.layer_presents_with_transaction = Some(layer.presentsWithTransaction());
+                layer.setPresentsWithTransaction(true);
+            } else {
+                let before = self.layer_presents_with_transaction.take().unwrap_or(false);
+                layer.setPresentsWithTransaction(before);
+            }
         }
     }
 
@@ -636,7 +648,9 @@ impl MetalRenderer {
             }
         };
 
-        if self.presents_with_transaction {
+        // conn-gpui patch: the app may keep the layer's `presentsWithTransaction` on, so the
+        // drawable lands in the same Core Animation transaction as its sublayer changes.
+        if self.presents_with_transaction || layer.presentsWithTransaction() {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
             drawable.present();

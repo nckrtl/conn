@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, Entity, FontWeight, MouseButton, SharedString, Window, deferred,
-    div, point, px,
+    AnyElement, App, BoxShadow, Entity, FontWeight, MouseButton, SharedString, Window, div, point,
+    px,
 };
 
 use super::ChangeBreakdownState;
@@ -1040,7 +1040,7 @@ fn render_row_actions_menu(
         },
     ));
 
-    deferred(
+    conn_ui::overlay::deferred(
         div()
             .absolute()
             .top(px(ROW_ACTION_BTN_PX + 4.0))
@@ -1226,7 +1226,7 @@ pub(super) fn render_link_dialog(
                 .child(submit_btn),
         );
 
-    deferred(
+    conn_ui::overlay::deferred(
         div()
             .id("linked-items-dialog-backdrop")
             .occlude()
@@ -1436,5 +1436,7 @@ fn render_change_breakdown_popover(
         }
     }
 
-    deferred(box_el).with_priority(4).into_any_element()
+    conn_ui::overlay::deferred(box_el)
+        .with_priority(4)
+        .into_any_element()
 }

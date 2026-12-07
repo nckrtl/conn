@@ -273,6 +273,18 @@ impl ConnApp {
         self.chat.clone()
     }
 
+    /// Closes the Thread Actions menu, as Escape would.
+    pub(crate) fn close_thread_menu_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.thread_menu = None;
+        cx.notify();
+    }
+
+    /// The window's turning glyphs.
+    #[must_use]
+    pub(crate) fn turning_for_test(&self) -> Entity<crate::turning::TurningHost> {
+        self.regions.turning.clone()
+    }
+
     /// Keeps drafts in `path` for this test, as a run with a config directory does.
     pub(crate) fn set_drafts_path_for_test(&mut self, path: std::path::PathBuf) {
         self.drafts_path = Some(path);

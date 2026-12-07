@@ -28,6 +28,7 @@ mod clock;
 mod commands;
 mod composer_context;
 mod effect_worker;
+mod usage;
 pub use commands::{completed_without_result, provider_stop_reason_id};
 mod engine;
 mod feedback;
@@ -83,7 +84,7 @@ mod transcript;
 pub use conn_provider::tool_output;
 mod visibility;
 
-pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS};
+pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS, shell_need};
 pub use background_wait::{BackgroundWait, BackgroundWaitError};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
@@ -591,6 +592,22 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Ok(true)))
     }
 
+    /// One thread's token usage by provider and model, summed from its provider turns
+    /// (`usage.rs`). `None` for an unknown or deleted thread.
+    fn thread_usage(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no thread usage".to_owned()
+        )))
+    }
+
+    /// Lines added and removed from before one thread's first turn to its latest completed
+    /// turn, read from its checkpoints. `None` for an unknown or deleted thread.
+    fn thread_line_diff(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no checkpoints".to_owned()
+        )))
+    }
+
     /// Every thread's committed `command_execution` item updates and run updates, from now on,
     /// as `(thread id, event)` (the part of T3's `streamDomainEvents` the pull request watch
     /// reads). An engine without them answers an error.
@@ -667,6 +684,23 @@ pub trait Engine: Send + Sync {
     /// without them answers none.
     fn working_threads(&self) -> BoxFuture<'_, Result<Vec<WorkingThread>, String>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// The checkouts `GET /api/orbit/work` reads: `{projects, threads}`, with the live
+    /// projects and every live or archived thread (not deleted ones). An engine without its
+    /// own read takes them from the shell snapshot, archived threads included.
+    fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let shell = self
+                .shell_snapshot()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let threads: Vec<Value> = ["threads", "archivedThreads"]
+                .iter()
+                .flat_map(|key| shell[*key].as_array().cloned().unwrap_or_default())
+                .collect();
+            Ok(serde_json::json!({"projects": shell["projects"], "threads": threads}))
+        })
     }
 
     /// Holds the workspace lock that turn preparation and checkpoint capture take for the

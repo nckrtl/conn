@@ -2871,6 +2871,20 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn thread_usage(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.thread_usage(&thread_id))
+                .await
+        })
+    }
+
+    fn thread_line_diff(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move { self.inner.line_diff(&thread_id).await })
+    }
+
     fn thread_ever_deleted(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move {
@@ -3140,6 +3154,18 @@ impl Engine for SqliteEngine {
 
     fn working_threads(&self) -> BoxFuture<'_, Result<Vec<crate::WorkingThread>, String>> {
         Box::pin(async move { self.inner.read(|store| store.working_threads()).await })
+    }
+
+    fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| {
+                    let projects = store.projects_snapshot()?;
+                    let threads = store.work_threads()?;
+                    Ok(serde_json::json!({"projects": projects, "threads": threads}))
+                })
+                .await
+        })
     }
 
     fn projects_snapshot(

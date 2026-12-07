@@ -200,6 +200,15 @@ impl QueueMenuAction {
         }
     }
 
+    /// The step in send order a move takes: up the pile is later in line, down is earlier.
+    fn step(self) -> i8 {
+        match self {
+            Self::Edit => 0,
+            Self::MoveUp => 1,
+            Self::MoveDown => -1,
+        }
+    }
+
     fn ax_id(self) -> &'static str {
         match self {
             Self::Edit => "chat.queue.menu.edit",
@@ -209,19 +218,21 @@ impl QueueMenuAction {
     }
 }
 
-/// The menu rows of the message at `index` of `total`, each with whether it can run: `Move up` is
-/// off for the first message and `Move down` for the last.
+/// The menu rows of the message at `index` of `total`, each with whether it can run. Later
+/// messages sit higher in the pile, so `Move up` sends a message one step later in line and is off
+/// for the last message (the top row); `Move down` sends it one step earlier and is off for the
+/// first (the row by the composer).
 #[must_use]
 pub(super) fn menu_actions(index: usize, total: usize) -> [(QueueMenuAction, bool); 3] {
     [
         (QueueMenuAction::Edit, true),
         (
             QueueMenuAction::MoveUp,
-            step_slot(index, total, -1).is_some(),
+            step_slot(index, total, QueueMenuAction::MoveUp.step()).is_some(),
         ),
         (
             QueueMenuAction::MoveDown,
-            step_slot(index, total, 1).is_some(),
+            step_slot(index, total, QueueMenuAction::MoveDown.step()).is_some(),
         ),
     ]
 }
@@ -300,6 +311,16 @@ impl QueueState {
     /// Whether the `…` menu is open.
     pub(super) fn has_open_menu(&self) -> bool {
         self.menu.is_some()
+    }
+
+    /// Forgets where the pointer was: the pile it hovered is gone (the queue emptied, or the
+    /// thread changed). With no tray drawn, no hover event would clear these, and the next
+    /// queued message would open the pile on its own.
+    pub(super) fn forget_pointer(&mut self) {
+        self.tray_hovered = false;
+        self.pile_hovered = false;
+        self.hovered = None;
+        self.drop_slot = None;
     }
 }
 
@@ -532,8 +553,12 @@ impl ChatView {
     }
 
     /// Forgets a drag that ended without a drop on a row (GPUI sends no event for that). The
-    /// pointer left the rows, so the pile folds until it is hovered again.
+    /// pointer left the rows, so the pile folds until it is hovered again. With nothing queued
+    /// or sending, there is no pile, so the pointer state it had goes too.
     pub(super) fn clear_stale_queue_drag(&mut self, cx: &App) {
+        if self.cache.queued_runs().next().is_none() && self.pending_sends.is_empty() {
+            self.queue.forget_pointer();
+        }
         if (self.queue.dragging.is_some() || self.queue.drop_slot.is_some())
             && !cx.has_active_drag()
         {
@@ -676,7 +701,7 @@ impl ChatView {
         cx.notify();
     }
 
-    /// `Move up` / `Move down`.
+    /// One step later (`1`) or earlier (`-1`) in send order: `Move up` / `Move down` on screen.
     pub(super) fn step_queued_run(&mut self, run_id: &str, step: i8, cx: &mut Context<'_, Self>) {
         let rows = self.queue_rows();
         let Some(index) = rows.iter().position(|row| row.run_id == run_id) else {
@@ -848,8 +873,9 @@ impl ChatView {
         self.close_queue_menu(window, cx);
         match action {
             QueueMenuAction::Edit => self.edit_queued_run(&run_id, window, cx),
-            QueueMenuAction::MoveUp => self.step_queued_run(&run_id, -1, cx),
-            QueueMenuAction::MoveDown => self.step_queued_run(&run_id, 1, cx),
+            QueueMenuAction::MoveUp | QueueMenuAction::MoveDown => {
+                self.step_queued_run(&run_id, action.step(), cx);
+            }
         }
     }
 
@@ -1049,6 +1075,16 @@ impl ChatView {
                     inset: false,
                 }])
             })
+            // A drag that leaves the tray marks no gap: a drop there lands nowhere.
+            .on_drag_move::<QueueDrag>(cx.listener(
+                |view, event: &DragMoveEvent<QueueDrag>, _window, cx| {
+                    if !event.bounds.contains(&event.event.position)
+                        && view.queue.drop_slot.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                },
+            ))
             .child(list)
             .child(hover_target("chat-queue-tray-hover", 0.0, TUCK_PX - LINE_PX, cx.listener(
                 |view, hovered: &bool, _, cx| view.note_queue_pile_hover(true, *hovered, cx),
@@ -1763,9 +1799,11 @@ mod tests {
     #[test]
     fn the_menu_disables_the_moves_that_have_nowhere_to_go() {
         let enabled = |index, total| menu_actions(index, total).map(|(_, enabled)| enabled);
-        assert_eq!(enabled(0, 3), [true, false, true]);
+        // Later messages sit higher: the last (top row) cannot move up, the first (by the
+        // composer) cannot move down.
+        assert_eq!(enabled(0, 3), [true, true, false]);
         assert_eq!(enabled(1, 3), [true, true, true]);
-        assert_eq!(enabled(2, 3), [true, true, false]);
+        assert_eq!(enabled(2, 3), [true, false, true]);
         assert_eq!(enabled(0, 1), [true, false, false]);
         assert_eq!(menu_actions(0, 2)[0].0, QueueMenuAction::Edit);
         assert_eq!(

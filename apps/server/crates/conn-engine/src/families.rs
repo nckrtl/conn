@@ -1079,8 +1079,15 @@ fn wake(
 }
 
 /// The kinds of a delegated child's runtime request that wake its parent
-/// (`DelegatedTaskQuestionReactor`): questions only. The parent sees approvals in `task_status`.
+/// (`DelegatedTaskQuestionReactor`): questions and approvals. Both block the child until
+/// someone answers them, and `task_status` shows both.
 fn wakes_parent(request: &Value) -> bool {
+    request["kind"]
+        .as_str()
+        .is_some_and(|kind| !kind.is_empty())
+}
+
+fn is_question(request: &Value) -> bool {
     request["kind"] == "user_input"
 }
 
@@ -1098,12 +1105,13 @@ fn question_task(
         return Ok(None);
     }
     // Claude and ACP write the request before the item that holds its questions, and
-    // `conn_pending_request` reads the item.
+    // `conn_pending_request` reads the item. An approval needs no item.
     let request_id = request["id"].as_str().unwrap_or_default();
-    if !tx
-        .entities_where(child_id, "turnItems", "requestId", request_id)?
-        .iter()
-        .any(|item| item["type"] == "user_input_request")
+    if is_question(request)
+        && !tx
+            .entities_where(child_id, "turnItems", "requestId", request_id)?
+            .iter()
+            .any(|item| item["type"] == "user_input_request")
     {
         return Ok(None);
     }
@@ -1139,7 +1147,7 @@ fn question_task(
 }
 
 /// Called after a delegated child's runtime request or its question item is written: a
-/// pending question wakes the parent once, unless a blocking `delegate_task` wait returns it;
+/// pending question or approval wakes the parent once, unless a blocking `delegate_task` wait returns it;
 /// one that no longer waits cancels its queued wake.
 pub(crate) fn on_child_request(
     tx: &mut Tx<'_>,
@@ -1240,11 +1248,26 @@ fn wake_for_question(
         return Ok(vec![]);
     }
     let task_id = task["id"].as_str().unwrap_or_default();
-    let situation = if request["responseCapability"]["type"] == "message" {
+    let question = is_question(request);
+    let situation = if !question {
+        let kind = request["kind"].as_str().unwrap_or_default();
+        format!(
+            "Delegated task {task_id} is blocked on a {kind} approval and cannot continue until it is approved or declined."
+        )
+    } else if request["responseCapability"]["type"] == "message" {
         format!("Delegated task {task_id} asked a question and is still working.")
     } else {
         format!(
             "Delegated task {task_id} is blocked on a question and cannot continue until it is answered."
+        )
+    };
+    let next = if question {
+        format!(
+            "Read it with conn_pending_request action read, threadId {child_id}, and requestId {request_id}. Answer it with action respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed."
+        )
+    } else {
+        format!(
+            "conn_pending_request cannot approve it: approve or decline request {request_id} in thread {child_id}, or ask the user to. If it is no longer pending, it was approved, declined or dismissed."
         )
     };
     let label = report_label(
@@ -1254,17 +1277,14 @@ fn wake_for_question(
             .filter(|t| !t.is_empty())
             .or(task["prompt"].as_str()),
     );
-    let summary = match label {
-        Some(label) => format!("Delegated task \"{label}\" has a question"),
-        None => "Delegated task has a question".to_owned(),
-    };
+    let summary = request_summary(label.as_deref(), question);
     let dispatch = commands::handler("message.dispatch").expect("message.dispatch");
     match dispatch(
         tx,
         json!({
             "type": "message.dispatch", "commandId": format!("server:{QUESTION_WAKE}:{key}"),
             "threadId": parent_id, "messageId": message_id,
-            "text": format!("{situation} Read it with conn_pending_request action read, threadId {child_id}, and requestId {request_id}. Answer it with action respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed."),
+            "text": format!("{situation} {next}"),
             "notification": {
                 "source": {"kind": "delegated_task", "taskIds": [task_id], "childThreadId": child_id},
                 "outcome": "updated", "summary": summary,
@@ -1282,6 +1302,18 @@ fn wake_for_question(
     }
 }
 
+fn request_summary(label: Option<&str>, question: bool) -> String {
+    let what = if question {
+        "has a question"
+    } else {
+        "needs an approval"
+    };
+    match label {
+        Some(label) => format!("Delegated task \"{label}\" {what}"),
+        None => format!("Delegated task {what}"),
+    }
+}
+
 /// Whether `message` in `parent_id` is a question wake that should no longer run: its
 /// question was answered, dismissed or expired, or its task settled.
 pub(crate) fn stale_question_wake(
@@ -1289,6 +1321,12 @@ pub(crate) fn stale_question_wake(
     parent_id: &str,
     message: &Value,
 ) -> StoreResult<bool> {
+    if message["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(&format!("message:{REMOTE_REQUEST_WAKE}:")))
+    {
+        return stale_remote_request_wake(tx, parent_id, message);
+    }
     let prefix = format!("message:{QUESTION_WAKE}:{parent_id}:");
     let Some(request_id) = message["id"]
         .as_str()
@@ -1348,6 +1386,157 @@ fn cancel_settled_question_wakes(
         {
             effects.extend(cancel_wake_run(tx, parent_id, &run)?);
         }
+    }
+    Ok(effects)
+}
+
+const REMOTE_REQUEST_WAKE: &str = "delegated-task-remote-request";
+
+/// The message that wakes `parent_id` for `request` of its remote task `task_id`.
+fn remote_request_message_id(parent_id: &str, task_id: &str, request: &Value) -> String {
+    format!(
+        "message:{REMOTE_REQUEST_WAKE}:{parent_id}:{task_id}:{}",
+        request["requestId"].as_str().unwrap_or_default()
+    )
+}
+
+/// A remote task's request wake is stale once its task settled or the request it names is no
+/// longer the one pending there.
+fn stale_remote_request_wake(tx: &Tx<'_>, parent_id: &str, message: &Value) -> StoreResult<bool> {
+    let Some(task_id) = message["notification"]["source"]["taskIds"][0].as_str() else {
+        return Ok(true);
+    };
+    let Some(row) = tx.entity(parent_id, "subagents", task_id)? else {
+        return Ok(true);
+    };
+    let pending = &row["remoteChild"]["pendingRequest"];
+    Ok(!row["result"].is_null()
+        || !pending.is_object()
+        || message["id"] != remote_request_message_id(parent_id, task_id, pending))
+}
+
+/// Cancels the parent's queued wakes for the requests of its remote task `task_id`.
+fn cancel_remote_request_wakes(
+    tx: &mut Tx<'_>,
+    parent_id: &str,
+    task_id: &str,
+) -> StoreResult<Vec<Effect>> {
+    let prefix = format!("message:{REMOTE_REQUEST_WAKE}:{parent_id}:{task_id}:");
+    let mut effects = vec![];
+    for run in tx.entities_where(parent_id, "runs", "status", "queued")? {
+        if run["userMessageId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(&prefix))
+        {
+            effects.extend(cancel_wake_run(tx, parent_id, &run)?);
+        }
+    }
+    Ok(effects)
+}
+
+/// Queues a message that tells the parent its remote task waits on `request` in the linked
+/// environment, once per request.
+fn wake_for_remote_request(
+    tx: &mut Tx<'_>,
+    parent_id: &str,
+    task: &Value,
+    request: &Value,
+    link: Option<&str>,
+) -> StoreResult<Vec<Effect>> {
+    let task_id = task["id"].as_str().unwrap_or_default();
+    let message_id = remote_request_message_id(parent_id, task_id, request);
+    if tx.entity(parent_id, "messages", &message_id)?.is_some()
+        || tx
+            .thread(parent_id)?
+            .is_none_or(|t| !t["archivedAt"].is_null() || !t["deletedAt"].is_null())
+    {
+        return Ok(vec![]);
+    }
+    let remote = &task["remoteChild"];
+    let environment = remote["environmentId"].as_str().unwrap_or_default();
+    let thread = remote["threadId"].as_str().unwrap_or_default();
+    let place = match remote["label"].as_str().filter(|l| !l.is_empty()) {
+        Some(label) => format!("in the linked environment {label}"),
+        None => "in a linked environment".to_owned(),
+    };
+    let request_id = request["requestId"].as_str().unwrap_or_default();
+    let question = is_question(request);
+    let link = link.map_or_else(String::new, |link| format!(" Its thread: {link}."));
+    let text = if question {
+        format!(
+            "Delegated task {task_id} is blocked on a question {place} and cannot continue until it is answered.{link} Read it with conn_pending_request action read, environmentId {environment}, threadId {thread}, and requestId {request_id}. Answer it with action respond and the same environmentId when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed."
+        )
+    } else {
+        let kind = request["kind"].as_str().unwrap_or_default();
+        format!(
+            "Delegated task {task_id} is blocked on a {kind} approval {place} and cannot continue until it is approved or declined.{link} conn_pending_request cannot approve it: approve or decline request {request_id} in thread {thread} of environment {environment}, or ask the user to. If it is no longer pending, it was approved, declined or dismissed."
+        )
+    };
+    let label = report_label(
+        task["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .or(task["prompt"].as_str()),
+    );
+    let key = message_id.trim_start_matches("message:");
+    let dispatch = commands::handler("message.dispatch").expect("message.dispatch");
+    match dispatch(
+        tx,
+        json!({
+            "type": "message.dispatch", "commandId": format!("server:{key}"),
+            "threadId": parent_id, "messageId": message_id, "text": text,
+            "notification": {
+                "source": {"kind": "delegated_task", "taskIds": [task_id]},
+                "outcome": "updated", "summary": request_summary(label.as_deref(), question),
+            },
+            "attachments": [], "dispatchMode": {"type": "queue_after_active"},
+            "createdBy": "agent", "creationSource": "server",
+        }),
+    ) {
+        Ok(effects) => Ok(effects),
+        Err(CommandError::Store(e)) => Err(e),
+        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+            eprintln!("conn-engine: could not wake {parent_id} for a remote request: {e}");
+            Ok(vec![])
+        }
+    }
+}
+
+/// `delegated_task.remote.pending`: the request a remote task's thread there waits on, or
+/// null once none does. A new request wakes the parent once; one that cleared or changed
+/// cancels its queued wake. A report that changes nothing writes nothing.
+pub(crate) fn remote_pending(tx: &mut Tx<'_>, c: Value) -> Outcome {
+    let (parent, mut row) = remote_task_row(tx, &c)?;
+    let request = match &c["request"] {
+        Value::Null => Value::Null,
+        r if r["requestId"].is_string() && r["kind"].is_string() => {
+            json!({"requestId": r["requestId"], "kind": r["kind"]})
+        }
+        _ => return reject("A pending request needs its requestId and kind."),
+    };
+    let previous = row["remoteChild"]["pendingRequest"].clone();
+    if !row["result"].is_null() || previous == request {
+        return Ok(vec![]);
+    }
+    let task_id = row["id"].as_str().unwrap_or_default().to_owned();
+    row["remoteChild"]["pendingRequest"] = request.clone();
+    row["updatedAt"] = json!(tx.now());
+    let run = row["runId"].as_str().map(str::to_owned);
+    tx.append(
+        Draft::new(&parent, "subagent.updated", row.clone())
+            .run(run.as_deref())
+            .without_instance(),
+    )?;
+    let mut effects = cancel_remote_request_wakes(tx, &parent, &task_id)?;
+    if request.is_object() {
+        effects.extend(wake_for_remote_request(
+            tx,
+            &parent,
+            &row,
+            &request,
+            c["link"].as_str(),
+        )?);
     }
     Ok(effects)
 }
@@ -1811,6 +2000,7 @@ fn finish_remote(
     row["completionDelivery"] = json!({"state": delivery, "observedByRunId": null});
     let node_id = row["id"].as_str().unwrap_or_default().to_owned();
     let parent_run = row["runId"].as_str().map(str::to_owned);
+    let mut effects = cancel_remote_request_wakes(tx, parent, &node_id)?;
     // T3's `dispatchRemoteDelegatedTaskComplete` names no instance.
     let draft = |event_type, payload| {
         Draft::new(parent, event_type, payload)
@@ -1833,9 +2023,9 @@ fn finish_remote(
         tx.append(draft("turn-item.updated", item))?;
     }
     if delivery == "pending" {
-        return deliver(tx, parent, false);
+        effects.extend(deliver(tx, parent, false)?);
     }
-    Ok(vec![])
+    Ok(effects)
 }
 
 /// `delegated_task.remote.complete` (T3 `dispatchRemoteDelegatedTaskComplete`): the result its

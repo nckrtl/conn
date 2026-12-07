@@ -250,6 +250,16 @@ pub(crate) async fn call(
                 let sent = cx.forward(name, args, target.clone()).await?;
                 return crate::remote_tasks::follow_up(&cx, &target, &request, sent).await;
             }
+            // An answer there clears the question here at once, so the wake it queued is
+            // cancelled before the parent's turn ends.
+            if name == "conn_pending_request"
+                && args.get("action").and_then(Value::as_str) == Some("respond")
+            {
+                let request = args.clone();
+                let answered = cx.forward(name, args, target.clone()).await?;
+                crate::remote_tasks::answered(&cx, &target, &request).await;
+                return Ok(answered);
+            }
             return cx.forward(name, args, target).await;
         }
     }

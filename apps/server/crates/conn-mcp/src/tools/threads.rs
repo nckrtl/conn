@@ -234,7 +234,28 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         view::Page::Later
     };
-    let thread = view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), page_kind);
+    let mut thread =
+        view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), page_kind);
+    // What the thread waits on, so a parent in another environment can relay it. A question
+    // counts once `conn_pending_request` can read its item.
+    let asked = |request: &Value| {
+        request["kind"] != "user_input"
+            || projection["turnItems"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|i| i["type"] == "user_input_request" && i["requestId"] == request["id"])
+            })
+    };
+    thread["pendingRequests"] = projection["runtimeRequests"]
+        .as_array()
+        .map_or_else(Vec::new, |requests| {
+            requests
+                .iter()
+                .filter(|r| r["status"] == "pending" && asked(r))
+                .map(|r| json!({"requestId": r["id"], "kind": r["kind"]}))
+                .collect()
+        })
+        .into();
     let mut runs: Vec<&Value> = projection["runs"]
         .as_array()
         .map(|r| r.iter().collect())

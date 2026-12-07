@@ -1865,6 +1865,7 @@ mod tests {
                 run_id: None,
                 stopped_there: None,
                 stop_count: None,
+                pending_request: None,
             }),
             created_at: Some("2026-11-22T10:05:00Z".to_owned()),
             started_at: Some("2026-11-22T10:04:30Z".to_owned()),

@@ -70,7 +70,11 @@ async fn serve() -> Server {
     std::fs::write(root.join("a.txt"), "one\n").unwrap();
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-qm", "init"]);
+    serve_in(dir, root).await
+}
 
+/// A server over `dir` whose one project is the repository at `root`.
+async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
     let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
     config.projects = vec![ProjectConfig {
         title: "Project".into(),
@@ -349,6 +353,63 @@ async fn work_past_the_limit_is_never_clean() {
     let body = super::read_work(all(), 2).await;
     assert_eq!(body["state"], "dirty", "{body}");
     assert_eq!(body["truncated"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn work_reads_an_archived_threads_worktree() {
+    let dir = TempDir::new();
+    clean_repo(&dir.0.join("project"));
+    clean_repo(&dir.0.join("worktree"));
+    let worktree = dir.0.join("worktree").join("repo");
+    let root = dir.0.join("project").join("repo");
+    let server = serve_in(dir, root).await;
+
+    let create = json!({
+        "type": "thread.create", "commandId": "archived:create", "threadId": "archived",
+        "projectId": server.project_id(), "title": "Archived",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "branch": "main", "worktreePath": worktree.to_string_lossy(),
+        "createdBy": "user", "creationSource": "web",
+    });
+    let archive = json!({"type": "thread.archive", "commandId": "archived:archive",
+        "threadId": "archived"});
+    for command in [create, archive] {
+        server
+            .engine
+            .dispatch(from_json(command).unwrap())
+            .await
+            .ok()
+            .unwrap();
+    }
+    let shell = server.engine.shell_snapshot().await.unwrap();
+    assert!(
+        shell["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["id"] != "archived"),
+        "the thread is archived: {shell}"
+    );
+
+    let (status, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "clean", "{body}");
+
+    // Uncommitted work in the archived thread's worktree, and nowhere else.
+    std::fs::write(worktree.join("new.txt"), "n\n").unwrap();
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(body["state"], "dirty", "{body}");
+    assert_eq!(body["truncated"], false);
+    let row = body["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == worktree.to_string_lossy().as_ref())
+        .unwrap_or_else(|| panic!("the worktree is listed: {body}"));
+    assert_eq!(row["threadIds"], json!(["archived"]));
+    assert_eq!(row["projectId"], server.project_id());
+    assert_eq!(row["work"]["uncommitted"]["paths"], json!(["new.txt"]));
 }
 
 /// Reads server-sent events from `stream` until `done` holds for the events so far.

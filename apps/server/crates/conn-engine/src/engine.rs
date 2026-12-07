@@ -3156,6 +3156,18 @@ impl Engine for SqliteEngine {
         Box::pin(async move { self.inner.read(|store| store.working_threads()).await })
     }
 
+    fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            self.inner
+                .read(|store| {
+                    let projects = store.projects_snapshot()?;
+                    let threads = store.work_threads()?;
+                    Ok(serde_json::json!({"projects": projects, "threads": threads}))
+                })
+                .await
+        })
+    }
+
     fn projects_snapshot(
         &self,
     ) -> BoxFuture<'_, Result<Vec<Value>, EngineError<GetShellSnapshotError>>> {

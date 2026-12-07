@@ -142,8 +142,8 @@ struct Checkout {
     thread_ids: Vec<String>,
 }
 
-/// The checkouts the shell names, sorted by path: project roots and the worktrees of every
-/// thread, archived ones included.
+/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots and the
+/// worktree of every live or archived thread. Deleted threads are not read.
 fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
     let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
     let projects = shell["projects"].as_array().into_iter().flatten();
@@ -178,11 +178,11 @@ async fn work(State(state): State<AppState>, headers: HeaderMap) -> Response {
         Ok(engine) => engine,
         Err(response) => return response,
     };
-    let shell = match engine.shell_snapshot().await {
-        Ok(shell) => shell,
-        Err(error) => return failed("orbit_work_failed", &format!("{error:?}")),
+    let known = match engine.work_checkouts().await {
+        Ok(known) => known,
+        Err(error) => return failed("orbit_work_failed", &error),
     };
-    Json(read_work(checkouts(&shell), MAX_CHECKOUTS).await).into_response()
+    Json(read_work(checkouts(&known), MAX_CHECKOUTS).await).into_response()
 }
 
 /// The `/work` answer for the first `limit` checkouts. When some were left out and none of the

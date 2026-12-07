@@ -686,6 +686,23 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }
 
+    /// The checkouts `GET /api/orbit/work` reads: `{projects, threads}`, with the live
+    /// projects and every live or archived thread (not deleted ones). An engine without its
+    /// own read takes them from the shell snapshot, archived threads included.
+    fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let shell = self
+                .shell_snapshot()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let threads: Vec<Value> = ["threads", "archivedThreads"]
+                .iter()
+                .flat_map(|key| shell[*key].as_array().cloned().unwrap_or_default())
+                .collect();
+            Ok(serde_json::json!({"projects": shell["projects"], "threads": threads}))
+        })
+    }
+
     /// Holds the workspace lock that turn preparation and checkpoint capture take for the
     /// folder `root` (`withWorkspaceLease`). `None` when this engine takes none.
     fn workspace_lease<'a>(

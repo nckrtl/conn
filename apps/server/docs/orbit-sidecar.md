@@ -106,8 +106,10 @@ folder that is not a git repository. `404` as above.
 ## 3. Unpushed work: `GET /api/orbit/work`
 
 Served by the Instance's own Conn Server. It reads every checkout the server knows: each
-project's root and the worktree of each thread, archived threads included. It reads at most
-32, in path order; `truncated` is `true` when it left some out.
+project's root and the worktree of every thread that is not deleted, archived threads
+included (archiving keeps the worktree). It does not read deleted threads: a deleted
+thread's worktree that is still on disk can hold work this answer does not show. It reads at
+most 32, in path order; `truncated` is `true` when it left some out.
 
 ```json
 {

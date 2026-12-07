@@ -130,13 +130,11 @@ final class FloatingStatusUITests: XCTestCase {
         shot("floating-jump")
         try get("drop?ms=60000")
         XCTAssertTrue(offline.waitForExistence(timeout: 30), "Not connected shows")
-        let earlier = app.buttons["Earlier messages"]
         let notice = app.descendants(matching: .any)["thread.historyNotice"]
-        // Reaching the top asks for older messages by itself; the button asks again.
-        for _ in 0..<30 where !(earlier.exists && earlier.isHittable) && !notice.exists {
+        // Scrolling up draws the turns in memory, then asks for an older page, which fails offline.
+        for _ in 0..<40 where !notice.exists {
             app.swipeDown(velocity: .fast)
         }
-        if !notice.exists { earlier.tap() }
         XCTAssertTrue(notice.waitForExistence(timeout: 10), "history notice")
         XCTAssertFalse(offline.exists, "one status at a time")
         wait(0.6)

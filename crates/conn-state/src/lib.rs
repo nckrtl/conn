@@ -51,6 +51,7 @@ pub mod thread_feed;
 pub mod thread_models;
 pub mod thread_search;
 mod timeline;
+mod turn_window;
 
 pub use conn_contract::{
     AnnotationCapture, AnnotationRecord, AnnotationRecordSource, AnnotationStatus,
@@ -157,3 +158,4 @@ pub use crate::timeline::{
     plain_subagent_detail, plan_can_collapse, proposed_plan_title, strip_displayed_plan_markdown,
     subagent_detail, subagent_detail_markdown, subagent_settled, subagent_status_visual,
 };
+pub use crate::turn_window::{Earlier, Seek, TURN_PAGE, TurnWindow};

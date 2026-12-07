@@ -642,12 +642,14 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         }
     }
 
-    /// Older history loads well before the reader reaches the oldest row: within two and a half
-    /// screens of the top, and right after opening until about three screens are loaded. The
-    /// screen around it ignores the call while a page is on its way or none is left.
+    /// Older turns load well before the reader reaches the oldest row: within two and a half
+    /// screens of the top while the reader scrolls. Never on its own: a thread opens on its
+    /// newest turns and draws more only as the reader goes up. The screen around it ignores the
+    /// call while a page is on its way or none is left.
     private func prefetchIfNearTop() {
         let cv = collectionView
-        guard hasContent, !order.isEmpty, cv.bounds.height > 0 else { return }
+        guard hasContent, !order.isEmpty, cv.bounds.height > 0,
+              cv.isTracking || cv.isDragging || cv.isDecelerating else { return }
         let fromTop = cv.contentOffset.y + cv.adjustedContentInset.top
         if fromTop < cv.bounds.height * 2.5 { onReachTop() }
     }
@@ -865,6 +867,11 @@ final class FeedProbeView: UIView {
     private var frames = 0
     private var hitches = 0
     private var last: CFTimeInterval = 0
+    private var first: CFTimeInterval = 0
+    /// The longest frame gap (a main-thread hang) in ms, and when the last gap over 100 ms
+    /// ended, in ms since the feed came on screen.
+    private var maxGap = 0
+    private var lastHangEnd = 0
     private var state = ""
     /// How many times the jump circle came in since launch.
     var jumpShows = 0
@@ -894,13 +901,18 @@ final class FeedProbeView: UIView {
             frames += 1
             // Late by more than half a frame: a hitch.
             if link.timestamp - last > (link.targetTimestamp - link.timestamp) * 1.5 { hitches += 1 }
+            let gap = Int((link.timestamp - last) * 1000)
+            maxGap = max(maxGap, gap)
+            if gap > 100 { lastHangEnd = Int((link.timestamp - first) * 1000) }
+        } else {
+            first = link.timestamp
         }
         last = link.timestamp
         publish()
     }
 
     private func publish() {
-        let value = state + " fr=\(frames) hitch=\(hitches) js=\(jumpShows)"
+        let value = state + " fr=\(frames) hitch=\(hitches) gap=\(maxGap) hang=\(lastHangEnd) js=\(jumpShows)"
         if accessibilityValue != value { accessibilityValue = value }
     }
 

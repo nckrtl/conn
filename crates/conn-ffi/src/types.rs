@@ -520,6 +520,9 @@ pub struct FfiThreadSnapshot {
     /// Older rows exist above the first entry ([`crate::ConnCore::load_earlier`] reads them).
     pub has_earlier: bool,
     pub loading_earlier: bool,
+    /// The last older page could not be read (offline, or the server failed): nothing came in.
+    #[serde(default)]
+    pub earlier_failed: bool,
     pub thread_id: String,
     pub project_id: Option<String>,
     pub title: Option<String>,
@@ -1037,7 +1040,22 @@ pub(crate) fn build_thread_snapshot(
     meta: Option<&ThreadSnapshotMeta>,
     catalog: &conn_state::providers::ModelCatalog,
 ) -> FfiThreadSnapshot {
-    let mut entries = Vec::with_capacity(thread.entries.len() + thread.turn_checkpoints.len());
+    build_thread_snapshot_from(thread, meta, catalog, 0)
+}
+
+/// [`build_thread_snapshot`] of the entries from `start` on (a [`conn_state::TurnWindow`]): the
+/// rows above are held back, and `has_earlier` says so.
+#[must_use]
+pub(crate) fn build_thread_snapshot_from(
+    thread: &ThreadState,
+    meta: Option<&ThreadSnapshotMeta>,
+    catalog: &conn_state::providers::ModelCatalog,
+    start: usize,
+) -> FfiThreadSnapshot {
+    let start = start.min(thread.entries.len());
+    let window = &thread.entries[start..];
+    let in_window: HashSet<&str> = window.iter().map(TimelineEntry::id).collect();
+    let mut entries = Vec::with_capacity(window.len() + thread.turn_checkpoints.len());
     let mut emitted_checkpoints: HashSet<&str> = HashSet::new();
     let mut queued_count: u32 = 0;
     let pending_question = crate::questions::pending_question(thread);
@@ -1049,7 +1067,7 @@ pub(crate) fn build_thread_snapshot(
         .filter_map(|(id, detail)| Some((id.clone(), crate::FfiFeedDetail::from_detail(detail)?)))
         .collect();
     let mut completions = crate::feed::CompletionCards::new(thread);
-    for (idx, entry) in thread.entries.iter().enumerate() {
+    for (idx, entry) in thread.entries.iter().enumerate().skip(start) {
         if let Some(results) = thread.delegated_results(entry.id()) {
             completions.append(entry.id(), results, &mut entries, &mut feed_details);
             continue;
@@ -1090,7 +1108,7 @@ pub(crate) fn build_thread_snapshot(
         }
     }
 
-    for entry in &thread.entries {
+    for entry in window {
         if let TimelineEntry::Subagent {
             id, remote_child, ..
         } = entry
@@ -1124,12 +1142,16 @@ pub(crate) fn build_thread_snapshot(
             *effort = label.effort;
         }
     }
-    let work_groups = build_work_groups(thread);
+    let mut work_groups = build_work_groups(thread);
+    if start > 0 {
+        work_groups.retain(|group| in_window.contains(group.first_entry_id.as_str()));
+    }
     let turn_agents = build_turn_agents(thread, catalog);
 
     FfiThreadSnapshot {
-        has_earlier: thread.has_more_history,
+        has_earlier: start > 0 || thread.has_more_history,
         loading_earlier: thread.loading_earlier,
+        earlier_failed: false,
         thread_id: thread.thread_id.clone(),
         project_id: thread
             .thread()

@@ -51,10 +51,18 @@ const MAX_ECHO_BUFFER_BYTES: usize = 256 * 1024;
 /// Separators an ACP agent may use when concatenating multi-block text prompts in echoes.
 const ECHO_SEPARATORS: [&str; 3] = ["", "\n", "\n\n"];
 
+/// The cap on the first prompt's wait for the profile's MCP servers (T3: 10 seconds).
+const PROFILE_MCP_WAIT: Duration = Duration::from_secs(10);
+/// How often that wait asks agy (T3: `Schedule.spaced("250 millis")`).
+const PROFILE_MCP_POLL: Duration = Duration::from_millis(250);
+
 /// A started agent: its stdin, its stdout events, and what stops it.
 pub(crate) struct Spawned {
     pub writer: StdinWriter,
     pub events: mpsc::Receiver<ProcEvent>,
+    /// Antigravity: the `--log-file` of this agy process, when the profile listed enabled MCP
+    /// servers at the spawn (T3's `profileMcpLogFile`).
+    pub profile_mcp_log: Option<std::path::PathBuf>,
     /// Ends the agent. `Kill` at session close, `Terminate` for Stop's hard restart.
     pub stop: Box<dyn FnOnce(StopKind) -> BoxFuture<'static, ()> + Send>,
 }
@@ -67,6 +75,7 @@ impl Spawned {
             writer,
             events,
             stop,
+            ..
         } = self;
         drop((writer, events));
         stop(kind)
@@ -244,9 +253,10 @@ struct State<E: Env> {
     prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
-    /// When the running agent spawned, until its first prompt has waited for the profile's
-    /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`).
-    profile_mcp_since: Option<std::time::SystemTime>,
+    /// The running agy process's own log, until its first prompt has waited for the profile's
+    /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`). Stays when Stop ends
+    /// the wait, so the next turn on the same process waits again (T3's `profileMcpChecked`).
+    profile_mcp_log: Option<std::path::PathBuf>,
     /// Until attributable peer evidence arrives, the initial request could still fail as busy.
     initial_prompt: InitialPrompt,
     /// Antigravity's overlapping prompt is provisional until its echo, attributable peer activity
@@ -1352,7 +1362,7 @@ impl AcpSession {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
-                profile_mcp_since: None,
+                profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),
@@ -1556,37 +1566,74 @@ impl AcpSession {
 impl Inner {
     /// T3's `waitForAntigravityProfileMcpServers` before a runtime's first prompt: agy loads
     /// `config/mcp_config.json` servers after the session starts, so a prompt sent at once
-    /// misses their tools. Waits until each enabled server's `antigravity-acp/mcp/<name>/`
-    /// was rewritten since the spawn, at most 5 seconds; a stopped start returns early.
+    /// misses their tools. Asks this agy process's own language server (its port is in the
+    /// process's `--log-file`) every 250 ms until each enabled server is ready, failed or
+    /// disabled, at most 10 seconds. The profile's shared `antigravity-acp/mcp/` cache does
+    /// not count: another agy process of the instance rewrites it too. When Stop or a close
+    /// ends the wait, the check stays pending for the next prompt on this process.
     async fn await_profile_mcp_servers(&self, run_id: &str) -> ProviderResult<()> {
-        let since = self.state.lock().await.profile_mcp_since.take();
-        let (Some(since), Some(profile)) = (since, self.config.profile.clone()) else {
+        let log = self.state.lock().await.profile_mcp_log.clone();
+        let (Some(log), Some(profile)) = (log, self.config.profile.clone()) else {
             return Ok(());
         };
-        let names = {
-            let profile = profile.clone();
-            tokio::task::spawn_blocking(move || crate::antigravity::profile_mcp_servers(&profile))
-                .await
-                .unwrap_or_default()
-        };
-        if names.is_empty() {
-            return Ok(());
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let (profile, names) = (profile.clone(), names.clone());
-            let ready = tokio::task::spawn_blocking(move || {
-                crate::antigravity::profile_mcp_servers_loaded(&profile, &names, since)
-            })
-            .await
-            .unwrap_or(true);
-            if ready || tokio::time::Instant::now() >= deadline {
-                return Ok(());
+        let (names, port) = tokio::task::spawn_blocking({
+            let log = log.clone();
+            move || {
+                let names = crate::antigravity::profile_mcp_servers(&profile);
+                let port = if names.is_empty() {
+                    None
+                } else {
+                    std::fs::read_to_string(&log)
+                        .ok()
+                        .and_then(|text| crate::antigravity::language_server_port(&text))
+                };
+                (names, port)
             }
+        })
+        .await
+        .unwrap_or_default();
+        if let Some(port) = port {
+            let deadline = tokio::time::Instant::now() + PROFILE_MCP_WAIT;
+            let poll = async {
+                loop {
+                    let ready = tokio::time::timeout_at(
+                        deadline,
+                        crate::antigravity::profile_mcp_servers_ready(port, &names),
+                    )
+                    .await
+                    .unwrap_or(true);
+                    if ready || tokio::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + PROFILE_MCP_POLL),
+                    )
+                    .await;
+                }
+            };
+            tokio::select! {
+                () = poll => {}
+                error = self.stopped(run_id) => return Err(error),
+            }
+        }
+        // Checked for this process; a newer process keeps its own pending check.
+        let mut state = self.state.lock().await;
+        if state.profile_mcp_log.as_ref() == Some(&log) {
+            state.profile_mcp_log = None;
+        }
+        Ok(())
+    }
+
+    /// Resolves when Stop abandoned `run_id`'s start or the session closed: T3's
+    /// `stopProfileMcpWait`, checked every 100 ms.
+    async fn stopped(&self, run_id: &str) -> ProviderError {
+        loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            self.check_abandoned(run_id)?;
+            if let Err(error) = self.check_abandoned(run_id) {
+                return error;
+            }
             if self.state.lock().await.closed {
-                return Err(ProviderError::SessionStopped);
+                return ProviderError::SessionStopped;
             }
         }
     }
@@ -1595,7 +1642,6 @@ impl Inner {
     /// agent is installed or stopped, so a close waits for either ([`Self::stop_cancelled_spawn`]).
     async fn start_runtime(self: &Arc<Self>) -> ProviderResult<Connection> {
         let mut spawning = self.spawning.lock().await;
-        let spawned_at = std::time::SystemTime::now();
         let spawner = self.spawner.clone();
         let task = spawning.insert(conn_provider_support::agent_scope::spawn_blocking(
             move || spawner(),
@@ -1624,6 +1670,7 @@ impl Inner {
             let Spawned {
                 writer,
                 events,
+                profile_mcp_log,
                 stop,
             } = spawned;
             let (connection, incoming) = Connection::start_with_signal(
@@ -1643,7 +1690,7 @@ impl Inner {
             state.incomplete_turn_usage = false;
             state.mapper.reset_compaction();
             state.cleared_compaction_epoch = state.mapper.compaction_epoch();
-            state.profile_mcp_since = self.config.profile.is_some().then_some(spawned_at);
+            state.profile_mcp_log = profile_mcp_log.filter(|_| self.config.profile.is_some());
             let stopper = Stopper::new(stop);
             state.stopper = Some(stopper.clone());
             state.runtime = Some(Runtime {
@@ -5099,6 +5146,7 @@ mod spawn_tests {
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |_| Box::pin(async move { stop_flag.store(true, SeqCst) })),
@@ -5157,6 +5205,7 @@ mod spawn_tests {
             let _ = crate::lock(&release_rx).recv_timeout(Duration::from_secs(5));
             let writer = process.writer();
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer,
                 events,
                 stop: Box::new(move |kind| Box::pin(crate::stop_process(process, kind))),
@@ -5201,6 +5250,7 @@ mod spawn_tests {
         let spawner: Spawner = Arc::new(move || {
             let (writer, events) = crate::replay_agent::spawn(script.clone());
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -5316,6 +5366,7 @@ mod spawn_tests {
                 // The first start: the agent that opens the session.
                 let (writer, events) = crate::replay_agent::spawn(script.clone());
                 return Ok(Spawned {
+                    profile_mcp_log: None,
                     writer: writer.into(),
                     events,
                     stop: Box::new(|_| Box::pin(async {})),
@@ -5329,6 +5380,7 @@ mod spawn_tests {
             let (_, events) = mpsc::channel(1);
             let stop_flag = stop_flag.clone();
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |_| {
@@ -5361,6 +5413,208 @@ mod spawn_tests {
             restart.await.unwrap(),
             Err(ProviderError::SessionStopped)
         ));
+    }
+
+    /// A stand-in for agy's language server: answers `GetMcpServerStates` with `slow` pending
+    /// until `ready` is set, and reports each request.
+    async fn mcp_states_server(ready: Arc<AtomicBool>) -> (u16, mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let status = if ready.load(SeqCst) {
+                    "MCP_SERVER_STATUS_READY"
+                } else {
+                    "MCP_SERVER_STATUS_PENDING"
+                };
+                let body = format!(
+                    r#"{{"states":[{{"spec":{{"serverName":"slow"}},"status":"{status}"}}]}}"#
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                let _ = seen.send(String::from_utf8(request).unwrap());
+            }
+        });
+        (port, requests)
+    }
+
+    /// An open Antigravity session whose agy wrote `log` with the language server's `port`.
+    /// The profile lists `slow` and a disabled server, and `antigravity-acp/mcp/slow/` was just
+    /// rewritten, as another agy process of the instance does.
+    async fn session_with_profile_mcp(name: &str, port: u16) -> (AcpSession, std::path::PathBuf) {
+        let profile =
+            std::env::temp_dir().join(format!("acp-profile-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        std::fs::create_dir_all(profile.join("config")).unwrap();
+        std::fs::write(
+            profile.join("config/mcp_config.json"),
+            r#"{"mcpServers":{"slow":{"command":"x"},"disabled":{"disabled":true}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(profile.join("antigravity-acp/mcp/slow")).unwrap();
+        let log = crate::antigravity::profile_mcp_log_file(&profile);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "I1207 12:00:00.000000      50 server.go:1427] Language server listening on random port at {port} for HTTP\n"
+            ),
+        )
+        .unwrap();
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1"}}}),
+            ],
+            "/tmp",
+        );
+        let spawned_log = log.clone();
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                profile_mcp_log: Some(spawned_log.clone()),
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let mut config = config();
+        config.flavor = &crate::antigravity::ANTIGRAVITY;
+        config.instance_id = "antigravity".into();
+        config.profile = Some(profile.clone());
+        let (tx, _events) = mpsc::channel(64);
+        let (session, _) =
+            AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+        (session, profile)
+    }
+
+    /// T3 05d9838: another process's fresh `antigravity-acp/mcp/<name>/` does not release the
+    /// first prompt; this process's language server does, once every enabled server settled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_profile_mcp_wait_asks_this_agy_process() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let (port, mut requests) = mcp_states_server(ready.clone()).await;
+        let (session, profile) = session_with_profile_mcp("ready", port).await;
+        let inner = session.inner.clone();
+        let wait = tokio::spawn(async move { inner.await_profile_mcp_servers("run").await });
+        let first = requests.recv().await.unwrap();
+        assert!(
+            first.starts_with(
+                "POST /exa.language_server_pb.LanguageServerService/GetMcpServerStates HTTP/1.1\r\n"
+            ),
+            "{first}"
+        );
+        assert!(
+            first.contains("\r\nConnect-Protocol-Version: 1\r\n"),
+            "{first}"
+        );
+        assert!(
+            first.contains("\r\nContent-Type: application/json\r\n"),
+            "{first}"
+        );
+        assert!(!wait.is_finished(), "a pending server released the prompt");
+        ready.store(true, SeqCst);
+        wait.await.unwrap().unwrap();
+        assert_eq!(requests.try_recv().map(drop), Ok(()), "one more request");
+        assert!(session.inner.state.lock().await.profile_mcp_log.is_none());
+        // Checked: the next prompt on this process does not ask again.
+        session
+            .inner
+            .await_profile_mcp_servers("next")
+            .await
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
+    }
+
+    /// Stop during the wait ends it, and the check stays pending: the next turn on the same
+    /// agy process waits again (T3 leaves `profileMcpChecked` false).
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_during_the_profile_mcp_wait_keeps_the_check_pending() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let (port, mut requests) = mcp_states_server(ready.clone()).await;
+        let (session, profile) = session_with_profile_mcp("stopped", port).await;
+        let inner = session.inner.clone();
+        let wait = tokio::spawn(async move { inner.await_profile_mcp_servers("run").await });
+        requests.recv().await.unwrap();
+        *session
+            .inner
+            .abandoned_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some("run".into());
+        let stopped = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("Stop did not end the wait")
+            .unwrap();
+        assert!(
+            matches!(
+                stopped,
+                Err(ProviderError::Failed {
+                    operation: "start_turn",
+                    ..
+                })
+            ),
+            "{stopped:?}"
+        );
+        assert!(session.inner.state.lock().await.profile_mcp_log.is_some());
+
+        // The next turn waits for the same process again.
+        let inner = session.inner.clone();
+        let wait = tokio::spawn(async move { inner.await_profile_mcp_servers("next").await });
+        requests.recv().await.unwrap();
+        assert!(!wait.is_finished());
+        ready.store(true, SeqCst);
+        wait.await.unwrap().unwrap();
+        assert!(session.inner.state.lock().await.profile_mcp_log.is_none());
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
+    }
+
+    /// A broken server does not hold the prompt longer than T3's 10 seconds.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_profile_mcp_wait_gives_up_after_ten_seconds() {
+        let (port, mut requests) = mcp_states_server(Arc::new(AtomicBool::new(false))).await;
+        let (session, profile) = session_with_profile_mcp("cap", port).await;
+        let started = tokio::time::Instant::now();
+        session
+            .inner
+            .await_profile_mcp_servers("run")
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= PROFILE_MCP_WAIT && waited < PROFILE_MCP_WAIT + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        let mut asked = 0;
+        while requests.try_recv().is_ok() {
+            asked += 1;
+        }
+        assert!(asked >= 1, "{asked}");
+        assert!(session.inner.state.lock().await.profile_mcp_log.is_none());
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
     }
 }
 
@@ -5634,7 +5888,7 @@ mod drain_tests {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
-                profile_mcp_since: None,
+                profile_mcp_log: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),

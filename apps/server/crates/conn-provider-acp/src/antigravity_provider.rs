@@ -596,6 +596,14 @@ fn spawner(
     Arc::new(move || {
         let run_temp = make_run_temp(&dirs.runtime_temp)
             .map_err(|_| SpawnError::Setup(RUNTIME_TEMP_FAILED))?;
+        // T3's `prepareSpawn`: a log of this process's own, only when the profile lists enabled
+        // MCP servers, so the first prompt can wait for them in this process.
+        let profile_mcp_log = (!antigravity::profile_mcp_servers(&dirs.profile).is_empty())
+            .then(|| antigravity::profile_mcp_log_file(&dirs.profile))
+            .filter(|log| {
+                log.parent()
+                    .is_some_and(|folder| std::fs::create_dir_all(folder).is_ok())
+            });
         let launch = antigravity::launch(
             &executable,
             &dirs,
@@ -603,6 +611,7 @@ fn spawner(
             &base_env,
             &self_command,
             &run_temp,
+            profile_mcp_log.as_deref(),
         );
         let spec = LaunchSpec {
             program: PathBuf::from(&launch.program),
@@ -636,6 +645,7 @@ fn spawner(
         Ok(session::Spawned {
             writer,
             events,
+            profile_mcp_log,
             stop: Box::new(move |kind| {
                 Box::pin(async move {
                     stop_process(process, kind).await;
@@ -982,6 +992,7 @@ mod tests {
             let (writer, events) = replay_agent::spawn(script);
             let ended = Ended(counter.clone());
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |_| {
@@ -1498,6 +1509,7 @@ mod tests {
             let (writer, events) = replay_agent::spawn(script);
             let counter = counter.clone();
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {
@@ -1696,6 +1708,7 @@ mod tests {
                 .ok_or_else(|| std::io::Error::other("no script"))?;
             let (writer, events) = replay_agent::spawn(script);
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),

@@ -157,6 +157,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = replay_agent::spawn(spawn_script.clone());
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
@@ -2579,6 +2580,7 @@ impl MockAgyHarness {
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("mock agy spawns once");
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: {
@@ -6123,6 +6125,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("mock grok spawns once");
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
@@ -6446,6 +6449,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
@@ -7311,6 +7315,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
     let spawner: session::Spawner = Arc::new(move || {
         let (writer, events) = crate::lock(&spawned).take().expect("mock grok spawns once");
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer: writer.into(),
             events,
             stop: Box::new(|_| Box::pin(async {})),
@@ -7839,6 +7844,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -8730,6 +8736,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             let stops = stop_log.clone();
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {
@@ -9168,6 +9175,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
         let stops = stop_log.clone();
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer: writer.into(),
             events,
             stop: Box::new(move |kind| {
@@ -9466,6 +9474,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -9903,6 +9912,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -10267,6 +10277,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
         let spawner: session::Spawner = Arc::new(move || {
             let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer,
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -10607,6 +10618,7 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         let (writer, events) = crate::lock(&spawned).take().expect("spawns once");
         let stops = stop_log.clone();
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer,
             events,
             stop: Box::new(move |kind| {

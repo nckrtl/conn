@@ -32,6 +32,21 @@ pub(crate) fn active_run(projection: &Value) -> Option<&Value> {
         .find(|run| is_live(run) && run["status"] != "queued")
 }
 
+/// T3's `latestSteerableRun`: the latest running run whose active attempt has a running
+/// provider turn. A run that is still preparing or starting its turn has none yet.
+pub(crate) fn steerable_run(projection: &Value) -> Option<&Value> {
+    let turns = projection["providerTurns"].as_array();
+    runs(projection).into_iter().rev().find(|run| {
+        run["status"] == "running"
+            && !run["activeAttemptId"].is_null()
+            && turns.is_some_and(|turns| {
+                turns.iter().any(|turn| {
+                    turn["runAttemptId"] == run["activeAttemptId"] && turn["status"] == "running"
+                })
+            })
+    })
+}
+
 pub(crate) fn run_by_id<'a>(projection: &'a Value, run_id: &str) -> Option<&'a Value> {
     projection["runs"]
         .as_array()?

@@ -6940,6 +6940,70 @@ async fn only_the_scheduler_lets_a_missing_base_fall_back() {
     );
 }
 
+/// An `auto` send (T3's `deliveryIntent: "auto"`) to a run whose provider turn is not running
+/// yet keeps its own run: it never becomes a deferred steer that the turn would cancel.
+#[tokio::test(flavor = "current_thread")]
+async fn an_auto_send_before_the_provider_turn_runs_keeps_its_own_run() {
+    for (case, mode) in [
+        (
+            "steer",
+            json!({"type": "steer_active", "targetRunId": "run:t1:1"}),
+        ),
+        ("start", json!({"type": "start_immediately"})),
+    ] {
+        let db = TempDb::new(&format!("auto-deferred-{case}"));
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        // Both commands land before the turn's start effect runs, so the run is `starting`.
+        dispatch(&engine, message("t1", "c2", "first")).await;
+        dispatch(
+            &engine,
+            message_with("t1", "c3", "early", mode, Some("auto")),
+        )
+        .await;
+        let p = projection(&engine, "t1").await;
+        assert_eq!(p["runs"][1]["status"], "queued", "{case}");
+        assert!(p["runs"][1]["steerWhenReadyRunId"].is_null(), "{case}");
+        let p = run_to_end(&engine, "t1", "run:t1:2").await;
+        assert_eq!(
+            run_statuses(&p),
+            [
+                ("run:t1:1".into(), "completed".into()),
+                ("run:t1:2".into(), "completed".into())
+            ],
+            "{case}"
+        );
+    }
+}
+
+/// A fresh-context send never joins a running turn, even with an intent to steer one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_auto_send_never_steers_the_running_turn() {
+    let db = TempDb::new("fresh-auto");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    let mut fresh = message_with(
+        "t1",
+        "c3",
+        "start over",
+        json!({"type": "start_immediately"}),
+        Some("auto"),
+    );
+    fresh["freshContext"] = json!(true);
+    dispatch(&engine, fresh).await;
+    let p = projection(&engine, "t1").await;
+    assert_eq!(p["messages"][1]["runId"], "run:t1:2");
+    assert_eq!(p["runs"][1]["status"], "queued");
+    assert!(p["runs"][1]["steerWhenReadyRunId"].is_null());
+}
+
 fn message_with(
     thread: &str,
     command: &str,

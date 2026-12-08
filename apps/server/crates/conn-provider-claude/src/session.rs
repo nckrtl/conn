@@ -2307,7 +2307,17 @@ impl ClaudeSession {
         let (content, policy) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.inner.lock().attachment_budget = original_budget;
+                {
+                    let mut state = self.inner.lock();
+                    state.attachment_budget = original_budget;
+                    // A fresh session that never opened saved nothing: this turn's prompt is
+                    // dropped, so the engine does not count it (T3 #48908).
+                    let fresh = native_thread_id(&input.provider_thread)
+                        .is_none_or(|native| !launch_resumes(&state, &input, &native));
+                    if opened_early && fresh {
+                        state.mapper.drop_prompt();
+                    }
+                }
                 if opened_early {
                     let outs = if self.inner.start_abandoned(run_id) {
                         // The engine ended the run; the early turn ends as Stop ends a turn.
@@ -2378,6 +2388,10 @@ impl ClaudeSession {
                 state.attachment_budget = original_budget;
                 if let Some(offer) = offer {
                     state.app_context.refused(offer);
+                }
+                // A fresh CLI that took no prompt before `init` saved no session.
+                if state.live.as_ref().is_some_and(left_no_session) {
+                    state.mapper.drop_prompt();
                 }
                 state
                     .mapper

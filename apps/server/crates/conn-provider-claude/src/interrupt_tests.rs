@@ -2723,3 +2723,62 @@ async fn resume_thread_marks_only_a_saved_conversation_resumable() {
         helper.stop_if_idle().await;
     }
 }
+
+/// A fresh query that never took its prompt marks its turn `promptDropped`, so the engine
+/// does not count it as a native turn (T3 #48908): a start that could not open the query,
+/// and an SDK that refused the prompt before `init`.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_failures_drop_the_prompt() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    // A launch option the CLI would refuse fails the start before the query opens.
+    let dir = Scratch::new("start-fail-dropped");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let cold = ClaudeSession::open(
+        "provider-session-start-fail".into(),
+        "claudeAgent",
+        ClaudeConfig {
+            launch_args: "--append-system-prompt".into(),
+            ..no_home_config()
+        },
+        helper.clone(),
+        tx,
+        vec![],
+        Default::default(),
+    );
+    let cwd = dir.cwd();
+    let thread = new_thread(&cold, "full-access", &cwd).await;
+    let result = cold.start_turn(fresh_turn(1, &thread, "one", &cwd)).await;
+    assert!(result.is_err(), "{result:?}");
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(
+        seen.last().unwrap()["failure"]["code"],
+        "claude_start_failed"
+    );
+    assert_eq!(dropped(&seen), Some(true), "fail_start");
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("open ")
+    );
+    cold.close().await;
+    helper.stop_if_idle().await;
+
+    let dir = Scratch::new("input-refused-dropped");
+    let (helper, _log) = fake_host(&dir.0, true);
+    let (refusing, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&refusing, "full-access", &cwd).await;
+    let result = refusing
+        .start_turn(fresh_turn(1, &thread, "refuse me", &cwd))
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(seen.last().unwrap()["status"], "failed");
+    assert_eq!(dropped(&seen), Some(true), "refused input");
+    refusing.close().await;
+    helper.stop_if_idle().await;
+}

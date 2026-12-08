@@ -37,8 +37,8 @@ use crate::launch::{
 };
 use crate::mapper::{Mapper, Out};
 use crate::protocol::{
-    CONVERSATION_NOT_FOUND, CanUseTool, ControlRequest, Delivery, Elicitation, Inbound, UserDialog,
-    user_message_value,
+    CONVERSATION_NOT_FOUND, CONVERSATION_NOT_FOUND_DETAIL, CanUseTool, ControlRequest, Delivery,
+    Elicitation, Inbound, UserDialog, user_message_value,
 };
 
 /// T3's `appliedSessionTitles`, which its adapter keeps for all sessions: the title last applied
@@ -132,6 +132,27 @@ fn missing_session_err(native: &str) -> ProviderError {
         "session/resume",
         format!("Claude Code has no conversation {native} to resume."),
     )
+}
+
+/// The recoverable error [`missing_session_err`] makes: the engine opens a fresh session.
+fn is_missing_session_err(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Failed {
+            operation: "session/resume",
+            ..
+        }
+    )
+}
+
+/// Whether a new query for `native` resumes it. A persisted turn requires resume, also after
+/// an idle release (`hasPersistedProviderTurn`: nativeThreadHasTurns ?? providerTurnOrdinal > 1).
+fn launch_resumes(state: &State, input: &TurnInput, native: &str) -> bool {
+    state.resumable.contains(native)
+        || input
+            .native_thread_has_turns
+            .unwrap_or(input.provider_turn_ordinal > 1)
+        || conversation_head(&to_json(&input.provider_thread)).is_some()
 }
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -978,7 +999,9 @@ async fn drive(
     mut rx: mpsc::Receiver<QueryEvent>,
     ended: watch::Sender<bool>,
     stopping: Arc<AtomicBool>,
+    mut native: String,
 ) {
+    let mut answered = false;
     let mut flush_at = None;
     let mut retry_at = None;
     let mut request_at = None;
@@ -1040,21 +1063,32 @@ async fn drive(
             Some(QueryEvent::Message(value)) => {
                 let goal_updates = inner.lock().mapper.observe_goal(&value);
                 inner.deliver(Some(&query), goal_updates).await;
-                if let Some(live) = inner
-                    .lock()
-                    .live
-                    .as_mut()
-                    .filter(|l| l.generation == generation)
+                answered = true;
+                let not_found = value["type"] == "result"
+                    && value["subtype"] != "success"
+                    && value["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(|e| e.starts_with(CONVERSATION_NOT_FOUND));
                 {
-                    live.answered = true;
-                    if value["type"] == "result" && value["subtype"] != "success" {
-                        let errors = value["errors"].as_array().into_iter().flatten();
-                        if errors
-                            .filter_map(Value::as_str)
-                            .any(|e| e.starts_with(CONVERSATION_NOT_FOUND))
-                        {
+                    let mut state = inner.lock();
+                    let state = &mut *state;
+                    if let Some(live) = state.live.as_mut().filter(|l| l.generation == generation) {
+                        live.answered = true;
+                        if not_found {
                             live.conversation_missing = true;
+                            // This CLI exits next: no turn may prompt it again.
+                            live.restart_needed = true;
+                            native.clone_from(&live.native_thread_id);
                         }
+                    }
+                    // Recorded now, not at the exit: a retry before it must not resume this id
+                    // (T3 adds it to `missingNativeThreads` unconditionally).
+                    if not_found {
+                        inner.missing_sessions.insert(&native);
+                        state.resumable.remove(&native);
                     }
                 }
                 if matches!(value["type"].as_str(), Some("assistant" | "user"))
@@ -1229,7 +1263,18 @@ async fn drive(
             },
             Some(QueryEvent::Cancel { id }) => Inbound::ControlCancel { request_id: id },
             Some(QueryEvent::End(end)) => {
-                on_end(&inner, generation, &end, stopping.load(Ordering::Relaxed)).await;
+                let facts = EndFacts {
+                    native: &native,
+                    answered,
+                };
+                on_end(
+                    &inner,
+                    generation,
+                    &end,
+                    stopping.load(Ordering::Relaxed),
+                    facts,
+                )
+                .await;
                 let _ = ended.send(true);
                 return;
             }
@@ -1242,6 +1287,10 @@ async fn drive(
                         ..QueryEnd::default()
                     },
                     stopping.load(Ordering::Relaxed),
+                    EndFacts {
+                        native: &native,
+                        answered,
+                    },
                 )
                 .await;
                 let _ = ended.send(true);
@@ -1475,10 +1524,35 @@ fn abandoned_error() -> ProviderError {
     )
 }
 
-async fn on_end(inner: &Arc<Inner>, generation: u64, end: &QueryEnd, stopping: bool) {
+/// What the driver knows of its query, also after a start took its [`Live`].
+struct EndFacts<'a> {
+    /// The native id the query serves (it changes only after `init`).
+    native: &'a str,
+    /// The CLI sent a message.
+    answered: bool,
+}
+
+async fn on_end(
+    inner: &Arc<Inner>,
+    generation: u64,
+    end: &QueryEnd,
+    stopping: bool,
+    facts: EndFacts<'_>,
+) {
     let outs = {
         let mut state = inner.lock();
         let expected = state.closed || stopping;
+        // A start that gave up on its query (a failed MCP boot) took the `Live` first; the id
+        // is recorded all the same, as T3 records it from the query's exit.
+        if !facts.answered
+            && end
+                .stderr
+                .as_deref()
+                .is_some_and(|s| s.contains(CONVERSATION_NOT_FOUND))
+        {
+            inner.missing_sessions.insert(facts.native);
+            state.resumable.remove(facts.native);
+        }
         if let Some(live) = state.live.take_if(|l| l.generation == generation) {
             let missing = live.conversation_missing
                 || (!live.answered
@@ -1498,7 +1572,15 @@ async fn on_end(inner: &Arc<Inner>, generation: u64, end: &QueryEnd, stopping: b
             } else {
                 end_detail(end)
             };
-            state.mapper.on_exit(expected, &detail)
+            // The start still waits on this query: it returns the recoverable error, and a
+            // terminal here would fail the run the engine recovers.
+            let mut outs = if missing && state.mapper.start_pending() {
+                state.mapper.withdraw_start()
+            } else {
+                Vec::new()
+            };
+            outs.extend(state.mapper.on_exit(expected, &detail));
+            outs
         } else {
             state.mapper.end_process_subagents(generation, expected)
         }
@@ -1507,9 +1589,6 @@ async fn on_end(inner: &Arc<Inner>, generation: u64, end: &QueryEnd, stopping: b
     // The query ended by itself (crash, bad resume id): the helper may now be idle.
     inner.helper.stop_if_idle().await;
 }
-
-/// `ClaudeConversationNotFoundError`'s message.
-const CONVERSATION_NOT_FOUND_DETAIL: &str = "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.";
 
 /// What the user sees for a query that ended mid-turn. stderr and the SDK's error message
 /// can hold private text, so only known lines and the SDK's telemetry message are passed on,
@@ -1930,13 +2009,7 @@ impl ClaudeSession {
                 };
                 (plan, None)
             } else {
-                // A persisted turn requires resume, also after an idle release.
-                // `hasPersistedProviderTurn`: nativeThreadHasTurns ?? providerTurnOrdinal > 1.
-                let resume = state.resumable.contains(&native)
-                    || input
-                        .native_thread_has_turns
-                        .unwrap_or(input.provider_turn_ordinal > 1)
-                    || conversation_head(&thread).is_some();
+                let resume = launch_resumes(&state, input, &native);
                 // Claude Code reported this conversation gone: the engine starts a fresh one.
                 if resume && inner.missing_sessions.contains(&native) {
                     return Err(missing_session_err(&native));
@@ -2174,6 +2247,15 @@ impl ClaudeSession {
             }
             let stored = attachments::Budget::restore(&to_json(&input.provider_thread));
             let native = native_thread_id(&input.provider_thread);
+            // A resume of a session Claude Code reported gone fails before any turn opens, as
+            // T3 emits nothing before its query opens; the engine then recovers the run.
+            if let Some(native) = &native
+                && state.live.is_none()
+                && self.inner.missing_sessions.contains(native)
+                && launch_resumes(&state, &input, native)
+            {
+                return Err(missing_session_err(native));
+            }
             if state.attachment_thread == native {
                 state.attachment_budget.bytes = stored.bytes.max(state.attachment_budget.bytes);
                 state.attachment_budget.pages = stored.pages.max(state.attachment_budget.pages);
@@ -2225,11 +2307,24 @@ impl ClaudeSession {
         let (content, policy) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.inner.lock().attachment_budget = original_budget;
+                {
+                    let mut state = self.inner.lock();
+                    state.attachment_budget = original_budget;
+                    // A fresh session that never opened saved nothing: this turn's prompt is
+                    // dropped, so the engine does not count it (T3 #48908).
+                    let fresh = native_thread_id(&input.provider_thread)
+                        .is_none_or(|native| !launch_resumes(&state, &input, &native));
+                    if opened_early && fresh {
+                        state.mapper.drop_prompt();
+                    }
+                }
                 if opened_early {
                     let outs = if self.inner.start_abandoned(run_id) {
                         // The engine ended the run; the early turn ends as Stop ends a turn.
                         self.inner.lock().mapper.abandon_start()
+                    } else if is_missing_session_err(&error) {
+                        // A terminal here would fail the run the engine recovers.
+                        self.inner.lock().mapper.withdraw_start()
                     } else {
                         self.inner.lock().mapper.fail_start(&error.to_string())
                     };
@@ -2242,11 +2337,19 @@ impl ClaudeSession {
         let inner = &self.inner;
         let (outs, query, uuid, content, offer) = {
             let mut state = inner.lock();
-            let query = state
-                .live
-                .as_ref()
-                .map(|l| l.query.clone())
-                .ok_or(ProviderError::SessionStopped)?;
+            let Some(query) = state.live.as_ref().map(|l| l.query.clone()) else {
+                // The query ended before the prompt; a resume Claude Code reported gone is
+                // recoverable.
+                return Err(match native_thread_id(&input.provider_thread) {
+                    Some(native)
+                        if inner.missing_sessions.contains(&native)
+                            && launch_resumes(&state, &input, &native) =>
+                    {
+                        missing_session_err(&native)
+                    }
+                    _ => ProviderError::SessionStopped,
+                });
+            };
             let mode = state
                 .live
                 .as_ref()
@@ -2285,6 +2388,10 @@ impl ClaudeSession {
                 state.attachment_budget = original_budget;
                 if let Some(offer) = offer {
                     state.app_context.refused(offer);
+                }
+                // A fresh CLI that took no prompt before `init` saved no session.
+                if state.live.as_ref().is_some_and(left_no_session) {
+                    state.mapper.drop_prompt();
                 }
                 state
                     .mapper
@@ -2430,6 +2537,7 @@ impl ClaudeSession {
             rx,
             ended_tx,
             stopping,
+            input.native_thread_id.clone(),
         ));
         if let Some(timeout) = inner.config.idle_timeout {
             tokio::spawn(idle_watch(
@@ -2470,11 +2578,19 @@ impl ClaudeSession {
             }
             return Err(abandoned_error());
         }
-        if let Err(error) = result {
+        // Claude Code reported the resumed conversation gone during the boot: the engine
+        // starts a fresh session, as T3's start fails with `ClaudeConversationNotFoundError`.
+        let missing = || input.resume && inner.missing_sessions.contains(&input.native_thread_id);
+        if result.is_err() || missing() {
             let live = inner.lock().live.take();
             if let Some(live) = live {
                 end_query(&inner.helper, live).await;
             }
+        }
+        if missing() {
+            return Err(missing_session_err(&input.native_thread_id));
+        }
+        if let Err(error) = result {
             return Err(match error {
                 ProviderError::SessionStopped => failed_err(
                     "start_turn",
@@ -2852,9 +2968,26 @@ impl Session for ClaudeSession {
             if !live_native && self.inner.missing_sessions.contains(&native) {
                 return Err(missing_session_err(&native));
             }
+            // T3's `resumeThread` marks the session opened only when its transcript holds a
+            // conversation (a fork's exists from the moment `forkSession` made it). A first
+            // turn that exited before `init` saved none, and a resume of it would fail.
+            if !live_native {
+                let thread_id = input.thread_id.as_ref().map_or("", |t| t.as_str());
+                let env = self.environment(thread_id, true).await;
+                let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
+                let projects =
+                    launch::workflow_files_root(&env, cwd.as_deref().map(std::path::Path::new));
+                let id = native.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    crate::transcript::has_conversation(&projects, &id)
+                })
+                .await
+                .unwrap_or(false);
+                if saved {
+                    self.inner.lock().resumable.insert(native);
+                }
+            }
             let mut thread = to_json(&input.provider_thread);
-            // A fork's transcript exists from the moment `forkSession` made it.
-            self.inner.lock().resumable.insert(native);
             thread["providerSessionId"] = json!(self.id.as_str());
             thread["status"] = json!("idle");
             thread["updatedAt"] = json!(SystemEnv.now());

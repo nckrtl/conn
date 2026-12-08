@@ -3,9 +3,38 @@ use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
+
+/// `claudeTranscriptState(...) === "conversation"`: a transcript of `native` in any project
+/// under `projects` holds a user or assistant line, so Claude can resume it. A metadata-only,
+/// unreadable or missing transcript does not count. Blocking: call it off the runtime thread.
+pub(super) fn has_conversation(projects: &Path, native: &str) -> bool {
+    if native.is_empty()
+        || !native
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let Ok(projects) = std::fs::read_dir(projects) else {
+        return false;
+    };
+    let name = format!("{native}.jsonl");
+    projects.flatten().any(|project| {
+        let Ok(file) = File::open(project.path().join(&name)) else {
+            return false;
+        };
+        BufReader::new(file)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .any(|line| {
+                serde_json::from_slice::<Value>(&line)
+                    .is_ok_and(|row| matches!(row["type"].as_str(), Some("user" | "assistant")))
+            })
+    })
+}
 
 pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) -> Option<bool> {
     if emitted.is_empty()
@@ -119,6 +148,28 @@ pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_transcript_with_a_message_holds_a_conversation() {
+        let root =
+            std::env::temp_dir().join(format!("conn-transcript-state-{}", conn_support::uuid_v4()));
+        let projects = root.join("projects");
+        assert!(!has_conversation(&projects, "abc"), "no projects folder");
+        std::fs::create_dir_all(projects.join("a")).unwrap();
+        std::fs::create_dir_all(projects.join("b")).unwrap();
+        std::fs::write(projects.join("stray.txt"), "").unwrap();
+        std::fs::write(
+            projects.join("a/abc.jsonl"),
+            "{\"type\":\"summary\"}\nnot json\n",
+        )
+        .unwrap();
+        assert!(!has_conversation(&projects, "abc"), "metadata only");
+        std::fs::write(projects.join("b/abc.jsonl"), "{\"type\":\"assistant\"}").unwrap();
+        assert!(has_conversation(&projects, "abc"), "any copy counts");
+        assert!(!has_conversation(&projects, "other"));
+        assert!(!has_conversation(&projects, "../b/abc"), "not a native id");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn only_a_new_root_message_after_a_known_anchor_restarts_the_query() {
         let root =

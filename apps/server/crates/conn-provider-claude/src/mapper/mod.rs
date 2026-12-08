@@ -744,7 +744,8 @@ impl<E: Env> Mapper<E> {
         self.track_scheduled_wakeup(&message);
         // Before routing: an idle Monitor reports its task before its call replays.
         self.roster.track_monitor_calls(&message);
-        if self.turn.is_none()
+        // Before the prompt went out the start still owns the turn: it reports the failure.
+        if self.turn.as_ref().is_none_or(|t| t.prompt_uuid.is_none())
             && matches!(&message, Inbound::Result(r) if r.conversation_not_found())
         {
             // Claude Code's `--resume` failure: the query exits right after it, never a wake.
@@ -1541,6 +1542,10 @@ impl<E: Env> Mapper<E> {
             let failure = (status == TurnStatus::Failed).then(|| {
                 let mut failure = notices::result_failure(&msg, hint.as_deref(), usage_limited)
                     .unwrap_or_else(|| notices::failure("provider_error", "", None, None));
+                // T3's `ClaudeConversationNotFoundError`, not the CLI's text.
+                if msg.conversation_not_found() {
+                    failure["message"] = json!(crate::protocol::CONVERSATION_NOT_FOUND_DETAIL);
+                }
                 if failure["class"] == "usage_limit" {
                     failure["resetAt"] = usage_reset_at(&turn.limits);
                     if failure["resetAt"].is_null()
@@ -1581,6 +1586,24 @@ impl<E: Env> Mapper<E> {
             turn.interrupt_requested = true;
             self.finalize(TurnStatus::Interrupted, None, None, &mut out);
         }
+        out
+    }
+
+    /// A turn is open whose prompt has not gone out: its start is still running.
+    pub(super) fn start_pending(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.prompt_uuid.is_none())
+    }
+
+    /// The start found its native session gone (`session/resume`), and the engine recovers the
+    /// run in a fresh session. The turn opened for it closes without a terminal, which would
+    /// end the run, and its prompt counts as dropped. T3 opens no turn before the query.
+    pub fn withdraw_start(&mut self) -> Vec<Out> {
+        self.drop_prompt();
+        let mut out = Vec::new();
+        if self.turn.is_some() {
+            self.finalize(TurnStatus::Failed, None, None, &mut out);
+        }
+        out.retain(|o| !matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))));
         out
     }
 

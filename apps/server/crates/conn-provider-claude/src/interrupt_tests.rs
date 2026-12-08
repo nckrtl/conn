@@ -31,6 +31,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS"))
         log(`device prompt; child context=${cmd.subagentStartContext ?? "absent"}`);
       log(`open resume=${cmd.options.resume ?? "-"}`);
+      // A resume Claude Code reports gone while the query still boots.
+      if (cmd.options.resume && fs.existsSync(LOG + ".missing-on-open")) {
+        const session = sessions.get(cmd.sessionId);
+        const stderrOnly = fs.readFileSync(LOG + ".missing-on-open", "utf8") === "stderr";
+        if (!stderrOnly)
+          setTimeout(() => write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:[`No conversation found with session ID: ${cmd.options.resume}`],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}}), 20);
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null},...(stderrOnly ? {stderr:`No conversation found with session ID: ${cmd.options.resume}\n`} : {})}), 60);
+      }
       break;
     case "input":
       log("input");
@@ -2441,5 +2449,336 @@ async fn resumed_claude_session_does_not_double_count_earlier_turns() {
         "legacy < 2.1.280 resume must reset ledger per process: {usage5}"
     );
     session4.close().await;
+    helper.stop_if_idle().await;
+}
+
+fn native_of(thread: &conn_contract::ProviderThread) -> String {
+    serde_json::to_value(thread).unwrap()["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn is_session_resume(result: &Result<(), ProviderError>) -> bool {
+    matches!(
+        result,
+        Err(ProviderError::Failed {
+            operation: "session/resume",
+            ..
+        })
+    )
+}
+
+fn inputs(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "input")
+        .count()
+}
+
+/// The events delivered so far, without waiting for more.
+async fn drain(
+    events: &mut mpsc::Receiver<conn_provider::ProviderEvent>,
+) -> Vec<serde_json::Value> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(serde_json::to_value(&event).unwrap());
+    }
+    seen
+}
+
+/// A conversation-not-found result fails the turn with T3's `ClaudeConversationNotFoundError`
+/// text and marks the session missing at once: a retry before the CLI's exit gets the
+/// recoverable `session/resume` error and never prompts the dying CLI.
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_not_found_result_marks_the_session_missing_before_the_exit() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let dir = Scratch::new("not-found-result-retry");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(
+            2,
+            &thread,
+            "conversation-missing",
+            "full-access",
+            &cwd,
+        ))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    let last = seen.last().unwrap();
+    assert_eq!(last["status"], "failed");
+    assert!(
+        last["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Claude Code could not find this conversation to resume."),
+        "{last}"
+    );
+    // At once, before the CLI's end (20 ms later) arrives.
+    let next = session
+        .start_turn(turn(3, &thread, "hello", "full-access", &cwd))
+        .await;
+    assert!(is_session_resume(&next), "{next:?}");
+    assert_eq!(inputs(&log), 1, "the dying CLI was prompted again");
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+/// A resume Claude Code reports gone while the query boots for its MCP servers: the start
+/// returns the recoverable `session/resume` error, ends no turn, and a later session refuses
+/// to resume the id again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembered() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    for mode in ["result", "stderr"] {
+        let dir = Scratch::new(&format!("not-found-boot-{mode}"));
+        let (helper, log) = fake_host(&dir.0, true);
+        let script = dir.0.join("fake-host.mjs");
+        let text = std::fs::read_to_string(&script)
+            .unwrap()
+            .replace(", false];", ", true];");
+        std::fs::write(&script, text).unwrap();
+        std::fs::write(log.with_extension("log.missing-on-open"), mode).unwrap();
+        if mode == "stderr" {
+            // The boot fails at once, so the start takes the query before its end arrives.
+            std::fs::write(
+                log.with_extension("log.errors"),
+                r#"{"initializationResult":"booting","setMcpServers":"no answer in time"}"#,
+            )
+            .unwrap();
+        }
+        let missing = crate::session::MissingSessions::default();
+        let open = |id: &str| {
+            let (tx, events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+            let session = ClaudeSession::open_with_ledgers(
+                id.into(),
+                "claudeAgent",
+                no_home_config(),
+                helper.clone(),
+                tx,
+                vec![conn_provider::McpServer {
+                    device_tools: false,
+                    name: "t3".into(),
+                    url: "http://127.0.0.1:9/mcp".into(),
+                    headers: vec![],
+                }],
+                Default::default(),
+                Default::default(),
+                missing.clone(),
+            );
+            (session, events)
+        };
+        let (session, mut events) = open("provider-session-boot-missing-1");
+        let cwd = dir.cwd();
+        let thread = new_thread(&session, "full-access", &cwd).await;
+        let started = session
+            .start_turn(turn(2, &thread, "hello", "full-access", &cwd))
+            .await;
+        assert!(is_session_resume(&started), "{started:?}");
+        let seen = drain(&mut events).await;
+        assert!(
+            !seen.iter().any(is_terminal),
+            "a recoverable start ended its turn: {seen:?}"
+        );
+        assert!(missing.contains(&native_of(&thread)));
+        session.close().await;
+
+        let (later, _events) = open("provider-session-boot-missing-2");
+        let again = later
+            .start_turn(turn(3, &thread, "hello", "full-access", &cwd))
+            .await;
+        assert!(is_session_resume(&again), "{again:?}");
+        assert_eq!(
+            opens(&log, 1).await.len(),
+            1,
+            "the missing session was resumed again"
+        );
+        later.close().await;
+        helper.stop_if_idle().await;
+    }
+}
+
+/// A start whose session Claude Code already reported gone returns the recoverable
+/// `session/resume` error without a turn: T3 emits no turn update before the query opens, and
+/// a terminal failure would fail the run the engine is about to recover.
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_on_a_missing_session_emits_no_turn() {
+    let dir = Scratch::new("missing-no-turn");
+    let helper = claude_host(
+        HelperCommand::from_path(dir.0.join("missing-host.mjs")),
+        "claudeAgent",
+    );
+    let missing = crate::session::MissingSessions::default();
+    let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let session = ClaudeSession::open_with_ledgers(
+        "provider-session-missing-no-turn".into(),
+        "claudeAgent",
+        no_home_config(),
+        helper.clone(),
+        tx,
+        vec![],
+        Default::default(),
+        Default::default(),
+        missing.clone(),
+    );
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    missing.insert(&native_of(&thread));
+    let started = session
+        .start_turn(turn(2, &thread, "hello", "full-access", &cwd))
+        .await;
+    assert!(is_session_resume(&started), "{started:?}");
+    let seen = drain(&mut events).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| is_terminal(e) || e["type"] == "provider_turn.updated"),
+        "{seen:?}"
+    );
+    session.close().await;
+}
+
+fn home_config(home: &Path) -> ClaudeConfig {
+    ClaudeConfig {
+        home_path: Some(home.to_path_buf()),
+        ..ClaudeConfig::default()
+    }
+}
+
+/// T3's `resumeThread` marks a native thread opened only when its transcript holds a
+/// conversation: a session that exited before `init` on its first turn is not resumed after a
+/// reload.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_thread_marks_only_a_saved_conversation_resumable() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    for saved in [false, true] {
+        let dir = Scratch::new(&format!("resume-thread-transcript-{saved}"));
+        let home = dir.0.join("claude-home");
+        let (helper, log) = fake_host(&dir.0, true);
+        let open = |id: &str| {
+            let (tx, events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+            let session = ClaudeSession::open(
+                id.into(),
+                "claudeAgent",
+                home_config(&home),
+                helper.clone(),
+                tx,
+                vec![],
+                Default::default(),
+            );
+            (session, events)
+        };
+        let (first, _events) = open("provider-session-resume-1");
+        let cwd = dir.cwd();
+        let thread = new_thread(&first, "full-access", &cwd).await;
+        first.close().await;
+        let native = native_of(&thread);
+        if saved {
+            let project = home.join("projects").join("-some-project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join(format!("{native}.jsonl")),
+                "{\"type\":\"summary\"}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+            )
+            .unwrap();
+        }
+        let (second, mut events) = open("provider-session-resume-2");
+        second
+            .resume_thread(conn_provider::ResumeThreadInput {
+                provider_thread: thread.clone(),
+                thread_id: Some("thread-live".into()),
+                model_selection: None,
+                runtime_policy: None,
+            })
+            .await
+            .unwrap();
+        second
+            .start_turn(fresh_turn(2, &thread, "hello", &cwd))
+            .await
+            .unwrap();
+        let _ = drain(&mut events).await;
+        let opens = opens(&log, 1).await;
+        let expected = if saved {
+            format!("open resume={native}")
+        } else {
+            "open resume=-".to_owned()
+        };
+        assert_eq!(opens, [expected], "saved={saved}");
+        second.close().await;
+        helper.stop_if_idle().await;
+    }
+}
+
+/// A fresh query that never took its prompt marks its turn `promptDropped`, so the engine
+/// does not count it as a native turn (T3 #48908): a start that could not open the query,
+/// and an SDK that refused the prompt before `init`.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_failures_drop_the_prompt() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    // A launch option the CLI would refuse fails the start before the query opens.
+    let dir = Scratch::new("start-fail-dropped");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let cold = ClaudeSession::open(
+        "provider-session-start-fail".into(),
+        "claudeAgent",
+        ClaudeConfig {
+            launch_args: "--append-system-prompt".into(),
+            ..no_home_config()
+        },
+        helper.clone(),
+        tx,
+        vec![],
+        Default::default(),
+    );
+    let cwd = dir.cwd();
+    let thread = new_thread(&cold, "full-access", &cwd).await;
+    let result = cold.start_turn(fresh_turn(1, &thread, "one", &cwd)).await;
+    assert!(result.is_err(), "{result:?}");
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(
+        seen.last().unwrap()["failure"]["code"],
+        "claude_start_failed"
+    );
+    assert_eq!(dropped(&seen), Some(true), "fail_start");
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("open ")
+    );
+    cold.close().await;
+    helper.stop_if_idle().await;
+
+    let dir = Scratch::new("input-refused-dropped");
+    let (helper, _log) = fake_host(&dir.0, true);
+    let (refusing, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&refusing, "full-access", &cwd).await;
+    let result = refusing
+        .start_turn(fresh_turn(1, &thread, "refuse me", &cwd))
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(seen.last().unwrap()["status"], "failed");
+    assert_eq!(dropped(&seen), Some(true), "refused input");
+    refusing.close().await;
     helper.stop_if_idle().await;
 }

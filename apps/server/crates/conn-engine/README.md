@@ -181,8 +181,9 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   the stopped process left it: its session was still live, and the roster and the run changed
   after that process started (the `meta` mark `server_started_at_ms`, written at each start).
   An older roster, or any roster before the first start that wrote the mark, is cleared with
-  no wake. Claude's scheduled wakeup (a `/loop` timer, `claude-scheduled-wakeup`) never causes
-  a wake. One start wakes at most 4 threads this way (`MAX_SETTLED_WAKES`), the most recently
+  no wake. Claude's scheduled wakeup (a `/loop` timer, `claude-scheduled-wakeup`) counts as
+  awaited work, as in T3: its timer died with the CLI, so the thread wakes and the note names
+  it. One start wakes at most 4 threads this way (`MAX_SETTLED_WAKES`), the most recently
   completed first; the rest are only cleared. Unlike T3, a clean shutdown also wakes: the
   engine keeps rosters and sessions as they were while it shuts down, so a deploy wakes the
   threads that were waiting, as a crash does.

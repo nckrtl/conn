@@ -259,9 +259,11 @@ async fn another_provider_threads_roster_wakes_nothing() {
     }
 }
 
-/// Claude's scheduled wakeup (a `/loop` timer) is not work that died: no early wake.
+/// Claude's scheduled wakeup (a `/loop` timer) died with the CLI: as in T3
+/// (`cancelledRosterTaskWork`, `isAwaitedWork`), it is awaited work, so the thread wakes, and
+/// the note names it. It wakes as any other task does, so the start-wide cap covers it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_scheduled_wakeup_alone_wakes_nothing() {
+async fn a_scheduled_wakeup_wakes_its_thread_as_t3_does() {
     let db = TempDb::new("restart-scheduled-wakeup");
     {
         let (engine, _) = end_turn_with_background_task(&db, false).await;
@@ -270,8 +272,25 @@ async fn a_scheduled_wakeup_alone_wakes_nothing() {
             "kind": "background_task", "description": "Scheduled wakeup"}]);
         put_provider_thread(&engine, "t1", provider_thread).await;
     }
-    let p = after_restart(&db, "t1").await;
-    assert_eq!(p["runs"].as_array().unwrap().len(), 1);
+    let (engine, _) = open(&db);
+    let p = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(continuations(&p).len(), 1);
+    assert_eq!(
+        run_of(&p, "run:t1:2")["restartContinuationOfRunId"],
+        "run:t1:1"
+    );
+    let text = p["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "message:restart-continuation:run:t1:1")
+        .expect("the continuation message")["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("- task: Scheduled wakeup (id claude-scheduled-wakeup)"),
+        "{text}"
+    );
     assert_eq!(p["providerThreads"][0]["pendingBackgroundTasks"], json!([]));
 }
 

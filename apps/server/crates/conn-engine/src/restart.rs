@@ -33,11 +33,11 @@
 //!   case). A cut turn's continuation names them too. Only a roster the stopped process left
 //!   counts: its session was still live, and the roster and the run changed after that
 //!   process started (the `server_started_at_ms` mark). Older rosters are cleared silently.
-//!   Claude's scheduled wakeup (a `/loop` timer) is never a reason to wake, and one start wakes
-//!   at most [`MAX_SETTLED_WAKES`] threads this way, the latest first.
+//!   Claude's scheduled wakeup (a `/loop` timer, listed as a background task) counts as awaited
+//!   work, as in T3: its timer died with the process, so the thread wakes and the note names
+//!   it. One start wakes at most [`MAX_SETTLED_WAKES`] threads this way, the latest first.
 //! - Unlike T3: a clean shutdown keeps the rosters (the engine does not release sessions while
-//!   it shuts down), so a clean restart wakes too; T3 counts the scheduled wakeup as awaited
-//!   work and has no start-wide cap; a run left `waiting` (only its checkpoint missing) gets
+//!   it shuts down), so a clean restart wakes too; T3 has no start-wide cap; a run left `waiting` (only its checkpoint missing) gets
 //!   no such continuation; and work nobody waits on (a dev server) is not mentioned in the next
 //!   user turn (`pendingRestartCancelledBackgroundWork`).
 
@@ -159,11 +159,6 @@ fn background_note(work: &[Value]) -> String {
     lines.join("\n")
 }
 
-/// `CLAUDE_SCHEDULED_WAKEUP_TASK`: Claude's pending `ScheduleWakeup` (a `/loop` timer), listed
-/// on the roster as a background task. It is a timer, not work that died: a restart neither
-/// wakes the thread for it nor names it.
-const SCHEDULED_WAKEUP_TASK: &str = "claude-scheduled-wakeup";
-
 /// At most this many threads wake for stopped background work in one start; the rest are
 /// cleared without a wake, so a deploy cannot start a crowd of turns at once.
 pub(crate) const MAX_SETTLED_WAKES: usize = 4;
@@ -216,10 +211,7 @@ pub(crate) fn lost_background_work(
         };
         let mut work: Vec<Value> = vec![];
         if provider_thread["ownerNodeId"].is_null() {
-            for task in tasks
-                .iter()
-                .filter(|t| t["taskId"] != SCHEDULED_WAKEUP_TASK)
-            {
+            for task in &tasks {
                 let entry = roster_task_work(task);
                 if !work.iter().any(|w| w["id"] == entry["id"]) {
                     work.push(entry);

@@ -252,8 +252,8 @@ Normalized in the comparison:
   run completed under the stopped process waiting on a task of its provider thread, or whose
   cut turn is continued, gets a continuation naming the stopped tasks (`conn-engine`'s
   `restart.rs`, T3's `RestartContinuation.ts`). Unlike T3, a clean shutdown wakes too (Conn
-  keeps the roster through it), the scheduled wakeup of a `/loop` never wakes (T3 counts it as
-  awaited work), and one start wakes at most 4 threads; the limit of 3 continuations within 5
+  keeps the roster through it), and one start wakes at most 4 threads (a `/loop`'s scheduled
+  wakeup counts as awaited work, as in T3); the limit of 3 continuations within 5
   minutes is per thread. Not built: the same note when the CLI exits under a live server (T3's `provider_exit` cause); the
   note in the next user turn for work nobody waited on, and for a run left `waiting`; the
   stale-latch rules of `retireOfferedWake` (a continuation that never starts); held frames for

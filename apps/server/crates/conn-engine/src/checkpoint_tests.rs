@@ -1528,12 +1528,18 @@ async fn a_replayed_capture_does_not_start_a_queued_prompt() {
     let cwd = p["checkpointScopes"][0]["cwd"].as_str().unwrap().to_owned();
     {
         let _held = engine.test_hold_workspace(&cwd).await;
+        // The worker marks the capture `running` when it claims the row, after the run ends;
+        // the copy must be taken once it has.
+        let (claimed_tx, claimed) = tokio::sync::oneshot::channel();
+        crate::lock(&engine.inner().worker_hooks).claimed =
+            Some(("checkpoint.capture", claimed_tx));
         dispatch(
             &engine,
             json!({"type": "run.interrupt", "commandId": "c4", "threadId": "t1", "runId": "run:t1:1"}),
         )
         .await;
         until(&engine, |p| p["runs"][0]["status"] == "interrupted").await;
+        claimed.await.unwrap();
         assert_eq!(outbox_statuses(&db, "checkpoint.capture"), ["running"]);
         rusqlite::Connection::open(db.path())
             .unwrap()

@@ -968,6 +968,38 @@ fn caller_namespaces_key_idempotency_per_credential() {
     assert_eq!(client(true).namespace(), "client:swamp");
 }
 
+/// `executedModel` is the model the provider reported for the run's turn (`fake-model` from
+/// the fake provider's `usage` answer), not the requested one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_run_reports_the_model_its_provider_turn_ran() {
+    let f = fixture("executed-model");
+    let mut c = Client::open(&f.service, client(true)).await;
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            json!({
+                "projectId": project_id(), "title": "Usage", "message": "usage",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+            }),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let waited = c
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": thread, "runId": launched["runId"], "timeoutMs": 10_000}),
+        )
+        .await;
+    assert_eq!(waited["status"], "completed", "{waited}");
+    let read = c.ok("conn_thread_read", json!({"threadId": thread})).await;
+    let run = &read["recentRuns"][0];
+    assert_eq!(
+        (run["model"].as_str(), run["executedModel"].as_str()),
+        (Some("claude-haiku-5-5"), Some("fake-model")),
+        "{run}"
+    );
+}
+
 /// Launches a thread from Swamp in the given modes with a first message; returns its id.
 async fn launch_as_swamp(
     swamp: &mut Client<'_>,

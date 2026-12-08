@@ -24,6 +24,13 @@ const SHUTDOWN_GRACE_MS = 15_000;
 
 // ---- output ----
 
+// stdout carries only frames. An SDK that logs (the Grok Build SDK writes INFO lines with
+// console.log) goes to stderr, as T3's Cursor SDK worker sends it: `process.stdout.write`
+// and the console's stdout methods are pointed at stderr, and frames use the saved writer.
+const writeFrame = process.stdout.write.bind(process.stdout);
+process.stdout.write = process.stderr.write.bind(process.stderr);
+console.log = console.info = console.debug = console.warn = console.error;
+
 let draining = null;
 
 /** Writes one line. Returns a promise while stdout is full, so producers can wait. */
@@ -37,7 +44,7 @@ function write(value) {
         ? JSON.stringify({ ch: "reply", id: value.id, ok: false, error: { message: "the reply is larger than a frame" } })
         : JSON.stringify(lost);
   }
-  const ok = process.stdout.write(`${line}\n`);
+  const ok = writeFrame(`${line}\n`);
   if (!ok && draining === null) {
     draining = once(process.stdout, "drain").then(() => {
       draining = null;

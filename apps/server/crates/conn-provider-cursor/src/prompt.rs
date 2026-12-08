@@ -10,8 +10,10 @@ Link each PR you create, take over, or push to: link_pull_request, or link_pull_
 If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.
 </pull_request_linking>"#;
 
-/// `CURSOR_BACKGROUND_WAIT_INSTRUCTIONS`, with Conn's tool name.
-pub(crate) const BACKGROUND_WAIT_INSTRUCTIONS: &str = "To wait for a background shell you started (tests, a build), call `conn_background_wait` with `taskIds: [\"<shellId or pid>\"]` (as strings) before you end your turn. It returns at once, and Conn wakes you when the shell exits. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.";
+/// `CURSOR_BACKGROUND_WAIT_INSTRUCTIONS`, with Conn's tool name. Conn's `conn_background_wait`
+/// takes only `taskIds` and `waiting`, so T3's `needsUserAction` sentence is left out, as in
+/// `conn-mcp/src/claude-instructions.txt`.
+pub(crate) const BACKGROUND_WAIT_INSTRUCTIONS: &str = "To wait for a background shell you started (tests, a build), call `conn_background_wait` with `taskIds: [\"<shellId or pid>\"]` (as strings) before you end your turn. It returns at once, and Conn wakes you when the shell exits. Do not mark work you leave running, or PRs.";
 
 /// What the conversation was told since it started or was last compacted (T3's `told`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,6 +174,14 @@ mod tests {
         ));
         assert!(runtime_instructions("grok-4.6").contains("Cursor harness, as grok-4.6."));
         assert!(runtime_instructions("x").ends_with("</pull_request_linking>"));
+    }
+
+    /// `conn_background_wait` takes only `taskIds` and `waiting` and refuses other keys, so the
+    /// text names no other argument (T3's `needsUserAction` is Conn-less).
+    #[test]
+    fn the_background_wait_text_names_only_conn_arguments() {
+        assert!(BACKGROUND_WAIT_INSTRUCTIONS.contains("`conn_background_wait` with `taskIds:"));
+        assert!(!BACKGROUND_WAIT_INSTRUCTIONS.contains("needsUserAction"));
     }
 
     #[test]

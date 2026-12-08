@@ -37,7 +37,7 @@ know.
 | `sdk`   | `cancel`  | `driver`, `instanceId`, `sessionId`, `id`                 | The SDK withdrew a request. No response is needed.                         |
 | `sdk`   | `end`     | `driver`, `instanceId`, `sessionId`, `error?`, `exit?`, `stderr?`, `spawnError?` | The session ended. `claude`: after the CLI exited (or 10 s); `error` holds the SDK's `message`, `errorClass`, `telemetryMessage`; `stderr` the last 2 KiB of a CLI that failed before its first message. |
 | `reply` |           | `id`, `ok`, `value` or `error` (`{message}`)              | Result of `input`, `call` or `fn`.                                         |
-| `log`   |           | `level`, `text`                                           | The host's own log lines (the SDK's stderr stays on stderr).               |
+| `log`   |           | `level`, `text`                                           | The host's own log lines. What an SDK prints (stderr, and `console.log` or `process.stdout.write`) goes to stderr: stdout holds only frames, as in T3's Cursor SDK worker. |
 
 ## Adding a driver
 
@@ -74,7 +74,9 @@ control request (`source: "host"`), sent through the Query's `request`.
   sends SIGTERM to the CLI's group and SIGKILL 5 s later. Jobs that left the group are not
   caught then (the descendant tracker lived in the host). Tested by
   `host_death_ends_sessions_and_children` in `conn-provider-support` (`sdk_host`).
-- Each `msg` write waits while stdout is full, so a slow server slows the SDK and the CLI.
+- Each `msg` write waits while stdout is full, so a slow server slows the SDK and the CLI. The
+  `cursor` driver awaits it in `onDelta` (which the SDK awaits) and while it flushes the
+  updates held before a run's start.
 
 ## `probeCapabilities` (`claude`)
 

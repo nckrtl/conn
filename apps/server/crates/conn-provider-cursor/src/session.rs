@@ -239,6 +239,8 @@ struct State {
     active: Option<Active>,
     /// Updates and ends of runs whose `send` has not returned yet.
     pending: Vec<(String, Value)>,
+    /// Shells reported before the run that started them was registered: `(agent, event)`.
+    pending_shells: Vec<(String, Value)>,
     shells: Vec<Shell>,
     stopped_runs: Vec<String>,
     latest_run_id: Option<String>,
@@ -808,6 +810,13 @@ impl Shared {
         {
             let mut state = lock(&self.state);
             if event["type"] == "started" {
+                // The SDK can report a shell before `send` answered: hold it for the turn.
+                if state.active.is_none() {
+                    if state.pending_shells.len() < MAX_SHELLS {
+                        state.pending_shells.push((agent.to_owned(), event));
+                    }
+                    return;
+                }
                 let Some(run_id) = state.latest_run_id.clone() else {
                     return;
                 };
@@ -1384,6 +1393,10 @@ impl CursorSession {
             });
         }
         shared.send_events(events).await;
+        let held = std::mem::take(&mut lock(&shared.state).pending_shells);
+        for (agent, event) in held {
+            shared.on_shell(&agent, event).await;
+        }
         if let Some(message) = pending_done {
             let shared = shared.clone();
             tokio::spawn(async move { shared.finish_run(&run_id, message).await });

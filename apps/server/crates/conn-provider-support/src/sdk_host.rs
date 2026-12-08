@@ -482,7 +482,10 @@ async fn route(inner: Arc<Inner>, generation: u64, mut rx: mpsc::Receiver<ProcEv
         match event {
             ProcEvent::Line(Line::Text(text)) => {
                 let Ok(line) = serde_json::from_str::<Value>(&text) else {
-                    eprintln!("conn-provider-claude: the SDK host wrote a line that is not JSON");
+                    eprintln!(
+                        "sdk-host[{}]: dropped a line that is not JSON",
+                        inner.driver.name
+                    );
                     continue;
                 };
                 if line["ch"] == "host" && line["t"] == "ready" {
@@ -492,7 +495,10 @@ async fn route(inner: Arc<Inner>, generation: u64, mut rx: mpsc::Receiver<ProcEv
                 dispatch(&inner, line).await;
             }
             ProcEvent::Line(Line::Oversized(bytes)) => {
-                eprintln!("conn-provider-claude: dropped a {bytes}-byte SDK host line");
+                eprintln!(
+                    "sdk-host[{}]: dropped a {bytes}-byte line",
+                    inner.driver.name
+                );
             }
             ProcEvent::Exited(info) => {
                 let (queries, replies, failure) = {
@@ -529,7 +535,8 @@ async fn route(inner: Arc<Inner>, generation: u64, mut rx: mpsc::Receiver<ProcEv
                     let tail: String = info.stderr_tail.chars().rev().take(300).collect();
                     let tail: String = tail.chars().rev().collect();
                     eprintln!(
-                        "conn-provider-claude: the SDK host exited ({}): {}",
+                        "sdk-host[{}]: the SDK host exited ({}): {}",
+                        inner.driver.name,
                         info.status(),
                         tail.trim()
                     );
@@ -564,7 +571,7 @@ fn check_ready(inner: &Inner, generation: u64, line: &Value) {
         "The SDK host speaks protocol {}, this server {PROTOCOL_VERSION}; rebuild helpers/sdk-host.",
         version.map_or_else(|| "none".to_string(), |v| v.to_string())
     );
-    eprintln!("conn-provider-claude: {detail}");
+    eprintln!("sdk-host[{}]: {detail}", inner.driver.name);
     let mut state = inner.lock();
     if let Some(running) = state
         .running
@@ -599,7 +606,8 @@ async fn dispatch(inner: &Inner, mut line: Value) {
         }
         "sdk" => dispatch_sdk(inner, line).await,
         "log" => eprintln!(
-            "conn-provider-claude: {} {}",
+            "sdk-host[{}]: {} {}",
+            inner.driver.name,
             line["level"].as_str().unwrap_or("info"),
             line["text"].as_str().unwrap_or_default()
         ),

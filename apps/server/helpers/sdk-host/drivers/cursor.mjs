@@ -374,7 +374,10 @@ async function send(session, input) {
           pending.push(update);
           return;
         }
-        if (!state.closing) session.emit({ type: "delta", runId, update: plain(update) });
+        if (state.closing) return;
+        // The SDK awaits onDelta, so a full stdout slows the run instead of queueing updates.
+        const wait = session.emit({ type: "delta", runId, update: plain(update) });
+        if (wait) await wait;
       },
     };
     if (!resume) return agent.send(input?.message ?? "", options);
@@ -424,10 +427,15 @@ async function send(session, input) {
     const aborted = Object.assign(new Error("Cursor run was cancelled while starting."), { name: "AbortError" });
     throw new CallFailure(method, aborted);
   }
-  runId = run.id;
   state.runs.set(run.id, run);
   session.emit({ type: "runStarted", runId: run.id, agentId: run.agentId });
-  for (const update of pending) session.emit({ type: "delta", runId, update: plain(update) });
+  // Updates that came before the start go first. While a flush waits on stdout, new ones
+  // still join `pending`, so the order holds; `runId` is set only once it is empty.
+  while (pending.length > 0) {
+    const wait = session.emit({ type: "delta", runId: run.id, update: plain(pending.shift()) });
+    if (wait) await wait;
+  }
+  runId = run.id;
   run.wait().then(
     (result) => {
       state.runs.delete(run.id);

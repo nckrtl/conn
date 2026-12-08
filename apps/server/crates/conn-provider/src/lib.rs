@@ -935,7 +935,8 @@ pub enum ProviderEvent {
     /// if missing, never overwrite.
     #[serde(rename = "app_thread.created")]
     AppThreadCreated {
-        app_thread: AppThread,
+        /// Boxed: `AppThread` is the largest payload, and this event is rare.
+        app_thread: Box<AppThread>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         create_only: Option<bool>,
     },

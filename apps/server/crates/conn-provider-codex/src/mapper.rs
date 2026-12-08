@@ -2254,11 +2254,10 @@ impl<E: Env> Mapper<E> {
             "cancelled"
         };
         let include_persistent = tool_status != "cancelled";
-        for tool in std::mem::take(&mut turn.running_tools) {
+        for mut tool in std::mem::take(&mut turn.running_tools) {
             if !include_persistent && tool["arguments"]["persistent"] == true {
                 continue;
             }
-            let mut tool = tool.clone();
             tool["status"] = json!("completed");
             let (mut node, mut turn_item) = tool_rows(&mut self.env, &mut turn, &tool, None);
             node["status"] = json!(tool_status);

@@ -1940,11 +1940,7 @@ fn thinking_capabilities(config: Option<&Value>, observed: bool) -> Value {
         entry.insert("id".into(), json!(choice));
         entry.insert(
             "label".into(),
-            json!(if label.is_empty() {
-                choice.clone()
-            } else {
-                label
-            }),
+            json!(if label.is_empty() { choice } else { label }),
         );
         let description = bounded_text(&candidate["description"], 1024);
         if !description.is_empty() {

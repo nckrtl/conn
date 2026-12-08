@@ -984,7 +984,7 @@ impl<E: Env> Mapper<E> {
             sub.child_thread_created = true;
             if let Some(thread) = child_app_thread(sub, &task, ordinal_for_title, &now) {
                 out.push(event(ProviderEvent::AppThreadCreated {
-                    app_thread: thread,
+                    app_thread: Box::new(thread),
                     create_only: existing.then_some(true),
                 }));
             }

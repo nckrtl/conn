@@ -1273,7 +1273,7 @@ mod tests {
             assert_eq!((ANTIGRAVITY.rpc_failure)(&error), None, "{data}");
             let generic = ProviderError::Failed {
                 operation: "session/new",
-                detail: error.message.clone(),
+                detail: error.message,
             };
             assert_eq!(refresh_failure_detail(&generic), REFRESH_FAILED, "{data}");
         }

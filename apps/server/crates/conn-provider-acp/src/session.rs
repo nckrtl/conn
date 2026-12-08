@@ -244,6 +244,9 @@ struct State<E: Env> {
     prompt_settling: Option<Arc<tokio::sync::Notify>>,
     /// Antigravity can ask us to retry an overlapping prompt once its current work is idle.
     retry_prompt: Option<J>,
+    /// When the running agent spawned, until its first prompt has waited for the profile's
+    /// `mcp_config.json` servers (`waitForAntigravityProfileMcpServers`).
+    profile_mcp_since: Option<std::time::SystemTime>,
     /// Until attributable peer evidence arrives, the initial request could still fail as busy.
     initial_prompt: InitialPrompt,
     /// Antigravity's overlapping prompt is provisional until its echo, attributable peer activity
@@ -1055,6 +1058,7 @@ impl AcpSession {
                 .await?;
         }
         inner.check_abandoned(run_id)?;
+        inner.await_profile_mcp_servers(run_id).await?;
         let step_boundary = if let Some(path) = inner.config.profile.clone() {
             let session = inner
                 .state
@@ -1348,6 +1352,7 @@ impl AcpSession {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                profile_mcp_since: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),
@@ -1549,10 +1554,48 @@ impl AcpSession {
 }
 
 impl Inner {
+    /// T3's `waitForAntigravityProfileMcpServers` before a runtime's first prompt: agy loads
+    /// `config/mcp_config.json` servers after the session starts, so a prompt sent at once
+    /// misses their tools. Waits until each enabled server's `antigravity-acp/mcp/<name>/`
+    /// was rewritten since the spawn, at most 5 seconds; a stopped start returns early.
+    async fn await_profile_mcp_servers(&self, run_id: &str) -> ProviderResult<()> {
+        let since = self.state.lock().await.profile_mcp_since.take();
+        let (Some(since), Some(profile)) = (since, self.config.profile.clone()) else {
+            return Ok(());
+        };
+        let names = {
+            let profile = profile.clone();
+            tokio::task::spawn_blocking(move || crate::antigravity::profile_mcp_servers(&profile))
+                .await
+                .unwrap_or_default()
+        };
+        if names.is_empty() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (profile, names) = (profile.clone(), names.clone());
+            let ready = tokio::task::spawn_blocking(move || {
+                crate::antigravity::profile_mcp_servers_loaded(&profile, &names, since)
+            })
+            .await
+            .unwrap_or(true);
+            if ready || tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.check_abandoned(run_id)?;
+            if self.state.lock().await.closed {
+                return Err(ProviderError::SessionStopped);
+            }
+        }
+    }
+
     /// Spawns the agent and the task that reads it. The spawn slot stays locked until the
     /// agent is installed or stopped, so a close waits for either ([`Self::stop_cancelled_spawn`]).
     async fn start_runtime(self: &Arc<Self>) -> ProviderResult<Connection> {
         let mut spawning = self.spawning.lock().await;
+        let spawned_at = std::time::SystemTime::now();
         let spawner = self.spawner.clone();
         let task = spawning.insert(tokio::task::spawn_blocking(move || spawner()));
         let joined = task.await;
@@ -1598,6 +1641,7 @@ impl Inner {
             state.incomplete_turn_usage = false;
             state.mapper.reset_compaction();
             state.cleared_compaction_epoch = state.mapper.compaction_epoch();
+            state.profile_mcp_since = self.config.profile.is_some().then_some(spawned_at);
             let stopper = Stopper::new(stop);
             state.stopper = Some(stopper.clone());
             state.runtime = Some(Runtime {
@@ -2450,7 +2494,8 @@ impl Inner {
     }
 
     /// The chosen thinking level, after the model: T3 writes each chosen option the live
-    /// session offers, and skips a value the agent rejects as invalid (`-32602`).
+    /// session offers, and skips a value the agent rejects as invalid (`-32602`, or `-32002`
+    /// from agy 1.5.23 for the unknown session it used to report as `-32602`).
     async fn configure_thinking(
         &self,
         connection: &Connection,
@@ -2480,7 +2525,7 @@ impl Inner {
                 self.apply_config_reply(&mut state, before, &config_id, &value, &reply);
                 Ok(())
             }
-            Err(CallError::Rpc(error)) if error.code == -32602 => Ok(()),
+            Err(CallError::Rpc(error)) if error.is_invalid_params_or_unknown_session() => Ok(()),
             Err(e) => Err(failed(self.config.flavor, "session/set_config_option", &e)),
         }
     }
@@ -2538,7 +2583,10 @@ impl Inner {
             .with("cwd", self.config.cwd.clone())
             .with_opt("additionalDirectories", directories)
             .with("mcpServers", J::Arr(self.session_mcp_servers(initialize)))
-            .with_opt("_meta", setup.and_then(|s| (s.meta)(initialize)))
+            .with_opt(
+                "_meta",
+                setup.and_then(|s| (s.meta)(initialize, &self.config.mcp_servers)),
+            )
     }
 
     /// `sessionMcpServers` over `acpMcpContext`: the HTTP entry when the agent offers HTTP
@@ -4101,7 +4149,8 @@ fn mcp_entries(
     self_command: &str,
     initialize: &Value,
 ) -> Vec<J> {
-    let http = initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true
+    let http = flavor.accepts_unadvertised_http_mcp
+        || initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true
         || !initialize["capabilities"]["session"]["mcp"]["http"].is_null();
     servers
         .iter()
@@ -5349,6 +5398,37 @@ mod mcp_tests {
             );
         }
     }
+
+    /// T3 #47463: agy 1.5.22 advertises no `mcpCapabilities` yet takes HTTP MCP servers, so
+    /// Antigravity gets the HTTP entry whether or not `http` is advertised (1.5.26 advertises it).
+    #[test]
+    fn antigravity_gets_http_without_the_capability() {
+        let server = conn_provider::McpServer {
+            device_tools: false,
+            name: "conn".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: vec![("Authorization".into(), "Bearer t".into())],
+        };
+        for initialize in [
+            json!({"agentInfo": {"version": "1.5.22"}, "agentCapabilities": {"loadSession": true}}),
+            json!({"agentInfo": {"version": "1.5.26"},
+                "agentCapabilities": {"mcpCapabilities": {"http": true}}}),
+        ] {
+            let entries = super::mcp_entries(
+                &crate::antigravity::ANTIGRAVITY,
+                std::slice::from_ref(&server),
+                "/bin/conn-server",
+                &initialize,
+            );
+            let entry: serde_json::Value = serde_json::from_str(&entries[0].to_line()).unwrap();
+            assert_eq!(
+                entry,
+                json!({"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
+                    "headers": [{"name": "Authorization", "value": "Bearer t"}]}),
+                "{initialize}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5546,6 +5626,7 @@ mod drain_tests {
                 prompt_request: None,
                 prompt_settling: None,
                 retry_prompt: None,
+                profile_mcp_since: None,
                 initial_prompt: InitialPrompt::default(),
                 pending_steer: None,
                 superseded_requests: Vec::new(),

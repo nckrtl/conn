@@ -141,7 +141,7 @@ impl Helper {
             .with("mcpServers", J::Arr(vec![]))
             .with_opt(
                 "_meta",
-                agy.then(|| crate::antigravity::setup_meta(&init, false))
+                agy.then(|| crate::antigravity::setup_meta(&init, false, &[]))
                     .flatten(),
             );
         let setup = peer.call("session/new", params, out).await?;
@@ -287,7 +287,10 @@ impl Peer<'_> {
                 Incoming::Reply {
                     id: got,
                     result: Err(CallError::Rpc(error)),
-                } if got == id && skip_invalid_option && error.code == -32602 => {
+                } if got == id
+                    && skip_invalid_option
+                    && error.is_invalid_params_or_unknown_session() =>
+                {
                     return Ok(Value::Null);
                 }
                 Incoming::Reply { id: got, result } if got == id => {

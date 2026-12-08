@@ -490,11 +490,12 @@ impl SqliteEngine {
         // copy cancels everything.
         store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
-        let (unfinished, pending_rollbacks, orphaned) = if config.recover_runs {
+        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
             (
                 store.unfinished_runs()?,
                 store.unsettled_rollbacks()?,
                 store.threads_with_live_native_subagents()?,
+                store.threads_with_background_rosters()?,
             )
         } else {
             Default::default()
@@ -559,14 +560,32 @@ impl SqliteEngine {
                 commands::hold_queue(&mut tx, thread_id)?;
             }
         }
+        // The background tasks on a roster ended with the process: each roster is cleared,
+        // and the agent hears which tasks stopped in a continuation.
+        let mut lost = std::collections::BTreeMap::new();
+        for thread_id in &rosters {
+            let work = crate::restart::lost_background_work(&mut tx, thread_id)?;
+            lost.insert(thread_id.as_str(), work);
+        }
         for (thread_id, run) in unfinished
             .iter()
             .filter(|(_, run)| commands::is_active(run))
         {
+            let work = lost.remove(thread_id.as_str()).unwrap_or_default();
             effects.extend(crate::restart::recover(
                 &mut tx,
                 thread_id,
                 run,
+                &config.restart_policy,
+                &work,
+            )?);
+        }
+        // A thread whose turn ended waiting on that work gets a continuation of its own.
+        for (thread_id, work) in &lost {
+            effects.extend(crate::restart::continue_settled(
+                &mut tx,
+                thread_id,
+                work,
                 &config.restart_policy,
             )?);
         }
@@ -577,6 +596,7 @@ impl SqliteEngine {
             .iter()
             .map(|(id, _)| id.as_str())
             .chain(orphaned.iter().map(String::as_str))
+            .chain(rosters.iter().map(String::as_str))
             .collect();
         for thread_id in recovered {
             effects.extend(crate::families::finalize_tasks(&mut tx, thread_id)?);

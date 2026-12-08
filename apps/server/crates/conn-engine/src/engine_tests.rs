@@ -37,6 +37,9 @@ mod annotations;
 #[path = "engine_tests/request_order.rs"]
 mod request_order;
 
+#[path = "engine_tests/restart_background.rs"]
+mod restart_background;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

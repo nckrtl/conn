@@ -248,9 +248,13 @@ Normalized in the comparison:
   member threads show partial progress excerpts.
 - **Subagents:** no recovery of running subagents after a restart (`getSubagentMessages` is
   offered by the helper but not used); `stopSubagent` and `background_tasks` are not sent.
-- **Background work:** not built: the re-emit when a new process clears a roster; the stale-latch
-  rules of `retireOfferedWake` (a continuation that never starts); held frames for tool calls
-  that a held root frame owns.
+- **Background work:** a server restart clears the persisted roster, and a thread whose latest
+  run completed waiting on a listed task, or whose cut turn is continued, gets a continuation
+  naming the stopped tasks (`conn-engine`'s `restart.rs`, T3's `RestartContinuation.ts`). Not
+  built: the same note when the CLI exits under a live server (T3's `provider_exit` cause); the
+  note in the next user turn for work nobody waited on, and for a run left `waiting`; the
+  stale-latch rules of `retireOfferedWake` (a continuation that never starts); held frames for
+  tool calls that a held root frame owns.
 - **Live command output:** a relative `CLAUDE_CODE_TMPDIR` resolves against the cwd as given;
   T3 uses the real path. Only the first 8 tailed calls of a turn are tailed.
 - **Task list:** starts from the task tools it sees; TS first reads the list Claude saved on

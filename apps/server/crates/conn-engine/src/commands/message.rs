@@ -234,7 +234,7 @@ pub(crate) fn admit_launch(tx: &Tx<'_>, command: &Value) -> Result<(), CommandEr
 }
 
 /// `isNativeMaintenanceCommand`: compaction and sign-out, which take no steering input.
-pub(super) fn is_native_maintenance(message: &Value) -> bool {
+pub(crate) fn is_native_maintenance(message: &Value) -> bool {
     let text =
         conn_support::text::js_trim(message["text"].as_str().unwrap_or_default()).to_lowercase();
     message["attachments"].as_array().is_none_or(Vec::is_empty)

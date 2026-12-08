@@ -24,6 +24,14 @@
 //! - Queued runs are held (T3's held queue): the user sends them, after the continuation if one
 //!   runs. A continuation an earlier restart admitted, whose start was cut off in turn, is sent
 //!   again under the same policy and chain limit; a stored Stop or a waiting request cancels.
+//! - Background tasks on a provider thread's roster (`pendingBackgroundTasks`) died with the
+//!   process and will never report back. The roster is cleared, as T3's `reconcile` does. When
+//!   the thread's latest run had completed and the agent waited on one of them (an awaited
+//!   command, a subagent or a background task: `isAwaitedWork`), a continuation tells it which
+//!   ones stopped, so it can run them again (`restartContinuationRun`'s settled case). A cut
+//!   turn's continuation names them too. Unlike T3, a run left `waiting` (only its checkpoint
+//!   missing) gets no such continuation, and work nobody waits on (a dev server) is not
+//!   mentioned in the next user turn (`pendingRestartCancelledBackgroundWork`).
 
 use serde_json::{Value, json};
 
@@ -67,6 +75,223 @@ const CHAIN_WINDOW_MS: i64 = 5 * 60 * 1000;
 pub(crate) const CONTINUE_PROMPT: &str = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
 const NOTICE: &str = "Cancelled because the server restarted before the provider work completed.";
+
+/// `MAX_LABEL_LENGTH` and `MAX_NOTE_ENTRIES` in `RestartBackgroundNote.ts`.
+const MAX_LABEL_LENGTH: usize = 160;
+const MAX_NOTE_ENTRIES: usize = 10;
+
+/// `compactLabel`: whitespace collapsed, at most `max` characters with an ellipsis.
+fn compact_label(value: &Value, max: usize) -> Option<String> {
+    let text = value
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() <= max {
+        return Some(text);
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    Some(format!("{kept}…"))
+}
+
+/// `cancelledRosterTaskWork`: what a lost roster task was, for the agent's note.
+fn roster_task_work(task: &Value) -> Value {
+    if let Some(parent) = task["parentTaskId"].as_str() {
+        let suffix = format!(" (subagent {parent})");
+        let budget = MAX_LABEL_LENGTH
+            .saturating_sub(suffix.chars().count())
+            .max(2);
+        let name =
+            compact_label(&task["description"], budget).unwrap_or_else(|| "background task".into());
+        return json!({"kind": "subagent", "label": format!("{name}{suffix}"), "id": parent});
+    }
+    let kind = match task["kind"].as_str() {
+        Some("command") => "shell",
+        Some("subagent") => "subagent",
+        Some("monitor") => "monitor",
+        _ => "task",
+    };
+    let id = task["taskId"].as_str().unwrap_or_default();
+    let label = match compact_label(&task["description"], MAX_LABEL_LENGTH) {
+        Some(description) => format!("{description} (id {id})"),
+        None => id.to_owned(),
+    };
+    let label =
+        compact_label(&json!(label), MAX_LABEL_LENGTH).unwrap_or_else(|| "background task".into());
+    let mut work = json!({"kind": kind, "label": label, "id": id});
+    if task["awaited"] == true {
+        work["awaited"] = json!(true);
+    }
+    work
+}
+
+/// `isAwaitedWork`: a shell or monitor counts only when the agent said it waits on it.
+fn awaited(work: &Value) -> bool {
+    work["awaited"] == true || !matches!(work["kind"].as_str(), Some("shell" | "monitor"))
+}
+
+/// `restartCancelledBackgroundWorkNote`, for a server restart.
+fn background_note(work: &[Value]) -> String {
+    let mut lines = vec![
+        "Note: the Conn server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:".to_owned(),
+    ];
+    for entry in work.iter().take(MAX_NOTE_ENTRIES) {
+        lines.push(format!(
+            "- {}: {}",
+            entry["kind"].as_str().unwrap_or("task"),
+            entry["label"].as_str().unwrap_or_default()
+        ));
+    }
+    if work.len() > MAX_NOTE_ENTRIES {
+        lines.push(format!("- and {} more", work.len() - MAX_NOTE_ENTRIES));
+    }
+    lines.join("\n")
+}
+
+/// The background work a stopped process left on the thread's provider threads: each roster
+/// is cleared (no process is left to report its tasks' ends), and the tasks of the thread's
+/// own provider threads are returned, once each (`reconcile` in
+/// `ProviderRuntimeRecoveryService.ts`). A subagent thread's roster is the subagent's.
+pub(crate) fn lost_background_work(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<Vec<Value>> {
+    let mut work: Vec<Value> = vec![];
+    let now = tx.now().to_owned();
+    for mut provider_thread in tx.entities(thread_id, "providerThreads")? {
+        let Some(tasks) = provider_thread["pendingBackgroundTasks"]
+            .as_array()
+            .filter(|tasks| !tasks.is_empty())
+            .cloned()
+        else {
+            continue;
+        };
+        if provider_thread["ownerNodeId"].is_null() {
+            for task in &tasks {
+                let entry = roster_task_work(task);
+                if !work.iter().any(|w| w["id"] == entry["id"]) {
+                    work.push(entry);
+                }
+            }
+        }
+        provider_thread["pendingBackgroundTasks"] = json!([]);
+        provider_thread["updatedAt"] = json!(now);
+        tx.append(
+            Draft::new(thread_id, "provider-thread.updated", provider_thread).payload_instance(),
+        )?;
+    }
+    Ok(work)
+}
+
+/// `restartContinuationRun` for a settled run: the thread's latest run completed while the
+/// agent waited on background work the restart stopped. A continuation tells it which work
+/// stopped, in the same provider thread, under the restart policy and chain limit.
+pub(crate) fn continue_settled(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    work: &[Value],
+    policy: &RestartPolicy,
+) -> StoreResult<Vec<Effect>> {
+    if !work.iter().any(awaited) {
+        return Ok(vec![]);
+    }
+    let Some(thread) = tx.thread(thread_id)? else {
+        return Ok(vec![]);
+    };
+    let runs = tx.entities(thread_id, "runs")?;
+    // `latestStartedRun`: queued and never-started runs had no work to lose.
+    let Some(run) = runs
+        .iter()
+        .filter(|r| {
+            !matches!(r["status"].as_str(), Some("queued" | "rolled_back"))
+                && (!r["startedAt"].is_null() || r["restartContinuationOfRunId"].is_string())
+        })
+        .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
+    else {
+        return Ok(vec![]);
+    };
+    let run_id = run["id"].as_str().unwrap_or_default().to_owned();
+    let message_id = format!("message:restart-continuation:{run_id}");
+    if run["status"] != "completed"
+        || !policy.continues(thread["projectId"].as_str())
+        || blocked(tx, thread_id)?
+        || thread["providerInstanceId"] != run["providerInstanceId"]
+        || tx.entity(thread_id, "messages", &message_id)?.is_some()
+        || stop_requested(tx, thread_id, run)?
+        || chain_length(tx, thread_id, run)? >= MAX_CHAIN
+    {
+        return Ok(vec![]);
+    }
+    // The continuation resumes the provider thread the run used, as the thread's own.
+    let resumable = run["providerThreadId"]
+        .as_str()
+        .filter(|id| thread["activeProviderThreadId"] == *id)
+        .map(|id| tx.entity(thread_id, "providerThreads", id))
+        .transpose()?
+        .flatten()
+        .is_some_and(|pt| {
+            pt["ownerNodeId"].is_null()
+                && pt["nativeThreadRef"]["nativeId"].is_string()
+                && !matches!(pt["status"].as_str(), Some("closed" | "archived"))
+        });
+    let pending = !tx
+        .entities_where(thread_id, "runtimeRequests", "status", "pending")?
+        .is_empty()
+        || tx
+            .entities_where(thread_id, "turnItems", "secretStatus", "pending")?
+            .iter()
+            .any(|i| i["runId"] == run["id"]);
+    let maintenance = tx
+        .entity(
+            thread_id,
+            "messages",
+            run["userMessageId"].as_str().unwrap_or_default(),
+        )?
+        .is_some_and(|m| commands::is_native_maintenance(&m));
+    if !resumable || pending || maintenance {
+        return Ok(vec![]);
+    }
+    let text = background_note(work);
+    dispatch_continuation(
+        tx,
+        thread_id,
+        json!({
+            "type": "message.dispatch",
+            "commandId": format!("command:restart-continuation:{run_id}"),
+            "threadId": thread_id,
+            "messageId": message_id,
+            "text": text,
+            "notification": {
+                "source": {"kind": "system"},
+                "outcome": "updated",
+                "summary": "Conn Server restarted and stopped background work",
+                "detail": text,
+            },
+            "attachments": [],
+            "modelSelection": run["modelSelection"],
+            "dispatchMode": {"type": "start_immediately"},
+            "createdBy": "agent",
+            "creationSource": "server",
+            "restartContinuationOfRunId": run_id,
+        }),
+    )
+}
+
+fn dispatch_continuation(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    command: Value,
+) -> StoreResult<Vec<Effect>> {
+    let dispatch = commands::handler("message.dispatch").expect("message.dispatch");
+    match dispatch(tx, command) {
+        Ok(effects) => Ok(effects),
+        Err(CommandError::Store(e)) => Err(e),
+        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+            eprintln!("conn-engine: no restart continuation for {thread_id}: {e}");
+            Ok(vec![])
+        }
+    }
+}
 
 /// How many restart continuations lead up to `run`, within the window.
 fn chain_length(tx: &Tx<'_>, thread_id: &str, run: &Value) -> StoreResult<usize> {
@@ -350,12 +575,15 @@ fn stop_sessions(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<()> {
     Ok(())
 }
 
-/// Recovers one live run at start. Returns the effects to run once the runtime is up.
+/// Recovers one live run at start. Returns the effects to run once the runtime is up. `lost`
+/// is the background work the restart stopped ([`lost_background_work`]): a continuation of
+/// the cut turn names it.
 pub(crate) fn recover(
     tx: &mut Tx<'_>,
     thread_id: &str,
     run: &Value,
     policy: &RestartPolicy,
+    lost: &[Value],
 ) -> StoreResult<Vec<Effect>> {
     let run_id = run["id"].as_str().unwrap_or_default().to_owned();
     // The previous process's sessions are gone. Its queued prompts are held already (`open`).
@@ -414,15 +642,21 @@ pub(crate) fn recover(
     if !continues {
         return crate::families::on_run_end(tx, thread_id, &run_id);
     }
-    let dispatch = commands::handler("message.dispatch").expect("message.dispatch");
-    let outcome = dispatch(
+    // `continueRestartedRun`: the note of the stopped work goes ahead of the prompt.
+    let text = if lost.is_empty() {
+        CONTINUE_PROMPT.to_owned()
+    } else {
+        format!("{}\n\n{CONTINUE_PROMPT}", background_note(lost))
+    };
+    dispatch_continuation(
         tx,
+        thread_id,
         json!({
             "type": "message.dispatch",
             "commandId": format!("command:restart-continuation:{run_id}"),
             "threadId": thread_id,
             "messageId": format!("message:restart-continuation:{run_id}"),
-            "text": CONTINUE_PROMPT,
+            "text": text,
             "attachments": [],
             "modelSelection": run["modelSelection"],
             "dispatchMode": {"type": "start_immediately"},
@@ -430,13 +664,5 @@ pub(crate) fn recover(
             "creationSource": "server",
             "restartContinuationOfRunId": run_id,
         }),
-    );
-    match outcome {
-        Ok(effects) => Ok(effects),
-        Err(CommandError::Store(e)) => Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
-            eprintln!("conn-engine: no restart continuation for {thread_id}: {e}");
-            Ok(vec![])
-        }
-    }
+    )
 }

@@ -504,7 +504,6 @@ impl Tx<'_> {
                     continue;
                 }
                 let location = previous
-                    .clone()
                     .map(parse)
                     .transpose()?
                     .filter(|row| !row["archivedAt"].is_null())

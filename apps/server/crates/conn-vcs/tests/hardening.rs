@@ -690,7 +690,7 @@ fn no_unguarded_git_spawns() {
             let production = text.split("#[cfg(test)]").next().unwrap_or_default();
             if production.contains("Command::new(\"git\")") {
                 if !GUARDED.contains(&relative.as_str()) {
-                    found.push(relative.clone());
+                    found.push(relative);
                 } else {
                     assert!(
                         production.contains("git_guard::apply"),

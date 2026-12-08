@@ -21,8 +21,8 @@
 //! The server installs one scope at start ([`install`]); providers read it with [`current`].
 //! A test binary installs none and gets the pass-through.
 //!
-//! Bounded: at most [`MAX_TRACKED_THREADS`] tracked threads; every background task ends
-//! within two minutes. Every `systemctl` run has a five-second deadline.
+//! Bounded: at most [`MAX_TRACKED_THREADS`] tracked threads, plus only scopes `systemctl`
+//! proves still running; every background task ends within two minutes. Every `systemctl` run has a five-second deadline.
 
 use std::{
     ffi::OsString,
@@ -87,6 +87,8 @@ const CLEAR_FAILED_INTERVAL: Duration = Duration::from_secs(1);
 const CLEAR_FAILED_ATTEMPTS: usize = 120;
 /// The most threads whose scope is remembered for OOM diagnosis.
 pub const MAX_TRACKED_THREADS: usize = 500;
+/// Failed `systemctl show` runs after which an eviction scan stops.
+const MAX_FAILED_PROBES: usize = 2;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -1147,28 +1149,74 @@ impl Live {
         }
     }
 
-    /// Drops the oldest thread whose scope has ended; a running one moves to the end.
+    /// Brings the list back to [`MAX_TRACKED_THREADS`]: drops the oldest thread whose scope has
+    /// ended. Running scopes move to the end, and the scan goes on until one entry goes or every
+    /// entry was checked once. A scope whose probe failed cannot be proven live: it goes when
+    /// no ended one is found, and after [`MAX_FAILED_PROBES`] failed probes the scan stops
+    /// there, so a hung manager costs at most that many timeouts. Only when every scope is
+    /// proven running does the list stay over the bound: each one is a real agent.
     async fn evict_oldest(self: &Arc<Self>, systemd: &Systemd) {
-        let Some((thread_id, tracked)) = lock(&self.tracked).first().cloned() else {
-            return;
-        };
-        let state = self.read_scope(systemd, &tracked.unit).await;
-        {
-            let mut all = lock(&self.tracked);
-            let Some(at) = all
-                .iter()
-                .position(|(t, entry)| *t == thread_id && *entry == tracked)
-            else {
+        let checks = lock(&self.tracked).len();
+        let mut unproven: Option<(String, Tracked)> = None;
+        let mut failed_probes = 0;
+        for _ in 0..checks {
+            let oldest = {
+                let all = lock(&self.tracked);
+                if all.len() <= MAX_TRACKED_THREADS {
+                    return;
+                }
+                all.first().cloned()
+            };
+            let Some((thread_id, tracked)) = oldest else {
                 return;
             };
-            let entry = all.remove(at);
-            let status = state.as_ref().map_or(ScopeStatus::Running, classify);
-            if matches!(status, ScopeStatus::Running | ScopeStatus::Stopping) {
-                all.push(entry);
-                return;
+            let state = self.read_scope(systemd, &tracked.unit).await;
+            match state.as_ref().map(classify) {
+                Some(ScopeStatus::Running | ScopeStatus::Stopping) => {
+                    self.move_to_end(&thread_id, &tracked);
+                }
+                Some(ScopeStatus::Gone | ScopeStatus::OomKilled) => {
+                    self.untrack(&thread_id, &tracked);
+                    return;
+                }
+                None => {
+                    self.move_to_end(&thread_id, &tracked);
+                    unproven.get_or_insert((thread_id, tracked));
+                    failed_probes += 1;
+                    if failed_probes >= MAX_FAILED_PROBES {
+                        break;
+                    }
+                }
             }
         }
-        self.forget(&tracked.unit);
+        if let Some((thread_id, tracked)) = unproven {
+            self.untrack(&thread_id, &tracked);
+        }
+    }
+
+    /// Moves an entry to the end of the list, if it is still there unchanged.
+    fn move_to_end(&self, thread_id: &str, tracked: &Tracked) {
+        let mut all = lock(&self.tracked);
+        if let Some(at) = all
+            .iter()
+            .position(|(t, entry)| t == thread_id && entry == tracked)
+        {
+            let entry = all.remove(at);
+            all.push(entry);
+        }
+    }
+
+    /// Drops an entry, if it is still there unchanged, and lets systemd unload its scope.
+    fn untrack(self: &Arc<Self>, thread_id: &str, tracked: &Tracked) {
+        let removed = {
+            let mut all = lock(&self.tracked);
+            all.iter()
+                .position(|(t, entry)| t == thread_id && entry == tracked)
+                .map(|at| all.remove(at))
+        };
+        if removed.is_some() {
+            self.forget(&tracked.unit);
+        }
     }
 }
 

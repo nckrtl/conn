@@ -4840,12 +4840,14 @@ async fn an_unawaited_background_command_does_not_hold_settled_work() {
     assert!(wait["resultRun"].is_null());
 }
 
-/// Messages of `thread` that name `task_id`: the parent's wakes for that task.
+/// User messages of `thread` that name `task_id`: the parent's wakes for that task. The fake
+/// provider's `echo:` answer to a wake names the task too, so assistant messages do not count.
 async fn wakes_for(f: &Fixture, thread: &str, task_id: &str) -> usize {
     projection_of(f, thread).await["messages"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|m| m["role"] == "user")
         .filter(|m| m["text"].as_str().is_some_and(|t| t.contains(task_id)))
         .count()
 }

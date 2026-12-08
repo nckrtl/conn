@@ -30,6 +30,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(name: &str) -> Self {
+        Self::with_provider(name, conn_engine::fake::FakeProvider::new("claudeAgent")).await
+    }
+
+    async fn with_provider(name: &str, provider: conn_engine::fake::FakeProvider) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "conn-annotation-queue-{name}-{}",
             conn_support::uuid_v4()
@@ -42,9 +46,7 @@ impl Fixture {
             title: "Project".into(),
             workspace_root: root.clone(),
         }];
-        config.providers = vec![Arc::new(conn_engine::fake::FakeProvider::new(
-            "claudeAgent",
-        ))];
+        config.providers = vec![Arc::new(provider)];
         let engine = Arc::new(SqliteEngine::open(config).unwrap());
         let app = AppHandle::boot_with_options(&dir, None, None)
             .await
@@ -220,7 +222,11 @@ fn failure(result: Result<Value, Failure>) -> Value {
 /// once, and pins made right after merge into the next prompt.
 #[tokio::test(flavor = "current_thread")]
 async fn create_with_a_thread_queues_the_pin_and_starts_an_idle_thread() {
-    let f = Fixture::new("create").await;
+    // The first run answers only once both later pins are queued behind it.
+    let answers = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider =
+        conn_engine::fake::FakeProvider::new("claudeAgent").with_answer_gate(answers.clone());
+    let f = Fixture::with_provider("create", provider).await;
     f.thread("t1").await;
     let created = f
         .call(
@@ -250,6 +256,7 @@ async fn create_with_a_thread_queues_the_pin_and_starts_an_idle_thread() {
         .await
         .unwrap();
     }
+    answers.add_permits(1);
     f.until_ended("t1", "run:t1:1").await;
     let merged = f.until_ended("t1", "run:t1:2").await;
     assert_eq!(merged["status"], "completed");

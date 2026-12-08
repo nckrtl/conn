@@ -294,7 +294,8 @@ fn title_regeneration(running: &Value) -> Value {
     }
 }
 
-/// The model the provider reported for the run's attempt, if any.
+/// The model the provider reported for the run, if any: T3's `runExecutedModel`, the model of
+/// the latest provider turn of the run's active attempt (`latestProviderTurnForAttempt`).
 pub(crate) fn executed_model(projection: &Value, run: &Value) -> Value {
     let attempt = &run["activeAttemptId"];
     if attempt.is_null() {
@@ -305,10 +306,21 @@ pub(crate) fn executed_model(projection: &Value, run: &Value) -> Value {
         .and_then(|turns| {
             turns
                 .iter()
-                .rev()
-                .find(|turn| &turn["attemptId"] == attempt && turn["model"].is_string())
+                .filter(|turn| &turn["runAttemptId"] == attempt)
+                // The first of equal ordinals, as T3's loop keeps it.
+                .reduce(|latest, turn| {
+                    let ordinal = |t: &Value| t["ordinal"].as_u64().unwrap_or(0);
+                    if ordinal(turn) > ordinal(latest) {
+                        turn
+                    } else {
+                        latest
+                    }
+                })
         })
-        .map_or(Value::Null, |turn| turn["model"].clone())
+        .map_or(Value::Null, |turn| match &turn["model"] {
+            Value::String(model) => json!(model),
+            _ => Value::Null,
+        })
 }
 
 /// `OrchestratorMcpThreadRun`.
@@ -574,6 +586,31 @@ pub(crate) fn timeline_item_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T3's `runExecutedModel`: the model of the latest provider turn of the run's active
+    /// attempt (`latestProviderTurnForAttempt`, by `runAttemptId` and `ordinal`).
+    #[test]
+    fn the_executed_model_is_the_latest_turn_of_the_active_attempt() {
+        let run = json!({"id": "run:t:1", "activeAttemptId": "run:t:1:attempt:2"});
+        let turn = |attempt: &str, ordinal: u64, model: Value| json!({"runAttemptId": attempt, "ordinal": ordinal, "model": model});
+        let projection = |turns: Vec<Value>| json!({"providerTurns": turns});
+        let p = projection(vec![
+            turn("run:t:1:attempt:2", 3, json!("model-b")),
+            turn("run:t:1:attempt:2", 2, json!("model-a")),
+            turn("run:t:1:attempt:1", 4, json!("model-old")),
+        ]);
+        assert_eq!(executed_model(&p, &run), "model-b");
+        // A later turn that reports no model yet reports none, as T3's.
+        let p = projection(vec![
+            turn("run:t:1:attempt:2", 2, json!("model-a")),
+            turn("run:t:1:attempt:2", 3, Value::Null),
+        ]);
+        assert_eq!(executed_model(&p, &run), Value::Null);
+        let p = projection(vec![turn("run:t:1:attempt:1", 1, json!("model-old"))]);
+        assert_eq!(executed_model(&p, &run), Value::Null);
+        let unstarted = json!({"id": "run:t:2", "activeAttemptId": null});
+        assert_eq!(executed_model(&p, &unstarted), Value::Null);
+    }
 
     #[test]
     fn a_hook_stopped_run_without_an_answer_reports_the_reason() {

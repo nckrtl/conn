@@ -702,6 +702,10 @@ impl Inner {
             host.agent_tools(session)
         });
         drop(grant);
+        // A scope answers only for the session that launched it (T3's `agentScope.clear`).
+        conn_provider_support::agent_scope::current()
+            .clear(thread_id)
+            .await;
         let opened = match provider
             .open_session(OpenSessionInput {
                 thread_id: thread_id.into(),
@@ -2578,6 +2582,7 @@ impl Inner {
                     reserved.retain(|(tid, _)| *tid != thread_id);
                     if let Some(run_id) = run_id {
                         live.take_active();
+                        let failure = oom_failure(&thread_id, status, failure).await;
                         self.end_run(&thread_id, &run_id, status, failure, reason, end)
                             .await;
                         if broken {
@@ -3565,6 +3570,11 @@ impl Inner {
         if let Some(live) = self.live_thread(&thread_id) {
             live.take_active();
         }
+        // SIGKILLs the thread's own agent scope, which works even while the kernel throttles
+        // it; shared scopes (Codex) are never killed here.
+        conn_provider_support::agent_scope::current()
+            .kill(&thread_id)
+            .await;
         self.close_thread_sessions(&thread_id).await;
         if let Some(run_id) = run_id {
             // The Stop result says Force stop ended it.
@@ -3890,11 +3900,14 @@ impl Inner {
     /// A run its session left open fails: the session ended during the turn.
     async fn end_detached_run(self: &Arc<Self>, thread_id: &str, live: &LiveThread) {
         if let Some(active) = live.take_active() {
+            // T3's adapters end a turn whose CLI died with a failed `turn.terminal`, which the
+            // ingestor marks as out of memory when the scope was OOM-killed.
+            let failure = oom_failure(thread_id, "failed", Some(session_ended())).await;
             self.end_run(
                 thread_id,
                 &active.run_id,
                 "failed",
-                Some(session_ended()),
+                failure,
                 None,
                 RunEnd::Detached,
             )
@@ -4011,6 +4024,42 @@ enum Next {
     Flush(u64),
     /// After a close on a shared process: every event the session sent before it is stored.
     Drained,
+}
+
+/// T3's `ProviderEventIngestor`: a failed turn whose agent scope the kernel killed for memory
+/// says so.
+async fn oom_failure(thread_id: &str, status: &str, failure: Option<Value>) -> Option<Value> {
+    if status != "failed" {
+        return failure;
+    }
+    if !conn_provider_support::agent_scope::current()
+        .oom_killed(thread_id)
+        .await
+    {
+        return failure;
+    }
+    Some(out_of_memory(failure))
+}
+
+/// `{ ...failure, message: "Killed: out of memory.", code: "oom_kill" }`.
+fn out_of_memory(failure: Option<Value>) -> Value {
+    let mut reported = failure.unwrap_or_else(|| json!({"class": "provider_error"}));
+    reported["message"] = json!("Killed: out of memory.");
+    reported["code"] = json!("oom_kill");
+    reported
+}
+
+#[cfg(test)]
+#[test]
+fn an_oom_killed_turn_keeps_its_class_and_says_out_of_memory() {
+    assert_eq!(
+        out_of_memory(Some(session_ended())),
+        json!({"class": "provider_error", "message": "Killed: out of memory.", "code": "oom_kill", "retryable": null})
+    );
+    assert_eq!(
+        out_of_memory(Some(json!({"class": "x", "message": "m", "detail": "d"}))),
+        json!({"class": "x", "message": "Killed: out of memory.", "code": "oom_kill", "detail": "d"})
+    );
 }
 
 fn session_ended() -> Value {

@@ -119,6 +119,7 @@ impl AntigravityProvider {
             env,
             self.self_command(),
             cwd.to_owned(),
+            thread.map(str::to_owned),
         ))
     }
 
@@ -590,6 +591,7 @@ fn spawner(
     base_env: Vec<(String, String)>,
     self_command: String,
     cwd: String,
+    thread: Option<String>,
 ) -> session::Spawner {
     Arc::new(move || {
         let run_temp = make_run_temp(&dirs.runtime_temp)
@@ -609,10 +611,17 @@ fn spawner(
             env_remove: launch.env_remove,
             env_set: launch.env,
         };
+        // T3's `AcpSessionRuntime` runs `agy` in an agent scope too (`name: "acp"`).
+        let target = conn_provider_support::agent_scope::ScopeTarget {
+            name: "acp",
+            thread_id: thread.clone(),
+            ..Default::default()
+        };
+        let launch = conn_provider_support::agent_scope::current().wrap_spec_blocking(spec, target);
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         // T3's stderr handler: a sign-in URL there ends the session as one on stdout does.
-        let process = match Process::spawn_observing_stderr(
-            &spec,
+        let process = match Process::spawn_scoped(
+            &launch,
             MAX_LINE_BYTES,
             events_tx,
             Some(Box::new(antigravity::stderr_sign_in)),

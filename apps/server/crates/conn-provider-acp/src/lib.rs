@@ -49,6 +49,7 @@ use conn_contract::{ProviderCapabilities, ProviderInstanceId, from_json, to_json
 use conn_provider::{
     BoxFuture, OpenSessionInput, OpenedSession, Provider, ProviderError, ProviderResult,
 };
+use conn_provider_support::agent_scope;
 use conn_provider_support::ids::{Env, SystemEnv};
 use conn_provider_support::process::{LaunchSpec, Process};
 use serde_json::json;
@@ -136,7 +137,7 @@ pub(crate) async fn initialize_probe(
     timeout: Duration,
 ) -> Option<serde_json::Value> {
     let launch = (flavor.launch)(binary, None, environment);
-    let spawned = process_spawner(launch, cwd.display().to_string())().ok()?;
+    let spawned = process_spawner(launch, cwd.display().to_string(), None)().ok()?;
     let (connection, mut incoming) =
         connection::Connection::start(spawned.writer, spawned.events, session::EVENT_CAPACITY);
     // Nothing is served during the probe; agent frames are read and dropped.
@@ -370,7 +371,10 @@ fn launch_runtime_mode(input: &OpenSessionInput) -> String {
     }
 }
 
-fn process_spawner(launch: Launch, cwd: String) -> session::Spawner {
+/// Starts the agent in its own agent scope (T3's `AcpSessionRuntime`, `name: "acp"`), whose
+/// OOM kill fails `thread`'s turn as out of memory. Blocking: the session runs it on a
+/// blocking thread.
+fn process_spawner(launch: Launch, cwd: String, thread: Option<String>) -> session::Spawner {
     Arc::new(move || {
         let spec = LaunchSpec {
             program: PathBuf::from(&launch.program),
@@ -379,8 +383,14 @@ fn process_spawner(launch: Launch, cwd: String) -> session::Spawner {
             env_remove: launch.env_remove.clone(),
             env_set: launch.env.clone(),
         };
+        let target = agent_scope::ScopeTarget {
+            name: "acp",
+            thread_id: thread.clone(),
+            ..Default::default()
+        };
+        let launch = agent_scope::current().wrap_spec_blocking(spec, target);
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
-        let process = Process::spawn(&spec, MAX_LINE_BYTES, events_tx)?;
+        let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, events_tx, None)?;
         let writer = process.writer();
         Ok(session::Spawned {
             writer,
@@ -449,7 +459,7 @@ impl Provider for AcpProvider {
             }
             let cwd = request.cwd.clone();
             text_generation::Helper {
-                spawner: process_spawner(self.launch(Some("approval-required")), cwd.clone()),
+                spawner: process_spawner(self.launch(Some("approval-required")), cwd.clone(), None),
                 cwd,
                 antigravity: None,
             }
@@ -528,7 +538,7 @@ impl Provider for AcpProvider {
             let (tx, events) = mpsc::channel(session::EVENT_CAPACITY);
             let (session, _) = AcpSession::open(
                 config,
-                process_spawner(launch, cwd.clone()),
+                process_spawner(launch, cwd.clone(), Some(input.thread_id.to_string())),
                 session::system_env(),
                 tx,
             )

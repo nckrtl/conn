@@ -159,8 +159,7 @@ An async question in an agent message becomes a user-input request.
 - **Tool rows:** MCP presentation (titles, icons, surfaces).
 - **Elicitations:** URL elicitations and forms an approval cannot fill are declined, as in T3.
   `item/tool/call` and auth-refresh requests get an error reply.
-- **Image generation**, prompt suggestions and the Linux
-  systemd agent scope (see `PROTOCOL.md`, Launch).
+- **Image generation** and prompt suggestions.
 
 ## Status probe
 

@@ -40,21 +40,23 @@ with `id` and no `method` is a response.
 - **Conn only:** before the first spawn, it waits up to 120 s for `*.orbit` MCP hosts in
   `config.toml` to accept TCP (`codexMcpNetworkGate.ts`). This crate does the same.
 - **Stop:** stdin closed, SIGTERM to the process group, SIGKILL after 2 s. Same here.
-- **Linux agent scope (not done here):** on Linux, with `XDG_RUNTIME_DIR` set and both
-  `systemd-run` and `systemctl` on PATH, and a probe `systemd-run --user --scope --quiet
-  --collect --slice=app-t3code-agents.slice --property=TimeoutStopSec=10s
-  --property=Delegate=yes [--property=OOMPolicy=stop] -- true` succeeding, TS starts the
-  app-server as `/bin/sh -c '<raise oom_score_adj to 800>; : "${XDG_RUNTIME_DIR:=$1}"; export
-  XDG_RUNTIME_DIR; shift; exec "$@"' t3-agent <runtime dir> <systemd-run> --user --scope
-  --quiet --slice=app-t3code-agents-<sha256(stateDir)[:12]>.slice
+- **Linux agent scope (same here, `conn_provider_support::agent_scope`):** on Linux, with
+  `XDG_RUNTIME_DIR` set, `systemd-run` and `systemctl` on PATH, and a probe `systemd-run
+  --user --scope --quiet --collect --slice=app-t3code-agents.slice
+  --property=TimeoutStopSec=10s --property=Delegate=yes [--property=OOMPolicy=stop] -- true`
+  succeeding, the app-server starts as `/bin/sh -c '<raise oom_score_adj to 300>; :
+  "${XDG_RUNTIME_DIR:=$1}"; export XDG_RUNTIME_DIR; shift; exec "$@"' t3-agent <runtime dir>
+  <systemd-run> --user --scope --quiet --slice=app-t3code-agents-<sha256(stateDir)[:12]>.slice
   --unit=t3code-codex-<8 hex>.scope --property=TimeoutStopSec=10s --property=Delegate=yes
-  --property=OOMPolicy=continue -- <codex> app-server ...` (shared process: OOMPolicy
-  `continue`, no `--collect`). Before the first scope it stops a populated leftover slice,
-  and sets `MemoryHigh`/`MemoryMax` on `app-t3code-agents.slice` and `CPUWeight=10
-  IOWeight=10 TasksMax=25%` on `app-t3code.slice`. Without systemd it still wraps the
-  command in `/bin/sh -c '<oom score>; exec "$@"' t3-agent <codex> ...`. On macOS it does
-  nothing. A Linux step must port `apps/server/src/process/agentScope.ts` and run the
-  conformance check on Linux (the stub records the wrapped argv).
+  --property=OOMPolicy=continue --collect -- <codex> app-server ...` (shared process: it
+  keeps running after a tool's OOM kill, and no thread owns its result; `OOMPolicy` is left
+  out on systemd before 253). Before the first scope the server stops a populated leftover
+  slice, and sets `MemoryHigh`/`MemoryMax` on `app-t3code-agents.slice` and `CPUWeight=10
+  IOWeight=10 TasksMax=25%` on `app-t3code.slice`. Without systemd it still wraps the command
+  in `/bin/sh -c '<oom score>; exec "$@"' t3-agent <codex> ...`. On macOS it does nothing.
+  After the app-server exits, the scope is stopped to reap what it left. One difference: T3
+  passes the launching thread, so on systemd before 253 a Codex OOM kill fails that thread's
+  turn as out of memory; here the shared scope names no thread.
 
 In a container, Codex reaches models through whatever the inherited environment and
 `config.toml` configure. No sign-in call is made.

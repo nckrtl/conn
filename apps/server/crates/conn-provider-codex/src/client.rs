@@ -428,7 +428,15 @@ impl AppServer {
                 .await;
         }
         let (tx, rx) = mpsc::channel(SESSION_INBOX);
-        let process = Process::spawn(&self.spec, MAX_LINE_BYTES, tx)
+        // One app-server serves every Codex thread: a shared scope that keeps running after a
+        // tool's OOM kill (T3's `makeCodexAppServerSpawnCommand`, `shared: true`).
+        let launch = conn_provider_support::agent_scope::current()
+            .wrap_spec(
+                self.spec.clone(),
+                conn_provider_support::agent_scope::ScopeTarget::shared("codex"),
+            )
+            .await;
+        let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, tx, None)
             .map_err(|e| CallError::Spawn(format!("{}: {e}", self.spec.program.display())))?;
         let generation = {
             let mut state = self.lock();

@@ -29,6 +29,28 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Agent scopes (2026-12-08):** on Linux, every provider CLI (Claude through the SDK host,
+the Codex app-server, Grok and Antigravity over ACP) runs in its own transient
+`systemd-run --user --scope` unit, as T3's `AgentScope` puts it
+(`conn_provider_support::agent_scope`): the same units, slices, properties, memory limits,
+probes and fallbacks, OOM score 300, the leftover stop before recovery, the stop after the
+agent exits, `cgroup.kill` on Force stop, and "Killed: out of memory." (`oom_kill`) on the
+turn of a thread whose scope the kernel OOM-killed. A runaway build then dies in the agent's
+scope, not in the server's unit. Found 2026-12-08: an agent's `cargo test` hit an 8 GiB
+instance's limit, and `t3.service`'s `OOMPolicy=stop` stopped the server and every agent.
+Proven in an Orbit container (systemd 259) with the real server in an `OOMPolicy=stop` unit
+and a live Claude Haiku turn: the CLI ran in `t3code-claude-<hex>.scope`, its 3 GB pipe was
+OOM-killed at the slice's (lowered) limit, the turn failed as out of memory, the server kept
+its pid and its unit's result stayed `success`, and the thread's next turn completed. Without
+a user manager the same run stops the unit (`result: oom-kill`): the scopes need one.
+**Orbit must enable lingering for the server's user and set `XDG_RUNTIME_DIR` on
+`t3.service`**; until then the server logs "Agent scopes are off" and only raises the OOM
+score. Known, as in T3: `systemd-run` 254 and later expands `$VAR` and `$$` in a scoped
+agent's argv (`--expand-environment` defaults on), so an argument with a set variable's name
+reaches the agent changed; T3 builds the same command. Not ported: T3's terminal and preview-browser scopes, its `ProviderProcesses`
+ownership records (the state folder's lock rules out a second live owner) and the
+`controlGroups` memory telemetry.
+
 **Codex 0.174 ports (2026-12-08):** threads start, resume and fork at the selected reasoning
 effort, else the catalog default, as `model_reasoning_effort` (T3 #45953, #47811); hook
 warnings show as `system_notice` items (T3 #51195). Codex 0.174's partitioned
@@ -1867,28 +1889,16 @@ Not proven:
 
 - **Linux, in part.** Two passes on Beast (Ubuntu, x86_64, kernel 7.0), on 2026-11-13 and
   2026-11-14, proved what is listed under "On Linux" above. Not proven on Linux: the agent
-  systemd scope (not built; see below); the live permission test (it runs Claude with an
+  systemd scope (built and proven on 2026-12-08, in an Orbit container); the live permission test (it runs Claude with an
   isolated config folder that carries only `apiKeyHelper`, and on Beast that folder cannot
   sign in, so the turn ends without an approval); a live Codex turn; CI itself (the workflow
   changes ran only as the same commands on Beast); Orbit in a real container with a real
   provider (with stand-ins it passed on 2026-11-15, "Proof on Beast"); the cause of
   the one `clears_and_reports_the_foreground_command` failure of the first pass (see above).
-- **The agent systemd scope on Linux.** The T3 server (`apps/server/src/process/agentScope.ts`,
-  `packages/shared/src/AgentScope.ts`) wraps `claude` (a native binary given as
-  `pathToClaudeCodeExecutable`), `codex app-server` (shared, `OOMPolicy=continue`) and every
-  terminal shell (`app-t3code-agents.slice`, as it survives restarts) in
-  `systemd-run --user --scope` units, when `XDG_RUNTIME_DIR`, `systemd-run` and `systemctl`
-  are there and a probe scope starts. Before the first scope it stops a populated
-  `app-t3code-agents-<sha256(stateDir)[:12]>.slice` and runs `systemctl --user set-property
-  --runtime` on `app-t3code-agents.slice` (`MemoryHigh`, `MemoryMax` from RAM) and
-  `app-t3code.slice` (`CPUWeight=10 IOWeight=10 TasksMax=25%`). It stops a scope after its
-  agent exits, kills a thread's scope through `cgroup.kill`, and reports an OOM kill. Without
-  systemd it still runs each agent through `/bin/sh -c` with `oom_score_adj` 800. None of
-  this is built here. It cannot be tested on Beast: Beast's user manager also runs the
-  owner's host T3 server, and the probe and `set-property` change the same slices that
-  server uses. A test needs a Linux host or VM whose user manager runs no T3 server; then
-  port both files, compare the wrapped argv for `claude` and `codex` with the T3 server's on
-  Linux (the conformance stub records argv), and test OOM and kill there.
+- **The agent systemd scope on Linux.** Built and proven on 2026-12-08 (see "Agent scopes"
+  at the top). Left: Orbit's lingering and `XDG_RUNTIME_DIR` for `t3.service`, and the
+  conformance stub's argv on a Linux host with a user manager (T3 and this server build the
+  same command; `agent_scope_tests.rs` pins it).
 - Conn desktop and mobile against this server.
 - Orbit's flow in a real container with a real provider (with stand-ins it passes: see "Proof
   on Beast").
@@ -3439,8 +3449,7 @@ T3 Code.
    `limits-diff` check); `git` children are reaped (a test). Left:
    T3's search ranking (`scoreThreadSearch`, `rankMessageMatches`) for `conn_thread_search` and
    `orchestration.searchThreads`; `@` file search ranks with nucleo, not T3's fff (`@hello`
-   finds `hello.ts`, T3 also `helper.ts`); the Linux systemd scope for provider processes;
-   a cap on the blocking pool or one store thread (measure first: each store call takes its
+   finds `hello.ts`, T3 also `helper.ts`); a cap on the blocking pool or one store thread (measure first: each store call takes its
    own blocking thread).
 8. **Proofs.** Live Codex; the Linux pass; Orbit in a scratch container on Beast; desktop and
    mobile in a VM; the recorder scenarios on Linux. The recorder with the real web client and

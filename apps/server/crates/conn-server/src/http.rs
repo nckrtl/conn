@@ -2485,10 +2485,10 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Grok through the AI router: the grok CLI (1.0.52) sends inference and its model list
-    /// to `GROK_MODELS_BASE_URL` with `XAI_API_KEY` as the bearer, so Orbit posts both as
-    /// instance variables, the key `sensitive`. The key moves to the secret store, GET hides
-    /// it, and the stub `grok` is started with both, from the same running registry.
+    /// Instance variables Orbit posts for the AI router reach every grok process, a sensitive
+    /// key included: the key moves to the secret store, GET hides it, and the stub `grok` is
+    /// started with them, from the same running registry. (The live router setup uses
+    /// `GROK_AUTH_PROVIDER_COMMAND` in place of `XAI_API_KEY`; see the ACP crate README.)
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key() {

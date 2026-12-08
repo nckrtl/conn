@@ -8,7 +8,10 @@
 //! refresh of `bundled.json` (the `audit-t3-providers` skill) and a Conn Server release.
 //!
 //! `bundled.json` is hand-owned. It equals `apps/server/src/provider/model-manifest.json` at
-//! upstream T3 Code `1068d8a6c6`, Claude Fable 5.2's `fable-5-2` profile with Fast Mode included.
+//! upstream T3 Code `1068d8a6c6`, Claude Fable 5.2's `fable-5-2` profile with Fast Mode included,
+//! with one Conn change: Grok's `recommendedRange` is the newest CLI proven live through Orbit's
+//! AI router (`>=1.0.106`). T3 retired its Grok ACP driver (#46363) and its manifest has no Grok
+//! row any more, so a refresh from upstream must keep Conn's.
 
 use std::path::Path;
 
@@ -107,6 +110,25 @@ mod tests {
             Some(Some(_))
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Conn's Grok row: the CLI proven live through the AI router is recommended; nothing
+    /// newer than T3's floor is called broken.
+    #[test]
+    fn grok_recommends_the_cli_proven_through_the_router() {
+        let bundled: Value = serde_json::from_str(BUNDLED).unwrap();
+        let grok = bundled["compatibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["driver"] == "grok")
+            .unwrap();
+        assert_eq!(grok["recommendedRange"], ">=1.0.106");
+        assert_eq!(
+            grok["ranges"],
+            serde_json::json!([{"range": ">=1.0.13", "status": "supported"},
+                {"range": "<1.0.13", "status": "broken"}])
+        );
     }
 
     /// The compatibility rows of upstream `1068d8a6c6`: version patterns, and Antigravity

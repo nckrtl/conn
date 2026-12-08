@@ -896,18 +896,32 @@ gaps in the crate README, "Antigravity"). The server lists the default `antigrav
 
 ## Grok through the AI router (2026-11-28)
 
-Orbit points a grok instance at its AI router with two instance variables:
-`GROK_MODELS_BASE_URL` = `http://<router>:8317/v1`, and `XAI_API_KEY` = the router key, marked
-`sensitive`. The driver needed no change: it already passes the instance's variables to
-every grok process, secrets included. Details are in the crate README, Wire, "Another endpoint".
+Orbit points a grok instance at its AI router with instance variables. **Corrected
+2026-12-08:** `GROK_MODELS_BASE_URL` plus `XAI_API_KEY` never authenticates against the real
+router. Grok 1.0.52, 1.0.77, 1.0.106 and 1.0.107 all answer `session/new` with
+"Authentication required", because the CLI finds the router key unusable as an xAI key. The
+working setup is `GROK_MODELS_BASE_URL` plus `GROK_AUTH_PROVIDER_COMMAND`, a command printing
+the router key from a sensitive variable. With it, the CLI asks the client to `authenticate`
+with its external provider, which the driver now does (`setup_call_authenticating`, T3's
+`authenticateAfterRequired`). Details: crate README, Wire, "Another endpoint".
 
-- **Proof:** `a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key` posts that
-  instance over `POST /api/settings/provider-instances`. The key leaves `settings.json` and the
-  response. A stub `grok` is started with both variables and reports `api_key` auth.
-- **The CLI (hand run, 2026-11-28):** grok 1.0.52 (linux-x64 from npm) against a local stub
-  router. `grok models` and ACP `session/new` listed the stub's models.
-  A prompt sent `POST /v1/chat/completions` to the stub with `Bearer <key>`. No live router
-  turn has run yet.
+- **Live through Conn (2026-12-08):** grok 1.0.106 and 1.0.107 against Orbit's router at
+  `:8319`, the Conn Server on this branch. Both versions passed each check:
+  - a turn with a shell tool call and its approval (approval-required mode);
+  - a model switch from `grok-4.7` to `grok-4.7-build-fast` (the model named itself);
+  - an interrupt during `sleep 60`;
+  - a Conn MCP call (`conn_project_list` through the ACP bridge);
+  - a resume after a Conn Server restart (the thread recalled the first turn's output).
+
+  No version advertises `session/fork`, and `/fork` is a TUI command only, so there is no fork.
+- **Gap on Orbit's side:** the router answers 401 to `GET /v1/models` and `GET /` for its key.
+  The CLI needs that list, so the run used a local stand-in that served it and forwarded the
+  rest to the router unchanged.
+- **Status entry:** before the first session authenticates, the probe reports "not logged in".
+  It authenticates nothing itself, as in T3. After that the cached token reads as signed in.
+- **Proof:** `session_new_authenticates_after_authentication_required` (frames recorded from
+  1.0.106) and `a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key` (the
+  variables reach every grok process).
 
 ## Environment themes (2026-11-20)
 

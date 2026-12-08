@@ -365,7 +365,7 @@ pub(super) fn reviewer_candidates(result: &Value, query: Option<&str>) -> Option
         }
         let kind = if team { "team" } else { "user" };
         let login = trimmed(raw.get("combinedSlug"));
-        let candidate = json!({"id":id,"kind":kind,"login":if team&&!login.is_null(){login}else{id.clone()},"name":trimmed(raw.get(if team{"teamName"}else{"name"})),"avatarUrl":trimmed(raw.get(if team{"teamAvatarUrl"}else{"avatarUrl"})),"isRequested":true});
+        let candidate = json!({"id":id,"kind":kind,"login":if team&&!login.is_null(){&login}else{&id},"name":trimmed(raw.get(if team{"teamName"}else{"name"})),"avatarUrl":trimmed(raw.get(if team{"teamAvatarUrl"}else{"avatarUrl"})),"isRequested":true});
         if let Some(existing) = candidates
             .iter_mut()
             .find(|c| c.get("id") == Some(&id) && text(c, "kind") == kind)

@@ -133,9 +133,6 @@ pub struct Flavor {
     /// it is the stdio bridge. In T3: Grok, Kiro and fx no; Antigravity yes; the registry
     /// only for Copilot.
     pub(crate) mcp_over_http: bool,
-    /// `acceptsUnadvertisedHttpMcp`: the agent takes HTTP MCP servers without advertising
-    /// `mcpCapabilities.http` (agy 1.5.22 and earlier in single-process mode).
-    pub(crate) accepts_unadvertised_http_mcp: bool,
     /// `supportsImagePrompts`: image blocks go even when `promptCapabilities.image` is
     /// false (Grok accepts them).
     pub(crate) supports_image_prompts: bool,
@@ -426,7 +423,6 @@ pub static GROK: Flavor = Flavor {
     background: Some(GROK_BACKGROUND),
     tool_outlives_prompt: None,
     mcp_over_http: false,
-    accepts_unadvertised_http_mcp: false,
     supports_image_prompts: true,
     rpc_failure: |_| None,
     stdout_signal: None,

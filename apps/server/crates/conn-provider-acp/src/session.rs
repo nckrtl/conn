@@ -4149,8 +4149,7 @@ fn mcp_entries(
     self_command: &str,
     initialize: &Value,
 ) -> Vec<J> {
-    let http = flavor.accepts_unadvertised_http_mcp
-        || initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true
+    let http = initialize["agentCapabilities"]["mcpCapabilities"]["http"] == true
         || !initialize["capabilities"]["session"]["mcp"]["http"].is_null();
     servers
         .iter()
@@ -5399,35 +5398,42 @@ mod mcp_tests {
         }
     }
 
-    /// T3 #47463: agy 1.5.22 advertises no `mcpCapabilities` yet takes HTTP MCP servers, so
-    /// Antigravity gets the HTTP entry whether or not `http` is advertised (1.5.26 advertises it).
+    /// As in T3 (#47463 only keeps user HTTP servers in the stdio list): agy before 1.5.26
+    /// advertises no `mcpCapabilities.http`, so Conn's server stays on the stdio bridge; 1.5.26
+    /// advertises it and gets the HTTP entry.
     #[test]
-    fn antigravity_gets_http_without_the_capability() {
+    fn antigravity_uses_http_only_when_advertised() {
         let server = conn_provider::McpServer {
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer t".into())],
         };
-        for initialize in [
-            json!({"agentInfo": {"version": "1.5.22"}, "agentCapabilities": {"loadSession": true}}),
-            json!({"agentInfo": {"version": "1.5.26"},
-                "agentCapabilities": {"mcpCapabilities": {"http": true}}}),
-        ] {
+        let entry = |initialize: serde_json::Value| -> serde_json::Value {
             let entries = super::mcp_entries(
                 &crate::antigravity::ANTIGRAVITY,
                 std::slice::from_ref(&server),
                 "/bin/conn-server",
                 &initialize,
             );
-            let entry: serde_json::Value = serde_json::from_str(&entries[0].to_line()).unwrap();
-            assert_eq!(
-                entry,
-                json!({"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
-                    "headers": [{"name": "Authorization", "value": "Bearer t"}]}),
-                "{initialize}"
-            );
-        }
+            serde_json::from_str(&entries[0].to_line()).unwrap()
+        };
+        assert_eq!(
+            entry(json!({"agentInfo": {"version": "1.5.22"},
+                "agentCapabilities": {"loadSession": true}})),
+            json!({"name": "conn", "command": "/bin/conn-server", "args": ["acp-mcp-bridge"],
+            "env": [
+                {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
+                {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"},
+                {"name": "T3_ACP_MCP_AUTHORIZATION", "value": "Bearer t"}
+            ]})
+        );
+        assert_eq!(
+            entry(json!({"agentInfo": {"version": "1.5.26"},
+                "agentCapabilities": {"mcpCapabilities": {"http": true}}})),
+            json!({"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
+                "headers": [{"name": "Authorization", "value": "Bearer t"}]})
+        );
     }
 }
 

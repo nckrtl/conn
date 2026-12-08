@@ -1332,8 +1332,6 @@ pub static ANTIGRAVITY: Flavor = Flavor {
     }),
     tool_outlives_prompt: Some(tool_outlives_prompt),
     mcp_over_http: true,
-    // agy 1.5.22 advertises no mcpCapabilities but accepts HTTP MCP servers (T3 #47463).
-    accepts_unadvertised_http_mcp: true,
     supports_image_prompts: true,
     rpc_failure,
     stdout_signal: Some(stdout_signal),

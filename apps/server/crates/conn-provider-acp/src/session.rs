@@ -868,19 +868,27 @@ impl From<OpenError> for ProviderError {
 
 /// `selectAcpAgentAuthMethod`: the configured method, else the first the agent can run itself
 /// (no `type`, or `agent`).
+///
+/// **Deliberate difference from T3:** with no configured method, only a method the agent marks
+/// `_meta.external_provider: true` is chosen. T3 takes any untyped method, but Grok's plain
+/// `grok.com` method (no `type`, no `_meta`: a signed-out CLI without an auth provider) starts
+/// an interactive browser sign-in on `authenticate` and does not answer. T3 retired Grok before
+/// it met this. Such an agent now gets the original "Authentication required" at once.
 fn select_auth_method<'a>(initialize: &'a Value, configured: Option<&str>) -> Option<&'a Value> {
     let methods = initialize["authMethods"].as_array()?;
     match configured.map(str::trim).filter(|m| !m.is_empty()) {
         Some(preferred) => methods.iter().find(|m| m["id"] == preferred),
-        None => methods
-            .iter()
-            .find(|m| m.get("type").is_none_or(|t| t.is_null() || t == "agent")),
+        None => methods.iter().find(|m| {
+            m.get("type").is_none_or(|t| t.is_null() || t == "agent")
+                && m["_meta"]["external_provider"] == true
+        }),
     }
 }
 
 /// T3's session setup (`session/new`, `session/load`, `session/resume`, `session/fork`) with
 /// `authenticateAfterRequired`: when the agent answers "Authentication required" (-32000), it
-/// authenticates with the configured method, or the first one the agent runs itself, and asks
+/// authenticates with the configured method, or the first external-provider method the agent
+/// runs itself (see [`select_auth_method`] for the difference from T3), and asks
 /// once more. Grok offers its external auth provider this way (`grok.com` with
 /// `_meta.external_provider`).
 pub(crate) async fn setup_call_authenticating(
@@ -935,9 +943,21 @@ pub(crate) async fn setup_call_authenticating(
     } else {
         "authenticate"
     };
+    // A failed or timed-out `authenticate` is reported as itself, not as the setup call.
     connection
         .setup_call(auth, obj().with("methodId", method_id))
-        .await?;
+        .await
+        .map_err(|error| match error {
+            CallError::Closed => CallError::Closed,
+            CallError::Rpc(rpc) => CallError::Provider(ProviderError::Failed {
+                operation: "authenticate",
+                detail: rpc.message,
+            }),
+            CallError::Provider(other) => CallError::Provider(ProviderError::Failed {
+                operation: "authenticate",
+                detail: other.to_string(),
+            }),
+        })?;
     connection.setup_call(method, params).await
 }
 
@@ -5329,6 +5349,47 @@ mod spawn_tests {
         session.close().await;
     }
 
+    /// A signed-out Grok with no auth provider (1.0.77 and 1.0.106 in an empty HOME) offers
+    /// only its browser sign-in, `grok.com` without `type` or `_meta`. Conn sends no
+    /// `authenticate`, which would open a browser and hang, and fails at once with the agent's
+    /// "Authentication required".
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_signed_out_grok_is_not_sent_to_its_browser_sign_in() {
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
+                        "authMethods": [{"id": "grok.com", "name": "Grok", "description": "Sign in with Grok"}]}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "error": {"code": -32000, "message": "Authentication required", "data": "no auth method id provided"}}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let (tx, _events) = mpsc::channel(64);
+        let opened = tokio::time::timeout(
+            Duration::from_secs(5),
+            AcpSession::open_with(config(), spawner, system_env(), tx, OpenControl::default()),
+        )
+        .await
+        .expect("the open failed at once, without waiting on a sign-in");
+        let Err(error) = opened else {
+            panic!("a signed-out agent must not open a session");
+        };
+        let text = format!("{error:?}");
+        assert!(text.contains("Authentication required"), "{text}");
+        assert!(text.contains("session/new"), "{text}");
+    }
+
     #[test]
     fn auth_methods_are_chosen_as_t3_chooses_them() {
         let init = json!({"authMethods": [
@@ -5337,6 +5398,17 @@ mod spawn_tests {
             {"id": "agent-key", "type": "agent"},
         ]});
         assert_eq!(select_auth_method(&init, None).unwrap()["id"], "grok.com");
+        // Conn's difference from T3: an untyped or `agent` method without the external
+        // provider marker is never chosen on its own (Grok's browser sign-in).
+        let signed_out = json!({"authMethods": [
+            {"id": "grok.com", "name": "Grok", "description": "Sign in with Grok"},
+            {"id": "agent-key", "type": "agent"},
+        ]});
+        assert!(select_auth_method(&signed_out, None).is_none());
+        assert_eq!(
+            select_auth_method(&signed_out, Some("grok.com")).unwrap()["id"],
+            "grok.com"
+        );
         assert_eq!(
             select_auth_method(&init, Some("agent-key")).unwrap()["id"],
             "agent-key"

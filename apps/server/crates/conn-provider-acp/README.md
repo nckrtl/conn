@@ -84,6 +84,11 @@ write is built from `ordered::J`, which keeps T3's key order.
   `"sensitive": true`). The CLI then offers its `grok.com` method with
   `_meta.external_provider`, answers `session/new` with -32000 until the client sends
   `authenticate`, and does so (T3's `authenticateAfterRequired`, `setup_call_authenticating`).
+  **Deliberate difference from T3:** with no configured method, Conn authenticates only with a
+  method marked `_meta.external_provider: true`. T3 takes any untyped method. A signed-out
+  grok with no auth provider offers a plain `grok.com`, and authenticating with it starts a
+  browser sign-in that never answers. Conn instead returns that agent's
+  "Authentication required" at once. A configured method (Antigravity) is used as before.
   It lists models from `GET <base>/models` with the key as the bearer, and sends inference to
   `POST <base>/chat/completions`. **`XAI_API_KEY` does not work against the router:** the CLI
   probes the key at the endpoint's root and finds it unusable unless the endpoint answers as

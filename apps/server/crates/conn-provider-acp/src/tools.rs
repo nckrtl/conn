@@ -683,13 +683,14 @@ fn search_label(data: &Value) -> Option<String> {
             .rfind(|p| !p.is_empty() && *p != ".")
             .map(str::to_owned)
     });
+    // Same order as T3's `formatSearchToolLabel`: query+target, glob+target, glob, query, target.
     match (query, glob, target) {
         (Some(q), _, Some(t)) => Some(format!("Searched {q} in {t}")),
         (None, Some(g), Some(t)) => Some(format!("Searched files {g} in {t}")),
-        (None, Some(g), None) => Some(format!("Searched files {g}")),
-        (Some(q), _, None) => Some(format!("Searched {q}")),
+        (_, Some(g), None) => Some(format!("Searched files {g}")),
+        (Some(q), None, None) => Some(format!("Searched {q}")),
         (None, None, Some(t)) => Some(format!("Searched in {t}")),
-        _ => None,
+        (None, None, None) => None,
     }
 }
 
@@ -1106,5 +1107,38 @@ mod conn_mcp_call_tests {
                 json!({"message": "hello lazily"})
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod search_label_tests {
+    use super::search_label;
+    use serde_json::json;
+
+    /// T3's `formatSearchToolLabel` order: query+target, glob+target, glob, query, target.
+    #[test]
+    fn matches_t3_order() {
+        let label = |input| search_label(&json!({ "rawInput": input }));
+        assert_eq!(
+            label(json!({"pattern": "TODO", "glob": "*.rs"})).as_deref(),
+            Some("Searched files *.rs")
+        );
+        assert_eq!(
+            label(json!({"pattern": "TODO", "glob": "*.rs", "path": "/a/src"})).as_deref(),
+            Some("Searched TODO in src")
+        );
+        assert_eq!(
+            label(json!({"glob": "*.rs", "path": "/a/src/"})).as_deref(),
+            Some("Searched files *.rs in src")
+        );
+        assert_eq!(
+            label(json!({"query": "TODO"})).as_deref(),
+            Some("Searched TODO")
+        );
+        assert_eq!(
+            label(json!({"path": "/a/src"})).as_deref(),
+            Some("Searched in src")
+        );
+        assert_eq!(label(json!({"other": 1})), None);
     }
 }

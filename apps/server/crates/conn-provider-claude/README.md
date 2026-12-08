@@ -268,7 +268,10 @@ Normalized in the comparison:
   and nothing reaps after a restart.
 - **Wakes:** a Monitor event is told from finished work by "a Monitor runs and nothing
   finished" (T3 also checks the wake's result origin and the scheduled wakeup); a subagent
-  that Claude resumes by itself is not shown as running again.
+  that Claude resumes by itself is not shown as running again. A `task-notification` result
+  belongs to another turn even before the echo mode is known (T3 trusts the origin only once
+  it is): a resumed CLI reports the tasks its previous process left unfinished ahead of the
+  prompt, and in T3 that report ends the user's run empty.
 - **Stop without a running turn:** the engine reaches the provider, but writes none of T3's
   interrupt request and result items for the settled run.
 - **Titles:** none known. `Provider::generate_text` runs the CLI directly, as

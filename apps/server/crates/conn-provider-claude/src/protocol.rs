@@ -571,6 +571,8 @@ pub struct ToolResultMeta {
 /// `CLAUDE_CONVERSATION_NOT_FOUND`: Claude Code's answer to a `--resume` whose session store
 /// is gone, as a result error and on stderr.
 pub(crate) const CONVERSATION_NOT_FOUND: &str = "No conversation found with session ID:";
+/// `ClaudeConversationNotFoundError`'s message.
+pub(crate) const CONVERSATION_NOT_FOUND_DETAIL: &str = "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.";
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ResultMsg {

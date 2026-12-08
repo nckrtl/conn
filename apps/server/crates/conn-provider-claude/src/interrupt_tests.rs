@@ -31,6 +31,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS"))
         log(`device prompt; child context=${cmd.subagentStartContext ?? "absent"}`);
       log(`open resume=${cmd.options.resume ?? "-"}`);
+      // A resume Claude Code reports gone while the query still boots.
+      if (cmd.options.resume && fs.existsSync(LOG + ".missing-on-open")) {
+        const session = sessions.get(cmd.sessionId);
+        const stderrOnly = fs.readFileSync(LOG + ".missing-on-open", "utf8") === "stderr";
+        if (!stderrOnly)
+          setTimeout(() => write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:[`No conversation found with session ID: ${cmd.options.resume}`],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}}), 20);
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null},...(stderrOnly ? {stderr:`No conversation found with session ID: ${cmd.options.resume}\n`} : {})}), 60);
+      }
       break;
     case "input":
       log("input");
@@ -2461,6 +2469,14 @@ fn is_session_resume(result: &Result<(), ProviderError>) -> bool {
     )
 }
 
+fn inputs(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "input")
+        .count()
+}
+
 /// The events delivered so far, without waiting for more.
 async fn drain(
     events: &mut mpsc::Receiver<conn_provider::ProviderEvent>,
@@ -2471,6 +2487,127 @@ async fn drain(
         seen.push(serde_json::to_value(&event).unwrap());
     }
     seen
+}
+
+/// A conversation-not-found result fails the turn with T3's `ClaudeConversationNotFoundError`
+/// text and marks the session missing at once: a retry before the CLI's exit gets the
+/// recoverable `session/resume` error and never prompts the dying CLI.
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_not_found_result_marks_the_session_missing_before_the_exit() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let dir = Scratch::new("not-found-result-retry");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(
+            2,
+            &thread,
+            "conversation-missing",
+            "full-access",
+            &cwd,
+        ))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    let last = seen.last().unwrap();
+    assert_eq!(last["status"], "failed");
+    assert!(
+        last["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Claude Code could not find this conversation to resume."),
+        "{last}"
+    );
+    // At once, before the CLI's end (20 ms later) arrives.
+    let next = session
+        .start_turn(turn(3, &thread, "hello", "full-access", &cwd))
+        .await;
+    assert!(is_session_resume(&next), "{next:?}");
+    assert_eq!(inputs(&log), 1, "the dying CLI was prompted again");
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+/// A resume Claude Code reports gone while the query boots for its MCP servers: the start
+/// returns the recoverable `session/resume` error, ends no turn, and a later session refuses
+/// to resume the id again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembered() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    for mode in ["result", "stderr"] {
+        let dir = Scratch::new(&format!("not-found-boot-{mode}"));
+        let (helper, log) = fake_host(&dir.0, true);
+        let script = dir.0.join("fake-host.mjs");
+        let text = std::fs::read_to_string(&script)
+            .unwrap()
+            .replace(", false];", ", true];");
+        std::fs::write(&script, text).unwrap();
+        std::fs::write(log.with_extension("log.missing-on-open"), mode).unwrap();
+        if mode == "stderr" {
+            // The boot fails at once, so the start takes the query before its end arrives.
+            std::fs::write(
+                log.with_extension("log.errors"),
+                r#"{"initializationResult":"booting","setMcpServers":"no answer in time"}"#,
+            )
+            .unwrap();
+        }
+        let missing = crate::session::MissingSessions::default();
+        let open = |id: &str| {
+            let (tx, events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+            let session = ClaudeSession::open_with_ledgers(
+                id.into(),
+                "claudeAgent",
+                no_home_config(),
+                helper.clone(),
+                tx,
+                vec![conn_provider::McpServer {
+                    device_tools: false,
+                    name: "t3".into(),
+                    url: "http://127.0.0.1:9/mcp".into(),
+                    headers: vec![],
+                }],
+                Default::default(),
+                Default::default(),
+                missing.clone(),
+            );
+            (session, events)
+        };
+        let (session, mut events) = open("provider-session-boot-missing-1");
+        let cwd = dir.cwd();
+        let thread = new_thread(&session, "full-access", &cwd).await;
+        let started = session
+            .start_turn(turn(2, &thread, "hello", "full-access", &cwd))
+            .await;
+        assert!(is_session_resume(&started), "{started:?}");
+        let seen = drain(&mut events).await;
+        assert!(
+            !seen.iter().any(is_terminal),
+            "a recoverable start ended its turn: {seen:?}"
+        );
+        assert!(missing.contains(&native_of(&thread)));
+        session.close().await;
+
+        let (later, _events) = open("provider-session-boot-missing-2");
+        let again = later
+            .start_turn(turn(3, &thread, "hello", "full-access", &cwd))
+            .await;
+        assert!(is_session_resume(&again), "{again:?}");
+        assert_eq!(
+            opens(&log, 1).await.len(),
+            1,
+            "the missing session was resumed again"
+        );
+        later.close().await;
+        helper.stop_if_idle().await;
+    }
 }
 
 /// A start whose session Claude Code already reported gone returns the recoverable

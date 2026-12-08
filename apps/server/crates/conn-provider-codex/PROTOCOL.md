@@ -102,7 +102,8 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   - `mcp_optional_startup_grace_ms: 10000`
   - `features.concurrent_reasoning_summaries: true`
   - `model_reasoning_effort`: the selected effort, else the model catalog's default for the
-    model, else the model's own override (`gpt-6-astra*`: `medium`); left out when none.
+    model, else the model family's own override (`gpt-6-astra` and Bedrock's
+    `openai.gpt-6-astra`: `medium`; not variants such as `gpt-6-astra-mini`); left out when none.
     Without it Codex would use config.toml's effort, which the model may reject (T3 #45953)
   - `shell_environment_policy.set.T3CODE_THREAD_ID: <app thread id>`
   - with T3 MCP: `mcp_servers.conn` and `mcp_servers.conn-direct` (URL, bearer header,

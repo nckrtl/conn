@@ -389,9 +389,10 @@ pub fn reasoning_effort(catalog: &Value, selection: &ModelSelection) -> Option<S
         .or_else(|| default_effort_override(&model).map(str::to_owned))
 }
 
-/// `codexDefaultReasoningEffortOverride`.
+/// `codexDefaultReasoningEffortOverride`: `medium` for the `gpt-6-astra` family only, which
+/// includes Bedrock's `openai.gpt-6-astra` but not variants such as `gpt-6-astra-mini`.
 fn default_effort_override(model: &str) -> Option<&'static str> {
-    model.starts_with("gpt-6-astra").then_some("medium")
+    (crate::model_family(model) == "gpt-6-astra").then_some("medium")
 }
 
 /// `codexRuntimeModeTurnDefaults`: approval policy, reviewer, sandbox.
@@ -675,6 +676,26 @@ fn skill_mention_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_effort_override_matches_the_astra_family_only() {
+        assert_eq!(default_effort_override("gpt-6-astra"), Some("medium"));
+        assert_eq!(
+            default_effort_override("openai.gpt-6-astra"),
+            Some("medium")
+        );
+        for other in [
+            "gpt-6-astra-mini",
+            "openai.gpt-6-astra-mini",
+            "gpt-6-luna",
+            "openai.gpt-6-luna",
+            "openai.other",
+            "other",
+            "",
+        ] {
+            assert_eq!(default_effort_override(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn an_instance_entry_shapes_the_launch() {

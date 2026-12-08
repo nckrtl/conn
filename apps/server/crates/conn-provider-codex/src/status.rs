@@ -27,6 +27,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::model_family;
 use conn_provider_support::instance::{InstanceEnvelope, trimmed};
 use conn_provider_support::lines::Line;
 use conn_provider_support::probe::{CommandError, spawn_and_collect};
@@ -339,15 +340,6 @@ fn exited(info: &ExitInfo) -> ProbeError {
 }
 
 // ---- Models ----
-
-/// `codexModelFamily`.
-fn model_family(slug: &str) -> &str {
-    if slug.starts_with("openai.gpt-") {
-        slug.get("openai.".len()..).unwrap_or(slug)
-    } else {
-        slug
-    }
-}
 
 /// `formatCodexModelName`.
 fn format_model_name(name: &str) -> String {

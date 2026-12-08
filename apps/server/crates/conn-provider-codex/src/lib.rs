@@ -29,6 +29,15 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
     mutex.lock().expect("conn-provider-codex lock poisoned")
 }
 
+/// `codexModelFamily`: an `openai.gpt-*` (Bedrock) slug without its `openai.` prefix.
+pub(crate) fn model_family(slug: &str) -> &str {
+    if slug.starts_with("openai.gpt-") {
+        slug.strip_prefix("openai.").unwrap_or(slug)
+    } else {
+        slug
+    }
+}
+
 #[cfg(test)]
 mod goal_tests;
 #[cfg(test)]

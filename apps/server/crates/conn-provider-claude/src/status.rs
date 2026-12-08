@@ -838,6 +838,61 @@ fn effort_label(id: &str) -> &str {
     }
 }
 
+/// `CLAUDE_CODE_FAMILY_ALIASES`: the model ids Claude Code routes by family.
+const FAMILY_ALIASES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+
+/// `stripClaudeContextWindowSuffix` without lowercasing: a trailing `[...]` goes.
+fn strip_context_window_suffix(id: &str) -> &str {
+    match (id.ends_with(']'), id.rfind('[')) {
+        (true, Some(at)) => id.get(..at).unwrap_or(id),
+        _ => id,
+    }
+    .trim()
+}
+
+/// `stripClaudeBackendDecoration`: a Bedrock or Vertex prefix (`us.anthropic.`), version
+/// (`-v1:0`) and `@` revision go, as T3's regular expressions remove them.
+fn strip_backend_decoration(id: &str) -> &str {
+    let mut id = id;
+    if let Some(rest) = id.strip_prefix("anthropic.") {
+        id = rest;
+    } else if let Some((region, rest)) = id.split_once('.')
+        && !region.is_empty()
+        && region.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        && let Some(rest) = rest.strip_prefix("anthropic.")
+    {
+        id = rest;
+    }
+    if let Some(at) = id.rfind("-v") {
+        let version = id.get(at + 2..).unwrap_or_default();
+        let (major, minor) = version.split_once(':').unwrap_or((version, "1"));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if digits(major) && digits(minor) {
+            id = id.get(..at).unwrap_or(id);
+        }
+    }
+    match id.rfind('@') {
+        Some(at) => id.get(..at).unwrap_or(id),
+        None => id,
+    }
+}
+
+/// `id.replace(/-\d{8}$/, "")`: a trailing release date goes.
+fn strip_date_suffix(id: &str) -> &str {
+    match id
+        .len()
+        .checked_sub(9)
+        .and_then(|at| Some((at, id.get(at..)?)))
+    {
+        Some((at, tail))
+            if tail.starts_with('-') && tail.bytes().skip(1).all(|b| b.is_ascii_digit()) =>
+        {
+            id.get(..at).unwrap_or(id)
+        }
+        _ => id,
+    }
+}
+
 /// `claudeReportedModels`: models the CLI reports that the catalog does not know.
 fn reported_models(
     catalog: &[CatalogModel],
@@ -852,7 +907,7 @@ fn reported_models(
         };
         id.trim().to_lowercase()
     };
-    let mut known: Vec<String> = catalog
+    let catalog_ids: Vec<String> = catalog
         .iter()
         .flat_map(|entry| {
             let mut ids = vec![entry.model["slug"].as_str().unwrap_or("").to_owned()];
@@ -868,27 +923,46 @@ fn reported_models(
         })
         .map(|id| strip(&id))
         .collect();
+    let mut known = catalog_ids.clone();
     known.extend(custom.slugs().map(strip));
+    let in_catalog = |id: &str| catalog_ids.iter().any(|c| c == id);
     let mut out = Vec::new();
     for info in reported {
         let slug = info["value"].as_str().unwrap_or("").trim();
         if slug.is_empty() || slug == "default" {
             continue;
         }
-        let ids: Vec<String> = [slug, info["resolvedModel"].as_str().unwrap_or("")]
-            .iter()
-            .map(|id| strip(id))
-            .filter(|id| !id.is_empty())
-            .collect();
+        let resolved = info["resolvedModel"].as_str().unwrap_or("");
+        let value_id = strip(slug);
+        let resolved_id = strip(resolved);
+        // Claude Code lists a model that `ANTHROPIC_DEFAULT_*_MODEL` names only as the family rows.
+        let routed = (FAMILY_ALIASES.contains(&value_id.as_str())
+            && !resolved_id.is_empty()
+            && !in_catalog(&resolved_id)
+            && !in_catalog(strip_backend_decoration(&resolved_id))
+            && !in_catalog(strip_date_suffix(&resolved_id)))
+        .then(|| strip_context_window_suffix(resolved));
+        let ids: Vec<String> = if routed.is_some() {
+            vec![resolved_id]
+        } else {
+            [value_id, resolved_id]
+                .into_iter()
+                .filter(|id| !id.is_empty())
+                .collect()
+        };
         if ids.iter().any(|id| known.contains(id)) {
             continue;
         }
         known.extend(ids);
-        let name = info["displayName"]
-            .as_str()
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or(slug);
+        let slug = routed.unwrap_or(slug);
+        let name = match routed {
+            Some(routed) => routed,
+            None => info["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(slug),
+        };
         let efforts: Vec<&str> = if info["supportsEffort"] == true {
             info["supportedEffortLevels"]
                 .as_array()
@@ -1325,6 +1399,77 @@ mod tests {
             "{message}"
         );
         assert!(catalog.iter().all(|m| supported(m, Some("9.0.0"))));
+    }
+
+    fn reported_slugs(reported: Value) -> Vec<String> {
+        let catalog = catalog_models(&Default::default(), 0);
+        let reported = reported.as_array().unwrap().clone();
+        reported_models(&catalog, &Default::default(), &reported)
+            .iter()
+            .map(|m| m["slug"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// T3's "lists a modelPicker model that the family aliases resolve to" (#51120).
+    #[test]
+    fn a_gateway_model_the_family_aliases_point_at_gets_its_own_row() {
+        // Claude Code folds the picker row into opus/sonnet/haiku when
+        // ANTHROPIC_DEFAULT_*_MODEL names it.
+        let slugs = reported_slugs(json!([
+            {"value": "default", "resolvedModel": "codex-2/gpt-6.1-sol[1m]", "displayName": "Default"},
+            {"value": "opus", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
+            {"value": "sonnet", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
+            {"value": "haiku", "resolvedModel": "codex-2/gpt-6.1-sol", "displayName": "codex-2/gpt-6.1-sol"},
+            {"value": "codex-2/gpt-6-astra", "resolvedModel": "codex-2/gpt-6-astra", "displayName": "codex-2/gpt-6-astra"},
+        ]));
+        assert_eq!(slugs, ["codex-2/gpt-6.1-sol", "codex-2/gpt-6-astra"]);
+        let catalog = catalog_models(&Default::default(), 0);
+        let rows = reported_models(
+            &catalog,
+            &Default::default(),
+            &[
+                json!({"value": "opus", "resolvedModel": "Gateway/Model[1m]", "displayName": "Opus"}),
+            ],
+        );
+        assert_eq!(rows[0]["slug"], "Gateway/Model");
+        assert_eq!(rows[0]["name"], "Gateway/Model");
+    }
+
+    #[test]
+    fn a_family_alias_on_a_catalog_model_adds_no_row() {
+        for resolved in [
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6[1m]",
+            "claude-sonnet-4-6-20251114",
+            "us.anthropic.claude-sonnet-4-6-v1:0",
+            "anthropic.claude-sonnet-4-6@20251114",
+        ] {
+            let slugs = reported_slugs(json!([
+                {"value": "sonnet", "resolvedModel": resolved, "displayName": "Sonnet"},
+            ]));
+            assert!(slugs.is_empty(), "{resolved}: {slugs:?}");
+        }
+    }
+
+    #[test]
+    fn backend_decorations_strip_as_t3_does() {
+        assert_eq!(
+            strip_backend_decoration("us.anthropic.claude-x-v2:0"),
+            "claude-x"
+        );
+        assert_eq!(
+            strip_backend_decoration("anthropic.claude-x-v1"),
+            "claude-x"
+        );
+        assert_eq!(strip_backend_decoration("claude-x@2025"), "claude-x");
+        assert_eq!(
+            strip_backend_decoration("u1.anthropic.claude-x"),
+            "u1.anthropic.claude-x"
+        );
+        assert_eq!(strip_backend_decoration("claude-x-v1:"), "claude-x-v1:");
+        assert_eq!(strip_date_suffix("claude-x-20251114"), "claude-x");
+        assert_eq!(strip_date_suffix("claude-x-2025111"), "claude-x-2025111");
+        assert_eq!(strip_date_suffix("20251114"), "20251114");
     }
 
     #[test]

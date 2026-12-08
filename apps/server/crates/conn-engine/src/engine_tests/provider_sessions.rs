@@ -339,6 +339,32 @@ async fn antigravity_recovers_in_fresh_native_session_when_start_turn_loses_nati
     assert!(prompts[1].contains("second turn"), "{prompts:?}");
 }
 
+/// T3's `forgetProviderThreadLoaded` (#37610): a failed start can leave its native thread
+/// gone, so the next start in the same live session asks the provider to resume it again.
+#[tokio::test]
+async fn a_failed_start_resumes_the_thread_again_at_the_next_start() {
+    let db = TempDb::new("failed-start-forgets-load");
+    let (engine, fake) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "m1", "first turn")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+    dispatch(&engine, message("t1", "m2", "second turn")).await;
+    run_to_end(&engine, "t1", "run:t1:2").await;
+    let loaded = crate::lock(&fake.resumes).len();
+
+    fake.fail_start_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    dispatch(&engine, message("t1", "m3", "third turn")).await;
+    let failed = run_to_end(&engine, "t1", "run:t1:3").await;
+    assert_eq!(failed["runs"][2]["status"], "failed");
+    assert_eq!(crate::lock(&fake.resumes).len(), loaded);
+
+    dispatch(&engine, message("t1", "m4", "fourth turn")).await;
+    let next = run_to_end(&engine, "t1", "run:t1:4").await;
+    assert_eq!(next["runs"][3]["status"], "completed");
+    assert_eq!(crate::lock(&fake.resumes).len(), loaded + 1);
+}
+
 #[tokio::test]
 async fn antigravity_keeps_recovering_after_replacement_open_fails() {
     let db = TempDb::new("antigravity-replacement-open-fails");

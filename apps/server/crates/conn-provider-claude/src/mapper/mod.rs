@@ -330,13 +330,32 @@ struct Turn {
     gated_before_echo: u32,
     /// Root frames that came before the echo (`heldRootFrames`).
     held_root: Vec<Inbound>,
+    /// A fresh CLI ended before `init`: it saved no session, so the prompt never reached
+    /// Claude (`promptDropped`).
+    prompt_dropped: bool,
+}
+
+/// `claudeReportedContextWindow`: the window Claude Code reported for `api_model_id`. Claude
+/// Code drops the `[1m]` suffix from a Claude model id before sending it, so
+/// `anthropic/claude-opus-5-5[1m]` reports usage under `anthropic/claude-opus-5-5`, while
+/// other ids keep the suffix.
+fn reported_window(reported: &HashMap<String, u64>, api_model_id: &str) -> Option<u64> {
+    if let Some(window) = reported.get(api_model_id) {
+        return Some(*window);
+    }
+    let at = api_model_id.len().checked_sub(4)?;
+    let suffix = api_model_id.get(at..)?;
+    if !suffix.eq_ignore_ascii_case("[1m]") {
+        return None;
+    }
+    reported.get(api_model_id.get(..at)?).copied()
 }
 
 impl Turn {
     fn context_tokens(&self, reported: &HashMap<String, u64>) -> Option<u64> {
         self.context
             .catalog_window
-            .or_else(|| reported.get(&self.context.api_model_id).copied())
+            .or_else(|| reported_window(reported, &self.context.api_model_id))
     }
 
     fn set_compact_threshold(&self, usage: &mut Value, max_tokens: Option<u64>) {
@@ -675,6 +694,7 @@ impl<E: Env> Mapper<E> {
             echo_confirmed: false,
             gated_before_echo: 0,
             held_root: Vec::new(),
+            prompt_dropped: false,
         };
         let mut out = Vec::new();
         emit(
@@ -724,6 +744,13 @@ impl<E: Env> Mapper<E> {
         self.track_scheduled_wakeup(&message);
         // Before routing: an idle Monitor reports its task before its call replays.
         self.roster.track_monitor_calls(&message);
+        if self.turn.is_none()
+            && matches!(&message, Inbound::Result(r) if r.conversation_not_found())
+        {
+            // Claude Code's `--resume` failure: the query exits right after it, never a wake.
+            out.push(Out::Skipped("result (conversation not found)".into()));
+            return out;
+        }
         if self.turn.is_none() && (is_wake_frame(&message) || self.restarts_running_task(&message))
         {
             self.hold_wake(message, &mut out);
@@ -1709,6 +1736,13 @@ impl<E: Env> Mapper<E> {
         })
     }
 
+    /// The running turn's prompt never reached a saved session (`claudeQueryLeftNoSession`).
+    pub(super) fn drop_prompt(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            turn.prompt_dropped = true;
+        }
+    }
+
     pub(super) fn retry_active(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| turn.retry.is_some())
     }
@@ -1839,6 +1873,9 @@ impl<E: Env> Mapper<E> {
             self.end_run_workflows(&turn.run_id, node_status, out);
         }
         let mut provider_turn = provider_turn(&turn, status_text, Some(&now), true);
+        if turn.prompt_dropped && !completed {
+            provider_turn["promptDropped"] = json!(true);
+        }
         // A steer's cut-off segment counts towards the turn.
         let usage = match (
             turn.steered_usage.take(),

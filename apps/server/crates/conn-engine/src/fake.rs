@@ -145,6 +145,9 @@ pub struct FakeProvider {
     /// Fails the next `start_turn` with `ProviderError::Failed { operation: "session/load", .. }`.
     #[cfg(test)]
     pub(crate) fail_start_session_load_once: Arc<AtomicBool>,
+    /// Fails the next `start_turn` with an ordinary start error.
+    #[cfg(test)]
+    pub(crate) fail_start_once: Arc<AtomicBool>,
     /// Fails the next `resume_thread` with `ProviderError::Failed { operation: "session/resume", .. }`.
     #[cfg(test)]
     pub(crate) fail_resume_session_load_once: Arc<AtomicBool>,
@@ -227,6 +230,8 @@ impl FakeProvider {
             workflow_stop_entered: Arc::default(),
             #[cfg(test)]
             fail_start_session_load_once: Arc::default(),
+            #[cfg(test)]
+            fail_start_once: Arc::default(),
             #[cfg(test)]
             fail_resume_session_load_once: Arc::default(),
             #[cfg(test)]
@@ -375,6 +380,8 @@ struct FakeSession {
     workflow_stop_entered: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     fail_start_session_load_once: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_start_once: Arc<AtomicBool>,
     #[cfg(test)]
     fail_resume_session_load_once: Arc<AtomicBool>,
     #[cfg(test)]
@@ -547,6 +554,8 @@ impl Provider for FakeProvider {
                     workflow_stop_entered: self.workflow_stop_entered.clone(),
                     #[cfg(test)]
                     fail_start_session_load_once: self.fail_start_session_load_once.clone(),
+                    #[cfg(test)]
+                    fail_start_once: self.fail_start_once.clone(),
                     #[cfg(test)]
                     fail_resume_session_load_once: self.fail_resume_session_load_once.clone(),
                     #[cfg(test)]
@@ -905,6 +914,13 @@ impl Session for FakeSession {
         }
         Box::pin(async move {
             let provider_thread = conn_contract::to_json(&input.provider_thread);
+            #[cfg(test)]
+            if self.fail_start_once.swap(false, Ordering::SeqCst) {
+                return Err(ProviderError::Failed {
+                    operation: "start_turn",
+                    detail: "Claude Code could not find this conversation to resume.".into(),
+                });
+            }
             #[cfg(test)]
             if self
                 .fail_start_session_load_once

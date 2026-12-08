@@ -568,6 +568,10 @@ pub struct ToolResultMeta {
     pub non_execution_kind: Option<String>,
 }
 
+/// `CLAUDE_CONVERSATION_NOT_FOUND`: Claude Code's answer to a `--resume` whose session store
+/// is gone, as a result error and on stderr.
+pub(crate) const CONVERSATION_NOT_FOUND: &str = "No conversation found with session ID:";
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ResultMsg {
     #[serde(default)]
@@ -606,6 +610,19 @@ pub struct ResultMsg {
     pub ledger_growth: Option<(u64, u64)>,
     #[serde(skip)]
     pub ledger_measured: bool,
+}
+
+impl ResultMsg {
+    /// `isClaudeConversationNotFoundResult`: Claude Code's `--resume` failure. The query exits
+    /// right after it, so it is never a wake.
+    pub(crate) fn conversation_not_found(&self) -> bool {
+        self.subtype != "success"
+            && self
+                .errors
+                .iter()
+                .flatten()
+                .any(|e| e.starts_with(CONVERSATION_NOT_FOUND))
+    }
 }
 
 // ---- Host → CLI ----

@@ -46,6 +46,9 @@ struct Fake {
 }
 
 const SYSTEMD_259: &str = "systemd 259 (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX\n";
+/// What systemd 259 prints with `SYSTEMD_COLORS=1`, even on a pipe (recorded on Ubuntu).
+const SYSTEMD_259_COLORED: &str =
+    "\u{1b}[0;1;39msystemd 259\u{1b}[0m (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX\n";
 
 impl Fake {
     fn new() -> Self {
@@ -668,6 +671,37 @@ fn reads_the_systemd_version() {
     assert_eq!(systemd_version("systemd v259 (x)"), None);
     assert_eq!(systemd_version("elogind 255 (x)"), None);
     assert_eq!(systemd_version("\nsystemd 259"), None);
+    // `SYSTEMD_COLORS=1`, `yes`, `true`, `16` or `256` color the name and number.
+    assert_eq!(systemd_version(SYSTEMD_259_COLORED), Some(259));
+    assert_eq!(
+        systemd_version("\u{1b}[1msystemd\u{1b}[22m \u{1b}[38;5;12m258\u{1b}[0m (258)"),
+        Some(258)
+    );
+    assert_eq!(systemd_version("\u{1b}[0;1;39melogind 255\u{1b}[0m"), None);
+    assert_eq!(systemd_version("\u{1b}[0;1;39m"), None);
+    assert_eq!(systemd_version("systemd \u{1b}["), None);
+}
+
+#[test]
+fn ansi_escapes_are_skipped() {
+    assert_eq!(without_ansi_escapes("\u{1b}[0;1;39ma\u{1b}[0m b"), "a b");
+    assert_eq!(without_ansi_escapes("\u{1b}7a\u{1b}"), "a");
+    assert_eq!(without_ansi_escapes("ü \u{1b}[?25lé"), "ü é");
+    assert_eq!(without_ansi_escapes("\u{1b}[12"), "");
+}
+
+/// The real host runs systemd's tools with colors off, whatever the server inherited.
+#[tokio::test(flavor = "current_thread")]
+async fn the_real_host_turns_systemd_colors_off() {
+    let out = RealHost
+        .run(
+            "/bin/sh".to_owned(),
+            vec!["-c".into(), "printf %s \"$SYSTEMD_COLORS\"".into()],
+            RUN_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), "0"));
 }
 
 /// Arguments that systemd 254 and later would expand: `${X}` anywhere, `$$`, a lone `$X`.
@@ -701,7 +735,7 @@ fn systemd_run_options(launch: &ScopeCommand) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn turns_off_argument_expansion_from_systemd_254() {
-    for version in [SYSTEMD_259, "systemd 254 (254.5-1)\n"] {
+    for version in [SYSTEMD_259, SYSTEMD_259_COLORED, "systemd 254 (254.5-1)\n"] {
         let mut fake = Fake::new();
         fake.version = version;
         let (fake, scope) = started(fake).await;

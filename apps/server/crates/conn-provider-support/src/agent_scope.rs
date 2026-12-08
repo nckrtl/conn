@@ -266,7 +266,11 @@ impl SystemHost for RealHost {
     ) -> BoxFuture<'_, Option<RunOutput>> {
         Box::pin(async move {
             let mut command = tokio::process::Command::new(program);
+            // An inherited `SYSTEMD_COLORS=1` colors systemd's output even on a pipe, and the
+            // parsers read plain text. Agents never start through here: their environment
+            // stays as T3 gives it.
             command
+                .env("SYSTEMD_COLORS", "0")
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -418,12 +422,37 @@ fn cgroup_file(control_group: &str, file: &str) -> PathBuf {
 }
 
 /// The version `systemd-run --version` prints on its first line: `systemd 259 (259.9-1)`.
+/// systemd wraps `systemd 259` in color codes when `SYSTEMD_COLORS` asks for them, even on a
+/// pipe; they are skipped.
 fn systemd_version(text: &str) -> Option<u32> {
-    let mut words = text.lines().next()?.split_whitespace();
+    let first = without_ansi_escapes(text.lines().next()?);
+    let mut words = first.split_whitespace();
     if words.next()? != "systemd" {
         return None;
     }
     words.next()?.parse().ok()
+}
+
+/// `text` without ANSI escape sequences: `ESC [ <parameters> <final byte>` (CSI, as colors
+/// use) and two-character `ESC <byte>` ones.
+fn without_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            // Parameter and intermediate bytes, then one final byte in `@`..=`~`.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `/proc/meminfo` says the host has swap. Unreadable keeps the throttle, as T3 does.

@@ -1522,6 +1522,7 @@ impl Inner {
                     tx.append(draft("turn-item.updated", item))?;
                 }
                 let mut stored_row = None;
+                let mut native_has_turns = false;
                 // `providerTurnOrdinal`: after every turn already on the provider thread, as a
                 // goal run Codex continued holds more turns than runs.
                 let turn_ordinal = match provider_thread_json["id"].as_str() {
@@ -1536,11 +1537,17 @@ impl Inner {
                 if let Some(id) = provider_thread_json["id"].as_str() {
                     let mut running = provider_thread_json.clone();
                     running["updatedAt"] = json!(now);
+                    let stored = tx.entity(&tid, "providerThreads", id)?;
+                    if let Some(stored) = &stored {
+                        native_has_turns = native_history::native_thread_has_turns(
+                            tx,
+                            &tid,
+                            stored,
+                            &provider_thread_json,
+                        )?;
+                    }
                     // The session's cached row predates goal updates the provider reported since.
-                    if let Some(goal) = tx
-                        .entity(&tid, "providerThreads", id)?
-                        .and_then(|stored| stored.get("goal").cloned())
-                    {
+                    if let Some(goal) = stored.and_then(|stored| stored.get("goal").cloned()) {
                         running["goal"] = goal;
                     }
                     tx.append(
@@ -1604,10 +1611,10 @@ impl Inner {
                     node["providerThreadId"] = pt_id;
                     tx.append(draft("node.updated", node))?;
                 }
-                Ok(Some((scope, stored_row, turn_ordinal)))
+                Ok(Some((scope, stored_row, turn_ordinal, native_has_turns)))
             })
             .await?;
-        let Some((scope, stored_row, turn_ordinal)) = started else {
+        let Some((scope, stored_row, turn_ordinal, native_has_turns)) = started else {
             live.take_active();
             return Err(StartError::Abandoned);
         };
@@ -1677,8 +1684,7 @@ impl Inner {
             .join("\n\n");
         let text = crate::handoff::with_inline_context(&intro, &user_text);
         let input = TurnInput {
-            // The provider decides from the turn ordinal, as before.
-            native_thread_has_turns: None,
+            native_thread_has_turns: Some(native_has_turns),
             restart_continuation_of_run_id: context.run["restartContinuationOfRunId"]
                 .as_str()
                 .map(Into::into),

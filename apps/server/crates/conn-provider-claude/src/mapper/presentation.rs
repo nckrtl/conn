@@ -194,11 +194,12 @@ fn search_label(input: &Value) -> Option<String> {
             .rfind(|p| !p.is_empty() && *p != ".")
             .map(str::to_string)
     });
+    // Same order as T3: query+target, glob+target, glob, query, target.
     match (query, glob, target) {
         (Some(q), _, Some(t)) => Some(format!("Searched {q} in {t}")),
         (None, Some(g), Some(t)) => Some(format!("Searched files {g} in {t}")),
-        (None, Some(g), None) => Some(format!("Searched files {g}")),
-        (Some(q), _, None) => Some(format!("Searched {q}")),
+        (_, Some(g), None) => Some(format!("Searched files {g}")),
+        (Some(q), None, None) => Some(format!("Searched {q}")),
         (None, None, Some(t)) => Some(format!("Searched in {t}")),
         (None, None, None) => None,
     }
@@ -386,6 +387,28 @@ mod tests {
         assert_eq!(
             title("Glob", &json!({"pattern": "*.rs"}), &none).as_deref(),
             Some("Searched *.rs")
+        );
+        // `formatSearchToolLabel`: without a target, a glob wins over a query.
+        assert_eq!(
+            title("Grep", &json!({"pattern": "todo", "glob": "*.rs"}), &none).as_deref(),
+            Some("Searched files *.rs")
+        );
+        assert_eq!(
+            title(
+                "Grep",
+                &json!({"pattern": "todo", "glob": "*.rs", "path": "/x/src"}),
+                &none
+            )
+            .as_deref(),
+            Some("Searched todo in src")
+        );
+        assert_eq!(
+            title("Glob", &json!({"glob": "*.rs", "path": "/x/src"}), &none).as_deref(),
+            Some("Searched files *.rs in src")
+        );
+        assert_eq!(
+            title("Grep", &json!({"path": "/x/src"}), &none).as_deref(),
+            Some("Searched in src")
         );
         assert_eq!(
             title("Skill", &json!({"skill": "review"}), &none).as_deref(),

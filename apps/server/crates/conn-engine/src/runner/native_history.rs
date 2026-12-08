@@ -35,6 +35,57 @@ pub(super) fn abandoned_native_session(
     Ok(true)
 }
 
+/// `nativeThreadHasTurns` (T3 `ProviderTurnStartService`): the native thread holds a turn
+/// the provider accepted. A provider turn marked `promptDropped` (Claude's CLI exited before
+/// `init`) never reached the native thread, so it does not count. `stored` is the provider
+/// thread row before this turn; `loaded` is the row the session loaded for it.
+pub(super) fn native_thread_has_turns(
+    tx: &Tx<'_>,
+    thread: &str,
+    stored: &Value,
+    loaded: &Value,
+) -> StoreResult<bool> {
+    has_turns_on(tx.sql(), thread, stored, loaded)
+}
+
+fn has_turns_on(
+    db: &Connection,
+    thread: &str,
+    stored: &Value,
+    loaded: &Value,
+) -> StoreResult<bool> {
+    let Some(provider) = stored["id"].as_str() else {
+        return Ok(false);
+    };
+    let loaded_native = loaded["nativeThreadRef"]["nativeId"].as_str();
+    let same_native = stored["nativeThreadRef"]["nativeId"].as_str() == loaded_native;
+    let mut accepted = db
+        .prepare(
+            "SELECT json_extract(a.body,'$.nativeThreadId') FROM entities a
+             WHERE a.thread_id = ?1 AND a.kind = 'attempts'
+               AND json_extract(a.body,'$.providerThreadId') = ?2
+               AND EXISTS (SELECT 1 FROM entities t WHERE t.thread_id = a.thread_id
+                           AND t.kind = 'providerTurns'
+                           AND json_extract(t.body,'$.runAttemptId') = a.id
+                           AND json_extract(t.body,'$.promptDropped') IS NOT 1)",
+        )
+        .map_err(|e| e.to_string())?;
+    let natives = accepted
+        .query_map(params![thread, provider], |r| r.get::<_, Option<String>>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    // `nativeInputRunIds`: an accepted attempt on the loaded native thread.
+    let on_loaded = natives
+        .iter()
+        .any(|n| n.is_some() && n.as_deref() == loaded_native);
+    // `legacyInputRunIds`: attempts without a native id count only when the native thread did
+    // not change and no accepted attempt names one.
+    let legacy =
+        natives.iter().any(Option::is_none) && same_native && natives.iter().all(Option::is_none);
+    Ok(on_loaded || legacy)
+}
+
 pub(super) fn rejected(
     tx: &Tx<'_>,
     thread: &str,
@@ -152,6 +203,58 @@ fn rejected_message(message: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_thread_has_turns_counts_accepted_turns_as_t3() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE entities(thread_id TEXT, kind TEXT, id TEXT, body TEXT, PRIMARY KEY(thread_id,kind,id));").unwrap();
+        let put = |kind: &str, id: &str, v: Value| {
+            db.execute(
+                "INSERT OR REPLACE INTO entities VALUES ('t',?1,?2,?3)",
+                params![kind, id, v.to_string()],
+            )
+            .unwrap();
+        };
+        let row = |native: &str| json!({"id":"pt","nativeThreadRef":{"nativeId":native}});
+        let has = |stored: &str, loaded: &str| {
+            has_turns_on(&db, "t", &row(stored), &row(loaded)).unwrap()
+        };
+        assert!(!has("n", "n"), "no attempts yet");
+        put("attempts", "a1", json!({"providerThreadId":"pt"}));
+        put(
+            "providerTurns",
+            "p1",
+            json!({"runAttemptId":"a1","promptDropped":true}),
+        );
+        assert!(
+            !has("n", "n"),
+            "a dropped prompt never reached the native thread"
+        );
+        put("providerTurns", "p1", json!({"runAttemptId":"a1"}));
+        assert!(
+            has("n", "n"),
+            "a legacy accepted attempt on the same native thread"
+        );
+        assert!(!has("n", "fresh"), "the native thread changed");
+        put(
+            "attempts",
+            "a2",
+            json!({"providerThreadId":"pt","nativeThreadId":"fresh"}),
+        );
+        put("providerTurns", "p2", json!({"runAttemptId":"a2"}));
+        assert!(has("fresh", "fresh"));
+        assert!(
+            !has("n", "n"),
+            "legacy attempts stop counting once an accepted attempt names its native thread"
+        );
+        put(
+            "attempts",
+            "a3",
+            json!({"providerThreadId":"other","nativeThreadId":"n"}),
+        );
+        put("providerTurns", "p3", json!({"runAttemptId":"a3"}));
+        assert!(!has("n", "n"), "another provider thread's attempt");
+    }
 
     #[test]
     fn only_recover_when_the_latest_delivered_root_failed_on_the_current_native_thread() {

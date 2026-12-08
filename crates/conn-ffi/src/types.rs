@@ -243,6 +243,9 @@ pub struct FfiActiveAgent {
     /// The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
     /// failure of its own that beats both.
     pub status: FfiRowStatus,
+    /// Its own subagents that work now, here or on another machine; the list folds them into
+    /// one deeper "N subagents" row.
+    pub active_subagents: u32,
 }
 
 /// Point-in-time shell snapshot emitted to [`crate::CoreListener::on_shell`].
@@ -935,7 +938,8 @@ fn map_thread_summary(
         agents: agents
             .children(&thread.id)
             .iter()
-            .map(|(child, status)| FfiActiveAgent {
+            .map(|(child, status, active)| FfiActiveAgent {
+                active_subagents: *active,
                 id: child.id.clone(),
                 title: child.title.clone(),
                 provider: thread_provider(child),
@@ -1063,7 +1067,7 @@ pub(crate) fn agent_parents<'p>(
 /// the threads the core holds in memory: a native subagent runs inside its parent's turn, so its
 /// state lives on the parent's record, and a child's record shows work on another machine.
 pub(crate) struct ActiveAgents<'a> {
-    agents: std::collections::HashMap<&'a str, Vec<(&'a ThreadShell, FfiRowStatus)>>,
+    agents: std::collections::HashMap<&'a str, Vec<(&'a ThreadShell, FfiRowStatus, u32)>>,
 }
 
 impl<'a> ActiveAgents<'a> {
@@ -1089,11 +1093,13 @@ impl<'a> ActiveAgents<'a> {
                 Some((parent, child, state, working))
             })
             .collect();
-        let working_for: std::collections::HashSet<&str> = children
-            .iter()
-            .filter(|(_, _, _, working)| *working)
-            .map(|(parent, _, _, _)| *parent)
-            .collect();
+        let mut working_for: std::collections::HashMap<&str, u32> =
+            std::collections::HashMap::new();
+        for (parent, _, _, working) in &children {
+            if *working {
+                *working_for.entry(*parent).or_default() += 1;
+            }
+        }
         let mut agents: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
         for (parent, child, state, working) in children {
             let can_wait = match state {
@@ -1101,21 +1107,26 @@ impl<'a> ActiveAgents<'a> {
                 ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
                 _ => true,
             };
-            // A child waits on work of its own: a working child here, or one on another machine
-            // that its record shows running.
-            let has_working_child = || {
-                working_for.contains(child.id.as_str())
-                    || projection(&child.id).is_some_and(|thread| {
-                        thread.current_subagents().any(|record| {
-                            ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
-                                && record
-                                    .remote_child
-                                    .as_ref()
-                                    .is_some_and(|(_, remote)| shell.find_thread(remote).is_none())
-                        })
+            // A child waits on work of its own: working children here, and ones on another
+            // machine that its record shows running.
+            let remote = projection(&child.id).map_or(0, |thread| {
+                thread
+                    .current_subagents()
+                    .filter(|record| {
+                        ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
+                            && record
+                                .remote_child
+                                .as_ref()
+                                .is_some_and(|(_, remote)| shell.find_thread(remote).is_none())
                     })
-            };
-            let mut status = if can_wait && has_working_child() {
+                    .count()
+            });
+            let active = working_for
+                .get(child.id.as_str())
+                .copied()
+                .unwrap_or_default()
+                + u32::try_from(remote).unwrap_or(u32::MAX);
+            let mut status = if can_wait && active > 0 {
                 FfiRowStatus::Waiting
             } else if working {
                 FfiRowStatus::Working
@@ -1128,12 +1139,15 @@ impl<'a> ActiveAgents<'a> {
             {
                 status = own;
             }
-            agents.entry(parent).or_default().push((child, status));
+            agents
+                .entry(parent)
+                .or_default()
+                .push((child, status, active));
         }
         Self { agents }
     }
 
-    fn children(&self, id: &str) -> &[(&'a ThreadShell, FfiRowStatus)] {
+    fn children(&self, id: &str) -> &[(&'a ThreadShell, FfiRowStatus, u32)] {
         self.agents.get(id).map_or(&[], Vec::as_slice)
     }
 
@@ -1147,7 +1161,7 @@ impl<'a> ActiveAgents<'a> {
         if self
             .children(&thread.id)
             .iter()
-            .any(|(_, s)| *s == FfiRowStatus::Working)
+            .any(|(_, s, _)| *s == FfiRowStatus::Working)
         {
             Some(FfiRowStatus::Waiting)
         } else {

@@ -5990,6 +5990,11 @@ public struct FfiActiveAgent: Equatable, Hashable {
      * failure of its own that beats both.
      */
     public var status: FfiRowStatus
+    /**
+     * Its own subagents that work now, here or on another machine; the list folds them into
+     * one deeper "N subagents" row.
+     */
+    public var activeSubagents: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -6000,11 +6005,16 @@ public struct FfiActiveAgent: Equatable, Hashable {
         /**
          * The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
          * failure of its own that beats both.
-         */status: FfiRowStatus) {
+         */status: FfiRowStatus, 
+        /**
+         * Its own subagents that work now, here or on another machine; the list folds them into
+         * one deeper "N subagents" row.
+         */activeSubagents: UInt32) {
         self.id = id
         self.title = title
         self.provider = provider
         self.status = status
+        self.activeSubagents = activeSubagents
     }
 
     
@@ -6026,7 +6036,8 @@ public struct FfiConverterTypeFfiActiveAgent: FfiConverterRustBuffer {
                 id: FfiConverterString.read(from: &buf), 
                 title: FfiConverterString.read(from: &buf), 
                 provider: FfiConverterOptionString.read(from: &buf), 
-                status: FfiConverterTypeFfiRowStatus.read(from: &buf)
+                status: FfiConverterTypeFfiRowStatus.read(from: &buf), 
+                activeSubagents: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -6035,6 +6046,7 @@ public struct FfiConverterTypeFfiActiveAgent: FfiConverterRustBuffer {
         FfiConverterString.write(value.title, into: &buf)
         FfiConverterOptionString.write(value.provider, into: &buf)
         FfiConverterTypeFfiRowStatus.write(value.status, into: &buf)
+        FfiConverterUInt32.write(value.activeSubagents, into: &buf)
     }
 }
 

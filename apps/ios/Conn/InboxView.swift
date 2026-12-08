@@ -153,6 +153,21 @@ struct InboxView: View {
             .listRowSeparator(.hidden)
             .listRowBackground(theme.background)
             .accessibilityIdentifier("inbox.subagent.\(agent.id)")
+            if agent.activeSubagents > 0 {
+                Button {
+                    onSelectThread(agent.id, row.owner.scope)
+                } label: {
+                    NestedAgentsRowView(
+                        count: agent.activeSubagents,
+                        badge: lost ? .disconnected : .row(.working),
+                        trunkContinues: index < row.thread.agents.count - 1)
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(theme.background)
+                .accessibilityIdentifier("inbox.subagent.\(agent.id).agents")
+            }
         }
     }
 
@@ -437,41 +452,89 @@ private struct ThreadListV2RowView: View {
         .background(alignment: .topLeading) {
             if hasAgents {
                 // From 5pt below the icon (its bottom is 2 + 32) to the row's bottom edge.
-                BranchPath(piece: .stub(from: 39))
+                BranchPath(pieces: [.stub(x: BranchShape.threadTrunk, from: 39)])
             }
         }
         .contentShape(Rectangle())
     }
 }
 
-/// One row's piece of the subagent tree, drawn from the row's own size so adjacent pieces always
-/// meet, whatever height the list gives the row: a trunk under the thread icon's centre (21.5pt
-/// from the screen edge) and, for a subagent, an 8pt rounded elbow at the row's middle toward its
-/// icon. The trunk runs 1pt past the row's edges so rounding never leaves a gap.
+/// A subagent's own working subagents, folded into one deeper row (lab `.m-subagent-nested`): the
+/// agent glyph and "N subagents", its elbow from the subagent's icon. The thread's trunk passes on
+/// to a later sibling.
+private struct NestedAgentsRowView: View {
+    let count: UInt32
+    let badge: RowBadge
+    /// The subagent above has siblings after it: the thread's trunk runs on through this row.
+    let trunkContinues: Bool
+
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image("badge-agent")
+                .resizable()
+                .renderingMode(.template)
+                .foregroundStyle(theme.mutedForeground)
+                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
+                .rowStatusBadge(badge)
+            Text("\(count) \(count == 1 ? "subagent" : "subagents")")
+                .font(.system(size: 16))
+                .foregroundStyle(theme.mutedForeground)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: 44)
+        .padding(EdgeInsets(top: 0, leading: 68, bottom: 0, trailing: 8))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1)
+        .background {
+            BranchPath(pieces: [.elbow(x: BranchShape.agentTrunk, last: true)]
+                + (trunkContinues ? [.through(x: BranchShape.threadTrunk)] : []))
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+/// One row's pieces of the subagent tree, drawn from the row's own size so adjacent pieces always
+/// meet, whatever height the list gives the row. Trunks sit under an icon's centre: the thread's
+/// at 21.5pt from the screen edge, a subagent's at 53.5pt. An elbow is an 8pt rounded turn at the
+/// row's middle, 12pt long, toward the row's icon. Trunks run 1pt past the row's edges so rounding
+/// never leaves a gap.
 private struct BranchShape: Shape {
     enum Piece {
-        /// The thread row: from just below its icon to the bottom edge.
-        case stub(from: CGFloat)
-        /// A subagent row: the elbow, and the trunk on to the next row unless it is the last.
-        case elbow(last: Bool)
+        /// From just below the row's icon (`from`) to the bottom edge.
+        case stub(x: CGFloat, from: CGFloat)
+        /// The elbow into this row; the trunk carries on to the next row unless `last`.
+        case elbow(x: CGFloat, last: Bool)
+        /// A trunk passing the row on its way to a later sibling.
+        case through(x: CGFloat)
     }
-    let piece: Piece
+    static let threadTrunk: CGFloat = 21.5
+    static let agentTrunk: CGFloat = 53.5
+    let pieces: [Piece]
 
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        let x: CGFloat = 21.5, radius: CGFloat = 8
-        switch piece {
-        case let .stub(from):
-            path.move(to: CGPoint(x: x, y: from))
-            path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
-        case let .elbow(last):
-            let mid = rect.midY
-            path.move(to: CGPoint(x: x, y: rect.minY - 1))
-            path.addLine(to: CGPoint(x: x, y: mid - radius))
-            path.addQuadCurve(to: CGPoint(x: x + radius, y: mid), control: CGPoint(x: x, y: mid))
-            path.addLine(to: CGPoint(x: x + 12, y: mid))
-            if !last {
-                path.move(to: CGPoint(x: x, y: mid - radius))
+        let radius: CGFloat = 8
+        for piece in pieces {
+            switch piece {
+            case let .stub(x, from):
+                path.move(to: CGPoint(x: x, y: from))
+                path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
+            case let .elbow(x, last):
+                let mid = rect.midY
+                path.move(to: CGPoint(x: x, y: rect.minY - 1))
+                path.addLine(to: CGPoint(x: x, y: mid - radius))
+                path.addQuadCurve(to: CGPoint(x: x + radius, y: mid), control: CGPoint(x: x, y: mid))
+                path.addLine(to: CGPoint(x: x + 12, y: mid))
+                if !last {
+                    path.move(to: CGPoint(x: x, y: mid - radius))
+                    path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
+                }
+            case let .through(x):
+                path.move(to: CGPoint(x: x, y: rect.minY - 1))
                 path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
             }
         }
@@ -480,11 +543,11 @@ private struct BranchShape: Shape {
 }
 
 private struct BranchPath: View {
-    let piece: BranchShape.Piece
+    let pieces: [BranchShape.Piece]
     @Environment(\.connTheme) private var theme
 
     var body: some View {
-        BranchShape(piece: piece)
+        BranchShape(pieces: pieces)
             .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
             .allowsHitTesting(false)
     }
@@ -517,7 +580,11 @@ private struct SubagentRowView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 1)
         // The elbow meets the icon's middle: the row's middle.
-        .background { BranchPath(piece: .elbow(last: last)) }
+        .background {
+            BranchPath(pieces: [.elbow(x: BranchShape.threadTrunk, last: last)]
+                // Its own subagents' branch starts 5pt below its 18pt glyph (1 + 12 + 1 + 18).
+                + (agent.activeSubagents > 0 ? [.stub(x: BranchShape.agentTrunk, from: 37)] : []))
+        }
         .contentShape(Rectangle())
     }
 }

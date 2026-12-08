@@ -39,7 +39,11 @@ struct Fake {
     no_manager: bool,
     no_bin_sh: bool,
     no_systemd: bool,
+    /// What `systemd-run --version` prints.
+    version: &'static str,
 }
+
+const SYSTEMD_259: &str = "systemd 259 (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX\n";
 
 impl Fake {
     fn new() -> Self {
@@ -53,6 +57,7 @@ impl Fake {
             no_manager: false,
             no_bin_sh: false,
             no_systemd: false,
+            version: SYSTEMD_259,
         }
     }
 
@@ -124,6 +129,9 @@ impl SystemHost for Fake {
         Box::pin(async move {
             let mut state = self.state();
             state.calls.push(args.clone());
+            if args == ["--version"] {
+                return output(self.version, 0);
+            }
             if args.first().map(String::as_str) == Some("--user")
                 && args.get(1).map(String::as_str) == Some("--scope")
             {
@@ -538,6 +546,7 @@ async fn scopes_an_agent_with_t3s_options() {
             "--property=TimeoutStopSec=10s",
             "--property=Delegate=yes",
             "--property=OOMPolicy=stop",
+            "--expand-environment=no",
             "--",
             "/fake/bin/agent",
             "--x"
@@ -639,6 +648,199 @@ async fn on_old_systemd_scopes_carry_no_oom_policy() {
             .iter()
             .any(|a| a.starts_with("--property=OOMPolicy"))
     );
+}
+
+#[test]
+fn reads_the_systemd_version() {
+    assert_eq!(systemd_version(SYSTEMD_259), Some(259));
+    assert_eq!(systemd_version("systemd 254 (254.5-1.fc39)\n"), Some(254));
+    assert_eq!(
+        systemd_version("systemd 249 (249.11-0ubuntu3.12)"),
+        Some(249)
+    );
+    assert_eq!(systemd_version("systemd 253"), Some(253));
+    assert_eq!(systemd_version(""), None);
+    assert_eq!(systemd_version("systemd v259 (x)"), None);
+    assert_eq!(systemd_version("elogind 255 (x)"), None);
+    assert_eq!(systemd_version("\nsystemd 259"), None);
+}
+
+/// Arguments that systemd 254 and later would expand: `${X}` anywhere, `$$`, a lone `$X`.
+const EXPANDABLE: [&str; 5] = [
+    "a${X}b",
+    "p$$q",
+    "$X",
+    "${HOME}",
+    "--settings={\"env\":\"$Y\"}",
+];
+
+fn after_double_dash(launch: &ScopeCommand) -> Vec<String> {
+    launch
+        .args
+        .iter()
+        .skip_while(|a| *a != "--")
+        .skip(1)
+        .cloned()
+        .collect()
+}
+
+fn systemd_run_options(launch: &ScopeCommand) -> Vec<String> {
+    launch
+        .args
+        .iter()
+        .skip_while(|a| *a != "--user")
+        .take_while(|a| *a != "--")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn turns_off_argument_expansion_from_systemd_254() {
+    for version in [SYSTEMD_259, "systemd 254 (254.5-1)\n"] {
+        let mut fake = Fake::new();
+        fake.version = version;
+        let (fake, scope) = started(fake).await;
+        assert!(fake.state().calls.contains(&vec!["--version".to_owned()]));
+        let args: Vec<String> = EXPANDABLE.map(str::to_owned).to_vec();
+        for target in [
+            ScopeTarget::thread("claude", "a"),
+            ScopeTarget::shared("codex"),
+        ] {
+            let launch = scope.wrap("agent", &args, target, None).await;
+            let options = systemd_run_options(&launch);
+            assert_eq!(
+                options.last().map(String::as_str),
+                Some("--expand-environment=no")
+            );
+            assert_eq!(
+                options
+                    .iter()
+                    .filter(|o| *o == "--expand-environment=no")
+                    .count(),
+                1
+            );
+            let mut agent = vec!["/fake/bin/agent".to_owned()];
+            agent.extend(args.iter().cloned());
+            assert_eq!(after_double_dash(&launch), agent, "arguments pass as given");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn before_systemd_254_or_with_an_unknown_version_leaves_the_option_out() {
+    for version in [
+        "systemd 253 (253.5-1)\n",
+        "systemd 249 (249.11)\n",
+        "",
+        "garbage",
+    ] {
+        let mut fake = Fake::new();
+        fake.version = version;
+        let (_, scope) = started(fake).await;
+        let launch = agent(&scope, "a").await;
+        assert!(launch.unit.is_some(), "still scoped on {version:?}");
+        assert!(
+            !launch
+                .args
+                .iter()
+                .any(|a| a.starts_with("--expand-environment")),
+            "{version:?}"
+        );
+        assert_eq!(
+            systemd_run_options(&launch).last().map(String::as_str),
+            Some("--property=OOMPolicy=stop")
+        );
+    }
+}
+
+/// The launch shell passes the arguments on untouched: a stand-in `systemd-run` that checks
+/// for the option and then execs the agent, the way systemd does with expansion off, prints
+/// them back byte for byte.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn expandable_arguments_reach_the_agent_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("conn-no-expand-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let systemd_run = dir.join("systemd-run");
+    std::fs::write(
+        &systemd_run,
+        "#!/bin/sh\nno=\nwhile [ \"$1\" != -- ]; do\n  [ \"$1\" = --expand-environment=no ] && no=1\n  shift\ndone\nshift\n[ -n \"$no\" ] || exit 9\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemd_run, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_, scope) = started(Fake::new()).await;
+    let mut args = vec![
+        "-c".to_owned(),
+        "printf '[%s]\\n' \"$@\"".to_owned(),
+        "agent".to_owned(),
+    ];
+    args.extend(EXPANDABLE.map(str::to_owned));
+    let mut launch = scope
+        .wrap("/bin/sh", &args, ScopeTarget::thread("claude", "a"), None)
+        .await;
+    // The fake's `systemd-run` path, swapped for the stand-in.
+    let at = launch
+        .args
+        .iter()
+        .position(|a| a == "/fake/bin/systemd-run")
+        .unwrap();
+    launch.args[at] = systemd_run.to_string_lossy().into_owned();
+    let out = std::process::Command::new(&launch.command)
+        .args(&launch.args)
+        .env("X", "x")
+        .env("Y", "y")
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected: String = EXPANDABLE.iter().map(|a| format!("[{a}]\n")).collect();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+/// The same on the host's real systemd user manager. Needs `XDG_RUNTIME_DIR` and systemd 254
+/// or later: `CONN_UNSEALED=1 cargo test -p conn-provider-support -- --ignored
+/// expandable_arguments_reach_a_real_scoped_agent_unchanged`.
+#[cfg(target_os = "linux")]
+#[ignore = "needs a systemd user manager"]
+#[tokio::test(flavor = "current_thread")]
+async fn expandable_arguments_reach_a_real_scoped_agent_unchanged() {
+    let state = std::env::temp_dir().join(format!("conn-no-expand-live-{}", std::process::id()));
+    let scope = AgentScope::start_on(
+        Arc::new(RealHost),
+        &state.to_string_lossy(),
+        std::env::var("XDG_RUNTIME_DIR").ok(),
+        std::env::var_os("PATH"),
+    )
+    .await;
+    let mut args = vec!["[%s]\\n".to_owned()];
+    args.extend(EXPANDABLE.map(str::to_owned));
+    let launch = scope
+        .wrap("printf", &args, ScopeTarget::shared("live"), None)
+        .await;
+    assert!(launch.unit.is_some(), "no systemd user manager: {launch:?}");
+    assert!(launch.args.contains(&"--expand-environment=no".to_owned()));
+    let out = std::process::Command::new(&launch.command)
+        .args(&launch.args)
+        .env("X", "x")
+        .env("Y", "y")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected: String = EXPANDABLE.iter().map(|a| format!("[{a}]\n")).collect();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
 }
 
 #[tokio::test(flavor = "current_thread")]

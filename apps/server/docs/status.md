@@ -45,9 +45,11 @@ its pid and its unit's result stayed `success`, and the thread's next turn compl
 a user manager the same run stops the unit (`result: oom-kill`): the scopes need one.
 **Orbit must enable lingering for the server's user and set `XDG_RUNTIME_DIR` on
 `t3.service`**; until then the server logs "Agent scopes are off" and only raises the OOM
-score. Known, as in T3: `systemd-run` 254 and later expands `$VAR` and `$$` in a scoped
-agent's argv (`--expand-environment` defaults on), so an argument with a set variable's name
-reaches the agent changed; T3 builds the same command. Not ported: T3's terminal and preview-browser scopes, its `ProviderProcesses`
+score. Better than T3: `systemd-run` 254 and later expands `$NAME`, `${NAME}` and `$$` in a
+scoped agent's argv by default, so T3 changes a user's Claude system prompt, launch args or
+`--settings` values that hold them. Conn reads `systemd-run --version` once at start and
+passes `--expand-environment=no` from 254 on (older systemd does not expand); proven on
+systemd 259 with a live scoped agent. Not ported: T3's terminal and preview-browser scopes, its `ProviderProcesses`
 ownership records (the state folder's lock rules out a second live owner) and the
 `controlGroups` memory telemetry.
 

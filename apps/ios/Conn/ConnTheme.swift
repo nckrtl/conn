@@ -34,6 +34,8 @@ struct ConnTheme: Sendable, Equatable {
     var warning: Color { Color(ffi: tokens.warning) }
     var success: Color { Color(ffi: tokens.success) }
     var info: Color { Color(ffi: tokens.info) }
+    /// Pink-400: a thread's goal (desktop's status badge).
+    var goal: Color { Color(ffi: tokens.goal) }
     var codeBackground: Color { Color(ffi: tokens.codeBackground) }
     var codeForeground: Color { Color(ffi: tokens.codeForeground) }
     var messageSurface: Color { Color(ffi: tokens.messageSurface) }

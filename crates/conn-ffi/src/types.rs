@@ -193,6 +193,56 @@ pub struct FfiThreadSummary {
     /// The thread's model and effort labels (`Opus 5.5`, `high`), for agent message cards.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The badge on the row's icon: what the thread itself or a child asks of the user, its
+    /// goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+    /// A lost connection is no property of the thread; the client puts it first.
+    pub row_status: Option<FfiRowStatus>,
+    /// Direct subagents that work or wait on a subagent of their own, in shell order, listed
+    /// under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
+    pub agents: Vec<FfiActiveAgent>,
+}
+
+/// A thread row's status badge, highest priority first (Nick, 2026-12-06): Approval, Question,
+/// the goal's state, then Failed, Waiting, Working and an unseen Done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiRowStatus {
+    Approval,
+    Question,
+    /// A run works toward the goal: pink, turning.
+    GoalChecking,
+    /// The goal is set and no run works on it: pink, still.
+    GoalActive,
+    GoalPaused,
+    /// The provider stopped on its usage or token budget.
+    GoalLimited,
+    /// Met and not seen since; it goes once the thread is opened.
+    GoalMet,
+    GoalBlocked,
+    GoalRunFailed,
+    Failed,
+    Waiting,
+    Working,
+    /// Completed after the last visit.
+    Done,
+}
+
+impl FfiRowStatus {
+    /// Whether the row keeps this status while a subagent works; otherwise it reads Waiting.
+    fn beats_working_agents(self) -> bool {
+        !matches!(self, Self::Waiting | Self::Working | Self::Done)
+    }
+}
+
+/// A subagent listed under its parent's row.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActiveAgent {
+    pub id: String,
+    pub title: String,
+    /// The provider driver, as [`FfiThreadSummary::provider`].
+    pub provider: Option<String>,
+    /// The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
+    /// failure of its own that beats both.
+    pub status: FfiRowStatus,
 }
 
 /// Point-in-time shell snapshot emitted to [`crate::CoreListener::on_shell`].
@@ -769,15 +819,16 @@ pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
         })
         .collect();
 
+    let agents = ActiveAgents::new(shell);
     let active = shell
         .top_level_active_threads()
         .filter(|t| t.archived_at.as_deref().is_none_or(str::is_empty))
-        .map(|thread| map_thread_summary(shell, thread, false));
+        .map(|thread| map_thread_summary(shell, &agents, thread, false));
     let settled = shell
         .top_level_settled_threads()
         .into_iter()
         .filter(|t| t.archived_at.as_deref().is_none_or(str::is_empty))
-        .map(|thread| map_thread_summary(shell, thread, true));
+        .map(|thread| map_thread_summary(shell, &agents, thread, true));
     let mut threads: Vec<_> = active.chain(settled).collect();
     let listed: std::collections::HashSet<_> = threads.iter().map(|t| t.id.as_str()).collect();
     let hidden_thread_ids = shell
@@ -798,7 +849,7 @@ pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
                     && t.archived_at.as_deref().is_none_or(str::is_empty)
                     && !shell.is_listed(t)
             })
-            .map(|t| map_thread_summary(shell, t, ShellState::is_settled(t))),
+            .map(|t| map_thread_summary(shell, &agents, t, ShellState::is_settled(t))),
     );
 
     FfiShellSnapshot {
@@ -832,7 +883,12 @@ fn has_unseen_completion(thread: &ThreadShell) -> bool {
     parse_iso8601_epoch_ms(visited).is_none_or(|v| completed > v)
 }
 
-fn map_thread_summary(shell: &ShellState, thread: &ThreadShell, settled: bool) -> FfiThreadSummary {
+fn map_thread_summary(
+    shell: &ShellState,
+    agents: &ActiveAgents<'_>,
+    thread: &ThreadShell,
+    settled: bool,
+) -> FfiThreadSummary {
     let updated_at = if !thread.updated_at.is_empty() {
         Some(thread.updated_at.clone())
     } else if !thread.created_at.is_empty() {
@@ -872,6 +928,155 @@ fn map_thread_summary(shell: &ShellState, thread: &ThreadShell, settled: bool) -
         provider: thread_provider(thread),
         model: model_label.as_ref().map(|l| l.model.clone()),
         effort: model_label.and_then(|l| l.effort),
+        row_status: agents.thread_status(shell, thread),
+        agents: agents
+            .children(&thread.id)
+            .iter()
+            .map(|(child, status)| FfiActiveAgent {
+                id: child.id.clone(),
+                title: child.title.clone(),
+                provider: thread_provider(child),
+                status: *status,
+            })
+            .collect(),
+    }
+}
+
+/// Port of desktop's `resolve_listed_row_status` (`sidebar/row_status.rs`): the thread's own
+/// request or a child's, its goal, a failure, a wait, its work or an unseen completion.
+fn listed_row_status(shell: &ShellState, thread: &ThreadShell) -> Option<FfiRowStatus> {
+    use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    use conn_state::PendingSubagentRequest as Child;
+    let child = shell.subagent_request(&thread.id);
+    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
+    if child == Some(Child::Approval)
+        || own.is_some_and(|kind| !matches!(kind, Kind::UserInput | Kind::AuthRefresh))
+    {
+        return Some(FfiRowStatus::Approval);
+    }
+    if child == Some(Child::UserInput) || own == Some(Kind::UserInput) {
+        return Some(FfiRowStatus::Question);
+    }
+    if let Some(goal) = goal_status(thread) {
+        return Some(goal);
+    }
+    if conn_state::sidebar_rows::parks_at_idle(thread) {
+        return Some(FfiRowStatus::Waiting);
+    }
+    if thread.status == Status::Failed {
+        return Some(FfiRowStatus::Failed);
+    }
+    if thread.status == Status::Waiting
+        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
+    {
+        return Some(FfiRowStatus::Waiting);
+    }
+    if conn_state::thread_details::shell_thread_live(thread) {
+        return Some(FfiRowStatus::Working);
+    }
+    has_unseen_completion(thread).then_some(FfiRowStatus::Done)
+}
+
+/// The goal's state on the row (desktop `goal_badge`): `None` without a goal with an objective,
+/// and for a met goal once the thread was seen.
+fn goal_status(thread: &ThreadShell) -> Option<FfiRowStatus> {
+    use conn_contract::OrchestrationV2ProviderGoalStatus as Goal;
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    let goal = thread
+        .goal
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|goal| !goal.objective.trim().is_empty())?;
+    Some(match goal.status {
+        Goal::Active if conn_state::thread_details::shell_thread_live(thread) => {
+            FfiRowStatus::GoalChecking
+        }
+        Goal::Active if thread.status == Status::Failed => FfiRowStatus::GoalRunFailed,
+        Goal::Active => FfiRowStatus::GoalActive,
+        Goal::Paused => FfiRowStatus::GoalPaused,
+        Goal::Blocked => FfiRowStatus::GoalBlocked,
+        Goal::UsageLimited | Goal::BudgetLimited => FfiRowStatus::GoalLimited,
+        Goal::Complete => return has_unseen_completion(thread).then_some(FfiRowStatus::GoalMet),
+    })
+}
+
+/// Active direct agents per parent, in shell order (desktop `SidebarAgents`, without the open
+/// thread's projection: a child that needs its parent's record reads its shell status).
+pub(crate) struct ActiveAgents<'a> {
+    agents: std::collections::HashMap<&'a str, Vec<(&'a ThreadShell, FfiRowStatus)>>,
+}
+
+impl<'a> ActiveAgents<'a> {
+    pub(crate) fn new(shell: &'a ShellState) -> Self {
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
+        use conn_state::thread_details::ThreadAgentState;
+        let children: Vec<_> = shell
+            .every_thread()
+            .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
+            .filter_map(|child| {
+                let parent = shell.agent_parent_id(child)?;
+                let state = ThreadAgentState::for_child(child, None);
+                let working = (state == ThreadAgentState::Running
+                    || (state == ThreadAgentState::Idle
+                        && matches!(child.activity_run_status, Some(Some(_)))))
+                    && child
+                        .pending_runtime_request
+                        .as_ref()
+                        .is_none_or(|r| r.kind == RequestKind::AuthRefresh);
+                Some((parent, child, state, working))
+            })
+            .collect();
+        let working_for: std::collections::HashSet<&str> = children
+            .iter()
+            .filter(|(_, _, _, working)| *working)
+            .map(|(parent, _, _, _)| *parent)
+            .collect();
+        let mut agents: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
+        for (parent, child, state, working) in children {
+            let can_wait = match state {
+                ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
+                ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
+                _ => true,
+            };
+            let mut status = if can_wait && working_for.contains(child.id.as_str()) {
+                FfiRowStatus::Waiting
+            } else if working {
+                FfiRowStatus::Working
+            } else {
+                continue;
+            };
+            // The agent's own request or goal wins over what its work says.
+            if let Some(own) = listed_row_status(shell, child)
+                .filter(|own| own.beats_working_agents() && *own != FfiRowStatus::Failed)
+            {
+                status = own;
+            }
+            agents.entry(parent).or_default().push((child, status));
+        }
+        Self { agents }
+    }
+
+    fn children(&self, id: &str) -> &[(&'a ThreadShell, FfiRowStatus)] {
+        self.agents.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A request, the goal's state or a failure beats a working agent, which otherwise turns
+    /// the row Waiting.
+    fn thread_status(&self, shell: &ShellState, thread: &ThreadShell) -> Option<FfiRowStatus> {
+        let status = listed_row_status(shell, thread);
+        if status.is_some_and(FfiRowStatus::beats_working_agents) {
+            return status;
+        }
+        if self
+            .children(&thread.id)
+            .iter()
+            .any(|(_, s)| *s == FfiRowStatus::Working)
+        {
+            Some(FfiRowStatus::Waiting)
+        } else {
+            status
+        }
     }
 }
 
@@ -2933,6 +3138,24 @@ mod tests {
         // A delegated task stays under its parent, wherever that parent lives.
         assert!(snap.threads.iter().any(|t| t.id == "t-task"));
         assert_eq!(snap.hidden_thread_ids, ["t-task", "t-sub"]);
+        // The running subagent lists under its parent, which then reads Waiting, as on desktop.
+        let parent = snap.threads.iter().find(|t| t.id == "t-new").unwrap();
+        assert_eq!(
+            parent
+                .agents
+                .iter()
+                .map(|a| (a.id.as_str(), a.title.as_str(), a.status))
+                .collect::<Vec<_>>(),
+            [("t-sub", "Child subagent", FfiRowStatus::Working)]
+        );
+        assert_eq!(parent.row_status, Some(FfiRowStatus::Waiting));
+        assert_eq!(child.row_status, Some(FfiRowStatus::Working));
+        let quiet = snap.threads.iter().find(|t| t.id == "t-old").unwrap();
+        assert!(quiet.agents.is_empty());
+        assert_eq!(
+            snap.threads.iter().find(|t| t.id == "t-settled-new").unwrap().row_status,
+            Some(FfiRowStatus::Failed)
+        );
         assert!(!snap.threads[0].settled);
         assert!(!snap.threads[0].pinned);
         assert!(

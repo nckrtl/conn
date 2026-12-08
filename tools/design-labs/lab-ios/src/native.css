@@ -673,10 +673,12 @@
    17/22 semibold, subtitle 12 muted. */
 .m-phone .m-list .m-tasks-bar {
   position: sticky;
-  top: 0;
+  /* Sticky offsets count from inside the scroller's padding, so cancel the 54pt top padding or the
+     bar sits 54pt low and covers the first rows. */
+  top: -54px;
   z-index: 5;
   height: 112px;
-  margin-top: -58px;
+  margin-top: -54px;
   margin-bottom: 4px;
 }
 .m-phone .m-list .m-tasks-bar::before {

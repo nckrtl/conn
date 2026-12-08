@@ -1,3 +1,4 @@
+import { PIN_STYLES, useUrlChoice } from "./labChoice";
 import type { CSSProperties } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PhoneFrame, PHONE_HEIGHT, PHONE_WIDTH } from "./components/PhoneFrame";
@@ -220,6 +221,7 @@ export function MobileLab() {
             ))}
           </div>
         )}
+        {workspace && url.screen === "thread-list" && <PinStyleChoice />}
         <div className="mlab-segment" role="group" aria-label="Keyboard">
           <button data-active={keyboard} onClick={() => setKeyboard(!keyboard)}>
             Keyboard
@@ -303,6 +305,20 @@ export function MobileLab() {
           </PhoneFrame>
         ))}
       </div>
+    </div>
+  );
+}
+
+function PinStyleChoice() {
+  const [pins, setPins] = useUrlChoice("pins", PIN_STYLES);
+  const labels = { section: "Pinned header", right: "Pins right" } as const;
+  return (
+    <div className="mlab-segment" role="group" aria-label="Pins">
+      {PIN_STYLES.map((style) => (
+        <button key={style} aria-pressed={pins === style} data-active={pins === style} onClick={() => setPins(style)}>
+          {labels[style]}
+        </button>
+      ))}
     </div>
   );
 }

@@ -5,7 +5,7 @@ import { StatusDot, type DotState } from "./StatusDot";
 export function ProjectListRow(props: {
   project: string;
   light: boolean;
-  status: DotState;
+  status?: DotState;
   statusLabel?: string;
   /** Replaces the status dot, such as the clock a thread shows while a subagent works. */
   statusBadge?: ReactNode;
@@ -20,7 +20,7 @@ export function ProjectListRow(props: {
         <ProjectFavicon project={props.project} light={props.light}>
           {props.statusBadge ?? (
             <StatusDot
-              state={props.status}
+              state={props.status ?? "done"}
               ring="var(--color-screen)"
               {...(props.statusLabel && { label: props.statusLabel })}
             />

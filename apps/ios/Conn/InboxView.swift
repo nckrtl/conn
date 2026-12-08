@@ -64,8 +64,17 @@ struct InboxView: View {
             if active.isEmpty && settled.isEmpty && missing == 0 {
                 if store.discoveredPrimary == store.environmentId && owners.allSatisfy({ $0.shell?.synchronized == true }) && store.discoveryError == nil { emptyState }
             } else {
-                ForEach(active) { row in
-                    threadRow(row.thread, owner: row.owner, project: row.project, settled: false)
+                // Pinned threads first under a small caps PINNED heading, then the rest under
+                // ACTIVE, each with its count (lab `ThreadListScreen`, Nick 2026-12-08).
+                let pinned = active.filter { $0.thread.pinned }
+                let unpinned = active.filter { !$0.thread.pinned }
+                if !pinned.isEmpty {
+                    groupHeading("Pinned", count: pinned.count, first: true)
+                    ForEach(pinned) { row in threadGroup(row) }
+                }
+                if !unpinned.isEmpty {
+                    groupHeading("Active", count: unpinned.count, first: pinned.isEmpty)
+                    ForEach(unpinned) { row in threadGroup(row) }
                 }
                 if !settled.isEmpty || missing > 0 {
                     Button {
@@ -73,17 +82,11 @@ struct InboxView: View {
                             settledExpanded.toggle()
                         }
                     } label: {
-                        HStack(spacing: 10) {
-                            Text("Settled (\(settled.count + missing))")
-                                .font(.system(size: 14, weight: .medium))
-                                .frame(height: 19)
-                            Rectangle().fill(theme.border).frame(height: 1)
-                            ThreadGlyph(name: settledExpanded ? "chevron-down" : "chevron-right", size: 14)
+                        GroupHeadingLabel(title: "Settled", count: settled.count + missing) {
+                            ThreadGlyph(name: settledExpanded ? "chevron-down" : "chevron-right", size: 12)
                         }
-                        .foregroundStyle(theme.mutedForeground)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 16)
-                        .padding(.bottom, 6)
+                        .padding(.top, 24)
+                        .padding(.bottom, 12)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -117,6 +120,46 @@ struct InboxView: View {
         .scrollEdgeEffectHidden(true, for: .bottom)
     }
 
+    private func groupHeading(_ title: String, count: Int, first: Bool) -> some View {
+        GroupHeadingLabel(title: title, count: count) { EmptyView() }
+            // 12 below the title bar, 24 after the group above; 12 to the first row.
+            .padding(.top, first ? 12 : 24)
+            .padding(.bottom, 12)
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(theme.background)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    /// A thread row and its working subagents beneath it, each its own row.
+    @ViewBuilder
+    private func threadGroup(_ row: ScopedRow) -> some View {
+        threadRow(row.thread, owner: row.owner, project: row.project, settled: false)
+        let lost = Self.isLost(row.owner)
+        ForEach(Array(row.thread.agents.enumerated()), id: \.element.id) { index, agent in
+            Button {
+                onSelectThread(agent.id, row.owner.scope)
+            } label: {
+                SubagentRowView(agent: agent, badge: lost ? .disconnected : .row(agent.status), first: index == 0)
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+            .listRowSeparator(.hidden)
+            .listRowBackground(theme.background)
+            .accessibilityIdentifier("inbox.subagent.\(agent.id)")
+        }
+    }
+
+    /// The environment is switched on but lost: it failed, or is still reconnecting after its
+    /// first retry (desktop's grace period). Its rows wear the red bolt.
+    static func isLost(_ owner: CoreStore) -> Bool {
+        switch owner.status {
+        case .failed: true
+        case let .reconnecting(attempt): attempt >= 2
+        default: false
+        }
+    }
+
     private func threadRow(_ thread: FfiThreadSummary, owner: CoreStore, project: FfiProject?, settled: Bool) -> some View {
         Button {
             onSelectThread(thread.id, owner.scope)
@@ -125,7 +168,8 @@ struct InboxView: View {
                 thread: thread,
                 projectTitle: thread.orbitProjectSlug ?? project?.title,
                 settled: settled,
-                needsAttention: store.needsAttention(thread, owner: owner)
+                badge: Self.isLost(owner) ? .disconnected : Self.badge(
+                    thread, rolledUp: store.needsAttention(thread, owner: owner))
             )
         }
         .buttonStyle(.plain)
@@ -217,6 +261,17 @@ struct InboxView: View {
             } label: {
                 Label("Delete", systemImage: "trash")
             }
+        }
+    }
+
+    /// The thread's own status; a child on another machine that asks the user, which only the
+    /// merged inbox knows about, reads as a question when the thread asks nothing itself.
+    static func badge(_ thread: FfiThreadSummary, rolledUp: Bool) -> RowBadge? {
+        switch thread.rowStatus {
+        case .approval, .question: return thread.rowStatus.map(RowBadge.row)
+        default:
+            if rolledUp { return .row(.question) }
+            return thread.rowStatus.map(RowBadge.row)
         }
     }
 
@@ -342,78 +397,185 @@ private struct ThreadListV2RowView: View {
     let thread: FfiThreadSummary
     let projectTitle: String?
     let settled: Bool
-    /// The thread or a child it rolls up, on any environment, waits on the user.
-    let needsAttention: Bool
+    let badge: RowBadge?
 
     @Environment(\.connTheme) private var theme
 
-    /// Lab `ProjectListRow`: a 20pt favicon, 12 to the title, line 2 indented 32.
+    /// Lab `ThreadListScreen`: one 44pt line, a 20pt project icon, 12 to the 16pt title. Rows show
+    /// no details line, as on desktop.
     private let iconSize: CGFloat = 20
-    private let titleGap: CGFloat = 12
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: titleGap) {
-                ProjectFaviconView(title: projectTitle, size: iconSize)
-                    .opacity(settled ? 0.6 : 1)
-                    // Settled rows draw no dot, pending attention included, as in GPUI and web.
-                    .projectStatusDot(settled ? nil : statusTone)
-
-                Text(thread.title.isEmpty ? "Untitled thread" : thread.title)
-                    .font(.system(size: 14, weight: settled ? .regular : .medium))
-                    .foregroundStyle(settled ? theme.mutedForeground : theme.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
-            }
-
-            // <provider icon> · project · branch · 23m. The icon keeps its size; the text truncates.
-            HStack(alignment: .center, spacing: 4) {
-                if let provider = metaProvider {
-                    ProviderIcon(driver: provider, size: 12)
-                }
-                Text(metaLine)
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.mutedForeground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(minHeight: 17)
-                .padding(.leading, iconSize + titleGap)
+        HStack(alignment: .center, spacing: 12) {
+            ProjectFaviconView(title: projectTitle, size: iconSize)
                 .opacity(settled ? 0.6 : 1)
+                // Settled rows draw no badge, pending attention included, as in GPUI and web.
+                .rowStatusBadge(settled ? nil : badge)
+
+            Text(thread.title.isEmpty ? "Untitled thread" : thread.title)
+                .font(.system(size: 16, weight: settled ? .regular : .medium))
+                .foregroundStyle(settled ? theme.mutedForeground : theme.foreground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        // Row: padding 12 top / 8 right / 12 bottom / 4 left, inset 8 from the screen edges.
-        .padding(EdgeInsets(top: 12, leading: 4, bottom: 12, trailing: 8))
+        .frame(height: 44)
+        // Inset 8 from the screen edges, 4 before the icon and 8 after the title.
+        .padding(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 8))
+        .padding(.horizontal, 8)
+        .contentShape(Rectangle())
+    }
+}
+
+/// A working subagent under its thread (lab `.m-subagent`): 44pt, its provider icon where the
+/// title column starts, joined to the thread's icon by a branch with a rounded elbow.
+private struct SubagentRowView: View {
+    let agent: FfiActiveAgent
+    let badge: RowBadge
+    /// The first subagent's branch starts under the thread's icon, the others continue the trunk.
+    let first: Bool
+
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ProviderIcon(driver: agent.provider, size: 18)
+                .frame(width: 20, height: 20)
+                .rowStatusBadge(badge)
+            Text(agent.title.isEmpty ? "Subagent" : agent.title)
+                .font(.system(size: 16))
+                .foregroundStyle(theme.mutedForeground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: 44)
+        .padding(EdgeInsets(top: 0, leading: 36, bottom: 0, trailing: 8))
+        .background(alignment: .topLeading) { branch }
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
     }
 
-    private var statusTone: StatusDotTone {
-        // An approval or question needs the user even while the thread's provider is limited.
-        if needsAttention { return .attention }
-        if thread.usageLimited { return .limited }
-        switch thread.activity {
-        case .working: return .working
-        case .needsAttention: return .attention
-        case .failed: return .failed
-        case .idle: return .done
+    /// The trunk runs under the thread icon's centre (14 in from the row), down to this row's
+    /// middle, then an 8pt elbow turns toward the icon. It reaches up past the row's top: 11pt to
+    /// just below the thread icon, or 26pt to the elbow of the subagent above.
+    private var branch: some View {
+        let reach: CGFloat = first ? 11 : 26
+        return Path { path in
+            let x: CGFloat = 13.5, mid: CGFloat = 22, radius: CGFloat = 8
+            path.move(to: CGPoint(x: x, y: -reach))
+            path.addLine(to: CGPoint(x: x, y: mid - radius))
+            path.addQuadCurve(to: CGPoint(x: x + radius, y: mid), control: CGPoint(x: x, y: mid))
+            path.addLine(to: CGPoint(x: x + 12, y: mid))
+        }
+        .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
+        .frame(width: 30, height: 44, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
+}
+
+/// A group heading: small caps title, a hairline to the edge, then the count (lab
+/// `.m-pinned-heading`). The title starts on the project icons' edge, the count ends on the rows'.
+struct GroupHeadingLabel<Trailing: View>: View {
+    let title: String
+    let count: Int
+    @ViewBuilder let trailing: () -> Trailing
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title.uppercased())
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(0.66)
+            Rectangle().fill(theme.border.opacity(0.45)).frame(height: 1)
+            Text("\(count)")
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            trailing()
+        }
+        .foregroundStyle(theme.mutedForeground)
+        .frame(height: 14)
+        .padding(.leading, 12)
+        .padding(.trailing, 16)
+    }
+}
+
+/// What a row's corner badge says: the core's row status, or the lost-connection bolt that beats
+/// every other status (desktop `RowStatus`, `status_badge`).
+enum RowBadge: Equatable {
+    case disconnected
+    case row(FfiRowStatus)
+
+    /// Glyph and colour, as desktop's badge: blue work, pink goal, green met, red failure or a
+    /// lost machine, amber question, grey waits. Done draws nothing.
+    func look(_ theme: ConnTheme) -> (glyph: String, color: Color, label: String)? {
+        switch self {
+        case .disconnected: ("fast", theme.destructive, "Disconnected")
+        case let .row(status):
+            switch status {
+            case .working: ("circle-dashed-dot", theme.info, "Working")
+            case .waiting: ("clock", theme.mutedForeground, "Waiting")
+            case .approval: ("clock", theme.mutedForeground, "Waiting on your approval")
+            case .question: ("help", theme.warning, "Waiting on your answer")
+            case .failed: ("error-circle", theme.destructive, "Failed")
+            case .goalChecking: ("circle-dashed-dot", theme.goal, "Checking the goal")
+            case .goalActive: ("circle-dashed-dot", theme.goal, "Goal set")
+            case .goalPaused: ("pause", theme.goal, "Goal paused")
+            case .goalLimited: ("warning", theme.goal, "Goal hit a limit")
+            case .goalMet: ("check-circle", theme.success, "Goal met")
+            case .goalBlocked: ("error-circle", theme.destructive, "Goal blocked")
+            case .goalRunFailed: ("error-circle", theme.destructive, "Goal run failed")
+            case .done: nil
+            }
         }
     }
 
-    /// The thread's provider driver, or nil when it has none (the line then starts at the project).
-    private var metaProvider: String? {
-        guard let provider = thread.provider?.trimmingCharacters(in: .whitespaces), !provider.isEmpty else { return nil }
-        return provider
+    /// Work in progress turns once every 8s.
+    var turns: Bool { self == .row(.working) || self == .row(.goalChecking) }
+}
+
+extension View {
+    /// Desktop's badge on the icon's top-right corner: a 12pt glyph in a 2pt ring of the surface,
+    /// centred 1pt inside the corner.
+    func rowStatusBadge(_ badge: RowBadge?, ring: Color? = nil) -> some View {
+        overlay(alignment: .topTrailing) {
+            if let badge { RowStatusBadgeView(badge: badge, ring: ring).offset(x: 7, y: -7) }
+        }
+    }
+}
+
+private struct RowStatusBadgeView: View {
+    let badge: RowBadge
+    var ring: Color?
+    @Environment(\.connTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var angle: Double = 0
+
+    /// Motion stops under Reduce Motion and while the app is not in front.
+    private var turning: Bool { badge.turns && !reduceMotion && scenePhase == .active }
+
+    var body: some View {
+        if let look = badge.look(theme) {
+            Image("badge-" + look.glyph)
+                .resizable()
+                .renderingMode(.template)
+                .foregroundStyle(look.color)
+                .frame(width: 12, height: 12)
+                .rotationEffect(.degrees(angle))
+                .padding(2)
+                .background(ring ?? theme.background, in: Circle())
+                .accessibilityLabel(look.label)
+                .onAppear { spin(turning) }
+                .onChange(of: turning) { _, on in spin(on) }
+        }
     }
 
-    /// The lab's line after the icon: project · branch · age, with a leading "·" after the icon.
-    private var metaLine: String {
-        var parts: [String] = [projectTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "No project"]
-        if let branch = thread.branch, !branch.isEmpty { parts.append(branch) }
-        if let date = parseISODate(from: thread.updatedAt) { parts.append(wholeMinuteRelativeTime(from: date)) }
-        let line = parts.joined(separator: " · ")
-        return metaProvider == nil ? line : "· " + line
+    private func spin(_ on: Bool) {
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) { angle = 0 }
+        guard on else { return }
+        withAnimation(.linear(duration: 8).repeatForever(autoreverses: false)) { angle = 360 }
     }
 }
 

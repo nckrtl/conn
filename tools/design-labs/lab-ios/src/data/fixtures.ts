@@ -514,8 +514,25 @@ export interface ListThread {
   readonly branch?: string;
   readonly provider: Provider;
   readonly time: string;
-  /** `question`: waiting on your answer. */
-  readonly state: "done" | "working" | "waiting" | "question" | "failed";
+  /** The row badge (desktop's set): `question` waits on your answer, `approval` on your approval,
+   *  `disconnected` is an environment that is on but lost; `goal…` is the goal's own state. */
+  readonly state:
+    | "done"
+    | "working"
+    | "waiting"
+    | "approval"
+    | "question"
+    | "failed"
+    | "disconnected"
+    | "goal"
+    | "goal-idle"
+    | "goal-paused"
+    | "goal-met"
+    | "goal-blocked"
+    | "goal-limit"
+    | "goal-error";
+  /** Pinned threads sit above the pinned divider. */
+  readonly pinned?: boolean;
   /** Where the thread runs. */
   readonly machine: "laptop" | "server" | "cloud";
   readonly pr?: { readonly number: number; readonly state: "open" | "merged" | "draft" };
@@ -539,7 +556,8 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     branch: "main",
     provider: "claudeAgent",
     time: "23m",
-    state: "done",
+    state: "goal",
+    pinned: true,
     machine: "server",
     pr: { number: 4812, state: "open" },
     diff: { added: 17, removed: 4 },
@@ -553,6 +571,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     provider: "claudeAgent",
     time: "43m",
     state: "question",
+    pinned: true,
     machine: "server",
   },
   {
@@ -560,7 +579,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     project: "apps",
     provider: "claudeAgent",
     time: "1h",
-    state: "done",
+    state: "approval",
     machine: "laptop",
     diff: { added: 212, removed: 38 },
   },
@@ -570,7 +589,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     branch: "orbit-workers",
     provider: "codex",
     time: "2h",
-    state: "done",
+    state: "goal-met",
     machine: "server",
     pr: { number: 4809, state: "merged" },
     diff: { added: 96, removed: 121 },
@@ -592,7 +611,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     branch: "map-clusters",
     provider: "claudeAgent",
     time: "1d",
-    state: "done",
+    state: "disconnected",
     machine: "laptop",
     pr: { number: 211, state: "merged" },
   },
@@ -623,7 +642,7 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     pr: { number: 1940, state: "draft" },
     diff: { added: 1204, removed: 388 },
     subagents: [
-      { key: "icons-copy", title: "Copy the 16 solid set", provider: "codex", state: "working" },
+      { key: "icons-copy", title: "Copy the 16 solid set", provider: "codex", state: "waiting" },
       { key: "icons-audit", title: "Audit missing glyphs", provider: "claudeAgent", state: "idle" },
     ],
   },

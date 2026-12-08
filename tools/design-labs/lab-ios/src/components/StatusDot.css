@@ -42,12 +42,13 @@
   background: var(--color-adaptive-violet-600-400);
 }
 
-/* 12pt badge on the icon's top-right corner; its 2pt ring takes the row's surface. */
+/* Desktop's badge scaled to the 20pt favicon (13/16 there): a 12pt glyph in a 2pt ring in the
+   row's surface colour, centred on the corner 1pt inside it. */
 .m-subagent-badge {
   --ring: transparent;
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: -7px;
+  right: -7px;
   width: 12px;
   height: 12px;
   box-sizing: content-box;
@@ -60,14 +61,16 @@
     linear-gradient(var(--ring), var(--ring)) border-box,
     var(--color-screen) border-box;
 }
+.m-subagent-badge svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
 .m-row:active .m-subagent-badge,
 .m-subagent:active .m-subagent-badge {
   --ring: var(--m-hl6);
 }
-.m-subagent-badge[data-state="failed"] {
-  color: var(--color-danger-foreground);
-}
-.m-subagent-badge[data-state="waiting"] {
+.m-subagent-badge:is([data-state="waiting"], [data-state="approval"]) {
   color: var(--color-foreground-muted);
 }
 /* Amber is reserved for questions. */
@@ -75,11 +78,38 @@
   color: var(--color-adaptive-amber-700-400);
 }
 .m-subagent-badge[data-state="working"] {
-  color: var(--color-adaptive-sky-600-400);
+  color: var(--color-adaptive-blue-500-400);
+}
+/* Goal: Tailwind pink-400, the conn-theme `goal` token. */
+.m-subagent-badge:is([data-state="goal"], [data-state="goal-idle"], [data-state="goal-paused"], [data-state="goal-limit"]) {
+  color: oklch(0.718 0.202 349.761);
+}
+.m-subagent-badge[data-state="goal-met"] {
+  color: var(--color-adaptive-emerald-600-400);
+}
+.m-subagent-badge:is([data-state="failed"], [data-state="disconnected"], [data-state="goal-blocked"], [data-state="goal-error"]) {
+  color: var(--color-danger-foreground);
+}
+/* Working and a goal check turn once every 8s; still with Reduce Motion or out of the foreground. */
+.m-subagent-badge:is([data-state="working"], [data-state="goal"]) svg {
+  animation: m-badge-turn 8s linear infinite;
+}
+@keyframes m-badge-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+:root[data-motion-paused] .m-subagent-badge svg {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .m-subagent-badge svg {
+    animation: none;
+  }
 }
 .m-favicon-dot:has(.m-subagent-badge) {
-  top: -6px;
-  right: -6px;
+  top: -7px;
+  right: -7px;
 }
 .m-favicon-dot .m-subagent-badge {
   position: static;

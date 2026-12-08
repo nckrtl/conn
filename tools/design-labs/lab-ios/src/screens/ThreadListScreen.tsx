@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { FilterPopover, ListHeader } from "../components/FilteredListHeader";
 import { ProviderIcon } from "../components/Icon";
-import { StatusBadge as SubagentBadge, badgeLabel } from "../components/StatusDot";
+import { StatusBadge, glyph, type BadgeState } from "../components/StatusDot";
 import { ProjectListRow } from "../components/ProjectListRow";
 import type { ListSubagent, ListThread } from "../data/fixtures";
+import { PIN_STYLES, useUrlChoice } from "../labChoice";
 import "./ThreadListScreen.css";
 
 const environments = { laptop: "Local", server: "Server", cloud: "Cloud" } as const;
@@ -21,6 +22,7 @@ export function ThreadListScreen({
   query: string;
   light: boolean;
 }) {
+  const [pins] = useUrlChoice("pins", PIN_STYLES);
   const [project, setProject] = useState("");
   const [environment, setEnvironment] = useState("");
   const search = query.trim().toLowerCase();
@@ -30,6 +32,9 @@ export function ThreadListScreen({
       (!environment || environments[row.machine] === environment) &&
       [row.title, row.project, row.branch].join(" ").toLowerCase().includes(search),
   );
+  // Pinned threads lead the list.
+  const sorted = [...visibleRows.filter((r) => r.pinned), ...visibleRows.filter((r) => !r.pinned)];
+  const pinnedCount = sorted.filter((r) => r.pinned).length;
   const groups = [
     {
       name: "Environments",
@@ -81,42 +86,55 @@ export function ThreadListScreen({
             }
           </FilterPopover>
         </ListHeader>
-        {visibleRows.map((t) => {
+        {sorted.map((t, index) => {
           // Idle subagents stay out of the list: only working or waiting ones show.
           const active = (t.subagents ?? []).filter((a) => a.state !== "idle");
+          const lost = t.state === "disconnected";
           return (
-            <div className="m-thread-group" key={t.key ?? t.title}>
-              <ProjectListRow
-                project={t.project}
-                light={light}
-                status={t.state}
-                title={t.title}
-                onOpen={() => open(t)}
-                // Same badges as tasks; the clock also shows while a subagent works.
-                statusBadge={
-                  active.some((a) => a.state === "working") ? (
-                    <SubagentBadge state="waiting" label="Waiting on a subagent" />
-                  ) : (
-                    <SubagentBadge state={t.state} label={badgeLabel[t.state]} />
-                  )
-                }
-              >
-                <span className="ios-row-provider"><ProviderIcon provider={t.provider} size={12} /></span> · {t.project}
-                {t.branch ? " · " + t.branch : ""} · {t.time}
-              </ProjectListRow>
-              {active.map((a) => (
-                <button className="m-subagent" key={a.key} onClick={() => openSubagent(t, a)}>
-                  <span className="m-subagent-mark">
-                    <ProviderIcon provider={a.provider} size={18} />
-                    <SubagentBadge
-                      state={a.state === "working" ? "working" : "waiting"}
-                      label={a.state === "working" ? "Working" : "Waiting on another subagent"}
-                    />
-                  </span>
-                  <span className="m-subagent-title">{a.title}</span>
-                </button>
-              ))}
-            </div>
+            <Fragment key={t.key ?? t.title}>
+              {/* Option A: small caps group headings with a hairline and the group's count. */}
+              {pins === "section" && index === 0 && t.pinned && (
+                <GroupHeading label="Pinned" count={pinnedCount} />
+              )}
+              {pins === "section" && !t.pinned && index === pinnedCount && (
+                <GroupHeading label="Active" count={sorted.length - pinnedCount} />
+              )}
+              <div className="m-thread-group" data-pins={pins}>
+                <ProjectListRow
+                  project={t.project}
+                  light={light}
+                  title={t.title}
+                  onOpen={() => open(t)}
+                  statusBadge={<StatusBadge state={rowStatus(t, active)} />}
+                  titleTrailing={
+                    pins === "right" &&
+                    t.pinned && (
+                      <span
+                        className="m-row-pin"
+                        aria-label="Pinned"
+                        dangerouslySetInnerHTML={{ __html: glyph.pin! }}
+                      />
+                    )
+                  }
+                />
+                {active.map((a) => (
+                  <button className="m-subagent" key={a.key} onClick={() => openSubagent(t, a)}>
+                    <span className="m-subagent-mark">
+                      <ProviderIcon provider={a.provider} size={18} />
+                      <StatusBadge
+                        state={lost ? "disconnected" : a.state === "working" ? "working" : "waiting"}
+                        {...(!lost && a.state === "waiting" && { label: "Waiting on another subagent" })}
+                      />
+                    </span>
+                    <span className="m-subagent-title">{a.title}</span>
+                  </button>
+                ))}
+              </div>
+              {/* A hairline between the Pinned and the other threads, as on desktop. */}
+              {pins === "right" && t.pinned && sorted[index + 1] && !sorted[index + 1]!.pinned && (
+                <div className="m-pinned-divider" role="separator" />
+              )}
+            </Fragment>
           );
         })}
       </div>
@@ -124,3 +142,21 @@ export function ThreadListScreen({
   );
 }
 
+
+/** Desktop's `thread_status`: disconnected, approval, question, a goal's own state and failed win;
+ *  otherwise a working subagent turns the row Waiting. Done draws nothing. */
+function rowStatus(t: ListThread, active: readonly ListSubagent[]): BadgeState {
+  if (t.state !== "working" && t.state !== "done") return t.state;
+  if (active.some((a) => a.state === "working")) return "waiting";
+  return t.state;
+}
+
+function GroupHeading({ label, count }: { label: string; count: number }) {
+  return (
+    <div className="m-pinned-heading" role="heading" aria-level={2}>
+      <span>{label}</span>
+      <span className="m-pinned-heading-rule" />
+      <span className="m-pinned-heading-count">{count}</span>
+    </div>
+  );
+}

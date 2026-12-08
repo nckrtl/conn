@@ -1,5 +1,6 @@
 import DesignKit
 import SwiftUI
+import UIKit
 
 struct InboxView: View {
     @Bindable var store: CoreStore
@@ -549,33 +550,61 @@ private struct RowStatusBadgeView: View {
     @Environment(\.connTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var angle: Double = 0
 
     /// Motion stops under Reduce Motion and while the app is not in front.
     private var turning: Bool { badge.turns && !reduceMotion && scenePhase == .active }
 
     var body: some View {
         if let look = badge.look(theme) {
-            Image("badge-" + look.glyph)
-                .resizable()
-                .renderingMode(.template)
-                .foregroundStyle(look.color)
+            TurningGlyph(name: "badge-" + look.glyph, color: UIColor(look.color), turning: turning)
                 .frame(width: 12, height: 12)
-                .rotationEffect(.degrees(angle))
                 .padding(2)
                 .background(ring ?? theme.background, in: Circle())
+                .accessibilityElement()
                 .accessibilityLabel(look.label)
-                .onAppear { spin(turning) }
-                .onChange(of: turning) { _, on in spin(on) }
         }
     }
+}
 
-    private func spin(_ on: Bool) {
-        var still = Transaction()
-        still.disablesAnimations = true
-        withTransaction(still) { angle = 0 }
-        guard on else { return }
-        withAnimation(.linear(duration: 8).repeatForever(autoreverses: false)) { angle = 360 }
+/// A glyph Core Animation turns once every 8s, as desktop's `turning` layers do
+/// (`TURN_SECONDS`): one render-server animation, so a turning badge costs the app no frame and
+/// a row redraw never restarts or speeds up the turn.
+private struct TurningGlyph: UIViewRepresentable {
+    let name: String
+    let color: UIColor
+    let turning: Bool
+
+    private static let key = "conn.turn"
+    private static let turnSeconds: CFTimeInterval = 8
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFit
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .vertical)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return view
+    }
+
+    func updateUIView(_ view: UIImageView, context: Context) {
+        view.image = UIImage(named: name)?.withRenderingMode(.alwaysTemplate)
+        view.tintColor = color
+        let layer = view.layer
+        if turning {
+            // Keep a running turn: adding it again would restart it.
+            guard layer.animation(forKey: Self.key) == nil else { return }
+            let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+            turn.fromValue = 0
+            turn.toValue = 2 * Double.pi
+            turn.duration = Self.turnSeconds
+            turn.repeatCount = .infinity
+            turn.timingFunction = CAMediaTimingFunction(name: .linear)
+            turn.isRemovedOnCompletion = false
+            layer.add(turn, forKey: Self.key)
+        } else {
+            layer.removeAnimation(forKey: Self.key)
+        }
     }
 }
 

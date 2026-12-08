@@ -117,7 +117,7 @@ export function ThreadListScreen({
                     )
                   }
                 />
-                {active.map((a) => (
+                {active.flatMap((a) => [
                   <button className="m-subagent" key={a.key} onClick={() => openSubagent(t, a)}>
                     <span className="m-subagent-mark">
                       <ProviderIcon provider={a.provider} size={18} />
@@ -127,8 +127,27 @@ export function ThreadListScreen({
                       />
                     </span>
                     <span className="m-subagent-title">{a.title}</span>
-                  </button>
-                ))}
+                  </button>,
+                  // Its own working subagents fold into one deeper row: agent icon, "N subagents".
+                  a.activeSubagents ? (
+                    <button
+                      className="m-subagent m-subagent-nested"
+                      key={a.key + "-nested"}
+                      onClick={() => openSubagent(t, a)}
+                    >
+                      <span className="m-subagent-mark">
+                        <span
+                          className="m-nested-agent-icon"
+                          dangerouslySetInnerHTML={{ __html: glyph.agent! }}
+                        />
+                        <StatusBadge state={lost ? "disconnected" : "working"} />
+                      </span>
+                      <span className="m-subagent-title">
+                        {a.activeSubagents} {a.activeSubagents === 1 ? "subagent" : "subagents"}
+                      </span>
+                    </button>
+                  ) : null,
+                ])}
               </div>
               {/* A hairline between the Pinned and the other threads, as on desktop. */}
               {pins === "right" && t.pinned && sorted[index + 1] && !sorted[index + 1]!.pinned && (

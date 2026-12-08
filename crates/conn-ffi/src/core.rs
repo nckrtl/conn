@@ -1997,7 +1997,7 @@ impl PumpState {
                     if let Some(id) = self.shell.server_environment_id() {
                         saved.name_environment(id);
                     }
-                    self.publish_saved_shell(build_shell_snapshot(&saved));
+                    self.publish_saved_shell(build_shell_snapshot(&saved, |_| None));
                 }
                 self.kept_once = false;
                 self.schedule_kept();
@@ -2418,6 +2418,10 @@ impl PumpState {
                     }
                     self.update_thread_run_meta(&thread_id, state);
                 }
+                // A parent's record carries its subagents' state, which the thread list shows.
+                if changed && self.lists_agents_of(&thread_id) {
+                    self.mark_shell();
+                }
                 // A thread-level event (model, title, ...) changes the header, not the timeline.
                 let meta = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
                 let emit = changed || force_emit || meta != meta_before;
@@ -2526,6 +2530,21 @@ impl PumpState {
             }
             ClientEvent::PanelRequest(_) => {}
         }
+    }
+
+    /// Whether `thread_id` has a child in the shell whose state the thread list reads from this
+    /// thread's record: a native subagent with no run of its own, or a child waiting on work on
+    /// another machine.
+    fn lists_agents_of(&self, thread_id: &str) -> bool {
+        let is_child = self
+            .shell
+            .thread(thread_id)
+            .is_some_and(|thread| thread.lineage.parent_thread_id.is_some());
+        is_child
+            || self
+                .shell
+                .every_thread()
+                .any(|child| child.lineage.parent_thread_id.as_deref() == Some(thread_id))
     }
 
     /// The thread as the engine holds it in memory.
@@ -2693,7 +2712,8 @@ impl PumpState {
             return;
         }
         self.sync_shell_run_meta();
-        self.publish_shell(build_shell_snapshot(&self.shell));
+        let snapshot = build_shell_snapshot(&self.shell, |id| self.thread(id));
+        self.publish_shell(snapshot);
     }
 
     /// Opens `thread_id`: on its newest turns, or, when `resume`, on the turns it drew when it

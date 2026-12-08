@@ -47,7 +47,7 @@ export function WithStatusDot(props: {
 
 // The desktop's 16/solid glyphs, so a status reads the same on both (lab-gpui `RowStatusBadge`).
 const gpuiGlyphs = import.meta.glob<string>(
-  "../../../../../apps/gpui/crates/conn-app/assets/icons/superhero/16/solid/{circle-dashed-dot,fast,pause,warning,check-circle,error-circle,clock,help,pin}.svg",
+  "../../../../../apps/gpui/crates/conn-app/assets/icons/superhero/16/solid/{circle-dashed-dot,fast,pause,warning,check-circle,error-circle,clock,help,pin,agent}.svg",
   { eager: true, import: "default", query: "?raw" },
 );
 export const glyph = Object.fromEntries(

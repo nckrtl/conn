@@ -1540,7 +1540,7 @@ impl ConnSession {
                     )
                 });
                 Some(FfiLaunchView {
-                    shell: peek.shell.as_ref().map(crate::types::build_shell_snapshot),
+                    shell: peek.shell.as_ref().map(|shell| crate::types::build_shell_snapshot(shell, |_| None)),
                     thread,
                 })
             })

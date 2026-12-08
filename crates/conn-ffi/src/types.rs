@@ -801,7 +801,10 @@ fn non_empty_str(raw: &str) -> Option<String> {
 ///
 /// Child summaries support scoped navigation. Their IDs remain hidden from the merged inbox.
 #[must_use]
-pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
+pub(crate) fn build_shell_snapshot<'p>(
+    shell: &ShellState,
+    projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+) -> FfiShellSnapshot {
     let projects = shell
         .projects
         .iter()
@@ -819,7 +822,7 @@ pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
         })
         .collect();
 
-    let agents = ActiveAgents::new(shell);
+    let agents = ActiveAgents::new(shell, projection);
     let active = shell
         .top_level_active_threads()
         .filter(|t| t.archived_at.as_deref().is_none_or(str::is_empty))
@@ -1001,14 +1004,18 @@ fn goal_status(thread: &ThreadShell) -> Option<FfiRowStatus> {
     })
 }
 
-/// Active direct agents per parent, in shell order (desktop `SidebarAgents`, without the open
-/// thread's projection: a child that needs its parent's record reads its shell status).
+/// Active direct agents per parent, in shell order (desktop `SidebarAgents`). `projection` gives
+/// the threads the core holds in memory: a native subagent runs inside its parent's turn, so its
+/// state lives on the parent's record, and a child's record shows work on another machine.
 pub(crate) struct ActiveAgents<'a> {
     agents: std::collections::HashMap<&'a str, Vec<(&'a ThreadShell, FfiRowStatus)>>,
 }
 
 impl<'a> ActiveAgents<'a> {
-    pub(crate) fn new(shell: &'a ShellState) -> Self {
+    pub(crate) fn new<'p>(
+        shell: &'a ShellState,
+        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+    ) -> Self {
         use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
         use conn_state::thread_details::ThreadAgentState;
         let children: Vec<_> = shell
@@ -1016,7 +1023,7 @@ impl<'a> ActiveAgents<'a> {
             .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
             .filter_map(|child| {
                 let parent = shell.agent_parent_id(child)?;
-                let state = ThreadAgentState::for_child(child, None);
+                let state = ThreadAgentState::for_child(child, projection(parent));
                 let working = (state == ThreadAgentState::Running
                     || (state == ThreadAgentState::Idle
                         && matches!(child.activity_run_status, Some(Some(_)))))
@@ -1039,7 +1046,21 @@ impl<'a> ActiveAgents<'a> {
                 ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
                 _ => true,
             };
-            let mut status = if can_wait && working_for.contains(child.id.as_str()) {
+            // A child waits on work of its own: a working child here, or one on another machine
+            // that its record shows running.
+            let has_working_child = || {
+                working_for.contains(child.id.as_str())
+                    || projection(&child.id).is_some_and(|thread| {
+                        thread.current_subagents().any(|record| {
+                            ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
+                                && record
+                                    .remote_child
+                                    .as_ref()
+                                    .is_some_and(|(_, remote)| shell.find_thread(remote).is_none())
+                        })
+                    })
+            };
+            let mut status = if can_wait && has_working_child() {
                 FfiRowStatus::Waiting
             } else if working {
                 FfiRowStatus::Working
@@ -2857,7 +2878,7 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         let row = |id: &str| {
             snap.threads
                 .iter()
@@ -2943,7 +2964,7 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         let provider = |id: &str| {
             snap.threads
                 .iter()
@@ -3102,12 +3123,12 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
         assert!(
-            !build_shell_snapshot(&shell).synchronized,
+            !build_shell_snapshot(&shell, |_| None).synchronized,
             "synchronized is false before Synchronized item"
         );
         shell.apply(sync_item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         assert!(snap.synchronized, "synchronized must be true after marker");
         assert_eq!(snap.projects.len(), 1, "archived projects must be filtered");
         assert_eq!(snap.projects[0].id, "p-active");

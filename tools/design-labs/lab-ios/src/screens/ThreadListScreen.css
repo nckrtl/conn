@@ -239,3 +239,29 @@
   height: 1px;
   background: color-mix(in srgb, var(--color-border) 45%, transparent);
 }
+
+/* A subagent's own working subagents: one row a level deeper (title column 68pt in), its branch
+   from the subagent's icon (centre 46pt in), the agent glyph and "N subagents". */
+.m-subagent-nested {
+  padding-left: 68px;
+}
+.m-subagent-nested::after {
+  left: 45.5px;
+  top: -11px;
+  height: 33px;
+}
+/* The parent trunk runs on past a nested row to the next subagent. */
+.m-subagent-nested + .m-subagent:not(.m-subagent-nested)::after {
+  top: -78px;
+  height: 100px;
+}
+.m-nested-agent-icon {
+  display: flex;
+  width: 16px;
+  height: 16px;
+  color: var(--color-foreground-muted);
+}
+.m-nested-agent-icon svg {
+  width: 100%;
+  height: 100%;
+}

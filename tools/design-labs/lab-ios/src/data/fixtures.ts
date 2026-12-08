@@ -547,6 +547,8 @@ export interface ListSubagent {
   readonly provider: Provider;
   /** `waiting` means waiting on a subagent of its own. */
   readonly state: "working" | "waiting" | "idle";
+  /** Its own subagents that are working, shown as one nested "N subagents" row. */
+  readonly activeSubagents?: number;
 }
 
 export const LIST_THREADS: ReadonlyArray<ListThread> = [
@@ -562,7 +564,7 @@ export const LIST_THREADS: ReadonlyArray<ListThread> = [
     pr: { number: 4812, state: "open" },
     diff: { added: 17, removed: 4 },
     subagents: [
-      { key: "delivery-measure", title: "Measure receipt to workspace time", provider: "claudeAgent", state: "waiting" },
+      { key: "delivery-measure", title: "Measure receipt to workspace time", provider: "claudeAgent", state: "waiting", activeSubagents: 2 },
     ],
   },
   {
@@ -628,7 +630,7 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     diff: { added: 17, removed: 0 },
     subagents: [
       { key: "stalled-scan", title: "Scan open PRs for stalled checks", provider: "codex", state: "working" },
-      { key: IDLE_THREADS_AGENT_KEY, title: "List threads idle for a day", provider: "claudeAgent", state: "waiting" },
+      { key: IDLE_THREADS_AGENT_KEY, title: "List threads idle for a day", provider: "claudeAgent", state: "waiting", activeSubagents: 1 },
     ],
   },
   {
@@ -642,7 +644,7 @@ export const WORKING_THREADS: ReadonlyArray<ListThread> = [
     pr: { number: 1940, state: "draft" },
     diff: { added: 1204, removed: 388 },
     subagents: [
-      { key: "icons-copy", title: "Copy the 16 solid set", provider: "codex", state: "waiting" },
+      { key: "icons-copy", title: "Copy the 16 solid set", provider: "codex", state: "waiting", activeSubagents: 3 },
       { key: "icons-audit", title: "Audit missing glyphs", provider: "claudeAgent", state: "idle" },
     ],
   },

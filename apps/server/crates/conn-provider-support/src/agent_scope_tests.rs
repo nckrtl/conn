@@ -901,7 +901,7 @@ async fn wraps_from_a_blocking_thread() {
         program: "grok".into(),
         ..LaunchSpec::default()
     };
-    let launch = tokio::task::spawn_blocking(move || {
+    let launch = super::spawn_blocking(move || {
         scope.wrap_spec_blocking(spec, ScopeTarget::thread("acp", "a"))
     })
     .await
@@ -911,4 +911,34 @@ async fn wraps_from_a_blocking_thread() {
         launch.spec.args.last().map(String::as_str),
         Some("/fake/bin/grok")
     );
+}
+
+/// Called from a task, or from a blocking thread that [`spawn_blocking`] did not start, the
+/// wrap cannot wait on the runtime: the agent starts unscoped instead of the server panicking.
+#[tokio::test(flavor = "current_thread")]
+async fn wrapping_off_a_marked_blocking_thread_falls_back_to_the_plain_spec() {
+    let (fake, scope) = started(Fake::new()).await;
+    let calls = fake.state().calls.len();
+    let spec = LaunchSpec {
+        program: "grok".into(),
+        args: vec!["agent".into(), "stdio".into()],
+        ..LaunchSpec::default()
+    };
+    let inline = scope.wrap_spec_blocking(spec.clone(), ScopeTarget::thread("acp", "a"));
+    assert_eq!(inline, spec.clone().into(), "inside a task");
+    let in_task = tokio::spawn({
+        let (scope, spec) = (scope.clone(), spec.clone());
+        async move { scope.wrap_spec_blocking(spec, ScopeTarget::shared("acp")) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(in_task, spec.clone().into(), "inside a spawned task");
+    let unmarked = tokio::task::spawn_blocking({
+        let (scope, spec) = (scope.clone(), spec.clone());
+        move || scope.wrap_spec_blocking(spec, ScopeTarget::shared("acp"))
+    })
+    .await
+    .unwrap();
+    assert_eq!(unmarked, spec.into(), "an unmarked blocking thread");
+    assert_eq!(fake.state().calls.len(), calls, "no systemd call was made");
 }

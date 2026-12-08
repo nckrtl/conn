@@ -136,8 +136,33 @@ pub(crate) async fn initialize_probe(
     cwd: &std::path::Path,
     timeout: Duration,
 ) -> Option<serde_json::Value> {
+    initialize_probe_in(
+        agent_scope::current(),
+        flavor,
+        binary,
+        environment,
+        cwd,
+        timeout,
+    )
+    .await
+}
+
+/// [`initialize_probe`] with a given agent scope.
+async fn initialize_probe_in(
+    scope: agent_scope::AgentScope,
+    flavor: &Flavor,
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: &std::path::Path,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     let launch = (flavor.launch)(binary, None, environment);
-    let spawned = process_spawner(launch, cwd.display().to_string(), None)().ok()?;
+    // The spawn, and the agent scope's wait on the runtime, run off the runtime thread.
+    let spawner = scope_spawner(scope, launch, cwd.display().to_string(), None);
+    let spawned = agent_scope::spawn_blocking(move || spawner())
+        .await
+        .ok()?
+        .ok()?;
     let (connection, mut incoming) =
         connection::Connection::start(spawned.writer, spawned.events, session::EVENT_CAPACITY);
     // Nothing is served during the probe; agent frames are read and dropped.
@@ -375,6 +400,17 @@ fn launch_runtime_mode(input: &OpenSessionInput) -> String {
 /// OOM kill fails `thread`'s turn as out of memory. Blocking: the session runs it on a
 /// blocking thread.
 fn process_spawner(launch: Launch, cwd: String, thread: Option<String>) -> session::Spawner {
+    scope_spawner(agent_scope::current(), launch, cwd, thread)
+}
+
+/// [`process_spawner`] in a given agent scope. Call the spawner through
+/// [`agent_scope::spawn_blocking`].
+fn scope_spawner(
+    scope: agent_scope::AgentScope,
+    launch: Launch,
+    cwd: String,
+    thread: Option<String>,
+) -> session::Spawner {
     Arc::new(move || {
         let spec = LaunchSpec {
             program: PathBuf::from(&launch.program),
@@ -388,7 +424,7 @@ fn process_spawner(launch: Launch, cwd: String, thread: Option<String>) -> sessi
             thread_id: thread.clone(),
             ..Default::default()
         };
-        let launch = agent_scope::current().wrap_spec_blocking(spec, target);
+        let launch = scope.wrap_spec_blocking(spec, target);
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
         let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, events_tx, None)?;
         let writer = process.writer();
@@ -625,5 +661,34 @@ pub mod testing {
             model_selection: field(&v["modelSelection"]),
             runtime_policy: field(&v["runtimePolicy"]),
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_scope_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use conn_provider_support::agent_scope::{AgentScope, RealHost};
+
+    /// The Grok status probe starts its agent from a task. With a live agent scope (any Linux
+    /// host, even one without a user manager) the scope's wait on the runtime must run off the
+    /// runtime thread; inline, Tokio panics, and a release server aborts at boot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_grok_probe_spawns_off_the_runtime_thread_with_a_live_scope() {
+        let scope =
+            AgentScope::start_on(Arc::new(RealHost), "/state", None, std::env::var_os("PATH"))
+                .await;
+        let cwd = std::env::temp_dir();
+        let answer = super::initialize_probe_in(
+            scope,
+            &crate::flavor::GROK,
+            "/bin/cat",
+            &[],
+            &cwd,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(answer, None, "`cat` is no ACP agent");
     }
 }

@@ -473,6 +473,28 @@ impl std::fmt::Debug for AgentScope {
 
 static GLOBAL: OnceLock<AgentScope> = OnceLock::new();
 
+thread_local! {
+    /// Set on a blocking-pool thread by [`spawn_blocking`]: only there may
+    /// [`AgentScope::wrap_spec_blocking`] wait on the runtime. Tokio offers no public way to
+    /// tell a `spawn_blocking` thread from the runtime thread: both have a current handle and
+    /// a task id.
+    static BLOCKING_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `tokio::task::spawn_blocking` for work that may call [`AgentScope::wrap_spec_blocking`],
+/// such as a provider's spawner. Blocking-pool threads only ever run blocking closures, so the
+/// mark stays true for the thread.
+pub fn spawn_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        BLOCKING_THREAD.with(|marked| marked.set(true));
+        work()
+    })
+}
+
 /// Makes `scope` the one [`current`] returns. The first install wins.
 pub fn install(scope: AgentScope) {
     let _ = GLOBAL.set(scope);
@@ -631,15 +653,25 @@ impl AgentScope {
         }
     }
 
-    /// [`AgentScope::wrap_spec`] from a blocking thread (`spawn_blocking`), never from a task.
+    /// [`AgentScope::wrap_spec`] from a thread that [`spawn_blocking`] started. Anywhere else
+    /// (a task, the runtime thread, an unmarked blocking thread) waiting on the runtime could
+    /// panic or stall it: the spec comes back unwrapped, with a warning, and the agent starts
+    /// without a scope.
     pub fn wrap_spec_blocking(&self, spec: LaunchSpec, target: ScopeTarget) -> ScopedLaunch {
         if self.live.is_none() {
             return spec.into();
         }
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle.block_on(self.wrap_spec(spec, target)),
-            Err(_) => spec.into(),
-        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if BLOCKING_THREAD.with(std::cell::Cell::get) => handle,
+            _ => {
+                eprintln!(
+                    "agent scope: {} starts without a scope: its launch was not on a blocking thread",
+                    spec.program.display()
+                );
+                return spec.into();
+            }
+        };
+        handle.block_on(self.wrap_spec(spec, target))
     }
 
     /// The thread's newest scope was killed for memory. Waits up to two seconds for a stopping

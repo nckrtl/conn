@@ -47,7 +47,7 @@ impl Helper {
         // The owner also cleans up when the caller abandons a title or Git operation.
         tokio::spawn(async move {
             let spawn = self.spawner.clone();
-            let child = tokio::task::spawn_blocking(move || spawn()).await;
+            let child = conn_provider_support::agent_scope::spawn_blocking(move || spawn()).await;
             let mut output = Output {
                 session: String::new(),
                 text: String::new(),

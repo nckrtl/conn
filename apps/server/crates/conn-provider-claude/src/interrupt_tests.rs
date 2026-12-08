@@ -62,6 +62,34 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         const m=cmd.message.message.content === "request-silence" ? {subtype:"status",status:"requesting"} : {subtype:"api_retry",attempt:1,error:"overloaded",error_status:503};
         write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"system",...m}});
       }
+      // A fresh CLI that exits before init, one that exits after init, a first result that fails
+      // before init while the stream stays open, and a resume Claude Code reports gone.
+      if (cmd.message.message.content === "exit-before-init") {
+        const session = sessions.get(cmd.sessionId);
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null},error:{message:"exit 1",telemetryMessage:"Claude Code process exited with code 1"}}), 20);
+      }
+      if (cmd.message.message.content === "exit-after-init") {
+        const session = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...session,m:{type:"system",subtype:"init",session_id:cmd.message.session_id,uuid:"00000000-0000-4000-8000-000000000621"}});
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null}}), 20);
+      }
+      if (cmd.message.message.content === "pre-init-error-result")
+        write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:["startup failed"],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}});
+      if (cmd.message.message.content === "conversation-missing") {
+        const session = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:[`No conversation found with session ID: ${cmd.message.session_id}`],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}});
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null}}), 20);
+      }
+      if (cmd.message.message.content === "conversation-missing-stderr") {
+        const session = sessions.get(cmd.sessionId);
+        setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null},stderr:`No conversation found with session ID: ${cmd.message.session_id}\n`}), 20);
+      }
+      // Offline, each attempt fails fast, so the CLI reports one retry after another, then goes silent.
+      if (cmd.message.message.content === "retry-repeatedly") {
+        const session = sessions.get(cmd.sessionId);
+        for (let attempt = 1; attempt <= 6; attempt++)
+          setTimeout(() => write({ch:"sdk",t:"msg",...session,m:{type:"system",subtype:"api_retry",attempt,max_retries:400,retry_delay_ms:60000,error:"unknown",error_status:null}}), (attempt - 1) * 60);
+      }
       if (cmd.message.message.content === "audit_stream") {
         const frame = (m) => write({ch:"sdk", t:"msg", ...sessions.get(cmd.sessionId), m});
         const stream = (event) => frame({type:"stream_event",parent_tool_use_id:null,event});
@@ -1934,6 +1962,234 @@ async fn an_unanswered_request_and_an_unrecovered_retry_end_their_turn() {
     }
 }
 
+/// T3's "keeps a turn whose API retries keep arriving past the retry budget" (#48013).
+#[tokio::test(flavor = "current_thread")]
+async fn a_turn_whose_retries_keep_arriving_outlives_the_retry_budget() {
+    let dir = Scratch::new("retry-repeatedly");
+    let (helper, _) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    // Six attempts 60 ms apart span 300 ms, three times the budget.
+    let budget = Duration::from_millis(100);
+    let session = session.with_retry_budget(budget);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    let started = tokio::time::Instant::now();
+    session
+        .start_turn(turn(1, &thread, "retry-repeatedly", "full-access", &cwd))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    let terminal = seen.iter().find(|e| e["type"] == "turn.terminal").unwrap();
+    // Silence after the last attempt still fails the turn, with that attempt's retry.
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(terminal["failure"]["code"], "unknown");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300) + budget,
+        "an actively retrying turn hit the budget after {:?}",
+        started.elapsed()
+    );
+    let last_attempt = seen
+        .iter()
+        .filter_map(|e| e["turnItem"]["retry"]["attempt"].as_i64())
+        .max();
+    assert_eq!(last_attempt, Some(6));
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+async fn opens(log: &Path, count: usize) -> Vec<String> {
+    for _ in 0..100 {
+        let opens: Vec<String> = std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("open "))
+            .map(str::to_owned)
+            .collect();
+        if opens.len() >= count {
+            return opens;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the host did not open {count} queries");
+}
+
+/// A turn whose CLI was told the native thread has no turns yet (T3's attached-turn harness).
+fn fresh_turn(
+    n: u32,
+    thread: &conn_contract::ProviderThread,
+    text: &str,
+    cwd: &str,
+) -> conn_provider::TurnInput {
+    let mut input = turn(n, thread, text, "full-access", cwd);
+    input.native_thread_has_turns = Some(false);
+    input
+}
+
+fn dropped(seen: &[serde_json::Value]) -> Option<bool> {
+    seen.iter()
+        .rev()
+        .find(|e| e["type"] == "provider_turn.updated")
+        .and_then(|e| e["providerTurn"]["promptDropped"].as_bool())
+}
+
+/// T3's "marks an attached turn promptDropped and opens fresh when a new Claude process exits
+/// before init" (#48908).
+#[tokio::test(flavor = "current_thread")]
+async fn a_fresh_cli_that_exits_before_init_drops_its_prompt_and_the_retry_opens_fresh() {
+    let dir = Scratch::new("exit-before-init");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(fresh_turn(1, &thread, "exit-before-init", &cwd))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(seen.last().unwrap()["status"], "failed");
+    assert_eq!(dropped(&seen), Some(true));
+
+    // This CLI wrote its session at init, so the next query resumes it.
+    session
+        .start_turn(fresh_turn(2, &thread, "exit-after-init", &cwd))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(dropped(&seen), None);
+
+    session
+        .start_turn(fresh_turn(3, &thread, "hello", &cwd))
+        .await
+        .unwrap();
+    let opens = opens(&log, 3).await;
+    let resumed: Vec<bool> = opens.iter().map(|l| l != "open resume=-").collect();
+    assert_eq!(resumed, [false, false, true], "{opens:?}");
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+/// T3's "opens a fresh session after a pre-init error result even while the old stream stays
+/// open" (#48908).
+#[tokio::test(flavor = "current_thread")]
+async fn a_pre_init_error_result_closes_the_query_and_the_retry_opens_fresh() {
+    let dir = Scratch::new("pre-init-error-result");
+    let (helper, log) = fake_host(&dir.0, false);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(fresh_turn(1, &thread, "pre-init-error-result", &cwd))
+        .await
+        .unwrap();
+    let seen = until(&mut events, is_terminal).await;
+    assert_eq!(seen.last().unwrap()["status"], "failed");
+    assert_eq!(dropped(&seen), Some(true));
+    session
+        .start_turn(fresh_turn(2, &thread, "hello", &cwd))
+        .await
+        .unwrap();
+    let opens = opens(&log, 2).await;
+    assert_eq!(opens, ["open resume=-", "open resume=-"]);
+    assert!(
+        std::fs::read_to_string(&log).unwrap().contains("\nclose\n"),
+        "the first query was not closed"
+    );
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+/// T3's "resumes in a fresh session after Claude Code reports its conversation gone" (#37610),
+/// "fails the resume of a conversation Claude Code reported gone in a later provider session"
+/// (#50227) and "does not wake a background continuation from Claude's conversation-not-found
+/// result" (#48683).
+#[tokio::test(flavor = "current_thread")]
+async fn a_conversation_claude_reports_gone_starts_fresh_even_after_an_idle_out() {
+    for text in ["conversation-missing", "conversation-missing-stderr"] {
+        let dir = Scratch::new(text);
+        let (helper, _) = fake_host(&dir.0, true);
+        let missing = crate::session::MissingSessions::default();
+        let open = |id: &str| {
+            let (tx, events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+            let session = ClaudeSession::open_with_ledgers(
+                id.into(),
+                "claudeAgent",
+                no_home_config(),
+                helper.clone(),
+                tx,
+                vec![],
+                Default::default(),
+                Default::default(),
+                missing.clone(),
+            );
+            (session, events)
+        };
+        let (session, mut events) = open("provider-session-missing-1");
+        let cwd = dir.cwd();
+        let thread = new_thread(&session, "full-access", &cwd).await;
+        // A persisted turn: this query resumes.
+        session
+            .start_turn(turn(2, &thread, text, "full-access", &cwd))
+            .await
+            .unwrap();
+        let seen = until(&mut events, is_terminal).await;
+        assert_eq!(seen.last().unwrap()["status"], "failed", "{text}");
+        if text == "conversation-missing-stderr" {
+            assert!(
+                seen.last().unwrap()["failure"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Claude Code could not find this conversation to resume."),
+                "{seen:?}"
+            );
+        }
+        // Let the end arrive, then check nothing asked for a wake.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(event) = events.try_recv() {
+            let event = serde_json::to_value(&event).unwrap();
+            assert_ne!(event["type"], "continuation.requested", "{text}: {event}");
+        }
+
+        // The same provider session: the next send starts fresh in the engine.
+        let next = session
+            .start_turn(turn(3, &thread, "hello", "full-access", &cwd))
+            .await;
+        assert!(
+            matches!(
+                &next,
+                Err(ProviderError::Failed {
+                    operation: "session/resume",
+                    ..
+                })
+            ),
+            "{text}: {next:?}"
+        );
+        session.close().await;
+
+        // A later provider session, after the first one idled out.
+        let (later, _events) = open("provider-session-missing-2");
+        let resumed = later
+            .resume_thread(conn_provider::ResumeThreadInput {
+                provider_thread: thread.clone(),
+                thread_id: Some("thread-live".into()),
+                model_selection: None,
+                runtime_policy: None,
+            })
+            .await;
+        assert!(
+            matches!(
+                &resumed,
+                Err(ProviderError::Failed {
+                    operation: "session/resume",
+                    ..
+                })
+            ),
+            "{text}: a new provider session resumed a conversation Claude Code reported gone"
+        );
+        later.close().await;
+        helper.stop_if_idle().await;
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_forked_skill_can_run_past_the_unanswered_request_budget() {
     use serde_json::json;
@@ -2034,6 +2290,7 @@ async fn resumed_claude_session_does_not_double_count_earlier_turns() {
             vec![],
             Default::default(),
             ledgers,
+            Default::default(),
         );
         (session, events)
     };

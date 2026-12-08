@@ -66,6 +66,7 @@ pub struct ClaudeProvider {
     status: std::sync::Mutex<Option<Value>>,
     applied_titles: session::AppliedTitles,
     model_ledgers: session::ModelLedgers,
+    missing_sessions: session::MissingSessions,
     text_only_models: text_generation::TextOnlyModels,
 }
 
@@ -87,6 +88,7 @@ impl ClaudeProvider {
             status: std::sync::Mutex::new(None),
             applied_titles: Default::default(),
             model_ledgers: Default::default(),
+            missing_sessions: Default::default(),
             text_only_models: Default::default(),
         }
     }
@@ -119,6 +121,7 @@ impl ClaudeProvider {
             status: std::sync::Mutex::new(Some(pending)),
             applied_titles: Default::default(),
             model_ledgers: Default::default(),
+            missing_sessions: Default::default(),
             text_only_models: Default::default(),
         }
     }
@@ -331,6 +334,7 @@ impl Provider for ClaudeProvider {
                 input.mcp_servers,
                 self.applied_titles.clone(),
                 self.model_ledgers.clone(),
+                self.missing_sessions.clone(),
             );
             Ok(OpenedSession {
                 session: Box::new(session),

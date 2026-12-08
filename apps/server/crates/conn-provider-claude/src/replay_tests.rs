@@ -397,9 +397,10 @@ fn a_killed_cli_fails_the_turn_with_a_transport_error() {
 fn every_recording_replays_without_skips_or_panics() {
     for (name, _) in testdata::cli_transcripts() {
         let replay = replay(name, "full-access");
-        // An unknown --resume id: the CLI answers with one `result` before any turn exists.
+        // An unknown --resume id: the CLI answers with one `result` before any turn exists,
+        // which is never a wake (T3 #48683).
         let expected: &[&str] = if name == "e09_resume_missing" {
-            &["result (no active turn)"]
+            &["result (conversation not found)"]
         } else {
             &[]
         };
@@ -1587,6 +1588,49 @@ fn custom_model_usage_waits_for_its_reported_capacity() {
             threshold.as_ref(),
             "{slug} result"
         );
+    }
+}
+
+/// T3's "measures $model outside the catalog against the window Claude reports" (#46029).
+#[test]
+fn a_1m_model_outside_the_catalog_learns_the_window_reported_without_its_suffix() {
+    let cases = [
+        ("gateway-model", "gateway-model"),
+        ("gateway-model[1m]", "gateway-model[1m]"),
+        // Claude Code drops `[1m]` from a Claude model id and reports usage under that id.
+        ("gateway/claude-opus-5-5[1m]", "gateway/claude-opus-5-5"),
+        ("gateway/claude-opus-5-5[1M]", "gateway/claude-opus-5-5"),
+    ];
+    for (i, (model, reported_as)) in (1..).zip(cases) {
+        let config = crate::ClaudeConfig::default().with_instance(Some(&json!({"config":{
+            "customModels":[model],
+        }})));
+        let models = crate::catalog::turn_models(&config.model_manifest, 0, &config.custom_models);
+        let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+        mapper.set_catalog(models);
+        let mut input = turn_input(i, &provider_thread("window"), "Continue.", "full-access");
+        input.model_selection.model = json!(model);
+        mapper.begin_turn(&input, "default");
+        mapper.handle(Inbound::from_value(
+            json!({"type":"assistant","uuid":"root",
+            "parent_tool_use_id":null,"message":{"id":"msg_gateway","model":reported_as,
+            "content":[],"usage":{"input_tokens":9667,"output_tokens":2}}}),
+        ));
+        let outputs = mapper.handle(Inbound::from_value(json!({
+            "type":"result","subtype":"success","is_error":false,"usage":{},"result":"ok",
+            "num_turns":1,"total_cost_usd":0,
+            "modelUsage":{reported_as:{"inputTokens":9667,"outputTokens":2,"contextWindow":1_048_576}},
+        })));
+        let usage = outputs
+            .into_iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::ProviderTurnUpdated { provider_turn, .. }) => {
+                    to_json(&provider_turn).get("tokenUsage").cloned()
+                }
+                _ => None,
+            })
+            .expect("a context usage update");
+        assert_eq!(usage["maxTokens"], json!(1_048_576), "{model}");
     }
 }
 

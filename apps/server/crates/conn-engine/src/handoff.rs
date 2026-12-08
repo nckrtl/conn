@@ -76,7 +76,14 @@ pub(crate) fn budget(
         .min(positive("autoCompactThreshold").unwrap_or(u64::MAX));
     let native = positive("usedTokens").unwrap_or(native_estimate);
     let current = json_bytes(&json!(user_text)) as u64 + attachment_allowance(attachments);
-    let reserve = ceil_div(window, 4).max(16_000).min(ceil_div(window, 2));
+    // A measured native session keeps compacting on its own, so it needs room for one turn,
+    // not a quarter of its window. Small windows would otherwise reserve all of themselves.
+    let quarter = if usage.is_null() {
+        ceil_div(window, 4)
+    } else {
+        0
+    };
+    let reserve = quarter.max(16_000).min(ceil_div(window, 2));
     let room = window as i128 - native as i128 - current as i128 - reserve as i128;
     room.clamp(0, history_byte_cap(token_cap) as i128) as u64
 }

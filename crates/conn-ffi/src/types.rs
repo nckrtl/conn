@@ -1004,6 +1004,61 @@ fn goal_status(thread: &ThreadShell) -> Option<FfiRowStatus> {
     })
 }
 
+/// The threads whose record the thread list needs in memory (desktop `sidebar_agent_parents`):
+/// a child that runs subagents now, and a parent whose native subagent has no run of its own,
+/// so its state lives on the parent's record.
+pub(crate) fn agent_parents<'p>(
+    shell: &ShellState,
+    projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+) -> std::collections::HashSet<String> {
+    use conn_contract::OrchestrationV2PendingBackgroundTask as BackgroundTask;
+    use conn_state::thread_details::ThreadAgentState;
+    let parents: std::collections::HashSet<&str> = shell
+        .every_thread()
+        .filter(|t| {
+            t.deleted_at.is_none()
+                && t.archived_at.is_none()
+                && ThreadAgentState::needs_parent_record(t)
+        })
+        .filter_map(|t| shell.agent_parent_id(t))
+        .collect();
+    shell
+        .every_thread()
+        .filter(|&t| {
+            if t.archived_at.is_some() || t.deleted_at.is_some() {
+                return false;
+            }
+            let parent = shell.agent_parent_id(t);
+            let live =
+                t.active_run_id.is_some() || conn_state::thread_details::shell_thread_live(t);
+            if parent.is_some()
+                && ((t.subagent_count.unwrap_or_default() > 0 && live)
+                    || t.pending_background_tasks
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|tasks| {
+                            tasks
+                                .iter()
+                                .any(|task| matches!(task, BackgroundTask::Subagent(_)))
+                        }))
+            {
+                return true;
+            }
+            parents.contains(t.id.as_str())
+                && (live
+                    || parent.is_some_and(|parent| {
+                        ThreadAgentState::for_child(t, projection(parent)).is_live()
+                    })
+                    || projection(&t.id).is_some_and(|thread| {
+                        thread
+                            .current_subagents()
+                            .any(|r| r.remote_child.is_none() && r.live())
+                    }))
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
 /// Active direct agents per parent, in shell order (desktop `SidebarAgents`). `projection` gives
 /// the threads the core holds in memory: a native subagent runs inside its parent's turn, so its
 /// state lives on the parent's record, and a child's record shows work on another machine.
@@ -2915,6 +2970,77 @@ mod tests {
         );
     }
 
+    /// A native subagent has no run of its own: its parent's record holds its state, so the
+    /// core holds a working parent open for the thread list (desktop `sidebar_agent_parents`).
+    #[test]
+    fn a_working_parent_of_a_native_subagent_is_held_for_its_record() {
+        let mut parent = thread_shell_json(
+            "t-parent",
+            "p-active",
+            "Parent",
+            "2026-11-22T12:00:00Z",
+            "running",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        parent["activeRunId"] = json!("run:t-parent:1");
+        parent["latestRunId"] = json!("run:t-parent:1");
+        let native = thread_shell_json(
+            "t-native",
+            "p-active",
+            "Native",
+            "2026-11-22T12:00:00Z",
+            "idle",
+            None,
+            Some("t-parent"),
+            None,
+            None,
+            None,
+        );
+        let quiet = thread_shell_json(
+            "t-quiet",
+            "p-active",
+            "Quiet",
+            "2026-11-22T11:00:00Z",
+            "completed",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let item: OrchestrationV2ShellStreamItem = serde_json::from_value(json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "schemaVersion": 1,
+                "snapshotSequence": 1,
+                "projects": [{
+                    "id": "p-active",
+                    "title": "Conn",
+                    "workspaceRoot": "/tmp/conn",
+                    "defaultModelSelection": null,
+                    "scripts": [],
+                    "createdAt": "2026-11-20T00:00:00Z",
+                    "updatedAt": "2026-11-20T00:00:00Z",
+                    "archivedAt": null
+                }],
+                "threads": [parent, native, quiet],
+                "archivedThreads": []
+            }
+        }))
+        .unwrap_or_else(|e| panic!("deserialize shell snapshot: {e}"));
+        let mut shell = ShellState::default();
+        shell.apply(item);
+        let held = agent_parents(&shell, |_| None);
+        assert_eq!(
+            held,
+            std::collections::HashSet::from(["t-parent".to_owned()])
+        );
+    }
+
     #[test]
     fn thread_summary_carries_the_current_provider_driver() {
         let thread = |id: &str, selection: serde_json::Value, instance: &str| {
@@ -3174,7 +3300,11 @@ mod tests {
         let quiet = snap.threads.iter().find(|t| t.id == "t-old").unwrap();
         assert!(quiet.agents.is_empty());
         assert_eq!(
-            snap.threads.iter().find(|t| t.id == "t-settled-new").unwrap().row_status,
+            snap.threads
+                .iter()
+                .find(|t| t.id == "t-settled-new")
+                .unwrap()
+                .row_status,
             Some(FfiRowStatus::Failed)
         );
         assert!(!snap.threads[0].settled);

@@ -2443,3 +2443,72 @@ async fn resumed_claude_session_does_not_double_count_earlier_turns() {
     session4.close().await;
     helper.stop_if_idle().await;
 }
+
+fn native_of(thread: &conn_contract::ProviderThread) -> String {
+    serde_json::to_value(thread).unwrap()["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn is_session_resume(result: &Result<(), ProviderError>) -> bool {
+    matches!(
+        result,
+        Err(ProviderError::Failed {
+            operation: "session/resume",
+            ..
+        })
+    )
+}
+
+/// The events delivered so far, without waiting for more.
+async fn drain(
+    events: &mut mpsc::Receiver<conn_provider::ProviderEvent>,
+) -> Vec<serde_json::Value> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(serde_json::to_value(&event).unwrap());
+    }
+    seen
+}
+
+/// A start whose session Claude Code already reported gone returns the recoverable
+/// `session/resume` error without a turn: T3 emits no turn update before the query opens, and
+/// a terminal failure would fail the run the engine is about to recover.
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_on_a_missing_session_emits_no_turn() {
+    let dir = Scratch::new("missing-no-turn");
+    let helper = claude_host(
+        HelperCommand::from_path(dir.0.join("missing-host.mjs")),
+        "claudeAgent",
+    );
+    let missing = crate::session::MissingSessions::default();
+    let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+    let session = ClaudeSession::open_with_ledgers(
+        "provider-session-missing-no-turn".into(),
+        "claudeAgent",
+        no_home_config(),
+        helper.clone(),
+        tx,
+        vec![],
+        Default::default(),
+        Default::default(),
+        missing.clone(),
+    );
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    missing.insert(&native_of(&thread));
+    let started = session
+        .start_turn(turn(2, &thread, "hello", "full-access", &cwd))
+        .await;
+    assert!(is_session_resume(&started), "{started:?}");
+    let seen = drain(&mut events).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| is_terminal(e) || e["type"] == "provider_turn.updated"),
+        "{seen:?}"
+    );
+    session.close().await;
+}

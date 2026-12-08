@@ -134,6 +134,27 @@ fn missing_session_err(native: &str) -> ProviderError {
     )
 }
 
+/// The recoverable error [`missing_session_err`] makes: the engine opens a fresh session.
+fn is_missing_session_err(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::Failed {
+            operation: "session/resume",
+            ..
+        }
+    )
+}
+
+/// Whether a new query for `native` resumes it. A persisted turn requires resume, also after
+/// an idle release (`hasPersistedProviderTurn`: nativeThreadHasTurns ?? providerTurnOrdinal > 1).
+fn launch_resumes(state: &State, input: &TurnInput, native: &str) -> bool {
+    state.resumable.contains(native)
+        || input
+            .native_thread_has_turns
+            .unwrap_or(input.provider_turn_ordinal > 1)
+        || conversation_head(&to_json(&input.provider_thread)).is_some()
+}
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// T3 gives `renameSession` 10 s.
 const RENAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1930,13 +1951,7 @@ impl ClaudeSession {
                 };
                 (plan, None)
             } else {
-                // A persisted turn requires resume, also after an idle release.
-                // `hasPersistedProviderTurn`: nativeThreadHasTurns ?? providerTurnOrdinal > 1.
-                let resume = state.resumable.contains(&native)
-                    || input
-                        .native_thread_has_turns
-                        .unwrap_or(input.provider_turn_ordinal > 1)
-                    || conversation_head(&thread).is_some();
+                let resume = launch_resumes(&state, input, &native);
                 // Claude Code reported this conversation gone: the engine starts a fresh one.
                 if resume && inner.missing_sessions.contains(&native) {
                     return Err(missing_session_err(&native));
@@ -2174,6 +2189,15 @@ impl ClaudeSession {
             }
             let stored = attachments::Budget::restore(&to_json(&input.provider_thread));
             let native = native_thread_id(&input.provider_thread);
+            // A resume of a session Claude Code reported gone fails before any turn opens, as
+            // T3 emits nothing before its query opens; the engine then recovers the run.
+            if let Some(native) = &native
+                && state.live.is_none()
+                && self.inner.missing_sessions.contains(native)
+                && launch_resumes(&state, &input, native)
+            {
+                return Err(missing_session_err(native));
+            }
             if state.attachment_thread == native {
                 state.attachment_budget.bytes = stored.bytes.max(state.attachment_budget.bytes);
                 state.attachment_budget.pages = stored.pages.max(state.attachment_budget.pages);
@@ -2230,6 +2254,9 @@ impl ClaudeSession {
                     let outs = if self.inner.start_abandoned(run_id) {
                         // The engine ended the run; the early turn ends as Stop ends a turn.
                         self.inner.lock().mapper.abandon_start()
+                    } else if is_missing_session_err(&error) {
+                        // A terminal here would fail the run the engine recovers.
+                        self.inner.lock().mapper.withdraw_start()
                     } else {
                         self.inner.lock().mapper.fail_start(&error.to_string())
                     };

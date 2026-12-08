@@ -1584,6 +1584,19 @@ impl<E: Env> Mapper<E> {
         out
     }
 
+    /// The start found its native session gone (`session/resume`), and the engine recovers the
+    /// run in a fresh session. The turn opened for it closes without a terminal, which would
+    /// end the run, and its prompt counts as dropped. T3 opens no turn before the query.
+    pub fn withdraw_start(&mut self) -> Vec<Out> {
+        self.drop_prompt();
+        let mut out = Vec::new();
+        if self.turn.is_some() {
+            self.finalize(TurnStatus::Failed, None, None, &mut out);
+        }
+        out.retain(|o| !matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))));
+        out
+    }
+
     pub fn fail_start(&mut self, detail: &str) -> Vec<Out> {
         let mut out = Vec::new();
         if self.turn.is_some() {

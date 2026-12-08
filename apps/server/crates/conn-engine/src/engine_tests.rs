@@ -2015,6 +2015,50 @@ async fn a_failed_turn_shows_its_error() {
     );
 }
 
+/// T3 #48908: a Claude CLI that exits before `init` drops its prompt and writes no session.
+/// `nativeThreadHasTurns` counts only accepted provider turns that were not dropped, so the
+/// first retry opens a fresh session instead of resuming one that never existed.
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_retry_after_a_pre_init_exit_opens_fresh() {
+    let db = TempDb::new("pre-init-exit");
+    let (engine, fake) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    for (command, text) in [("c2", "exit-before-init"), ("c3", "hello"), ("c4", "again")] {
+        dispatch(&engine, message("t1", command, text)).await;
+        until_run_ends(&mut thread).await;
+    }
+    assert_eq!(
+        *crate::lock(&fake.native_has_turns),
+        [Some(false), Some(false), Some(true)]
+    );
+}
+
+/// A failed turn that the native app accepted still counts as a turn to resume.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_after_an_accepted_failed_turn_resumes() {
+    let db = TempDb::new("accepted-fail");
+    let (engine, fake) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    for (command, text) in [("c2", "fail"), ("c3", "hello")] {
+        dispatch(&engine, message("t1", command, text)).await;
+        until_run_ends(&mut thread).await;
+    }
+    assert_eq!(
+        *crate::lock(&fake.native_has_turns),
+        [Some(false), Some(true)]
+    );
+}
+
 /// `activeProviderGoalForShell`: the shell shows the goal of the thread's active provider
 /// thread, as the GPUI thread list and the desktop goal banner read it.
 #[tokio::test(flavor = "current_thread")]

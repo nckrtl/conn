@@ -339,6 +339,42 @@ async fn antigravity_recovers_in_fresh_native_session_when_start_turn_loses_nati
     assert!(prompts[1].contains("second turn"), "{prompts:?}");
 }
 
+/// T3 `resumeFellBack`: the replacement native thread has no accepted attempts, so Claude
+/// opens it fresh instead of resuming a session that was never written.
+#[tokio::test]
+async fn lost_session_recovery_starts_the_replacement_native_thread_fresh() {
+    let db = TempDb::new("claude-lost-session-on-start-fresh");
+    let (engine, fake) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "create")).await;
+    dispatch(&engine, message("t1", "m1", "first turn")).await;
+    let first = run_to_end(&engine, "t1", "run:t1:1").await;
+    let first_native = first["providerThreads"][0]["nativeThreadRef"]["nativeId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    fake.fail_start_session_load_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    dispatch(&engine, message("t1", "m2", "second turn")).await;
+    let second = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(second["runs"][1]["status"], "completed");
+    let active_pt_id = second["thread"]["activeProviderThreadId"].as_str().unwrap();
+    let active_pt = second["providerThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pt| pt["id"] == active_pt_id)
+        .unwrap();
+    assert_ne!(
+        active_pt["nativeThreadRef"]["nativeId"].as_str().unwrap(),
+        first_native
+    );
+    assert_eq!(
+        *crate::lock(&fake.native_has_turns),
+        vec![Some(false), Some(false)]
+    );
+}
+
 /// T3's `forgetProviderThreadLoaded` (#37610): a failed start can leave its native thread
 /// gone, so the next start in the same live session asks the provider to resume it again.
 #[tokio::test]

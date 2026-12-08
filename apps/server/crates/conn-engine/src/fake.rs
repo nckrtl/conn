@@ -92,6 +92,8 @@ pub struct FakeProvider {
     /// The `nativeConversationHeadRef` of the provider thread each turn starts on. A rollback
     /// sets it to `rolled-back:<target>`, so a test sees which row a turn continues.
     pub turn_heads: Arc<Mutex<Vec<Value>>>,
+    /// The `nativeThreadHasTurns` each turn got, in order.
+    pub native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
     /// The text each turn got, in order: the user's, after any inline history.
     pub prompts: Arc<Mutex<Vec<String>>>,
     /// History injected into a native thread (`inject_history`): `(native id, items)`.
@@ -198,6 +200,7 @@ impl FakeProvider {
             calls: Arc::new(Mutex::new(vec![])),
             native_controls: Arc::default(),
             turn_heads: Arc::default(),
+            native_has_turns: Arc::default(),
             prompts: Arc::default(),
             injected: Arc::default(),
             injects: false,
@@ -418,6 +421,7 @@ struct FakeSession {
     calls: Arc<Mutex<Vec<String>>>,
     native_controls: Arc<Mutex<Vec<Value>>>,
     turn_heads: Arc<Mutex<Vec<Value>>>,
+    native_has_turns: Arc<Mutex<Vec<Option<bool>>>>,
     prompts: Arc<Mutex<Vec<String>>>,
     injected: Arc<Mutex<Vec<(String, Value)>>>,
     injects: bool,
@@ -585,6 +589,7 @@ impl Provider for FakeProvider {
                     calls: self.calls.clone(),
                     native_controls: self.native_controls.clone(),
                     turn_heads: self.turn_heads.clone(),
+                    native_has_turns: self.native_has_turns.clone(),
                     prompts: self.prompts.clone(),
                     injected: self.injected.clone(),
                     injects: self.injects,
@@ -647,6 +652,19 @@ fn provider_turn_row(turn: &Turn, status: &str, id: &str, ordinal: u32) -> Provi
             "nodeId": turn.root, "runAttemptId": format!("{}:attempt:1", turn.run_id),
             "nativeTurnRef": null, "ordinal": ordinal, "status": status,
             "startedAt": now, "completedAt": if status == "running" { Value::Null } else { json!(now) },
+        }}),
+    )
+}
+
+/// A failed provider turn whose prompt the native app never took (`promptDropped`).
+fn dropped_provider_turn(turn: &Turn) -> ProviderEvent {
+    let now = now_iso();
+    event(
+        json!({"type": "provider_turn.updated", "threadId": turn.thread_id, "providerTurn": {
+            "id": format!("turn:{}", turn.run_id), "providerThreadId": turn.provider_thread_id,
+            "nodeId": turn.root, "runAttemptId": format!("{}:attempt:1", turn.run_id),
+            "nativeTurnRef": null, "ordinal": turn.turn_ordinal, "status": "failed",
+            "startedAt": now, "completedAt": now, "promptDropped": true,
         }}),
     )
 }
@@ -956,6 +974,7 @@ impl Session for FakeSession {
             crate::lock(&self.turn_heads).push(
                 conn_contract::to_json(&input.provider_thread)["nativeConversationHeadRef"].clone(),
             );
+            crate::lock(&self.native_has_turns).push(input.native_thread_has_turns);
             let text = input.message.text.clone();
             crate::lock(&self.prompts).push(text.clone());
             #[cfg(test)]
@@ -1322,6 +1341,15 @@ impl Session for FakeSession {
                 "hook-interrupt" => {
                     started.push(provider_turn(&turn, "interrupted"));
                     started.push(hook_stopped(terminal(&turn, TurnStatus::Interrupted, None)));
+                }
+                // Claude's CLI exiting before `init`: it never took the prompt.
+                "exit-before-init" => {
+                    started.push(dropped_provider_turn(&turn));
+                    started.push(terminal(
+                        &turn,
+                        TurnStatus::Failed,
+                        Some(json!({"class": "provider_error", "message": "Claude Code exited before it started.", "code": null, "retryable": false})),
+                    ));
                 }
                 "fail" => started.push(terminal(
                     &turn,

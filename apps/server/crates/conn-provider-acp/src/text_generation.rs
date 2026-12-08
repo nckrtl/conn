@@ -144,7 +144,24 @@ impl Helper {
                 agy.then(|| crate::antigravity::setup_meta(&init, false, &[]))
                     .flatten(),
             );
-        let setup = peer.call("session/new", params, out).await?;
+        // As sessions do: "Authentication required" authenticates with the configured method
+        // or Grok's external auth provider (the AI router setup), never a browser sign-in, and
+        // asks once more.
+        let configured = self.antigravity.as_ref().map(|c| c.auth_method.as_str());
+        let setup = match peer
+            .call_reply("session/new", params.clone(), out, false)
+            .await?
+        {
+            Ok(setup) => setup,
+            Err(error) => match session::auth_after_required(&init, configured, &error) {
+                session::AuthAfterRequired::Authenticate { request, method_id } => {
+                    peer.call(request, J::V(json!({"methodId": method_id})), out)
+                        .await?;
+                    peer.call("session/new", params, out).await?
+                }
+                _ => return Err(failed("ACP session/new failed.")),
+            },
+        };
         if out.config_options.is_none() {
             out.config_options = setup.get("configOptions").cloned();
         }
@@ -277,6 +294,19 @@ impl Peer<'_> {
         output: &mut Output,
         skip_invalid_option: bool,
     ) -> ProviderResult<Value> {
+        self.call_reply(method, params, output, skip_invalid_option)
+            .await?
+            .map_err(|_| failed(format!("ACP {method} failed.")))
+    }
+
+    /// A call whose agent error comes back as it is (the outer error: the helper failed).
+    async fn call_reply(
+        &mut self,
+        method: &str,
+        params: J,
+        output: &mut Output,
+        skip_invalid_option: bool,
+    ) -> ProviderResult<Result<Value, CallError>> {
         let id = self
             .conn
             .send(method, params)
@@ -291,10 +321,10 @@ impl Peer<'_> {
                     && skip_invalid_option
                     && error.is_invalid_params_or_unknown_session() =>
                 {
-                    return Ok(Value::Null);
+                    return Ok(Ok(Value::Null));
                 }
                 Incoming::Reply { id: got, result } if got == id => {
-                    return result.map_err(|_| failed(format!("ACP {method} failed.")));
+                    return Ok(result);
                 }
                 Incoming::Notification { method, params } if method == "session/update" => {
                     let update = &params["update"];
@@ -526,6 +556,98 @@ mod tests {
             );
         }
         assert!(generation(true, true).await.is_err());
+    }
+
+    /// A Grok stub that asks for authentication on its first `session/new`, as Grok does with
+    /// its external auth provider and no cached token (the AI router setup). `external` says
+    /// whether it marks `grok.com` `_meta.external_provider` or offers a plain browser method.
+    async fn grok_needing_auth(external: bool) -> (ProviderResult<Value>, Vec<Value>) {
+        let root = std::env::temp_dir().join(format!("conn-text-auth-{}", conn_support::uuid_v4()));
+        let cwd = root.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let handle = tokio::runtime::Handle::current();
+        let spawn: Spawner = Arc::new(move || {
+            let (writer, mut frames) = mpsc::channel::<String>(16);
+            let (stdout, events) = mpsc::channel(16);
+            let log = log.clone();
+            handle.spawn(async move {
+                let id = "4ea64c7c-323b-40c2-954f-000000000002";
+                let mut authenticated = false;
+                while let Some(frame) = frames.recv().await {
+                    let frame: Value = serde_json::from_str(&frame).unwrap();
+                    let Some(method) = frame["method"].as_str() else { continue };
+                    log.lock().unwrap().push(json!({"method": method, "params": frame["params"]}));
+                    let mut method_meta = json!({"id": "grok.com", "name": "Grok"});
+                    if external {
+                        method_meta["_meta"] = json!({"external_provider": true});
+                    }
+                    let reply = match method {
+                        "initialize" => json!({"result": {"protocolVersion": 1, "authMethods": [method_meta]}}),
+                        "authenticate" => {
+                            authenticated = true;
+                            json!({"result": {"_meta": {"auth_mode": "External"}}})
+                        }
+                        "session/new" if !authenticated => json!({"error": {"code": -32000, "message": "Authentication required"}}),
+                        "session/new" => json!({"result": {"sessionId": id, "models": {"currentModelId": "m"}}}),
+                        "session/prompt" => {
+                            let update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "{\"title\":\"routed\"}"}});
+                            let message = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": id, "update": update}});
+                            if stdout.send(ProcEvent::Line(Line::Text(message.to_string()))).await.is_err() { break }
+                            json!({"result": {"stopReason": "end_turn"}})
+                        }
+                        _ => json!({"result": {}}),
+                    };
+                    let mut reply = reply;
+                    reply["jsonrpc"] = json!("2.0");
+                    reply["id"] = frame["id"].clone();
+                    if stdout.send(ProcEvent::Line(Line::Text(reply.to_string()))).await.is_err() { break }
+                }
+            });
+            Ok(session::Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let result = Helper {
+            spawner: spawn,
+            cwd: cwd.display().to_string(),
+            antigravity: None,
+        }
+        .generate(request("grok"))
+        .await;
+        std::fs::remove_dir_all(root).unwrap();
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn grok_text_generation_authenticates_with_its_external_provider() {
+        let (result, calls) = grok_needing_auth(true).await;
+        assert_eq!(result.unwrap(), json!({"title": "routed"}));
+        let methods: Vec<&str> = calls.iter().filter_map(|c| c["method"].as_str()).collect();
+        assert_eq!(
+            &methods[..4],
+            ["initialize", "session/new", "authenticate", "session/new"]
+        );
+        let auth = calls
+            .iter()
+            .find(|c| c["method"] == "authenticate")
+            .unwrap();
+        assert_eq!(auth["params"], json!({"methodId": "grok.com"}));
+    }
+
+    /// A plain browser method is never used: the generation fails without `authenticate`.
+    #[tokio::test]
+    async fn grok_text_generation_never_starts_a_browser_sign_in() {
+        let (result, calls) = grok_needing_auth(false).await;
+        assert!(result.is_err());
+        assert!(
+            !calls.iter().any(|c| c["method"] == "authenticate"),
+            "{calls:?}"
+        );
     }
 
     #[test]

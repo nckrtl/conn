@@ -77,13 +77,31 @@ write is built from `ordered::J`, which keeps T3's key order.
   `promptCapabilities.image`).
 - **Instance environment:** `~` is expanded only in `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and
   `GROK_HOME` (`HOME_PATH_VARIABLES`; `probe-conformance.mjs` checks the list).
-- **Another endpoint (Orbit's AI router):** two instance variables, no config field.
-  `GROK_MODELS_BASE_URL` (`http://<router>:8317/v1`) and `XAI_API_KEY` with
-  `"sensitive": true`, which moves to the secret store. The grok CLI 1.0.52 documents both
-  in its built-in docs ("Custom Models Endpoint"). Run by hand against a local stub, it asked
-  for `GET /v1/models` and sent `POST /v1/chat/completions` there, with
-  `Authorization: Bearer <key>`. `grok --help` has no such flag. The test is
-  `a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key` (`conn-server`
+- **Another endpoint (Orbit's AI router), proven live 2026-12-08 with grok 1.0.106 and
+  1.0.107:** the instance variables `GROK_MODELS_BASE_URL` (`http://<router>/v1`) and
+  `GROK_AUTH_PROVIDER_COMMAND`, a command that prints the router key from a sensitive
+  variable of the instance (`printf %s "$ROUTER_TOKEN"`, with `ROUTER_TOKEN` marked
+  `"sensitive": true`). The CLI then offers its `grok.com` method with
+  `_meta.external_provider`, answers `session/new` with -32000 until the client sends
+  `authenticate`, and does so (T3's `authenticateAfterRequired`, `setup_call_authenticating`).
+  **Deliberate difference from T3:** with no configured method, Conn authenticates only with a
+  method marked `_meta.external_provider: true`. T3 takes any untyped method. A signed-out
+  grok with no auth provider offers a plain `grok.com`, and authenticating with it starts a
+  browser sign-in that never answers. Conn instead returns that agent's
+  "Authentication required" at once. A configured method (Antigravity) is used as before.
+  Text generation (titles, commit messages) follows the same rule on its own `session/new`
+  (`auth_after_required`). An `authenticate` failure keeps its error untouched, labelled
+  `authenticate`: it is redacted like every ACP failure and classified by the flavor.
+  It lists models from `GET <base>/models` with the key as the bearer, and sends inference to
+  `POST <base>/chat/completions`. **`XAI_API_KEY` does not work against the router:** the CLI
+  probes the key at the endpoint's root and finds it unusable unless the endpoint answers as
+  xAI's API does. 1.0.52, 1.0.77, 1.0.106 and 1.0.107 all refuse every session with it.
+  `grok -p` refuses API keys altogether. **The router must answer `GET /v1/models` for the
+  key.** Orbit's router answered 401 there on 2026-12-08, so the live run used a local stand-in
+  that served the model list and forwarded the rest to the router unchanged. Leave
+  `GROK_MODELS_BASE_URL` set: without it, the CLI sends the provider's token to xAI's hosted
+  model catalog. The variables are passed through unchanged
+  (`a_posted_grok_instance_launches_the_cli_with_the_router_url_and_key`, `conn-server`
   `http.rs`).
 - **Prompt:** T3's instruction wrapper on the first prompt and when the mode or tools change,
   the runtime notes until a prompt carrying them succeeds; Grok's `_meta.promptId` and

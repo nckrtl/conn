@@ -248,9 +248,16 @@ Normalized in the comparison:
   member threads show partial progress excerpts.
 - **Subagents:** no recovery of running subagents after a restart (`getSubagentMessages` is
   offered by the helper but not used); `stopSubagent` and `background_tasks` are not sent.
-- **Background work:** not built: the re-emit when a new process clears a roster; the stale-latch
-  rules of `retireOfferedWake` (a continuation that never starts); held frames for tool calls
-  that a held root frame owns.
+- **Background work:** a server restart clears the persisted roster, and a thread whose latest
+  run completed under the stopped process waiting on a task of its provider thread, or whose
+  cut turn is continued, gets a continuation naming the stopped tasks (`conn-engine`'s
+  `restart.rs`, T3's `RestartContinuation.ts`). Unlike T3, a clean shutdown wakes too (Conn
+  keeps the roster through it), and one start wakes at most 4 threads (a `/loop`'s scheduled
+  wakeup counts as awaited work, as in T3); the limit of 3 continuations within 5
+  minutes is per thread. Not built: the same note when the CLI exits under a live server (T3's `provider_exit` cause); the
+  note in the next user turn for work nobody waited on, and for a run left `waiting`; the
+  stale-latch rules of `retireOfferedWake` (a continuation that never starts); held frames for
+  tool calls that a held root frame owns.
 - **Live command output:** a relative `CLAUDE_CODE_TMPDIR` resolves against the cwd as given;
   T3 uses the real path. Only the first 8 tailed calls of a turn are tailed.
 - **Task list:** starts from the task tools it sees; TS first reads the list Claude saved on
@@ -271,7 +278,10 @@ Normalized in the comparison:
   folder still stops a killed server's leftover CLIs at the next start.
 - **Wakes:** a Monitor event is told from finished work by "a Monitor runs and nothing
   finished" (T3 also checks the wake's result origin and the scheduled wakeup); a subagent
-  that Claude resumes by itself is not shown as running again.
+  that Claude resumes by itself is not shown as running again. A `task-notification` result
+  belongs to another turn even before the echo mode is known (T3 trusts the origin only once
+  it is): a resumed CLI reports the tasks its previous process left unfinished ahead of the
+  prompt, and in T3 that report ends the user's run empty.
 - **Stop without a running turn:** the engine reaches the provider, but writes none of T3's
   interrupt request and result items for the settled run.
 - **Titles:** none known. `Provider::generate_text` runs the CLI directly, as

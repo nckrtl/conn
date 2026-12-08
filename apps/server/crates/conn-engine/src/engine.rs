@@ -490,11 +490,12 @@ impl SqliteEngine {
         // copy cancels everything.
         store.reconcile_after_process_loss(config.recover_runs)?;
         let effects_wake = store.effects_wake.clone();
-        let (unfinished, pending_rollbacks, orphaned) = if config.recover_runs {
+        let (unfinished, pending_rollbacks, orphaned, rosters) = if config.recover_runs {
             (
                 store.unfinished_runs()?,
                 store.unsettled_rollbacks()?,
                 store.threads_with_live_native_subagents()?,
+                store.threads_with_background_rosters()?,
             )
         } else {
             Default::default()
@@ -559,16 +560,54 @@ impl SqliteEngine {
                 commands::hold_queue(&mut tx, thread_id)?;
             }
         }
+        // The background tasks on a roster ended with the process: every roster is cleared,
+        // and the agent hears which tasks the stopped process left unfinished.
+        let previous_start = if config.recover_runs {
+            tx.swap_server_start()?
+        } else {
+            None
+        };
+        let mut lost = std::collections::BTreeMap::new();
+        for thread_id in &rosters {
+            let work = crate::restart::lost_background_work(&mut tx, thread_id, previous_start)?;
+            lost.insert(thread_id.as_str(), work);
+        }
         for (thread_id, run) in unfinished
             .iter()
             .filter(|(_, run)| commands::is_active(run))
         {
+            let rosters = lost.remove(thread_id.as_str()).unwrap_or_default();
+            let work = crate::restart::LostRoster::fresh_work(&rosters, &run["providerThreadId"]);
             effects.extend(crate::restart::recover(
                 &mut tx,
                 thread_id,
                 run,
                 &config.restart_policy,
+                work,
             )?);
+        }
+        // A thread whose turn ended waiting on that work gets a continuation of its own: the
+        // latest few, so one start cannot begin a crowd of turns.
+        let mut wakes = vec![];
+        for (thread_id, rosters) in &lost {
+            wakes.extend(crate::restart::settled_wake(
+                &tx,
+                thread_id,
+                rosters,
+                &config.restart_policy,
+                previous_start,
+            )?);
+        }
+        wakes.sort_by_key(|wake| std::cmp::Reverse(wake.completed_at));
+        if wakes.len() > crate::restart::MAX_SETTLED_WAKES {
+            eprintln!(
+                "conn-engine: {} threads lost background work in the restart; waking the latest {}",
+                wakes.len(),
+                crate::restart::MAX_SETTLED_WAKES
+            );
+        }
+        for wake in wakes.iter().take(crate::restart::MAX_SETTLED_WAKES) {
+            effects.extend(crate::restart::continue_settled(&mut tx, wake)?);
         }
         // `recoverDelegatedTasks`: once recovery decided which runs continue, a delegated
         // child's tasks whose work ended with a cancelled run are published. So are those an
@@ -577,6 +616,7 @@ impl SqliteEngine {
             .iter()
             .map(|(id, _)| id.as_str())
             .chain(orphaned.iter().map(String::as_str))
+            .chain(rosters.iter().map(String::as_str))
             .collect();
         for thread_id in recovered {
             effects.extend(crate::families::finalize_tasks(&mut tx, thread_id)?);

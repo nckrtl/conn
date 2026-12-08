@@ -2360,13 +2360,23 @@ impl ClaudeSession {
                 .await
                 .map_err(|e| failed_err("start_turn", e.to_string()))?
                 .map_err(|e| failed_err("start_turn", e))?;
-        let options = launch::query_options(&inner.config, &input, env, &applied);
+        let mut options = launch::query_options(&inner.config, &input, env, &applied);
+        let scope = conn_provider_support::agent_scope::current();
+        let unit = launch::scope_query(&scope, &mut options, &input.thread_id).await;
         let mut query = inner.helper.open(options, json!({"stopHook": true}))?;
         let Some(rx) = query.take_events() else {
             return Err(failed_err("start_turn", "the query has no event stream"));
         };
         let handle = query.handle();
         let (ended_tx, ended) = watch::channel(false);
+        // T3's `onExit`: once the CLI is gone, reap what it left in its scope.
+        if let Some(unit) = unit {
+            let mut ended = ended.clone();
+            tokio::spawn(async move {
+                let _ = ended.wait_for(|ended| *ended).await;
+                scope.stop(&unit).await;
+            });
+        }
         let stopping = Arc::new(AtomicBool::new(false));
         let initial_ledger = if input.resume {
             inner.model_ledgers.get(&input.native_thread_id)

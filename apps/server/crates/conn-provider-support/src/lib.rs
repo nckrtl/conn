@@ -12,6 +12,7 @@
 //!
 //! Used by `conn-provider-claude` and `conn-provider-codex`. Id helpers take the driver kind.
 
+pub mod agent_scope;
 pub mod attachments;
 pub mod cli_args;
 pub mod elicitation;

@@ -211,6 +211,15 @@ pub async fn serve_with_instances(
             std::process::exit(1);
         }
     };
+    // Agent scopes (T3's `AgentScope`): on Linux with a systemd user manager, every provider
+    // CLI runs in its own scope under a memory-limited slice, so an agent's OOM kill stops
+    // the agent, not this server. Before recovery: agents a killed server left in this state
+    // folder's slice stop first. An inert copy starts no agents and stops none.
+    if !inert {
+        conn_provider_support::agent_scope::install(
+            conn_provider_support::agent_scope::AgentScope::start(&state_dir).await,
+        );
+    }
     for (root, title) in home::read_projects(&state_dir) {
         if !projects.iter().any(|(r, _)| *r == root) {
             projects.push((root, Some(title)));

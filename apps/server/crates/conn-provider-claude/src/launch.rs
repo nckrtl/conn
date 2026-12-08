@@ -504,6 +504,42 @@ pub fn device_text<'a>(config: &'a ClaudeConfig, input: &QueryInput) -> Option<&
 /// functions (`canUseTool`, `onUserDialog`, `onElicitation`), which the helper adds.
 ///
 /// `launch` is the instance's `launchArgs` as [`crate::launch_args::apply`] read them.
+/// Script entries the SDK runs through node; T3 does not scope them (`CLAUDE_SCRIPT_EXTENSIONS`).
+const SCRIPT_EXTENSIONS: [&str; 5] = [".js", ".mjs", ".tsx", ".ts", ".jsx"];
+
+/// Puts the CLI in its own agent scope, as T3's `ClaudeAdapterV2` does: the SDK runs
+/// `pathToClaudeCodeExecutable` with `executableArgs` before its own, so the scope's launcher
+/// becomes the executable. Returns the scope's unit.
+pub async fn scope_query(
+    scope: &conn_provider_support::agent_scope::AgentScope,
+    options: &mut Value,
+    thread_id: &str,
+) -> Option<String> {
+    let binary = options["pathToClaudeCodeExecutable"].as_str()?.to_owned();
+    if SCRIPT_EXTENSIONS.iter().any(|ext| binary.ends_with(ext)) {
+        return None;
+    }
+    let path = options["env"]["PATH"]
+        .as_str()
+        .map(std::ffi::OsString::from);
+    let target = conn_provider_support::agent_scope::ScopeTarget::thread("claude", thread_id);
+    let launch = scope.wrap(&binary, &[], target, path).await;
+    if launch.args.is_empty() {
+        return launch.unit;
+    }
+    let object = options.as_object_mut()?;
+    let mut args: Vec<Value> = launch.args.into_iter().map(Value::String).collect();
+    if let Some(Value::Array(existing)) = object.get("executableArgs") {
+        args.extend(existing.iter().cloned());
+    }
+    object.insert(
+        "pathToClaudeCodeExecutable".into(),
+        Value::String(launch.command),
+    );
+    object.insert("executableArgs".into(), Value::Array(args));
+    launch.unit
+}
+
 pub fn query_options(
     config: &ClaudeConfig,
     input: &QueryInput,
@@ -842,6 +878,40 @@ pub fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T3's `ClaudeAdapterV2`: a native CLI runs behind the scope's launcher through
+    /// `executableArgs`; a script entry is left to node.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_native_cli_runs_behind_the_agent_scope_launcher() {
+        use conn_provider_support::agent_scope::{AgentScope, RealHost};
+        let unchanged = json!({"pathToClaudeCodeExecutable": "/bin/true", "env": {}});
+        let mut options = unchanged.clone();
+        assert_eq!(
+            scope_query(&AgentScope::default(), &mut options, "t").await,
+            None
+        );
+        assert_eq!(options, unchanged, "off Linux nothing changes");
+
+        // A Linux host without a user manager: no scope, but the raised OOM score.
+        let scope = AgentScope::start_on(std::sync::Arc::new(RealHost), "/state", None, None).await;
+        let unit = scope_query(&scope, &mut options, "t").await;
+        assert_eq!(unit, None);
+        assert_eq!(options["pathToClaudeCodeExecutable"], "/bin/sh");
+        let args = options["executableArgs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "-c");
+        assert_eq!(args[2], "t3-agent");
+        assert_eq!(args[3], "/bin/true");
+
+        let mut script = json!({"pathToClaudeCodeExecutable": "/x/cli.mjs", "env": {}});
+        let before = script.clone();
+        assert_eq!(scope_query(&scope, &mut script, "t").await, None);
+        assert_eq!(script, before);
+    }
 
     #[test]
     fn an_instance_entry_shapes_the_config() {

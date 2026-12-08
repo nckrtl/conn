@@ -1597,7 +1597,9 @@ impl Inner {
         let mut spawning = self.spawning.lock().await;
         let spawned_at = std::time::SystemTime::now();
         let spawner = self.spawner.clone();
-        let task = spawning.insert(tokio::task::spawn_blocking(move || spawner()));
+        let task = spawning.insert(conn_provider_support::agent_scope::spawn_blocking(
+            move || spawner(),
+        ));
         let joined = task.await;
         *spawning = None;
         let spawned =

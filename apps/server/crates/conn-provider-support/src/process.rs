@@ -254,6 +254,37 @@ impl Process {
         events: mpsc::Sender<ProcEvent>,
         on_stderr: Option<StderrObserver>,
     ) -> io::Result<Process> {
+        Self::spawn_launch(spec, None, max_line_bytes, events, on_stderr)
+    }
+
+    /// [`Process::spawn_observing_stderr`] for a launch an [`AgentScope`] wrapped: once the
+    /// child has exited, the scope reaps what it left in its systemd scope
+    /// ([`AgentScope::stop`]), as T3's finalizers do.
+    ///
+    /// [`AgentScope`]: crate::agent_scope::AgentScope
+    /// [`AgentScope::stop`]: crate::agent_scope::AgentScope::stop
+    pub fn spawn_scoped(
+        launch: &crate::agent_scope::ScopedLaunch,
+        max_line_bytes: usize,
+        events: mpsc::Sender<ProcEvent>,
+        on_stderr: Option<StderrObserver>,
+    ) -> io::Result<Process> {
+        Self::spawn_launch(
+            &launch.spec,
+            launch.unit.clone(),
+            max_line_bytes,
+            events,
+            on_stderr,
+        )
+    }
+
+    fn spawn_launch(
+        spec: &LaunchSpec,
+        scope_unit: Option<String>,
+        max_line_bytes: usize,
+        events: mpsc::Sender<ProcEvent>,
+        on_stderr: Option<StderrObserver>,
+    ) -> io::Result<Process> {
         let mut command = build_command(spec);
         conn_support::spawn_guard::check(command.as_std());
         let mut child = command.spawn()?;
@@ -318,6 +349,7 @@ impl Process {
             tail,
             events,
             exited: exited_tx,
+            scope_unit,
         }));
         Ok(Process {
             pid,
@@ -440,6 +472,8 @@ struct Supervised {
     tail: Arc<Mutex<String>>,
     events: mpsc::Sender<ProcEvent>,
     exited: watch::Sender<bool>,
+    /// The agent scope the child ran in; reaped after the child.
+    scope_unit: Option<String>,
 }
 
 async fn supervise(s: Supervised) {
@@ -453,6 +487,7 @@ async fn supervise(s: Supervised) {
         tail,
         events,
         exited,
+        scope_unit,
     } = s;
     #[cfg(unix)]
     let status = {
@@ -492,6 +527,11 @@ async fn supervise(s: Supervised) {
         }))
         .await;
     let _ = exited.send(true);
+    // What the child left in its scope (`setsid` daemons outside its group), after the exit is
+    // reported; never a scope systemd is about to mark OOM-killed.
+    if let Some(unit) = scope_unit {
+        crate::agent_scope::current().stop(&unit).await;
+    }
 }
 
 #[cfg(unix)]

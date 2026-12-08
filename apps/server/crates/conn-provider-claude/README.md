@@ -269,10 +269,13 @@ Normalized in the comparison:
   Claude restores its 28 MiB and 100-page budgets from the provider thread.
 - **Not passed:** `ENABLE_TOOL_SEARCH`, the delegated child's prompt cache TTL, prompt suggestions, the
   device-tool text and hook (no device tools).
-- **Process:** no Linux `systemd-run` agent scope (T3's `AgentScope`; macOS and containers
-  without systemd have none either). T3 records each CLI before it opens the fd 4 gate, so a
-  restarted server can reap survivors (`ProviderProcesses`); the helper opens the gate at once
-  and nothing reaps after a restart.
+- **Process:** on Linux the CLI runs in its own `systemd-run --user` agent scope, as T3's
+  `AgentScope` puts it (`conn_provider_support::agent_scope`, `launch::scope_query`): the
+  scope's launcher becomes `pathToClaudeCodeExecutable`, with the rest in `executableArgs`.
+  A script entry (`.js`, `.mjs`, ...) is not scoped, as in T3. T3 records each CLI before it
+  opens the fd 4 gate, so a restarted server can reap survivors (`ProviderProcesses`); the
+  helper opens the gate at once and nothing reaps after a restart. The agent slice per state
+  folder still stops a killed server's leftover CLIs at the next start.
 - **Wakes:** a Monitor event is told from finished work by "a Monitor runs and nothing
   finished" (T3 also checks the wake's result origin and the scheduled wakeup); a subagent
   that Claude resumes by itself is not shown as running again. A `task-notification` result

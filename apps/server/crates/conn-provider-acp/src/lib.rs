@@ -49,6 +49,7 @@ use conn_contract::{ProviderCapabilities, ProviderInstanceId, from_json, to_json
 use conn_provider::{
     BoxFuture, OpenSessionInput, OpenedSession, Provider, ProviderError, ProviderResult,
 };
+use conn_provider_support::agent_scope;
 use conn_provider_support::ids::{Env, SystemEnv};
 use conn_provider_support::process::{LaunchSpec, Process};
 use serde_json::json;
@@ -135,8 +136,33 @@ pub(crate) async fn initialize_probe(
     cwd: &std::path::Path,
     timeout: Duration,
 ) -> Option<serde_json::Value> {
+    initialize_probe_in(
+        agent_scope::current(),
+        flavor,
+        binary,
+        environment,
+        cwd,
+        timeout,
+    )
+    .await
+}
+
+/// [`initialize_probe`] with a given agent scope.
+async fn initialize_probe_in(
+    scope: agent_scope::AgentScope,
+    flavor: &Flavor,
+    binary: &str,
+    environment: &[(String, String)],
+    cwd: &std::path::Path,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     let launch = (flavor.launch)(binary, None, environment);
-    let spawned = process_spawner(launch, cwd.display().to_string())().ok()?;
+    // The spawn, and the agent scope's wait on the runtime, run off the runtime thread.
+    let spawner = scope_spawner(scope, launch, cwd.display().to_string(), None);
+    let spawned = agent_scope::spawn_blocking(move || spawner())
+        .await
+        .ok()?
+        .ok()?;
     let (connection, mut incoming) =
         connection::Connection::start(spawned.writer, spawned.events, session::EVENT_CAPACITY);
     // Nothing is served during the probe; agent frames are read and dropped.
@@ -370,7 +396,21 @@ fn launch_runtime_mode(input: &OpenSessionInput) -> String {
     }
 }
 
-fn process_spawner(launch: Launch, cwd: String) -> session::Spawner {
+/// Starts the agent in its own agent scope (T3's `AcpSessionRuntime`, `name: "acp"`), whose
+/// OOM kill fails `thread`'s turn as out of memory. Blocking: the session runs it on a
+/// blocking thread.
+fn process_spawner(launch: Launch, cwd: String, thread: Option<String>) -> session::Spawner {
+    scope_spawner(agent_scope::current(), launch, cwd, thread)
+}
+
+/// [`process_spawner`] in a given agent scope. Call the spawner through
+/// [`agent_scope::spawn_blocking`].
+fn scope_spawner(
+    scope: agent_scope::AgentScope,
+    launch: Launch,
+    cwd: String,
+    thread: Option<String>,
+) -> session::Spawner {
     Arc::new(move || {
         let spec = LaunchSpec {
             program: PathBuf::from(&launch.program),
@@ -379,8 +419,14 @@ fn process_spawner(launch: Launch, cwd: String) -> session::Spawner {
             env_remove: launch.env_remove.clone(),
             env_set: launch.env.clone(),
         };
+        let target = agent_scope::ScopeTarget {
+            name: "acp",
+            thread_id: thread.clone(),
+            ..Default::default()
+        };
+        let launch = scope.wrap_spec_blocking(spec, target);
         let (events_tx, events) = mpsc::channel(session::EVENT_CAPACITY);
-        let process = Process::spawn(&spec, MAX_LINE_BYTES, events_tx)?;
+        let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, events_tx, None)?;
         let writer = process.writer();
         Ok(session::Spawned {
             writer,
@@ -449,7 +495,7 @@ impl Provider for AcpProvider {
             }
             let cwd = request.cwd.clone();
             text_generation::Helper {
-                spawner: process_spawner(self.launch(Some("approval-required")), cwd.clone()),
+                spawner: process_spawner(self.launch(Some("approval-required")), cwd.clone(), None),
                 cwd,
                 antigravity: None,
             }
@@ -528,7 +574,7 @@ impl Provider for AcpProvider {
             let (tx, events) = mpsc::channel(session::EVENT_CAPACITY);
             let (session, _) = AcpSession::open(
                 config,
-                process_spawner(launch, cwd.clone()),
+                process_spawner(launch, cwd.clone(), Some(input.thread_id.to_string())),
                 session::system_env(),
                 tx,
             )
@@ -615,5 +661,34 @@ pub mod testing {
             model_selection: field(&v["modelSelection"]),
             runtime_policy: field(&v["runtimePolicy"]),
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_scope_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use conn_provider_support::agent_scope::{AgentScope, RealHost};
+
+    /// The Grok status probe starts its agent from a task. With a live agent scope (any Linux
+    /// host, even one without a user manager) the scope's wait on the runtime must run off the
+    /// runtime thread; inline, Tokio panics, and a release server aborts at boot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_grok_probe_spawns_off_the_runtime_thread_with_a_live_scope() {
+        let scope =
+            AgentScope::start_on(Arc::new(RealHost), "/state", None, std::env::var_os("PATH"))
+                .await;
+        let cwd = std::env::temp_dir();
+        let answer = super::initialize_probe_in(
+            scope,
+            &crate::flavor::GROK,
+            "/bin/cat",
+            &[],
+            &cwd,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(answer, None, "`cat` is no ACP agent");
     }
 }

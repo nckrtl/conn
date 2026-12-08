@@ -199,6 +199,8 @@ export const RUN_KNOBS = [
   "REPLAY_MCP_CAPTURE", "RSS_TURNS", "RSS_SETTINGS", "STREAM", "REOPEN", "IDLE_MS", "CHECKPOINTS",
   // T3's `handoffTokenCapConfig`: the history a context handoff may carry.
   "T3CODE_CONTEXT_HANDOFF_TOKEN_CAP",
+  // agent_scope_live's lower MemoryMax for the agents slice (`AGENT_SLICE_MAX=400M`).
+  "AGENT_SLICE_MAX",
 ];
 
 /** What the cargo runner sets itself, whatever the shell has. */
@@ -232,6 +234,8 @@ export const RUN_DROPPED = [
   "TYPESAFE_API_KEY", "TYPESAFE_API_URL", "TYPESAFE_MODEL",
   // Host TLS trust override: never passed to tests; managed/notices sets its own in a child process.
   "SSL_CERT_FILE",
+  // The user's systemd manager (agent_scope.rs): a test run must not start real agent scopes.
+  "XDG_RUNTIME_DIR",
 ];
 
 /** The prefix of the cargo runner's temp folders: `conn-run-<runner pid>-XXXXXX`. */

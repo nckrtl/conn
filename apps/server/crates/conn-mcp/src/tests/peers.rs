@@ -354,6 +354,8 @@ async fn a_peer_links_work_stays_within_its_link() {
                 "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"}}),
         )
         .await;
+    // The steer below goes into this turn; before the turn is live, a steer queues instead.
+    super::until_provider_turn(&f, started["threadId"].as_str().unwrap()).await;
     let projection = f
         .service
         .config

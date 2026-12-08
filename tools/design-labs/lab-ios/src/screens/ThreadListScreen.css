@@ -245,20 +245,24 @@
 .m-subagent-nested {
   padding-left: 68px;
 }
+/* Same gaps as the main branch: the trunk starts 5pt below the subagent's icon and the elbow
+   stops 10.5pt before the agent icon. */
 .m-subagent-nested::after {
   left: 45.5px;
-  top: -11px;
-  height: 33px;
+  /* The provider glyph is 18pt in a 20pt box: start 5pt below the glyph itself. */
+  top: -10px;
+  height: 32px;
 }
 /* The parent trunk runs on past a nested row to the next subagent. */
 .m-subagent-nested + .m-subagent:not(.m-subagent-nested)::after {
   top: -78px;
   height: 100px;
 }
+/* 18pt, the size of the provider icons, so the gap to the elbow reads the same. */
 .m-nested-agent-icon {
   display: flex;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   color: var(--color-foreground-muted);
 }
 .m-nested-agent-icon svg {

@@ -320,21 +320,78 @@ fn mcp_server_config(server: &McpServer) -> Vec<(String, Value)> {
     ]
 }
 
-/// `thread/start` and `thread/resume` share these (`codexThreadRuntimeParams`).
+/// The model and reasoning effort a thread loads with (`codexThreadRuntimeParams`' `model`
+/// and `reasoningEffort`). Both absent: Codex uses the thread's saved model and config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl ThreadModel {
+    /// The selection's model at its effort ([`reasoning_effort`]).
+    pub fn of(catalog: &Value, selection: &ModelSelection) -> Self {
+        Self {
+            model: Some(selection_model(selection)),
+            effort: reasoning_effort(catalog, selection),
+        }
+    }
+
+    /// Only the effort: a reload that keeps the thread's saved model.
+    pub fn effort_only(catalog: &Value, selection: &ModelSelection) -> Self {
+        Self {
+            model: None,
+            effort: reasoning_effort(catalog, selection),
+        }
+    }
+}
+
+/// `thread/start`, `thread/resume` and `thread/fork` share these (`codexThreadRuntimeParams`).
+/// A loaded thread runs at its load effort and ignores a higher `turn/start` effort, so the
+/// effort goes in the thread's config as `model_reasoning_effort`.
 pub fn thread_params(
     app_thread_id: Option<&str>,
     cwd: Option<&str>,
-    model: Option<&str>,
+    model: &ThreadModel,
     mcp: &[McpServer],
 ) -> Value {
-    let mut params = json!({ "config": thread_config(app_thread_id, mcp) });
+    let mut config = thread_config(app_thread_id, mcp);
+    if let Some(effort) = &model.effort {
+        config["model_reasoning_effort"] = json!(effort);
+    }
+    let mut params = json!({ "config": config });
     if let Some(cwd) = cwd {
         params["cwd"] = json!(cwd);
     }
-    if let Some(model) = model {
+    if let Some(model) = &model.model {
         params["model"] = json!(model);
     }
     params
+}
+
+/// `codexReasoningEffort`: the selection's effort, else the catalog's default for the model,
+/// else `codexDefaultReasoningEffortOverride`. Without one Codex falls back to config.toml,
+/// which may name an effort the model rejects.
+pub fn reasoning_effort(catalog: &Value, selection: &ModelSelection) -> Option<String> {
+    let model = selection_model(selection);
+    selection_option(selection, "reasoningEffort")
+        .or_else(|| {
+            catalog["models"]
+                .as_array()?
+                .iter()
+                .find(|m| m["slug"] == model.as_str())?["capabilities"]["optionDescriptors"]
+                .as_array()?
+                .iter()
+                .find(|d| d["id"] == "reasoningEffort" && d["type"] == "select")?["currentValue"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .or_else(|| default_effort_override(&model).map(str::to_owned))
+}
+
+/// `codexDefaultReasoningEffortOverride`.
+fn default_effort_override(model: &str) -> Option<&'static str> {
+    model.starts_with("gpt-6-astra").then_some("medium")
 }
 
 /// `codexRuntimeModeTurnDefaults`: approval policy, reviewer, sandbox.
@@ -451,12 +508,17 @@ pub fn thread_load_selection(selection: &ModelSelection) -> ModelSelection {
 
 /// `turn/start` params (`buildCodexTurnStartParams`), without Cyber Access and app context.
 /// `t3_tools` is set when the thread has T3's MCP server: the turn then carries T3's
-/// `additionalContext`.
+/// `additionalContext`. `catalog` is the live model catalog, for the default effort.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the turn/start inputs of buildCodexTurnStartParams"
+)]
 pub fn turn_start_params(
     native_thread_id: &str,
     input: Value,
     policy: &RuntimePolicy,
     selection: &ModelSelection,
+    catalog: &Value,
     configured_summary: Option<&str>,
     t3_tools: Option<ToolAvailability>,
     app_context: &[conn_provider::AppContextEntry],
@@ -472,11 +534,7 @@ pub fn turn_start_params(
         .map(decode_sandbox_policy)
         .unwrap_or(sandbox);
     let model = selection_model(selection);
-    let effort = selection_option(selection, "reasoningEffort").or_else(|| {
-        model
-            .starts_with("gpt-6-astra")
-            .then(|| "medium".to_owned())
-    });
+    let effort = reasoning_effort(catalog, selection);
     let service_tier = service_tier(selection);
     let mut settings = json!({ "model": model });
     if let Some(effort) = &effort {
@@ -688,7 +746,7 @@ mod tests {
             url: "http://127.0.0.1:3773/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer abc".into())],
         };
-        let config = &thread_params(Some("t1"), None, None, &[server])["config"];
+        let config = &thread_params(Some("t1"), None, &ThreadModel::default(), &[server])["config"];
         let main = &config["mcp_servers.conn"];
         let direct = &config["mcp_servers.conn-direct"];
         assert_eq!(
@@ -701,6 +759,72 @@ mod tests {
         );
         assert_eq!(direct["http_headers"]["Authorization"], "Bearer abc");
         assert_eq!(main["tool_timeout_sec"], MCP_TOOL_TIMEOUT_SECS);
+    }
+
+    /// T3 #45953 and #47811 (`codexReasoningEffort`): a thread loads at the selected effort,
+    /// else at the catalog's default for its model, else at the model's override; never at
+    /// config.toml's. `turn/start` uses the same effort.
+    #[test]
+    fn threads_and_turns_run_at_the_selected_or_catalog_default_effort() {
+        let catalog = json!({"models": [{"slug": "gpt-6-luna", "capabilities": {
+            "optionDescriptors": [{"id": "reasoningEffort", "label": "Reasoning", "type": "select",
+                "options": [{"id": "low", "label": "Low"},
+                    {"id": "medium", "label": "Medium", "isDefault": true},
+                    {"id": "high", "label": "High"}],
+                "currentValue": "medium"}]}}]});
+        let select = |value: Value| -> ModelSelection { from_json(value).unwrap() };
+        let unselected = select(json!({"instanceId": "codex", "model": "gpt-6-luna"}));
+        let high = select(json!({"instanceId": "codex", "model": "gpt-6-luna",
+            "options": [{"id": "reasoningEffort", "value": "high"}]}));
+        let astra = select(json!({"instanceId": "codex", "model": "gpt-6-astra"}));
+        let unknown = select(json!({"instanceId": "codex", "model": "other"}));
+
+        let load = |model: &ThreadModel| thread_params(Some("t1"), Some("/w"), model, &[]);
+        let start = load(&ThreadModel::of(&catalog, &unselected));
+        assert_eq!(start["model"], "gpt-6-luna");
+        assert_eq!(start["config"]["model_reasoning_effort"], "medium");
+        let resumed = load(&ThreadModel::of(&catalog, &high));
+        assert_eq!(resumed["config"]["model_reasoning_effort"], "high");
+        assert_eq!(
+            load(&ThreadModel::of(&catalog, &astra))["config"]["model_reasoning_effort"],
+            "medium"
+        );
+        let none = load(&ThreadModel::of(&catalog, &unknown));
+        assert!(
+            none["config"].get("model_reasoning_effort").is_none(),
+            "{none}"
+        );
+        let saved = load(&ThreadModel::default());
+        assert!(saved.get("model").is_none());
+        assert!(saved["config"].get("model_reasoning_effort").is_none());
+        let reload = load(&ThreadModel::effort_only(&catalog, &high));
+        assert!(reload.get("model").is_none());
+        assert_eq!(reload["config"]["model_reasoning_effort"], "high");
+
+        let policy: RuntimePolicy = from_json(
+            json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
+        )
+        .unwrap();
+        let turn = |selection: &ModelSelection| {
+            turn_start_params(
+                "th",
+                json!([]),
+                &policy,
+                selection,
+                &catalog,
+                None,
+                None,
+                &[],
+            )
+        };
+        let params = turn(&unselected);
+        assert_eq!(params["effort"], "medium");
+        assert_eq!(
+            params["collaborationMode"]["settings"]["reasoning_effort"],
+            "medium"
+        );
+        assert_eq!(turn(&high)["effort"], "high");
+        assert!(turn(&unknown).get("effort").is_none());
     }
 
     #[test]
@@ -788,12 +912,30 @@ mod tests {
             key: "mcp_app_item_1".into(),
             text: "chart shows 3".into(),
         };
-        let params = turn_start_params("th", json!([]), &policy, &selection, None, None, &[entry]);
+        let params = turn_start_params(
+            "th",
+            json!([]),
+            &policy,
+            &selection,
+            &Value::Null,
+            None,
+            None,
+            &[entry],
+        );
         assert_eq!(
             params["additionalContext"],
             json!({"mcp_app_item_1": {"kind": "untrusted", "value": "chart shows 3"}})
         );
-        let params = turn_start_params("th", json!([]), &policy, &selection, None, None, &[]);
+        let params = turn_start_params(
+            "th",
+            json!([]),
+            &policy,
+            &selection,
+            &Value::Null,
+            None,
+            None,
+            &[],
+        );
         assert!(params.get("additionalContext").is_none());
     }
 
@@ -815,6 +957,7 @@ mod tests {
             .unwrap(),
             &policy,
             &selection,
+            &Value::Null,
             None,
             None,
             &[],

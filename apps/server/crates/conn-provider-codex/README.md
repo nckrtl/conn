@@ -302,12 +302,19 @@ offer Force stop. Proof: `an_unconfirmed_stop_times_out_and_keeps_the_turn_open`
 ## Version tie
 
 The crate reads the few fields it uses by name and tolerates new ones. Unknown methods and
-items are skipped and logged once each. `TESTED_CLI_VERSION` (0.167.0) names the release
-whose printed schema was checked (the installed CLI); the T3 server manages 0.166.0 at the
-pinned commit (`CodexInstallation.ts`), and the recordings come from 0.156.1 (25 of 28),
-0.157.0 (`command_output_streaming`), 0.124.0-alpha.3 (`thread_fork_native_prior_turn`) and
-0.120.0 (`delegated_task_status`); a newer minor version logs a warning at start-up. When the
-CLI changes a field the mapper reads, the replay tests do not notice; the live tests do.
+items are skipped and logged once each. `TESTED_CLI_VERSION` (0.174.0) names the release
+whose printed schema was checked and that a live turn was recorded against
+(`live_0174_reasoning`: reasoning, a command, reasoning, the answer; every frame maps). The
+T3 server manages 0.166.0 at the pinned commit (`CodexInstallation.ts`), and the TS
+recordings come from 0.156.1 (25 of 28), 0.157.0 (`command_output_streaming`),
+0.124.0-alpha.3 (`thread_fork_native_prior_turn`) and 0.120.0 (`delegated_task_status`); a
+newer minor version logs a warning at start-up. When the CLI changes a field the mapper
+reads, the replay tests do not notice; the live tests do.
+
+0.174.0 turns `concurrent_reasoning_summaries` on by default (openai/codex#62903). T3 and
+Conn already set it per thread (`CODEX_THREAD_CONFIG`), so nothing changes: each summary part
+comes whole after its `item/reasoning/summaryPartAdded`, and the mapper keys every part by
+turn, item and `summaryIndex`, one reasoning item each.
 
 Typed upstream definitions were measured and not used:
 

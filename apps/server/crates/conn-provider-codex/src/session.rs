@@ -165,7 +165,7 @@ impl CodexSession {
             })
             .await?;
         capacity::wait_for_writer(inner).await;
-        let model = launch::selection_model(&input.model_selection);
+        let model = launch::ThreadModel::of(&crate::lock(&inner.catalog), &input.model_selection);
         if inner.lock().thread.is_none() {
             let native = native_thread_id(&input.provider_thread)
                 .ok_or_else(|| failed("start_turn", "provider thread has no native Codex id"))?;
@@ -176,7 +176,7 @@ impl CodexSession {
         let native = inner
             .unless_abandoned(
                 run_id,
-                inner.loaded_thread(Some(&input.runtime_policy), Some(&model)),
+                inner.loaded_thread(Some(&input.runtime_policy), &model),
             )
             .await?;
         inner.check_open()?;
@@ -262,12 +262,16 @@ impl CodexSession {
                         .await
                         .map_err(call_failed("thread/unsubscribe"))?;
                     inner.server.forget_loaded(native);
+                    let model = launch::ThreadModel::effort_only(
+                        &crate::lock(&inner.catalog),
+                        &input.model_selection,
+                    );
                     inner
                         .resume_with_stdio(
                             native,
                             Some(input.thread_id.as_str()),
                             None,
-                            None,
+                            &model,
                             true,
                             Some(current),
                             Some(&mut closes),
@@ -290,18 +294,18 @@ impl CodexSession {
                 device: s.device_tools,
                 ..ToolAvailability::default()
             });
+        let catalog = crate::lock(&inner.catalog).clone();
         let mut params = launch::turn_start_params(
             native,
             codex_input,
             &input.runtime_policy,
             &input.model_selection,
+            &catalog,
             summary,
             t3_tools,
             &input.app_context,
         );
-        if let Some(program) =
-            launch::cyber_program(&crate::lock(&inner.catalog), &input.model_selection)
-        {
+        if let Some(program) = launch::cyber_program(&catalog, &input.model_selection) {
             params["cyberAccessProgram"] = json!(program);
         }
         {
@@ -1068,11 +1072,22 @@ impl Inner {
         }
     }
 
+    /// The model and effort a resume or fork loads with: none without a selection, so Codex
+    /// keeps the thread's saved ones.
+    fn thread_model(
+        &self,
+        selection: Option<&conn_contract::ModelSelection>,
+    ) -> launch::ThreadModel {
+        selection
+            .map(|s| launch::ThreadModel::of(&crate::lock(&self.catalog), s))
+            .unwrap_or_default()
+    }
+
     async fn thread_params(
         &self,
         thread: Option<&str>,
         cwd: Option<&str>,
-        model: Option<&str>,
+        model: &launch::ThreadModel,
     ) -> ProviderResult<(Value, Vec<String>)> {
         let config = self.config(cwd).await.map_err(call_failed("config/read"))?;
         let stdio = stdio_mcp_server_names(&config).unwrap_or_default();
@@ -1084,7 +1099,7 @@ impl Inner {
         &self,
         thread: Option<&str>,
         cwd: Option<&str>,
-        model: Option<&str>,
+        model: &launch::ThreadModel,
         stdio_servers: &[String],
     ) -> Value {
         let mut params = launch::thread_params(thread, cwd, model, &self.lock().mcp_servers);
@@ -1101,7 +1116,7 @@ impl Inner {
     async fn loaded_thread(
         &self,
         policy: Option<&conn_provider::RuntimePolicy>,
-        model: Option<&str>,
+        model: &launch::ThreadModel,
     ) -> ProviderResult<String> {
         let (native, loaded_on) = self
             .lock()
@@ -1132,7 +1147,7 @@ impl Inner {
         native: &str,
         app_thread: Option<&str>,
         cwd: Option<&str>,
-        model: Option<&str>,
+        model: &launch::ThreadModel,
         force: bool,
     ) -> ProviderResult<Value> {
         self.resume_with_stdio(native, app_thread, cwd, model, force, None, None)
@@ -1148,7 +1163,7 @@ impl Inner {
         native: &str,
         app_thread: Option<&str>,
         cwd: Option<&str>,
-        model: Option<&str>,
+        model: &launch::ThreadModel,
         force: bool,
         preloaded_stdio: Option<&[String]>,
         prewatched_closes: Option<&mut tokio::sync::broadcast::Receiver<String>>,
@@ -2056,7 +2071,7 @@ impl Session for CodexSession {
                         &native,
                         input.provider_thread.app_thread_id.as_deref(),
                         None,
-                        None,
+                        &launch::ThreadModel::default(),
                         true,
                     )
                     .await?;
@@ -2132,12 +2147,13 @@ impl Session for CodexSession {
                     })
                     .await;
             }
-            let model = launch::selection_model(&input.model_selection);
+            let model =
+                launch::ThreadModel::of(&crate::lock(&inner.catalog), &input.model_selection);
             let (mut params, stdio_servers) = inner
                 .thread_params(
                     Some(input.thread_id.as_str()),
                     input.runtime_policy.cwd.as_deref(),
-                    Some(&model),
+                    &model,
                 )
                 .await?;
             if input
@@ -2211,16 +2227,10 @@ impl Session for CodexSession {
                     .remember_root_thread(&native, row.clone(), false);
                 state.mapper.hold_goal_updates(&native);
             }
-            let model = input.model_selection.as_ref().map(launch::selection_model);
+            let model = inner.thread_model(input.model_selection.as_ref());
             let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
             let result = inner
-                .resume(
-                    &native,
-                    app_thread.as_deref(),
-                    cwd.as_deref(),
-                    model.as_deref(),
-                    true,
-                )
+                .resume(&native, app_thread.as_deref(), cwd.as_deref(), &model, true)
                 .await;
             let result = match result {
                 Ok(result) => result,
@@ -2596,7 +2606,13 @@ impl Session for CodexSession {
                 if !loaded {
                     let app_thread = thread_row["appThreadId"].as_str().map(str::to_owned);
                     inner
-                        .resume(&native, app_thread.as_deref(), None, None, true)
+                        .resume(
+                            &native,
+                            app_thread.as_deref(),
+                            None,
+                            &launch::ThreadModel::default(),
+                            true,
+                        )
                         .await?;
                 }
                 let kept_native_turn_id = row["nativeConversationHeadRef"]["nativeId"]
@@ -2660,13 +2676,13 @@ impl Session for CodexSession {
                 }
             };
             // `codexThreadRuntimeParams`: the fork's own model and cwd, left out when absent.
-            let model = input.model_selection.as_ref().map(launch::selection_model);
+            let model = inner.thread_model(input.model_selection.as_ref());
             let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
             let (mut params, stdio_servers) = inner
                 .thread_params(
                     Some(input.target_thread_id.as_str()),
                     cwd.as_deref(),
-                    model.as_deref(),
+                    &model,
                 )
                 .await?;
             params["threadId"] = json!(native);
@@ -4181,8 +4197,10 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `forkThread` sends the fork's own model and cwd (`codexThreadRuntimeParams`), and
-    /// leaves both out when the input has none, as T3 does.
+    /// `forkThread` sends the fork's own model, effort and cwd (`codexThreadRuntimeParams`),
+    /// and leaves them out when the input has none, as T3 does. `resumeThread` loads the
+    /// thread at the selected effort too (T3 #47811): a loaded thread ignores a higher
+    /// `turn/start` effort.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fork_sends_its_own_model_and_cwd() {
         let dir = std::env::temp_dir().join(format!("conn-codex-fork-{}", std::process::id()));
@@ -4245,19 +4263,55 @@ done
             .await
             .unwrap();
         session.fork_thread(fork(None, None)).await.unwrap();
+        let high = json!({"instanceId": "codex", "model": "gpt-6-luna",
+            "options": [{"id": "reasoningEffort", "value": "high"}]});
+        session
+            .fork_thread(fork(Some(high.clone()), None))
+            .await
+            .unwrap();
+        session
+            .resume_thread(ResumeThreadInput {
+                provider_thread: thread.clone(),
+                thread_id: Some("t1".into()),
+                model_selection: Some(from_json(high).unwrap()),
+                runtime_policy: Some(policy()),
+            })
+            .await
+            .unwrap();
         session.close().await;
-        let forks: Vec<Value> = std::fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter(|f| f["method"] == "thread/fork")
-            .map(|f| f["params"].clone())
-            .collect();
-        assert_eq!(forks.len(), 2, "{forks:?}");
+        let sent = |method: &str| -> Vec<Value> {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|f| f["method"] == method)
+                .map(|f| f["params"].clone())
+                .collect()
+        };
+        let forks = sent("thread/fork");
+        assert_eq!(forks.len(), 3, "{forks:?}");
         assert_eq!(forks[0]["model"], "gpt-6-astra");
         assert_eq!(forks[0]["cwd"], "/work/fork");
+        // No catalog here: the model's own default (`codexDefaultReasoningEffortOverride`).
+        assert_eq!(forks[0]["config"]["model_reasoning_effort"], "medium");
         assert!(forks[1].get("model").is_none(), "{:?}", forks[1]);
         assert!(forks[1].get("cwd").is_none(), "{:?}", forks[1]);
+        assert!(
+            forks[1]["config"].get("model_reasoning_effort").is_none(),
+            "{:?}",
+            forks[1]
+        );
+        assert_eq!(forks[2]["config"]["model_reasoning_effort"], "high");
+        let resumes = sent("thread/resume");
+        assert_eq!(resumes.len(), 1, "{resumes:?}");
+        assert_eq!(resumes[0]["config"]["model_reasoning_effort"], "high");
+        assert_eq!(resumes[0]["excludeTurns"], true);
+        let starts = sent("thread/start");
+        assert!(
+            starts[0]["config"].get("model_reasoning_effort").is_none(),
+            "gpt-6-luna has no catalog default here: {:?}",
+            starts[0]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

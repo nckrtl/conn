@@ -1164,7 +1164,7 @@ impl<E: Env> Mapper<E> {
             | "thread/readState/changed"
             | "skills/changed"
             | "hook/started" => {}
-            "hook/completed" => self.hook_completed(p),
+            "hook/completed" => self.hook_completed(p, out),
             other => out.push(Out::Skipped(format!("notification {other}"))),
         }
     }
@@ -2064,13 +2064,11 @@ impl<E: Env> Mapper<E> {
         ));
     }
 
-    /// `hook/completed` that stopped a turn: its stop entries become the turn's reason, on
-    /// the turn and thread it names (T3's `hook/completed` handler).
-    fn hook_completed(&mut self, p: &Value) {
+    /// `hook/completed` on the turn and thread it names (T3's `hook/completed` handler): its
+    /// warning entries become a `system_notice` item, and when it stopped the turn its stop
+    /// entries become the turn's reason.
+    fn hook_completed(&mut self, p: &Value, out: &mut Vec<Out>) {
         let run = &p["run"];
-        if run["status"] != "stopped" {
-            return;
-        }
         let (Some(turn_id), Some(thread)) = (p["turnId"].as_str(), p["threadId"].as_str()) else {
             return;
         };
@@ -2080,24 +2078,63 @@ impl<E: Env> Mapper<E> {
         if turn.native_thread_id != thread {
             return;
         }
-        let reason = run["entries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry["kind"] == "stop")
-            .filter_map(|entry| entry["text"].as_str().map(conn_support::text::js_trim))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if reason.is_empty() {
-            return;
-        }
+        let entry_text = |kind: &str| {
+            run["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["kind"] == kind)
+                .filter_map(|entry| entry["text"].as_str().map(conn_support::text::js_trim))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let source = run["source"]
             .as_str()
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
         let event = run["eventName"].as_str().unwrap_or_default();
-        turn.hook_stop_reason = Some(format!("{event} hook{source}: {reason}"));
+        let hook_label = format!("{event} hook{source}");
+        let warning = entry_text("warning");
+        if !warning.is_empty() {
+            // `run.id` names the handler, not the run, so a hook firing twice in a turn needs
+            // its own item.
+            let item = format!(
+                "hook-warning:{}:{}:{}",
+                turn.provider_turn_id,
+                run["id"].as_str().unwrap_or_default(),
+                turn.positions.len()
+            );
+            let now = self.env.now();
+            let (ordinal, started_at) = turn.position(&item, now);
+            let mut turn_item = item_json(
+                turn,
+                &item,
+                &turn.root_node_id.clone(),
+                ordinal,
+                "completed",
+                &started_at,
+                Some(&started_at),
+                &started_at,
+            );
+            turn_item["nativeItemRef"]["strength"] = json!("weak");
+            extend(
+                &mut turn_item,
+                json!({"type": "system_notice", "title": hook_label, "message": warning}),
+            );
+            push_event(
+                out,
+                json!({"type": "turn_item.updated", "turnItem": turn_item}),
+            );
+        }
+        if run["status"] != "stopped" {
+            return;
+        }
+        let reason = entry_text("stop");
+        if reason.is_empty() {
+            return;
+        }
+        turn.hook_stop_reason = Some(format!("{hook_label}: {reason}"));
     }
 
     fn turn_completed(&mut self, p: &Value, out: &mut Vec<Out>) {

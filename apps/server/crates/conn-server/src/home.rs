@@ -22,32 +22,56 @@ pub const EXIT_STATE_DIR_OWNED: i32 = 78;
 /// Where state lives. `--state-dir` names it directly; otherwise it is `<home>/userdata`, the
 /// home being `--base-dir`, `$T3CODE_HOME`, or `~/.t3`. `$CONN_SERVER_HOME` (the spike's
 /// variable) still names a state directory when nothing else is set.
-/// Fails only when nothing names a folder: no flag, no `$T3CODE_HOME` and no `$HOME`.
+///
+/// The result is absolute and normalized by name, as T3's `resolveBaseDir` makes it: `~`
+/// from `HOME`, a relative path against the working directory, `.` and `..` resolved, no
+/// trailing slash, symlinks not followed. The ownership lock and the agents slice
+/// (`owned_agent_slice`) both come from this path, so they always name the same folder.
+/// Fails only when nothing names a folder (no flag, no `$T3CODE_HOME` and no `$HOME`), or when
+/// a relative folder meets an unreadable working directory.
 pub fn resolve_state_dir(
     state_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
-    resolve_state_dir_with(state_dir, base_dir, |name| std::env::var_os(name))
+    resolve_state_dir_with(
+        state_dir,
+        base_dir,
+        |name| std::env::var_os(name),
+        std::env::current_dir().ok(),
+    )
 }
 
 fn resolve_state_dir_with(
     state_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    cwd: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
-    if let Some(dir) = state_dir {
-        return Ok(dir);
-    }
     let env = |name| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(home) = base_dir.or_else(|| env("T3CODE_HOME")) {
-        return Ok(expand_tilde(home, env("HOME")).join("userdata"));
+    let home = env("HOME");
+    let raw = if let Some(dir) = state_dir {
+        dir
+    } else if let Some(base) = base_dir.or_else(|| env("T3CODE_HOME")) {
+        expand_tilde(base, home.clone()).join("userdata")
+    } else if let Some(dir) = env("CONN_SERVER_HOME") {
+        dir
+    } else {
+        home.clone()
+            .ok_or("no state folder: set HOME or T3CODE_HOME, or pass --state-dir or --base-dir")?
+            .join(".t3")
+            .join("userdata")
+    };
+    let path = expand_tilde(raw, home);
+    if path.is_absolute() {
+        return Ok(normalize(&path));
     }
-    if let Some(dir) = env("CONN_SERVER_HOME") {
-        return Ok(dir);
-    }
-    let home = env("HOME")
-        .ok_or("no state folder: set HOME or T3CODE_HOME, or pass --state-dir or --base-dir")?;
-    Ok(home.join(".t3").join("userdata"))
+    let cwd = cwd.ok_or_else(|| {
+        format!(
+            "cannot resolve the state folder {}: the working directory is unreadable",
+            path.display()
+        )
+    })?;
+    Ok(normalize(&cwd.join(path)))
 }
 
 /// A folder from the command line as an absolute path: `~` from `HOME`, a relative one from
@@ -56,7 +80,11 @@ pub fn absolute_dir(raw: &str, cwd: &Path) -> PathBuf {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let path = cwd.join(expand_tilde(PathBuf::from(raw), home));
+    normalize(&cwd.join(expand_tilde(PathBuf::from(raw), home)))
+}
+
+/// `.` and `..` resolved by name, without reading the file system; a trailing slash goes.
+fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -248,19 +276,80 @@ mod tests {
     #[test]
     fn a_missing_home_is_an_error_not_a_panic() {
         let none = |_: &str| None;
-        assert!(resolve_state_dir_with(None, None, none).is_err());
+        assert!(resolve_state_dir_with(None, None, none, None).is_err());
         assert_eq!(
-            resolve_state_dir_with(Some("/s".into()), None, none),
+            resolve_state_dir_with(Some("/s".into()), None, none, None),
             Ok(PathBuf::from("/s"))
         );
         let home = |name: &str| (name == "HOME").then(|| "/home/u".into());
         assert_eq!(
-            resolve_state_dir_with(None, None, home),
+            resolve_state_dir_with(None, None, home, None),
             Ok(PathBuf::from("/home/u/.t3/userdata"))
         );
         assert_eq!(
-            resolve_state_dir_with(None, Some("~/t3".into()), home),
+            resolve_state_dir_with(None, Some("~/t3".into()), home, None),
             Ok(PathBuf::from("/home/u/t3/userdata"))
+        );
+    }
+
+    /// Two servers that name one folder differently lock one file and share one agents slice;
+    /// two that name different folders the same way do not.
+    #[test]
+    fn the_state_directory_is_absolute_and_normalized() {
+        let home = |name: &str| (name == "HOME").then(|| "/home/u".into());
+        let at = |dir: &str, cwd: &str| {
+            resolve_state_dir_with(Some(dir.into()), None, home, Some(cwd.into()))
+        };
+        // Relative: against the working directory, so `./state` differs per folder.
+        assert_eq!(at("./state", "/srv/a"), Ok(PathBuf::from("/srv/a/state")));
+        assert_eq!(at("state", "/srv/b"), Ok(PathBuf::from("/srv/b/state")));
+        assert_ne!(at("./state", "/srv/a"), at("./state", "/srv/b"));
+        // A trailing slash names the same folder.
+        assert_eq!(
+            at("/var/lib/conn/", "/"),
+            Ok(PathBuf::from("/var/lib/conn"))
+        );
+        assert_eq!(at("/var/lib/conn/", "/"), at("/var/lib/conn", "/srv"));
+        // `.` and `..` by name.
+        assert_eq!(at("../state", "/srv/a"), Ok(PathBuf::from("/srv/state")));
+        assert_eq!(
+            at("/srv/a/../b/./state/", "/"),
+            Ok(PathBuf::from("/srv/b/state"))
+        );
+        assert_eq!(at("/../state", "/"), Ok(PathBuf::from("/state")));
+        // `~` from HOME, in every source.
+        assert_eq!(at("~/state", "/srv"), Ok(PathBuf::from("/home/u/state")));
+        let env = |name: &str| match name {
+            "HOME" => Some("/home/u".into()),
+            "T3CODE_HOME" => Some("t3/../t3home/".into()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_state_dir_with(None, None, env, Some("/w".into())),
+            Ok(PathBuf::from("/w/t3home/userdata"))
+        );
+        let env = |name: &str| (name == "CONN_SERVER_HOME").then(|| "./spike/".into());
+        assert_eq!(
+            resolve_state_dir_with(None, None, env, Some("/w".into())),
+            Ok(PathBuf::from("/w/spike"))
+        );
+        // A relative folder needs a working directory.
+        assert!(resolve_state_dir_with(Some("state".into()), None, home, None).is_err());
+        // The agents slice follows: one slice per folder, however it is spelled.
+        let slice = |dir: Result<PathBuf, String>| {
+            conn_provider_support::agent_scope::owned_agent_slice(&dir.unwrap().to_string_lossy())
+        };
+        assert_eq!(
+            slice(at("/var/lib/conn/", "/")),
+            slice(at("/var/lib/conn", "/"))
+        );
+        assert_eq!(
+            slice(at("../conn", "/var/lib/x")),
+            slice(at("/var/lib/conn", "/"))
+        );
+        assert_ne!(
+            slice(at("./state", "/srv/a")),
+            slice(at("./state", "/srv/b"))
         );
     }
 

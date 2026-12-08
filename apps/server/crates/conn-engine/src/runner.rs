@@ -3542,6 +3542,13 @@ impl Inner {
         {
             return Err(error(Some("superseded")));
         }
+        // SIGKILLs the thread's own agent scope first, as T3 does, which works even while the
+        // kernel throttles it. Also before the provider accepted the turn: a hung ACP open or a
+        // throttled Claude boot already runs its CLI in the scope. Shared scopes (Codex) are
+        // never killed here.
+        conn_provider_support::agent_scope::current()
+            .kill(&thread_id)
+            .await;
         // Before the provider accepted the turn, T3 dispatches `run.interrupt` with the Force
         // stop reason, which ends the run "before provider start" and abandons the start; then
         // the session is released.
@@ -3570,11 +3577,6 @@ impl Inner {
         if let Some(live) = self.live_thread(&thread_id) {
             live.take_active();
         }
-        // SIGKILLs the thread's own agent scope, which works even while the kernel throttles
-        // it; shared scopes (Codex) are never killed here.
-        conn_provider_support::agent_scope::current()
-            .kill(&thread_id)
-            .await;
         self.close_thread_sessions(&thread_id).await;
         if let Some(run_id) = run_id {
             // The Stop result says Force stop ended it.

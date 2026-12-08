@@ -27,6 +27,8 @@ struct FakeState {
     units: HashMap<String, FakeUnit>,
     calls: Vec<Vec<String>>,
     failing_verbs: HashSet<String>,
+    /// `show` reports a unit it does not know as running, as a scope that just started.
+    unknown_units_run: bool,
     /// Files under the fake `/sys/fs/cgroup`, keyed by their real path.
     files: HashMap<PathBuf, String>,
     mem_total_kb: u64,
@@ -44,6 +46,9 @@ struct Fake {
 }
 
 const SYSTEMD_259: &str = "systemd 259 (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX\n";
+/// What systemd 259 prints with `SYSTEMD_COLORS=1`, even on a pipe (recorded on Ubuntu).
+const SYSTEMD_259_COLORED: &str =
+    "\u{1b}[0;1;39msystemd 259\u{1b}[0m (259.9-0ubuntu0.1)\n+PAM +AUDIT +SELINUX\n";
 
 impl Fake {
     fn new() -> Self {
@@ -156,6 +161,9 @@ impl SystemHost for Fake {
                 return output("", 0);
             }
             match state.units.get(&unit) {
+                None if state.unknown_units_run => {
+                    output("LoadState=loaded\nActiveState=active\nResult=success\n", 0)
+                }
                 None => output(
                     "LoadState=not-found\nActiveState=inactive\nResult=success\n",
                     0,
@@ -663,6 +671,37 @@ fn reads_the_systemd_version() {
     assert_eq!(systemd_version("systemd v259 (x)"), None);
     assert_eq!(systemd_version("elogind 255 (x)"), None);
     assert_eq!(systemd_version("\nsystemd 259"), None);
+    // `SYSTEMD_COLORS=1`, `yes`, `true`, `16` or `256` color the name and number.
+    assert_eq!(systemd_version(SYSTEMD_259_COLORED), Some(259));
+    assert_eq!(
+        systemd_version("\u{1b}[1msystemd\u{1b}[22m \u{1b}[38;5;12m258\u{1b}[0m (258)"),
+        Some(258)
+    );
+    assert_eq!(systemd_version("\u{1b}[0;1;39melogind 255\u{1b}[0m"), None);
+    assert_eq!(systemd_version("\u{1b}[0;1;39m"), None);
+    assert_eq!(systemd_version("systemd \u{1b}["), None);
+}
+
+#[test]
+fn ansi_escapes_are_skipped() {
+    assert_eq!(without_ansi_escapes("\u{1b}[0;1;39ma\u{1b}[0m b"), "a b");
+    assert_eq!(without_ansi_escapes("\u{1b}7a\u{1b}"), "a");
+    assert_eq!(without_ansi_escapes("ü \u{1b}[?25lé"), "ü é");
+    assert_eq!(without_ansi_escapes("\u{1b}[12"), "");
+}
+
+/// The real host runs systemd's tools with colors off, whatever the server inherited.
+#[tokio::test(flavor = "current_thread")]
+async fn the_real_host_turns_systemd_colors_off() {
+    let out = RealHost
+        .run(
+            "/bin/sh".to_owned(),
+            vec!["-c".into(), "printf %s \"$SYSTEMD_COLORS\"".into()],
+            RUN_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), "0"));
 }
 
 /// Arguments that systemd 254 and later would expand: `${X}` anywhere, `$$`, a lone `$X`.
@@ -696,7 +735,7 @@ fn systemd_run_options(launch: &ScopeCommand) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn turns_off_argument_expansion_from_systemd_254() {
-    for version in [SYSTEMD_259, "systemd 254 (254.5-1)\n"] {
+    for version in [SYSTEMD_259, SYSTEMD_259_COLORED, "systemd 254 (254.5-1)\n"] {
         let mut fake = Fake::new();
         fake.version = version;
         let (fake, scope) = started(fake).await;
@@ -1033,6 +1072,70 @@ async fn tracks_at_most_500_threads() {
     }
     let tracked = scope.live.as_ref().map(|l| lock(&l.tracked).len());
     assert_eq!(tracked, Some(MAX_TRACKED_THREADS));
+}
+
+fn tracked_threads(scope: &AgentScope) -> Vec<String> {
+    scope.live.as_ref().map_or_else(Vec::new, |l| {
+        lock(&l.tracked).iter().map(|(t, _)| t.clone()).collect()
+    })
+}
+
+/// T3 probes only the oldest scope and keeps the list when that one runs; the scan goes on to
+/// an ended one, so running scopes at the front never let the list grow.
+#[tokio::test(flavor = "current_thread")]
+async fn running_scopes_at_the_front_do_not_grow_the_tracked_list() {
+    let (fake, scope) = started(Fake::new()).await;
+    for n in 0..10 {
+        let launch = agent(&scope, &format!("running{n}")).await;
+        fake.set_unit(&unit_of(&launch), "active", "success");
+    }
+    // Every later scope has ended (systemd no longer knows it).
+    for n in 0..MAX_TRACKED_THREADS + 50 {
+        agent(&scope, &format!("t{n}")).await;
+    }
+    let tracked = tracked_threads(&scope);
+    assert_eq!(tracked.len(), MAX_TRACKED_THREADS);
+    for n in 0..10 {
+        assert!(tracked.contains(&format!("running{n}")), "running{n}");
+    }
+}
+
+/// A failed `systemctl show` does not prove a scope runs: the list stays bounded.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_probes_do_not_grow_the_tracked_list() {
+    let (fake, scope) = started(Fake::new()).await;
+    fake.state().failing_verbs.insert("show".into());
+    for n in 0..MAX_TRACKED_THREADS + 50 {
+        agent(&scope, &format!("t{n}")).await;
+    }
+    assert_eq!(tracked_threads(&scope).len(), MAX_TRACKED_THREADS);
+    // Each eviction stopped after two failed probes; `forget` probes the dropped scope once
+    // more, and the start probed the slice once.
+    let shows = fake.calls_with_verb("show").len();
+    assert!(shows <= 50 * (MAX_FAILED_PROBES + 1) + 1, "{shows} probes");
+}
+
+/// Scopes proven running are real agents: they stay tracked, and every one is checked.
+#[tokio::test(flavor = "current_thread")]
+async fn running_scopes_are_kept_over_the_bound() {
+    let (fake, scope) = started(Fake::new()).await;
+    fake.state().unknown_units_run = true;
+    for n in 0..MAX_TRACKED_THREADS + 3 {
+        agent(&scope, &format!("t{n}")).await;
+    }
+    assert_eq!(tracked_threads(&scope).len(), MAX_TRACKED_THREADS + 3);
+    // Once one ends, the next launch drops it and the rest stay.
+    let ended = scope
+        .live
+        .as_ref()
+        .and_then(|l| l.tracked("t7"))
+        .map(|t| t.unit)
+        .unwrap();
+    fake.set_unit(&ended, "inactive", "success");
+    agent(&scope, "late").await;
+    let tracked = tracked_threads(&scope);
+    assert_eq!(tracked.len(), MAX_TRACKED_THREADS + 3);
+    assert!(!tracked.contains(&"t7".to_owned()));
 }
 
 #[tokio::test(flavor = "current_thread")]

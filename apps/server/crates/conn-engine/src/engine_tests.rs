@@ -14479,6 +14479,107 @@ async fn force_stop_during_a_slow_start_ends_the_run_before_provider_start() {
     );
 }
 
+/// A host whose user manager runs every scope, for [`force_stop_kills_the_agent_scope_of_a_slow_start`].
+struct ScopeHost {
+    killed: std::sync::Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl conn_provider_support::agent_scope::SystemHost for ScopeHost {
+    fn run(
+        &self,
+        _program: String,
+        args: Vec<String>,
+        _timeout: Duration,
+    ) -> conn_provider::BoxFuture<'_, Option<conn_provider_support::agent_scope::RunOutput>> {
+        Box::pin(async move {
+            let stdout = match args.get(1).map(String::as_str) {
+                _ if args == ["--version"] => "systemd 259 (259.9-1)\n",
+                Some("show") => "ActiveState=active\nControlGroup=/agent.scope\n",
+                _ => "",
+            };
+            Some(conn_provider_support::agent_scope::RunOutput {
+                code: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        })
+    }
+    fn read_file(&self, _path: std::path::PathBuf) -> conn_provider::BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn write_file(
+        &self,
+        path: std::path::PathBuf,
+        _data: &'static str,
+    ) -> conn_provider::BoxFuture<'_, bool> {
+        Box::pin(async move {
+            crate::lock(&self.killed).push(path);
+            true
+        })
+    }
+    fn exists(&self, _path: std::path::PathBuf) -> conn_provider::BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+    fn resolve(
+        &self,
+        command: String,
+        _path: Option<std::ffi::OsString>,
+    ) -> conn_provider::BoxFuture<'_, Option<String>> {
+        Box::pin(async move { Some(format!("/bin/{command}")) })
+    }
+    fn cwd(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// Force stop before the provider accepted the turn (a throttled Claude boot, a hung ACP open)
+/// SIGKILLs the thread's agent scope too, as T3 does first in every case. The scope is
+/// installed for the whole test binary; only this test's thread is ever tracked in it.
+#[tokio::test(flavor = "current_thread")]
+async fn force_stop_kills_the_agent_scope_of_a_slow_start() {
+    use conn_provider_support::agent_scope::{self, AgentScope, ScopeTarget};
+    let host = Arc::new(ScopeHost {
+        killed: std::sync::Mutex::new(Vec::new()),
+    });
+    agent_scope::install(
+        AgentScope::start_on(host.clone(), "/state", Some("/run/user/1".into()), None).await,
+    );
+    let db = TempDb::new("force-cold-start-scope");
+    let (engine, _provider) = open(&db);
+    let tid = "scope-kill-t1";
+    dispatch(&engine, create(tid, "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": tid})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message(tid, "c2", "coldstart")).await;
+    until_provider_turn(&mut thread).await;
+    // The provider started its CLI in a scope for this thread; the turn is not accepted yet.
+    let launch = agent_scope::current()
+        .wrap("claude", &[], ScopeTarget::thread("claude", tid), None)
+        .await;
+    assert!(launch.unit.is_some(), "{launch:?}");
+    let stopped = call(
+        &engine,
+        "orchestration.forceStopThread",
+        json!({"threadId": tid}),
+    )
+    .await;
+    assert_eq!(
+        stopped,
+        Ok(json!({"outcome": "killed", "sharedWithThreadIds": []}))
+    );
+    assert_eq!(
+        *crate::lock(&host.killed),
+        [std::path::PathBuf::from(
+            "/sys/fs/cgroup/agent.scope/cgroup.kill"
+        )]
+    );
+    let p = projection(&engine, tid).await;
+    assert_eq!(run_of(&p, &format!("run:{tid}:1"))["status"], "interrupted");
+}
+
 /// A model change queued behind the slow start waits for the start to end, and the next turn
 /// uses it; a restart send (`restart_active`) during the start ends the run at once and starts
 /// the new message.

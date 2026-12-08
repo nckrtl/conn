@@ -82,7 +82,7 @@ impl CodexProvider {
         let models = Arc::new(Mutex::new(
             config
                 .effective_home()
-                .and_then(|home| cached_models(&home.join("models_cache.json")))
+                .and_then(|home| cached_models(&models_cache_path(&home)))
                 .unwrap_or_else(fallback_models),
         ));
         // TS reads the gate's variables from `{...process.env, ...spawn environment}`.
@@ -414,7 +414,17 @@ pub fn fallback_models() -> Vec<(String, String)> {
     .into()
 }
 
-/// Listed models from Codex's own catalog cache (`$CODEX_HOME/models_cache.json`), by
+/// Codex's catalog cache for this client: `$CODEX_HOME/models_cache.json`. Codex 0.174 also
+/// writes `models_cache.<originator>.json` for the CCA originators (`codex_work_cca`,
+/// `orbit_cca_desktop` and the like, `ModelCatalogOriginator`). Those catalogs belong to other
+/// clients: the originator Conn sends (`CLIENT_NAME`) is not partitioned, so its catalog stays
+/// in the default file. T3 reads only this file too (`readCodexModelsCacheFetchedAt`; its
+/// #45450 keeps the partitions out of shadow homes, which Conn does not build).
+pub fn models_cache_path(codex_home: &std::path::Path) -> std::path::PathBuf {
+    codex_home.join("models_cache.json")
+}
+
+/// Listed models from Codex's own catalog cache ([`models_cache_path`]), by
 /// priority. The file is shared by every Codex client on the machine.
 pub fn cached_models(path: &std::path::Path) -> Option<Vec<(String, String)>> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -465,7 +475,13 @@ mod tests {
     fn reads_the_codex_model_cache() {
         let dir = std::env::temp_dir().join(format!("conn-codex-cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("models_cache.json");
+        let path = models_cache_path(&dir);
+        // A CCA originator's partition beside it is another client's catalog.
+        std::fs::write(
+            dir.join("models_cache.codex_work_desktop.json"),
+            r#"{"models":[{"slug":"w","display_name":"W","visibility":"list","priority":0}]}"#,
+        )
+        .unwrap();
         std::fs::write(
             &path,
             r#"{"models":[{"slug":"b","display_name":"B","visibility":"list","priority":2},

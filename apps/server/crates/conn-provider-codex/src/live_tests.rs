@@ -200,6 +200,49 @@ async fn live_codex_turn() {
     session.close().await;
 }
 
+/// Reasoning summaries at high effort around a command. Codex 0.174 delivers each summary
+/// part whole (`concurrent_reasoning_summaries`, on by default); each part must become its
+/// own reasoning item. Recorded through a stdio tap for `testdata/cli/live_0174_reasoning.ndjson`.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "spends a real Codex turn"]
+async fn live_codex_reasoning_summaries() {
+    let dir = Workspace::new("reasoning");
+    std::fs::write(dir.0.join("numbers.txt"), "17\n4\n23\n8\n").expect("write the input");
+    let (_provider, session, mut events, thread) = open("full-access", &dir.cwd()).await;
+    let mut input = turn(
+        &thread,
+        1,
+        "full-access",
+        &dir.cwd(),
+        "Run `cat numbers.txt`. Then, step by step: find every subset of these numbers whose \
+         sum is prime, check each sum for primality, and say which subset has the largest \
+         prime sum. Answer with that subset only.",
+    );
+    input.model_selection = from_json(json!({"instanceId": "codex", "model": MODEL,
+        "options": [{"id": "reasoningEffort", "value": "high"}]}))
+    .expect("selection decodes");
+    session
+        .start_turn(input)
+        .await
+        .expect("turn/start succeeds");
+    let seen = until(&mut events, |e| e["type"] == "turn.terminal").await;
+    let reasoning: Vec<&Value> = seen
+        .iter()
+        .filter(|e| e["type"] == "turn_item.updated" && e["turnItem"]["type"] == "reasoning")
+        .map(|e| &e["turnItem"])
+        .collect();
+    let mut ids: Vec<&str> = reasoning.iter().filter_map(|i| i["id"].as_str()).collect();
+    ids.dedup();
+    eprintln!("reasoning items: {ids:?}");
+    assert_eq!(
+        terminal(&seen)["status"],
+        "completed",
+        "{}",
+        terminal(&seen)
+    );
+    session.close().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "spends real Codex turns"]
 async fn live_codex_approval_then_interrupt() {

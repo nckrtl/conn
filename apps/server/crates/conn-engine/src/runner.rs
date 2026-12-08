@@ -2086,6 +2086,9 @@ impl Inner {
         recovered_input.provider_thread = recovered_pt;
         recovered_input.provider_turn_ordinal = u32::try_from(turn_ordinal).unwrap_or(u32::MAX);
         recovered_input.message.text = text;
+        // The replacement native thread has no accepted attempts (T3 `resumeFellBack`), so
+        // the provider opens it fresh rather than resuming a session that was never written.
+        recovered_input.native_thread_has_turns = Some(false);
         *active_running_json = stored_running;
         let rid = run_id.to_owned();
         let abandoned = self

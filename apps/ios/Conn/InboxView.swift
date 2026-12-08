@@ -114,6 +114,8 @@ struct InboxView: View {
             if let key = selectedProjectFilter, projectChoices[key] == nil { selectedProjectFilter = nil }
         }
         .listStyle(.plain)
+        // Rows hold their own spacing, so the subagent branches meet across rows.
+        .listRowSpacing(0)
         .scrollContentBackground(.hidden)
         .background(theme.background)
         // The list runs under the navigation bar, softly blurred there; no edge at the bottom.
@@ -435,42 +437,56 @@ private struct ThreadListV2RowView: View {
         .background(alignment: .topLeading) {
             if hasAgents {
                 // From 5pt below the icon (its bottom is 2 + 32) to the row's bottom edge.
-                BranchPath(top: 39, bottom: 48, elbow: nil)
+                BranchPath(piece: .stub(from: 39))
             }
         }
         .contentShape(Rectangle())
     }
 }
 
-/// One row's piece of the subagent tree, in the row's own bounds so adjacent pieces always meet:
-/// a trunk under the thread icon's centre (21.5pt from the screen edge) from `top` to `bottom`,
-/// and, for a subagent, an 8pt rounded elbow at `elbow` toward its icon.
+/// One row's piece of the subagent tree, drawn from the row's own size so adjacent pieces always
+/// meet, whatever height the list gives the row: a trunk under the thread icon's centre (21.5pt
+/// from the screen edge) and, for a subagent, an 8pt rounded elbow at the row's middle toward its
+/// icon. The trunk runs 1pt past the row's edges so rounding never leaves a gap.
+private struct BranchShape: Shape {
+    enum Piece {
+        /// The thread row: from just below its icon to the bottom edge.
+        case stub(from: CGFloat)
+        /// A subagent row: the elbow, and the trunk on to the next row unless it is the last.
+        case elbow(last: Bool)
+    }
+    let piece: Piece
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let x: CGFloat = 21.5, radius: CGFloat = 8
+        switch piece {
+        case let .stub(from):
+            path.move(to: CGPoint(x: x, y: from))
+            path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
+        case let .elbow(last):
+            let mid = rect.midY
+            path.move(to: CGPoint(x: x, y: rect.minY - 1))
+            path.addLine(to: CGPoint(x: x, y: mid - radius))
+            path.addQuadCurve(to: CGPoint(x: x + radius, y: mid), control: CGPoint(x: x, y: mid))
+            path.addLine(to: CGPoint(x: x + 12, y: mid))
+            if !last {
+                path.move(to: CGPoint(x: x, y: mid - radius))
+                path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
+            }
+        }
+        return path
+    }
+}
+
 private struct BranchPath: View {
-    let top: CGFloat
-    let bottom: CGFloat
-    let elbow: CGFloat?
+    let piece: BranchShape.Piece
     @Environment(\.connTheme) private var theme
 
     var body: some View {
-        Path { path in
-            let x: CGFloat = 21.5, radius: CGFloat = 8
-            if let elbow {
-                path.move(to: CGPoint(x: x, y: top))
-                path.addLine(to: CGPoint(x: x, y: elbow - radius))
-                path.addQuadCurve(to: CGPoint(x: x + radius, y: elbow), control: CGPoint(x: x, y: elbow))
-                path.addLine(to: CGPoint(x: x + 12, y: elbow))
-                if bottom > elbow {
-                    path.move(to: CGPoint(x: x, y: elbow - radius))
-                    path.addLine(to: CGPoint(x: x, y: bottom))
-                }
-            } else {
-                path.move(to: CGPoint(x: x, y: top))
-                path.addLine(to: CGPoint(x: x, y: bottom))
-            }
-        }
-        .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
-        .frame(width: 40, height: bottom, alignment: .topLeading)
-        .allowsHitTesting(false)
+        BranchShape(piece: piece)
+            .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
+            .allowsHitTesting(false)
     }
 }
 
@@ -500,10 +516,8 @@ private struct SubagentRowView: View {
         .padding(EdgeInsets(top: 0, leading: 36, bottom: 0, trailing: 8))
         .padding(.horizontal, 8)
         .padding(.vertical, 1)
-        // 46pt with its 1pt above and below; the elbow meets the icon's middle (1 + 22).
-        .background(alignment: .topLeading) {
-            BranchPath(top: 0, bottom: last ? 23 : 46, elbow: 23)
-        }
+        // The elbow meets the icon's middle: the row's middle.
+        .background { BranchPath(piece: .elbow(last: last)) }
         .contentShape(Rectangle())
     }
 }

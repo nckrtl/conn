@@ -187,7 +187,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
             .as_str()
             .unwrap_or("")
             .to_owned(),
-        mcp_servers: Vec::new(),
+        mcp_servers: serde_json::from_value(golden["mcpServers"].clone()).unwrap_or_default(),
         client_version: "0.0.0".into(),
         self_command: "/conn-server".into(),
         attachments_dir: golden["attachmentsDir"]
@@ -1368,6 +1368,119 @@ async fn cold_resume_activates_saved_conversations_before_prompting() {
             );
         }
     }
+}
+
+/// agy 1.5.23 answers `session/set_config_option` for an unknown session with `-32002`
+/// where earlier releases answered `-32602`; the thinking-level write skips either, as T3
+/// skips the rejected value, and the turn still runs.
+#[tokio::test]
+async fn antigravity_thinking_write_skips_invalid_params_and_unknown_session() {
+    for code in [-32602, -32002] {
+        let mut fixture = antigravity_turn_with_thinking_level();
+        let script = fixture["transcripts"][0].as_array_mut().unwrap();
+        let write = script
+            .iter()
+            .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+            .unwrap();
+        let reply = &mut script[write + 1];
+        assert_eq!(reply["frame"]["kind"], "response");
+        reply["frame"] = json!({"kind": "response", "method": "session/set_config_option",
+            "error": {"code": code, "message": "Session not found"}});
+        let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+        assert!(run.errors.is_empty(), "{code}: {:?}", run.errors);
+        let script = crate::lock(&run.script);
+        assert!(script.complete(), "{code}: {:?}", script.failure);
+    }
+}
+
+/// A resume that agy 1.5.23+ refuses with `-32002` (unknown session) fails as
+/// `session/resume`, which the engine recovers into a fresh session
+/// (`native_session_load_failed`), as it did for the `-32602` of earlier releases.
+#[tokio::test]
+async fn antigravity_resume_of_an_unknown_session_fails_as_a_recoverable_resume() {
+    for code in [-32602, -32002] {
+        let mut fixture = antigravity_turn_with_thinking_level();
+        let calls = fixture["calls"].as_array_mut().unwrap();
+        let at = calls
+            .iter()
+            .position(|c| c["method"] == "startTurn")
+            .unwrap();
+        let mut thread = calls[at]["input"]["providerThread"].clone();
+        thread["nativeThreadRef"]["nativeId"] = json!("gone-session");
+        calls.truncate(at);
+        calls.push(json!({"method": "resumeThread", "input": {"providerThread": thread}}));
+        let script = fixture["transcripts"][0].as_array_mut().unwrap();
+        let init = script
+            .iter_mut()
+            .find(|r| r["frame"]["method"] == "initialize" && r["frame"]["kind"] == "response")
+            .unwrap();
+        init["frame"]["result"]["agentCapabilities"]["sessionCapabilities"]["resume"] = json!({});
+        let at = script
+            .iter()
+            .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+            .unwrap();
+        script.truncate(at);
+        script.push(wire_request("session/resume", json!("<any>")));
+        script.push(json!({"type": "emit_inbound", "frame": {"kind": "response",
+            "method": "session/resume",
+            "error": {"code": code, "message": "Session not found: gone-session"}}}));
+        let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+        assert_eq!(run.errors.len(), 1, "{code}: {:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with("resumeThread: provider session/resume failed: "),
+            "{code}: {:?}",
+            run.errors
+        );
+        let script = crate::lock(&run.script);
+        assert!(
+            script
+                .written
+                .iter()
+                .any(|f| f["method"] == "session/resume"
+                    && f["params"]["sessionId"] == "gone-session"),
+            "{code}"
+        );
+    }
+}
+
+/// agy 1.5.26 loads client MCP servers lazily unless `session/new` names them in
+/// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there, and its
+/// HTTP entry goes to the agent.
+#[tokio::test]
+async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
+    let mut fixture = antigravity_turn_with_thinking_level();
+    fixture["mcpServers"] = json!([{"name": "conn", "url": "http://127.0.0.1:1/mcp",
+        "headers": [["Authorization", "Bearer t"]]}]);
+    let script = fixture["transcripts"][0].as_array_mut().unwrap();
+    let init = script
+        .iter_mut()
+        .find(|r| r["frame"]["method"] == "initialize" && r["frame"]["kind"] == "response")
+        .unwrap();
+    init["frame"]["result"]["agentInfo"]["version"] = json!("1.5.26");
+    init["frame"]["result"]["agentCapabilities"]["mcpCapabilities"] = json!({"http": true});
+    let new = script
+        .iter_mut()
+        .find(|r| r["frame"]["method"] == "session/new" && r["frame"]["kind"] == "request")
+        .unwrap();
+    new["frame"]["params"] = json!("<any>");
+    let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    let script = crate::lock(&run.script);
+    assert!(script.complete(), "{:?}", script.failure);
+    let params = &script
+        .written
+        .iter()
+        .find(|f| f["method"] == "session/new")
+        .unwrap()["params"];
+    assert_eq!(
+        params["_meta"]["antigravity"]["eagerMcpServers"],
+        json!(["conn"])
+    );
+    assert_eq!(
+        params["mcpServers"],
+        json!([{"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer t"}]}])
+    );
 }
 
 #[tokio::test]

@@ -1651,6 +1651,67 @@ fn a_command_finishing_during_the_final_reply_keeps_its_wake() {
     m.begin_continuation(&turn_input(2, &t, "continue", "full-access"), "default");
     assert!(!m.has_pending_background_work());
 }
+/// A resumed CLI first reports a background task its previous process left unfinished: a
+/// synthetic `task-notification` result with no prompt echo, before the prompt's own output.
+/// On a fresh process the echo mode is unknown; the notification still belongs to another
+/// turn, so the user's run waits for the real reply and no continuation is asked for.
+#[test]
+fn a_resumed_clis_orphan_task_notification_leaves_the_run_for_the_reply() {
+    for num_turns in [0, 1] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("resumed"), "hello again", "full-access"),
+            "default",
+        );
+        m.set_prompt_uuid("prompt");
+        let notification = json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"completed","duration_ms":1,"duration_api_ms":1,
+            "num_turns":num_turns,"usage":{},"modelUsage":{},"total_cost_usd":0,
+            "origin":{"kind":"task-notification"},"queueTranscriptOnly":true,
+            "result":"<task-notification><task-id>old-bg</task-id><status>stopped</status><summary>Background command \"sleep 600\" didn't finish before the previous session ended</summary></task-notification>"});
+        let reply = json!({"type":"assistant","parent_tool_use_id":null,"uuid":"a",
+            "message":{"id":"m","content":[{"type":"text","text":"The real reply"}]}});
+        let result = json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"completed","result":"The real reply","duration_ms":1,
+            "duration_api_ms":1,"num_turns":1,"usage":{},"modelUsage":{},"total_cost_usd":0,
+            "origin":{"kind":"human"}});
+        let mut outs = vec![];
+        for frame in [
+            json!({"type":"system","subtype":"init","session_id":"resumed","model":"claude-sonnet-4-6","tools":[],"mcp_servers":[],"permissionMode":"default","apiKeySource":"none","cwd":"/workspace"}),
+            notification,
+        ] {
+            outs.extend(m.handle(Inbound::from_value(frame)));
+        }
+        assert!(
+            m.turn_active(),
+            "num_turns {num_turns}: the notification ended the run"
+        );
+        assert!(
+            !outs
+                .iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+        );
+        let mut rest = m.handle(Inbound::from_value(reply));
+        rest.extend(m.handle(Inbound::from_value(result)));
+        let terminal = rest
+            .iter()
+            .position(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+            .expect("the reply's result ends the run");
+        let answered = rest[..terminal]
+            .iter()
+            .any(|o| format!("{o:?}").contains("The real reply"));
+        assert!(answered, "num_turns {num_turns}: the run shows the reply");
+        assert!(
+            !outs
+                .iter()
+                .chain(&rest)
+                .any(|o| matches!(o, Out::Event(ProviderEvent::ContinuationRequested(_)))),
+            "num_turns {num_turns}: no continuation"
+        );
+        assert!(!m.turn_active());
+    }
+}
+
 #[test]
 fn a_text_only_gateway_limit_preserves_its_reset() {
     let mut m = Mapper::new(FixedEnv::default(), SESSION);

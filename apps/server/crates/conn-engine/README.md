@@ -171,7 +171,22 @@ The T3 sources are under `apps/server/src/orchestration-v2/` unless a path says 
   starts. Stop reaches running children.
 - **Restart.** A run the provider had ends `cancelled` with a "Server restarted" notice and a
   continuation message runs in the same provider thread (`restart.rs`; at most 3 in a row
-  within 5 minutes). A run the provider never took starts again.
+  within 5 minutes, counted per thread). A run the provider never took starts again.
+- **Background work at restart.** Every start clears every provider thread's background
+  roster (`pendingBackgroundTasks`): no process is left to report those tasks. When the
+  thread's latest run completed under the process that just stopped, and the agent waited on
+  a task on that run's own provider thread (an awaited command or monitor, a subagent, a
+  background task), a continuation notice names the stopped tasks so the agent can run them
+  again; a cut turn's continuation names them ahead of its prompt. A roster counts only when
+  the stopped process left it: its session was still live, and the roster and the run changed
+  after that process started (the `meta` mark `server_started_at_ms`, written at each start).
+  An older roster, or any roster before the first start that wrote the mark, is cleared with
+  no wake. Claude's scheduled wakeup (a `/loop` timer, `claude-scheduled-wakeup`) counts as
+  awaited work, as in T3: its timer died with the CLI, so the thread wakes and the note names
+  it. One start wakes at most 4 threads this way (`MAX_SETTLED_WAKES`), the most recently
+  completed first; the rest are only cleared. Unlike T3, a clean shutdown also wakes: the
+  engine keeps rosters and sessions as they were while it shuts down, so a deploy wakes the
+  threads that were waiting, as a crash does.
 - **Retention.** `shell_changes` keeps 1,024 rows and `receipts` 4,096; an older shell cursor
   gets a fresh snapshot. Events and projections are the history and stay.
 - **Projection order and rows of other threads** (T3's `ProjectionStore`). Messages are listed

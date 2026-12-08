@@ -3547,7 +3547,11 @@ fn is_task_notification_result(result: &ResultMsg) -> bool {
         == Some("task-notification")
 }
 
-/// `isClaudeResultForOtherTurn`.
+/// `isClaudeResultForOtherTurn`, with one addition: a `task-notification` result belongs to
+/// another turn even before the CLI showed whether it echoes prompts. A resumed CLI first
+/// reports the background tasks its previous process left unfinished, ahead of the prompt;
+/// the prompt never yields that origin. T3 trusts the origin only once the echo mode is known,
+/// so its first turn on a resumed process ends empty there.
 fn result_for_other_turn(
     result: &ResultMsg,
     prompt: &str,
@@ -3566,6 +3570,9 @@ fn result_for_other_turn(
         return !echoed
             .iter()
             .any(|u| *u == prompt || steers.iter().any(|(s, _)| s == u));
+    }
+    if is_task_notification_result(result) {
+        return true;
     }
     mode != EchoMode::Unknown
         && result

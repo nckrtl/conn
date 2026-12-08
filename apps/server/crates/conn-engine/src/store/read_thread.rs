@@ -30,6 +30,22 @@ impl Store {
         keyed_rows(rows)
     }
 
+    /// Threads with a provider thread whose background roster still lists tasks: the
+    /// process that ran them is gone.
+    pub(crate) fn threads_with_background_rosters(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT thread_id FROM entities WHERE kind = 'providerThreads'
+                 AND json_array_length(body, '$.pendingBackgroundTasks') > 0",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)
+    }
+
     /// Threads with a provider-native subagent still open: no process is left to end it.
     pub(crate) fn threads_with_live_native_subagents(&self) -> StoreResult<Vec<String>> {
         let mut stmt = self

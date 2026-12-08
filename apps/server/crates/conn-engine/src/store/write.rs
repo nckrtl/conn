@@ -48,6 +48,28 @@ impl Tx<'_> {
         self.effects_written = true;
     }
 
+    /// Records this process's start (`now`) and returns the previous process's, if one was
+    /// recorded: a restart tells what the stopped process left from what older ones did.
+    pub(crate) fn swap_server_start(&mut self) -> StoreResult<Option<i64>> {
+        let previous: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'server_started_at_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        let now = i64::try_from(self.now_ms).unwrap_or(i64::MAX);
+        self.tx
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('server_started_at_ms', ?1)",
+                [now],
+            )
+            .map_err(err)?;
+        Ok(previous)
+    }
+
     /// Now, in milliseconds since the epoch, as [`Self::now`].
     pub(crate) fn now_ms(&self) -> u64 {
         self.now_ms

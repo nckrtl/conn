@@ -89,6 +89,9 @@ write is built from `ordered::J`, which keeps T3's key order.
   grok with no auth provider offers a plain `grok.com`, and authenticating with it starts a
   browser sign-in that never answers. Conn instead returns that agent's
   "Authentication required" at once. A configured method (Antigravity) is used as before.
+  Text generation (titles, commit messages) follows the same rule on its own `session/new`
+  (`auth_after_required`). An `authenticate` failure keeps its error untouched, labelled
+  `authenticate`: it is redacted like every ACP failure and classified by the flavor.
   It lists models from `GET <base>/models` with the key as the bearer, and sends inference to
   `POST <base>/chat/completions`. **`XAI_API_KEY` does not work against the router:** the CLI
   probes the key at the endpoint's root and finds it unusable unless the endpoint answers as

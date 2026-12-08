@@ -897,13 +897,58 @@ pub(crate) async fn setup_call_authenticating(
     configured: Option<&str>,
     method: &'static str,
     params: J,
-) -> Result<Value, CallError> {
-    let first = connection.setup_call(method, params.clone()).await;
-    let Err(CallError::Rpc(required)) = &first else {
+) -> Result<Value, (&'static str, CallError)> {
+    let first = connection
+        .setup_call(method, params.clone())
+        .await
+        .map_err(|e| (method, e));
+    let Err((_, error)) = &first else {
         return first;
     };
+    match auth_after_required(initialize, configured, error) {
+        AuthAfterRequired::Original => first,
+        AuthAfterRequired::Refuse(error) => Err(("authenticate", error)),
+        AuthAfterRequired::Authenticate { request, method_id } => {
+            // The failure stays untouched, labelled `authenticate`: the caller's `failed` /
+            // `call_failed` then redact it and apply the flavor's classification.
+            connection
+                .setup_call(request, obj().with("methodId", method_id))
+                .await
+                .map_err(|e| ("authenticate", e))?;
+            connection
+                .setup_call(method, params)
+                .await
+                .map_err(|e| (method, e))
+        }
+    }
+}
+
+/// What to do about a failed setup call, by T3's `authenticateAfterRequired` with Conn's
+/// external-provider rule ([`select_auth_method`]). Sessions and text generation share it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum AuthAfterRequired {
+    /// Not "Authentication required", or nothing to authenticate with: the original error.
+    Original,
+    /// Authentication cannot run here (an unlisted configured method, a terminal method).
+    Refuse(CallError),
+    /// Send `request` (`authenticate`, or `auth/login` for the v2 initialize shape) with
+    /// `method_id`, then retry the setup call once.
+    Authenticate {
+        request: &'static str,
+        method_id: String,
+    },
+}
+
+pub(crate) fn auth_after_required(
+    initialize: &Value,
+    configured: Option<&str>,
+    error: &CallError,
+) -> AuthAfterRequired {
+    let CallError::Rpc(required) = error else {
+        return AuthAfterRequired::Original;
+    };
     if required.code != -32000 {
-        return first;
+        return AuthAfterRequired::Original;
     }
     let configured = configured.map(str::trim).filter(|m| !m.is_empty());
     let chosen = select_auth_method(initialize, configured);
@@ -911,7 +956,7 @@ pub(crate) async fn setup_call_authenticating(
         && initialize["authMethods"].is_array()
         && chosen.is_none()
     {
-        return Err(CallError::Provider(ProviderError::Failed {
+        return AuthAfterRequired::Refuse(CallError::Provider(ProviderError::Failed {
             operation: "authenticate",
             detail: format!(
                 "ACP agent did not advertise configured authentication method \"{configured}\""
@@ -922,7 +967,7 @@ pub(crate) async fn setup_call_authenticating(
         .and_then(|m| m["type"].as_str())
         .filter(|kind| *kind != "agent")
     {
-        return Err(CallError::Provider(ProviderError::Failed {
+        return AuthAfterRequired::Refuse(CallError::Provider(ProviderError::Failed {
             operation: "authenticate",
             detail: format!(
                 "ACP authentication method \"{}\" requires {kind} authentication, which cannot run inside a headless provider session",
@@ -935,30 +980,15 @@ pub(crate) async fn setup_call_authenticating(
         .or(configured)
         .map(str::to_owned)
     else {
-        return first;
+        return AuthAfterRequired::Original;
     };
     // effect-acp names the request by the protocol generation of the initialize reply.
-    let auth = if initialize.get("info").is_some() {
+    let request = if initialize.get("info").is_some() {
         "auth/login"
     } else {
         "authenticate"
     };
-    // A failed or timed-out `authenticate` is reported as itself, not as the setup call.
-    connection
-        .setup_call(auth, obj().with("methodId", method_id))
-        .await
-        .map_err(|error| match error {
-            CallError::Closed => CallError::Closed,
-            CallError::Rpc(rpc) => CallError::Provider(ProviderError::Failed {
-                operation: "authenticate",
-                detail: rpc.message,
-            }),
-            CallError::Provider(other) => CallError::Provider(ProviderError::Failed {
-                operation: "authenticate",
-                detail: other.to_string(),
-            }),
-        })?;
-    connection.setup_call(method, params).await
+    AuthAfterRequired::Authenticate { request, method_id }
 }
 
 fn call_failed(flavor: &Flavor, method: &'static str, error: CallError) -> OpenError {
@@ -1779,7 +1809,7 @@ impl Inner {
             self.session_setup_params(&initialize, None),
         )
         .await
-        .map_err(|e| call_failed(self.config.flavor, "session/new", e))?;
+        .map_err(|(operation, e)| call_failed(self.config.flavor, operation, e))?;
         let session_id = setup["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -1958,7 +1988,7 @@ impl Inner {
         });
         let result = tokio::select! {
             biased;
-            result = &mut reply => Some(result.unwrap_or(Err(CallError::Closed))),
+            result = &mut reply => Some(result.unwrap_or(Err((method, CallError::Closed)))),
             () = idle, if allow_idle => None,
         };
         connection.barrier().await;
@@ -1972,9 +2002,9 @@ impl Inner {
         }
         let completed_load = result.is_some() && method == "session/load";
         let setup = match result {
-            Some(result) => result.map_err(|e| match e {
+            Some(result) => result.map_err(|(operation, e)| match e {
                 CallError::Closed => ProviderError::SessionStopped,
-                other => failed(self.config.flavor, method, &other),
+                other => failed(self.config.flavor, operation, &other),
             })?,
             None => {
                 let weak = Arc::downgrade(self);
@@ -4494,7 +4524,7 @@ impl Session for AcpSession {
                 params,
             )
             .await
-            .map_err(|e| failed(inner.config.flavor, "session/fork", &e))?;
+            .map_err(|(operation, e)| failed(inner.config.flavor, operation, &e))?;
             let child = setup["sessionId"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty() && *id != native)
@@ -5388,6 +5418,150 @@ mod spawn_tests {
         let text = format!("{error:?}");
         assert!(text.contains("Authentication required"), "{text}");
         assert!(text.contains("session/new"), "{text}");
+    }
+
+    fn scripted(frames: Vec<Value>) -> Spawner {
+        let script = crate::replay_agent::Script::new(frames, "/tmp");
+        Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        })
+    }
+
+    fn grok_router_init() -> Vec<Value> {
+        vec![
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                "result": {"protocolVersion": 1, "agentCapabilities": {},
+                    "authMethods": [{"id": "grok.com", "name": "Grok", "_meta": {"external_provider": true}}]}}}),
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                "error": {"code": -32000, "message": "Authentication required"}}}),
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate",
+                "params": {"methodId": "grok.com"}}}),
+        ]
+    }
+
+    /// Grok quotes a failing `GROK_AUTH_PROVIDER_COMMAND` and its error in the `authenticate`
+    /// error. That text goes through the redaction every ACP failure gets, labelled
+    /// `authenticate`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_authenticate_is_redacted_and_labelled() {
+        let mut frames = grok_router_init();
+        frames.push(json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate",
+            "error": {"code": -32603, "message": "external auth provider `printf %s sk-abcdefghijklmnopqrstuvwx`: token=hunter2hunter2 rejected"}}}));
+        let (tx, _events) = mpsc::channel(64);
+        let opened = tokio::time::timeout(
+            Duration::from_secs(10),
+            AcpSession::open_with(
+                config(),
+                scripted(frames),
+                system_env(),
+                tx,
+                OpenControl::default(),
+            ),
+        )
+        .await
+        .expect("the open finished");
+        let Err(error) = opened else {
+            panic!("the open must fail")
+        };
+        let error = ProviderError::from(error);
+        let ProviderError::Failed { operation, detail } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(*operation, "authenticate");
+        assert!(!detail.contains("sk-abcdefghijklmnopqrstuvwx"), "{detail}");
+        assert!(!detail.contains("hunter2"), "{detail}");
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+    }
+
+    /// A setup timeout while authenticating keeps its own operation.
+    #[tokio::test(start_paused = true)]
+    async fn an_authenticate_timeout_stays_a_setup_timeout() {
+        let mut frames = grok_router_init();
+        frames.push(json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "never", "params": "<any>"}}));
+        let (tx, _events) = mpsc::channel(64);
+        let open = AcpSession::open_with(
+            config(),
+            scripted(frames),
+            system_env(),
+            tx,
+            OpenControl::default(),
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(200), open)
+            .await
+            .expect("the setup timeout ended the open");
+        let Err(error) = opened else {
+            panic!("the open must fail")
+        };
+        let error = ProviderError::from(error);
+        assert!(
+            matches!(&error, ProviderError::Failed { operation: "acp_setup_timeout", detail } if detail.contains("authenticate timed out")),
+            "{error:?}"
+        );
+    }
+
+    /// Antigravity: `session/new` asks for sign-in again after the eager `authenticate`, and the
+    /// retry's `authenticate` is refused the same way. The flavor still classifies it as a
+    /// sign-in, so the provider can show its sign-in state.
+    #[tokio::test(flavor = "current_thread")]
+    async fn antigravity_keeps_its_sign_in_classification_after_the_retry() {
+        let frames = vec![
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                "error": {"code": -32000, "message": "Authentication required"}}}),
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate",
+                "params": {"methodId": "antigravity-key"}}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate",
+                "error": {"code": -32000, "message": "Sign in at https://example.test/login?code=secret123"}}}),
+        ];
+        let mut config = config();
+        config.flavor = &crate::antigravity::ANTIGRAVITY;
+        config.instance_id = "antigravity".into();
+        config.auth_method = Some("antigravity-key".into());
+        let (tx, _events) = mpsc::channel(64);
+        let opened = tokio::time::timeout(
+            Duration::from_secs(10),
+            AcpSession::open_with(
+                config,
+                scripted(frames),
+                system_env(),
+                tx,
+                OpenControl::default(),
+            ),
+        )
+        .await
+        .expect("the open finished");
+        let Err(error) = opened else {
+            panic!("the open must fail")
+        };
+        assert!(
+            matches!(
+                &error,
+                OpenError::Rpc {
+                    method: "authenticate",
+                    recognised: Some(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let error = ProviderError::from(error);
+        let ProviderError::Failed { operation, detail } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(*operation, crate::antigravity::SIGN_IN_REQUIRED);
+        assert!(!detail.contains("secret123"), "{detail}");
     }
 
     #[test]

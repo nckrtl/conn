@@ -13,6 +13,9 @@
 //!   `app-t3code-agents-<hash>.slice` (under `app-t3code-agents.slice`, which gets
 //!   `MemoryHigh`/`MemoryMax` from the host's RAM). Without one of them the agent starts
 //!   without a scope (the OOM score still rises), as in T3.
+//! - One difference: on systemd 254 and later the scope gets `--expand-environment=no`, so an
+//!   argument with `${NAME}`, `$$` or `$NAME` reaches the agent as given. T3 leaves
+//!   `systemd-run`'s expansion on and changes such arguments.
 //! - Elsewhere (macOS) [`AgentScope::default`] passes the command through unchanged.
 //!
 //! The server installs one scope at start ([`install`]); providers read it with [`current`].
@@ -70,6 +73,11 @@ const AGENTS_PARENT_PROPERTIES: &[&str] = &["CPUWeight=10", "IOWeight=10", "Task
 /// systemd's default 90 s stop timeout would outlast the leftover-agent wait. Delegation lets
 /// rootless containers manage their own cgroups.
 const SCOPE_OPTIONS: &[&str] = &["--property=TimeoutStopSec=10s", "--property=Delegate=yes"];
+
+/// `systemd-run` expands `$NAME`, `${NAME}` and `$$` in the command's arguments from systemd
+/// 254 on, unless told not to; that option came in the same release.
+const NO_EXPAND_ENVIRONMENT: &str = "--expand-environment=no";
+const EXPAND_ENVIRONMENT_SINCE: u32 = 254;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_LEFTOVERS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -407,6 +415,15 @@ fn cgroup_file(control_group: &str, file: &str) -> PathBuf {
         .join(file)
 }
 
+/// The version `systemd-run --version` prints on its first line: `systemd 259 (259.9-1)`.
+fn systemd_version(text: &str) -> Option<u32> {
+    let mut words = text.lines().next()?.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
+    }
+    words.next()?.parse().ok()
+}
+
 /// `/proc/meminfo` says the host has swap. Unreadable keeps the throttle, as T3 does.
 fn has_swap(meminfo: Option<&str>) -> bool {
     meminfo.is_none_or(|text| {
@@ -431,6 +448,8 @@ struct Systemd {
     systemctl: String,
     runtime_dir: String,
     supports_oom_policy: bool,
+    /// Pass [`NO_EXPAND_ENVIRONMENT`], so the agent gets its arguments as given.
+    no_expand_environment: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -615,6 +634,9 @@ impl AgentScope {
         // when it fails.
         if !owned {
             options.push("--collect".to_owned());
+        }
+        if systemd.no_expand_environment {
+            options.push(NO_EXPAND_ENVIRONMENT.to_owned());
         }
         let scope = SystemdScope {
             systemd_run: systemd.systemd_run.clone(),
@@ -900,22 +922,31 @@ impl Live {
             eprintln!("agent scope: Agent scopes are off: no systemd user manager");
             return None;
         }
+        // T3 leaves expansion on, so a `${X}`, `$$` or `$X` in a user's arguments changes on
+        // systemd 254 and later. Older systemd neither expands nor knows the option.
+        let version = self
+            .run(&systemd_run, &["--version"])
+            .await
+            .and_then(|out| systemd_version(&out.stdout));
+        let no_expand_environment = version.is_some_and(|v| v >= EXPAND_ENVIRONMENT_SINCE);
         let systemd = Systemd {
             systemd_run,
             systemctl,
             runtime_dir,
             supports_oom_policy,
+            no_expand_environment,
         };
         self.apply_memory_limits(&systemd).await;
         self.set_properties(&systemd, AGENTS_PARENT_SLICE, AGENTS_PARENT_PROPERTIES)
             .await;
         let limits = *self.applied.lock().await;
         eprintln!(
-            "agent scope: Agent scopes are on (slice {AGENT_SLICE}, limits {}, oomPolicy {supports_oom_policy})",
+            "agent scope: Agent scopes are on (slice {AGENT_SLICE}, limits {}, oomPolicy {supports_oom_policy}, systemd {})",
             limits.map_or_else(
                 || "not set".to_owned(),
                 |(total, swap)| memory_properties(total, swap).join(" ")
             ),
+            version.map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
         );
         Some(systemd)
     }

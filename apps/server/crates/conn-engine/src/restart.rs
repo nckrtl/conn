@@ -25,13 +25,21 @@
 //!   runs. A continuation an earlier restart admitted, whose start was cut off in turn, is sent
 //!   again under the same policy and chain limit; a stored Stop or a waiting request cancels.
 //! - Background tasks on a provider thread's roster (`pendingBackgroundTasks`) died with the
-//!   process and will never report back. The roster is cleared, as T3's `reconcile` does. When
-//!   the thread's latest run had completed and the agent waited on one of them (an awaited
-//!   command, a subagent or a background task: `isAwaitedWork`), a continuation tells it which
-//!   ones stopped, so it can run them again (`restartContinuationRun`'s settled case). A cut
-//!   turn's continuation names them too. Unlike T3, a run left `waiting` (only its checkpoint
-//!   missing) gets no such continuation, and work nobody waits on (a dev server) is not
-//!   mentioned in the next user turn (`pendingRestartCancelledBackgroundWork`).
+//!   process and will never report back. Every roster is cleared at each start, as T3's
+//!   `reconcile` does. When the thread's latest run completed under the process that just
+//!   stopped and the agent waited on one of the tasks of that run's provider thread (an
+//!   awaited command, a subagent or a background task: `isAwaitedWork`), a continuation tells
+//!   it which ones stopped, so it can run them again (`restartContinuationRun`'s settled
+//!   case). A cut turn's continuation names them too. Only a roster the stopped process left
+//!   counts: its session was still live, and the roster and the run changed after that
+//!   process started (the `server_started_at_ms` mark). Older rosters are cleared silently.
+//!   Claude's scheduled wakeup (a `/loop` timer) is never a reason to wake, and one start wakes
+//!   at most [`MAX_SETTLED_WAKES`] threads this way, the latest first.
+//! - Unlike T3: a clean shutdown keeps the rosters (the engine does not release sessions while
+//!   it shuts down), so a clean restart wakes too; T3 counts the scheduled wakeup as awaited
+//!   work and has no start-wide cap; a run left `waiting` (only its checkpoint missing) gets
+//!   no such continuation; and work nobody waits on (a dev server) is not mentioned in the next
+//!   user turn (`pendingRestartCancelledBackgroundWork`).
 
 use serde_json::{Value, json};
 
@@ -151,12 +159,52 @@ fn background_note(work: &[Value]) -> String {
     lines.join("\n")
 }
 
+/// `CLAUDE_SCHEDULED_WAKEUP_TASK`: Claude's pending `ScheduleWakeup` (a `/loop` timer), listed
+/// on the roster as a background task. It is a timer, not work that died: a restart neither
+/// wakes the thread for it nor names it.
+const SCHEDULED_WAKEUP_TASK: &str = "claude-scheduled-wakeup";
+
+/// At most this many threads wake for stopped background work in one start; the rest are
+/// cleared without a wake, so a deploy cannot start a crowd of turns at once.
+pub(crate) const MAX_SETTLED_WAKES: usize = 4;
+
+/// One provider thread's roster as the stopped process left it.
+pub(crate) struct LostRoster {
+    provider_thread_id: String,
+    /// The tasks, as the agent's note names them; only the thread's own provider threads'.
+    work: Vec<Value>,
+    /// Left by the process that just stopped: its session was still live (T3 wakes a settled
+    /// run only then, `restartContinuationRun`) and it changed after that process started.
+    /// An older roster (a CLI that exited idle, a server from before rosters were cleared at
+    /// start) is cleared without a wake.
+    fresh: bool,
+}
+
+impl LostRoster {
+    /// The work the restart stopped on `provider_thread_id`, if its roster is fresh.
+    pub(crate) fn fresh_work<'a>(rosters: &'a [Self], provider_thread_id: &Value) -> &'a [Value] {
+        rosters
+            .iter()
+            .find(|r| r.fresh && *provider_thread_id == r.provider_thread_id.as_str())
+            .map_or(&[], |r| r.work.as_slice())
+    }
+}
+
+fn millis(value: &Value) -> Option<i64> {
+    value.as_str().and_then(millis_from_iso)
+}
+
 /// The background work a stopped process left on the thread's provider threads: each roster
-/// is cleared (no process is left to report its tasks' ends), and the tasks of the thread's
-/// own provider threads are returned, once each (`reconcile` in
-/// `ProviderRuntimeRecoveryService.ts`). A subagent thread's roster is the subagent's.
-pub(crate) fn lost_background_work(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<Vec<Value>> {
-    let mut work: Vec<Value> = vec![];
+/// is cleared (no process is left to report its tasks' ends), as T3's `reconcile` in
+/// `ProviderRuntimeRecoveryService.ts` does at every start. A subagent thread's roster is the
+/// subagent's: it is cleared and names nothing. `previous_start` is when the stopped process
+/// started (none before the first start that recorded it).
+pub(crate) fn lost_background_work(
+    tx: &mut Tx<'_>,
+    thread_id: &str,
+    previous_start: Option<i64>,
+) -> StoreResult<Vec<LostRoster>> {
+    let mut rosters = vec![];
     let now = tx.now().to_owned();
     for mut provider_thread in tx.entities(thread_id, "providerThreads")? {
         let Some(tasks) = provider_thread["pendingBackgroundTasks"]
@@ -166,37 +214,68 @@ pub(crate) fn lost_background_work(tx: &mut Tx<'_>, thread_id: &str) -> StoreRes
         else {
             continue;
         };
+        let mut work: Vec<Value> = vec![];
         if provider_thread["ownerNodeId"].is_null() {
-            for task in &tasks {
+            for task in tasks
+                .iter()
+                .filter(|t| t["taskId"] != SCHEDULED_WAKEUP_TASK)
+            {
                 let entry = roster_task_work(task);
                 if !work.iter().any(|w| w["id"] == entry["id"]) {
                     work.push(entry);
                 }
             }
         }
+        let live = provider_thread["providerSessionId"]
+            .as_str()
+            .map(|id| tx.entity(thread_id, "providerSessions", id))
+            .transpose()?
+            .flatten()
+            .is_some_and(|session| {
+                !matches!(session["status"].as_str(), Some("stopped" | "error"))
+            });
+        let recent = previous_start.is_some_and(|start| {
+            millis(&provider_thread["updatedAt"]).is_some_and(|at| at >= start)
+        });
+        rosters.push(LostRoster {
+            provider_thread_id: provider_thread["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            work,
+            fresh: live && recent,
+        });
         provider_thread["pendingBackgroundTasks"] = json!([]);
         provider_thread["updatedAt"] = json!(now);
         tx.append(
             Draft::new(thread_id, "provider-thread.updated", provider_thread).payload_instance(),
         )?;
     }
-    Ok(work)
+    Ok(rosters)
 }
 
-/// `restartContinuationRun` for a settled run: the thread's latest run completed while the
-/// agent waited on background work the restart stopped. A continuation tells it which work
-/// stopped, in the same provider thread, under the restart policy and chain limit.
-pub(crate) fn continue_settled(
-    tx: &mut Tx<'_>,
+/// A settled run a restart may wake: see [`settled_wake`].
+pub(crate) struct SettledWake {
+    thread_id: String,
+    run: Value,
+    work: Vec<Value>,
+    /// When the run completed (epoch ms): the latest wake first when there are too many.
+    pub(crate) completed_at: i64,
+}
+
+/// `restartContinuationRun` for a settled run: the thread's latest run completed under the
+/// stopped process while the agent waited on background work on that run's provider thread
+/// (`hasOpenAwaitedWork` reads that thread only). The restart policy and chain limit apply as
+/// for a cut turn. [`continue_settled`] starts it.
+pub(crate) fn settled_wake(
+    tx: &Tx<'_>,
     thread_id: &str,
-    work: &[Value],
+    rosters: &[LostRoster],
     policy: &RestartPolicy,
-) -> StoreResult<Vec<Effect>> {
-    if !work.iter().any(awaited) {
-        return Ok(vec![]);
-    }
+    previous_start: Option<i64>,
+) -> StoreResult<Option<SettledWake>> {
     let Some(thread) = tx.thread(thread_id)? else {
-        return Ok(vec![]);
+        return Ok(None);
     };
     let runs = tx.entities(thread_id, "runs")?;
     // `latestStartedRun`: queued and never-started runs had no work to lose.
@@ -208,9 +287,19 @@ pub(crate) fn continue_settled(
         })
         .max_by_key(|r| r["ordinal"].as_u64().unwrap_or(0))
     else {
-        return Ok(vec![]);
+        return Ok(None);
     };
-    let run_id = run["id"].as_str().unwrap_or_default().to_owned();
+    let work = LostRoster::fresh_work(rosters, &run["providerThreadId"]);
+    if !work.iter().any(awaited) {
+        return Ok(None);
+    }
+    // The run ended under the process that just stopped, not under an older one.
+    let Some(completed_at) =
+        millis(&run["completedAt"]).filter(|at| previous_start.is_some_and(|start| *at >= start))
+    else {
+        return Ok(None);
+    };
+    let run_id = run["id"].as_str().unwrap_or_default();
     let message_id = format!("message:restart-continuation:{run_id}");
     if run["status"] != "completed"
         || !policy.continues(thread["projectId"].as_str())
@@ -220,7 +309,7 @@ pub(crate) fn continue_settled(
         || stop_requested(tx, thread_id, run)?
         || chain_length(tx, thread_id, run)? >= MAX_CHAIN
     {
-        return Ok(vec![]);
+        return Ok(None);
     }
     // The continuation resumes the provider thread the run used, as the thread's own.
     let resumable = run["providerThreadId"]
@@ -249,9 +338,21 @@ pub(crate) fn continue_settled(
         )?
         .is_some_and(|m| commands::is_native_maintenance(&m));
     if !resumable || pending || maintenance {
-        return Ok(vec![]);
+        return Ok(None);
     }
-    let text = background_note(work);
+    Ok(Some(SettledWake {
+        thread_id: thread_id.to_owned(),
+        run: run.clone(),
+        work: work.to_vec(),
+        completed_at,
+    }))
+}
+
+/// Starts a [`settled_wake`]: a continuation that tells the agent which work stopped.
+pub(crate) fn continue_settled(tx: &mut Tx<'_>, wake: &SettledWake) -> StoreResult<Vec<Effect>> {
+    let (thread_id, run) = (wake.thread_id.as_str(), &wake.run);
+    let run_id = run["id"].as_str().unwrap_or_default();
+    let text = background_note(&wake.work);
     dispatch_continuation(
         tx,
         thread_id,
@@ -259,7 +360,7 @@ pub(crate) fn continue_settled(
             "type": "message.dispatch",
             "commandId": format!("command:restart-continuation:{run_id}"),
             "threadId": thread_id,
-            "messageId": message_id,
+            "messageId": format!("message:restart-continuation:{run_id}"),
             "text": text,
             "notification": {
                 "source": {"kind": "system"},

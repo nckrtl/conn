@@ -560,34 +560,54 @@ impl SqliteEngine {
                 commands::hold_queue(&mut tx, thread_id)?;
             }
         }
-        // The background tasks on a roster ended with the process: each roster is cleared,
-        // and the agent hears which tasks stopped in a continuation.
+        // The background tasks on a roster ended with the process: every roster is cleared,
+        // and the agent hears which tasks the stopped process left unfinished.
+        let previous_start = if config.recover_runs {
+            tx.swap_server_start()?
+        } else {
+            None
+        };
         let mut lost = std::collections::BTreeMap::new();
         for thread_id in &rosters {
-            let work = crate::restart::lost_background_work(&mut tx, thread_id)?;
+            let work = crate::restart::lost_background_work(&mut tx, thread_id, previous_start)?;
             lost.insert(thread_id.as_str(), work);
         }
         for (thread_id, run) in unfinished
             .iter()
             .filter(|(_, run)| commands::is_active(run))
         {
-            let work = lost.remove(thread_id.as_str()).unwrap_or_default();
+            let rosters = lost.remove(thread_id.as_str()).unwrap_or_default();
+            let work = crate::restart::LostRoster::fresh_work(&rosters, &run["providerThreadId"]);
             effects.extend(crate::restart::recover(
                 &mut tx,
                 thread_id,
                 run,
                 &config.restart_policy,
-                &work,
+                work,
             )?);
         }
-        // A thread whose turn ended waiting on that work gets a continuation of its own.
-        for (thread_id, work) in &lost {
-            effects.extend(crate::restart::continue_settled(
-                &mut tx,
+        // A thread whose turn ended waiting on that work gets a continuation of its own: the
+        // latest few, so one start cannot begin a crowd of turns.
+        let mut wakes = vec![];
+        for (thread_id, rosters) in &lost {
+            wakes.extend(crate::restart::settled_wake(
+                &tx,
                 thread_id,
-                work,
+                rosters,
                 &config.restart_policy,
+                previous_start,
             )?);
+        }
+        wakes.sort_by_key(|wake| std::cmp::Reverse(wake.completed_at));
+        if wakes.len() > crate::restart::MAX_SETTLED_WAKES {
+            eprintln!(
+                "conn-engine: {} threads lost background work in the restart; waking the latest {}",
+                wakes.len(),
+                crate::restart::MAX_SETTLED_WAKES
+            );
+        }
+        for wake in wakes.iter().take(crate::restart::MAX_SETTLED_WAKES) {
+            effects.extend(crate::restart::continue_settled(&mut tx, wake)?);
         }
         // `recoverDelegatedTasks`: once recovery decided which runs continue, a delegated
         // child's tasks whose work ended with a cancelled run are published. So are those an

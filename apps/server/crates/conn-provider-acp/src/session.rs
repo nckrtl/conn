@@ -866,6 +866,81 @@ impl From<OpenError> for ProviderError {
     }
 }
 
+/// `selectAcpAgentAuthMethod`: the configured method, else the first the agent can run itself
+/// (no `type`, or `agent`).
+fn select_auth_method<'a>(initialize: &'a Value, configured: Option<&str>) -> Option<&'a Value> {
+    let methods = initialize["authMethods"].as_array()?;
+    match configured.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(preferred) => methods.iter().find(|m| m["id"] == preferred),
+        None => methods
+            .iter()
+            .find(|m| m.get("type").is_none_or(|t| t.is_null() || t == "agent")),
+    }
+}
+
+/// T3's session setup (`session/new`, `session/load`, `session/resume`, `session/fork`) with
+/// `authenticateAfterRequired`: when the agent answers "Authentication required" (-32000), it
+/// authenticates with the configured method, or the first one the agent runs itself, and asks
+/// once more. Grok offers its external auth provider this way (`grok.com` with
+/// `_meta.external_provider`).
+pub(crate) async fn setup_call_authenticating(
+    connection: &Connection,
+    initialize: &Value,
+    configured: Option<&str>,
+    method: &'static str,
+    params: J,
+) -> Result<Value, CallError> {
+    let first = connection.setup_call(method, params.clone()).await;
+    let Err(CallError::Rpc(required)) = &first else {
+        return first;
+    };
+    if required.code != -32000 {
+        return first;
+    }
+    let configured = configured.map(str::trim).filter(|m| !m.is_empty());
+    let chosen = select_auth_method(initialize, configured);
+    if let Some(configured) = configured
+        && initialize["authMethods"].is_array()
+        && chosen.is_none()
+    {
+        return Err(CallError::Provider(ProviderError::Failed {
+            operation: "authenticate",
+            detail: format!(
+                "ACP agent did not advertise configured authentication method \"{configured}\""
+            ),
+        }));
+    }
+    if let Some(kind) = chosen
+        .and_then(|m| m["type"].as_str())
+        .filter(|kind| *kind != "agent")
+    {
+        return Err(CallError::Provider(ProviderError::Failed {
+            operation: "authenticate",
+            detail: format!(
+                "ACP authentication method \"{}\" requires {kind} authentication, which cannot run inside a headless provider session",
+                chosen.and_then(|m| m["id"].as_str()).unwrap_or_default()
+            ),
+        }));
+    }
+    let Some(method_id) = chosen
+        .and_then(|m| m["id"].as_str())
+        .or(configured)
+        .map(str::to_owned)
+    else {
+        return first;
+    };
+    // effect-acp names the request by the protocol generation of the initialize reply.
+    let auth = if initialize.get("info").is_some() {
+        "auth/login"
+    } else {
+        "authenticate"
+    };
+    connection
+        .setup_call(auth, obj().with("methodId", method_id))
+        .await?;
+    connection.setup_call(method, params).await
+}
+
 fn call_failed(flavor: &Flavor, method: &'static str, error: CallError) -> OpenError {
     match error {
         CallError::Rpc(error) => OpenError::Rpc {
@@ -1676,10 +1751,15 @@ impl Inner {
         step(conn_provider::CheckStep::Initialized);
         self.authenticate(connection, &initialize).await?;
         record(SessionNew::Sent);
-        let setup = connection
-            .setup_call("session/new", self.session_setup_params(&initialize, None))
-            .await
-            .map_err(|e| call_failed(self.config.flavor, "session/new", e))?;
+        let setup = setup_call_authenticating(
+            connection,
+            &initialize,
+            self.config.auth_method.as_deref(),
+            "session/new",
+            self.session_setup_params(&initialize, None),
+        )
+        .await
+        .map_err(|e| call_failed(self.config.flavor, "session/new", e))?;
         let session_id = setup["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -1844,7 +1924,18 @@ impl Inner {
             }
         };
         let conn = connection.clone();
-        let mut reply = tokio::spawn(async move { conn.setup_call(method, params).await });
+        let auth_initialize = initialize.clone();
+        let auth_method = self.config.auth_method.clone();
+        let mut reply = tokio::spawn(async move {
+            setup_call_authenticating(
+                &conn,
+                &auth_initialize,
+                auth_method.as_deref(),
+                method,
+                params,
+            )
+            .await
+        });
         let result = tokio::select! {
             biased;
             result = &mut reply => Some(result.unwrap_or(Err(CallError::Closed))),
@@ -4371,13 +4462,19 @@ impl Session for AcpSession {
                 .connection
                 .clone();
             let params = inner.session_setup_params(&s.initialize, Some(native));
+            let initialize = s.initialize.clone();
             let generation = s.generation;
             s.activation_epoch += 1;
             drop(s);
-            let setup = connection
-                .setup_call("session/fork", params)
-                .await
-                .map_err(|e| failed(inner.config.flavor, "session/fork", &e))?;
+            let setup = setup_call_authenticating(
+                &connection,
+                &initialize,
+                inner.config.auth_method.as_deref(),
+                "session/fork",
+                params,
+            )
+            .await
+            .map_err(|e| failed(inner.config.flavor, "session/fork", &e))?;
             let child = setup["sessionId"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty() && *id != native)
@@ -5181,6 +5278,71 @@ mod spawn_tests {
         );
         let pid = pid.load(SeqCst);
         assert!(pid > 0 && wait_gone(pid, Duration::from_secs(5)).await);
+    }
+
+    /// T3's `authenticateAfterRequired`, as Grok 1.0.106 asks for it with an external auth
+    /// provider (`GROK_AUTH_PROVIDER_COMMAND`, the AI router's token): `session/new` answers
+    /// -32000, the client authenticates with the advertised `grok.com` method and asks again.
+    /// Frames recorded from the live run, ids and the token left out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_new_authenticates_after_authentication_required() {
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true},
+                        "authMethods": [{"id": "grok.com", "name": "Grok", "description": "Sign in with Grok",
+                            "_meta": {"external_provider": true}}]}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "error": {"code": -32000, "message": "Authentication required", "data": "no auth method id provided"}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate",
+                    "params": {"methodId": "grok.com"}}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate",
+                    "result": {"_meta": {"auth_mode": "External"}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1", "models": {"currentModelId": "grok-4.7", "availableModels": []}}}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let (tx, _events) = mpsc::channel(64);
+        let (session, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            AcpSession::open_with(config(), spawner, system_env(), tx, OpenControl::default()),
+        )
+        .await
+        .expect("the open finished")
+        .expect("the session opened after authenticate");
+        assert_eq!(
+            session.inner.state.lock().await.session_id.as_deref(),
+            Some("s1")
+        );
+        session.close().await;
+    }
+
+    #[test]
+    fn auth_methods_are_chosen_as_t3_chooses_them() {
+        let init = json!({"authMethods": [
+            {"id": "browser", "type": "terminal"},
+            {"id": "grok.com", "_meta": {"external_provider": true}},
+            {"id": "agent-key", "type": "agent"},
+        ]});
+        assert_eq!(select_auth_method(&init, None).unwrap()["id"], "grok.com");
+        assert_eq!(
+            select_auth_method(&init, Some("agent-key")).unwrap()["id"],
+            "agent-key"
+        );
+        assert!(select_auth_method(&init, Some("missing")).is_none());
+        assert!(select_auth_method(&json!({}), None).is_none());
     }
 
     #[tokio::test(start_paused = true)]

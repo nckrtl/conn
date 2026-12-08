@@ -27,6 +27,7 @@ use serde_json::Value;
 use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command};
 
 use crate::launch::{self, CodexConfig};
+use crate::model_family;
 
 /// `CODEX_TIMEOUT_MS`.
 pub const EXEC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -141,15 +142,6 @@ fn mcp_server_off_flags(names: &[String]) -> Vec<String> {
             ]
         })
         .collect()
-}
-
-/// `codexModelFamily`.
-fn model_family(slug: &str) -> &str {
-    if slug.starts_with("openai.gpt-") {
-        slug.strip_prefix("openai.").unwrap_or(slug)
-    } else {
-        slug
-    }
 }
 
 /// The model `codex exec` runs: the requested one when the catalog lists it, else one of its

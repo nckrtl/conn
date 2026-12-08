@@ -1,15 +1,23 @@
 # SDK host
 
 A small Node program that runs vendor SDKs for the Conn Server the way the T3 server runs them.
-Today it has one driver, `claude` (`drivers/claude.mjs`): Anthropic's official
-`@anthropic-ai/claude-agent-sdk`, pinned to 0.3.321 as the T3 server pins it. The SDK starts the
-`claude` CLI and talks to it; the Rust server talks to this host. Protocol: `PROTOCOL.md`.
-Other SDK drivers the T3 server uses (Cursor, OpenCode, Muse) can join as further modules.
+Protocol: `PROTOCOL.md`. It has two drivers:
+
+- `claude` (`drivers/claude.mjs`): Anthropic's official `@anthropic-ai/claude-agent-sdk`, pinned
+  to 0.3.321 as the T3 server pins it. The SDK starts the `claude` CLI and talks to it.
+- `cursor` (`drivers/cursor.mjs`): the Grok Build SDK (`@cursor/sdk` 1.5.5, still under
+  Cursor's name), with zod 4.6.7 and T3's patch (`patches/`), as T3's Cursor SDK worker runs
+  it. The SDK runs the agent in this process. The Rust server starts a separate host process
+  for it, as T3 runs it in its own worker.
+
+Other SDK drivers the T3 server uses (OpenCode, Muse) can join as further modules.
 
 - One host serves every driver and session. It starts with the first query and stops when the
   last one ended, so an idle server has no host. A driver module is imported on first use.
-- It never reads or handles credentials; only the `claude` binary does.
-- Its only runtime dependency is the Claude SDK (5 MB, which imports only Node built-ins). The
+- It never reads or stores credentials. The `claude` binary reads Claude's. The Grok Build SDK
+  gets its key from the server as the `apiKey` option, as T3 passes it.
+- Its runtime dependencies are the Claude SDK (5 MB, which imports only Node built-ins) and
+  the Grok Build SDK (23 MB, plus a 16 MB platform package). The
   SDK's platform packages, each with a bundled `claude` binary, are omitted (`.npmrc`), as T3
   omits them. `esbuild` builds the single executable; it lives in `build/` with its own
   lockfile, which pins its platform package, so the build installs nothing outside a lockfile
@@ -18,8 +26,13 @@ Other SDK drivers the T3 server uses (Cursor, OpenCode, Muse) can join as furthe
 ## Run from a checkout (development)
 
 ```sh
-cd helpers/sdk-host && npm ci
+cd helpers/sdk-host && npm ci && node prepare-cursor.mjs
 ```
+
+`prepare-cursor.mjs` installs the Grok Build SDK's platform package for this machine (the
+sandbox helper, ripgrep and tree-sitter natives), which `.npmrc` would otherwise omit with the
+Claude SDK's platform packages. It takes the version, the tarball and the integrity from
+`package-lock.json`. It then applies T3's patch with `patch`. It is idempotent.
 
 The server then finds `helpers/sdk-host/index.mjs` and runs it with `node` from `PATH`
 (Node 24.10 or newer). Choose another with `--sdk-host <path>` or `CONN_SDK_HOST`.

@@ -249,6 +249,18 @@ enum StartError {
     Failed(String),
 }
 
+/// `ProviderSessionManager`'s refusal of a thread whose native driver is not the instance's.
+pub(crate) const DIFFERENT_INTEGRATION: &str =
+    "This thread belongs to a different provider integration. Choose another provider to continue.";
+
+/// Whether a stored provider thread was made by another driver than `driver`.
+pub(crate) fn native_driver_mismatch(provider_thread: &Value, driver: &str) -> bool {
+    provider_thread["nativeThreadRef"]["driver"]
+        .as_str()
+        .or_else(|| provider_thread["driver"].as_str())
+        .is_some_and(|native| native != driver)
+}
+
 impl From<String> for StartError {
     fn from(message: String) -> Self {
         Self::Failed(message)
@@ -1106,6 +1118,15 @@ impl Inner {
                 old_pt.as_ref().and_then(|pt| pt["id"].as_str()),
             );
             context.provider_thread = None;
+        }
+        // T3's `expectedDriver` (#46363): a native thread from another integration on this
+        // instance id (a retired Grok ACP thread under an id that now runs Grok Build) is never
+        // resumed through it, before any session or workspace change.
+        if let Some(stored) = context.provider_thread.as_ref()
+            && let Some(provider) = self.providers.resolve(&instance)
+            && native_driver_mismatch(stored, provider.driver())
+        {
+            return Err(DIFFERENT_INTEGRATION.to_owned().into());
         }
         // A live session of another instance closes; the run opens one on its own instance.
         // A fresh run releases the session too: each holds one native conversation
@@ -4489,5 +4510,22 @@ impl crate::guard::CommitGate for SteerFallbackCommitGate {
             && !self.shutdown_entered.load(Ordering::Acquire)
             && !self.engine_dropped.load(Ordering::Acquire);
         Box::pin(async move { open })
+    }
+}
+
+#[cfg(test)]
+mod driver_mismatch_tests {
+    use super::native_driver_mismatch;
+    use serde_json::json;
+
+    /// T3's "rejects a persisted native thread when its instance now uses a different driver".
+    #[test]
+    fn a_thread_of_another_driver_is_not_resumed() {
+        let legacy = json!({"driver": "grok", "nativeThreadRef": {"driver": "grok", "nativeId": "old-acp-session"}});
+        assert!(native_driver_mismatch(&legacy, "cursor"));
+        assert!(!native_driver_mismatch(&legacy, "grok"));
+        let without_ref = json!({"driver": "cursor", "nativeThreadRef": null});
+        assert!(!native_driver_mismatch(&without_ref, "cursor"));
+        assert!(!native_driver_mismatch(&json!({}), "cursor"));
     }
 }

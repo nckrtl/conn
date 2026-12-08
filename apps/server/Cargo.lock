@@ -802,6 +802,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-provider-cursor"
+version = "0.7.2"
+dependencies = [
+ "conn-contract",
+ "conn-provider",
+ "conn-provider-support",
+ "conn-support",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
 name = "conn-provider-support"
 version = "0.7.2"
 dependencies = [
@@ -829,6 +843,7 @@ dependencies = [
  "conn-provider-acp",
  "conn-provider-claude",
  "conn-provider-codex",
+ "conn-provider-cursor",
  "conn-provider-support",
  "conn-source-control",
  "conn-support",

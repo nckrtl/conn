@@ -55,7 +55,6 @@ packages/effect-codex-app-server
 [crates/conn-provider-acp]
 packages/effect-acp
 packages/provider-acp
-packages/provider-grok
 packages/provider-kiro
 packages/provider-fx
 packages/provider-acp-registry
@@ -67,6 +66,13 @@ packages/provider-core/src/server/pathExpansion.ts
 packages/provider-core/src/server/snapshotProbe.ts
 packages/provider-core/src/server/instanceEnvironment.ts
 packages/shared/src/toolActivity.ts
+
+[crates/conn-provider-cursor]
+packages/provider-cursor
+patches/@cursor__sdk@1.5.5.patch
+packages/provider-core/src/server/subagentProjection.ts
+packages/provider-core/src/server/mcpToolPresentation.ts
+packages/provider-core/src/server/failure.ts
 
 [crates/conn-provider-support]
 packages/provider-core/src/server/ProviderAdapter.ts

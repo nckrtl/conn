@@ -1,8 +1,9 @@
 # SDK host protocol
 
 The Conn Server and the SDK host speak JSON lines on the host's stdin and stdout, one object
-per line. One host process serves every SDK driver and every session; today the only driver is
-`claude` (`drivers/claude.mjs`, the official Claude Agent SDK). A driver module is imported the
+per line. One host process serves every session of its drivers. The drivers are `claude`
+(`drivers/claude.mjs`, the official Claude Agent SDK) and `cursor` (`drivers/cursor.mjs`, the
+Grok Build SDK). The Rust server starts one host process per driver. A driver module is imported the
 first time a message names it. The host keeps state only for open sessions.
 
 Every message that belongs to a driver names it (`driver`) and the provider instance
@@ -87,3 +88,35 @@ reply holds `account` (only `email`, `subscriptionType`, `tokenSource`, `apiKeyS
 (`rate_limits_available`, `rate_limits`) with `usageCheckedAt`, and `settings` (each source's
 `maxEffortLevel` and per-model caps only). The CLI is stopped before the reply (after
 `graceMs` on success). A failed initialization rejects.
+
+## The `cursor` driver
+
+T3's Cursor SDK worker (`CursorAgentSdkWorker.ts`), one host session per SDK agent.
+
+- `open`: `options` is the whole `AgentOptions` object (`makeCursorAgentOptions`, `apiKey`
+  included). Extras: `operation` (`create` or `resume`), `agentId` (resume) and `storeCwd`.
+  The driver opens one `SqliteLocalAgentStore` per workspace, shared by its sessions
+  (`persistRunEvents: false`). It primes sandbox support once before a turn without the
+  sandbox, then calls `Agent.create`, `Agent.resume`, or `resumeAgent` on the store's platform
+  when the thread moved. Then it emits `{type: "opened", agentId}`. A failure ends the session
+  with the SDK error (`name`, `message`, `code`, `status`, `sdkErrorKind`, `servers`, `cause`,
+  and `method`).
+- `call` answers `{ok: true, value}` or `{ok: false, method, error}`, which keeps the SDK's
+  error:
+  - `send` (`[{message, options, summarize, resume, listenBackgroundShells}]`) runs
+    `agent.send`, `agent.summarize` or `agent.resumeTurn`, and answers `{runId, agentId}`. The
+    run emits `{type: "runStarted"}`, `{type: "delta", runId, update}` per `InteractionUpdate`
+    (updates before the start are held and sent after it), `{type: "startupPhase", phase}` from
+    the patch's hook, and finally `{type: "runDone", runId, ok, result | error}`. A resumed
+    agent that still has an abandoned active run cancels it and starts again once, as T3 does.
+  - `steer` (`[runId, text]`), `cancel` (`[runId]`), `listMessages`, `readContextUsage`,
+    `runCheckpointed` (`[runId?]`), `rewindAfterRun` (`[runId]`), `stopBackgroundShell`
+    (`[shellId]`).
+- Background shells (the patch's `@cursor/sdk.backgroundShell` hook): `{type:
+  "backgroundShell", event}` for `started` (`id`, `pid`, `command`) and `ended` (`stopped`,
+  `exitCode`, `outputPath`).
+- `close`: `agent.close()`, then the store lease is released. An `end` follows.
+- `fn catalog` (`[{apiKey}]`): `Cursor.me` and `Cursor.models.list` with that key, each as
+  `{ok, value | error}`.
+- Values are made plain JSON first. Bigints become strings and byte arrays become base64, as
+  T3's `jsonReplacer` does.

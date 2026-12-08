@@ -11,6 +11,7 @@ import { createInterface } from "node:readline";
 /** Drivers by name; each is imported on first use. */
 const DRIVER_MODULES = {
   claude: () => import("./drivers/claude.mjs"),
+  cursor: () => import("./drivers/cursor.mjs"),
 };
 /** The protocol version in `ready`; the server stops a host that speaks another one. */
 const PROTOCOL_VERSION = 1;

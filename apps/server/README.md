@@ -172,7 +172,8 @@ Release, which Orbit downloads.
 | `conn-provider`         | `Provider` and `Session` traits, `ProviderEvent`, `ProviderSet` (the instances, changed as the settings change) |
 | `conn-provider-claude`  | The Claude provider, through the official Agent SDK in the SDK host (see [Claude](#claude)) |
 | `conn-provider-codex`   | The Codex provider over `codex app-server` (JSON-RPC on stdio)        |
-| `conn-provider-acp`     | The ACP provider (Grok so far, offered by the server; off until settings enable it) |
+| `conn-provider-cursor`  | The Grok Build provider (driver `cursor`), through the Grok Build SDK (`@cursor/sdk`) in the SDK host; off until settings enable it |
+| `conn-provider-acp`     | The ACP provider (Antigravity, offered by the server; off until settings enable it). Its Grok flavor is retired: the server no longer offers it |
 | `conn-provider-support` | Ids, line framing, the process supervisor, the SDK host client (`sdk_host`), a rooted file host, and a provider instance's settings envelope (`instance`: enabled rule, identity, environment with T3's `~` expansion), shared by providers |
 | `conn-mcp`              | `/mcp`: T3 tools over MCP Streamable HTTP; see its README             |
 | `conn-vcs`              | Git status, refs, review diffs, worktrees and their setup             |
@@ -462,7 +463,7 @@ lists what it serves.
 | --------------- | ----------------------------------------------------------------------------------------------- |
 | Connect, config | `methods/server.rs`: config and lifecycle streams, settings, keybindings, access, diagnostics. `docs/server-area.md` maps all 42 `server.*` methods |
 | Threads         | `conn-engine`: dispatch (43 of 56 commands), launch, streams, reads, search, families, projects, checkpoints |
-| Agents          | `conn-provider-claude`, `conn-provider-codex`, `conn-provider-acp` (Grok); `/mcp` (`conn-mcp`, 20 tools) |
+| Agents          | `conn-provider-claude`, `conn-provider-codex`, `conn-provider-cursor` (Grok Build), `conn-provider-acp` (Antigravity); `/mcp` (`conn-mcp`, 20 tools) |
 | Workspace       | `conn-vcs` (status, refs, review, worktrees), `conn-files` (files, search, assets, uploads)     |
 | Terminals       | `conn-terminal`                                                                                 |
 | Source control  | `conn-source-control`: GitHub discovery, all 9 `sourceControl.*` (GitHub repositories)  |

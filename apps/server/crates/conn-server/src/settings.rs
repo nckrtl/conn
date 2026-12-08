@@ -451,14 +451,6 @@ pub async fn refresh(environment: &std::sync::Arc<crate::environment::Environmen
     }
 }
 
-/// The settings as the store would load them, without writing anything: for a reader that
-/// runs before the store opens (Grok's start settings). Blocking.
-pub(crate) fn effective(path: &Path) -> Map<String, Value> {
-    let mut doc = file::decode(path).doc;
-    retain_supported_hosts(&mut doc);
-    doc
-}
-
 /// Writes the file form, as `writeSettingsAtomically` (0600, a temp file and a rename). A
 /// symlinked settings file keeps its link: the write goes to the link's target.
 fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<(), String> {
@@ -1055,6 +1047,10 @@ pub fn provider_instance_enabled(
     project_id: Option<&str>,
     instance_id: &str,
 ) -> bool {
+    // The retired Grok ACP driver: its instances stay readable and never run.
+    if is_legacy_grok(settings, instance_id) {
+        return false;
+    }
     if let Some(enabled) = project_override(settings, project_id, instance_id) {
         return enabled;
     }
@@ -1126,6 +1122,9 @@ pub fn queue_instance_enabled(
     project_id: Option<&str>,
     instance_id: &str,
 ) -> bool {
+    if is_legacy_grok(settings, instance_id) {
+        return false;
+    }
     if let Some(enabled) = project_override(settings, project_id, instance_id) {
         return enabled;
     }
@@ -1134,6 +1133,21 @@ pub fn queue_instance_enabled(
         .and_then(|instances| instances.get(instance_id))
         .is_none_or(|_| provider_instance_enabled(settings, None, instance_id))
 }
+
+/// Whether `instance_id` is configured with the retired Grok ACP driver (`grok`). T3's
+/// `resolveProviderInstanceEnabled` and `resolveProjectProviderInstanceEnabled` turn those
+/// off since the Grok Build SDK replaced it; the entry and its credentials stay as stored.
+pub fn is_legacy_grok(settings: &Map<String, Value>, instance_id: &str) -> bool {
+    settings
+        .get("providerInstances")
+        .and_then(|instances| instances.get(instance_id))
+        .and_then(|instance| instance.get("driver"))
+        .and_then(Value::as_str)
+        == Some(LEGACY_GROK_DRIVER)
+}
+
+/// The retired Grok ACP driver kind.
+pub const LEGACY_GROK_DRIVER: &str = "grok";
 
 /// A project's explicit `enabled` for an instance, when it sets one.
 fn project_override(
@@ -2310,6 +2324,7 @@ mod tests {
             db.execute_batch(
                 "CREATE TABLE projection_thread_sessions (provider_name TEXT, provider_instance_id TEXT);
                  CREATE TABLE provider_session_runtime (provider_name TEXT, provider_instance_id TEXT);
+                 INSERT INTO projection_thread_sessions VALUES ('cursor', NULL);
                  INSERT INTO projection_thread_sessions VALUES ('grok', NULL);
                  INSERT INTO provider_session_runtime VALUES ('opencode', 'opencode');",
             )
@@ -2325,18 +2340,16 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             let raw = SettingsStore::open(path.clone()).raw();
-            assert!(provider_instance_enabled(&raw, None, "grok"));
+            assert!(provider_instance_enabled(&raw, None, "cursor"));
             assert!(
                 !provider_instance_enabled(&raw, None, "opencode"),
                 "explicitly off"
             );
-            assert!(
-                !provider_instance_enabled(&raw, None, "cursor"),
-                "never ran"
-            );
+            // The retired Grok ACP driver is no longer restored from its history (#46363).
+            assert!(on_disk(&dir)["providerInstances"].get("grok").is_none());
             assert_eq!(
-                on_disk(&dir)["providerInstances"]["grok"],
-                json!({ "driver": "grok", "enabled": true, "config": {} })
+                on_disk(&dir)["providerInstances"]["cursor"],
+                json!({ "driver": "cursor", "enabled": true, "config": {} })
             );
         }
         fs::remove_dir_all(dir).unwrap();
@@ -2624,38 +2637,88 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// T3's `normalizeProviderInstances` (#46363): instances named after the old labels take
+    /// the new ones; other names stay.
+    #[test]
+    fn old_default_provider_names_take_the_new_labels() {
+        let dir = temp_state();
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            json!({"providerInstances": {
+                "cursor": {"driver": "cursor", "displayName": "Cursor"},
+                "grok": {"driver": "grok", "displayName": "Grok", "enabled": true},
+                "mine": {"driver": "cursor", "displayName": "My Cursor"},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let raw = SettingsStore::open(path).raw();
+        assert_eq!(
+            raw["providerInstances"]["cursor"]["displayName"],
+            "Grok Build"
+        );
+        assert_eq!(
+            raw["providerInstances"]["grok"]["displayName"],
+            "Grok Build (legacy ACP)"
+        );
+        assert_eq!(raw["providerInstances"]["mine"]["displayName"], "My Cursor");
+        // The legacy entry keeps its own fields.
+        assert_eq!(raw["providerInstances"]["grok"]["enabled"], true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn provider_instance_enabled_follows_t3() {
         let settings = |v: Value| v.as_object().cloned().unwrap();
         let empty = Map::new();
         assert!(provider_instance_enabled(&empty, None, "codex"));
         assert!(provider_instance_enabled(&empty, Some("p"), "claudeAgent"));
-        assert!(!provider_instance_enabled(&empty, None, "grok"));
-        let grok_on =
-            settings(json!({"providerInstances": {"grok": {"driver": "grok", "enabled": true}}}));
-        assert!(provider_instance_enabled(&grok_on, Some("p"), "grok"));
-        let grok_default = settings(json!({"providerInstances": {"grok": {"driver": "grok"}}}));
-        assert!(!provider_instance_enabled(&grok_default, None, "grok"));
-        let config_off = settings(
-            json!({"providerInstances": {"grok": {"driver": "grok", "enabled": true, "config": {"enabled": false}}}}),
+        assert!(!provider_instance_enabled(&empty, None, "cursor"));
+        let cursor_on = settings(
+            json!({"providerInstances": {"cursor": {"driver": "cursor", "enabled": true}}}),
         );
-        assert!(!provider_instance_enabled(&config_off, None, "grok"));
+        assert!(provider_instance_enabled(&cursor_on, Some("p"), "cursor"));
+        let cursor_default =
+            settings(json!({"providerInstances": {"cursor": {"driver": "cursor"}}}));
+        assert!(!provider_instance_enabled(&cursor_default, None, "cursor"));
+        let config_off = settings(
+            json!({"providerInstances": {"cursor": {"driver": "cursor", "enabled": true, "config": {"enabled": false}}}}),
+        );
+        assert!(!provider_instance_enabled(&config_off, None, "cursor"));
         let unknown = settings(json!({"providerInstances": {"mine": {"driver": "fork"}}}));
         assert!(provider_instance_enabled(&unknown, None, "mine"));
         let project_off = settings(json!({
-            "providerInstances": {"grok": {"driver": "grok", "enabled": true}},
-            "projectSettingsOverrides": {"p": {"providerInstances": {"grok": {"enabled": false}}}},
+            "providerInstances": {"cursor": {"driver": "cursor", "enabled": true}},
+            "projectSettingsOverrides": {"p": {"providerInstances": {"cursor": {"enabled": false}}}},
         }));
-        assert!(!provider_instance_enabled(&project_off, Some("p"), "grok"));
-        assert!(provider_instance_enabled(&project_off, Some("q"), "grok"));
-        assert!(provider_instance_enabled(&project_off, None, "grok"));
+        assert!(!provider_instance_enabled(
+            &project_off,
+            Some("p"),
+            "cursor"
+        ));
+        assert!(provider_instance_enabled(&project_off, Some("q"), "cursor"));
+        assert!(provider_instance_enabled(&project_off, None, "cursor"));
         // The queue start's rule (`startNextQueuedRun`): an instance with no entry stays on;
         // only an explicit project override or a machine entry turns it off.
-        assert!(queue_instance_enabled(&empty, None, "grok"));
-        assert!(!queue_instance_enabled(&grok_default, None, "grok"));
-        assert!(!queue_instance_enabled(&config_off, None, "grok"));
-        assert!(queue_instance_enabled(&grok_on, Some("p"), "grok"));
-        assert!(!queue_instance_enabled(&project_off, Some("p"), "grok"));
-        assert!(queue_instance_enabled(&project_off, Some("q"), "grok"));
+        assert!(queue_instance_enabled(&empty, None, "cursor"));
+        assert!(!queue_instance_enabled(&cursor_default, None, "cursor"));
+        assert!(!queue_instance_enabled(&config_off, None, "cursor"));
+        assert!(queue_instance_enabled(&cursor_on, Some("p"), "cursor"));
+        assert!(!queue_instance_enabled(&project_off, Some("p"), "cursor"));
+        assert!(queue_instance_enabled(&project_off, Some("q"), "cursor"));
+        // The retired Grok ACP driver never runs, whatever its entry or a project says.
+        let legacy = settings(json!({
+            "providerInstances": {"grok": {"driver": "grok", "enabled": true, "environment": [{"name": "XAI_API_KEY", "value": "kept"}]}},
+            "projectSettingsOverrides": {"p": {"providerInstances": {"grok": {"enabled": true}}}},
+        }));
+        assert!(!provider_instance_enabled(&legacy, None, "grok"));
+        assert!(!provider_instance_enabled(&legacy, Some("p"), "grok"));
+        assert!(!queue_instance_enabled(&legacy, Some("p"), "grok"));
+        assert!(is_legacy_grok(&legacy, "grok"));
+        // An instance named `grok` that now runs Grok Build is not legacy.
+        let renamed =
+            settings(json!({"providerInstances": {"grok": {"driver": "cursor", "enabled": true}}}));
+        assert!(provider_instance_enabled(&renamed, None, "grok"));
     }
 }

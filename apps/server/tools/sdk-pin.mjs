@@ -35,3 +35,36 @@ if (t3.length !== 1) {
 } else {
   console.log(`ok   helpers/sdk-host claude-agent-sdk ${t3[0]} = the T3 server's locked version`);
 }
+
+// The Grok Build SDK (`@cursor/sdk`), which T3 locks with its patch, and the patch itself.
+const t3Cursor = [
+  ...new Set(
+    [...read(t3Root(), "pnpm-lock.yaml").matchAll(/\n {2}'?@cursor\/sdk@([0-9][^':(]*)'?:/g)].map((m) => m[1]),
+  ),
+];
+const oursCursor = [
+  JSON.parse(read(repoRoot, "helpers/sdk-host/package.json")).dependencies?.["@cursor/sdk"],
+  hostLock.packages?.["node_modules/@cursor/sdk"]?.version,
+];
+if (t3Cursor.length !== 1) {
+  console.log(`FAIL one @cursor/sdk version in pnpm-lock.yaml, found ${t3Cursor.join(", ")}`);
+  process.exitCode = 1;
+} else if (oursCursor[0] !== t3Cursor[0] || oursCursor[1] !== t3Cursor[0]) {
+  console.log(`FAIL helpers/sdk-host pins @cursor/sdk ${oursCursor.join(" / ")}; the T3 server locks ${t3Cursor[0]}`);
+  process.exitCode = 1;
+} else {
+  const patch = `patches/@cursor__sdk@${t3Cursor[0]}.patch`;
+  const same = (() => {
+    try {
+      return read(t3Root(), patch) === read(repoRoot, `helpers/sdk-host/${patch}`);
+    } catch {
+      return false;
+    }
+  })();
+  console.log(
+    same
+      ? `ok   helpers/sdk-host @cursor/sdk ${t3Cursor[0]} and its patch = the T3 server's`
+      : `FAIL helpers/sdk-host/${patch} differs from T3's (or is missing)`,
+  );
+  if (!same) process.exitCode = 1;
+}

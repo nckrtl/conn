@@ -17,6 +17,7 @@ conn-provider = { path = "crates/conn-provider" }
 conn-provider-claude = { path = "crates/conn-provider-claude" }
 conn-provider-codex = { path = "crates/conn-provider-codex" }
 conn-provider-acp = { path = "crates/conn-provider-acp" }
+conn-provider-cursor = { path = "crates/conn-provider-cursor" }
 conn-provider-support = { path = "crates/conn-provider-support" }
 conn-preview = { path = "crates/conn-preview" }
 command-fds = { version = "0.3.3", features = ["tokio"] }

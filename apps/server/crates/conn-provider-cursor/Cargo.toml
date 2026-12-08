@@ -1,0 +1,21 @@
+[package]
+name = "conn-provider-cursor"
+description = "The Grok Build provider (driver `cursor`): runs the Grok Build SDK (`@cursor/sdk`) in the SDK host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-support.workspace = true
+conn-contract.workspace = true
+conn-provider.workspace = true
+conn-provider-support.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+
+[lints]
+workspace = true

@@ -57,8 +57,10 @@ shutdown. Follow it byte for byte where a provider can see it.
 | --- | --- | --- |
 | Claude | Anthropic's Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`), at the T3 server's version | `crates/conn-provider-claude` and the SDK host (`helpers/sdk-host`), a small Node program that the Rust server starts with the first session and stops after the last |
 | Codex | `codex app-server`, JSON-RPC over stdio | `crates/conn-provider-codex` |
-| Cursor, OpenCode, Muse | The vendor's SDK | Not built. They go in the same Node helper. |
-| Grok, Kiro, fx, Antigravity, ACP registry | ACP (Agent Client Protocol) over stdio | `crates/conn-provider-acp`: Grok built and offered by the server (off until settings enable it, as in T3), with `/compact`, background work and subagents; Antigravity (the `agy` CLI) built and offered, off until settings enable it (gaps in the crate README); subagents carried over to a later turn, Kiro, fx and the registry not built. Proofs: its `tools/conformance.mjs`, `tools/antigravity-conformance.mjs`, `tools/probe-conformance.mjs`, the replay in `cargo test`, and the engine's fixture replay |
+| Grok Build (driver `cursor`, formerly Cursor) | The Grok Build SDK (`@cursor/sdk`, still under Cursor's name), at the T3 server's version with T3's patch | `crates/conn-provider-cursor` and the SDK host's `cursor` driver (`helpers/sdk-host/drivers/cursor.mjs`, in its own host process, as T3 runs it in its own worker). Off until settings enable it, as in T3. Proofs: the session replays against a stub host in `cargo test -p conn-provider-cursor`, and `tools/sdk-pin.mjs` for the pin and the patch |
+| OpenCode, Muse | The vendor's SDK | Not built. They go in the same Node helper. |
+| Grok (ACP, `grok agent stdio`) | Retired by T3 (#46363) | Not offered. A configured `grok` instance is listed unavailable with its settings kept (`conn-server/src/legacy_grok.rs`); its threads stay readable and continue on another provider. The ACP crate's Grok flavor stays only as test coverage of the shared ACP code |
+| Kiro, fx, Antigravity, ACP registry | ACP (Agent Client Protocol) over stdio | `crates/conn-provider-acp`: Antigravity (the `agy` CLI) built and offered, off until settings enable it (gaps in the crate README); Kiro, fx and the registry not built. Proofs: its `tools/conformance.mjs`, `tools/antigravity-conformance.mjs`, `tools/probe-conformance.mjs`, the replay in `cargo test`, and the engine's fixture replay |
 | Pi | | Out of scope. |
 
 - Never write a vendor SDK's private protocol by hand, and never set an SDK's identity markers
@@ -70,6 +72,8 @@ shutdown. Follow it byte for byte where a provider can see it.
   the same input, from recordings or a stub executable. Reading the code is not proof.
 - The Node helper is the SDK host, `helpers/sdk-host` (protocol in its `PROTOCOL.md`). It runs
   every vendor SDK; a new SDK provider is one more driver module there, not a second helper.
+  Each driver gets its own host process from the Rust side (`Helper` per driver), as T3 runs
+  the Cursor SDK in a worker apart from its server.
 - The proofs for Claude: `crates/conn-provider-claude/tools/conformance/run.sh` (a stub CLI
   records argv, environment and stdin from both servers; they must be equal) and
   `tools/t3-replay/run.sh` (the T3 server's own Claude transcripts against our session). Rerun

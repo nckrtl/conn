@@ -7,6 +7,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 # would fetch its binary from the network when its platform package is missing.
 # The runtime: the Claude SDK without its optional platform packages (.npmrc).
 npm ci --no-audit --no-fund --ignore-scripts
+# The Grok Build SDK's platform package and T3's patch (prepare-cursor.mjs). The cursor driver
+# loads @cursor/sdk from disk with createRequire, as T3 does, so esbuild leaves it out of the
+# bundle: a single executable runs Grok Build only with node_modules/@cursor beside it.
+node prepare-cursor.mjs
 # The build tools: esbuild with its platform package, pinned in build/package-lock.json.
 (cd build && npm ci --no-audit --no-fund --ignore-scripts)
 rm -rf dist && mkdir dist

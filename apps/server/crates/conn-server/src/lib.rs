@@ -16,6 +16,7 @@ pub mod idle_compaction;
 pub mod instances;
 pub mod keybindings;
 pub mod laravel_app;
+pub mod legacy_grok;
 pub mod limits;
 pub mod local_servers;
 pub mod managed;

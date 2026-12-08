@@ -22,6 +22,17 @@ watch signal. Completion writes already under way drain before the application p
 Laravel's JSON features stay in `conn-server`; shared contract crates use plain `serde_json`
 so the client workspaces and locked decode fixture keep their own representation.
 
+**Grok Build (2026-12-08).** The server runs Grok Build through the Grok Build SDK
+(`@cursor/sdk` 1.5.5 with T3's patch) in the SDK host's `cursor` driver and the new
+`conn-provider-cursor` crate. This ports T3's `packages/provider-cursor` and #46363. The Grok
+ACP integration (`grok agent stdio`) is retired as T3 retired it. Configured `grok` instances
+are listed unavailable with their settings kept and never run. Their threads stay readable, and a
+native thread from another driver is never resumed (`native_driver_mismatch` in the engine).
+Proven: the session replays against a stub host (`cargo test -p conn-provider-cursor`), the
+settings and legacy-instance tests, and `tools/sdk-pin.mjs`. Not proven: a live turn, which
+needs a Grok Build `CURSOR_API_KEY`. Not ported: browser sign-in, usage limits, skills,
+workspace MCP expansion and text generation (crate README).
+
 Provider replay coverage now includes Claude Auto approvals and late background task
 notifications, router cooldowns, Codex prompt delivery on interruption, and context
 restoration across the Codex 0.171 boundary. ACP approval checks use the changed paths

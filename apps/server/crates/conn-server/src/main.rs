@@ -452,18 +452,29 @@ fn run_server() {
         status_notifier: options.status_notifier.clone(),
         tool_results: Some(options.mcp_tool_results.clone()),
     };
-    let grok = conn_provider_acp::AcpConfig {
-        workspace_cwd: Some(options.cwd.clone()),
+    // Grok Build: the Grok Build SDK (`@cursor/sdk`) in its own SDK host process, shared by
+    // every instance (it runs only while an agent is open or a status check reads).
+    let cursor = conn_provider_cursor::CursorConfig {
+        helper: claude.helper.clone(),
         attachments_dir: Some(options.state_dir.join("attachments")),
-        tool_results: Some(options.mcp_tool_results.clone()),
-        ..Default::default()
+        texts: conn_provider_cursor::Texts {
+            orchestration: conn_mcp::AGENT_INSTRUCTIONS.to_owned(),
+            device: conn_provider_cursor::prompt::device_text_without_tool_search(
+                conn_mcp::DEVICE_INSTRUCTIONS,
+            ),
+        },
+        // Checks turn the probe off, so they never start the SDK.
+        status_probe: std::env::var_os("CONN_CURSOR_STATUS_PROBE").is_none_or(|v| v != "off"),
     };
+    let cursor_host = conn_provider_cursor::cursor_host(cursor.helper.clone());
     let instances = Arc::new(conn_server::instances::Instances::new(
         &[
             conn_provider_claude::DRIVER,
             conn_provider_codex::DRIVER,
             conn_provider_acp::ANTIGRAVITY.driver,
-            conn_provider_acp::GROK.driver,
+            conn_provider_cursor::DRIVER,
+            // The retired Grok ACP driver: configured instances are listed unavailable.
+            conn_server::settings::LEGACY_GROK_DRIVER,
         ],
         Arc::new(
             move |id: &str, driver: &str, entry: Option<&serde_json::Value>| {
@@ -474,13 +485,18 @@ fn run_server() {
                         antigravity.clone(),
                         entry,
                     ))
-                } else if driver == conn_provider_acp::GROK.driver {
-                    Arc::new(conn_provider_acp::AcpProvider::with_settings(
+                } else if driver == conn_provider_cursor::DRIVER {
+                    Arc::new(conn_provider_cursor::CursorProvider::for_instance(
                         id.into(),
-                        &conn_provider_acp::GROK,
-                        grok.clone(),
-                        conn_provider_acp::GrokSettings::from_instance(entry),
+                        cursor.clone(),
+                        entry,
+                        &cursor_host,
                     ))
+                } else if driver == conn_server::settings::LEGACY_GROK_DRIVER {
+                    Arc::new(conn_server::legacy_grok::LegacyGrokProvider::for_instance(
+                        id.into(),
+                        entry,
+                    )?)
                 } else if driver == conn_provider_claude::DRIVER {
                     Arc::new(ClaudeProvider::for_instance(
                         id.into(),

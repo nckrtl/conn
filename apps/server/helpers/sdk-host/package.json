@@ -2,13 +2,15 @@
   "name": "conn-sdk-host",
   "private": true,
   "version": "0.1.0",
-  "description": "Runs Claude for the Conn Server through the official Claude Agent SDK.",
+  "description": "Runs the vendor agent SDKs for the Conn Server: Claude's Agent SDK and the Grok Build SDK.",
   "type": "module",
   "main": "index.mjs",
   "engines": {
     "node": ">=24.10"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.321"
+    "@anthropic-ai/claude-agent-sdk": "0.3.321",
+    "@cursor/sdk": "1.5.5",
+    "zod": "4.6.7"
   }
 }

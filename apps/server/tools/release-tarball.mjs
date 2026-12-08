@@ -6,7 +6,9 @@
 //       ├── chrome.json            the generated Linux Chrome pin
 //       ├── conn-server            the x86_64-unknown-linux-musl binary (static)
 //       └── sdk-host/              the SDK host: index.mjs, drivers/, package.json, the lockfile
-//           └── node_modules/      production dependencies only (the Claude Agent SDK)
+//           └── node_modules/      production dependencies only: the Claude Agent SDK, and the
+//                                  Grok Build SDK (@cursor/sdk, T3's patch applied) with its
+//                                  platform package, @statsig/* and zod
 //
 // The server finds `sdk-host/index.mjs` beside its own binary (after it follows Orbit's link in
 // `bin/`) and runs it with `node` from PATH; Orbit's runtime folder gives Node 24.22.1.
@@ -38,8 +40,18 @@ const PLATFORMS = {
 };
 /** What the tarball takes from helpers/sdk-host; nothing else (no build tools, no docs). */
 const SDK_HOST_FILES = ["index.mjs", "drivers", "package.json", "package-lock.json", ".npmrc"];
-/** The only package the SDK host may ship (its one runtime dependency). */
+/** The Claude Agent SDK: the package the load check imports. */
 const SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+/** Every package the SDK host may ship: its runtime dependencies and theirs. */
+const SHIPPED_PACKAGES = [
+  SDK_PACKAGE,
+  "@cursor/sdk",
+  "@cursor/sdk-linux-x64",
+  "@cursor/sdk-darwin-arm64",
+  "@statsig/client-core",
+  "@statsig/js-client",
+  "zod",
+];
 
 const repo = NodePath.resolve(NodePath.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -131,6 +143,12 @@ const npmEnv = {
   npm_config_update_notifier: "false",
 };
 run("npm", ["ci", "--omit=dev", "--omit=optional", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: sdkHost, env: npmEnv });
+// The Grok Build SDK's platform package (from the lockfile, integrity-checked) and T3's patch.
+for (const file of ["prepare-cursor.mjs", "patches"]) {
+  NodeFS.cpSync(NodePath.join(repo, "helpers/sdk-host", file), NodePath.join(sdkHost, file), { recursive: true });
+}
+run("node", [NodePath.join(sdkHost, "prepare-cursor.mjs")], { cwd: sdkHost, env: npmEnv });
+for (const file of ["prepare-cursor.mjs", "patches"]) NodeFS.rmSync(NodePath.join(sdkHost, file), { recursive: true, force: true });
 NodeFS.rmSync(NodePath.join(sdkHost, "node_modules/.package-lock.json"), { force: true });
 
 const shipped = [];
@@ -139,8 +157,9 @@ for (const entry of NodeFS.readdirSync(NodePath.join(sdkHost, "node_modules"), {
     for (const inner of NodeFS.readdirSync(NodePath.join(sdkHost, "node_modules", entry.name))) shipped.push(`${entry.name}/${inner}`);
   } else shipped.push(entry.name);
 }
-if (JSON.stringify(shipped) !== JSON.stringify([SDK_PACKAGE])) {
-  fail(`node_modules holds ${JSON.stringify(shipped)}, expected only ${SDK_PACKAGE}`);
+const unexpected = shipped.filter((name) => !SHIPPED_PACKAGES.includes(name));
+if (unexpected.length > 0 || !shipped.includes(SDK_PACKAGE) || !shipped.includes("@cursor/sdk")) {
+  fail(`node_modules holds ${JSON.stringify(shipped)}, expected only ${JSON.stringify(SHIPPED_PACKAGES)}`);
 }
 
 // The host starts, says ready, and exits on shutdown; the SDK module loads under this node.
@@ -157,6 +176,12 @@ const load = NodeChildProcess.spawnSync(
   { cwd: sdkHost, encoding: "utf8", env: plainEnv, timeout: 30_000 },
 );
 if (load.status !== 0) fail(`the Claude Agent SDK did not load: ${load.stderr}`);
+const cursorLoad = NodeChildProcess.spawnSync(
+  "node",
+  ["--input-type=module", "-e", 'const m = await import("@cursor/sdk"); if (typeof m.Agent?.create !== "function") process.exit(3);'],
+  { cwd: sdkHost, encoding: "utf8", env: plainEnv, timeout: 30_000 },
+);
+if (cursorLoad.status !== 0) fail(`the Grok Build SDK did not load: ${cursorLoad.stderr}`);
 
 // ---- the macOS folder -----------------------------------------------------------------------
 if (!platform.tarball) {

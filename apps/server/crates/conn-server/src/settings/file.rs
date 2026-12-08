@@ -21,7 +21,7 @@ thread_local! {
 const T3_STATE_FILE: &str = "statev2.sqlite";
 
 /// `HISTORY_RESTORED_DRIVERS`: drivers off by default that T3 turns on when they ran before.
-const HISTORY_RESTORED_DRIVERS: [&str; 3] = ["cursor", "grok", "opencode"];
+const HISTORY_RESTORED_DRIVERS: [&str; 2] = ["cursor", "opencode"];
 
 /// The file as read.
 pub(super) struct Decoded {
@@ -335,6 +335,23 @@ fn normalize_persisted(doc: &mut Map<String, Value>) {
         }
     }
     retire_token(doc);
+    // `normalizeProviderInstances`: instances still named after the drivers' old labels take
+    // the new ones (Cursor became Grok Build; the ACP Grok driver is its legacy integration).
+    if let Some(Value::Object(instances)) = doc.get_mut("providerInstances") {
+        for instance in instances.values_mut() {
+            let renamed = match (
+                instance["driver"].as_str(),
+                instance["displayName"].as_str(),
+            ) {
+                (Some("cursor"), Some("Cursor")) => Some("Grok Build"),
+                (Some("grok"), Some("Grok")) => Some("Grok Build (legacy ACP)"),
+                _ => None,
+            };
+            if let (Some(name), Value::Object(instance)) = (renamed, instance) {
+                instance.insert("displayName".into(), json!(name));
+            }
+        }
+    }
     // `hiddenThreadTags`: entries that are not text drop alone.
     if let Some(Value::Array(tags)) = doc.get_mut("hiddenThreadTags") {
         tags.retain(Value::is_string);

@@ -3,8 +3,9 @@
 Read from `CodexAdapterV2.ts`, `provider/CodexProvider.ts`, `provider/codexLaunchArgs.ts`,
 `provider/Drivers/CodexHomeLayout.ts` and the recordings in
 `apps/server/src/orchestration-v2/testkit/fixtures/*/codex_transcript.ndjson` (CLI 0.156.1).
-Method names were checked against the schema that the installed CLI (0.167.0) prints with
-`codex app-server generate-json-schema --out <dir>`. Every method below is in it.
+Method names were checked against the schema that CLI 0.174.0 prints with
+`codex app-server generate-json-schema --experimental --out <dir>`. Every method below is in
+it (`thread/backgroundTerminals/*` only with `--experimental`).
 
 ## Transport
 
@@ -98,6 +99,9 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   - `tools.update_plan.enabled: true`
   - `mcp_optional_startup_grace_ms: 10000`
   - `features.concurrent_reasoning_summaries: true`
+  - `model_reasoning_effort`: the selected effort, else the model catalog's default for the
+    model, else the model's own override (`gpt-6-astra*`: `medium`); left out when none.
+    Without it Codex would use config.toml's effort, which the model may reject (T3 #45953)
   - `shell_environment_policy.set.T3CODE_THREAD_ID: <app thread id>`
   - with T3 MCP: `mcp_servers.conn` and `mcp_servers.conn-direct` (URL, bearer header,
     65-minute tool timeout)
@@ -106,6 +110,11 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   thread id goes into `ProviderThread.nativeThreadRef`.
 
 - **Resume:** `thread/resume` `{"threadId", "excludeTurns": true, "cwd", "model", "config"}`.
+  With a model selection, `config` carries its `model_reasoning_effort` as on start: a loaded
+  thread runs at its load effort and ignores a higher `turn/start` effort (T3 #47811).
+  `thread/fork` does the same. A reload that keeps the thread's saved model (a removed stdio
+  MCP server) sends only the effort; the reloads for MCP apps, sign-in and rollback send
+  neither.
   A "session … is archived" error leads to `thread/unarchive` and a retry. An "active writer"
   error (`-32600`) means another client holds the thread.
 - **Unload:** `thread/unsubscribe` (Codex sends `thread/closed` later), or `thread/archive`.
@@ -118,7 +127,8 @@ The process ends with the probe: stdin closed, SIGTERM to the group, SIGKILL aft
   - `input`: `[{"type": "text", "text"}]`, plus image attachments as `localImage` items
   - `summary`: the configured value, or `auto`
   - `approvalPolicy`, `approvalsReviewer`, `sandboxPolicy`, from the runtime mode (table below)
-  - `effort` and `serviceTier`, when the model selection sets them
+  - `effort`: the same effort as the thread's `model_reasoning_effort`
+  - `serviceTier`, when the model selection sets it
   - `collaborationMode: {"mode": <interaction mode>, "settings": {"model",
     "reasoning_effort"?}}`
   - `additionalContext`: with T3 MCP, T3's entries; MCP app context as `{"kind": "untrusted"}`
@@ -192,6 +202,8 @@ order. Assistant text and reasoning are buffered and flushed every 50 ms; plan t
 | `error` (`willRetry: false`)                                  | the failure the terminal reports                                                                                     |
 | `error` (`willRetry: true`)                                   | a `provider_retry` turn item, completed when output resumes                                                          |
 | `mcpServer/startupStatus/updated` `failed`                    | a `system_notice` turn item                                                                                          |
+| `hook/completed` with `warning` entries                       | a `system_notice` turn item titled with the hook (T3 #51195)                                                         |
+| `hook/completed` `stopped` with `stop` entries                | the reason on the turn's completed or interrupted `turn.terminal`                                                    |
 | `turn/completed`                                              | buffers flushed, open command rows ended, `provider_turn.updated` (status, `turnTokenUsage`, model), `turn.terminal` |
 
 `turn.terminal` status follows `turn.status`: `completed`, `interrupted` or `failed`. A

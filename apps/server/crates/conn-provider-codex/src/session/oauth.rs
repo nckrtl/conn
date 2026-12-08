@@ -77,7 +77,13 @@ async fn request(
             .ok_or_else(|| RequestError::Resume(failed(method, "Missing native thread ID")))?;
         // The thread's own cwd and model, not the shared app-server session's.
         inner
-            .resume(&native, thread.app_thread_id.as_deref(), None, None, true)
+            .resume(
+                &native,
+                thread.app_thread_id.as_deref(),
+                None,
+                &crate::launch::ThreadModel::default(),
+                true,
+            )
             .await
             .map_err(RequestError::Resume)?;
         response = inner.server.request(method, params).await;

@@ -47,10 +47,11 @@ fn deadline(method: &str) -> tokio::time::Instant {
 }
 /// SIGTERM, then SIGKILL after this (`CODEX_APP_SERVER_FORCE_KILL_AFTER` in TS).
 pub const FORCE_KILL_AFTER: Duration = Duration::from_secs(2);
-/// The CLI release this crate was checked against: its printed schema (0.167.0) and the TS
-/// recordings (0.156.1). Newer releases still work while the fields read here keep their
-/// names; unknown methods and items are skipped and logged.
-pub const TESTED_CLI_VERSION: &str = "0.167.0";
+/// The CLI release this crate was checked against: its printed schema and a live recording
+/// (0.174.0, `testdata/cli/live_0174_reasoning.ndjson`), and the TS recordings (0.156.1).
+/// Newer releases still work while the fields read here keep their names; unknown methods and
+/// items are skipped and logged.
+pub const TESTED_CLI_VERSION: &str = "0.174.0";
 const SESSION_INBOX: usize = 256;
 /// Frames of threads no session owns yet, kept for the session whose frame names the thread
 /// later: a subagent's `turn/started` and MCP start-up status can come before the frame that

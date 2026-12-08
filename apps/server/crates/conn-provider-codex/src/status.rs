@@ -1384,7 +1384,7 @@ async fn all_models(client: &Client) -> Result<Vec<Value>, ProbeError> {
 /// `readCodexModelsCacheFetchedAt`: the cache's `fetched_at`, or `None`.
 async fn cache_fetched_at(codex_home: PathBuf) -> Option<i64> {
     tokio::task::spawn_blocking(move || {
-        let text = std::fs::read_to_string(codex_home.join("models_cache.json")).ok()?;
+        let text = std::fs::read_to_string(crate::models_cache_path(&codex_home)).ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
         conn_support::time::millis_from_iso(value["fetched_at"].as_str()?)
     })

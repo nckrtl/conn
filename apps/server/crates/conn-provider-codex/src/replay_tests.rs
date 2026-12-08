@@ -1248,6 +1248,271 @@ fn a_hook_that_stops_a_turn_gives_its_terminal_the_reason() {
     }
 }
 
+/// T3's hook warning case (#51195): a completed hook's warning entries show as a
+/// `system_notice` item on the turn it names, titled with the hook. The frame is verbatim
+/// from codex-cli 0.174.0 for a hook printing `{"systemMessage": ...}`. A hook that fires
+/// twice gets a second item; a warning naming another thread shows nothing; a stopped hook
+/// with a warning shows both the notice and the stop reason.
+#[test]
+fn a_hook_warning_shows_as_a_system_notice() {
+    let hook = |thread: &str, status: &str, entries: Value| {
+        json!({"method": "hook/completed", "params": {"threadId": thread, "turnId": "tu1",
+        "run": {
+            "id": "user-prompt-submit:0:/workspace/.codex/hooks.json",
+            "eventName": "userPromptSubmit", "handlerType": "command",
+            "executionMode": "sync", "scope": "turn",
+            "sourcePath": "/workspace/.codex/hooks.json", "source": "project",
+            "displayOrder": 0, "status": status, "statusMessage": null,
+            "startedAt": 1_782_622_440, "completedAt": 1_782_622_440, "durationMs": 16,
+            "entries": entries,
+        }}})
+    };
+    let warning = json!([{"kind": "warning", "text": " Test hook warning "}]);
+    let ended = json!({"method": "turn/completed", "params": {"threadId": "th",
+        "turn": {"id": "tu1", "status": "completed", "completedAt": 3}}});
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let input = turn_input(&ts["startTurn"][0]);
+    let run = |frames: &[Value]| {
+        let mut mapper = Mapper::new(FixedEnv::default());
+        mapper.begin_turn("th", &input);
+        let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu1", "startedAt": null}}));
+        let mut frames = frames.to_vec();
+        frames.push(ended.clone());
+        json_events(&feed(&mut mapper, &frames))
+    };
+    let notices = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| {
+                e["type"] == "turn_item.updated" && e["turnItem"]["type"] == "system_notice"
+            })
+            .map(|e| e["turnItem"].clone())
+            .collect()
+    };
+    let terminal = |events: &[Value]| {
+        events
+            .iter()
+            .find(|e| e["type"] == "turn.terminal")
+            .cloned()
+            .expect("a terminal")
+    };
+
+    let events = run(&[hook("th", "completed", warning.clone())]);
+    let shown = notices(&events);
+    assert_eq!(shown.len(), 1, "{events:?}");
+    let notice = &shown[0];
+    assert_eq!(notice["title"], "userPromptSubmit hook (project)");
+    assert_eq!(notice["message"], "Test hook warning");
+    assert_eq!(notice["status"], "completed");
+    assert_eq!(notice["nativeItemRef"]["strength"], "weak");
+    assert_eq!(notice["completedAt"], notice["startedAt"]);
+    let _: conn_contract::OrchestrationV2TurnItem = from_json(notice.clone()).unwrap();
+    let terminal_event = terminal(&events);
+    assert_eq!(terminal_event["status"], "completed");
+    assert!(terminal_event.get("reason").is_none(), "{terminal_event}");
+
+    let twice = notices(&run(&[
+        hook("th", "completed", warning.clone()),
+        hook("th", "completed", warning.clone()),
+    ]));
+    assert_eq!(twice.len(), 2);
+    assert_ne!(twice[0]["id"], twice[1]["id"]);
+    assert!(twice[0]["ordinal"].as_u64() < twice[1]["ordinal"].as_u64());
+
+    assert!(notices(&run(&[hook("other-thread", "completed", warning)])).is_empty());
+    assert!(
+        notices(&run(&[hook(
+            "th",
+            "completed",
+            json!([{"kind": "warning", "text": "\u{feff}"}, {"kind": "feedback", "text": "x"}])
+        )]))
+        .is_empty()
+    );
+
+    let both = run(&[hook(
+        "th",
+        "stopped",
+        json!([{"kind": "warning", "text": "Careful"}, {"kind": "stop", "text": "Halt"}]),
+    )]);
+    assert_eq!(notices(&both).len(), 1);
+    assert_eq!(
+        terminal(&both)["reason"],
+        "userPromptSubmit hook (project): Halt"
+    );
+}
+
+/// Drives the mapper through a Conn recording (`testdata/cli/<name>.ndjson`): each outbound
+/// `turn/start` begins a turn with `input`, its response registers it, every inbound frame
+/// goes to the mapper. The events, and what was skipped.
+fn replay_recording(name: &str, input: &TurnInput) -> (Vec<Value>, Vec<String>) {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let transcript = read(format!("{dir}/testdata/cli/{name}.ndjson"));
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let mut turn_starts: Vec<(u64, String)> = Vec::new();
+    let mut outs = Vec::new();
+    for line in transcript.lines() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        let frame = &entry["frame"];
+        match entry["type"].as_str().unwrap() {
+            "expect_outbound" if frame["method"] == "turn/start" => {
+                let thread = frame["params"]["threadId"].as_str().unwrap().to_owned();
+                mapper.begin_turn(&thread, input);
+                turn_starts.push((frame["id"].as_u64().unwrap(), thread));
+            }
+            "emit_inbound" => match Inbound::from_value(frame.clone()) {
+                Inbound::Response {
+                    id,
+                    result: Ok(result),
+                } => {
+                    if let Some(i) = turn_starts.iter().position(|(rid, _)| *rid == id) {
+                        let (_, thread) = turn_starts.remove(i);
+                        outs.extend(mapper.turn_start_result(&thread, &result));
+                    }
+                }
+                Inbound::Response { .. } => {}
+                inbound => outs.extend(mapper.handle(inbound)),
+            },
+            _ => {}
+        }
+    }
+    let skipped = outs
+        .iter()
+        .filter_map(|o| match o {
+            Out::Skipped(kind) => Some(kind.clone()),
+            _ => None,
+        })
+        .collect();
+    (json_events(&outs), skipped)
+}
+
+/// The latest state of each turn item of `kind`, in first-seen order.
+fn last_items(events: &[Value], kind: &str) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    for event in events {
+        let item = &event["turnItem"];
+        if event["type"] != "turn_item.updated" || item["type"] != kind {
+            continue;
+        }
+        match items.iter_mut().find(|i| i["id"] == item["id"]) {
+            Some(seen) => *seen = item.clone(),
+            None => items.push(item.clone()),
+        }
+    }
+    items
+}
+
+/// Codex 0.174.0, recorded live against gpt-6-luna at high effort through Conn's own session
+/// (`live_codex_reasoning_summaries`): a reasoning item, a commentary, a command, a second
+/// reasoning item, the answer. 0.174 sends each summary part whole after its
+/// `summaryPartAdded` (`concurrent_reasoning_summaries`, which T3 and Conn already set per
+/// thread). Every frame maps; each summary is its own completed reasoning item.
+#[test]
+fn a_codex_0174_turn_maps_each_reasoning_summary_to_its_own_item() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let (events, skipped) =
+        replay_recording("live_0174_reasoning", &turn_input(&ts["startTurn"][0]));
+    assert!(skipped.is_empty(), "skipped: {skipped:?}");
+    for event in &events {
+        let _: conn_provider::ProviderEvent =
+            from_json(event.clone()).unwrap_or_else(|e| panic!("{e}: {event}"));
+    }
+    let reasoning = last_items(&events, "reasoning");
+    let texts: Vec<&str> = reasoning
+        .iter()
+        .map(|i| i["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "**Preparing to read numbers.txt**",
+            "**Computing pair sums**"
+        ],
+        "{reasoning:?}"
+    );
+    assert!(
+        reasoning.iter().all(|i| i["status"] == "completed"),
+        "{reasoning:?}"
+    );
+    let commands = last_items(&events, "command_execution");
+    assert_eq!(commands.len(), 1, "{events:?}");
+    assert_eq!(commands[0]["status"], "completed");
+    let answer: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "message.updated")
+        .map(|e| &e["message"])
+        .collect();
+    assert_eq!(answer.last().unwrap()["text"], "23 and 8");
+    let terminal = events
+        .iter()
+        .find(|e| e["type"] == "turn.terminal")
+        .unwrap();
+    assert_eq!(terminal["status"], "completed", "{terminal}");
+}
+
+/// Codex's own sequential-cutoff case (`sequential_cutoff_renders_done_summaries_for_active_
+/// reasoning_item`, 0.174.0) in the recorded frame shape: two summary parts of one item, each
+/// whole, with a second item's part between them. Three summaries, three items.
+#[test]
+fn concurrent_summary_parts_each_become_their_own_reasoning_item() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    let mut mapper = Mapper::new(FixedEnv::default());
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
+    let ids = |item: &str| json!({"threadId": "th", "turnId": "tu", "itemId": item});
+    let part = |item: &str, index: u64| {
+        let mut params = ids(item);
+        params["summaryIndex"] = json!(index);
+        json!({"method": "item/reasoning/summaryPartAdded", "params": params})
+    };
+    let text = |item: &str, index: u64, delta: &str| {
+        let mut params = ids(item);
+        params["summaryIndex"] = json!(index);
+        params["delta"] = json!(delta);
+        json!({"method": "item/reasoning/summaryTextDelta", "params": params})
+    };
+    let item = |method: &str, id: &str, summary: Value| {
+        json!({"method": method, "params": {"threadId": "th", "turnId": "tu", "item": {
+            "type": "reasoning", "id": id, "summary": summary, "content": []}}})
+    };
+    let events = json_events(&feed(
+        &mut mapper,
+        &[
+            item("item/started", "rs_a", json!([])),
+            part("rs_a", 0),
+            text("rs_a", 0, "step one"),
+            item("item/started", "rs_b", json!([])),
+            part("rs_b", 0),
+            text("rs_b", 0, "other item"),
+            part("rs_a", 1),
+            text("rs_a", 1, "step two"),
+            item("item/completed", "rs_a", json!(["step one", "step two"])),
+            item("item/completed", "rs_b", json!(["other item"])),
+        ],
+    ));
+    // Ordinals follow the order the parts arrived in; a part is emitted when its item ends.
+    let mut reasoning = last_items(&events, "reasoning");
+    reasoning.sort_by_key(|i| i["ordinal"].as_u64());
+    let texts: Vec<&str> = reasoning
+        .iter()
+        .map(|i| i["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        texts,
+        ["step one", "other item", "step two"],
+        "{reasoning:?}"
+    );
+    assert!(
+        reasoning.iter().all(|i| i["status"] == "completed"),
+        "{reasoning:?}"
+    );
+    let ids: std::collections::HashSet<&str> =
+        reasoning.iter().filter_map(|i| i["id"].as_str()).collect();
+    assert_eq!(ids.len(), 3);
+}
+
 fn json_events(outs: &[Out]) -> Vec<Value> {
     outs.iter()
         .filter_map(|o| match o {

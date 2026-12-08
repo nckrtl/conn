@@ -29,6 +29,14 @@ from the tool call and its permission request. Handoffs budget serialized histor
 
 PR checks now include GitHub’s start and completion timestamps when available. Clients can show elapsed time for completed runs.
 
+**Codex 0.174 ports (2026-12-08):** threads start, resume and fork at the selected reasoning
+effort, else the catalog default, as `model_reasoning_effort` (T3 #45953, #47811); hook
+warnings show as `system_notice` items (T3 #51195). Codex 0.174's partitioned
+`models_cache.<originator>.json` files belong to other originators; Conn keeps reading
+`models_cache.json`, as T3 does. `TESTED_CLI_VERSION` is 0.174.0, proven by a live recording
+(`live_0174_reasoning`) and the schema; the live approval test cannot run its command in an
+Orbit container (bubblewrap has no namespaces there, on 0.172 as well).
+
 **Orbit sidecar API (2026-12-07):** Orbit's agent in a task instance follows and pulls; the
 server never calls the Gateway for it. `GET /api/orbit/events` streams thread and turn events
 (started, waiting for input, input resolved, finished, failed, interrupted) as server-sent

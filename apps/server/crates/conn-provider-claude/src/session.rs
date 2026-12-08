@@ -2954,9 +2954,26 @@ impl Session for ClaudeSession {
             if !live_native && self.inner.missing_sessions.contains(&native) {
                 return Err(missing_session_err(&native));
             }
+            // T3's `resumeThread` marks the session opened only when its transcript holds a
+            // conversation (a fork's exists from the moment `forkSession` made it). A first
+            // turn that exited before `init` saved none, and a resume of it would fail.
+            if !live_native {
+                let thread_id = input.thread_id.as_ref().map_or("", |t| t.as_str());
+                let env = self.environment(thread_id, true).await;
+                let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
+                let projects =
+                    launch::workflow_files_root(&env, cwd.as_deref().map(std::path::Path::new));
+                let id = native.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    crate::transcript::has_conversation(&projects, &id)
+                })
+                .await
+                .unwrap_or(false);
+                if saved {
+                    self.inner.lock().resumable.insert(native);
+                }
+            }
             let mut thread = to_json(&input.provider_thread);
-            // A fork's transcript exists from the moment `forkSession` made it.
-            self.inner.lock().resumable.insert(native);
             thread["providerSessionId"] = json!(self.id.as_str());
             thread["status"] = json!("idle");
             thread["updatedAt"] = json!(SystemEnv.now());

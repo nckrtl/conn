@@ -2649,3 +2649,77 @@ async fn a_start_on_a_missing_session_emits_no_turn() {
     );
     session.close().await;
 }
+
+fn home_config(home: &Path) -> ClaudeConfig {
+    ClaudeConfig {
+        home_path: Some(home.to_path_buf()),
+        ..ClaudeConfig::default()
+    }
+}
+
+/// T3's `resumeThread` marks a native thread opened only when its transcript holds a
+/// conversation: a session that exited before `init` on its first turn is not resumed after a
+/// reload.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_thread_marks_only_a_saved_conversation_resumable() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    for saved in [false, true] {
+        let dir = Scratch::new(&format!("resume-thread-transcript-{saved}"));
+        let home = dir.0.join("claude-home");
+        let (helper, log) = fake_host(&dir.0, true);
+        let open = |id: &str| {
+            let (tx, events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+            let session = ClaudeSession::open(
+                id.into(),
+                "claudeAgent",
+                home_config(&home),
+                helper.clone(),
+                tx,
+                vec![],
+                Default::default(),
+            );
+            (session, events)
+        };
+        let (first, _events) = open("provider-session-resume-1");
+        let cwd = dir.cwd();
+        let thread = new_thread(&first, "full-access", &cwd).await;
+        first.close().await;
+        let native = native_of(&thread);
+        if saved {
+            let project = home.join("projects").join("-some-project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join(format!("{native}.jsonl")),
+                "{\"type\":\"summary\"}\n{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+            )
+            .unwrap();
+        }
+        let (second, mut events) = open("provider-session-resume-2");
+        second
+            .resume_thread(conn_provider::ResumeThreadInput {
+                provider_thread: thread.clone(),
+                thread_id: Some("thread-live".into()),
+                model_selection: None,
+                runtime_policy: None,
+            })
+            .await
+            .unwrap();
+        second
+            .start_turn(fresh_turn(2, &thread, "hello", &cwd))
+            .await
+            .unwrap();
+        let _ = drain(&mut events).await;
+        let opens = opens(&log, 1).await;
+        let expected = if saved {
+            format!("open resume={native}")
+        } else {
+            "open resume=-".to_owned()
+        };
+        assert_eq!(opens, [expected], "saved={saved}");
+        second.close().await;
+        helper.stop_if_idle().await;
+    }
+}

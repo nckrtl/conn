@@ -1320,7 +1320,7 @@ fn a_hook_warning_shows_as_a_system_notice() {
     assert_ne!(twice[0]["id"], twice[1]["id"]);
     assert!(twice[0]["ordinal"].as_u64() < twice[1]["ordinal"].as_u64());
 
-    assert!(notices(&run(&[hook("other-thread", "completed", warning.clone())])).is_empty());
+    assert!(notices(&run(&[hook("other-thread", "completed", warning)])).is_empty());
     assert!(
         notices(&run(&[hook(
             "th",

@@ -131,6 +131,9 @@ pub struct FakeProvider {
     /// Ends the `background-task` scripts' `bg-1`: the roster reports it gone, as Claude's does
     /// when a background command exits.
     pub finish_background: Arc<tokio::sync::Notify>,
+    /// Set by [`Self::with_answer_gate`]: an echo turn shows as running and holds its answer
+    /// until the semaphore has a permit.
+    answer_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// Set by [`Self::with_process_exit`]: a notify ends every open session's event stream,
     /// as a provider process that exits on its own (systemd's SIGTERM reaches it too).
     process_exit: Option<Arc<tokio::sync::Notify>>,
@@ -221,6 +224,7 @@ impl FakeProvider {
             capabilities: conn_provider::testing::session_capabilities(),
             process_exit: None,
             finish_background: Arc::default(),
+            answer_gate: None,
             #[cfg(test)]
             steer_receipt: Arc::default(),
             #[cfg(test)]
@@ -303,6 +307,13 @@ impl FakeProvider {
     /// A provider whose first `count` rollbacks fail.
     pub fn with_rollback_failures(self, count: usize) -> Self {
         self.fail_rollbacks.store(count, Ordering::SeqCst);
+        self
+    }
+
+    /// A provider whose echo turns (the default script) show as running, then hold their
+    /// answer until `gate` has a permit: `gate.add_permits(1)` lets every held answer go.
+    pub fn with_answer_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+        self.answer_gate = Some(gate);
         self
     }
 
@@ -408,6 +419,7 @@ struct FakeSession {
     /// The running turn ignores Stop.
     stuck: Arc<AtomicBool>,
     finish_background: Arc<tokio::sync::Notify>,
+    answer_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The running turn is `hook-hang`: its interrupt carries [`HOOK_STOP_REASON`].
     hook_hang: Arc<AtomicBool>,
     mcp_servers: Arc<Mutex<Vec<McpServer>>>,
@@ -577,6 +589,7 @@ impl Provider for FakeProvider {
                     roster: Arc::default(),
                     stuck: Arc::new(AtomicBool::new(false)),
                     finish_background: self.finish_background.clone(),
+                    answer_gate: self.answer_gate.clone(),
                     hook_hang: Arc::new(AtomicBool::new(false)),
                     mcp_servers: self.mcp_servers.clone(),
                     closed: self.closed.clone(),
@@ -1072,6 +1085,8 @@ impl Session for FakeSession {
             }
             let tx = self.events();
             let mut started = vec![provider_turn(&turn, "running")];
+            // The answer an answer gate holds back (`FakeProvider::with_answer_gate`).
+            let mut held = vec![];
             self.stuck.store(
                 matches!(text.as_str(), "stuck" | "stuck-question"),
                 Ordering::SeqCst,
@@ -1419,22 +1434,31 @@ impl Session for FakeSession {
                     ));
                 }
                 _ => {
+                    let answer = if self.answer_gate.is_some() { &mut held } else { &mut started };
                     let reply = format!("echo: {text}");
                     let cut = |n: usize| reply.chars().take(n).collect::<String>();
                     let len = reply.chars().count();
                     for part in [len / 3, 2 * len / 3, len] {
-                        started.extend(assistant(&turn, &format!("{}:a", turn.run_id), &cut(part), true));
+                        answer.extend(assistant(&turn, &format!("{}:a", turn.run_id), &cut(part), true));
                     }
-                    started.extend(assistant(&turn, &format!("{}:a", turn.run_id), &reply, false));
-                    started.push(provider_turn(&turn, "completed"));
-                    started.push(terminal(&turn, TurnStatus::Completed, None));
+                    answer.extend(assistant(&turn, &format!("{}:a", turn.run_id), &reply, false));
+                    answer.push(provider_turn(&turn, "completed"));
+                    answer.push(terminal(&turn, TurnStatus::Completed, None));
                 }
             }
             *crate::lock(&self.turn) = Some(turn);
             if text.starts_with("latestart") {
                 emit(&tx, started).await;
             } else {
-                tokio::spawn(async move { emit(&tx, started).await });
+                let gate = self.answer_gate.clone().filter(|_| !held.is_empty());
+                tokio::spawn(async move {
+                    emit(&tx, started).await;
+                    if let Some(gate) = gate {
+                        // A closed semaphore also lets the answer go.
+                        drop(gate.acquire().await);
+                        emit(&tx, held).await;
+                    }
+                });
             }
             Ok(())
         })

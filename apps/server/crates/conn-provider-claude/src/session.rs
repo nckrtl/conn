@@ -37,7 +37,8 @@ use crate::launch::{
 };
 use crate::mapper::{Mapper, Out};
 use crate::protocol::{
-    CanUseTool, ControlRequest, Delivery, Elicitation, Inbound, UserDialog, user_message_value,
+    CONVERSATION_NOT_FOUND, CanUseTool, ControlRequest, Delivery, Elicitation, Inbound, UserDialog,
+    user_message_value,
 };
 
 /// T3's `appliedSessionTitles`, which its adapter keeps for all sessions: the title last applied
@@ -99,6 +100,40 @@ impl ModelLedgers {
     }
 }
 
+/// Native sessions Claude Code reported gone on resume (T3's `missingNativeThreads`). The
+/// provider keeps them for all sessions, because an idle session closes before the user
+/// resends. The oldest goes first.
+const MISSING_SESSIONS_CAP: usize = 256;
+
+#[derive(Clone, Default)]
+pub(crate) struct MissingSessions(Arc<Mutex<VecDeque<String>>>);
+
+impl MissingSessions {
+    pub(crate) fn insert(&self, native: &str) {
+        let mut ids = crate::lock(&self.0);
+        if ids.iter().any(|id| id == native) {
+            return;
+        }
+        if ids.len() >= MISSING_SESSIONS_CAP {
+            ids.pop_front();
+        }
+        ids.push_back(native.to_owned());
+    }
+
+    pub(crate) fn contains(&self, native: &str) -> bool {
+        crate::lock(&self.0).iter().any(|id| id == native)
+    }
+}
+
+/// `resumeThread`'s failure for a session Claude Code reported gone: the engine then opens a
+/// fresh native session with the thread's history.
+fn missing_session_err(native: &str) -> ProviderError {
+    failed_err(
+        "session/resume",
+        format!("Claude Code has no conversation {native} to resume."),
+    )
+}
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// T3 gives `renameSession` 10 s.
 const RENAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -145,6 +180,7 @@ struct Inner {
     applied_titles: AppliedTitles,
     /// Per-native-thread `modelUsage` anchors shared across idle session releases.
     model_ledgers: ModelLedgers,
+    missing_sessions: MissingSessions,
     /// Runs turn starts and interrupts one at a time, as T3's effect outbox runs a thread's
     /// effects: a turn sent after a Stop starts once the interrupted CLI has exited.
     turn_control: tokio::sync::Mutex<()>,
@@ -361,6 +397,10 @@ struct Live {
     opened_permission_mode: String,
     should_resume: bool,
     received_init: bool,
+    /// The CLI sent a message (T3's `answered`): stderr after it is not a startup failure.
+    answered: bool,
+    /// A result reported the resumed conversation gone (T3's `conversationMissing`).
+    conversation_missing: bool,
     emitted: VecDeque<String>,
     check_sign_ins: bool,
     announced_sign_ins: HashSet<String>,
@@ -404,6 +444,7 @@ impl ClaudeSession {
             mcp_servers,
             applied_titles,
             ModelLedgers::default(),
+            MissingSessions::default(),
         )
     }
 
@@ -420,6 +461,7 @@ impl ClaudeSession {
         mcp_servers: Vec<McpServer>,
         applied_titles: AppliedTitles,
         model_ledgers: ModelLedgers,
+        missing_sessions: MissingSessions,
     ) -> Self {
         let mapper = Mapper::new(SystemEnv, id.as_str());
         let inner = Arc::new(Inner {
@@ -428,6 +470,7 @@ impl ClaudeSession {
             helper,
             applied_titles,
             model_ledgers,
+            missing_sessions,
             state: Mutex::new(State {
                 mapper,
                 goal_stop_check: None,
@@ -997,6 +1040,23 @@ async fn drive(
             Some(QueryEvent::Message(value)) => {
                 let goal_updates = inner.lock().mapper.observe_goal(&value);
                 inner.deliver(Some(&query), goal_updates).await;
+                if let Some(live) = inner
+                    .lock()
+                    .live
+                    .as_mut()
+                    .filter(|l| l.generation == generation)
+                {
+                    live.answered = true;
+                    if value["type"] == "result" && value["subtype"] != "success" {
+                        let errors = value["errors"].as_array().into_iter().flatten();
+                        if errors
+                            .filter_map(Value::as_str)
+                            .any(|e| e.starts_with(CONVERSATION_NOT_FOUND))
+                        {
+                            live.conversation_missing = true;
+                        }
+                    }
+                }
                 if matches!(value["type"].as_str(), Some("assistant" | "user"))
                     && value["parent_tool_use_id"].is_null()
                     && let Some(uuid) = value["uuid"].as_str()
@@ -1025,7 +1085,12 @@ async fn drive(
                     }
                 }
                 if value["type"] == "system" && value["subtype"] == "init" {
-                    note_init(&mut inner.lock(), generation, &value);
+                    note_init(
+                        &mut inner.lock(),
+                        generation,
+                        &value,
+                        stopping.load(Ordering::Relaxed),
+                    );
                 }
                 // The conversation lost the turns that carried app notes.
                 if value["type"] == "conversation_reset"
@@ -1183,6 +1248,7 @@ async fn drive(
                 return;
             }
         };
+        let mut close_after = false;
         let outs = {
             let mut state = inner.lock();
             if state.generation != generation {
@@ -1190,6 +1256,20 @@ async fn drive(
             }
             touch(&mut state, Some(generation));
             let is_result = matches!(message, Inbound::Result(_));
+            // A fresh CLI whose first result fails before `init` saved no session: its prompt
+            // is dropped and the query closes, so a retry opens fresh (T3's `preInitFailure`).
+            let pre_init_failure = matches!(&message, Inbound::Result(r)
+                if (r.subtype != "success" || r.is_error) && r.num_turns == Some(0))
+                && !stopping.load(Ordering::Relaxed)
+                && state
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.generation == generation && left_no_session(l));
+            if pre_init_failure {
+                state.mapper.drop_prompt();
+            }
+            let retry_attempt =
+                matches!(&message, Inbound::System(msg) if msg.subtype == "api_retry");
             let outs = state.mapper.handle(message);
             // A stopping process's late result must not replace its successor's anchor.
             if is_result
@@ -1205,30 +1285,49 @@ async fn drive(
                     None => inner.model_ledgers.remove(&session_id),
                 }
             }
+            // A hung request can take minutes per attempt, so the budget is silence since the
+            // latest attempt; the CLI's own max_retries bounds a run of quick failed attempts.
             if state.mapper.retry_active() {
-                retry_at.get_or_insert_with(|| tokio::time::Instant::now() + budget);
+                if retry_attempt || retry_at.is_none() {
+                    retry_at = Some(tokio::time::Instant::now() + budget);
+                }
             } else {
                 retry_at = None;
             }
             if !state.mapper.turn_active() {
                 request_at = None;
             }
-            if let Some(status) = outs.iter().find_map(|out| match out {
+            let terminal = outs.iter().find_map(|out| match out {
                 Out::Event(ProviderEvent::TurnTerminal(terminal)) => Some(terminal.status),
                 _ => None,
-            }) {
+            });
+            if let Some(status) = terminal {
                 state
                     .app_context
                     .turn_ended(status == TurnStatus::Completed);
             }
+            if pre_init_failure && terminal == Some(TurnStatus::Failed) {
+                stopping.store(true, Ordering::Relaxed);
+                state.live = None;
+                close_after = true;
+            }
             outs
         };
         inner.deliver(Some(&query), outs).await;
+        if close_after {
+            query.close().await;
+        }
     }
 }
 
+/// `claudeQueryLeftNoSession`: a fresh CLI writes its session only after `init`, so exiting
+/// before then leaves nothing to resume.
+fn left_no_session(live: &Live) -> bool {
+    !live.should_resume && !live.received_init
+}
+
 /// The first `init` of a query tells the mode the CLI opened in.
-fn note_init(state: &mut State, generation: u64, init: &Value) {
+fn note_init(state: &mut State, generation: u64, init: &Value, stopping: bool) {
     if let Some(live) = state.live.as_mut().filter(|l| l.generation == generation)
         && let Some(id) = init["session_id"].as_str().filter(|id| !id.is_empty())
         && id != live.native_thread_id
@@ -1246,6 +1345,10 @@ fn note_init(state: &mut State, generation: u64, init: &Value) {
         .filter(|l| l.generation == generation && !l.received_init)
     {
         live.received_init = true;
+        // The CLI wrote the session: a later query resumes it (T3 marks it opened here).
+        if !stopping {
+            state.resumable.insert(live.native_thread_id.clone());
+        }
         let reset_legacy_ledger = live.should_resume
             && !crate::mapper::claude_resume_restores_model_ledger(
                 init["claude_code_version"].as_str(),
@@ -1375,14 +1478,26 @@ fn abandoned_error() -> ProviderError {
 async fn on_end(inner: &Arc<Inner>, generation: u64, end: &QueryEnd, stopping: bool) {
     let outs = {
         let mut state = inner.lock();
-        let current = state
-            .live
-            .as_ref()
-            .is_some_and(|l| l.generation == generation);
         let expected = state.closed || stopping;
-        if current {
-            state.live = None;
-            let detail = end_detail(end);
+        if let Some(live) = state.live.take_if(|l| l.generation == generation) {
+            let missing = live.conversation_missing
+                || (!live.answered
+                    && end
+                        .stderr
+                        .as_deref()
+                        .is_some_and(|s| s.contains(CONVERSATION_NOT_FOUND)));
+            if missing {
+                inner.missing_sessions.insert(&live.native_thread_id);
+                state.resumable.remove(&live.native_thread_id);
+            }
+            if left_no_session(&live) {
+                state.mapper.drop_prompt();
+            }
+            let detail = if missing {
+                CONVERSATION_NOT_FOUND_DETAIL.to_owned()
+            } else {
+                end_detail(end)
+            };
             state.mapper.on_exit(expected, &detail)
         } else {
             state.mapper.end_process_subagents(generation, expected)
@@ -1392,6 +1507,9 @@ async fn on_end(inner: &Arc<Inner>, generation: u64, end: &QueryEnd, stopping: b
     // The query ended by itself (crash, bad resume id): the helper may now be idle.
     inner.helper.stop_if_idle().await;
 }
+
+/// `ClaudeConversationNotFoundError`'s message.
+const CONVERSATION_NOT_FOUND_DETAIL: &str = "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.";
 
 /// What the user sees for a query that ended mid-turn. stderr and the SDK's error message
 /// can hold private text, so only known lines and the SDK's telemetry message are passed on,
@@ -1819,6 +1937,10 @@ impl ClaudeSession {
                         .native_thread_has_turns
                         .unwrap_or(input.provider_turn_ordinal > 1)
                     || conversation_head(&thread).is_some();
+                // Claude Code reported this conversation gone: the engine starts a fresh one.
+                if resume && inner.missing_sessions.contains(&native) {
+                    return Err(missing_session_err(&native));
+                }
                 let read_only =
                     OwnedPolicyInput::new(&input.runtime_policy).sandbox == Some("readOnly");
                 let query = QueryInput {
@@ -1844,9 +1966,13 @@ impl ClaudeSession {
             end_query(&inner.helper, old).await;
         }
 
+        // A fresh CLI writes its session only after `init` (`note_init` marks it then), so only
+        // a resume marks the session now; a retry must not resume one that failed to create.
+        let mut resumed = false;
         match plan {
             Plan::Launch(query) => {
                 let fresh = !query.resume;
+                resumed = query.resume;
                 self.launch(*query, run_id).await?;
                 // A new session's spawn applied this turn's title (`title` in its options).
                 if let (true, Some(title)) = (fresh, &title) {
@@ -1904,7 +2030,9 @@ impl ClaudeSession {
             }
         }
         let mut state = inner.lock();
-        state.resumable.insert(native);
+        if resumed {
+            state.resumable.insert(native);
+        }
         touch(&mut state, None);
         state.mapper.set_policy_asks(launch::asks_user(&policy));
         state.mapper.set_plan_without_approvals(
@@ -2264,6 +2392,8 @@ impl ClaudeSession {
                 opened_permission_mode: input.policy.permission_mode.clone(),
                 should_resume: input.resume,
                 received_init: false,
+                answered: false,
+                conversation_missing: false,
                 emitted: VecDeque::new(),
                 check_sign_ins: false,
                 announced_sign_ins: HashSet::new(),
@@ -2702,6 +2832,16 @@ impl Session for ClaudeSession {
             let native = native_thread_id(&input.provider_thread).ok_or_else(|| {
                 failed_err("resume_thread", "provider thread has no native Claude id")
             })?;
+            // A live process holds the conversation even before saving it.
+            let live_native = self
+                .inner
+                .lock()
+                .live
+                .as_ref()
+                .is_some_and(|l| l.native_thread_id == native);
+            if !live_native && self.inner.missing_sessions.contains(&native) {
+                return Err(missing_session_err(&native));
+            }
             let mut thread = to_json(&input.provider_thread);
             // A fork's transcript exists from the moment `forkSession` made it.
             self.inner.lock().resumable.insert(native);

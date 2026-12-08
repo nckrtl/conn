@@ -400,6 +400,10 @@ impl Inner {
             Err(StartError::Failed(message)) => {
                 if let Some(live) = self.live_thread(&thread_id) {
                     live.take_active();
+                    // A failed start can leave its native thread gone (Claude rejecting a
+                    // resume), so the next start asks the provider to resume it again (T3's
+                    // `forgetProviderThreadLoaded`).
+                    *lock(&live.loaded_key) = None;
                 }
                 self.end_run(
                     &thread_id,

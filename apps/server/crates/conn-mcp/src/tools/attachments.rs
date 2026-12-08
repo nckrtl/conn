@@ -167,12 +167,15 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         }
     }).collect::<Result<Vec<_>, _>>()?;
     let command_id = format!("mcp:{}", conn_support::uuid_v4());
-    let active = view::active_run(&projection).map(|r| r["id"].clone());
+    // An `auto` send, as `conn_thread_send`'s: it steers a running provider turn, or keeps its
+    // own run (never a deferred steer into a turn that has not started yet).
+    let steerable = view::steerable_run(&projection).map(|r| r["id"].clone());
     let mut command = json!({
         "type":"message.dispatch", "threadId":id, "commandId":command_id,
         "messageId":command_id, "text":str_arg(args,"message").unwrap_or_default(),
         "attachments": canonical,
-        "dispatchMode":active.map_or_else(|| json!({"type":"start_immediately"}), |run| json!({"type":"steer_active","targetRunId":run})),
+        "dispatchMode":steerable.map_or_else(|| json!({"type":"start_immediately"}), |run| json!({"type":"steer_active","targetRunId":run})),
+        "deliveryIntent":"auto",
         "createdBy":"agent", "creationSource":"mcp",
     });
     if let Some(sender) = cx.caller_thread_id() {

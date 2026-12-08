@@ -363,6 +363,10 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
                 workspace_strategy: None,
             };
         }
+        // Nor does an intent to steer one once it runs.
+        if matches!(c.delivery_intent.as_deref(), Some("steer" | "auto")) {
+            c.delivery_intent = None;
+        }
     }
     // A user's fresh send supersedes a pending fork, or the next send would bring the
     // parent's context back; a schedule's is a side conversation and was refused above.
@@ -668,10 +672,14 @@ pub(crate) fn message_dispatch(tx: &mut Tx<'_>, command: Value) -> Outcome {
         super::annotations::run_fields(&mut run, annotation_run);
     }
     // An explicit steer into a turn whose provider turn is not running yet waits as a queued
-    // run and becomes a steer once it runs (`deliverDeferredSteers`).
-    let explicit_steer = c.dispatch_mode.kind == "steer_active"
-        || (c.dispatch_mode.kind == "start_immediately"
-            && c.delivery_intent.as_deref() == Some("steer"));
+    // run and becomes a steer once it runs (`deliverDeferredSteers`). An `auto` send is no
+    // explicit steer: it keeps its own run, so its sender can wait on that run, even when the
+    // turn it would have steered ended or had not started yet (T3's `resolveDeliveryIntent`).
+    let explicit_steer = match c.delivery_intent.as_deref() {
+        Some("auto") => false,
+        Some("steer") => true,
+        _ => c.dispatch_mode.kind == "steer_active",
+    };
     if matches!(delivery, Delivery::Queue { first: false })
         && explicit_steer
         && c.steer_follow_up_of_run_id.is_none()

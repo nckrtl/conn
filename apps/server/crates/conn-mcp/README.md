@@ -104,8 +104,12 @@ Where they differ, because the engine does not do it yet:
   recognised remote", where T3 uses the project's remote. URL targets and targets with a host
   answer as T3's.
 
-- `conn_thread_send` maps its modes as `ThreadManagementService` does (`auto` steers a running
-  turn, else starts; `queue`, `steer`, `restart`). `freshContext` starts a new provider session and never steers.
+- `conn_thread_send` maps its modes as `ThreadManagementService` does. Only a run with a
+  running provider turn can be steered (`latestSteerableRun`): `steer` and `restart` without one
+  answer `thread_not_sendable`, unless the call replays an earlier send. `auto` steers that turn,
+  else starts or queues its own run (`deliveryIntent: "auto"`, never a deferred steer); `queue`
+  waits behind the active run. `freshContext` starts a new provider session and never steers.
+  `conn_thread_send_attachments` sends as `auto`.
 - `conn_thread_launch`: `root`, `existing_worktree` and `worktree` (the engine makes the worktree
   through the server's host before the thread exists). No
   `scratch`, no attachments on launch (the three attachment tools are served). The thread

@@ -967,24 +967,42 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let key = Cx::request_key(args);
     let message_id = cx.stable_id("message", "thread-send", &key);
     let command_id = cx.stable_id("command", "thread-send", &key);
-    // `ThreadManagementService.sendToThread`: steer and restart need a running turn; auto
-    // steers one if there is one, else starts; queue waits behind the active run.
-    let active = view::active_run(&projection).and_then(|r| r["id"].as_str().map(str::to_owned));
-    let dispatch_mode = match (mode, active) {
-        ("steer" | "restart", None) => {
-            let verb = if mode == "steer" {
-                "steered"
-            } else {
-                "restarted"
-            };
-            return Err(fail(
-                "thread_not_sendable",
-                format!("Thread {id} has no running turn that can be {verb}."),
-            ));
+    // `ThreadManagementService.sendToThread`: steer and restart need a running provider turn;
+    // auto steers one if there is one, else starts or queues as the engine sees fit; queue
+    // waits behind the active run. A run still preparing or starting its turn is not
+    // steerable, so auto never becomes a deferred steer whose run the turn would cancel.
+    let steerable = if mode == "queue" {
+        None
+    } else {
+        view::steerable_run(&projection).and_then(|r| r["id"].as_str().map(str::to_owned))
+    };
+    let explicit_steer = matches!(mode, "steer" | "restart");
+    // A retry with the same `clientRequestId` replays the first send, whose turn may have
+    // ended since (T3's `hasReceipt`): the engine replays it without a target turn.
+    let replay = || {
+        projection["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["id"] == message_id.as_str()))
+    };
+    if explicit_steer && steerable.is_none() && !replay() {
+        let verb = if mode == "steer" {
+            "steered"
+        } else {
+            "restarted"
+        };
+        return Err(fail(
+            "thread_not_sendable",
+            format!("Thread {id} has no running turn that can be {verb}."),
+        ));
+    }
+    let dispatch_mode = match (mode, steerable) {
+        ("restart", Some(run)) if !fresh => {
+            json!({"type": "restart_active", "targetRunId": run})
         }
-        ("steer" | "auto", Some(run)) => json!({"type": "steer_active", "targetRunId": run}),
-        ("restart", Some(run)) => json!({"type": "restart_active", "targetRunId": run}),
-        ("queue", _) => json!({"type": "queue_after_active"}),
+        ("steer" | "auto", Some(run)) if !fresh => {
+            json!({"type": "steer_active", "targetRunId": run})
+        }
+        ("queue", _) | (_, Some(_)) => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
     let sender = cx.caller_thread_id().map(str::to_owned);
@@ -1015,6 +1033,9 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     if fresh {
         command["freshContext"] = json!(true);
+    }
+    if mode == "auto" {
+        command["deliveryIntent"] = json!("auto");
     }
     cx.dispatch(command).await?;
     let projection = cx.projection(id).await?;

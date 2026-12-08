@@ -2543,6 +2543,7 @@ mod feature_ports;
 mod membership;
 mod peers;
 mod shared_runtime;
+mod thread_send;
 mod threads_handoff;
 
 #[tokio::test(flavor = "current_thread")]

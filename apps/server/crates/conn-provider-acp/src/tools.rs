@@ -1063,3 +1063,48 @@ fn path_from_tool(data: &Value) -> Option<String> {
         .iter()
         .find_map(|k| trimmed(&data["rawInput"][*k]))
 }
+
+#[cfg(test)]
+mod conn_mcp_call_tests {
+    use super::{ToolState, conn_mcp_call};
+    use serde_json::json;
+
+    fn tool(title: &str, raw_input: serde_json::Value) -> ToolState {
+        ToolState {
+            tool_call_id: "c".into(),
+            kind: Some("other".into()),
+            title: Some(title.into()),
+            status: Some("completed".into()),
+            command: None,
+            detail: None,
+            data: json!({"rawInput": raw_input}).as_object().cloned().unwrap(),
+        }
+    }
+
+    /// The `tool_call` frames agy 1.5.26 sent for `conn.send_to_user` (recorded live): loaded
+    /// eagerly (`eagerMcpServers`) the tool is `mcp_conn_send_to_user`; loaded lazily it goes
+    /// through `call_mcp_tool`. Both resolve to Conn's tool.
+    #[test]
+    fn agy_1_5_26_eager_and_lazy_conn_calls_resolve() {
+        let eager = tool(
+            "Run mcp_conn_send_to_user",
+            json!({"message": "hello from agy", "toolSummary": "Message to user"}),
+        );
+        let (name, input) = conn_mcp_call(&eager).unwrap();
+        assert_eq!(name, "send_to_user");
+        assert_eq!(input["message"], "hello from agy");
+
+        let lazy = tool(
+            "MCP Tool send_to_user",
+            json!({"Arguments": {"message": "hello lazily"}, "ServerName": "conn",
+                "ToolName": "send_to_user"}),
+        );
+        assert_eq!(
+            conn_mcp_call(&lazy),
+            Some((
+                "send_to_user".to_owned(),
+                json!({"message": "hello lazily"})
+            ))
+        );
+    }
+}

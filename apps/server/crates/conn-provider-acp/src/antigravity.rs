@@ -432,7 +432,49 @@ pub(crate) fn prepare_profile(
         .map_err(|_| PROFILE_SETTINGS_FAILED)
 }
 
-/// Keep local profile contents unless the agent created an empty placeholder.
+/// The enabled servers of the profile's `config/mcp_config.json` (linked from
+/// `~/.gemini`), for `waitForAntigravityProfileMcpServers`; empty when it is absent or invalid.
+pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(profile.join("config").join("mcp_config.json")) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(servers) = config["mcpServers"].as_object() else {
+        return Vec::new();
+    };
+    // T3's schema rejects the whole file when an entry's `disabled` is not a boolean.
+    if servers
+        .values()
+        .any(|s| !s.is_object() || !(s["disabled"].is_null() || s["disabled"].is_boolean()))
+    {
+        return Vec::new();
+    }
+    servers
+        .iter()
+        .filter(|(_, server)| server["disabled"] != true)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Whether agy rewrote `antigravity-acp/mcp/<name>/` for each server since `since`: it does
+/// once a server lists its tools.
+pub(crate) fn profile_mcp_servers_loaded(
+    profile: &Path,
+    names: &[String],
+    since: std::time::SystemTime,
+) -> bool {
+    let folder = profile.join("antigravity-acp").join("mcp");
+    names.iter().all(|name| {
+        std::fs::metadata(folder.join(name))
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| modified >= since)
+    })
+}
+
+/// Keep local profile contents unless the agent created an empty placeholder: an empty
+/// folder, or the 0-byte `mcp_config.json` the CLI writes before any server exists.
 #[cfg(unix)]
 fn link_user_configuration(profile: &Path, gemini: &Path) {
     for relative in [
@@ -441,6 +483,8 @@ fn link_user_configuration(profile: &Path, gemini: &Path) {
         "AGENTS.md",
         "GEMINI.md",
         "config/skills.json",
+        // T3 #47994: the global MCP servers; the private GEMINI_HOME still isolates hooks.
+        "config/mcp_config.json",
     ] {
         let target = gemini.join(relative);
         let link = profile.join(relative);
@@ -454,8 +498,10 @@ fn link_user_configuration(profile: &Path, gemini: &Path) {
             if !target.exists() {
                 return Ok(());
             }
-            if link.is_dir() {
-                std::fs::remove_dir(&link)?;
+            match std::fs::symlink_metadata(&link) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir(&link)?,
+                Ok(meta) if meta.is_file() && meta.len() == 0 => std::fs::remove_file(&link)?,
+                _ => {}
             }
             if link.exists() {
                 return Ok(());
@@ -657,16 +703,33 @@ fn appends_system_prompt(initialize: &Value) -> bool {
 }
 
 /// `antigravitySessionMeta` with the conversational session's append (the pull request
-/// linking text).
-fn session_meta(initialize: &Value) -> Option<J> {
-    setup_meta(initialize, true)
+/// linking text), and Conn's MCP servers loaded eagerly.
+fn session_meta(initialize: &Value, servers: &[conn_provider::McpServer]) -> Option<J> {
+    setup_meta(initialize, true, servers)
 }
 
-pub(crate) fn setup_meta(initialize: &Value, conversational: bool) -> Option<J> {
+/// agy 1.5.26 loads the MCP servers a client passes lazily, behind its `call_mcp_tool`, unless
+/// the session names them in `_meta.antigravity.eagerMcpServers`. Earlier releases load them
+/// eagerly and ignore the key; it is sent from this release on (and to an unknown version).
+const EAGER_MCP_RELEASE: [u64; 3] = [1, 5, 26];
+
+/// `antigravitySessionMeta`. Conn's own deviation from T3: `eagerMcpServers` names every
+/// server the session passes (they are all Conn's own), so its tools stay in the prompt
+/// rather than behind tool search, as they were before agy 1.5.26.
+pub(crate) fn setup_meta(
+    initialize: &Value,
+    conversational: bool,
+    servers: &[conn_provider::McpServer],
+) -> Option<J> {
     let version = version_triple(initialize["agentInfo"]["version"].as_str());
     let writes_run_workflow = version.is_some_and(|v| ([1, 4, 2]..=[1, 4, 5]).contains(&v));
     let append = conversational && appends_system_prompt(initialize);
-    if !writes_run_workflow && !append {
+    let eager: Vec<J> = if version.is_none_or(|v| v >= EAGER_MCP_RELEASE) {
+        servers.iter().map(|s| J::from(s.name.clone())).collect()
+    } else {
+        Vec::new()
+    };
+    if !writes_run_workflow && !append && eager.is_empty() {
         return None;
     }
     let mut antigravity = obj();
@@ -678,6 +741,9 @@ pub(crate) fn setup_meta(initialize: &Value, conversational: bool) -> Option<J> 
             "systemPrompt",
             obj().with("append", crate::instructions::PULL_REQUEST_LINKING),
         );
+    }
+    if !eager.is_empty() {
+        antigravity = antigravity.with("eagerMcpServers", J::Arr(eager));
     }
     Some(obj().with("antigravity", antigravity))
 }
@@ -2548,18 +2614,108 @@ mod tests {
     fn session_meta_appends_linking_when_offered() {
         let offers = json!({"agentInfo": {"version": "1.5.4"},
             "agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": true}}}}});
-        let meta = session_meta(&offers)
+        let meta = session_meta(&offers, &[])
             .map(|m| m.to_line())
             .unwrap_or_default();
         assert!(
             meta.starts_with(r#"{"antigravity":{"systemPrompt":{"append":"<pull_request_linking>"#)
         );
-        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.4"}})).is_none());
-        let old = session_meta(&json!({"agentInfo": {"version": "1.4.3"}})).map(|m| m.to_line());
+        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.4"}}), &[]).is_none());
+        let old =
+            session_meta(&json!({"agentInfo": {"version": "1.4.3"}}), &[]).map(|m| m.to_line());
         assert_eq!(
             old.as_deref(),
             Some(r#"{"antigravity":{"disabledTools":["run_workflow"]}}"#)
         );
+    }
+
+    /// agy 1.5.26 loads client MCP servers lazily behind `call_mcp_tool`; the session names
+    /// Conn's own servers in `eagerMcpServers` so their tools stay in the prompt. Earlier
+    /// releases get T3's meta unchanged.
+    #[test]
+    fn session_meta_loads_conn_mcp_servers_eagerly_from_1_5_26() {
+        let conn = conn_provider::McpServer {
+            device_tools: false,
+            name: "conn".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: Vec::new(),
+        };
+        let servers = std::slice::from_ref(&conn);
+        let meta = |version: Option<&str>| {
+            let mut init = json!({"agentCapabilities": {"_meta": {"antigravity": {
+                "systemPrompt": {"append": true}}}}});
+            if let Some(version) = version {
+                init["agentInfo"] = json!({"version": version});
+            }
+            session_meta(&init, servers)
+                .map(|m| serde_json::from_str::<Value>(&m.to_line()).unwrap())
+                .unwrap()
+        };
+        for version in [Some("1.5.26"), Some("1.6.0"), None] {
+            let meta = meta(version);
+            assert_eq!(
+                meta["antigravity"]["eagerMcpServers"],
+                json!(["conn"]),
+                "{version:?}"
+            );
+            assert!(meta["antigravity"]["systemPrompt"]["append"].is_string());
+        }
+        for version in ["1.5.20", "1.5.25"] {
+            assert!(
+                meta(Some(version))["antigravity"]
+                    .get("eagerMcpServers")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            session_meta(&json!({"agentInfo": {"version": "1.5.26"}}), servers)
+                .map(|m| m.to_line())
+                .as_deref(),
+            Some(r#"{"antigravity":{"eagerMcpServers":["conn"]}}"#)
+        );
+        assert!(session_meta(&json!({"agentInfo": {"version": "1.5.26"}}), &[]).is_none());
+        // The text helper passes no servers, so its meta is unchanged.
+        assert!(setup_meta(&json!({"agentInfo": {"version": "1.5.26"}}), false, &[]).is_none());
+    }
+
+    /// T3 #47994 and #48019: the global `mcp_config.json` is linked into the private profile
+    /// (replacing the CLI's 0-byte placeholder, never a file with content), and the first
+    /// prompt waits for its enabled servers.
+    #[cfg(unix)]
+    #[test]
+    fn links_the_global_mcp_config_and_reads_its_servers() {
+        let root = std::env::temp_dir().join(format!("agy-mcp-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (profile, gemini) = (root.join("profile"), root.join("gemini"));
+        std::fs::create_dir_all(gemini.join("config")).unwrap();
+        std::fs::create_dir_all(profile.join("config")).unwrap();
+        let global = gemini.join("config/mcp_config.json");
+        std::fs::write(
+            &global,
+            r#"{"mcpServers":{"docs":{"command":"x"},"off":{"command":"y","disabled":true}}}"#,
+        )
+        .unwrap();
+        let linked = profile.join("config/mcp_config.json");
+        std::fs::write(&linked, "").unwrap();
+        link_user_configuration(&profile, &gemini);
+        assert_eq!(std::fs::read_link(&linked).unwrap(), global);
+        assert_eq!(profile_mcp_servers(&profile), vec!["docs".to_owned()]);
+
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let names = profile_mcp_servers(&profile);
+        assert!(!profile_mcp_servers_loaded(&profile, &names, since));
+        std::fs::create_dir_all(profile.join("antigravity-acp/mcp/docs")).unwrap();
+        assert!(profile_mcp_servers_loaded(&profile, &names, since));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(!profile_mcp_servers_loaded(&profile, &names, later));
+
+        // A profile file with its own content stays.
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::write(&linked, r#"{"mcpServers":{}}"#).unwrap();
+        link_user_configuration(&profile, &gemini);
+        assert!(std::fs::read_link(&linked).is_err());
+        assert!(profile_mcp_servers(&profile).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

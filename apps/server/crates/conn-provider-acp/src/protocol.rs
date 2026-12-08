@@ -39,6 +39,13 @@ pub(crate) struct RpcError {
 }
 
 impl RpcError {
+    /// Invalid params (`-32602`) or resource not found (`-32002`). agy 1.5.23+ answers an
+    /// unknown `sessionId` with `-32002` where earlier releases answered `-32602`, so a caller
+    /// that tolerates or recovers from one tolerates the other.
+    pub(crate) fn is_invalid_params_or_unknown_session(&self) -> bool {
+        matches!(self.code, -32602 | -32002)
+    }
+
     fn from_value(value: &Value) -> Self {
         Self {
             code: value.get("code").and_then(Value::as_i64).unwrap_or(-32603),

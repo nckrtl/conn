@@ -61,8 +61,9 @@ pub(crate) enum ModelSwitch {
 /// What a flavor adds to the session setup: `sessionMeta`, `additionalDirectories`.
 #[derive(Clone, Copy)]
 pub(crate) struct SessionSetup {
-    /// `sessionMeta(initializeResult)`: the `_meta` of `session/new` (and load or resume).
-    pub meta: fn(&Value) -> Option<J>,
+    /// `sessionMeta(initializeResult)`: the `_meta` of `session/new` (and load or resume),
+    /// given the MCP servers the session passes.
+    pub meta: fn(&Value, &[conn_provider::McpServer]) -> Option<J>,
     /// `additionalDirectories: [attachmentsDir]`.
     pub attachments_directory: bool,
     /// `sessionCarriesPullRequestLinking`: the runtime notes leave the linking text out.

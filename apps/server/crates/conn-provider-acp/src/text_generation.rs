@@ -517,6 +517,7 @@ mod tests {
             });
             let stop = stop.clone();
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(move |kind| {

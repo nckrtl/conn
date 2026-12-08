@@ -429,6 +429,7 @@ fn scope_spawner(
         let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, events_tx, None)?;
         let writer = process.writer();
         Ok(session::Spawned {
+            profile_mcp_log: None,
             writer,
             events,
             stop: Box::new(move |kind| Box::pin(stop_process(process, kind))),

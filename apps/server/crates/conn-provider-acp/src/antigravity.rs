@@ -458,19 +458,160 @@ pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether agy rewrote `antigravity-acp/mcp/<name>/` for each server since `since`: it does
-/// once a server lists its tools.
-pub(crate) fn profile_mcp_servers_loaded(
-    profile: &Path,
-    names: &[String],
-    since: std::time::SystemTime,
-) -> bool {
-    let folder = profile.join("antigravity-acp").join("mcp");
-    names.iter().all(|name| {
-        std::fs::metadata(folder.join(name))
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| modified >= since)
-    })
+/// T3's `profileMcpLogFile`: `antigravity-acp/log/acp-server-t3-<uuid>.log` in the profile, one
+/// per `agy acp` process. The spawner passes it as `--log-file` when the profile lists enabled
+/// MCP servers, so the first prompt can ask that process which of them have settled.
+pub(crate) fn profile_mcp_log_file(profile: &Path) -> PathBuf {
+    profile
+        .join("antigravity-acp")
+        .join("log")
+        .join(format!("acp-server-t3-{}.log", conn_support::uuid_v4()))
+}
+
+/// The loopback HTTP port of the agy process that wrote `log`: the first line that matches
+/// T3's `^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$`.
+pub(crate) fn language_server_port(log: &str) -> Option<u16> {
+    static PATTERN: std::sync::LazyLock<Option<regex_automata::meta::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex_automata::meta::Regex::builder()
+                .syntax(regex_automata::util::syntax::Config::new().multi_line(true))
+                .build(
+                    r"^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$",
+                )
+                .ok()
+        });
+    let pattern = PATTERN.as_ref()?;
+    let mut captures = pattern.create_captures();
+    pattern.captures(log, &mut captures);
+    let digits = log.get(captures.get_group(1)?.range())?;
+    // T3: `Number(...)`, an integer from 1 to 65535.
+    digits.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+/// `terminalProfileMcpStatuses`: states after which a server will not change by itself.
+const TERMINAL_PROFILE_MCP_STATUSES: [&str; 3] = [
+    "MCP_SERVER_STATUS_READY",
+    "MCP_SERVER_STATUS_ERROR",
+    "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+];
+
+/// Whether a `GetMcpServerStates` reply shows every one of `names` in a terminal state. A body
+/// that does not decode counts as settled, as T3's `Effect.orElseSucceed(() => true)`.
+pub(crate) fn profile_mcp_servers_settled(body: &[u8], names: &[String]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<Value>(body) else {
+        return true;
+    };
+    let Some(reply) = reply.as_object() else {
+        return true;
+    };
+    let states = match reply.get("states") {
+        None => &Vec::new(),
+        Some(Value::Array(states)) => states,
+        Some(_) => return true,
+    };
+    let mut complete = std::collections::HashSet::new();
+    for state in states {
+        // T3's schema: `{spec: {serverName: string}, status: string}`; one bad entry fails all.
+        let (Some(name), Some(status)) = (
+            state["spec"]["serverName"].as_str(),
+            state["status"].as_str(),
+        ) else {
+            return true;
+        };
+        if TERMINAL_PROFILE_MCP_STATUSES.contains(&status) {
+            complete.insert(name);
+        }
+    }
+    names.iter().all(|name| complete.contains(name.as_str()))
+}
+
+/// `GetMcpServerStates` on agy's own language server at `127.0.0.1:<port>`, as T3 posts it
+/// (Connect protocol, JSON, `{}`). Loopback only, to the agy process this session started.
+/// `true` when every one of `names` has settled, or when the call fails (T3 then stops
+/// waiting). The caller bounds the time.
+pub(crate) async fn profile_mcp_servers_ready(port: u16, names: &[String]) -> bool {
+    match get_mcp_server_states(port).await {
+        Some(body) => profile_mcp_servers_settled(&body, names),
+        None => true,
+    }
+}
+
+/// The reply body of a 2xx answer; `None` for any failure, other status or a redirect (T3's
+/// fetch uses `redirect: "error"`).
+async fn get_mcp_server_states(port: u16) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    /// The states of a few servers fit easily; more is not a reply we expect.
+    const MAX_REPLY_BYTES: u64 = 1024 * 1024;
+    let mut stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .ok()?;
+    let request = format!(
+        "POST /exa.language_server_pb.LanguageServerService/GetMcpServerStates HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Connect-Protocol-Version: 1\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 2\r\n\
+         Connection: close\r\n\r\n{{}}"
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut reply = Vec::new();
+    (&mut stream)
+        .take(MAX_REPLY_BYTES + 1)
+        .read_to_end(&mut reply)
+        .await
+        .ok()?;
+    if reply.len() as u64 > MAX_REPLY_BYTES {
+        return None;
+    }
+    http_reply_body(&reply)
+}
+
+/// The body of a complete HTTP/1.1 reply with a 2xx status: `Content-Length`, chunked, or up
+/// to the end of the connection.
+fn http_reply_body(reply: &[u8]) -> Option<Vec<u8>> {
+    let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(reply.get(..split)?).ok()?;
+    let body = reply.get(split + 4..)?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split(' ').nth(1)?.parse::<u16>().ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.parse::<usize>().ok()?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.eq_ignore_ascii_case("chunked");
+        }
+    }
+    if chunked {
+        return dechunk(body);
+    }
+    match length {
+        Some(length) => body.get(..length).map(<[u8]>::to_vec),
+        None => Some(body.to_vec()),
+    }
+}
+
+/// A chunked body without its framing; `None` when it is cut short.
+fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = body.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(body.get(..line_end)?).ok()?;
+        let size = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        let rest = body.get(line_end + 2..)?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        body = rest.get(size..)?.strip_prefix(b"\r\n")?;
+    }
 }
 
 /// Keep local profile contents unless the agent created an empty placeholder: an empty
@@ -546,7 +687,7 @@ fn quote(value: &str) -> String {
 }
 
 /// `buildAntigravityAcpSpawnInput` for the `agy` CLI: `agy acp --gemini-dir <profile>
-/// --app-data-dir antigravity-acp`, the inherited environment without the keys the driver owns
+/// --app-data-dir antigravity-acp [--log-file <log>]`, the inherited environment without the keys the driver owns
 /// (`removedEnvironmentKeys`), then its own. `TMPDIR` is the process's own temp folder.
 /// One accepted difference: `BROWSER` runs this server (`<self> antigravity-browser -- %s`),
 /// where T3 runs its Node with an inline script; both only report the sign-in URL.
@@ -557,6 +698,7 @@ pub(crate) fn launch(
     base_env: &[(String, String)],
     self_command: &str,
     run_temp: &Path,
+    log_file: Option<&Path>,
 ) -> Launch {
     let mut env: Vec<(String, String)> = Vec::new();
     // The instance's own entries reach the agent, except the keys the driver owns.
@@ -594,16 +736,20 @@ pub(crate) fn launch(
     set(&mut env, "PYTHONUNBUFFERED", "1");
     set(&mut env, "ELECTRON_RUN_AS_NODE", "1");
     set(&mut env, "TMPDIR", &run_temp.display().to_string());
+    let mut args: Vec<String> = vec![
+        "acp".into(),
+        "--gemini-dir".into(),
+        gemini_home,
+        "--app-data-dir".into(),
+        // The CLI joins this beneath gemini-dir.
+        "antigravity-acp".into(),
+    ];
+    if let Some(log_file) = log_file {
+        args.extend(["--log-file".into(), log_file.display().to_string()]);
+    }
     Launch {
         program: executable.display().to_string(),
-        args: vec![
-            "acp".into(),
-            "--gemini-dir".into(),
-            gemini_home,
-            "--app-data-dir".into(),
-            // The CLI joins this beneath gemini-dir.
-            "antigravity-acp".into(),
-        ],
+        args,
         env,
         env_remove: REMOVED_ENV.iter().map(|k| (*k).to_owned()).collect(),
     }
@@ -2697,14 +2843,6 @@ mod tests {
         assert_eq!(std::fs::read_link(&linked).unwrap(), global);
         assert_eq!(profile_mcp_servers(&profile), vec!["docs".to_owned()]);
 
-        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-        let names = profile_mcp_servers(&profile);
-        assert!(!profile_mcp_servers_loaded(&profile, &names, since));
-        std::fs::create_dir_all(profile.join("antigravity-acp/mcp/docs")).unwrap();
-        assert!(profile_mcp_servers_loaded(&profile, &names, since));
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        assert!(!profile_mcp_servers_loaded(&profile, &names, later));
-
         // A profile file with its own content stays.
         std::fs::remove_file(&linked).unwrap();
         std::fs::write(&linked, r#"{"mcpServers":{}}"#).unwrap();
@@ -2943,5 +3081,145 @@ mod tests {
         let rendered: Value = serde_json::from_str(&blocks[0].to_line()).unwrap();
         assert_eq!(rendered["type"], "image");
         assert_eq!(rendered["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn the_language_server_port_comes_from_t3s_log_line() {
+        let line = |port: &str| {
+            format!(
+                "I1207 12:00:00.000000      50 server.go:1427] Language server listening on random port at {port} for HTTP"
+            )
+        };
+        let log = format!("W0000 other\n{}\r\n{}\n", line("41234"), line("5"));
+        assert_eq!(language_server_port(&log), Some(41234));
+        assert_eq!(language_server_port(&line("80")), Some(80));
+        for bad in ["0", "65536", "99999999999", "x"] {
+            assert_eq!(language_server_port(&line(bad)), None, "{bad}");
+        }
+        // Not an info line, another file, or another server.
+        assert_eq!(language_server_port(&line("1").replacen('I', "W", 1)), None);
+        assert_eq!(
+            language_server_port(&line("1").replace("server.go", "client.go")),
+            None
+        );
+        assert_eq!(
+            language_server_port(&format!(
+                "{} for HTTPS",
+                line("1").trim_end_matches(" for HTTP")
+            )),
+            None
+        );
+        assert_eq!(language_server_port(""), None);
+    }
+
+    #[test]
+    fn profile_mcp_servers_settle_on_ready_error_or_disabled() {
+        let names = ["a".to_owned(), "b".to_owned()];
+        let reply = |a: &str, b: &str| {
+            json!({"states": [
+                {"spec": {"serverName": "a"}, "status": a},
+                {"spec": {"serverName": "b"}, "status": b},
+                {"spec": {"serverName": "other"}, "status": "MCP_SERVER_STATUS_PENDING"},
+            ]})
+            .to_string()
+        };
+        for terminal in TERMINAL_PROFILE_MCP_STATUSES {
+            let body = reply("MCP_SERVER_STATUS_READY", terminal);
+            assert!(
+                profile_mcp_servers_settled(body.as_bytes(), &names),
+                "{terminal}"
+            );
+        }
+        let pending = reply("MCP_SERVER_STATUS_READY", "MCP_SERVER_STATUS_PENDING");
+        assert!(!profile_mcp_servers_settled(pending.as_bytes(), &names));
+        // A server agy has not listed yet is not settled.
+        assert!(!profile_mcp_servers_settled(b"{}", &names));
+        assert!(!profile_mcp_servers_settled(br#"{"states":[]}"#, &names));
+        // A reply that does not decode ends the wait, as T3's `orElseSucceed(() => true)`.
+        for broken in [
+            &b"nope"[..],
+            b"[]",
+            br#"{"states":{}}"#,
+            br#"{"states":[{"status":"x"}]}"#,
+        ] {
+            assert!(profile_mcp_servers_settled(broken, &names));
+        }
+    }
+
+    #[test]
+    fn http_reply_bodies_need_a_2xx_status() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra";
+        assert_eq!(http_reply_body(ok).as_deref(), Some(&b"{}"[..]));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{\"\r\n3;x=y\r\na\":\r\n2\r\n1}\r\n0\r\n\r\n";
+        assert_eq!(
+            http_reply_body(chunked).as_deref(),
+            Some(&br#"{"a":1}"#[..])
+        );
+        let to_end = b"HTTP/1.0 200 OK\r\n\r\n{}";
+        assert_eq!(http_reply_body(to_end).as_deref(), Some(&b"{}"[..]));
+        for bad in [
+            &b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}"[..],
+            b"HTTP/1.1 302 Found\r\nLocation: http://x/\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{}",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
+            b"",
+        ] {
+            assert_eq!(
+                http_reply_body(bad),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    /// `buildAntigravityAcpSpawnInput`: `--log-file` follows the app data folder, only when
+    /// the spawn has a profile MCP log.
+    #[test]
+    fn the_launch_passes_the_profile_mcp_log_file() {
+        let dirs = Directories {
+            profile: PathBuf::from("/state/profile"),
+            runtime_temp: PathBuf::from("/state/tmp"),
+        };
+        let settings = AntigravitySettings::default();
+        let run = |log: Option<&Path>| {
+            launch(
+                Path::new("/bin/agy"),
+                &dirs,
+                &settings,
+                &[],
+                "/conn",
+                Path::new("/t"),
+                log,
+            )
+            .args
+        };
+        let base = [
+            "acp",
+            "--gemini-dir",
+            "/state/profile",
+            "--app-data-dir",
+            "antigravity-acp",
+        ];
+        assert_eq!(run(None), base);
+        let log = profile_mcp_log_file(&dirs.profile);
+        let name = log.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("acp-server-t3-") && name.ends_with(".log"),
+            "{name}"
+        );
+        assert_eq!(
+            log.parent().unwrap(),
+            Path::new("/state/profile/antigravity-acp/log")
+        );
+        let mut with_log: Vec<String> = base.iter().map(|a| (*a).to_owned()).collect();
+        with_log.extend(["--log-file".to_owned(), log.display().to_string()]);
+        assert_eq!(run(Some(&log)), with_log);
+        assert_ne!(
+            profile_mcp_log_file(&dirs.profile),
+            log,
+            "one log per process"
+        );
     }
 }

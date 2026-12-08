@@ -24,7 +24,7 @@ serde_json.workspace = true
 sha2.workspace = true
 # Signals the agent's process group at close and Stop, as T3 does; already in the tree.
 rustix = { workspace = true, features = ["process"] }
-tokio = { workspace = true, features = ["sync", "process", "io-util", "time", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "process", "io-util", "time", "rt", "macros", "net"] }
 
 [dev-dependencies]
 # Writes the stub `agy` of the credential check tests.

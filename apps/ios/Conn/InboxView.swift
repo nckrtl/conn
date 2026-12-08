@@ -141,10 +141,13 @@ struct InboxView: View {
             Button {
                 onSelectThread(agent.id, row.owner.scope)
             } label: {
-                SubagentRowView(agent: agent, badge: lost ? .disconnected : .row(agent.status), first: index == 0)
+                SubagentRowView(
+                    agent: agent, badge: lost ? .disconnected : .row(agent.status),
+                    last: index == row.thread.agents.count - 1)
             }
             .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+            // The row holds its own 1pt above and below, so the branches of adjacent rows meet.
+            .listRowInsets(EdgeInsets())
             .listRowSeparator(.hidden)
             .listRowBackground(theme.background)
             .accessibilityIdentifier("inbox.subagent.\(agent.id)")
@@ -169,13 +172,15 @@ struct InboxView: View {
                 thread: thread,
                 projectTitle: thread.orbitProjectSlug ?? project?.title,
                 settled: settled,
+                hasAgents: !settled && !thread.agents.isEmpty,
                 badge: Self.isLost(owner) ? .disconnected : Self.badge(
                     thread, rolledUp: store.needsAttention(thread, owner: owner))
             )
         }
         .buttonStyle(.plain)
-        // 4pt between rows.
-        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+        // The row holds its own 2pt above and below (4pt between rows), so the branch to its
+        // subagents starts inside it and meets theirs.
+        .listRowInsets(EdgeInsets())
         .listRowSeparator(.hidden)
         .listRowBackground(theme.background)
         .accessibilityIdentifier(settled ? "inbox.settledThread.\(thread.id)" : "inbox.thread.\(thread.id)")
@@ -398,6 +403,8 @@ private struct ThreadListV2RowView: View {
     let thread: FfiThreadSummary
     let projectTitle: String?
     let settled: Bool
+    /// Subagents are listed under it: the branch starts below its icon.
+    var hasAgents = false
     let badge: RowBadge?
 
     @Environment(\.connTheme) private var theme
@@ -424,7 +431,46 @@ private struct ThreadListV2RowView: View {
         // Inset 8 from the screen edges, 4 before the icon and 8 after the title.
         .padding(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 8))
         .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(alignment: .topLeading) {
+            if hasAgents {
+                // From 5pt below the icon (its bottom is 2 + 32) to the row's bottom edge.
+                BranchPath(top: 39, bottom: 48, elbow: nil)
+            }
+        }
         .contentShape(Rectangle())
+    }
+}
+
+/// One row's piece of the subagent tree, in the row's own bounds so adjacent pieces always meet:
+/// a trunk under the thread icon's centre (21.5pt from the screen edge) from `top` to `bottom`,
+/// and, for a subagent, an 8pt rounded elbow at `elbow` toward its icon.
+private struct BranchPath: View {
+    let top: CGFloat
+    let bottom: CGFloat
+    let elbow: CGFloat?
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        Path { path in
+            let x: CGFloat = 21.5, radius: CGFloat = 8
+            if let elbow {
+                path.move(to: CGPoint(x: x, y: top))
+                path.addLine(to: CGPoint(x: x, y: elbow - radius))
+                path.addQuadCurve(to: CGPoint(x: x + radius, y: elbow), control: CGPoint(x: x, y: elbow))
+                path.addLine(to: CGPoint(x: x + 12, y: elbow))
+                if bottom > elbow {
+                    path.move(to: CGPoint(x: x, y: elbow - radius))
+                    path.addLine(to: CGPoint(x: x, y: bottom))
+                }
+            } else {
+                path.move(to: CGPoint(x: x, y: top))
+                path.addLine(to: CGPoint(x: x, y: bottom))
+            }
+        }
+        .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
+        .frame(width: 40, height: bottom, alignment: .topLeading)
+        .allowsHitTesting(false)
     }
 }
 
@@ -433,8 +479,8 @@ private struct ThreadListV2RowView: View {
 private struct SubagentRowView: View {
     let agent: FfiActiveAgent
     let badge: RowBadge
-    /// The first subagent's branch starts under the thread's icon, the others continue the trunk.
-    let first: Bool
+    /// The last subagent ends the trunk at its elbow; the others carry it on to the next row.
+    let last: Bool
 
     @Environment(\.connTheme) private var theme
 
@@ -452,26 +498,13 @@ private struct SubagentRowView: View {
         }
         .frame(height: 44)
         .padding(EdgeInsets(top: 0, leading: 36, bottom: 0, trailing: 8))
-        .background(alignment: .topLeading) { branch }
         .padding(.horizontal, 8)
-        .contentShape(Rectangle())
-    }
-
-    /// The trunk runs under the thread icon's centre (14 in from the row), down to this row's
-    /// middle, then an 8pt elbow turns toward the icon. It reaches up past the row's top: 11pt to
-    /// just below the thread icon, or 26pt to the elbow of the subagent above.
-    private var branch: some View {
-        let reach: CGFloat = first ? 11 : 26
-        return Path { path in
-            let x: CGFloat = 13.5, mid: CGFloat = 22, radius: CGFloat = 8
-            path.move(to: CGPoint(x: x, y: -reach))
-            path.addLine(to: CGPoint(x: x, y: mid - radius))
-            path.addQuadCurve(to: CGPoint(x: x + radius, y: mid), control: CGPoint(x: x, y: mid))
-            path.addLine(to: CGPoint(x: x + 12, y: mid))
+        .padding(.vertical, 1)
+        // 46pt with its 1pt above and below; the elbow meets the icon's middle (1 + 22).
+        .background(alignment: .topLeading) {
+            BranchPath(top: 0, bottom: last ? 23 : 46, elbow: 23)
         }
-        .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
-        .frame(width: 30, height: 44, alignment: .topLeading)
-        .allowsHitTesting(false)
+        .contentShape(Rectangle())
     }
 }
 

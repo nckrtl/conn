@@ -301,9 +301,10 @@ impl ConnApp {
     }
 
     /// An agent's `panel_open` for a thread the user is not looking at: its tab waits in that
-    /// thread's panel (`preparePanel`), and nothing reaches the shown thread's panel. SQL waits
-    /// in that thread's Database editor (`openDatabaseQuery`). Running it, or an MCP action,
-    /// needs the panel on screen, so it does not run and the agent hears why. Returns that.
+    /// thread's panel (`preparePanel`), and nothing reaches the shown thread's panel. Prepares a
+    /// background thread's Database SQL query (`openDatabaseQuery`); legacy MCP actions are
+    /// handled by `handle_mcp_via_addon` before reaching this fallback, which rejects them
+    /// defensively if invoked directly.
     pub(super) fn prepare_background_panel(
         &mut self,
         owner: &PanelOwner,
@@ -740,13 +741,18 @@ impl ConnApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`), or Tasks when the shown
-    /// thread has no project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`, `RightPanelTab::Mcp` →
+    /// `Addon("mcp-addon")`), or Tasks when the shown thread has no project and `tab` is an add-on
+    /// that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
-        let tab = if tab == RightPanelTab::Api {
-            RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned())
-        } else {
-            tab
+        let tab = match tab {
+            RightPanelTab::Api => {
+                RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned())
+            }
+            RightPanelTab::Mcp => {
+                RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned())
+            }
+            other => other,
         };
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {
             tab
@@ -940,7 +946,7 @@ impl ConnApp {
         tabs
     }
 
-    /// The surface a menu letter opens; `R` opens the API add-on where it replaces API.
+    /// The surface a menu letter opens; `R` opens `api-addon` and `I` opens `mcp-addon`.
     fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
         resolve_menu_shortcut_tab(key, &self.panel_addons)
     }
@@ -1006,7 +1012,7 @@ impl ConnApp {
     }
 }
 
-/// Resolves a menu letter to the surface it opens; `R` opens the API add-on (`api-addon`).
+/// Resolves a menu letter to the surface it opens; `R` opens `api-addon` and `I` opens `mcp-addon`.
 #[must_use]
 pub(crate) fn resolve_menu_shortcut_tab(
     key: &str,
@@ -1015,6 +1021,10 @@ pub(crate) fn resolve_menu_shortcut_tab(
     let tab = RightPanelTab::from_menu_shortcut(key)?;
     if tab == RightPanelTab::Api {
         return crate::panels::api_client_addon(addons)
+            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
+    }
+    if tab == RightPanelTab::Mcp {
+        return crate::panels::mcp_client_addon(addons)
             .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
     }
     Some(tab)

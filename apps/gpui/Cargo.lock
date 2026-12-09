@@ -1295,7 +1295,6 @@ dependencies = [
  "conn-panel-diff",
  "conn-panel-files",
  "conn-panel-laravel-toolbar",
- "conn-panel-mcp",
  "conn-panel-proto",
  "conn-panel-terminal",
  "conn-preview-driver",
@@ -1579,24 +1578,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "conn-panel-mcp"
-version = "0.1.0"
-dependencies = [
- "conn-contract",
- "conn-image-cache",
- "conn-mcp-client",
- "conn-theme",
- "conn-ui",
- "gpui-kit",
- "image",
- "markdown",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

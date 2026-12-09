@@ -230,17 +230,23 @@ pub(crate) fn panel_menu_items(
     has_project: bool,
 ) -> Vec<PanelMenuItem> {
     let api_client = super::api_client_addon(addons);
-    // Keep the API shortcut, but let an explicit profile order place its row among add-ons.
-    let api_in_native_slot = !addons.iter().any(|addon| addon.manifest.order.is_some());
+    let mcp_client = super::mcp_client_addon(addons);
+    // Keep the API and MCP shortcuts, but let an explicit profile order place their rows among
+    // add-ons.
+    let addons_in_native_slots = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter_map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // The API add-on owns the API menu slot and shortcut (native conn-panel-api was
-            // retired in favor of the bundled `api-addon` web panel).
-            if tab == RightPanelTab::Api {
-                let addon = api_client?;
-                if !api_in_native_slot || (!has_project && addon.manifest.needs_project) {
+            // The bundled add-ons own the API and MCP menu slots and shortcuts (native
+            // conn-panel-api and conn-panel-mcp were retired in favor of the web panels).
+            if matches!(tab, RightPanelTab::Api | RightPanelTab::Mcp) {
+                let addon = if tab == RightPanelTab::Api {
+                    api_client?
+                } else {
+                    mcp_client?
+                };
+                if !addons_in_native_slots || (!has_project && addon.manifest.needs_project) {
                     return None;
                 }
                 let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -274,7 +280,8 @@ pub(crate) fn panel_menu_items(
             continue;
         }
         let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        if is_api && api_in_native_slot {
+        let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
+        if (is_api || is_mcp) && addons_in_native_slots {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -285,6 +292,8 @@ pub(crate) fn panel_menu_items(
             icon: addon.icon_path(),
             shortcut: if is_api {
                 RightPanelTab::Api.menu_shortcut()
+            } else if is_mcp {
+                RightPanelTab::Mcp.menu_shortcut()
             } else {
                 ""
             },
@@ -1564,6 +1573,77 @@ mod tests {
                 .iter()
                 .any(|item| item.tab == RightPanelTab::Addon("repo-tools".to_owned())),
             "needsProject=true add-on is hidden without a project"
+        );
+    }
+
+    #[test]
+    fn shipped_mcp_manifest_slot_shortcut_and_explicit_order() {
+        let manifest: super::super::addons::PanelAddonManifest =
+            serde_json::from_str(include_str!("../../../../panels/mcp/conn-panel.json"))
+                .expect("shipped mcp conn-panel.json should parse");
+        assert_eq!(manifest.id, "mcp-addon");
+        assert_eq!(manifest.name, "MCP Client");
+        assert_eq!(manifest.icon.as_deref(), Some("mcp"));
+        assert!(!manifest.needs_project);
+
+        let shipped_mcp = PanelAddon {
+            manifest,
+            root_dir: None,
+            entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
+            bundled: true,
+        };
+        assert_eq!(shipped_mcp.icon_path(), "brand/mcp.svg");
+
+        let addons = vec![shipped_mcp.clone()];
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("mcp-addon".to_owned()));
+
+        // `I` shortcut routes directly to `mcp-addon`.
+        let i_tab = crate::app::resolve_menu_shortcut_tab("i", &addons);
+        assert_eq!(i_tab, Some(RightPanelTab::Addon("mcp-addon".to_owned())));
+        assert_eq!(
+            panel_tab_label(i_tab.as_ref().expect("i tab"), &addons),
+            "MCP Client"
+        );
+
+        // Without explicit profile ordering, `mcp-addon` takes the single MCP menu slot and `I`.
+        for has_project in [true, false] {
+            let items = panel_menu_items(&available, &addons, has_project);
+            assert!(
+                !items.iter().any(|item| item.tab == RightPanelTab::Mcp),
+                "retired native RightPanelTab::Mcp must not appear"
+            );
+            let mcp_rows: Vec<_> = items
+                .iter()
+                .filter(|item| item.tab == RightPanelTab::Addon("mcp-addon".to_owned()))
+                .collect();
+            assert_eq!(mcp_rows.len(), 1, "has_project={has_project}");
+            assert_eq!(mcp_rows[0].shortcut, RightPanelTab::Mcp.menu_shortcut());
+            assert_eq!(mcp_rows[0].icon, "brand/mcp.svg");
+        }
+
+        // With explicit profile ordering, `mcp-addon` moves into the ordered add-on section while
+        // keeping its `I` shortcut.
+        let mut ordered_mcp = shipped_mcp;
+        ordered_mcp.manifest.order = Some(2);
+        let mut other = sample_addon("radar", "Radar", Some("globe"), false);
+        other.manifest.order = Some(1);
+        let ordered_addons = vec![other, ordered_mcp];
+        let mut ordered_available = available;
+        ordered_available.push(RightPanelTab::Addon("radar".to_owned()));
+        let ordered_items = panel_menu_items(&ordered_available, &ordered_addons, true);
+        let addon_rows: Vec<_> = ordered_items
+            .iter()
+            .filter(|row| matches!(row.tab, RightPanelTab::Mcp | RightPanelTab::Addon(_)))
+            .map(|row| (row.label.as_str(), row.shortcut))
+            .collect();
+        assert_eq!(
+            addon_rows,
+            [
+                ("Radar", ""),
+                ("MCP Client", RightPanelTab::Mcp.menu_shortcut())
+            ]
         );
     }
 

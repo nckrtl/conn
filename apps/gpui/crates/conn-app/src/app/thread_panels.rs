@@ -298,15 +298,18 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     use conn_state::{RightPanelTab, SavedSurface};
 
     let api_addon = RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned());
+    let mcp_addon = RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
         let old_active = thread.active;
         let mut new_active = None;
         let mut out = Vec::with_capacity(thread.tabs.len());
         for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
-            if matches!(surface, SavedSurface::Panel { ref tab } if *tab == RightPanelTab::Api) {
-                surface = SavedSurface::Panel {
-                    tab: api_addon.clone(),
-                };
+            if let SavedSurface::Panel { ref mut tab } = surface {
+                if *tab == RightPanelTab::Api {
+                    *tab = api_addon.clone();
+                } else if *tab == RightPanelTab::Mcp {
+                    *tab = mcp_addon.clone();
+                }
             }
             let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
                 let idx = out.len();
@@ -414,6 +417,34 @@ mod tests {
         normalize_retired_panel_tabs(&mut saved_dup_active);
         assert_eq!(saved_dup_active.threads[0].tabs.len(), 2);
         assert_eq!(saved_dup_active.threads[0].active, Some(1));
+
+        // Legacy MCP tab normalizes to `mcp-addon` and deduplicates against an existing entry.
+        let mcp_addon = RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned());
+        let mut saved_mcp = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Mcp,
+                },
+                SavedSurface::Panel {
+                    tab: mcp_addon.clone(),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ],
+            Some(2),
+        );
+        normalize_retired_panel_tabs(&mut saved_mcp);
+        assert_eq!(
+            saved_mcp.threads[0].tabs,
+            vec![
+                SavedSurface::Panel { tab: mcp_addon },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ]
+        );
+        assert_eq!(saved_mcp.threads[0].active, Some(1));
     }
 
     #[test]

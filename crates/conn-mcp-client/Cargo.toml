@@ -22,5 +22,9 @@ nix = { version = "=0.31.3", default-features = false, features = ["signal", "fs
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "io-util", "rt-multi-thread", "macros"] }
 
+[features]
+# Lets dependents' tests keep the saved-server store out of the real Application Support.
+test-support = []
+
 [lints]
 workspace = true

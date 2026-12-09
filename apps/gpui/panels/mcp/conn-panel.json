@@ -1,7 +1,7 @@
 {
   "id": "mcp-addon",
   "name": "MCP Client",
-  "icon": "plug",
+  "icon": "mcp",
   "needsProject": false,
   "entry": "dist/index.html",
   "capabilities": ["mcp.servers", "mcp.connect", "mcp.call", "mcp.configure"],

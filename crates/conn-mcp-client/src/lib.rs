@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+pub mod disk;
 mod events;
 mod manager;
 pub mod results;

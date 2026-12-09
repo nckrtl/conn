@@ -29,7 +29,6 @@ conn-panel-device.workspace = true
 conn-panel-diff.workspace = true
 conn-panel-files.workspace = true
 conn-panel-laravel-toolbar = { workspace = true, optional = true }
-conn-panel-mcp = { workspace = true, optional = true }
 conn-panel-proto.workspace = true
 conn-panel-terminal.workspace = true
 conn-preview-driver.workspace = true
@@ -79,7 +78,7 @@ libc = "0.2"
 
 [dev-dependencies]
 conn-markdown = { workspace = true, features = ["test-support"] }
-conn-panel-mcp = { workspace = true, features = ["test-support"] }
+conn-mcp-client = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
@@ -100,7 +99,7 @@ default = [
 ]
 panel-api = ["dep:conn-api-client"]
 panel-database = ["dep:conn-database", "dep:conn-panel-database"]
-panel-mcp = ["dep:conn-mcp-client", "dep:conn-panel-mcp"]
+panel-mcp = ["dep:conn-mcp-client"]
 panel-laravel-toolbar = ["dep:conn-laravel-toolbar", "dep:conn-api-client", "dep:conn-panel-laravel-toolbar"]
 # Scripted UI automation and screenshot capture hook for visual verification in nick-vm
 # (modeled on .refs/threadbear/desktop/gpui/src/automation.rs). Never enabled in release builds.

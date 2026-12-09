@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// The thread whose queue an annotation was last put in (`AnnotationRecord.queuedThreadId`).
 /// Annotations from before stay unqueued; agents still claim them by id.
@@ -6,7 +6,7 @@ use laravel::db::AnyTransaction;
     unreachable_pub,
     reason = "laravel::db::migrations! requires pub fn migrate inside its generated private module"
 )]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     laravel::db::query!(tx, "ALTER TABLE annotations ADD COLUMN queued_thread_id TEXT")
         .statement()
         .await?;

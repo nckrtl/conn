@@ -43,8 +43,8 @@ sha1 = { version = "0.11", default-features = false }
 # Hashes credentials at rest (workspace dependency).
 sha2.workspace = true
 serde.workspace = true
-# Match Laravel inside the server without imposing its JSON representation on client crates.
-serde_json = { workspace = true, features = ["preserve_order", "arbitrary_precision"] }
+# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 thiserror.workspace = true
 # `signal`: a clean stop on SIGTERM and SIGINT. `fs` streams asset files and uploads
 # (tokio's own spawn_blocking file I/O).
@@ -76,7 +76,7 @@ futures-util = { workspace = true, features = ["sink"] }
 # features; deflate through flate2's miniz_oxide, already in the tree.
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
 # Application foundation (`app.sqlite`, migrations, models, encryption, HTTP routing).
-laravel-rust = { version = "0.1.2", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 # Managed targets read the Gateway's TARGET_NOTICES consumer over NATS WSS.
 orbit-nats.workspace = true
 async-nats.workspace = true

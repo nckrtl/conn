@@ -509,7 +509,7 @@ fn enum_to_str<T: serde::Serialize>(value: &T) -> String {
 }
 
 async fn upsert_task_in_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     task: &ScheduledTask,
     credentials: Option<&webhook::Credentials>,
 ) -> laravel::Result<()> {

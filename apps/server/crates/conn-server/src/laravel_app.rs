@@ -12,12 +12,12 @@ use std::{
 
 use laravel::{
     Application,
-    config::{Env, database::ConnectionConfig},
-    crypt::{Cipher, Encrypter},
-    db::{
-        DatabaseManager,
-        sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
+    config::{
+        Env,
+        database::{ConnectionConfig, SqliteJournalMode, SqliteOptions, SqliteSynchronous},
     },
+    crypt::{Cipher, Encrypter},
+    db::DatabaseManager,
     http::middleware::{
         ConvertEmptyStringsToNull, HandleCors, SecurityHeaders, SpoofMethods, TrimStrings,
         TrustHosts,
@@ -473,16 +473,16 @@ fn build_application(
     state_slot: LateAppState,
     configure_routing: Option<RouteConfigurator>,
 ) -> Result<Application, LaravelAppError> {
-    let sqlite_options = SqliteConnectOptions::new()
+    let sqlite_options = SqliteOptions::new()
         .filename(db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5))
-        .pragma("cache_size", "-256")
-        .pragma("mmap_size", "0")
-        .pragma("foreign_keys", "ON");
-    let mut connection = ConnectionConfig::sqlite(sqlite_options);
+        .foreign_keys(true);
+    let mut connection = ConnectionConfig::sqlite(sqlite_options)
+        .initialize("PRAGMA cache_size = -256")
+        .initialize("PRAGMA mmap_size = 0");
     connection.max_connections = 4;
 
     // Isolate the embedded Laravel app from any `.env` file in the server's working
@@ -880,9 +880,7 @@ fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn app_migrations() -> laravel::db::Migrations {
-    laravel::db::migrations!("database/migrations")
-}
+laravel::db::migrations!(fn app_migrations = "database/migrations");
 
 /// Builds the synchronous `laravel::Application` for non-`serve` CLI commands.
 ///
@@ -897,16 +895,16 @@ pub fn build_cli_application(state_dir: &Path) -> Result<Application, LaravelApp
     let db_path = state_dir.join(APP_DB_FILE);
     ensure_private_sqlite_file(&db_path)?;
 
-    let sqlite_options = SqliteConnectOptions::new()
+    let sqlite_options = SqliteOptions::new()
         .filename(&db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5))
-        .pragma("cache_size", "-256")
-        .pragma("mmap_size", "0")
-        .pragma("foreign_keys", "ON");
-    let mut connection = ConnectionConfig::sqlite(sqlite_options);
+        .foreign_keys(true);
+    let mut connection = ConnectionConfig::sqlite(sqlite_options)
+        .initialize("PRAGMA cache_size = -256")
+        .initialize("PRAGMA mmap_size = 0");
     connection.max_connections = 4;
 
     build_cli_app_with_connection(
@@ -927,7 +925,7 @@ pub fn build_cli_application_ephemeral() -> Result<Application, LaravelAppError>
         Some(raw) => validate_aes256_app_key(&raw)?,
         None => Encrypter::generate_key(Cipher::Aes256Cbc),
     };
-    let sqlite_options = SqliteConnectOptions::new().in_memory(true);
+    let sqlite_options = SqliteOptions::new().in_memory(true);
     let mut connection = ConnectionConfig::sqlite(sqlite_options);
     connection.max_connections = 1;
 

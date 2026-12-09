@@ -123,6 +123,7 @@ fn rejected_on(
     ordinal: u64,
     expected_code: &str,
 ) -> StoreResult<bool> {
+    let ordinal_i64 = i64::try_from(ordinal).unwrap_or(i64::MAX);
     let previous = db.query_row(
         "SELECT json_extract(r.body,'$.id'), json_extract(r.body,'$.rootNodeId'),
                 json_extract(r.body,'$.status'), json_extract(r.body,'$.ordinal'),
@@ -136,8 +137,8 @@ fn rejected_on(
                        AND json_extract(t.body,'$.runAttemptId') = a.id
                        AND json_extract(t.body,'$.promptDropped') IS NOT 1)
          ORDER BY json_extract(r.body,'$.ordinal') DESC LIMIT 1",
-        params![thread,provider,ordinal], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
-            r.get::<_,String>(2)?,r.get::<_,u64>(3)?,r.get::<_,Option<String>>(4)?)),
+        params![thread,provider,ordinal_i64], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+            r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?)),
     ).optional().map_err(|e|e.to_string())?;
     let Some((run, root, status, ordinal, accepted_native)) = previous else {
         return Ok(false);

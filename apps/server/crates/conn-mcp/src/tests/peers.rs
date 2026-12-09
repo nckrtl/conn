@@ -1207,15 +1207,17 @@ fn stored_task(f: &Fixture, parent: &str, task: &str) -> (Value, usize, usize) {
         .windows(2)
         .filter(|pair| pair[0]["result"].is_null() && pair[1]["result"].is_string())
         .count();
-    let wakes: usize = db
-        .query_row(
+    let wakes: usize = usize::try_from(
+        db.query_row(
             "SELECT count(DISTINCT json_extract(event, '$.payload.id')) FROM events
              WHERE thread_id = ?1 AND type = 'message.updated'
                AND instr(json_extract(event, '$.payload.text'), ?2) > 0",
             [parent, &format!("Delegated task {task} ")],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )
-        .unwrap();
+        .unwrap(),
+    )
+    .unwrap();
     (rows.last().cloned().unwrap_or(Value::Null), results, wakes)
 }
 

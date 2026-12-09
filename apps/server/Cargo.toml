@@ -67,8 +67,9 @@ getrandom = "0.4"
 # Process groups, signals and terminal calls through safe wrappers; no `unsafe` in our code.
 # Each crate adds the features it needs.
 rustix = { version = "1", default-features = false, features = ["std"] }
-# Bundled SQLite with JSON1 (built in since 3.38); `prepare_cached` is built into rusqlite 0.37.
-rusqlite = { version = "0.37", default-features = false, features = ["bundled"] }
+# Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`);
+# aligned with laravel-rust 0.3.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 # conn-engine search: case and accent folding and NFC queries, as T3 folds.
 unicode-normalization = "0.1.26"
 # Display and std::error::Error for the error types at crate boundaries. Already in the tree

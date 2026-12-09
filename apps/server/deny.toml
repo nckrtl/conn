@@ -20,13 +20,7 @@ version = 2
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-ignore = [
-  # Bundled SQLite < 3.54.0 (libsqlite3-sys 0.35 via rusqlite 0.37). Exposure: opening a
-  # database and `-wal` file that a less trusted party wrote; our store lives in our own state
-  # folder. Fixed by the planned rusqlite 0.42 switch (CRATES.md, switch 3). Remove this entry
-  # in that commit. Added 2026-11-13.
-  { id = "RUSTSEC-2026-0459", reason = "rusqlite 0.42 switch pending (CRATES.md switch 3)" },
-]
+ignore = []
 
 [licenses]
 version = 2

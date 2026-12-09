@@ -1,10 +1,10 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 #[expect(
     unreachable_pub,
     reason = "laravel::db::migrations! requires pub fn migrate inside its generated private module"
 )]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     laravel::db::query!(tx, "ALTER TABLE annotations ADD COLUMN screenshot_file TEXT")
         .statement()
         .await?;

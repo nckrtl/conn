@@ -2673,7 +2673,7 @@ fn ensure_imported(state_dir: &Path, app: &AppHandle) -> io::Result<()> {
     Ok(())
 }
 
-async fn acquire_write_lock_tx(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn acquire_write_lock_tx(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel::db::query!(
         tx,
         "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 0)
@@ -2703,9 +2703,7 @@ fn read_db_revision(app: &AppHandle) -> io::Result<i64> {
     .map_err(|error| io::Error::other(format!("cannot read auth revision: {error}")))
 }
 
-async fn load_db_state_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-) -> laravel::Result<DbAuthState> {
+async fn load_db_state_tx(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<DbAuthState> {
     let session_rows = laravel::db::query!(
         tx,
         "SELECT session_id, token_hash, subject, scopes_json, method,
@@ -2851,7 +2849,7 @@ fn snapshot_from_state(state: &State) -> DbAuthState {
 }
 
 async fn persist_db_state_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     snapshot: DbAuthState,
 ) -> laravel::Result<i64> {
     let DbAuthState {

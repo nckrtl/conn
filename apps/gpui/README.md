@@ -43,7 +43,7 @@ scripts/run-app.sh
 
 ## Native Files editor
 
-Files uses the read-only Zed editor for PHP previews by default. Settings → Editor controls the font, size, line height and syntax colors. Set `CONN_FILES_EDITOR=kit` to use the GPUI Kit viewer, or build with `cargo build -p conn-app --no-default-features` for a Kit-only binary. The default build links [Zed’s editor crate](https://github.com/zed-industries/zed/blob/f816e1f9263e3a8ef63c4baaa02e1441ce1c6038/crates/editor/Cargo.toml).
+Files uses the GPUI Kit editor for file previews, syntax highlighting, and PHP/Laravel definition navigation. Settings → Editor controls the font, size, line height and syntax colors.
 
 ## Docs
 

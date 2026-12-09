@@ -94,13 +94,11 @@ gpui-pre-apple = "0.3.11"
 
 [features]
 default = [
-    "zed-files",
     "panel-api",
     "panel-database",
     "panel-mcp",
     "panel-laravel-toolbar",
 ]
-zed-files = ["conn-panel-files/zed-files"]
 panel-api = ["dep:conn-api-client", "dep:conn-panel-api"]
 panel-database = ["dep:conn-database", "dep:conn-panel-database"]
 panel-mcp = ["dep:conn-mcp-client", "dep:conn-panel-mcp"]

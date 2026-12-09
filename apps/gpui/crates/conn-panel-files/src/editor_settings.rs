@@ -197,6 +197,4 @@ pub fn apply(tokens: &Tokens, cx: &mut App) {
             kit.highlight_theme = Arc::new(theme);
         });
     }
-    #[cfg(feature = "zed-files")]
-    crate::zed_preview::apply(name, tokens, cx);
 }

@@ -9,13 +9,10 @@ mod definition;
 pub mod editor_settings;
 mod file_kind;
 pub mod file_path;
-#[cfg(feature = "zed-files")]
 mod navigation;
 mod navigator;
 mod tree;
 mod view_prefs;
-#[cfg(feature = "zed-files")]
-pub mod zed_preview;
 
 use conn_ui::a11y::ConnA11yExt as _;
 use std::fmt;
@@ -232,15 +229,14 @@ pub struct FilesPanel {
     copied: bool,
     _copied_reset: Option<Task<()>>,
     editor: Option<Entity<EditorState>>,
-    #[cfg(feature = "zed-files")]
-    zed: Option<Entity<zed_editor::Editor>>,
-    #[cfg(feature = "zed-files")]
     definition_press: Option<Point<Pixels>>,
-    #[cfg(feature = "zed-files")]
+    definition_handled_on_down: bool,
+    suppress_right_click_definition: bool,
+    last_hover_offset: Option<usize>,
+    last_hover_position: Option<Point<Pixels>>,
+    last_editor_scroll: Point<Pixels>,
     definition_lookup: Option<navigation::Lookup>,
-    #[cfg(feature = "zed-files")]
     php_preparation: Option<Task<()>>,
-    #[cfg(feature = "zed-files")]
     definition_file: Option<conn_contract::ProjectReadFileResult>,
     editor_subscription: Option<Subscription>,
     highlight: Option<gpui_kit::component::input::RangeDecorationCollection>,
@@ -328,15 +324,14 @@ impl FilesPanel {
             copied: false,
             _copied_reset: None,
             editor: None,
-            #[cfg(feature = "zed-files")]
-            zed: None,
-            #[cfg(feature = "zed-files")]
             definition_press: None,
-            #[cfg(feature = "zed-files")]
+            definition_handled_on_down: false,
+            suppress_right_click_definition: false,
+            last_hover_offset: None,
+            last_hover_position: None,
+            last_editor_scroll: Point::default(),
             definition_lookup: None,
-            #[cfg(feature = "zed-files")]
             php_preparation: None,
-            #[cfg(feature = "zed-files")]
             definition_file: None,
             highlight: None,
             editor_subscription: None,
@@ -498,14 +493,15 @@ impl FilesPanel {
         self.recent_text.clear();
         self.pending_path = None;
         self.editor = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.zed = None;
-            self.definition_file = None;
-            self.php_preparation = None;
-            self.definition_lookup = None;
-            self.definition_press = None;
-        }
+        self.definition_file = None;
+        self.php_preparation = None;
+        self.definition_lookup = None;
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
+        self.last_editor_scroll = Point::default();
         self.editor_subscription = None;
         self.highlight = None;
         self.reveal = None;
@@ -515,11 +511,13 @@ impl FilesPanel {
 
     pub fn cancel_reveal(&mut self) {
         self.reveal = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-            self.definition_file = None;
-        }
+        self.definition_lookup = None;
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
+        self.definition_file = None;
     }
 
     /// Sets how Markdown previews are drawn.
@@ -792,10 +790,11 @@ impl FilesPanel {
     /// Draws the Files tree.
     pub fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
         self.showing_preview = false;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-        }
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
+        self.clear_hover_cursor(cx);
+        self.definition_lookup = None;
         cx.notify();
     }
 
@@ -886,59 +885,22 @@ impl FilesPanel {
             .editor
             .as_ref()
             .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
-        #[cfg(feature = "zed-files")]
-        let (ready, focused) = self.zed.as_ref().map_or((ready, focused), |e| {
-            (true, e.read(cx).focus_handle(cx).is_focused(window))
-        });
-        let state = serde_json::json!({"path":path,"ready":ready,"focused":focused,"selected":self.selected_source(cx),"thread":self.thread,"pendingPath":self.pending_path,"previewPath":self.preview.path()});
-        #[cfg(feature = "zed-files")]
-        let state = {
-            let mut state = state;
-            state["hoverReady"] = self
-                .definition_lookup
-                .as_ref()
-                .is_some_and(navigation::Lookup::has_target)
-                .into();
-            state
-        };
-        state
+        let hover_ready = self
+            .definition_lookup
+            .as_ref()
+            .is_some_and(navigation::Lookup::has_target);
+        serde_json::json!({"path":path,"ready":ready,"focused":focused,"selected":self.selected_source(cx),"thread":self.thread,"pendingPath":self.pending_path,"previewPath":self.preview.path(),"hoverReady":hover_ready})
     }
     fn has_selection(&self, cx: &App) -> bool {
-        #[cfg(feature = "zed-files")]
-        if let Some(editor) = &self.zed {
-            let editor = editor.read(cx);
-            let selection = editor.selections.newest_anchor();
-            return selection.start != selection.end
-                && !crate::zed_preview::selection(editor, cx).is_empty();
-        }
         self.editor
             .as_ref()
             .is_some_and(|editor| !editor.read(cx).selected_range().is_empty())
     }
 
     pub fn selected_source(&self, cx: &App) -> Option<SourceSelection> {
-        let PreviewState::Loaded {
-            path,
-            #[cfg(feature = "zed-files")]
-            raw_contents,
-            ..
-        } = &self.preview
-        else {
+        let PreviewState::Loaded { path, .. } = &self.preview else {
             return None;
         };
-        #[cfg(feature = "zed-files")]
-        if let Some(zed) = &self.zed {
-            let range = crate::zed_preview::selection(zed.read(cx), cx);
-            if range.is_empty() {
-                return None;
-            }
-            let raw_contents = zed_text::LineEnding::normalize_cow(raw_contents.as_str().into());
-            return Some(SourceSelection {
-                path: path.clone(),
-                lines: SourceLines::from_selection(&raw_contents, range.clone())?,
-                text: raw_contents.get(range)?.into(),
-            });
-        }
         let editor = self.editor.as_ref()?.read(cx);
         let range = editor.selected_range();
         if range.is_empty() {
@@ -1016,12 +978,13 @@ impl FilesPanel {
         if !unchanged {
             self.editor = None;
             self.editor_subscription = None;
-            #[cfg(feature = "zed-files")]
-            {
-                self.zed = None;
-                self.definition_lookup = None;
-                self.definition_press = None;
-            }
+            self.definition_lookup = None;
+            self.definition_press = None;
+            self.definition_handled_on_down = false;
+            self.suppress_right_click_definition = false;
+            self.last_hover_offset = None;
+            self.last_hover_position = None;
+            self.last_editor_scroll = Point::default();
             if let Some(highlight) = self.highlight.take() {
                 highlight.dispose(cx);
             }
@@ -1055,11 +1018,12 @@ impl FilesPanel {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
         self.pending_path = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-            self.definition_press = None;
-        }
+        self.definition_lookup = None;
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
         self.reveal = None;
         self.range_error = None;
         // A file outside the workspace (a link to `/abs/file` or `~/file`) has no row in the
@@ -1087,9 +1051,7 @@ impl FilesPanel {
             );
             return;
         };
-        #[cfg(feature = "zed-files")]
         if self.php_preparation.is_none()
-            && crate::zed_preview::enabled()
             && path.ends_with(".php")
             && !path.ends_with(".blade.php")
             && let Some(thread) = self.thread.clone()
@@ -1110,7 +1072,6 @@ impl FilesPanel {
             self.present(PreviewState::Document { path }, cx);
             return;
         }
-        #[cfg(feature = "zed-files")]
         if let Some(file) = self.definition_file.take()
             && file.relative_path == path
         {
@@ -1869,10 +1830,6 @@ impl FilesPanel {
         if let Some(editor) = &self.editor {
             editor.update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
         }
-        #[cfg(feature = "zed-files")]
-        if let Some(editor) = &self.zed {
-            editor.update(cx, |e, cx| crate::zed_preview::set_wrap(e, wrap, cx));
-        }
         cx.notify();
     }
 
@@ -1954,57 +1911,7 @@ impl FilesPanel {
                 let family = crate::editor_settings::family(cx);
                 let font_id = cx.text_system().resolve_font(&gpui_kit::font(family.clone()));
                 let size = px(prefs.font_size);
-                #[cfg(feature = "zed-files")]
-                if crate::zed_preview::enabled() && path.ends_with(".php") && !*truncated {
-                    let editor = self.zed.get_or_insert_with(|| {
-                        let editor = crate::zed_preview::open(raw_contents, self.prefs.word_wrap, window, cx);
-                        self.editor_subscription = Some(cx.subscribe(
-                            &editor,
-                            |_, _, event: &zed_editor::EditorEvent, cx| {
-                                if matches!(event, zed_editor::EditorEvent::SelectionsChanged { .. }) {
-                                    cx.notify();
-                                }
-                            },
-                        ));
-                        editor
-                    });
-                    if self.pending_path.is_none() && let Some(reveal) = self.reveal.take() {
-                        let result = editor.update(cx, |editor, cx| {
-                            crate::zed_preview::reveal(
-                                editor, raw_contents, reveal.lines, reveal.excerpt.as_deref(), cx,
-                            )
-                        });
-                        let _ = reveal.done.send(result);
-                    }
-                    let body = body.when_some(self.range_error.as_ref(), |body, error| body.child(muted_message(error, muted)));
-                    let gutter_pad = cx.text_system().ch_width(font_id, size).unwrap_or_default();
-                    return body.w_auto()
-                        .py(px(FILE_TEXT_INSET_PX))
-                        .ml(px(FILE_TEXT_INSET_PX) - gutter_pad)
-                        .child(editor.clone())
-                        .on_mouse_move(cx.listener(|panel, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                            if event.pressed_button.is_none() && (event.modifiers == gpui_kit::Modifiers::command() || event.modifiers == gpui_kit::Modifiers::default()) {
-                                panel.zed_definition_at(event.position, false, window, cx);
-                            } else {
-                                panel.cancel_hover();
-                            }
-                        }))
-                        .on_mouse_exit(cx.listener(|panel, _, _, _| panel.cancel_hover()))
-                        .capture_any_mouse_down(cx.listener(|panel, event: &MouseDownEvent, _, _| {
-                            panel.definition_press = (event.button == MouseButton::Left
-                                && event.modifiers == gpui_kit::Modifiers::command()
-                                && event.click_count == 1).then_some(event.position);
-                        }))
-                        .capture_any_mouse_up(cx.listener(|panel, event: &gpui_kit::MouseUpEvent, window, cx| {
-                            if let Some(start) = panel.definition_press.take()
-                                && event.button == MouseButton::Left
-                                && event.modifiers == gpui_kit::Modifiers::command()
-                                && (event.position - start).magnitude() <= 4.0
-                            {
-                                panel.zed_definition_at(event.position, true, window, cx);
-                            }
-                        }));
-                }
+                let is_php_navigable = path.ends_with(".php") && !*truncated;
                 let editor = self.editor.get_or_insert_with(|| {
                     let language = (raw_contents.len() <= 512 * 1024)
                         .then(|| std::path::Path::new(path).extension()?.to_str())
@@ -2017,8 +1924,7 @@ impl FilesPanel {
                             .default_value(raw_contents.clone())
                             .soft_wrap(self.prefs.word_wrap)
                             .line_number(true);
-                        if path.ends_with(".php")
-                            && !*truncated
+                        if is_php_navigable
                             && let (Some(conn), Some(thread)) = (&self.connection, &self.thread)
                         {
                             definition::configure(
@@ -2026,12 +1932,21 @@ impl FilesPanel {
                                 conn.clone(),
                                 thread.clone(),
                                 path.clone(),
+                                self.workspace_root.clone(),
                                 panel,
                             );
                         }
                         editor
                     });
-                    self.editor_subscription = Some(cx.observe(&editor, |_, _, cx| cx.notify()));
+                    self.last_editor_scroll = editor.read(cx).scroll_offset();
+                    self.editor_subscription = Some(cx.observe(&editor, |panel, editor, cx| {
+                        let scroll = editor.read(cx).scroll_offset();
+                        if scroll != panel.last_editor_scroll {
+                            panel.last_editor_scroll = scroll;
+                            panel.clear_hover_cursor(cx);
+                        }
+                        cx.notify();
+                    }));
                     editor
                 });
                 let mut body = body;
@@ -2089,16 +2004,96 @@ impl FilesPanel {
                 let digits = editor.read(cx).text().lines_len().max(1).ilog10() + 1;
                 let space = cx.text_system().advance(font_id, size, ' ').map(|s| s.width).unwrap_or_default();
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
-                body.w_auto().ml(px(FILE_TEXT_INSET_PX) - gutter_pad).child(
-                    Editor::new(editor)
-                        .font_family(family)
-                        .text_size(px(prefs.font_size))
-                        .line_height(gpui_kit::relative(prefs.line_height))
-                        .appearance(false)
-                        .bordered(false)
-                        .readonly(true)
-                        .size_full(),
-                )
+                let editor_wrap = div()
+                    .id("files-php-editor-wrap")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        Editor::new(editor)
+                            .font_family(family)
+                            .text_size(px(prefs.font_size))
+                            .line_height(gpui_kit::relative(prefs.line_height))
+                            .appearance(false)
+                            .bordered(false)
+                            .readonly(true)
+                            .size_full(),
+                    );
+                let editor_wrap = if is_php_navigable {
+                    editor_wrap
+                        .on_hover(cx.listener(|panel, hovered: &bool, _, cx| {
+                            if !*hovered {
+                                panel.clear_hover_cursor(cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(
+                            |panel, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                                if event.pressed_button.is_none()
+                                    && !event.modifiers.secondary(cx)
+                                {
+                                    if event.modifiers != gpui_kit::Modifiers::default() {
+                                        panel.cancel_hover_lookup();
+                                    }
+                                    if panel.last_hover_position.is_some_and(|last| {
+                                        (event.position - last).magnitude() > 2.0
+                                    }) {
+                                        panel.last_hover_offset = None;
+                                    }
+                                }
+                            },
+                        ))
+                        .on_mouse_exit(cx.listener(|panel, _, _, cx| {
+                            panel.clear_hover_cursor(cx);
+                        }))
+                        .capture_any_mouse_down(cx.listener(
+                            |panel, event: &MouseDownEvent, _, cx| {
+                                panel.suppress_right_click_definition = false;
+                                let is_cmd_click = event.button == MouseButton::Left
+                                    && event.modifiers == gpui_kit::Modifiers::secondary_key(cx)
+                                    && event.click_count == 1;
+                                panel.definition_handled_on_down = false;
+                                panel.definition_press = is_cmd_click.then_some(event.position);
+                                // Align gpui-base's hover-definition click with single pure
+                                // Cmd-click so Cmd-double-click or Cmd+Shift-click falls through
+                                // to normal editor selection instead of jumping.
+                                if !is_cmd_click
+                                    && event.modifiers.secondary(cx)
+                                    && !event.modifiers.alt
+                                    && let Some(editor) = &panel.editor
+                                {
+                                    editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
+                                }
+                            },
+                        ))
+                        .capture_any_mouse_up(cx.listener(
+                            |panel, event: &gpui_kit::MouseUpEvent, _, cx| {
+                                panel.suppress_right_click_definition =
+                                    event.button == MouseButton::Right;
+                                let handled = std::mem::take(&mut panel.definition_handled_on_down);
+                                if let Some(start) = panel.definition_press.take()
+                                    && !handled
+                                    && event.button == MouseButton::Left
+                                    && event.modifiers == gpui_kit::Modifiers::secondary_key(cx)
+                                    && (event.position - start).magnitude() <= 4.0
+                                    && let Some(offset) =
+                                        panel.editor.as_ref().map(|e| e.read(cx).cursor())
+                                {
+                                    panel.php_definition_at_offset(offset, true, false, cx);
+                                }
+                            },
+                        ))
+                        .on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(|panel, _, _, _| {
+                                panel.suppress_right_click_definition = false;
+                            }),
+                        )
+                } else {
+                    editor_wrap
+                };
+                body.w_auto()
+                    .ml(px(FILE_TEXT_INSET_PX) - gutter_pad)
+                    .child(editor_wrap)
             }
         }
     }
@@ -2787,16 +2782,11 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
 
-    #[cfg(feature = "zed-files")]
     #[gpui_kit::test]
-    fn php_preview_opens_in_zed_and_reveals_the_requested_line(cx: &mut TestAppContext) {
-        if !crate::zed_preview::enabled() {
-            return;
-        }
+    fn php_preview_opens_in_editor_and_reveals_the_requested_line(cx: &mut TestAppContext) {
         let (done, mut reply) = tokio::sync::oneshot::channel();
         let (window, files) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::zed_preview::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
@@ -2822,7 +2812,8 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(files.read(cx).zed.is_some());
+            assert!(files.read(cx).editor.is_some());
+            window.render_frame(cx);
             assert!(reply.try_recv().unwrap().is_ok());
             assert!(files.read(cx).selected_source(cx).is_none());
         })
@@ -3690,6 +3681,630 @@ mod tests {
             assert!(files.read(cx).selected_source(cx).is_none());
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod php_navigation_tests {
+    use super::*;
+    use conn_client::{Connection, Credential, ServerConfig};
+    use conn_contract::source::{DefinitionRequest, DefinitionTarget, SourceLines, SourceLocation};
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    type RecordedRequest = (String, DefinitionRequest);
+    type MockResponder =
+        Arc<dyn Fn(&str, &DefinitionRequest) -> (&'static str, String) + Send + Sync>;
+
+    struct MockDefinitionServer {
+        conn: Connection,
+        _events: tokio::sync::mpsc::Receiver<conn_client::ClientEvent>,
+        requests: mpsc::Receiver<RecordedRequest>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl MockDefinitionServer {
+        fn start(responder: MockResponder) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().expect("mock addr");
+            let (tx, rx) = mpsc::channel::<RecordedRequest>();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let tx = tx.clone();
+                    let responder = Arc::clone(&responder);
+                    std::thread::spawn(move || {
+                        let _ = handle_http_connection(stream, &tx, &responder);
+                    });
+                }
+            });
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let base_url = url::Url::parse(&format!("http://{addr}/")).expect("base url");
+            let (conn, events) = Connection::start(
+                ServerConfig {
+                    http_base_url: base_url,
+                    credential: Credential::Bearer("test-token".to_owned()),
+                },
+                rt.handle(),
+            );
+            // This mock only serves HTTP `/api/files/definition`; close the WS driver so
+            // speculative `projects.readFile` RPCs fail fast instead of waiting on WS reconnect.
+            conn.close();
+            Self {
+                conn,
+                _events: events,
+                requests: rx,
+                _rt: rt,
+            }
+        }
+
+        fn recv_request(&self, cx: &mut VisualTestContext) -> RecordedRequest {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if let Ok(req) = self.requests.try_recv() {
+                    return req;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for definition request");
+        }
+
+        fn assert_no_request(&self, cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(30));
+            cx.run_until_parked();
+            if let Ok(unexpected) = self.requests.try_recv() {
+                panic!("unexpected definition request: {unexpected:?}");
+            }
+        }
+    }
+
+    impl Drop for MockDefinitionServer {
+        fn drop(&mut self) {
+            self.conn.close();
+        }
+    }
+
+    fn handle_http_connection(
+        mut stream: std::net::TcpStream,
+        tx: &mpsc::Sender<RecordedRequest>,
+        responder: &MockResponder,
+    ) -> std::io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_text.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let target = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let content_length = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_bytes = &buf[header_end..buf.len().min(header_end + content_length)];
+        let (status, response_body) = if target.starts_with("/api/files/definition") {
+            let parsed: DefinitionRequest =
+                serde_json::from_slice(body_bytes).expect("parse DefinitionRequest");
+            let response = responder(&target, &parsed);
+            let _ = tx.send((target, parsed));
+            response
+        } else {
+            ("404 Not Found", "{}".to_owned())
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len()
+        );
+        stream.write_all(reply.as_bytes())?;
+        stream.flush()
+    }
+
+    fn mount_php_panel(
+        cx: &mut TestAppContext,
+        conn: Connection,
+        raw_contents: String,
+    ) -> (
+        VisualTestContext,
+        Entity<FilesPanel>,
+        Arc<Mutex<Vec<SourceLocation>>>,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::<SourceLocation>::new()));
+        let events_sub = Arc::clone(&events);
+        let (window, files) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+            let (window, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    files.connection = Some(conn);
+                    files.thread = Some("thread-1".into());
+                    files.workspace_root = Some("/workspace".into());
+                    files.showing_preview = true;
+                    files.preview = PreviewState::Loaded {
+                        path: "app/Http/OrderController.php".into(),
+                        raw_contents,
+                        truncated: false,
+                    };
+                    files
+                })
+            })
+            .expect("open window");
+            cx.subscribe(&files, move |_, event: &FilesEvent, _| {
+                if let FilesEvent::Definition(location) = event {
+                    events_sub.lock().expect("lock").push(location.clone());
+                }
+            })
+            .detach();
+            (window, files)
+        });
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        (visual, files, events)
+    }
+
+    fn wait_until(visual: &mut VisualTestContext, check: impl Fn(&mut VisualTestContext) -> bool) {
+        for _ in 0..200 {
+            visual.run_until_parked();
+            if check(visual) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition did not become true within timeout");
+    }
+
+    #[gpui_kit::test]
+    fn php_multiline_cmd_hover_click_and_passive_method_prefetch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let source = concat!(
+            "<?php\n",
+            "use App\\Models\\Invoice;\n",
+            "class OrderController {\n",
+            "    public function show(Invoice $invoice) {\n",
+            "        return $invoice->total();\n",
+            "    }\n",
+            "}\n",
+        )
+        .to_owned();
+        let invoice_offset = source.find("Invoice $invoice").expect("Invoice offset");
+        let total_offset = source.find("total()").expect("total offset");
+        let whitespace_offset = source.find("    public").expect("indent offset");
+
+        let server = MockDefinitionServer::start(Arc::new(|_target, req| {
+            let target = match req.query.line {
+                4 => DefinitionTarget {
+                    path: "app/Models/Invoice.php".into(),
+                    lines: SourceLines {
+                        start_line: 12,
+                        end_line: 12,
+                    },
+                },
+                5 => DefinitionTarget {
+                    path: "app/Models/Invoice.php".into(),
+                    lines: SourceLines {
+                        start_line: 34,
+                        end_line: 34,
+                    },
+                },
+                other => panic!("unexpected line {other}: {req:?}"),
+            };
+            (
+                "200 OK",
+                serde_json::to_string(&vec![target]).expect("json"),
+            )
+        }));
+
+        let (mut visual, files, emitted) = mount_php_panel(cx, server.conn.clone(), source);
+        let editor = files.read_with(&visual, |panel, _| {
+            panel.editor.clone().expect("editor created")
+        });
+
+        let (ws_bounds, invoice_first, invoice_mid, total_bounds) =
+            editor.read_with(&visual, |ed, _| {
+                (
+                    ed.range_to_bounds(&(whitespace_offset..whitespace_offset + 2))
+                        .expect("whitespace bounds"),
+                    ed.range_to_bounds(&(invoice_offset..invoice_offset + 1))
+                        .expect("Invoice first char bounds"),
+                    ed.range_to_bounds(&(invoice_offset + 3..invoice_offset + 4))
+                        .expect("Invoice mid char bounds"),
+                    ed.range_to_bounds(&(total_offset..total_offset + 5))
+                        .expect("total bounds"),
+                )
+            });
+
+        // 1. Cmd-hovering whitespace on line 4 sends zero requests.
+        visual.simulate_mouse_move(ws_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(200));
+        server.assert_no_request(&mut visual);
+
+        // 2. Cmd-hovering `Invoice` on line 4 (past line 1 + with line-number gutter)
+        //    fires one debounced `mode=hover` lookup at exact line 4, column 26.
+        visual.simulate_mouse_move(invoice_first.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 4);
+        assert_eq!(req.query.column, 26);
+
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+
+        // 3. Moving across another character of the same identifier sends zero extra requests.
+        visual.simulate_mouse_move(invoice_mid.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 4. Cmd-clicking the hovered identifier opens it exactly once with no range_error.
+        visual.simulate_click(invoice_mid.center(), Modifiers::command());
+        visual.run_until_parked();
+        let definitions = emitted.lock().expect("lock").clone();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].path, "app/Models/Invoice.php");
+        assert_eq!(
+            definitions[0].lines,
+            Some(SourceLines {
+                start_line: 12,
+                end_line: 12,
+            })
+        );
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.range_error.is_none());
+        });
+
+        // 5. Plain hover (no Cmd) on a non-method-call sends zero requests.
+        visual.simulate_mouse_move(invoice_first.center(), None, Modifiers::default());
+        visual.executor().advance_clock(Duration::from_millis(300));
+        server.assert_no_request(&mut visual);
+
+        // 6. Plain hover (no Cmd) on `$invoice->total()` triggers passive `mode=hover` prefetch.
+        visual.simulate_mouse_move(total_bounds.center(), None, Modifiers::default());
+        visual.executor().advance_clock(Duration::from_millis(160));
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(60));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 5);
+        assert_eq!(req.query.column, 26);
+    }
+
+    #[gpui_kit::test]
+    fn php_scrolled_immediate_cmd_click_hover_errors_and_modifier_release(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut source = String::from("<?php\n");
+        for i in 2..=44 {
+            source.push_str(&format!("// padding line {i}\n"));
+        }
+        let target_line = "        return $repo->findOrder();\n";
+        let find_offset = source.len() + target_line.find("findOrder").expect("findOrder");
+        source.push_str(target_line);
+        let error_line = "        return MissingClass::make();\n";
+        let missing_offset = source.len() + error_line.find("MissingClass").expect("MissingClass");
+        source.push_str(error_line);
+        for i in 47..=70 {
+            source.push_str(&format!("// trailing line {i}\n"));
+        }
+
+        let server = MockDefinitionServer::start(Arc::new(|_target, req| {
+            if req.query.line == 45 {
+                let target = DefinitionTarget {
+                    path: "app/Repositories/OrderRepository.php".into(),
+                    lines: SourceLines {
+                        start_line: 88,
+                        end_line: 88,
+                    },
+                };
+                (
+                    "200 OK",
+                    serde_json::to_string(&vec![target]).expect("json"),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    r#"{"error":"lsp failed"}"#.to_owned(),
+                )
+            }
+        }));
+
+        let (mut visual, files, emitted) = mount_php_panel(cx, server.conn.clone(), source);
+        let editor = files.read_with(&visual, |panel, _| {
+            panel.editor.clone().expect("editor created")
+        });
+
+        // Scroll far down past the first viewport so lines 45-46 are visible.
+        editor.update(&mut visual, |ed, cx| {
+            let height = ed.line_height().expect("line height after draw");
+            ed.set_scroll_offset(point(px(0.0), -height * 40.0), cx);
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (find_bounds, missing_first, missing_mid) = editor.read_with(&visual, |ed, _| {
+            (
+                ed.range_to_bounds(&(find_offset..find_offset + 9))
+                    .expect("scrolled findOrder bounds"),
+                ed.range_to_bounds(&(missing_offset..missing_offset + 1))
+                    .expect("scrolled MissingClass first char"),
+                ed.range_to_bounds(&(missing_offset + 5..missing_offset + 6))
+                    .expect("scrolled MissingClass mid char"),
+            )
+        });
+
+        // 1. Immediate Cmd-click on scrolled line 45 (no prior hover) sends `mode=first`
+        //    at exact line 45, column 23 and emits `FilesEvent::Definition`.
+        visual.simulate_click(find_bounds.center(), Modifiers::command());
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=first");
+        assert_eq!(req.query.line, 45);
+        assert_eq!(req.query.column, 23);
+
+        wait_until(&mut visual, |_| !emitted.lock().expect("lock").is_empty());
+        let definitions = emitted.lock().expect("lock").clone();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].path, "app/Repositories/OrderRepository.php");
+        assert_eq!(
+            definitions[0].lines,
+            Some(SourceLines {
+                start_line: 88,
+                end_line: 88,
+            })
+        );
+
+        // 2. Cmd-hovering a symbol whose server lookup errors does NOT leave a sticky
+        //    `range_error` banner and caches the miss so moving within the identifier
+        //    sends zero additional requests.
+        visual.simulate_mouse_move(missing_first.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 46);
+        assert_eq!(req.query.column, 16);
+
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        files.read_with(&visual, |panel, _| {
+            assert!(
+                panel.range_error.is_none(),
+                "hover errors must not show a sticky range_error banner"
+            );
+        });
+        visual.simulate_mouse_move(missing_mid.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 3. Releasing Cmd clears both `definition_lookup` and `EditorState` hover state.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+
+        files.update_in(&mut visual, |panel, window, cx| {
+            panel.php_modifiers_changed(Modifiers::default(), window, cx);
+        });
+        visual.run_until_parked();
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.definition_lookup.is_none());
+        });
+        // Plain click after releasing Cmd must not jump to a definition.
+        visual.simulate_click(find_bounds.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(emitted.lock().expect("lock").len(), 1);
+
+        // 4. Right-clicking on an erroring symbol or resolving symbol (to open the context menu)
+        //    must send zero definition requests and never write a sticky `range_error`.
+        for pos in [missing_first.center(), find_bounds.center()] {
+            visual.simulate_mouse_down(pos, MouseButton::Right, Modifiers::default());
+            visual.simulate_mouse_up(pos, MouseButton::Right, Modifiers::default());
+            visual.executor().advance_clock(Duration::from_millis(150));
+            server.assert_no_request(&mut visual);
+            files.read_with(&visual, |panel, _| {
+                assert!(panel.range_error.is_none());
+                assert!(!panel.suppress_right_click_definition);
+            });
+        }
+
+        // 5. Cmd+Shift hover sends zero requests; Cmd+Shift click on an actively Cmd-hovered
+        //    symbol clears hover state and does NOT jump.
+        let cmd_shift = Modifiers {
+            shift: true,
+            ..Modifiers::command()
+        };
+        visual.simulate_mouse_move(find_bounds.center(), None, cmd_shift);
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        visual.simulate_click(find_bounds.center(), cmd_shift);
+        visual.run_until_parked();
+        assert_eq!(
+            emitted.lock().expect("lock").len(),
+            1,
+            "Cmd+Shift click must not jump to definition"
+        );
+
+        // 6. A pure single Cmd-click on the same symbol jumps cleanly while reusing the 5s cache
+        //    (zero extra HTTP requests).
+        visual.simulate_click(find_bounds.center(), Modifiers::command());
+        visual.run_until_parked();
+        server.assert_no_request(&mut visual);
+        assert_eq!(emitted.lock().expect("lock").len(), 2);
+
+        // 7. Cmd-double-click (`click_count == 2`) must not jump to a definition.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: find_bounds.center(),
+                    modifiers: Modifiers::command(),
+                    click_count: 2,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: find_bounds.center(),
+                    modifiers: Modifiers::command(),
+                    click_count: 2,
+                }),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            emitted.lock().expect("lock").len(),
+            2,
+            "Cmd-double-click must not jump to definition"
+        );
+
+        // 8. Moving the pointer out of the editor pane clears `last_hover_offset` and
+        //    `last_hover_position` so pressing Cmd in another pane sends zero requests.
+        visual.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        visual.run_until_parked();
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.last_hover_offset.is_none());
+            assert!(panel.last_hover_position.is_none());
+        });
+        files.update_in(&mut visual, |panel, window, cx| {
+            panel.php_modifiers_changed(Modifiers::secondary_key(cx), window, cx);
+        });
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 8b. Scrolling the editor under a stationary pointer clears hover state via
+        //     `editor_subscription` observing `scroll_offset()` changes (even though
+        //     `EditorState` stops wheel propagation) so pressing Cmd after scrolling sends zero
+        //     stale requests.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.last_hover_offset.is_some())
+        });
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position: find_bounds.center(),
+                    delta: gpui_kit::ScrollDelta::Lines(point(0.0, -3.0)),
+                    modifiers: Modifiers::default(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::default(),
+                }),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        files.read_with(&visual, |panel, _| {
+            assert!(
+                panel.last_hover_offset.is_none(),
+                "scrolling must clear last_hover_offset"
+            );
+            assert!(
+                panel.last_hover_position.is_none(),
+                "scrolling must clear last_hover_position"
+            );
+            assert!(
+                panel.definition_lookup.is_none(),
+                "scrolling must cancel hover definition lookup"
+            );
+        });
+        files.update_in(&mut visual, |panel, window, cx| {
+            panel.php_modifiers_changed(Modifiers::secondary_key(cx), window, cx);
+        });
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+        // Restore scroll offset so step 9's `find_bounds` sits back on line 45.
+        editor.update(&mut visual, |ed, cx| {
+            let height = ed.line_height().expect("line height");
+            ed.set_scroll_offset(point(px(0.0), -height * 40.0), cx);
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 9. Reloading an unchanged PHP file bumps `preview_generation` while reusing
+        //    `self.editor`; Cmd-hover must continue resolving afterwards.
+        let reloaded_source = files.read_with(&visual, |panel, _| match &panel.preview {
+            PreviewState::Loaded { raw_contents, .. } => raw_contents.clone(),
+            _ => panic!("expected loaded preview"),
+        });
+        let editor_before = files.read_with(&visual, |panel, _| {
+            panel.editor.as_ref().expect("editor").entity_id()
+        });
+        files.update(&mut visual, |panel, cx| {
+            panel.preview_generation = panel.preview_generation.wrapping_add(1);
+            panel.definition_lookup = None;
+            panel.present(
+                PreviewState::Loaded {
+                    path: "app/Http/OrderController.php".into(),
+                    raw_contents: reloaded_source,
+                    truncated: false,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let editor_after = files.read_with(&visual, |panel, _| {
+            panel.editor.as_ref().expect("editor").entity_id()
+        });
+        assert_eq!(
+            editor_before, editor_after,
+            "unchanged reload must reuse self.editor"
+        );
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 45);
+        assert_eq!(req.query.column, 23);
     }
 }
 

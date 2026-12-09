@@ -1287,16 +1287,15 @@ dependencies = [
  "conn-database",
  "conn-desktop",
  "conn-image-cache",
- "conn-laravel-toolbar",
  "conn-markdown",
  "conn-mcp-client",
  "conn-panel-database",
  "conn-panel-device",
  "conn-panel-diff",
  "conn-panel-files",
- "conn-panel-laravel-toolbar",
  "conn-panel-proto",
  "conn-panel-terminal",
+ "conn-panel-web-toolbar",
  "conn-preview-driver",
  "conn-process",
  "conn-settings-ui",
@@ -1305,6 +1304,7 @@ dependencies = [
  "conn-theme",
  "conn-ui",
  "conn-web",
+ "conn-web-toolbar",
  "conn-ws",
  "core-graphics 0.24.0",
  "fancy-regex",
@@ -1427,23 +1427,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-laravel-toolbar"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "conn-api-client",
- "conn-orbit",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "conn-markdown"
 version = "0.1.0"
 dependencies = [
@@ -1563,24 +1546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-panel-laravel-toolbar"
-version = "0.1.0"
-dependencies = [
- "conn-api-client",
- "conn-desktop",
- "conn-laravel-toolbar",
- "conn-theme",
- "conn-ui",
- "conn-web",
- "gpui-kit",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "conn-panel-proto"
 version = "0.1.0"
 dependencies = [
@@ -1600,6 +1565,24 @@ dependencies = [
  "conn-ui",
  "gpui-kit",
  "libc",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "conn-panel-web-toolbar"
+version = "0.1.0"
+dependencies = [
+ "conn-api-client",
+ "conn-desktop",
+ "conn-theme",
+ "conn-ui",
+ "conn-web",
+ "conn-web-toolbar",
+ "gpui-kit",
+ "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "url",
@@ -1704,6 +1687,23 @@ dependencies = [
  "tokio",
  "tracing",
  "ureq",
+ "url",
+]
+
+[[package]]
+name = "conn-web-toolbar"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "conn-api-client",
+ "conn-orbit",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "url",
 ]
 

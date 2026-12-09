@@ -1,6 +1,6 @@
 //! The Laravel debug bar under the browser page (`apps/web/src/laravelToolbar/ui/ToolbarBar.tsx`):
 //! a bar of counters with eight flyout panels. The data logic lives in
-//! `conn_laravel_toolbar` (model, store, feed, layout); this module draws it.
+//! `conn_web_toolbar` (model, store, feed, layout); this module draws it.
 //!
 //! Hover opens a panel, click pins it, and a pinned panel stays until it is clicked again.
 
@@ -19,19 +19,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use conn_laravel_toolbar::feed::{
+use conn_theme::Tokens;
+use conn_web::{BrowserView, Rect as WebRect, ToolbarResponse};
+use conn_web_toolbar::feed::{
     self, HIDE_PAGE_TOOLBAR_CSS, ResponseKind, TOOLBAR_HOST_NAME, ToolbarFeed, ToolbarMessage,
 };
-use conn_laravel_toolbar::layout::{
+use conn_web_toolbar::layout::{
     PanelResize, TOOLBAR_SHEET_INSET, TableSort, panel_height_path, read_panel_height,
     save_panel_height,
 };
-use conn_laravel_toolbar::model::{
+use conn_web_toolbar::model::{
     self, ToolbarData, format_count, format_ms, has_query_issues, model_count, summarize,
 };
-use conn_laravel_toolbar::store::ToolbarStore;
-use conn_theme::Tokens;
-use conn_web::{BrowserView, Rect as WebRect, ToolbarResponse};
+use conn_web_toolbar::store::ToolbarStore;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -94,16 +94,16 @@ impl PanelId {
 
 /// What the bar asks of the app around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaravelToolbarEvent {
+pub enum WebToolbarEvent {
     /// A query's SQL for the Database panel (`openDatabaseQuery`).
     OpenQuery(String),
 }
 
-impl EventEmitter<LaravelToolbarEvent> for LaravelToolbar {}
+impl EventEmitter<WebToolbarEvent> for WebToolbar {}
 
-impl std::fmt::Debug for LaravelToolbar {
+impl std::fmt::Debug for WebToolbar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LaravelToolbar")
+        f.debug_struct("WebToolbar")
             .field("tab_key", &self.tab_key)
             .field("pinned", &self.pinned)
             .finish_non_exhaustive()
@@ -119,7 +119,7 @@ pub struct Sorts {
     pub models: Option<TableSort>,
 }
 
-pub struct LaravelToolbar {
+pub struct WebToolbar {
     pub tokens: Tokens,
     pub store: ToolbarStore,
     /// The store's tab of this bar: the page, or an API panel's project.
@@ -166,7 +166,7 @@ fn config_dir() -> PathBuf {
     )
 }
 
-impl LaravelToolbar {
+impl WebToolbar {
     pub fn new(
         tokens: Tokens,
         view: Rc<RefCell<Option<BrowserView>>>,
@@ -248,7 +248,7 @@ impl LaravelToolbar {
         cx: &mut Context<'_, Self>,
     ) {
         let Some(receipt) =
-            conn_laravel_toolbar::headers::toolbar_receipt_for_http(method, url, response)
+            conn_web_toolbar::headers::toolbar_receipt_for_http(method, url, response)
         else {
             return;
         };
@@ -361,11 +361,11 @@ impl LaravelToolbar {
         // A request an API response reported loads from the app that served it; a page's loads
         // in the page, with its cookies.
         if let Some(origin) = self.origins.get(&id).cloned() {
-            let request = conn_laravel_toolbar::headers::toolbar_details_request(&origin, &id);
+            let request = conn_web_toolbar::headers::toolbar_details_request(&origin, &id);
             let task = conn_ui::RT.spawn(async move { conn_api_client::send(&request).await });
             cx.spawn(async move |this, cx| {
                 if let Some(raw) = task.await.ok().and_then(|response| {
-                    conn_laravel_toolbar::headers::parse_toolbar_details(&response)
+                    conn_web_toolbar::headers::parse_toolbar_details(&response)
                 }) {
                     let _ = this.update(cx, |this, cx| this.on_details(&id, raw, cx));
                 }
@@ -499,7 +499,7 @@ impl LaravelToolbar {
 
     /// "Open in Database": the query goes to the Database panel with its bindings inlined.
     pub fn open_query(&mut self, sql: String, cx: &mut Context<'_, Self>) {
-        cx.emit(LaravelToolbarEvent::OpenQuery(sql));
+        cx.emit(WebToolbarEvent::OpenQuery(sql));
     }
 
     pub fn can_open_source(&self) -> bool {
@@ -1051,7 +1051,7 @@ impl LaravelToolbar {
     }
 }
 
-impl Render for LaravelToolbar {
+impl Render for WebToolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_available();
         let corners = self.frame_corners.clone();

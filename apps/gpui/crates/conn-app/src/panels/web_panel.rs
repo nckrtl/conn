@@ -6,21 +6,21 @@
 //! offline add-on static assets) and pushes theme tokens + active thread/project context live via
 //! `window.__connPanel` without reloading the page.
 
-#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
-use conn_panel_laravel_toolbar::{LaravelToolbar, LaravelToolbarEvent};
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+use conn_panel_web_toolbar::{WebToolbar, WebToolbarEvent};
 use conn_preview_driver::{Cdp, PagePolicy};
 use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
-#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 use gpui_kit::component::v_flex;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled,
@@ -959,7 +959,7 @@ pub(crate) enum WebPanelEvent {
     /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
     FocusRequested,
     /// The docked debug toolbar on `api-addon` asked to run a SQL query in the Database panel.
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     OpenQuery(String),
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
@@ -1052,15 +1052,15 @@ pub(crate) struct WebPanelHost {
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
     /// Docked native debug toolbar for the trusted bundled API Client (`api-addon`).
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
-    laravel_toolbar: Option<Entity<LaravelToolbar>>,
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+    laravel_toolbar: Option<Entity<WebToolbar>>,
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     toolbar_visible: bool,
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     toolbar_area: Option<Rc<Cell<Option<conn_web::Rect>>>>,
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     _toolbar_subs: Vec<Subscription>,
-    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     _toolbar_task: Option<gpui_kit::Task<()>>,
 }
 
@@ -1099,10 +1099,10 @@ impl WebPanelHost {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let mut api_response_rx = None;
         let bridge = if config.needs_bridge() {
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             let bridge_config = {
                 let mut cfg = config.bridge_config();
                 if cfg.requests_store.is_some() {
@@ -1112,7 +1112,7 @@ impl WebPanelHost {
                 }
                 cfg
             };
-            #[cfg(not(all(feature = "panel-api", feature = "panel-laravel-toolbar")))]
+            #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
             let bridge_config = config.bridge_config();
             match WebBridge::start_with_config(bridge_config) {
                 Ok(bridge) => Some(bridge),
@@ -1124,7 +1124,7 @@ impl WebPanelHost {
         } else {
             None
         };
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let (laravel_toolbar, toolbar_visible, toolbar_area, _toolbar_subs, _toolbar_task) =
             if bridge.is_some()
                 && let Some(mut rx) = api_response_rx
@@ -1134,7 +1134,7 @@ impl WebPanelHost {
                 let root = context.workspace_root.clone().map(std::path::PathBuf::from);
                 let toolbar_clip = card_clip.clone();
                 let toolbar = cx.new(|cx| {
-                    let mut bar = LaravelToolbar::new(
+                    let mut bar = WebToolbar::new(
                         tokens.clone(),
                         Rc::new(RefCell::new(None)),
                         area.clone(),
@@ -1147,14 +1147,11 @@ impl WebPanelHost {
                 });
                 let initial_visible = toolbar.read(cx).is_visible();
                 let event_sub =
-                    cx.subscribe(
-                        &toolbar,
-                        |_, _, event: &LaravelToolbarEvent, cx| match event {
-                            LaravelToolbarEvent::OpenQuery(sql) => {
-                                cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
-                            }
-                        },
-                    );
+                    cx.subscribe(&toolbar, |_, _, event: &WebToolbarEvent, cx| match event {
+                        WebToolbarEvent::OpenQuery(sql) => {
+                            cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
+                        }
+                    });
                 let observe_sub = cx.observe(&toolbar, |host, toolbar, cx| {
                     let visible = toolbar.read(cx).is_visible();
                     if host.toolbar_visible != visible {
@@ -1311,15 +1308,15 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             toolbar_visible,
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             toolbar_area,
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             _toolbar_subs,
-            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             _toolbar_task,
         }
     }
@@ -1589,7 +1586,7 @@ impl WebPanelHost {
 
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens.clone();
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
             toolbar.update(cx, |bar, cx| bar.set_tokens(tokens.clone(), cx));
         }
@@ -1602,11 +1599,11 @@ impl WebPanelHost {
 
     /// Syncs the active Orbit environment id to the docked debug toolbar (when present).
     pub(crate) fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
             toolbar.update(cx, |bar, cx| bar.set_environment(environment_id, cx));
         }
-        #[cfg(not(all(feature = "panel-api", feature = "panel-laravel-toolbar")))]
+        #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
         let _ = (environment_id, cx);
     }
 
@@ -1629,7 +1626,7 @@ impl WebPanelHost {
         if let Some(bridge) = &self.bridge {
             bridge.set_requests_scope(context.requests_scope.as_ref());
         }
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
             let tab_key = api_toolbar_tab_key(&context);
             let root = context.workspace_root.clone().map(std::path::PathBuf::from);
@@ -1977,7 +1974,7 @@ impl WebPanelHost {
     }
 }
 
-#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+#[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
 fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
     let key = context
         .requests_scope
@@ -1990,7 +1987,7 @@ fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
 
 impl Render for WebPanelHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let (Some(toolbar), Some(area)) = (&self.laravel_toolbar, &self.toolbar_area) {
             let bar = toolbar.read(cx).is_visible().then(|| toolbar.clone());
             let area = area.clone();

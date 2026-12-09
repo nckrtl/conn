@@ -21,16 +21,15 @@ conn-api-client = { workspace = true, optional = true }
 conn-client.workspace = true
 conn-database = { workspace = true, optional = true }
 conn-desktop.workspace = true
-conn-laravel-toolbar = { workspace = true, optional = true }
 conn-markdown.workspace = true
 conn-mcp-client = { workspace = true, optional = true }
 conn-panel-database = { workspace = true, optional = true }
 conn-panel-device.workspace = true
 conn-panel-diff.workspace = true
 conn-panel-files.workspace = true
-conn-panel-laravel-toolbar = { workspace = true, optional = true }
 conn-panel-proto.workspace = true
 conn-panel-terminal.workspace = true
+conn-panel-web-toolbar = { workspace = true, optional = true }
 conn-preview-driver.workspace = true
 conn-process.workspace = true
 conn-settings-ui.workspace = true
@@ -39,6 +38,7 @@ conn-state.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }
 conn-ui.workspace = true
 conn-web.workspace = true
+conn-web-toolbar = { workspace = true, optional = true }
 fancy-regex = "0.16"
 gpui-kit.workspace = true
 # Optional direct dependency solely to activate `gpui-pre`'s built-in Subsecond hot-reload feature
@@ -95,12 +95,12 @@ default = [
     "panel-api",
     "panel-database",
     "panel-mcp",
-    "panel-laravel-toolbar",
+    "panel-web-toolbar",
 ]
 panel-api = ["dep:conn-api-client"]
 panel-database = ["dep:conn-database", "dep:conn-panel-database"]
 panel-mcp = ["dep:conn-mcp-client"]
-panel-laravel-toolbar = ["dep:conn-laravel-toolbar", "dep:conn-api-client", "dep:conn-panel-laravel-toolbar"]
+panel-web-toolbar = ["dep:conn-web-toolbar", "dep:conn-api-client", "dep:conn-panel-web-toolbar"]
 # Scripted UI automation and screenshot capture hook for visual verification in nick-vm
 # (modeled on .refs/threadbear/desktop/gpui/src/automation.rs). Never enabled in release builds.
 automation = ["gpui-kit/test-support", "conn-panel-files/automation"]

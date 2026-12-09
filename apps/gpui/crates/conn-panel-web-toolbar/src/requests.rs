@@ -1,11 +1,11 @@
 //! The Requests and Request panels (`apps/web/src/laravelToolbar/ui/requests.tsx`).
 
-use conn_laravel_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
-use conn_laravel_toolbar::model::{
+use conn_web_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
+use conn_web_toolbar::model::{
     self, PropBadge, PropRow, RequestKind, RequestSummary, clock_time, header_rows, prop_rows,
     route_uri, short_location, summarize,
 };
-use conn_laravel_toolbar::store::HistoryEntry;
+use conn_web_toolbar::store::HistoryEntry;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
@@ -19,7 +19,7 @@ use super::parts::{
     head_row, key_value_rows, section, sort_header, source_link, stat, stat_strip, status_badge,
     underline_tabs,
 };
-use super::{LaravelToolbar, PanelId, WIDTH_2XL, WIDTH_3XL, WIDTH_4XL};
+use super::{PanelId, WIDTH_2XL, WIDTH_3XL, WIDTH_4XL, WebToolbar};
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome;
 use conn_ui::color::to_hsla;
@@ -56,7 +56,7 @@ struct Listed {
     summary: RequestSummary,
 }
 
-impl LaravelToolbar {
+impl WebToolbar {
     fn loading(&self) -> AnyElement {
         empty_row(&self.tokens, "loading", "Loading request…")
     }

@@ -2,14 +2,14 @@
 //! Rules from the design notes (`laravelToolbarPreview/DESIGN.md`): 12px text, 18px stat values,
 //! medium weight, mono only for code, flush grid with thin dividers, no cards.
 
-use conn_laravel_toolbar::layout::{SortDirection, TableSort};
 use conn_theme::{Rgba, Tokens};
+use conn_web_toolbar::layout::{SortDirection, TableSort};
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use super::LaravelToolbar;
+use super::WebToolbar;
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::icons;
 use conn_ui::theme::{hsla, hsla_alpha};
@@ -374,7 +374,7 @@ pub(super) fn source_link(
     label: String,
     small: bool,
     target: Option<String>,
-    cx: &mut Context<'_, LaravelToolbar>,
+    cx: &mut Context<'_, WebToolbar>,
 ) -> AnyElement {
     let size = if small { 11.0 } else { TEXT_PX };
     let text = div()
@@ -484,8 +484,8 @@ pub(super) fn sort_header(
     sort: Option<&TableSort>,
     width: Width,
     align: Align,
-    on_sort: impl Fn(&mut LaravelToolbar, &mut Context<'_, LaravelToolbar>) + 'static,
-    cx: &mut Context<'_, LaravelToolbar>,
+    on_sort: impl Fn(&mut WebToolbar, &mut Context<'_, WebToolbar>) + 'static,
+    cx: &mut Context<'_, WebToolbar>,
 ) -> Div {
     let direction = sort.filter(|s| s.column == column).map(|s| s.direction);
     let next = match direction {
@@ -572,8 +572,8 @@ pub(super) fn underline_tabs<T: Copy + PartialEq + 'static>(
     group: &'static str,
     value: T,
     tabs: Vec<(T, &'static str, String)>,
-    on_pick: impl Fn(&mut LaravelToolbar, T, &mut Context<'_, LaravelToolbar>) + Clone + 'static,
-    cx: &mut Context<'_, LaravelToolbar>,
+    on_pick: impl Fn(&mut WebToolbar, T, &mut Context<'_, WebToolbar>) + Clone + 'static,
+    cx: &mut Context<'_, WebToolbar>,
 ) -> AnyElement {
     let muted = hsla(tokens.muted_foreground);
     let fg = hsla(tokens.foreground);

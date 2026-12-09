@@ -1,6 +1,6 @@
 //! The Orbit tool of the bar (`apps/web/src/laravelToolbar/ui/orbit.tsx`, `dependencies.tsx`,
 //! `useOrbit.ts`): the Instance behind the page, seen through the Orbit Gateway. The calls and
-//! their rules (allowlist, own-Instance write guard) live in `conn_laravel_toolbar::orbit`.
+//! their rules (allowlist, own-Instance write guard) live in `conn_web_toolbar::orbit`.
 //!
 //! The application log is a tail read every few seconds: Orbit's log stream is a Pusher channel
 //! the Gateway leases per call, and `conn-orbit`'s realtime follower covers the Tasks channel
@@ -9,13 +9,13 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use conn_laravel_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
-use conn_laravel_toolbar::model::format_bytes;
-use conn_laravel_toolbar::orbit::{
+use conn_theme::Tokens;
+use conn_web_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
+use conn_web_toolbar::model::format_bytes;
+use conn_web_toolbar::orbit::{
     LogLine, OrbitDependencies, OrbitPage, OrbitProcess, OrbitToolClient, ProcessAction,
     ProcessStatus, has_process_warning, parse_log_lines, split_log_levels,
 };
-use conn_theme::Tokens;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
@@ -28,7 +28,7 @@ use super::parts::{
     self, Align, MONO, SMALL_PX, TEXT_PX, Tone, Value as Cell, Width, body_row, cell, empty_row,
     head_row, key_value_rows, sort_header, stat, stat_strip, underline_tabs,
 };
-use super::{LaravelToolbar, PanelId};
+use super::{PanelId, WebToolbar};
 use conn_ui::a11y::ConnA11yExt as _;
 use conn_ui::chrome;
 use conn_ui::color::to_hsla;
@@ -107,7 +107,7 @@ pub struct OrbitTool {
     reading_process_log: bool,
     reading_app_log: bool,
     polling: bool,
-    pub(crate) deps_sort: Option<conn_laravel_toolbar::layout::TableSort>,
+    pub(crate) deps_sort: Option<conn_web_toolbar::layout::TableSort>,
 }
 
 impl std::fmt::Debug for OrbitTool {
@@ -121,7 +121,7 @@ impl std::fmt::Debug for OrbitTool {
 }
 
 impl OrbitTool {
-    pub(super) fn new(_cx: &mut Context<'_, LaravelToolbar>) -> Self {
+    pub(super) fn new(_cx: &mut Context<'_, WebToolbar>) -> Self {
         Self {
             client: OrbitToolClient::new().ok(),
             domain: None,
@@ -208,7 +208,7 @@ fn page_domain(url: &str) -> Option<String> {
     (host.contains('.') && host.parse::<std::net::IpAddr>().is_err()).then_some(host)
 }
 
-impl LaravelToolbar {
+impl WebToolbar {
     /// The Conn server this thread runs on: the Instance behind its Orbit environment is the only
     /// one the tool may change. A self-registered server has none, so it changes nothing.
     pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
@@ -267,9 +267,7 @@ impl LaravelToolbar {
                 match page {
                     Some(page) => {
                         let processes = client.processes(page.instance_id).await?;
-                        Ok::<_, conn_laravel_toolbar::orbit::OrbitToolError>(Some((
-                            page, processes,
-                        )))
+                        Ok::<_, conn_web_toolbar::orbit::OrbitToolError>(Some((page, processes)))
                     }
                     None => Ok(None),
                 }

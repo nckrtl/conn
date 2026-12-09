@@ -839,7 +839,7 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "panel-laravel-toolbar"))]
+#[cfg(all(target_os = "macos", feature = "panel-web-toolbar"))]
 #[test]
 fn loaded_browser_footer_preserves_the_shell_corner_pixel() {
     use crate::panels::{set_test_declarative_browser_enabled, shots};

@@ -54,8 +54,8 @@ use super::browser::{BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navig
 use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
 use super::color::to_hsla;
 use super::header::{dropdown_glass_shadow, superhero_icon};
-#[cfg(feature = "panel-laravel-toolbar")]
-use super::laravel_toolbar::LaravelToolbarEvent;
+#[cfg(feature = "panel-web-toolbar")]
+use super::web_toolbar::WebToolbarEvent;
 use crate::a11y::ConnA11yExt as _;
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
 
@@ -89,7 +89,7 @@ pub(crate) enum DeclarativeBrowserEvent {
     /// A page asked for a new tab; the second field is the asking page's tab.
     OpenTab(NewTabRequest, Option<BrowserTabId>),
     Annotation(AnnotationAction),
-    #[cfg(feature = "panel-laravel-toolbar")]
+    #[cfg(feature = "panel-web-toolbar")]
     OpenDatabaseQuery(String),
 }
 
@@ -708,19 +708,16 @@ impl DeclarativeBrowserPanel {
                 this.sync_surface_state_if_changed(&sid_tab, cx);
             }),
         );
-        #[cfg(feature = "panel-laravel-toolbar")]
+        #[cfg(feature = "panel-web-toolbar")]
         {
             let toolbar = browser.read(cx).laravel_toolbar();
-            subscriptions.push(
-                cx.subscribe(
-                    &toolbar,
-                    |_, _, event: &LaravelToolbarEvent, cx| match event {
-                        LaravelToolbarEvent::OpenQuery(sql) => {
-                            cx.emit(DeclarativeBrowserEvent::OpenDatabaseQuery(sql.clone()));
-                        }
-                    },
-                ),
-            );
+            subscriptions.push(cx.subscribe(&toolbar, |_, _, event: &WebToolbarEvent, cx| {
+                match event {
+                    WebToolbarEvent::OpenQuery(sql) => {
+                        cx.emit(DeclarativeBrowserEvent::OpenDatabaseQuery(sql.clone()));
+                    }
+                }
+            }));
         }
         let sid_obs = surface_id.to_owned();
         subscriptions.push(cx.observe(&browser, move |this, browser, cx| {
@@ -3012,7 +3009,7 @@ mod tests {
                     DeclarativeBrowserEvent::NavChanged => "nav",
                     DeclarativeBrowserEvent::OpenTab(..) => "open_tab",
                     DeclarativeBrowserEvent::Annotation(_) => "annotation",
-                    #[cfg(feature = "panel-laravel-toolbar")]
+                    #[cfg(feature = "panel-web-toolbar")]
                     DeclarativeBrowserEvent::OpenDatabaseQuery(_) => "open_db_query",
                 };
                 events_sub.borrow_mut().push(tag);

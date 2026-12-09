@@ -377,13 +377,16 @@ impl<E: Env> State<E> {
     /// Whether root-turn execution proves the pending steer was accepted: the earlier prompt
     /// replied as superseded, or it had already settled into deferred background work, so
     /// nothing but the steer can start new turn work. `settled_ok` lets callers exclude
-    /// updates that background work also sends after settlement.
+    /// updates that background work also sends after settlement. While agy's own wake reply
+    /// streams, its frames are not the steer's: agy may still reject the steer as busy, so only
+    /// the steer's reply or a frame after the wake's `usage_update` counts.
     fn steer_evidence(&self, settled_ok: bool) -> bool {
         self.pending_steer.as_ref().is_some_and(|steer| {
             steer.previous_superseded_ok()
                 || (settled_ok
                     && steer.previous_reply.is_none()
                     && self.mapper.prompt_settled_flag()
+                    && !self.mapper.wake_open()
                     && self.active_prompt.is_none())
         })
     }

@@ -67,6 +67,10 @@ pub(super) struct TurnBackground {
     early_injected_report_observed: bool,
     pub(super) prompt_settled: bool,
     pub(super) reply_open: bool,
+    /// agy woke on its own after the prompt settled and is still streaming that reply (until
+    /// its `usage_update`). A steer sent meanwhile can be rejected as busy, so execution in
+    /// this window is not evidence that agy accepted the steer.
+    pub(super) wake_open: bool,
     pub(super) native_reply_pending: bool,
     /// Suspends deferred finalization while an overlapping Antigravity steer request is in flight.
     pub(super) steer_in_flight: bool,
@@ -218,9 +222,15 @@ impl<E: Env> Mapper<E> {
         self.turn.as_ref().is_some_and(|t| t.bg.prompt_settled)
     }
 
+    /// Whether agy's own post-settlement wake reply is still streaming.
+    pub(crate) fn wake_open(&self) -> bool {
+        self.turn.as_ref().is_some_and(|t| t.bg.wake_open)
+    }
+
     pub(crate) fn resume_deferred_turn(&mut self) {
         if let Some(turn) = self.turn.as_mut() {
             turn.bg.prompt_settled = false;
+            turn.bg.wake_open = false;
             turn.bg.native_reply_pending = false;
             turn.bg.steer_in_flight = false;
             turn.bg.prompt_settled_status = None;

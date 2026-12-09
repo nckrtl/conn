@@ -1018,10 +1018,19 @@ impl<E: Env> Mapper<E> {
             if let Some(turn) = self.turn.as_mut() {
                 if kind == "usage_update" {
                     turn.bg.reply_open = false;
+                    turn.bg.wake_open = false;
                     turn.bg.native_reply_pending = false;
                     self.rearm_deferred_finalize(&mut out);
                 } else if crate::antigravity::is_wake(params) {
                     turn.bg.reply_open = true;
+                    // Background tool output is not agy replying; a steer's own execution is
+                    // not a wake.
+                    if turn.bg.prompt_settled
+                        && !turn.bg.steer_in_flight
+                        && kind != "tool_call_update"
+                    {
+                        turn.bg.wake_open = true;
+                    }
                 }
             } else if kind == "usage_update" {
                 self.buffer_usage_after_wake(params);
@@ -2113,6 +2122,7 @@ impl<E: Env> Mapper<E> {
                 turn.bg.finalize_generation += 1;
                 turn.bg.native_reply_pending = false;
                 turn.bg.reply_open = false;
+                turn.bg.wake_open = false;
                 turn.bg.steer_in_flight = false;
             }
             self.cancel_pending(&mut out);
@@ -2330,6 +2340,7 @@ impl<E: Env> Mapper<E> {
         if let Some(turn) = self.turn.as_mut() {
             turn.bg.finalize_generation += 1;
             turn.bg.reply_open = false;
+            turn.bg.wake_open = false;
             turn.bg.native_reply_pending = false;
             turn.bg.steer_in_flight = false;
         }

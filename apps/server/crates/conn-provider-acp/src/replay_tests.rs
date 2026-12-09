@@ -4115,6 +4115,160 @@ async fn antigravity_1_5_25_steer_during_deferred_background_work_resolves_befor
     assert!(harness.session.has_turn().await);
 }
 
+/// Settles p1 into deferred background work (a build that outlives the prompt), then has agy
+/// wake on its own and start streaming its reply.
+async fn agy_settle_then_wake(harness: &mut MockAgyHarness) -> String {
+    let sid = harness.session_id.clone();
+    harness
+        .session
+        .start_turn(harness.turn_input("run the build", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    harness
+        .emit(agy_update(
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-bg",
+                "title": "cargo build",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "cargo build", "WaitMsBeforeAsync": 10000}
+            }),
+        ))
+        .await;
+    harness
+        .emit(agy_update(
+            &sid,
+            json!({"sessionUpdate": "usage_update", "used": 100, "size": 1000}),
+        ))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(harness.session.has_turn().await);
+    assert!(harness.terminals().is_empty());
+
+    // The build finishes and agy wakes on its own.
+    harness
+        .emit(agy_update(
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-bg",
+                "status": "completed",
+                "rawOutput": {"output": "Finished"}
+            }),
+        ))
+        .await;
+    harness
+        .emit(agy_update(
+            &sid,
+            agy_text("agent_message_chunk", "The build"),
+        ))
+        .await;
+    run_woken_tasks().await;
+    harness.current_provider_turn_id()
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_1_5_25_steer_during_own_wake_reply_declines_on_busy_reply() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    let sid = harness.session_id.clone();
+    let turn_id = agy_settle_then_wake(&mut harness).await;
+
+    let s_session = harness.session.clone();
+    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+    let mut steer = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+    let p2 = harness.next_outbound().await;
+    assert_eq!(p2["params"]["prompt"][0]["text"], "steer");
+
+    // More of agy's own wake reply is not evidence that agy took the steer.
+    harness
+        .emit(agy_update(
+            &sid,
+            agy_text("agent_message_chunk", " passed."),
+        ))
+        .await;
+    run_woken_tasks().await;
+    assert!(
+        !steer.is_finished(),
+        "wake text must not accept a steer agy may still reject"
+    );
+
+    // agy rejects the steer as busy: the steer declines so the engine queues it.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "error": {"code": -32603, "message": "Agent is already processing a request."}
+        }))
+        .await;
+    (&mut steer)
+        .await
+        .unwrap()
+        .expect_err("a busy reply must decline the steer");
+    run_woken_tasks().await;
+    assert!(
+        harness.terminals().is_empty(),
+        "the busy steer must not fail the turn: {:?}",
+        harness.terminals()
+    );
+    assert!(harness.session.has_turn().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_1_5_25_steer_during_own_wake_lands_after_the_wake_closes() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    let sid = harness.session_id.clone();
+    let turn_id = agy_settle_then_wake(&mut harness).await;
+
+    let s_session = harness.session.clone();
+    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
+    let mut steer = tokio::spawn(async move { s_session.steer_turn(s_input).await });
+    let p2 = harness.next_outbound().await;
+    assert_eq!(p2["params"]["prompt"][0]["text"], "steer");
+    harness
+        .emit(agy_update(
+            &sid,
+            agy_text("agent_message_chunk", " passed."),
+        ))
+        .await;
+    run_woken_tasks().await;
+    assert!(!steer.is_finished());
+
+    // The wake closes, then agy executes the steer: it lands mid-turn before its reply.
+    harness
+        .emit(agy_update(
+            &sid,
+            json!({"sessionUpdate": "usage_update", "used": 200, "size": 1000}),
+        ))
+        .await;
+    harness
+        .emit(agy_update(
+            &sid,
+            agy_text("agent_thought_chunk", "steering"),
+        ))
+        .await;
+    assert!(
+        (&mut steer).await.unwrap().is_ok(),
+        "steer lands once the wake closed"
+    );
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    run_woken_tasks().await;
+    let terminals = harness.terminals();
+    assert!(
+        terminals.iter().all(|t| t["status"] != "failed"),
+        "{terminals:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn antigravity_silent_post_settlement_steer_expires_via_session_watchdog_even_if_caller_dropped()
  {

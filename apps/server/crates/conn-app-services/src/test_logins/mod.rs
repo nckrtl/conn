@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::{laravel_app::AppHandle, models::TestLogin};
+use conn_app_db::{AppHandle, models::TestLogin};
 
 pub mod origin;
 pub mod totp;

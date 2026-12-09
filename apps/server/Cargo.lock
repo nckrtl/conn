@@ -568,6 +568,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-app-db"
+version = "0.7.2"
+dependencies = [
+ "axum",
+ "conn-support",
+ "laravel-rust",
+ "rusqlite",
+ "rustix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "conn-app-services"
+version = "0.7.2"
+dependencies = [
+ "conn-app-db",
+ "conn-contract",
+ "conn-engine",
+ "conn-mcp",
+ "conn-source-control",
+ "conn-support",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hmac",
+ "laravel-rust",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "conn-contract"
 version = "0.7.2"
 dependencies = [
@@ -764,11 +803,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-scheduled"
+version = "0.7.2"
+dependencies = [
+ "axum",
+ "conn-app-db",
+ "conn-app-services",
+ "conn-contract",
+ "conn-engine",
+ "conn-mcp",
+ "conn-provider",
+ "conn-support",
+ "conn-vcs",
+ "getrandom 0.4.3",
+ "jiff 1.0.3",
+ "laravel-rust",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "conn-server"
 version = "0.7.2"
 dependencies = [
  "async-nats",
  "axum",
+ "conn-app-db",
+ "conn-app-services",
  "conn-contract",
  "conn-devices",
  "conn-engine",
@@ -780,6 +844,7 @@ dependencies = [
  "conn-provider-claude",
  "conn-provider-codex",
  "conn-provider-support",
+ "conn-scheduled",
  "conn-source-control",
  "conn-support",
  "conn-terminal",
@@ -792,7 +857,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "jiff 1.0.3",
  "laravel-rust",
  "orbit-nats",
  "rusqlite",
@@ -800,7 +864,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha1 0.11.0",
  "sha2 0.11.3",
  "thiserror",
  "tokio",

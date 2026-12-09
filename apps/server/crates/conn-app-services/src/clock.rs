@@ -1,6 +1,6 @@
 //! Wall clock trait shared by `conn-server` services so unit tests can control time cleanly.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::{
     Arc,
     atomic::{AtomicI64, Ordering},
@@ -23,14 +23,14 @@ impl Clock for SystemClock {
 
 /// Wall time that follows tokio's clock: with `tokio::time::pause`, `advance` moves both.
 /// [`TestClock::set`] jumps the wall time, and [`TestClock::advance_ms`] shifts it forward.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Clone, Debug)]
 pub struct TestClock {
     base: Arc<AtomicI64>,
     start: tokio::time::Instant,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl TestClock {
     pub fn new(now_ms: i64) -> Self {
         Self {
@@ -53,7 +53,7 @@ impl TestClock {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
         self.base.load(Ordering::SeqCst) + self.elapsed_ms()

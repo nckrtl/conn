@@ -55,7 +55,7 @@ impl std::fmt::Debug for AppState {
 pub fn router(state: AppState) -> Router {
     let (laravel_router, extra_routes) = match state.deps.laravel_app.as_ref() {
         Some(app) => {
-            app.attach_state(state.clone());
+            crate::laravel_app::attach_state(app, state.clone());
             (app.router(), app.extra_routes())
         }
         None => (
@@ -4074,7 +4074,7 @@ done
         std::fs::create_dir_all(&public_dir).unwrap();
         std::fs::write(public_dir.join("secret.txt"), "top-secret-contents").unwrap();
 
-        let laravel_app = crate::laravel_app::AppHandle::boot_with_options(&dir, None, None)
+        let laravel_app = crate::laravel_app::boot_with_options(&dir, None, None)
             .await
             .unwrap();
         let auth = AuthStore::open(dir.clone()).unwrap();
@@ -4127,7 +4127,7 @@ done
             std::env::temp_dir().join(format!("conn-http-routes-timeout-{}", auth::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let laravel_app = crate::laravel_app::AppHandle::boot_with_options(&dir, None, None)
+        let laravel_app = crate::laravel_app::boot_with_options(&dir, None, None)
             .await
             .unwrap();
         let routes = laravel_app.app().routes();

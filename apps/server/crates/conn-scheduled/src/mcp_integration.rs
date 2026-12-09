@@ -12,16 +12,15 @@ use conn_mcp::{
 };
 use serde_json::{Value, json};
 
+use conn_app_db::AppHandle;
+use conn_app_services::{
+    clock::{SystemClock, TestClock},
+    secrets::SecretRequests,
+};
+
 use crate::{
-    laravel_app::AppHandle,
-    services::{
-        clock::{SystemClock, TestClock},
-        scheduled::{
-            Config, EngineRunner, ScheduledTasks,
-            webhook::{Delivery, TriggerResult},
-        },
-        secrets::SecretRequests,
-    },
+    Config, EngineRunner, ScheduledTasks,
+    webhook::{Delivery, TriggerResult},
 };
 
 const ROOT: &str = "/tmp/conn-server-mcp-integration-project";

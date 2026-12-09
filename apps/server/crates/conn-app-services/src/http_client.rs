@@ -862,7 +862,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args([
             "--exact",
-            "services::http_client::tests::proxy_env_child_helper",
+            "http_client::tests::proxy_env_child_helper",
             "--nocapture",
         ])
         .env("CONN_PROXY_ENV_CHILD", "1")

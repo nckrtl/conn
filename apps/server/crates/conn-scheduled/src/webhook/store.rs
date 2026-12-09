@@ -7,7 +7,7 @@ use std::path::Path;
 
 use tokio::sync::Mutex;
 
-use crate::{laravel_app::AppHandle, models::WebhookDelivery};
+use conn_app_db::{AppHandle, models::WebhookDelivery};
 
 /// Rows kept per task in each bucket (`WEBHOOK_DELIVERY_RETENTION` and the two suppression
 /// buckets).

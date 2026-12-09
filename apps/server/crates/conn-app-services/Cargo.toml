@@ -1,0 +1,45 @@
+[package]
+name = "conn-app-services"
+description = "Application services for Conn Server: annotations, secrets, test logins, panel broker, outbound HTTP client, and wall clock."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes `clock::TestClock` and `secrets::test_util` for downstream service tests.
+test-util = ["tokio/time"]
+
+[dependencies]
+conn-app-db.workspace = true
+conn-contract.workspace = true
+conn-engine.workspace = true
+conn-mcp.workspace = true
+conn-source-control.workspace = true
+conn-support = { workspace = true, features = ["tls"] }
+futures-util.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+laravel-rust.workspace = true
+rusqlite.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+rustls.workspace = true
+serde.workspace = true
+# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+# One-time codes for saved test logins (`test_logins/totp.rs`): HMAC with SHA-1.
+# Shares `digest` 0.11 with `sha2`.
+sha1 = { version = "0.11", default-features = false }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+url.workspace = true
+
+[dev-dependencies]
+conn-app-db = { workspace = true, features = ["test-util"] }
+conn-support = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
+
+[lints]
+workspace = true

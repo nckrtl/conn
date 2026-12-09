@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+use conn_app_db::AppHandle;
+use conn_app_services::{clock::Clock, secrets::SecretRequests};
 use conn_contract::{
     ModelSelection, OrchestrationV2Actor, OrchestrationV2CreationSource,
     OrchestrationV2ThreadLaunchWorkspaceStrategy, ProviderInteractionMode, RuntimeMode,
@@ -21,15 +23,10 @@ use conn_contract::{
 };
 use conn_engine::BoxFuture;
 use conn_mcp::{ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort};
-use jiff::tz::TimeZone;
+pub use jiff::tz::TimeZone;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
-
-use crate::{
-    laravel_app::AppHandle,
-    services::{clock::Clock, secrets::SecretRequests},
-};
 
 mod engine;
 pub mod schedule;
@@ -1057,7 +1054,7 @@ impl ScheduledTasks {
     }
 
     #[cfg(test)]
-    pub(super) fn set_stop_drain_timeout(&self, timeout: Duration) {
+    pub(crate) fn set_stop_drain_timeout(&self, timeout: Duration) {
         *self
             .inner
             .stop_drain_timeout
@@ -1133,7 +1130,7 @@ impl ScheduledTasks {
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         *self.inner.stopped.borrow()
     }
 
@@ -1238,7 +1235,7 @@ impl ScheduledTasks {
     }
 
     /// Persists one task row, mapping a failure to the task error T3 uses for that write.
-    pub(super) async fn save_task(
+    pub(crate) async fn save_task(
         &self,
         task: &ScheduledTask,
         credentials: Option<&webhook::Credentials>,

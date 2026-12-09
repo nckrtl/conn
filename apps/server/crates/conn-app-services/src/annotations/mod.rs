@@ -17,9 +17,9 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
-use crate::{
-    events::AnnotationChanged, laravel_app::AppHandle, models::Annotation, services::clock::Clock,
-};
+use conn_app_db::{AppHandle, models::Annotation};
+
+use crate::{clock::Clock, events::AnnotationChanged};
 
 mod record;
 

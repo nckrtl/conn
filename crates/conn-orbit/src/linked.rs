@@ -70,16 +70,17 @@ pub struct GoneVerdict {
     pub missing_since_ms: HashMap<String, i64>,
 }
 
-/// Which known (saved or cached) servers are gone from the fleet. An empty list is never taken
-/// as the truth, since a Gateway can briefly list nothing: it forgets nothing and changes no mark.
+/// Which known (saved or cached) servers are gone from the fleet. A complete core inventory
+/// can confirm a missing server even when the last Instance has been destroyed.
 #[must_use]
 pub fn confirm_gone_environments(
     known: &[String],
     targets: &[OrbitServerTarget],
     missing_since_ms: &HashMap<String, i64>,
     now_ms: i64,
+    instance_inventory_loaded: bool,
 ) -> GoneVerdict {
-    if targets.is_empty() {
+    if targets.is_empty() && !instance_inventory_loaded {
         return GoneVerdict {
             gone: Vec::new(),
             missing_since_ms: missing_since_ms.clone(),
@@ -334,17 +335,23 @@ mod tests {
     fn a_server_the_gateway_leaves_out_is_forgotten_only_after_it_stays_out() {
         let known = vec!["form".to_owned(), "mini".to_owned()];
         let listed = [node("mini", "mini")];
-        let first = confirm_gone_environments(&known, &listed, &HashMap::new(), 1_000);
+        let first = confirm_gone_environments(&known, &listed, &HashMap::new(), 1_000, false);
         assert!(first.gone.is_empty());
         assert_eq!(first.missing_since_ms["form"], 1_000);
-        let soon =
-            confirm_gone_environments(&known, &listed, &first.missing_since_ms, 1_000 + 5_000);
+        let soon = confirm_gone_environments(
+            &known,
+            &listed,
+            &first.missing_since_ms,
+            1_000 + 5_000,
+            false,
+        );
         assert!(soon.gone.is_empty());
         let later = confirm_gone_environments(
             &known,
             &listed,
             &first.missing_since_ms,
             1_000 + LINKED_GONE_CONFIRM_MS,
+            false,
         );
         assert_eq!(later.gone, ["form"]);
         // It came back: the mark clears.
@@ -353,10 +360,12 @@ mod tests {
             &[node("mini", "mini"), instance("form", PowerState::Stopped)],
             &first.missing_since_ms,
             1_000 + LINKED_GONE_CONFIRM_MS,
+            false,
         );
         assert!(back.gone.is_empty() && back.missing_since_ms.is_empty());
         // An empty list is no proof.
-        let empty = confirm_gone_environments(&known, &[], &first.missing_since_ms, 10_000_000);
+        let empty =
+            confirm_gone_environments(&known, &[], &first.missing_since_ms, 10_000_000, false);
         assert!(empty.gone.is_empty());
         assert_eq!(empty.missing_since_ms, first.missing_since_ms);
     }

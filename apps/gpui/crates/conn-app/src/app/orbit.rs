@@ -227,7 +227,10 @@ impl ConnApp {
                                 .sessions
                                 .active_server_id
                                 .as_ref()
-                                .filter(|id| self.orbit.fleet.find_by_server_id(id).is_none())
+                                .filter(|id| {
+                                    !self.orbit.sessions.is_instance(id)
+                                        && self.orbit.fleet.find_by_server_id(id).is_none()
+                                })
                                 .cloned()
                         });
                     if let Some(server_id) = preferred {

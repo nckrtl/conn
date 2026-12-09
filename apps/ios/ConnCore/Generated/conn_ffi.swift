@@ -2218,7 +2218,7 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func launchView(identity: String, threadId: String?) async  -> FfiLaunchView
     
-    func linkedNodes(primaryId: String, saved: [String], disabled: [String]) async throws  -> FfiLinkedDiscovery
+    func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String]) async throws  -> FfiLinkedDiscovery
     
     /**
      * The current connection's offline thread cache, once open.
@@ -2454,12 +2454,12 @@ open func launchView(identity: String, threadId: String?)async  -> FfiLaunchView
         )
 }
     
-open func linkedNodes(primaryId: String, saved: [String], disabled: [String])async throws  -> FfiLinkedDiscovery  {
+open func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String])async throws  -> FfiLinkedDiscovery  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_conn_ffi_fn_method_connsession_linked_nodes(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(primaryId),FfiConverterSequenceString.lower(saved),FfiConverterSequenceString.lower(disabled)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(primaryId),FfiConverterSequenceTypeFfiSavedSession.lower(savedSessions),FfiConverterSequenceString.lower(disabled)
                 )
             },
             pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
@@ -6950,13 +6950,21 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
     public var targets: [FfiOrbitEnvironment]
     public var unresolvedEndpoints: [String]
     public var unresolvedServerIds: [String]
+    /**
+     * Saved Instance sessions absent from the complete inventory.
+     */
+    public var goneServerIds: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(targets: [FfiOrbitEnvironment], unresolvedEndpoints: [String], unresolvedServerIds: [String]) {
+    public init(targets: [FfiOrbitEnvironment], unresolvedEndpoints: [String], unresolvedServerIds: [String],
+        /**
+         * Saved Instance sessions absent from the complete inventory.
+         */goneServerIds: [String]) {
         self.targets = targets
         self.unresolvedEndpoints = unresolvedEndpoints
         self.unresolvedServerIds = unresolvedServerIds
+        self.goneServerIds = goneServerIds
     }
 
     
@@ -6977,7 +6985,8 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
             try FfiLinkedDiscovery(
                 targets: FfiConverterSequenceTypeFfiOrbitEnvironment.read(from: &buf), 
                 unresolvedEndpoints: FfiConverterSequenceString.read(from: &buf), 
-                unresolvedServerIds: FfiConverterSequenceString.read(from: &buf)
+                unresolvedServerIds: FfiConverterSequenceString.read(from: &buf),
+                goneServerIds: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -6985,6 +6994,7 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiOrbitEnvironment.write(value.targets, into: &buf)
         FfiConverterSequenceString.write(value.unresolvedEndpoints, into: &buf)
         FfiConverterSequenceString.write(value.unresolvedServerIds, into: &buf)
+        FfiConverterSequenceString.write(value.goneServerIds, into: &buf)
     }
 }
 
@@ -10174,6 +10184,10 @@ public struct FfiSavedSession: Equatable, Hashable {
      */
     public var orbitServerId: String?
     /**
+     * The Instance record known when this Orbit session was saved.
+     */
+    public var orbitInstanceId: Int64?
+    /**
      * Which server this is: the Orbit server id, or a manual server's environment id once
      * known. The offline cache belongs to it.
      */
@@ -10186,12 +10200,16 @@ public struct FfiSavedSession: Equatable, Hashable {
          * The Orbit environment, or `None` for a manually paired server.
          */orbitServerId: String?, 
         /**
+         * The Instance record known when this Orbit session was saved.
+         */orbitInstanceId: Int64?,
+        /**
          * Which server this is: the Orbit server id, or a manual server's environment id once
          * known. The offline cache belongs to it.
          */environmentId: String?) {
         self.serverUrl = serverUrl
         self.bearer = bearer
         self.orbitServerId = orbitServerId
+        self.orbitInstanceId = orbitInstanceId
         self.environmentId = environmentId
     }
 
@@ -10214,6 +10232,7 @@ public struct FfiConverterTypeFfiSavedSession: FfiConverterRustBuffer {
                 serverUrl: FfiConverterString.read(from: &buf), 
                 bearer: FfiConverterString.read(from: &buf), 
                 orbitServerId: FfiConverterOptionString.read(from: &buf), 
+                orbitInstanceId: FfiConverterOptionInt64.read(from: &buf),
                 environmentId: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -10222,6 +10241,7 @@ public struct FfiConverterTypeFfiSavedSession: FfiConverterRustBuffer {
         FfiConverterString.write(value.serverUrl, into: &buf)
         FfiConverterString.write(value.bearer, into: &buf)
         FfiConverterOptionString.write(value.orbitServerId, into: &buf)
+        FfiConverterOptionInt64.write(value.orbitInstanceId, into: &buf)
         FfiConverterOptionString.write(value.environmentId, into: &buf)
     }
 }
@@ -20555,6 +20575,31 @@ fileprivate struct FfiConverterSequenceTypeFfiReviewExcerpt: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiSavedSession: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiSavedSession]
+
+    public static func write(_ value: [FfiSavedSession], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiSavedSession.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiSavedSession] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiSavedSession]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiSavedSession.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiSetupStage: FfiConverterRustBuffer {
     typealias SwiftType = [FfiSetupStage]
 
@@ -21797,16 +21842,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_check_instance_name() != 466) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_environment() != 34306) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_environment() != 4033) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_connect_primary_agent() != 11306) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_fleet() != 23169) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_fleet() != 40105) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_get_reservation() != 19792) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_get_reservation() != 28352) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
@@ -21830,16 +21875,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_projects_including_unavailable() != 23481) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_release_reservation() != 35069) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_release_reservation() != 52891) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_reserve_project() != 61780) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_reserve_project() != 16040) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_general_thread() != 18888) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 57216) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 62391) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_realtime() != 43584) {
@@ -21905,7 +21950,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_launch_view() != 22571) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_linked_nodes() != 18623) {
+    if (uniffi_conn_ffi_checksum_method_connsession_linked_nodes() != 51373) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_offline_reader() != 43115) {

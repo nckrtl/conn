@@ -7,6 +7,7 @@ struct StoredSession: Codable, Sendable, Equatable {
     let bearerToken: String
     /// The Orbit environment this session belongs to; `nil` for a manual pairing.
     let orbitServerId: String?
+    let orbitInstanceId: Int64?
     /// Which server this is; its offline cache belongs to it.
     let environmentId: String?
 }
@@ -18,6 +19,7 @@ enum KeychainStore {
     private static let bearerTokenAccount = "bearer-token"
     private static let orbitServerIdAccount = "orbit-server-id"
     private static let environmentIdAccount = "environment-id"
+    private static let sessionLock = NSLock()
 
     static func loadSession(scope: String = "") -> StoredSession? {
         #if DEBUG && targetEnvironment(simulator)
@@ -43,6 +45,7 @@ enum KeychainStore {
             serverURL: serverURL,
             bearerToken: bearerToken,
             orbitServerId: orbitServerId,
+            orbitInstanceId: nil,
             environmentId: environmentId
         )
     }
@@ -51,16 +54,42 @@ enum KeychainStore {
         serverURL: String,
         bearerToken: String,
         orbitServerId: String?,
+        orbitInstanceId: Int64?,
         environmentId: String?,
         scope: String = ""
     ) {
-        let session = StoredSession(serverURL: serverURL, bearerToken: bearerToken, orbitServerId: orbitServerId, environmentId: environmentId)
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        let existing = loadSession(scope: scope)
+        let instanceId = orbitInstanceId
+            ?? (existing?.orbitServerId == orbitServerId ? existing?.orbitInstanceId : nil)
+        writeSession(StoredSession(
+            serverURL: serverURL, bearerToken: bearerToken, orbitServerId: orbitServerId,
+            orbitInstanceId: instanceId, environmentId: environmentId
+        ), scope: scope)
+    }
+
+    /// Backfills the Instance tag for a session saved before the inventory migration.
+    static func markOrbitInstance(_ instanceId: Int64, serverId: String, scope: String) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard let session = loadSession(scope: scope), session.orbitServerId == serverId,
+              session.orbitInstanceId != instanceId else { return }
+        writeSession(StoredSession(
+            serverURL: session.serverURL, bearerToken: session.bearerToken,
+            orbitServerId: serverId, orbitInstanceId: instanceId, environmentId: session.environmentId
+        ), scope: scope)
+    }
+
+    private static func writeSession(_ session: StoredSession, scope: String) {
         guard let encoded = try? JSONEncoder().encode(session),
               write(String(decoding: encoded, as: UTF8.self), account: sessionAccount + scope) == errSecSuccess else { return }
         clearLegacySession(scope: scope)
     }
 
     static func clearSession(scope: String = "") {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         delete(account: sessionAccount + scope)
         clearLegacySession(scope: scope)
     }

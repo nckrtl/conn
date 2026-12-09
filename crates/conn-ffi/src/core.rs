@@ -399,6 +399,7 @@ impl ConnCore {
                 server_url: normalized_url.clone(),
                 bearer: token.clone(),
                 orbit_server_id: Some(id.clone()),
+                orbit_instance_id: None,
                 environment_id: Some(id.clone()),
             }),
             _ => None,
@@ -2279,6 +2280,7 @@ impl PumpState {
                     server_url: self.identity.server_url.clone(),
                     bearer: token,
                     orbit_server_id: self.identity.orbit_server_id.clone(),
+                    orbit_instance_id: None,
                     environment_id: self.identity.orbit_server_id.clone(),
                 });
             }

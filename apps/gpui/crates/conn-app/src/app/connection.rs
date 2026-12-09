@@ -164,7 +164,8 @@ impl ConnApp {
     /// when available or retrieving the Instance’s held session from Orbit Gateway.
     pub(crate) fn connect_orbit_target(&mut self, server_id: String, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(&server_id).cloned() else {
-            if let Some(saved) = self.orbit.sessions.sessions.get(&server_id).cloned()
+            if !self.orbit.sessions.is_instance(&server_id)
+                && let Some(saved) = self.orbit.sessions.sessions.get(&server_id).cloned()
                 && let Ok(http_base_url) = url::Url::parse(&saved.url)
                 && !saved.bearer.is_empty()
             {
@@ -231,6 +232,10 @@ impl ConnApp {
                         target_title.clone(),
                         session.access_token,
                     );
+                    app.orbit
+                        .sessions
+                        .instance_server_ids
+                        .insert(server_id.clone());
                     app.orbit.persist_sessions();
                     app.connect_to_server_config(config, Some(server_id), Some(target_title), cx);
                 }

@@ -232,9 +232,19 @@ struct NodeRole {
     status: String,
 }
 
+/// Recognizes an untagged Instance session saved on Orbit's default Conn proxy port range.
+#[must_use]
+pub fn is_legacy_instance_url(raw: &str) -> bool {
+    server_url(raw)
+        .and_then(|url| url.port())
+        .is_some_and(|port| (3800..=3999).contains(&port))
+}
+
 /// Harmonized view of Orbit Nodes and Orbit Instances available to this caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrbitFleet {
+    /// Conn environment IDs from a complete core Instance inventory, including inactive records.
+    pub instance_environment_ids: Option<std::collections::HashSet<String>>,
     /// Orbit Nodes visible in the registry, including those without a Conn Server.
     pub registry_nodes: Vec<OrbitFleetNode>,
     pub nodes: Vec<OrbitServerTarget>,
@@ -282,6 +292,7 @@ impl OrbitFleet {
         });
 
         Self {
+            instance_environment_ids: None,
             registry_nodes: Vec::new(),
             nodes,
             instances,
@@ -623,6 +634,12 @@ impl OrbitFleetClient {
             })
             .collect();
         let mut fleet = OrbitFleet::from_targets(targets, local_node_name);
+        fleet.instance_environment_ids = Some(
+            instances
+                .iter()
+                .filter_map(|row| row["conn"]["environment_id"].as_str().map(str::to_owned))
+                .collect(),
+        );
         fleet.registry_nodes = nodes
             .into_iter()
             .filter_map(|row| serde_json::from_value(row).ok())

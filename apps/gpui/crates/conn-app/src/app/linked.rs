@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use conn_client::environments::{EnvironmentEvent, EnvironmentSet, EnvironmentTarget};
 use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
 use conn_desktop::orbit::linked::{
-    LINKED_PAIRING_RETRY_MS, LinkedPlanInput, confirm_gone_environments, plan_linked_environments,
+    LINKED_PAIRING_RETRY_MS, LinkedPlanInput, plan_linked_environments,
 };
 use conn_desktop::orbit::{LinkedEnvironmentSettings, LinkedStore};
 use conn_state::ShellChange;
@@ -2187,18 +2187,19 @@ impl ConnApp {
         if self.apply_unlisted_environments() {
             cx.notify();
         }
-        if !self.linking_enabled() {
-            return;
-        }
+        let linking_enabled = self.linking_enabled();
         let primary_id = self.primary_environment_id();
         let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
         let targets = self.linked_targets();
         let now = now_ms();
-        let plan = self.linked_plan(&targets, &primary_id, &saved, now);
+        let plan = if linking_enabled {
+            self.linked_plan(&targets, &primary_id, &saved, now)
+        } else {
+            Default::default()
+        };
 
-        let mut changed = false;
-        // The primary environment is listed by its own connection, so a saved copy of it goes.
-        changed |= self.linked.shells.remove(&primary_id);
+        // The primary environment is listed by its own connection.
+        let mut changed = linking_enabled && self.linked.shells.remove(&primary_id);
         for environment_id in &plan.disconnect {
             if self.linked.pairing.remove(environment_id) {
                 continue;
@@ -2215,20 +2216,18 @@ impl ConnApp {
                 changed |= self.linked.shells.remove(environment_id);
             }
         }
-        // Preserve the saved threads and credentials of servers that the core inventory does
-        // not identify, including standalone Conn Servers.
-        let known: Vec<String> = self
-            .linked
-            .shells
-            .environments()
-            .into_iter()
-            .map(|environment| environment.id)
-            .filter(|id| !saved.contains(id))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let verdict =
-            confirm_gone_environments(&known, &targets, &self.linked.missing_since_ms, now);
+        let verdict = self.orbit.sessions.reconcile_gone(
+            self.linked
+                .shells
+                .environments()
+                .into_iter()
+                .map(|environment| environment.id),
+            &self.linked.settings.instances,
+            &targets,
+            self.orbit.fleet.instance_environment_ids.as_ref(),
+            &self.linked.missing_since_ms,
+            now,
+        );
         self.linked.missing_since_ms = verdict.missing_since_ms;
         for environment_id in &verdict.gone {
             if let Some(set) = self.linked.set.as_mut() {
@@ -2413,6 +2412,10 @@ impl ConnApp {
                     label.clone(),
                     session.access_token.clone(),
                 );
+                app.orbit
+                    .sessions
+                    .instance_server_ids
+                    .insert(environment_id.clone());
                 app.orbit.persist_sessions();
                 app.connect_linked(
                     environment_id,

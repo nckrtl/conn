@@ -44,9 +44,19 @@ pub struct FfiSavedSession {
     pub bearer: String,
     /// The Orbit environment, or `None` for a manually paired server.
     pub orbit_server_id: Option<String>,
+    /// The Instance record known when this Orbit session was saved.
+    pub orbit_instance_id: Option<i64>,
     /// Which server this is: the Orbit server id, or a manual server's environment id once
     /// known. The offline cache belongs to it.
     pub environment_id: Option<String>,
+}
+
+impl FfiSavedSession {
+    pub(crate) fn is_orbit_instance(&self) -> bool {
+        self.orbit_server_id.is_some()
+            && (self.orbit_instance_id.is_some()
+                || conn_orbit::fleet::is_legacy_instance_url(&self.server_url))
+    }
 }
 
 impl fmt::Debug for FfiSavedSession {
@@ -54,6 +64,7 @@ impl fmt::Debug for FfiSavedSession {
         f.debug_struct("FfiSavedSession")
             .field("server_url", &self.server_url)
             .field("orbit_server_id", &self.orbit_server_id)
+            .field("orbit_instance_id", &self.orbit_instance_id)
             .field("environment_id", &self.environment_id)
             .finish_non_exhaustive()
     }

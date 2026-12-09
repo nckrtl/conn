@@ -1029,6 +1029,8 @@ pub struct FfiLinkedDiscovery {
     pub targets: Vec<crate::orbit::FfiOrbitEnvironment>,
     pub unresolved_endpoints: Vec<String>,
     pub unresolved_server_ids: Vec<String>,
+    /// Saved Instance sessions absent from the complete inventory.
+    pub gone_server_ids: Vec<String>,
 }
 
 /// UniFFI handle to the app's connection: one state machine plus the Orbit client it uses.
@@ -1229,10 +1231,11 @@ impl ConnSession {
         }
     }
 
-    fn listener_for(&self, id: u64) -> Arc<dyn CoreListener> {
+    fn listener_for(&self, id: u64, instance_id: Option<i64>) -> Arc<dyn CoreListener> {
         Arc::new(AttemptListener {
             session: self.this.clone(),
             id,
+            instance_id,
         })
     }
 
@@ -1243,17 +1246,26 @@ impl ConnSession {
         saved: Option<FfiSavedSession>,
         credential: Option<FfiCredential>,
     ) {
-        let listener = self.listener_for(id);
+        let instance_id = match &target {
+            FfiSessionTarget::Environment { environment_id, .. } => saved
+                .as_ref()
+                .filter(|saved| saved.orbit_server_id.as_ref() == Some(environment_id))
+                .and_then(|saved| saved.orbit_instance_id),
+            _ => None,
+        };
+        let listener = self.listener_for(id, instance_id);
         match target {
             FfiSessionTarget::PrimaryAgent => {
                 // Only a session saved for an Orbit environment can be reused here.
-                let saved = saved.and_then(|s| {
-                    s.orbit_server_id.map(|server_id| FfiOrbitSession {
-                        server_id,
-                        server_url: s.server_url,
-                        bearer: s.bearer,
-                    })
-                });
+                let saved = saved
+                    .filter(|session| !session.is_orbit_instance())
+                    .and_then(|s| {
+                        s.orbit_server_id.map(|server_id| FfiOrbitSession {
+                            server_id,
+                            server_url: s.server_url,
+                            bearer: s.bearer,
+                        })
+                    });
                 match self.orbit.connect_primary_agent(saved, listener).await {
                     FfiOrbitConnectOutcome::Connected {
                         core,
@@ -1294,7 +1306,7 @@ impl ConnSession {
                                 ..
                             }),
                             Some(saved),
-                        ) => ConnCore::start(
+                        ) if !saved.is_orbit_instance() => ConnCore::start(
                             saved.server_url,
                             FfiCredential::Bearer {
                                 token: saved.bearer,
@@ -1382,7 +1394,7 @@ impl ConnSession {
             }
         };
         let Some(target) = fleet.into_iter().find(|t| t.server_id == environment_id) else {
-            if let Some(saved) = saved {
+            if let Some(saved) = saved.filter(|saved| !saved.is_orbit_instance()) {
                 match ConnCore::start(
                     saved.server_url,
                     FfiCredential::Bearer {
@@ -1421,6 +1433,7 @@ impl ConnSession {
             });
             return;
         }
+        let listener = self.listener_for(id, target.instance_id);
         let mut cached = saved.map(|session| session.bearer);
         let mut last = None;
         for _ in 0..LINK_TRIES {
@@ -1558,7 +1571,7 @@ impl ConnSession {
     pub async fn linked_nodes(
         &self,
         primary_id: String,
-        saved: Vec<String>,
+        saved_sessions: Vec<FfiSavedSession>,
         disabled: Vec<String>,
     ) -> Result<FfiLinkedDiscovery, FfiError> {
         use conn_orbit::linked::{LinkedPlanInput, plan_linked_environments};
@@ -1583,7 +1596,10 @@ impl ConnSession {
                     });
                 }
                 let targets: Vec<_> = fleet.nodes.into_iter().chain(fleet.instances).collect();
-                let saved = saved.into_iter().collect();
+                let saved = saved_sessions
+                    .iter()
+                    .filter_map(|saved| saved.orbit_server_id.clone())
+                    .collect();
                 let disabled = disabled.into_iter().collect();
                 let plan = plan_linked_environments(&LinkedPlanInput {
                     targets: &targets,
@@ -1620,17 +1636,29 @@ impl ConnSession {
                     .map(|t| crate::orbit::map_orbit_environment(t, false))
                     .collect();
                 let mut unresolved_endpoints = Vec::new();
-                // Core fleet records do not identify standalone Conn Servers. Preserve saved
-                // scopes that the fleet cannot account for.
-                let mut unresolved_server_ids: Vec<_> = saved
-                    .iter()
-                    .filter(|id| {
-                        !disabled.contains(*id)
-                            && !targets.iter().any(|target| &target.server_id == *id)
-                    })
-                    .cloned()
-                    .collect();
+                let mut unresolved_server_ids = Vec::new();
+                let mut gone_server_ids = Vec::new();
+                for session in &saved_sessions {
+                    let Some(id) = &session.orbit_server_id else {
+                        continue;
+                    };
+                    if id == &primary_id || targets.iter().any(|target| &target.server_id == id) {
+                        continue;
+                    }
+                    if session.is_orbit_instance()
+                        && fleet
+                            .instance_environment_ids
+                            .as_ref()
+                            .is_some_and(|listed| !listed.contains(id))
+                    {
+                        gone_server_ids.push(id.clone());
+                    } else if !disabled.contains(id) {
+                        unresolved_server_ids.push(id.clone());
+                    }
+                }
                 unresolved_server_ids.sort();
+                gone_server_ids.sort();
+                gone_server_ids.dedup();
                 let mut included = HashSet::new();
                 for (url, registrations) in endpoints {
                     if !registrations.iter().any(|t| wanted.contains(&t.server_id)) {
@@ -1669,6 +1697,7 @@ impl ConnSession {
                     targets: linked,
                     unresolved_endpoints,
                     unresolved_server_ids,
+                    gone_server_ids,
                 })
             })
             .await
@@ -1778,6 +1807,7 @@ impl ConnSession {
 struct AttemptListener {
     session: Weak<ConnSession>,
     id: u64,
+    instance_id: Option<i64>,
 }
 
 impl AttemptListener {
@@ -1793,7 +1823,8 @@ impl CoreListener for AttemptListener {
         }
     }
 
-    fn on_bearer_issued(&self, session: FfiSavedSession) {
+    fn on_bearer_issued(&self, mut session: FfiSavedSession) {
+        session.orbit_instance_id = self.instance_id;
         if let Some(s) = self.session.upgrade() {
             s.step(|m| m.bearer(self.id, session));
         }
@@ -2022,6 +2053,7 @@ mod tests {
             server_url: url.to_owned(),
             bearer: "bearer".to_owned(),
             orbit_server_id: orbit.map(str::to_owned),
+            orbit_instance_id: None,
             environment_id: env.map(str::to_owned),
         }
     }
@@ -2712,7 +2744,7 @@ mod tests {
                     [
                         "desktop", "sleeping", "disabled", "expired", "cleanup", "removed",
                     ]
-                    .map(String::from)
+                    .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
                     .to_vec(),
                     vec!["disabled".into()],
                 ),
@@ -2727,6 +2759,69 @@ mod tests {
             std::collections::BTreeSet::from([("desktop", true), ("sleeping", false)])
         );
         assert!(discover("other").is_err());
+    }
+
+    #[test]
+    fn discovery_forgets_destroyed_instance_sessions_and_preserves_a_saved_node() {
+        use conn_orbit::gateway::GatewayResponse;
+        let gateway = MockGateway::new(|request| {
+            let data = match request.path.as_str() {
+                "/me" => json!({"name":"phone","profile":null}),
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([
+                    {"id": 6, "name":"current", "status":"active","power":"awake",
+                     "conn":{"environment_id":"primary","url":"http://10.44.0.5:3800"}},
+                    {"id": 8, "name":"retiring", "status":"destroying","power":"awake",
+                     "conn":{"environment_id":"retiring","url":"http://10.44.0.5:3808"}}
+                ]),
+                other => panic!("unexpected discovery path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":data}).to_string(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(gateway).unwrap();
+        let primary = ConnSession::with_orbit(orbit.clone(), None, Arc::new(Recorder::default()));
+        let mut tagged = saved(
+            "http://10.44.0.5:4900",
+            Some("gone-tagged"),
+            Some("gone-tagged"),
+        );
+        tagged.orbit_instance_id = Some(7);
+        let old = saved(
+            "http://10.44.0.5:3801",
+            Some("gone-legacy"),
+            Some("gone-legacy"),
+        );
+        let node = saved("http://10.44.0.5:3773", Some("node"), Some("node"));
+        let retiring = saved("http://10.44.0.5:3808", Some("retiring"), Some("retiring"));
+        let discovery = futures::executor::block_on(primary.linked_nodes(
+            "primary".to_owned(),
+            vec![tagged.clone(), old.clone(), node.clone(), retiring],
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(discovery.gone_server_ids, ["gone-legacy", "gone-tagged"]);
+        assert_eq!(discovery.unresolved_server_ids, ["node", "retiring"]);
+
+        // Swift forgets only the gone scopes and signs their ConnSessions out, which clears
+        // their persisted bearer through SessionListener::on_save.
+        for saved in [tagged, old, node] {
+            let listener = Arc::new(Recorder::default());
+            let session = ConnSession::with_orbit(orbit.clone(), None, listener.clone());
+            let id = saved.orbit_server_id.clone().unwrap();
+            session.step(|machine| {
+                machine.saved = Some(saved);
+                Vec::new()
+            });
+            let gone = discovery.gone_server_ids.contains(&id);
+            if gone {
+                session.sign_out();
+            }
+            assert_eq!(session.machine.lock().unwrap().saved.is_none(), gone);
+            assert_eq!(listener.saves.lock().unwrap().last(), gone.then_some(&None));
+        }
     }
 
     #[test]
@@ -2771,17 +2866,15 @@ mod tests {
             None,
             Arc::new(Recorder::default()),
         );
-        let plan = futures::executor::block_on(session.linked_nodes(
-            "primary".into(),
-            vec![
-                "stale".into(),
-                "current".into(),
-                "removed".into(),
-                "ambiguous-a".into(),
-                "ambiguous-b".into(),
-            ],
-            vec![],
-        ))
+        let plan = futures::executor::block_on(
+            session.linked_nodes(
+                "primary".into(),
+                ["stale", "current", "removed", "ambiguous-a", "ambiguous-b"]
+                    .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
+                    .to_vec(),
+                vec![],
+            ),
+        )
         .unwrap();
         assert_eq!(
             plan.targets
@@ -3284,6 +3377,7 @@ mod tests {
         assert_ne!(old, new, "the second pair is a new attempt");
 
         let listener_of = |id| AttemptListener {
+            instance_id: None,
             session: Arc::downgrade(&session),
             id,
         };

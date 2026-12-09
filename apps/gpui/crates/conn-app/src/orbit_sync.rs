@@ -246,12 +246,21 @@ impl OrbitSyncState {
     }
 
     pub(crate) fn apply_fleet(&mut self, mut fleet: OrbitFleet) {
-        for session in self
-            .sessions
-            .sessions
-            .values()
-            .filter(|session| !session.bearer.is_empty())
-        {
+        let mut new_instance = false;
+        for target in &fleet.instances {
+            if self.sessions.sessions.contains_key(&target.server_id) {
+                new_instance |= self
+                    .sessions
+                    .instance_server_ids
+                    .insert(target.server_id.clone());
+            }
+        }
+        if new_instance {
+            self.persist_sessions();
+        }
+        for session in self.sessions.sessions.values().filter(|session| {
+            !session.bearer.is_empty() && !self.sessions.is_instance(&session.server_id)
+        }) {
             fleet.include_saved_node(&session.server_id, &session.label, &session.url);
         }
         self.fleet = fleet;

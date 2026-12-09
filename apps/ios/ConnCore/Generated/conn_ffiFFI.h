@@ -1169,7 +1169,7 @@ uint64_t uniffi_conn_ffi_fn_method_connsession_launch_view(uint64_t ptr, RustBuf
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_LINKED_NODES
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_LINKED_NODES
-uint64_t uniffi_conn_ffi_fn_method_connsession_linked_nodes(uint64_t ptr, RustBuffer primary_id, RustBuffer saved, RustBuffer disabled
+uint64_t uniffi_conn_ffi_fn_method_connsession_linked_nodes(uint64_t ptr, RustBuffer primary_id, RustBuffer saved_sessions, RustBuffer disabled
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OFFLINE_READER

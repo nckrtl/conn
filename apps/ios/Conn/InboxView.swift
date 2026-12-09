@@ -143,15 +143,14 @@ struct InboxView: View {
             Button {
                 onSelectThread(agent.id, row.owner.scope)
             } label: {
-                SubagentRowView(
-                    agent: agent, badge: lost ? .disconnected : .row(agent.status),
-                    last: index == row.thread.agents.count - 1)
+                SubagentRowView(agent: agent, badge: lost ? .disconnected : .row(agent.status))
             }
             .buttonStyle(.plain)
             // The row holds its own 1pt above and below, so the branches of adjacent rows meet.
             .listRowInsets(EdgeInsets())
             .listRowSeparator(.hidden)
-            .listRowBackground(theme.background)
+            .listRowBackground(BranchBackground(pieces: Self.agentBranch(
+                last: index == row.thread.agents.count - 1, nested: agent.activeSubagents > 0)))
             .accessibilityIdentifier("inbox.subagent.\(agent.id)")
             if agent.activeSubagents > 0 {
                 Button {
@@ -159,16 +158,30 @@ struct InboxView: View {
                 } label: {
                     NestedAgentsRowView(
                         count: agent.activeSubagents,
-                        badge: lost ? .disconnected : .row(.working),
-                        trunkContinues: index < row.thread.agents.count - 1)
+                        badge: lost ? .disconnected : .row(.working))
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
-                .listRowBackground(theme.background)
+                .listRowBackground(BranchBackground(pieces: Self.nestedBranch(
+                    trunkContinues: index < row.thread.agents.count - 1)))
                 .accessibilityIdentifier("inbox.subagent.\(agent.id).agents")
             }
         }
+    }
+
+    /// A subagent's cell: its elbow from the thread's trunk, which carries on unless it is the
+    /// last; with subagents of its own, their branch starts 5pt below its 18pt glyph.
+    fileprivate static func agentBranch(last: Bool, nested: Bool) -> [BranchShape.Piece] {
+        [.elbow(x: BranchShape.threadTrunk, last: last)]
+            + (nested ? [.stub(x: BranchShape.agentTrunk, belowMid: 14)] : [])
+    }
+
+    /// A nested "N subagents" cell: its elbow from the subagent's trunk, and the thread's trunk
+    /// passing on to a later sibling.
+    fileprivate static func nestedBranch(trunkContinues: Bool) -> [BranchShape.Piece] {
+        [.elbow(x: BranchShape.agentTrunk, last: true)]
+            + (trunkContinues ? [.through(x: BranchShape.threadTrunk)] : [])
     }
 
     /// The environment is switched on but lost: it failed, or is still reconnecting after its
@@ -189,7 +202,6 @@ struct InboxView: View {
                 thread: thread,
                 projectTitle: thread.orbitProjectSlug ?? project?.title,
                 settled: settled,
-                hasAgents: !settled && !thread.agents.isEmpty,
                 badge: Self.isLost(owner) ? .disconnected : Self.badge(
                     thread, rolledUp: store.needsAttention(thread, owner: owner))
             )
@@ -199,7 +211,10 @@ struct InboxView: View {
         // subagents starts inside it and meets theirs.
         .listRowInsets(EdgeInsets())
         .listRowSeparator(.hidden)
-        .listRowBackground(theme.background)
+        // The branch to its subagents starts 5pt below its 20pt icon.
+        .listRowBackground(BranchBackground(
+            pieces: !settled && !thread.agents.isEmpty
+                ? [.stub(x: BranchShape.threadTrunk, belowMid: 15)] : []))
         .accessibilityIdentifier(settled ? "inbox.settledThread.\(thread.id)" : "inbox.thread.\(thread.id)")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button {
@@ -420,8 +435,6 @@ private struct ThreadListV2RowView: View {
     let thread: FfiThreadSummary
     let projectTitle: String?
     let settled: Bool
-    /// Subagents are listed under it: the branch starts below its icon.
-    var hasAgents = false
     let badge: RowBadge?
 
     @Environment(\.connTheme) private var theme
@@ -449,12 +462,6 @@ private struct ThreadListV2RowView: View {
         .padding(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 8))
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
-        .background(alignment: .topLeading) {
-            if hasAgents {
-                // From 5pt below the icon (its bottom is 2 + 32) to the row's bottom edge.
-                BranchPath(pieces: [.stub(x: BranchShape.threadTrunk, from: 39)])
-            }
-        }
         .contentShape(Rectangle())
     }
 }
@@ -465,8 +472,6 @@ private struct ThreadListV2RowView: View {
 private struct NestedAgentsRowView: View {
     let count: UInt32
     let badge: RowBadge
-    /// The subagent above has siblings after it: the thread's trunk runs on through this row.
-    let trunkContinues: Bool
 
     @Environment(\.connTheme) private var theme
 
@@ -489,10 +494,6 @@ private struct NestedAgentsRowView: View {
         .padding(EdgeInsets(top: 0, leading: 68, bottom: 0, trailing: 8))
         .padding(.horizontal, 8)
         .padding(.vertical, 1)
-        .background {
-            BranchPath(pieces: [.elbow(x: BranchShape.agentTrunk, last: true)]
-                + (trunkContinues ? [.through(x: BranchShape.threadTrunk)] : []))
-        }
         .contentShape(Rectangle())
     }
 }
@@ -504,8 +505,8 @@ private struct NestedAgentsRowView: View {
 /// never leaves a gap.
 private struct BranchShape: Shape {
     enum Piece {
-        /// From just below the row's icon (`from`) to the bottom edge.
-        case stub(x: CGFloat, from: CGFloat)
+        /// From `belowMid` under the row's middle (5pt below its centred icon) to the bottom edge.
+        case stub(x: CGFloat, belowMid: CGFloat)
         /// The elbow into this row; the trunk carries on to the next row unless `last`.
         case elbow(x: CGFloat, last: Bool)
         /// A trunk passing the row on its way to a later sibling.
@@ -520,8 +521,8 @@ private struct BranchShape: Shape {
         let radius: CGFloat = 8
         for piece in pieces {
             switch piece {
-            case let .stub(x, from):
-                path.move(to: CGPoint(x: x, y: from))
+            case let .stub(x, belowMid):
+                path.move(to: CGPoint(x: x, y: rect.midY + belowMid))
                 path.addLine(to: CGPoint(x: x, y: rect.maxY + 1))
             case let .elbow(x, last):
                 let mid = rect.midY
@@ -542,11 +543,20 @@ private struct BranchShape: Shape {
     }
 }
 
-private struct BranchPath: View {
+/// A list cell's background with its pieces of the subagent tree. As `listRowBackground` it
+/// covers the whole cell, whatever height or padding the list gives it, so adjacent pieces meet.
+private struct BranchBackground: View {
     let pieces: [BranchShape.Piece]
     @Environment(\.connTheme) private var theme
 
     var body: some View {
+        ZStack {
+            theme.background
+            if !pieces.isEmpty { branch }
+        }
+    }
+
+    private var branch: some View {
         BranchShape(pieces: pieces)
             .stroke(theme.mutedForeground.mix(with: theme.background, by: 0.65), lineWidth: 1)
             .allowsHitTesting(false)
@@ -558,8 +568,6 @@ private struct BranchPath: View {
 private struct SubagentRowView: View {
     let agent: FfiActiveAgent
     let badge: RowBadge
-    /// The last subagent ends the trunk at its elbow; the others carry it on to the next row.
-    let last: Bool
 
     @Environment(\.connTheme) private var theme
 
@@ -580,11 +588,6 @@ private struct SubagentRowView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 1)
         // The elbow meets the icon's middle: the row's middle.
-        .background {
-            BranchPath(pieces: [.elbow(x: BranchShape.threadTrunk, last: last)]
-                // Its own subagents' branch starts 5pt below its 18pt glyph (1 + 12 + 1 + 18).
-                + (agent.activeSubagents > 0 ? [.stub(x: BranchShape.agentTrunk, from: 37)] : []))
-        }
         .contentShape(Rectangle())
     }
 }
@@ -872,3 +875,76 @@ private struct ProjectStatusDot: View {
             .padding(2).background(ring ?? theme.background, in: Circle()).offset(x: 4, y: -4)
     }
 }
+
+#if DEBUG
+/// Debug builds only (`-inboxBranchFixture`): fixture threads and subagents in the inbox's own
+/// cell setup (plain List, buttons, zero insets, branch backgrounds), to check the subagent tree
+/// in a simulator without a server.
+struct InboxBranchFixture: View {
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        List {
+            ForEach(Self.threads, id: \.id) { thread in
+                Button {} label: {
+                    ThreadListV2RowView(thread: thread, projectTitle: "apps", settled: false, badge: thread.rowStatus.map(RowBadge.row))
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(BranchBackground(
+                    pieces: thread.agents.isEmpty ? [] : [.stub(x: BranchShape.threadTrunk, belowMid: 15)]))
+                ForEach(Array(thread.agents.enumerated()), id: \.element.id) { index, agent in
+                    Button {} label: {
+                        SubagentRowView(agent: agent, badge: .row(agent.status))
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(BranchBackground(pieces: InboxView.agentBranch(
+                        last: index == thread.agents.count - 1, nested: agent.activeSubagents > 0)))
+                    if agent.activeSubagents > 0 {
+                        Button {} label: {
+                            NestedAgentsRowView(count: agent.activeSubagents, badge: .row(.working))
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(BranchBackground(pieces: InboxView.nestedBranch(
+                            trunkContinues: index < thread.agents.count - 1)))
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .listRowSpacing(0)
+        .scrollContentBackground(.hidden)
+        .background(theme.background.ignoresSafeArea())
+    }
+
+    private static func agent(_ id: String, _ title: String, _ status: FfiRowStatus, nested: UInt32 = 0) -> FfiActiveAgent {
+        FfiActiveAgent(id: id, title: title, provider: "claudeAgent", status: status, activeSubagents: nested)
+    }
+
+    private static func thread(_ id: String, _ title: String, _ status: FfiRowStatus?, _ agents: [FfiActiveAgent]) -> FfiThreadSummary {
+        FfiThreadSummary(
+            orderGroup: 0, orderKey: id, orderTimeMs: 0, sidebarProjectKey: "apps", orbitProjectSlug: "apps",
+            id: id, projectId: "apps", title: title, branch: nil, activity: .working, updatedAt: nil,
+            settled: false, pinned: false, unread: false, failureMessage: nil, usageLimited: false,
+            provider: "claudeAgent", model: nil, effort: nil, rowStatus: status, agents: agents)
+    }
+
+    static let threads: [FfiThreadSummary] = [
+        thread("t1", "apps", .waiting, [
+            agent("a1", "Omega review orchestrator: review every family", .waiting),
+            agent("a2", "Omega orchestrator: slices 1–3 to completion", .waiting, nested: 2),
+            agent("a3", "Omega orchestrator: slice 4 to completion", .working),
+        ]),
+        thread("t2", "Map Stalled Orbit Threads and PRs", .waiting, [
+            agent("b1", "Scan open PRs for stalled checks", .working),
+            agent("b2", "List threads idle for a day", .waiting, nested: 1),
+        ]),
+        thread("t3", "Upstream Features and AI CLI Upgrades", .working, []),
+    ]
+}
+#endif

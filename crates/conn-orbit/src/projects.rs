@@ -141,42 +141,8 @@ impl OrbitProjectsClient {
     /// non-2xx HTTP statuses, or [`ProfileError::InvalidResponse`] if the payload envelope is
     /// unrecognized.
     pub async fn list_projects(&self) -> ProfileResult<Vec<OrbitProject>> {
-        let request = GatewayRequest::get("/projects").at_root();
-        let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
-            .await
-            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-
-        let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
-        if !(200..300).contains(&response.status) {
-            let err_obj = parsed
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("error"))
-                .and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway.request_failed")
-                .to_owned();
-            let message = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
-                    ToOwned::to_owned,
-                );
-            return Err(ProfileError::Gateway {
-                code,
-                message,
-                status: response.status,
-            });
-        }
-
-        let json = parsed.ok_or_else(|| ProfileError::InvalidResponse { path: path.clone() })?;
-        decode_projects(&json).ok_or(ProfileError::InvalidResponse { path })
+        let rows = list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()).await?;
+        Ok(rows.iter().filter_map(decode_project).collect())
     }
 
     /// Fetches all projects and looks up one by `slug` (preferred) or `name`.
@@ -198,42 +164,47 @@ impl OrbitProjectsClient {
         &self,
         project_slug: &str,
     ) -> ProfileResult<Vec<OrbitInstanceRoute>> {
-        let request = GatewayRequest::get("/instances").at_root();
-        let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
+        let request = GatewayRequest::get("/instances")
+            .at_root()
+            .with_query("project", project_slug);
+        let rows = list_rows(&*self.transport, request).await?;
+        decode_instance_routes(&serde_json::json!({"data": rows}), project_slug).ok_or_else(|| {
+            ProfileError::InvalidResponse {
+                path: "/instances".to_owned(),
+            }
+        })
+    }
+}
+
+/// Follows Omega's opaque cursors through an entire core registry.
+pub(crate) async fn list_rows(
+    transport: &dyn GatewayTransport,
+    mut request: GatewayRequest,
+) -> ProfileResult<Vec<Value>> {
+    let mut all = Vec::new();
+    let mut cursors = std::collections::HashSet::new();
+    let path = request.path.clone();
+    request = request.with_query("limit", "200");
+    loop {
+        let response = transport
+            .send(request.clone())
             .await
-            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-
-        let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
-        if !(200..300).contains(&response.status) {
-            let err_obj = parsed
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("error"))
-                .and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway.request_failed")
-                .to_owned();
-            let message = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
-                    ToOwned::to_owned,
-                );
-            return Err(ProfileError::Gateway {
-                code,
-                message,
-                status: response.status,
-            });
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        let envelope = super::thread_start::parse_response_envelope(&path, response)?;
+        let invalid = || ProfileError::InvalidResponse { path: path.clone() };
+        let mut envelope = envelope;
+        let data = envelope
+            .get_mut("data")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(invalid)?;
+        all.append(data);
+        match &envelope["meta"]["next_cursor"] {
+            Value::Null => return Ok(all),
+            Value::String(cursor) if cursors.insert(cursor.clone()) => {
+                request = request.with_query("cursor", cursor);
+            }
+            _ => return Err(invalid()),
         }
-
-        let json = parsed.ok_or_else(|| ProfileError::InvalidResponse { path: path.clone() })?;
-        decode_instance_routes(&json, project_slug).ok_or(ProfileError::InvalidResponse { path })
     }
 }
 
@@ -278,7 +249,13 @@ fn decode_instance_route(value: &Value, target_project_slug: &str) -> Option<Orb
     let name = optional_text(obj.get("name"))?;
     let slug = optional_text(
         obj.get("project")
-            .and_then(|project| project.get("slug"))
+            .and_then(|project| {
+                if project.is_string() {
+                    Some(project)
+                } else {
+                    project.get("slug")
+                }
+            })
             .or_else(|| obj.get("project_slug")),
     )?;
     if !slug.eq_ignore_ascii_case(target_project_slug) {
@@ -473,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn parses_projects_envelope_and_handles_missing_optional_fields() {
         let body = json!({
-            "projects": [
+            "data": [
                 {
                     "id": 46,
                     "slug": "orbit-website"

@@ -1277,18 +1277,34 @@ impl ConnSession {
                 environment_id,
                 wake,
             } => {
-                // A bearer saved for this environment is reused (and re-paired if refused).
-                let cached = saved
-                    .filter(|s| s.orbit_server_id.as_deref() == Some(environment_id.as_str()))
-                    .map(|s| s.bearer);
+                let saved =
+                    saved.filter(|s| s.orbit_server_id.as_deref() == Some(environment_id.as_str()));
                 if wake {
-                    self.run_link(id, environment_id, cached, listener).await;
+                    self.run_link(id, environment_id, saved, listener).await;
                 } else {
-                    match self
+                    let cached = saved.as_ref().map(|session| session.bearer.clone());
+                    let result = self
                         .orbit
-                        .connect_environment(environment_id.clone(), cached, listener)
-                        .await
-                    {
+                        .connect_environment(environment_id.clone(), cached, listener.clone())
+                        .await;
+                    let result = match (result, saved) {
+                        (
+                            Err(FfiError::Orbit {
+                                reason: crate::types::FfiOrbitErrorReason::NotFound,
+                                ..
+                            }),
+                            Some(saved),
+                        ) => ConnCore::start(
+                            saved.server_url,
+                            FfiCredential::Bearer {
+                                token: saved.bearer,
+                            },
+                            listener,
+                            Some(environment_id.clone()),
+                        ),
+                        (result, _) => result,
+                    };
+                    match result {
                         Ok(core) => {
                             let url = core.server_url();
                             self.attach_core(id, core, url, Some(environment_id));
@@ -1336,7 +1352,7 @@ impl ConnSession {
         &self,
         id: u64,
         environment_id: String,
-        mut cached: Option<String>,
+        saved: Option<FfiSavedSession>,
         listener: Arc<dyn CoreListener>,
     ) {
         let fail = |err: &FfiError| match orbit_connect_failure(
@@ -1366,6 +1382,22 @@ impl ConnSession {
             }
         };
         let Some(target) = fleet.into_iter().find(|t| t.server_id == environment_id) else {
+            if let Some(saved) = saved {
+                match ConnCore::start(
+                    saved.server_url,
+                    FfiCredential::Bearer {
+                        token: saved.bearer,
+                    },
+                    listener,
+                    Some(environment_id.clone()),
+                ) {
+                    Ok(core) => {
+                        self.attach_core(id, core.clone(), core.server_url(), Some(environment_id))
+                    }
+                    Err(err) => self.step(|m| m.start_failed(id, err.to_string(), None)),
+                }
+                return;
+            }
             self.step(|m| {
                 m.start_failed(
                     id,
@@ -1389,6 +1421,7 @@ impl ConnSession {
             });
             return;
         }
+        let mut cached = saved.map(|session| session.bearer);
         let mut last = None;
         for _ in 0..LINK_TRIES {
             if !self.is_current(id) {
@@ -1406,7 +1439,11 @@ impl ConnSession {
                     return;
                 }
                 Err(err) => {
+                    let retry = is_transient(&err);
                     last = Some(err);
+                    if !retry {
+                        break;
+                    }
                     // A woken Instance takes a little while to serve.
                     tokio::time::sleep(LINK_RETRY_DELAY).await;
                 }
@@ -1526,12 +1563,20 @@ impl ConnSession {
     ) -> Result<FfiLinkedDiscovery, FfiError> {
         use conn_orbit::linked::{LinkedPlanInput, plan_linked_environments};
         use std::collections::HashSet;
+        let state = self.state();
+        let is_connected_primary = state.environment_id.as_deref() == Some(&primary_id)
+            && matches!(
+                state.phase,
+                FfiSessionPhase::Live {
+                    status: FfiConnectionStatus::Connected
+                }
+            );
         self.orbit.me().await?;
         let client = self.orbit.fleet_client();
         self.orbit
             .spawn_on_rt(async move {
                 let fleet = client.list_fleet(None).await.map_err(FfiError::from)?;
-                if fleet.find_by_server_id(&primary_id).is_none() {
+                if !is_connected_primary && fleet.find_by_server_id(&primary_id).is_none() {
                     return Err(FfiError::Connection {
                         message: "The connected server is not registered in this Orbit fleet."
                             .into(),
@@ -1575,7 +1620,17 @@ impl ConnSession {
                     .map(|t| crate::orbit::map_orbit_environment(t, false))
                     .collect();
                 let mut unresolved_endpoints = Vec::new();
-                let mut unresolved_server_ids = Vec::new();
+                // Core fleet records do not identify standalone Conn Servers. Preserve saved
+                // scopes that the fleet cannot account for.
+                let mut unresolved_server_ids: Vec<_> = saved
+                    .iter()
+                    .filter(|id| {
+                        !disabled.contains(*id)
+                            && !targets.iter().any(|target| &target.server_id == *id)
+                    })
+                    .cloned()
+                    .collect();
+                unresolved_server_ids.sort();
                 let mut included = HashSet::new();
                 for (url, registrations) in endpoints {
                     if !registrations.iter().any(|t| wanted.contains(&t.server_id)) {
@@ -1850,7 +1905,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::orbit::tests::{MockGateway, spawn_mock_conn_server, spawn_rejecting_server};
+    use crate::orbit::tests::{MockGateway, spawn_mock_conn_server};
 
     const AUTH: &str = "The server rejected this device's sign-in.";
 
@@ -2629,21 +2684,15 @@ mod tests {
         let gateway = MockGateway::new(|req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
-                "/environments" => {
-                    let ids = [
-                        "primary", "desktop", "sleeping", "unsaved", "disabled", "expired",
-                        "cleanup",
-                    ];
-                    json!(ids.map(|id| {
-                        let sleeping = !matches!(id, "primary" | "desktop");
-                        json!({
-                            "environment_id": id, "label": id, "url": format!("http://{id}/"),
-                            "status": if id == "expired" { "session_expired" } else { "registered" },
-                            "instance_id": sleeping.then_some(19), "power_state": "stopped",
-                            "cleanup_pending": id == "cleanup",
-                        })
-                    }))
-                }
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([
+                    ["primary", "awake"], ["desktop", "awake"], ["sleeping", "asleep"],
+                    ["unsaved", "awake"], ["disabled", "awake"], ["expired", "failed"],
+                    ["cleanup", "destroying"]
+                ].into_iter().enumerate().map(|(index, [id, power])| json!({
+                    "id": index + 1, "name": id, "status": if matches!(power, "failed" | "destroying") { power } else { "active" },
+                    "power": power, "conn": {"environment_id":id,"url":format!("http://{id}/")},
+                })).collect::<Vec<_>>()),
                 other => panic!("Unexpected discovery request: {other}"),
             };
             Ok(GatewayResponse {
@@ -2691,16 +2740,24 @@ mod tests {
         let gateway = MockGateway::new(move |req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
-                "/environments" => {
-                    json!(["primary", "stale", "current", "ambiguous-a", "ambiguous-b"].map(|id| {
-                    let endpoint = match id {
-                        "primary" => "http://primary/",
-                        "current" => &url,
-                        "stale" => url.trim_end_matches('/'),
-                        _ => "http://127.0.0.1:0/",
-                    };
-                    json!({"environment_id":id,"label":id,"url":endpoint,"status":"registered"})
-                }))
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => {
+                    json!(
+                        ["primary", "stale", "current", "ambiguous-a", "ambiguous-b"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, id)| {
+                                let endpoint = match id {
+                                    "primary" => "http://primary/",
+                                    "current" => &url,
+                                    "stale" => url.trim_end_matches('/'),
+                                    _ => "http://127.0.0.1:0/",
+                                };
+                                json!({"id":index + 1,"name":id,"status":"active","power":"awake",
+                            "conn":{"environment_id":id,"url":endpoint}})
+                            })
+                            .collect::<Vec<_>>()
+                    )
                 }
                 other => panic!("Discovery must not mint pairings: {other}"),
             };
@@ -2716,7 +2773,13 @@ mod tests {
         );
         let plan = futures::executor::block_on(session.linked_nodes(
             "primary".into(),
-            vec!["stale".into(), "removed".into(), "ambiguous-a".into()],
+            vec![
+                "stale".into(),
+                "current".into(),
+                "removed".into(),
+                "ambiguous-a".into(),
+                "ambiguous-b".into(),
+            ],
             vec![],
         ))
         .unwrap();
@@ -2728,7 +2791,10 @@ mod tests {
             ["current"]
         );
         assert_eq!(plan.unresolved_endpoints, ["http://127.0.0.1:0"]);
-        assert_eq!(plan.unresolved_server_ids, ["ambiguous-a", "ambiguous-b"]);
+        assert_eq!(
+            plan.unresolved_server_ids,
+            ["removed", "ambiguous-a", "ambiguous-b"]
+        );
         assert!(!saw_bearer.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -3236,33 +3302,23 @@ mod tests {
 
     #[test]
     fn a_session_whose_server_refuses_ends_failed_not_connecting() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test tokio rt");
-        let gw_url = rt.block_on(spawn_rejecting_server());
-        let gateway = MockGateway::new(move |req| {
-            let body = match req.path.as_str() {
-                "/me" => json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}}),
-                "/environments" => json!({ "data": [{
-                    "environment_id": "node-agent",
-                    "label": "agent",
-                    "url": gw_url,
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "roles": ["agent"]
-                }]}),
-                _ => json!({ "data": {
-                    "pairing_url": format!("{gw_url}/pair#token=code"),
-                    "pairing": { "environment_id": "node-agent" }
-                }}),
-            };
-            Ok(GatewayResponse {
+        let gateway = MockGateway::new(move |req| match req.path.as_str() {
+            "/nodes" | "/projects" => Ok(conn_orbit::gateway::GatewayResponse {
                 status: 200,
-                body: body.to_string(),
-            })
+                body: json!({"data":[]}).to_string(),
+            }),
+            "/instances" => Ok(conn_orbit::gateway::GatewayResponse {
+                status: 200,
+                body: json!({"data":[{
+                    "id":42,"name":"refused","status":"active","power":"awake",
+                    "conn":{"environment_id":"env-refused","url":"http://127.0.0.1:9"},
+                }]})
+                .to_string(),
+            }),
+            "/environments/env-refused/session" => {
+                crate::orbit::tests::gateway_error(403, "node_access.required")
+            }
+            other => panic!("unexpected route: {other}"),
         });
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
@@ -3271,17 +3327,17 @@ mod tests {
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
-        session.connect_primary_agent();
+        session.connect_environment("env-refused".to_owned());
         assert!(
             recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })),
-            "a refused pairing ends as failed"
+            "a refused held session ends as failed"
         );
         let last = session.state();
         assert!(
             matches!(
                 last.phase,
                 FfiSessionPhase::Failed {
-                    retry: FfiSessionTarget::PrimaryAgent,
+                    retry: FfiSessionTarget::Environment { .. },
                     ..
                 }
             ),
@@ -3328,25 +3384,20 @@ mod tests {
             "/srv/workspace",
         ));
         let gateway = MockGateway::new(move |req| {
-            let body = match req.path.as_str() {
-                "/me" => json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}}),
-                "/environments" => json!({ "data": [{
-                    "environment_id": "node-new",
-                    "label": "agent",
-                    "url": gw_url,
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "roles": ["agent"]
-                }]}),
-                _ => json!({ "data": {
-                    "pairing_url": format!("{gw_url}/pair#token=code"),
-                    "pairing": { "environment_id": "node-new" }
-                }}),
+            let data = match req.path.as_str() {
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([{
+                    "id":42,"name":"new","status":"active","power":"awake",
+                    "conn":{"environment_id":"node-new","url":gw_url},
+                }]),
+                "/environments/node-new/session" => json!({
+                    "environment_id":"node-new","url":gw_url,"token_type":"Bearer","access_token":"good","expires_at":null
+                }),
+                other => panic!("unexpected route: {other}"),
             };
             Ok(GatewayResponse {
                 status: 200,
-                body: body.to_string(),
+                body: json!({"data":data}).to_string(),
             })
         });
         // The old Node at this URL left its cache behind.
@@ -3362,7 +3413,7 @@ mod tests {
             Some(dir.clone()),
             recorder.clone(),
         );
-        session.connect_primary_agent();
+        session.connect_environment("node-new".to_owned());
         assert!(
             recorder.wait_for(|s| s.offline_ready),
             "the new Node's cache opens"

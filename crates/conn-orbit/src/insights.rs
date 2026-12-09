@@ -127,7 +127,7 @@ impl InsightId {
 /// The raw number behind an insight. Shares are 0–1, durations in milliseconds.
 fn raw_value(summary: &InsightsSummary, id: InsightId) -> Option<f64> {
     match id {
-        InsightId::Completed => summary.merged,
+        InsightId::Completed => summary.completed.or(summary.merged),
         InsightId::Spent => summary.tokens,
         InsightId::Tokens => summary.tokens_per_merged_pr,
         InsightId::Wasted => summary.wasted_share,
@@ -653,6 +653,7 @@ mod tests {
             daily: Vec::new(),
             hourly: Vec::new(),
             by_model: Vec::new(),
+            projects: Vec::new(),
         }
     }
 

@@ -2481,6 +2481,7 @@ mod tests {
 
         let mut orbit = OrbitSettingsInfo {
             fleet: OrbitFleet {
+                registry_nodes: Vec::new(),
                 nodes: vec![
                     node_target("mini", &["agent"], true),
                     node_target("nick-vm", &[], false),

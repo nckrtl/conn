@@ -161,9 +161,24 @@ impl ConnApp {
     }
 
     /// Connects to an Orbit Node or running Orbit Instance, reusing a cached local bearer token
-    /// when available or minting a one-time pairing URL automatically from Orbit Gateway.
+    /// when available or retrieving the Instance’s held session from Orbit Gateway.
     pub(crate) fn connect_orbit_target(&mut self, server_id: String, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(&server_id).cloned() else {
+            if let Some(saved) = self.orbit.sessions.sessions.get(&server_id).cloned()
+                && let Ok(http_base_url) = url::Url::parse(&saved.url)
+                && !saved.bearer.is_empty()
+            {
+                self.connect_to_server_config(
+                    ServerConfig {
+                        http_base_url,
+                        credential: conn_client::Credential::Bearer(saved.bearer),
+                    },
+                    Some(server_id),
+                    Some(saved.label),
+                    cx,
+                );
+                return;
+            }
             self.orbit.notice = Some(format!("Orbit target {server_id} was not found."));
             self.refresh_settings_orbit_info(cx);
             return;
@@ -190,15 +205,14 @@ impl ConnApp {
         }
 
         self.orbit.connecting_server_id = Some(server_id.clone());
-        self.orbit.notice = Some(format!("Pairing with {}…", target.display_title()));
+        self.orbit.notice = Some(format!("Connecting to {}…", target.display_title()));
         self.refresh_settings_orbit_info(cx);
         cx.notify();
 
         let target_title = target.display_title();
-        let target_url = target.url;
         cx.spawn(async move |this, cx| {
             let task =
-                crate::live::RT.spawn(crate::orbit_sync::mint_orbit_pairing(server_id.clone()));
+                crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(server_id.clone()));
             let outcome = match task.await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
@@ -206,30 +220,18 @@ impl ConnApp {
                 )),
             };
             let _ = this.update(cx, |app, cx| match outcome {
-                Ok(ticket) => {
-                    let Some(code) = ticket.pairing_code() else {
-                        app.orbit.connecting_server_id = None;
-                        app.orbit.notice = Some(format!(
-                            "Gateway returned invalid pairing URL for {target_title}."
-                        ));
-                        app.refresh_settings_orbit_info(cx);
-                        cx.notify();
-                        return;
-                    };
-                    let base = ticket
-                        .http_base_url()
-                        .or_else(|| url::Url::parse(&target_url).ok());
-                    let Some(http_base_url) = base else {
-                        app.orbit.connecting_server_id = None;
-                        app.orbit.notice = Some(format!("Invalid server URL for {target_title}."));
-                        app.refresh_settings_orbit_info(cx);
-                        cx.notify();
-                        return;
-                    };
+                Ok(session) => {
                     let config = ServerConfig {
-                        http_base_url,
-                        credential: conn_client::Credential::PairingCode(code),
+                        http_base_url: session.url,
+                        credential: conn_client::Credential::Bearer(session.access_token.clone()),
                     };
+                    app.orbit.sessions.record_bearer(
+                        server_id.clone(),
+                        config.http_base_url.to_string(),
+                        target_title.clone(),
+                        session.access_token,
+                    );
+                    app.orbit.persist_sessions();
                     app.connect_to_server_config(config, Some(server_id), Some(target_title), cx);
                 }
                 Err(err) => {

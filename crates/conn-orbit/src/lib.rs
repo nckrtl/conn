@@ -45,9 +45,9 @@ pub use client::{
     TasksResult,
 };
 pub use fleet::{
-    BearerCheckOutcome, EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitPairingTicket,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, check_bearer_session,
-    select_primary_agent_node,
+    BearerCheckOutcome, EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitHeldSession,
+    OrbitPairingTicket, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus,
+    check_bearer_session, select_primary_agent_node,
 };
 pub use gateway::{
     DEFAULT_ORBIT_GATEWAY_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,

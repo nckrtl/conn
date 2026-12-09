@@ -14,7 +14,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A task's status. A list row with any other status is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +81,10 @@ pub struct TaskAttention {
     pub kind: AttentionKind,
     pub question: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 /// `None` is unknown, never zero.
@@ -148,6 +152,8 @@ pub enum PullRequestState {
 pub struct TaskPullRequest {
     pub number: i64,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     #[serde(default)]
     pub state: Option<PullRequestState>,
 }
@@ -169,6 +175,8 @@ pub struct TaskSummary {
     pub id: i64,
     pub title: String,
     pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<i64>,
     #[serde(default)]
     pub attention: Option<TaskAttention>,
     pub project: TaskProject,
@@ -193,6 +201,9 @@ pub struct Deliverable {
     #[serde(rename = "type")]
     pub kind: String,
     pub description: String,
+    /// Type-specific fields such as the path, command, or test paths.
+    #[serde(flatten)]
+    pub details: serde_json::Map<String, Value>,
 }
 
 /// One subtask. Its metrics never carry lines: Orbit records no per-subtask line delta.
@@ -370,6 +381,8 @@ pub struct TaskDetail {
     pub execution: TaskExecution,
     pub metrics: TaskMetrics,
     pub subtasks: Vec<Subtask>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<Deliverable>,
     /// Implementers and reviewers, oldest first, current and earlier attempts.
     pub agents: Vec<TaskAgent>,
 }
@@ -385,6 +398,8 @@ struct DetailBody {
     metrics: TaskMetrics,
     #[serde(default, deserialize_with = "null_default")]
     subtasks: Vec<Subtask>,
+    #[serde(default, deserialize_with = "null_default")]
+    deliverables: Vec<Deliverable>,
     /// An agent row off the contract is left out, not the page.
     #[serde(default, deserialize_with = "lenient_rows")]
     agents: Vec<TaskAgent>,
@@ -397,11 +412,57 @@ impl<'de> Deserialize<'de> for TaskDetail {
     }
 }
 
+/// Adapts the Omega task view to the established board and detail models.
+fn normalise_omega_task(value: &Value) -> Value {
+    let mut value = value.clone();
+    if let Some(attention) = value.get_mut("attention")
+        && let Some(reason) = attention["reason"]
+            .as_str()
+            .filter(|_| attention.get("kind").is_none())
+    {
+        let kind = match reason {
+            "agent_question" => "question",
+            "approval" => "direction",
+            _ => "failure",
+        };
+        let message = attention["message"].clone();
+        attention["kind"] = json!(kind);
+        if kind == "question" {
+            attention["question"] = message;
+        }
+    }
+    if value.get("subtask_counts").is_none()
+        && let Some(subtasks) = value["subtasks"].as_array()
+    {
+        let mut counts = SubtaskCounts::default();
+        for row in subtasks {
+            counts.total += 1;
+            match row["status"].as_str() {
+                Some("todo") => counts.todo += 1,
+                Some("running" | "reviewing") => counts.running += 1,
+                Some("completed") => counts.completed += 1,
+                Some("failed") => counts.failed += 1,
+                Some("cancelled") => counts.cancelled += 1,
+                _ => {}
+            }
+        }
+        value["subtask_counts"] = json!(counts);
+    }
+    if let Some(project) = value.get_mut("project").filter(|p| p.is_object()) {
+        for key in ["name", "slug"] {
+            if project[key].is_null() {
+                project[key] = json!("");
+            }
+        }
+    }
+    value
+}
+
 /// The task row of a detail read, with the literals this version does not name set aside: an
 /// unknown attention, pull request state or power state reads as absent. A list row with one of
 /// them is left out instead; the page it opens still shows the task.
 fn normalise_detail(value: &Value) -> Value {
-    let mut value = value.clone();
+    let mut value = normalise_omega_task(value);
     let unknown = |value: &Value, key: &str, check: fn(Value) -> bool| {
         value
             .get(key)
@@ -448,6 +509,7 @@ fn decode_detail(value: &Value) -> Result<TaskDetail, String> {
         execution: body.execution,
         metrics: body.metrics,
         subtasks: body.subtasks,
+        deliverables: body.deliverables,
         agents: body.agents,
     })
 }
@@ -548,6 +610,12 @@ where
 pub struct InsightsSummary {
     #[serde(default, deserialize_with = "lenient_number")]
     pub tasks: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_number"
+    )]
+    pub completed: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub merged: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
@@ -618,6 +686,33 @@ pub struct TaskInsights {
     pub hourly: Vec<InsightsBucket>,
     /// The wire's `breakdowns.model`.
     pub by_model: Vec<InsightsBreakdownRow>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectTaskInsights>,
+}
+
+/// Factory insights returned by Omega for one Project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectTaskInsights {
+    pub project_id: i64,
+    pub throughput: TaskThroughput,
+    pub cycle_time_seconds: TaskCycleTime,
+    pub review_rounds: u64,
+    pub failure_causes: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskThroughput {
+    pub completed: u64,
+    pub failed: u64,
+    pub merged: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TaskCycleTime {
+    pub samples: usize,
+    pub p50: Option<f64>,
+    pub p90: Option<f64>,
+    pub p95: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,6 +756,51 @@ pub struct OrbitEnvironment {
     pub instance_url: Option<String>,
 }
 
+impl From<super::fleet::OrbitServerTarget> for OrbitEnvironment {
+    fn from(target: super::fleet::OrbitServerTarget) -> Self {
+        use super::fleet::{OrbitTargetKind, OrbitTargetStatus};
+        let instance_id = target.instance_id();
+        let power_state = target.power_state();
+        let node_name = target.node_name().map(str::to_owned);
+        let mut env = Self {
+            environment_id: target.server_id,
+            label: target.label,
+            url: target.url,
+            server_version: target.server_version,
+            registered_by: target.registered_by,
+            registered_at: None,
+            status: match target.status {
+                OrbitTargetStatus::Registered => EnvironmentStatus::Registered,
+                OrbitTargetStatus::SessionExpired => EnvironmentStatus::SessionExpired,
+            },
+            instance_id,
+            power_state,
+            node_name,
+            project_id: None,
+            project_name: None,
+            project_slug: None,
+            instance_name: None,
+            instance_url: None,
+        };
+        if let OrbitTargetKind::Instance {
+            instance_name,
+            project_id,
+            project_name,
+            project_slug,
+            instance_url,
+            ..
+        } = target.kind
+        {
+            env.instance_name = Some(instance_name);
+            env.project_id = project_id;
+            env.project_name = project_name;
+            env.project_slug = project_slug;
+            env.instance_url = instance_url;
+        }
+        env
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Decoding
 // ---------------------------------------------------------------------------------------------
@@ -692,7 +832,10 @@ pub fn decode_tasks_page(json: &Value) -> Option<TasksPage> {
             Some(_) => return None,
         },
     };
-    let tasks: Vec<TaskSummary> = each_row(rows);
+    let tasks: Vec<TaskSummary> = rows
+        .iter()
+        .filter_map(|row| serde_json::from_value(normalise_omega_task(row)).ok())
+        .collect();
     Some(TasksPage {
         skipped: rows.len() - tasks.len(),
         tasks,
@@ -718,7 +861,7 @@ pub fn try_decode_task_detail(json: &Value) -> Result<TaskDetail, String> {
 
 /// A task-create result, `{ data: <task> }`: its list-row fields, whatever else it carries.
 pub fn decode_task_created(json: &Value) -> Option<TaskSummary> {
-    serde_json::from_value(json.get("data")?.clone()).ok()
+    serde_json::from_value(normalise_omega_task(json.get("data")?)).ok()
 }
 
 /// The Gateway's error envelope, loosely: only the code and message matter.
@@ -742,6 +885,33 @@ fn decode_bucket(row: &Value, key: &str) -> Option<InsightsBucket> {
 }
 
 /// `GET /api/v1/task-insights`. Every number decodes on its own.
+pub(crate) fn decode_omega_insights(json: &Value, period: InsightsPeriod) -> Option<TaskInsights> {
+    let projects: Vec<ProjectTaskInsights> =
+        serde_json::from_value(json.get("data")?.clone()).ok()?;
+    let sum =
+        |read: fn(&ProjectTaskInsights) -> u64| projects.iter().map(|row| read(row) as f64).sum();
+    Some(TaskInsights {
+        period,
+        current: InsightsSummary {
+            tasks: Some(sum(|row| {
+                row.throughput
+                    .completed
+                    .saturating_add(row.throughput.failed)
+            })),
+            completed: Some(sum(|row| row.throughput.completed)),
+            merged: Some(sum(|row| row.throughput.merged)),
+            review_rounds: Some(sum(|row| row.review_rounds)),
+            ..InsightsSummary::default()
+        },
+        previous: InsightsSummary::default(),
+        weekly: Vec::new(),
+        daily: Vec::new(),
+        hourly: Vec::new(),
+        by_model: Vec::new(),
+        projects,
+    })
+}
+
 pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
     let data = json.get("data")?.as_object()?;
     let period: InsightsPeriod = serde_json::from_value(data.get("period")?.clone()).ok()?;
@@ -774,6 +944,7 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
         daily,
         hourly,
         by_model,
+        projects: Vec::new(),
     })
 }
 

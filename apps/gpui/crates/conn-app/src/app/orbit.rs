@@ -46,9 +46,7 @@ impl ConnApp {
         .detach();
     }
 
-    /// Renews the 15-minute `profile_channel` key every 5 minutes via `sync_orbit_profile`
-    /// (matching `ConnProfileEvents::RenewalMinutes` and `profileLive.ts`) so `conn.profile.updated`
-    /// pushes keep arriving over long sessions without manual reloads.
+    /// Checks the current profile binding periodically so the follower can pick up changes.
     pub(super) fn start_orbit_profile_channel_renewal(cx: &mut Context<'_, Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -73,7 +71,7 @@ impl ConnApp {
             let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_fleet(local_node));
             if let Ok(Ok(fleet)) = task.await {
                 let _ = this.update(cx, |app, cx| {
-                    app.orbit.fleet = fleet;
+                    app.orbit.apply_fleet(fleet);
                     app.sync_linked_environments(cx);
                     app.refresh_settings_orbit_info(cx);
                     cx.notify();
@@ -194,11 +192,11 @@ impl ConnApp {
     ) {
         match outcome {
             Ok(result) => {
-                let profile_channel = result.node.profile_channel.clone();
+                let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
-                self.orbit_tasks.set_orbit_profile_channel(profile_channel);
+                self.orbit_tasks.set_orbit_profile_id(profile_id);
                 self.sync_linked_environments(cx);
                 if effects.panels_changed {
                     self.reload_panel_addons(cx);
@@ -223,7 +221,15 @@ impl ConnApp {
                         .and_then(|sid| self.orbit.fleet.find_by_server_id(sid))
                         .filter(|t| t.is_awake())
                         .or_else(|| self.orbit.fleet.nodes.first())
-                        .map(|t| t.server_id.clone());
+                        .map(|t| t.server_id.clone())
+                        .or_else(|| {
+                            self.orbit
+                                .sessions
+                                .active_server_id
+                                .as_ref()
+                                .filter(|id| self.orbit.fleet.find_by_server_id(id).is_none())
+                                .cloned()
+                        });
                     if let Some(server_id) = preferred {
                         self.connect_orbit_target(server_id, cx);
                     }
@@ -357,7 +363,7 @@ impl ConnApp {
                 match outcome {
                     Ok(_) => {
                         app.orbit.notice = Some(format!(
-                            "Wake requested for instance #{instance_id}; refreshing fleet…"
+                            "Orbit instance #{instance_id} is awake. Refreshing fleet…"
                         ));
                         app.sync_orbit_profile(false, cx);
                         // Also kick a pairing attempt if the instance is already registered.

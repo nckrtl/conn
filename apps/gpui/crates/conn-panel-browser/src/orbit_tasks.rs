@@ -73,11 +73,10 @@ impl OrbitTasksRuntime {
         self.follower.as_ref().map(TasksFollower::subscribe_events)
     }
 
-    /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
-    /// shared Orbit NATS follower so `PROFILE_NOTICES` broadcasts arrive live.
-    pub fn set_orbit_profile_channel(&self, channel: Option<String>) {
+    /// Updates the profile binding used by the shared Orbit realtime follower.
+    pub fn set_orbit_profile_id(&self, profile_id: Option<i64>) {
         if let Some(follower) = &self.follower {
-            follower.set_profile_channel(channel);
+            follower.set_profile_id(profile_id);
         }
     }
 

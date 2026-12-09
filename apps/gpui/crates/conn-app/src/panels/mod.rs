@@ -3,7 +3,7 @@
 
 pub(crate) mod addons;
 mod address;
-pub(crate) mod annotations;
+pub(crate) use conn_annotations as annotations;
 pub(crate) mod annotator_surfaces;
 mod browser;
 mod browser_context_menu;
@@ -15,11 +15,11 @@ mod declarative_browser;
 pub(crate) use self::declarative_browser::is_enabled as declarative_browser_enabled;
 #[cfg(test)]
 pub(crate) use self::declarative_browser::set_test_enabled as set_test_declarative_browser_enabled;
-pub(crate) use conn_ui::chrome;
-use conn_ui::color;
-mod device;
+use conn_panel_device as device;
 use conn_panel_diff as diff;
 use conn_state::diff_parser;
+pub(crate) use conn_ui::chrome;
+use conn_ui::color;
 pub(crate) use conn_ui::empty_state;
 #[cfg(test)]
 pub(crate) mod shots {

@@ -1,8 +1,8 @@
 //! Three-step Device onboarding wizard matching Conn's `DeviceSetup.tsx` + `WizardPopup`.
 
-use crate::a11y::ConnA11yExt as _;
 use conn_contract::{DeviceHostStatus, DevicePlatform};
 use conn_theme::Tokens;
+use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -10,9 +10,6 @@ use gpui_kit::{
     SharedString, Styled, div, px,
 };
 
-use super::super::chrome::{self, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
-use super::super::color::to_hsla;
-use super::super::header::{CONTROL_RADIUS_PX, superhero_icon};
 use super::DevicePanel;
 use super::logic::{
     HostKind, PlatformSetupStatus, all_hosts, device_hub_readiness, host_diagnostics,
@@ -22,6 +19,11 @@ use super::ui::{
     PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, SwitchSize, compact_outline_button, conn_switch,
     device_host_updates, outline_sm_button, primary_sm_button,
 };
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 /// Active step in the 3-step `DeviceSetup` wizard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

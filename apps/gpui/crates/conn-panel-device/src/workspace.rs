@@ -1,7 +1,7 @@
 //! Active Device workspace: screen area (`DeviceStreamView`), right floating controls rail
 //! (`DeviceControlsRail`), and collapsible `DeviceToolsPanel` drawer.
 
-use crate::a11y::ConnA11yExt as _;
+use conn_ui::a11y::ConnA11yExt as _;
 use std::rc::Rc;
 
 use conn_client::device_hub::HardwareButton;
@@ -28,15 +28,6 @@ use gpui_kit::{
     ParentElement, SharedString, Styled, Subscription, Window, canvas, div, img, px,
 };
 
-use super::super::annotations::{
-    AnnotationAction, PinComposerCallbacks, QueuePopoverAnchor, QueuePopoverCallbacks,
-    render_pin_composer, render_pins_overlay, render_queue_popover, toggle_annotation_dictation,
-};
-use super::super::chrome::{
-    self, ConnTooltipExt as _, MenuEntry, MenuRow, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
-};
-use super::super::color::to_hsla;
-use super::super::header::{CONTROL_RADIUS_PX, superhero_icon};
 use super::DevicePanel;
 use super::logic::{
     ANDROID_PERMISSIONS, COLOR_FILTERS, CONTROLS_RAIL_WIDTH_PX, HostKind, HostView,
@@ -50,7 +41,16 @@ use super::ui::{
     device_loading_view, ghost_xs_button, outline_sm_button, outline_xs_button, rail_icon_button,
     select_trigger_xs, simple_select_menu,
 };
-use crate::theme::MONO_FONT;
+use conn_annotations::{
+    AnnotationAction, PinComposerCallbacks, QueuePopoverAnchor, QueuePopoverCallbacks,
+    render_pin_composer, render_pins_overlay, render_queue_popover, toggle_annotation_dictation,
+};
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, MenuEntry, MenuRow, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
+use conn_ui::theme::MONO_FONT;
 
 /// Which popup menu is open inside the active Device workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

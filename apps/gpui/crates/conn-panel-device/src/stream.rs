@@ -1,5 +1,5 @@
 //! Live device video stream (H.264 VideoToolbox preferred with MJPEG fallback), binary/JSON
-//! input WebSocket, foreground/event-log SSE, and screenshot capture running on `crate::live::RT`.
+//! input WebSocket, foreground/event-log SSE, and screenshot capture running on `conn_ui::RT`.
 //!
 //! Video frames are read and decoded off the GPUI main thread, converted to premultiplied 32-bit
 //! BGRA for `gpui_kit::RenderImage`, and handed to `DevicePanel` via a single-slot bounded buffer
@@ -228,7 +228,7 @@ pub(super) struct EventLogBatch {
 }
 
 /// Starts a live device stream (VideoToolbox H.264 preferred with MJPEG fallback), input
-/// WebSocket, and foreground SSE session on `crate::live::RT`.
+/// WebSocket, and foreground SSE session on `conn_ui::RT`.
 pub(super) fn start_stream_session(
     conn: Connection,
     key: StreamTargetKey,
@@ -243,7 +243,7 @@ pub(super) fn start_stream_session(
     let (input_tx, input_rx) = mpsc::channel::<DeviceInputCommand>(INPUT_COMMAND_CAPACITY);
 
     let mut abort_handles = Vec::new();
-    let rt = crate::live::RT.handle();
+    let rt = conn_ui::RT.handle();
 
     let is_simlock = key.host_kind == Some(HostKind::Simlock);
     let runs_host_commands = key.host_kind.is_some_and(HostKind::runs_host_commands);
@@ -399,7 +399,7 @@ pub(super) fn start_stream_session(
     (handle, receivers)
 }
 
-/// Starts the on-demand iOS device event log SSE stream on `crate::live::RT`.
+/// Starts the on-demand iOS device event log SSE stream on `conn_ui::RT`.
 pub(super) fn start_event_log_stream(
     conn: Connection,
     key: EventLogKey,
@@ -412,7 +412,7 @@ pub(super) fn start_event_log_stream(
         let cancel = Arc::clone(&cancel);
         let cancel_notify = Arc::clone(&cancel_notify);
         let key = key.clone();
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             run_event_log_sse_loop(conn, key, cancel, cancel_notify, tx).await;
         })
     };
@@ -426,7 +426,7 @@ pub(super) fn start_event_log_stream(
     (handle, rx)
 }
 
-/// Captures a PNG screenshot from the device hub on `crate::live::RT` (renewing the ticket once
+/// Captures a PNG screenshot from the device hub on `conn_ui::RT` (renewing the ticket once
 /// on 401) and writes it to `~/Downloads/<device>-<timestamp>.png`.
 pub(super) async fn capture_and_save_screenshot(
     conn: Connection,
@@ -436,7 +436,7 @@ pub(super) async fn capture_and_save_screenshot(
     device_id: String,
     device_name: String,
 ) -> Result<PathBuf, String> {
-    crate::live::RT
+    conn_ui::RT
         .spawn(async move {
             let bytes =
                 fetch_screenshot_with_retry(&conn, &hub_base_path, &host_id, platform, &device_id)

@@ -1350,7 +1350,7 @@ mod tests {
 
     #[test]
     fn every_device_superhero_icon_exists_in_embedded_assets() {
-        let assets = crate::superhero::AppAssets;
+        let assets = conn_assets::superhero::AppAssets;
         for path in USED_SUPERHERO_ICONS {
             let loaded = assets.load(path).expect("asset lookup should succeed");
             assert!(

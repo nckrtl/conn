@@ -5,13 +5,13 @@
 //! wired directly to `device.configure`, `device.list`, `device.testHost`, `device.easAccount`,
 //! `device.simlockIdentity`, `server.getConfig`, and `server.updateSettings`.
 
-use crate::a11y::ConnA11yExt as _;
 use conn_contract::{
     DeviceEasAccount, DeviceHostStatus, DeviceHostSummary, DeviceListInputUpdateTool,
     DevicePlatformAvailability, DeviceSimlockIdentity, EasDeviceHostConfig,
     ServerSettingsEasDeviceHostsItem, ServerSettingsSimlockDeviceHostsItem, SettingsSecretValue,
     SimlockDeviceHostConfig, SshDeviceHostConfig, lit,
 };
+use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -20,11 +20,6 @@ use gpui_kit::{
     SharedString, Styled, Subscription, Window, div, px,
 };
 
-use super::super::chrome::{
-    self, MenuEntry, MenuRow, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
-};
-use super::super::color::to_hsla;
-use super::super::header::superhero_icon;
 use super::DevicePanel;
 use super::logic::{
     HostKind, all_hosts, build_eas_host_config, build_simlock_host_config, build_ssh_host_config,
@@ -36,6 +31,11 @@ use super::ui::{
     outline_sm_button, outline_xs_button, primary_sm_button, select_trigger_xs, simple_select_menu,
     tool_versions_detail,
 };
+use conn_ui::chrome::{
+    self, MenuEntry, MenuRow, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 /// Active screen inside the Hosts & Configuration drawer/view.
 #[derive(Debug)]

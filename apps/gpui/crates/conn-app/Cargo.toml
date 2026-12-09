@@ -13,6 +13,7 @@ name = "conn-app"
 path = "src/main.rs"
 
 [dependencies]
+conn-annotations.workspace = true
 conn-assets.workspace = true
 conn-cache.workspace = true
 conn-image-cache.workspace = true
@@ -24,6 +25,7 @@ conn-laravel-toolbar = { workspace = true, optional = true }
 conn-markdown.workspace = true
 conn-mcp-client = { workspace = true, optional = true }
 conn-panel-database = { workspace = true, optional = true }
+conn-panel-device.workspace = true
 conn-panel-diff.workspace = true
 conn-panel-files.workspace = true
 conn-panel-laravel-toolbar = { workspace = true, optional = true }

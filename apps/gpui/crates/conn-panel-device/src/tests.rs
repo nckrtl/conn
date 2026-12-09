@@ -10,7 +10,7 @@ use gpui_kit::{
 use serde_json::json;
 
 use super::DevicePanel;
-use crate::theme::apply_kit_theme;
+use conn_ui::theme::apply_kit_theme;
 
 const HUB_DETAIL: &str = "Device support failed during waiting for the device hub to answer.";
 

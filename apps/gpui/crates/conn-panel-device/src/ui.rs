@@ -1,7 +1,7 @@
 //! Shared Conn-exact UI primitives for the Device surface.
 //!
 //! All colors come strictly from [`conn_theme::Tokens`] and every icon uses
-//! `superhero/*.svg` through [`super::super::header::superhero_icon`].
+//! `superhero/*.svg` through [`conn_ui::icons::superhero_icon`].
 
 use conn_contract::{DeviceHostStatus, DevicePlatformAvailability, DeviceToolVersions};
 use conn_theme::{Appearance, Tokens};
@@ -14,17 +14,17 @@ use gpui_kit::{
     Window, div, point, px,
 };
 
-use super::super::chrome::{
-    self, ConnTooltipExt as _, FloatingSurfaceExt as _, MenuEntry, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
-    XS_LINE_HEIGHT_PX, XS_TEXT_PX,
-};
-use super::super::color::to_hsla;
-use super::super::header::{CONTROL_RADIUS_PX, superhero_icon};
 use super::logic::{
     HostDiagnostic, HostView, active_tool_version, discovery_warning_text, platform_name,
 };
-use crate::a11y::ConnA11yExt as _;
-use crate::theme::MONO_FONT;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, FloatingSurfaceExt as _, MenuEntry,
+    UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
+use conn_ui::theme::MONO_FONT;
 use gpui_kit::TestSupportExt as _;
 
 /// The AX id of a Device control from its element id: `panel.device.<slug>`.
@@ -139,7 +139,7 @@ pub(super) fn primary_sm_button(
     let label: SharedString = label.into();
     let ax_id = ax_id_for(&id);
     let (bg, fg) = if disabled {
-        crate::theme::disabled_primary(tokens)
+        conn_ui::theme::disabled_primary(tokens)
     } else {
         (to_hsla(tokens.primary), to_hsla(tokens.primary_foreground))
     };

@@ -38,6 +38,10 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) const MAX_HOSTS: usize = 256;
 /// How long a registration refused for lack of room keeps the relay reported as full.
 const FULL_REPORT: Duration = Duration::from_secs(60);
+/// How long a host must go without a request before a new registration may evict it. A host that
+/// was just evicted registers again as recently used, so it cannot evict another at once: hosts
+/// over the bound wait (and the relay reports full) instead of evicting each other every second.
+const EVICT_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Requests waiting for a desktop answer, across all desktops.
 const MAX_PENDING: usize = 256;
 /// Agents whose current tab is a desktop tab; the oldest goes first.
@@ -146,6 +150,8 @@ struct Host {
     subscribed: bool,
     /// The relay's clock when the host registered or last took a request.
     last_used: u64,
+    /// When the host registered or last took a request.
+    used_at: tokio::time::Instant,
 }
 
 #[derive(Debug)]
@@ -182,11 +188,11 @@ impl State {
     }
 
     /// The host to evict for a new registration: the least recently used Browser tab host with no
-    /// request in flight. A web panel's tab is never evicted: the panel shows it to the user.
+    /// request in flight, idle for at least [`EVICT_IDLE`]. A web panel's tab is never evicted: the panel shows it to the user.
     fn evictable(&self) -> Option<String> {
         self.hosts
             .iter()
-            .filter(|h| !h.panel)
+            .filter(|h| !h.panel && h.used_at.elapsed() >= EVICT_IDLE)
             .filter(|h| {
                 !self
                     .pending
@@ -332,6 +338,7 @@ impl Relay {
             receiver: Some(receiver),
             subscribed: false,
             last_used,
+            used_at: tokio::time::Instant::now(),
         });
         drop(state);
         // Registration and its stream are separate calls: a client that goes away between
@@ -560,6 +567,7 @@ impl Relay {
                 .find(|h| h.connection_id == connection_id)
             {
                 used.last_used = now;
+                used.used_at = tokio::time::Instant::now();
             }
             // A call that names a panel leaves the agent's current tab where it was.
             let update_current_tab = call.update_current_tab && !panel;

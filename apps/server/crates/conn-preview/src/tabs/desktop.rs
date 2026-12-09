@@ -47,6 +47,15 @@ pub(super) fn close(inner: &Inner, state: &mut State, thread: &str, tab: Option<
     }
 }
 
+/// Whether `id` (`tab_<base36 sequence>_<epoch>`) is one this server's allocator already gave out.
+fn allocated(id: &str, epoch: &str, sequence: u64) -> bool {
+    id.strip_prefix("tab_")
+        .and_then(|rest| rest.strip_suffix(epoch))
+        .and_then(|rest| rest.strip_suffix('_'))
+        .and_then(|n| u64::from_str_radix(n, 36).ok())
+        .is_some_and(|n| (1..=sequence).contains(&n))
+}
+
 /// Makes room for one more record. Over the bound, the oldest record no desktop hosts goes: its
 /// desktop restores it when it registers the tab again. No `closed` event is sent, because the
 /// desktop still shows the tab. False when every record is hosted.
@@ -141,8 +150,13 @@ impl Preview {
             return existing.thread == thread;
         }
         // Ids with this server's epoch come only from its own allocator; an unknown one could
-        // collide with a tab it opens later.
-        if id.is_empty() || id.ends_with(self.0.epoch.as_str()) || !make_room(&self.0, &mut state) {
+        // collide with a tab it opens later. One it already allocated (a record `make_room`
+        // dropped) cannot, so its desktop may restore it.
+        let own = id.ends_with(self.0.epoch.as_str());
+        if id.is_empty() || (own && !allocated(id, &self.0.epoch, state.sequence)) {
+            return false;
+        }
+        if !make_room(&self.0, &mut state) {
             return false;
         }
         // Host identity belongs to the live relay, never the page's saved state.
@@ -351,7 +365,11 @@ mod tests {
             .desktop_register("s", "env", &binding("t-0", "tab-0"), SecretAccess::Allowed)
             .unwrap();
         let _feed = preview.desktop_requests("s", &hosted).unwrap();
-        for i in 1..MAX_DESKTOP_TABS {
+        // A tab this server opened, then left unhosted: the oldest unhosted record.
+        let own = preview
+            .open_desktop("t-own", &json!({"url": "http://localhost:3000"}))
+            .unwrap();
+        for i in 2..MAX_DESKTOP_TABS {
             assert!(
                 preview
                     .restore_desktop(&binding(&format!("t-{i}"), &format!("tab-{i}"))["snapshot"])
@@ -373,10 +391,22 @@ mod tests {
             find(&state, "t-0", "tab-0").is_some(),
             "the hosted record stays"
         );
+        let own_id = own["tabId"].as_str().unwrap();
         assert!(
-            find(&state, "t-1", "tab-1").is_none(),
+            find(&state, "t-own", own_id).is_none(),
             "the oldest unhosted record went"
         );
         assert!(find(&state, "new", "new-tab").is_some());
+        drop(state);
+        // Its desktop can still restore it: this server gave out that id.
+        assert!(preview.restore_desktop(&own));
+        let state = lock(&preview.0.state);
+        assert!(find(&state, "t-own", own_id).is_some());
+        assert!(find(&state, "t-2", "tab-2").is_none());
+        drop(state);
+        // An id with this epoch that the allocator never gave out is still refused.
+        let mut unknown = own.clone();
+        unknown["tabId"] = json!(format!("tab_zzzz_{}", preview.0.epoch));
+        assert!(!preview.restore_desktop(&unknown));
     }
 }

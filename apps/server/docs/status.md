@@ -805,9 +805,11 @@ itself, so nothing new is advertised.
 - **Full relay (2026-12-09):** a desktop keeps the tabs of all its threads registered, and 74
   parked tabs once filled the 64-host bound, so a new thread's tab never registered. Now a
   registration over the bound evicts the least recently used Browser tab host that serves no
-  request; its stream ends and its desktop registers it again when needed. Web panel tabs are
-  never evicted. A record over its bound replaces the oldest record no desktop hosts, without a
-  `closed` event. When nothing can be evicted, the registration is refused and, for a minute,
+  request and has been idle for 10 minutes; its stream ends and its desktop registers it again
+  when needed. The idle time keeps hosts over the bound from evicting each other every second.
+  Web panel tabs are never evicted. A record over its bound replaces the oldest record no
+  desktop hosts, without a `closed` event; a desktop may restore a dropped record even when
+  this server allocated its id. When nothing can be evicted, the registration is refused and, for a minute,
   `panel_open` and `preview_*` say that the relay is full instead of blaming an older Conn
   (tests in `relay/tests.rs`, `tabs/desktop.rs` and `conn-mcp`).
 

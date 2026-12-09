@@ -730,7 +730,7 @@ fn register_tab(
 
 /// A desktop's parked tabs must not lock new threads out: with the relay full, a new thread's
 /// tab still registers, and the least recently used idle Browser tab host makes room.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_relay_evicts_the_least_recently_used_idle_tab_for_a_new_thread() {
     let relay = Relay::default();
     let mut feeds = Vec::new();
@@ -738,6 +738,13 @@ async fn a_full_relay_evicts_the_least_recently_used_idle_tab_for_a_new_thread()
         let id = register_tab(&relay, &format!("parked-{i}"), &format!("tab-{i}"), false).unwrap();
         feeds.push(relay.requests("s1", &id).unwrap());
     }
+    // Hosts that registered moments ago are not idle yet: nothing is evicted.
+    assert_eq!(
+        register_tab(&relay, "early", "early-tab", false),
+        Err("binding")
+    );
+    assert!(relay.full());
+    tokio::time::advance(EVICT_IDLE).await;
     // An agent uses the oldest tab, so the next oldest is the least recently used one.
     let used = relay.invoke(RelayCall {
         thread: "parked-0",
@@ -759,9 +766,21 @@ async fn a_full_relay_evicts_the_least_recently_used_idle_tab_for_a_new_thread()
         "the LRU tab was evicted"
     );
     assert_eq!(relay.tabs("env", "parked-0").len(), 1, "the used tab stays");
-    assert!(!relay.full());
     // The evicted host's stream ends, so its desktop registers again when it needs to.
     while feeds[1].receiver.recv().await.is_some() {}
+    // Its new registration cannot evict another host at once: the hosts it would evict are idle,
+    // but the one just registered is not, so churn stays bounded by the idle time per host.
+    let again = register_tab(&relay, "parked-1", "tab-1", false).unwrap();
+    let _again = relay.requests("s1", &again).unwrap();
+    assert!(
+        relay.tabs("env", "parked-2").is_empty(),
+        "the next LRU tab went"
+    );
+    assert_eq!(
+        relay.tabs("env", "new-thread").len(),
+        1,
+        "the fresh tab stays"
+    );
 }
 
 /// Web panels are never evicted, nor is a host serving a request. With nothing to evict, the

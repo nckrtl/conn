@@ -23,6 +23,7 @@ conn-database = { workspace = true, optional = true }
 conn-desktop.workspace = true
 conn-markdown.workspace = true
 conn-mcp-client = { workspace = true, optional = true }
+conn-panel-browser.workspace = true
 conn-panel-database = { workspace = true, optional = true }
 conn-panel-device.workspace = true
 conn-panel-diff.workspace = true
@@ -31,14 +32,12 @@ conn-panel-proto.workspace = true
 conn-panel-terminal.workspace = true
 conn-panel-web-toolbar = { workspace = true, optional = true }
 conn-preview-driver.workspace = true
-conn-process.workspace = true
 conn-settings-ui.workspace = true
 conn-contract.workspace = true
 conn-state.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }
 conn-ui.workspace = true
 conn-web.workspace = true
-conn-web-toolbar = { workspace = true, optional = true }
 fancy-regex = "0.16"
 gpui-kit.workspace = true
 # Optional direct dependency solely to activate `gpui-pre`'s built-in Subsecond hot-reload feature
@@ -55,12 +54,9 @@ serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-sha2.workspace = true
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Screen height lookup for popover placement (`screen_anchor.rs`). Already in the build via GPUI.
-core-graphics = "0.24"
 # Tag each window's CAMetalLayer as sRGB (`colour_space.rs`), matching
 # `.refs/threadbear/desktop/gpui/Cargo.toml`. Already in the build via GPUI.
 objc2 = "0.6"
@@ -79,6 +75,7 @@ libc = "0.2"
 [dev-dependencies]
 conn-markdown = { workspace = true, features = ["test-support"] }
 conn-mcp-client = { workspace = true, features = ["test-support"] }
+conn-panel-browser = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
@@ -97,13 +94,21 @@ default = [
     "panel-mcp",
     "panel-web-toolbar",
 ]
-panel-api = ["dep:conn-api-client"]
+panel-api = ["dep:conn-api-client", "conn-panel-browser/panel-api"]
 panel-database = ["dep:conn-database", "dep:conn-panel-database"]
-panel-mcp = ["dep:conn-mcp-client"]
-panel-web-toolbar = ["dep:conn-web-toolbar", "dep:conn-api-client", "dep:conn-panel-web-toolbar"]
+panel-mcp = ["dep:conn-mcp-client", "conn-panel-browser/panel-mcp"]
+panel-web-toolbar = [
+    "dep:conn-api-client",
+    "dep:conn-panel-web-toolbar",
+    "conn-panel-browser/panel-web-toolbar",
+]
 # Scripted UI automation and screenshot capture hook for visual verification in nick-vm
 # (modeled on .refs/threadbear/desktop/gpui/src/automation.rs). Never enabled in release builds.
-automation = ["gpui-kit/test-support", "conn-panel-files/automation"]
+automation = [
+    "gpui-kit/test-support",
+    "conn-panel-files/automation",
+    "conn-panel-browser/automation",
+]
 # In-process Rust hot-patching via GPUI's built-in Subsecond integration (`dx serve --hot-patch`).
 hot-reload = ["dep:gpui-pre"]
 # A counting global allocator for the retained-memory bench (`ui_tests/memory_bench.rs`).

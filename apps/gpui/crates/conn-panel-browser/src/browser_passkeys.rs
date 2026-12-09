@@ -225,7 +225,7 @@ impl PasskeyGate {
 /// Tests never reach Vault. The `publicKey` of the options says what this stand-in does: `hang`
 /// never answers, `error` answers with that error name, and anything else yields a credential
 /// that names the mode and the URL Vault was given.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn stub_vault(request: &Admitted) -> Result<String, PasskeyError> {
     let options: serde_json::Value = serde_json::from_str(&request.options).unwrap_or_default();
     let key = &options["publicKey"];

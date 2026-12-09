@@ -44,11 +44,11 @@ const HIT_TEST_TIMEOUT: Duration = Duration::from_millis(120);
 /// Rectangle in logical points (`CoreGraphics` top-left screen points for manifests, or
 /// surface-local CSS points when paired with `"frameCoordinateSpace": "surface"`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct SurfaceFrame {
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) width: f64,
-    pub(crate) height: f64,
+pub struct SurfaceFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 impl SurfaceFrame {
@@ -63,7 +63,7 @@ impl SurfaceFrame {
     }
 
     #[must_use]
-    pub(crate) fn rounded(&self) -> Self {
+    pub fn rounded(&self) -> Self {
         Self {
             x: round_coord(self.x),
             y: round_coord(self.y),
@@ -143,7 +143,7 @@ pub(crate) fn local_rect_to_global_top_left(
 /// Computes the global top-left screen frame and optional `CGWindowID` for a GPUI window-local
 /// `Bounds<Pixels>`.
 #[must_use]
-pub(crate) fn window_surface_frame(
+pub fn window_surface_frame(
     window: &Window,
     bounds: Bounds<Pixels>,
 ) -> Option<(Option<u32>, SurfaceFrame)> {
@@ -164,30 +164,30 @@ pub(crate) fn window_surface_frame(
 /// DOM element hit-test response matching Annotator's `surfaces.md` schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HitTestResult {
-    pub(crate) tag: String,
+pub struct HitTestResult {
+    pub tag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) selector: Option<String>,
+    pub selector: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) element_path: Option<String>,
+    pub element_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) id: Option<String>,
+    pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) classes: Option<Vec<String>>,
+    pub classes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) text: Option<String>,
+    pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) a11y_id: Option<String>,
+    pub a11y_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) component: Option<String>,
+    pub component: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) file: Option<String>,
+    pub file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) line: Option<u32>,
+    pub line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) url: Option<String>,
-    pub(crate) frame_coordinate_space: String,
-    pub(crate) frame: SurfaceFrame,
+    pub url: Option<String>,
+    pub frame_coordinate_space: String,
+    pub frame: SurfaceFrame,
 }
 
 impl HitTestResult {
@@ -205,10 +205,10 @@ impl HitTestResult {
 }
 
 /// Asynchronous future returned by [`SurfaceHitTester::hit_test`].
-pub(crate) type HitTestFuture = Pin<Box<dyn Future<Output = Option<HitTestResult>> + Send>>;
+pub type HitTestFuture = Pin<Box<dyn Future<Output = Option<HitTestResult>> + Send>>;
 
 /// Backend queried by `POST /hit-test` for a registered offscreen surface.
-pub(crate) trait SurfaceHitTester: fmt::Debug + Send + Sync {
+pub trait SurfaceHitTester: fmt::Debug + Send + Sync {
     fn hit_test(&self, local_x: f64, local_y: f64) -> HitTestFuture;
 }
 
@@ -260,7 +260,7 @@ impl SurfaceHitTester for CdpHitTester {
 
 /// Wraps a [`CdpHandle`] into a shared [`SurfaceHitTester`].
 #[must_use]
-pub(crate) fn cdp_hit_tester(cdp: CdpHandle) -> Arc<dyn SurfaceHitTester> {
+pub fn cdp_hit_tester(cdp: CdpHandle) -> Arc<dyn SurfaceHitTester> {
     Arc::new(CdpHitTester { cdp })
 }
 
@@ -527,12 +527,12 @@ impl HitTestServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let listener = {
-            let _guard = crate::live::RT.enter();
+            let _guard = conn_ui::RT.enter();
             TcpListener::from_std(std_listener)?
         };
         let shared_token: Arc<str> = Arc::from(token.as_str());
 
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -638,7 +638,7 @@ impl SurfaceRegistryInner {
 }
 
 /// Process-wide (or test-scoped) registry of active offscreen CEF surfaces advertised to Annotator.
-pub(crate) struct SurfaceRegistry {
+pub struct SurfaceRegistry {
     inner: Arc<Mutex<SurfaceRegistryInner>>,
 }
 
@@ -654,7 +654,7 @@ impl fmt::Debug for SurfaceRegistry {
 impl SurfaceRegistry {
     /// Creates a registry storing its manifest at `<manifest_dir>/<pid>.json`.
     #[must_use]
-    pub(crate) fn new(manifest_dir: PathBuf, pid: u32) -> Self {
+    pub fn new(manifest_dir: PathBuf, pid: u32) -> Self {
         Self {
             inner: Arc::new(Mutex::new(SurfaceRegistryInner {
                 manifest_dir,
@@ -671,7 +671,7 @@ impl SurfaceRegistry {
     ///
     /// Deduplicates identical rounded frames and metadata so 120 Hz paint callbacks with
     /// unchanged rects perform zero allocations and zero disk I/O.
-    pub(crate) fn upsert(
+    pub fn upsert(
         &self,
         id: &str,
         label: Option<&str>,
@@ -727,7 +727,7 @@ impl SurfaceRegistry {
     }
 
     /// Unregisters a surface by `id`, removing the manifest file when none remain.
-    pub(crate) fn remove(&self, id: &str) {
+    pub fn remove(&self, id: &str) {
         if id.is_empty() {
             return;
         }
@@ -741,7 +741,7 @@ impl SurfaceRegistry {
     }
 
     /// Clears all surfaces, stops the loopback HTTP server, and deletes the manifest file.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
@@ -800,7 +800,7 @@ fn global_registry() -> &'static SurfaceRegistry {
 }
 
 /// Registers or updates an active offscreen CEF surface in the process-wide Annotator registry.
-pub(crate) fn upsert(
+pub fn upsert(
     id: &str,
     label: Option<&str>,
     window_id: Option<u32>,
@@ -811,12 +811,12 @@ pub(crate) fn upsert(
 }
 
 /// Unregisters a surface from the process-wide Annotator registry.
-pub(crate) fn remove(id: &str) {
+pub fn remove(id: &str) {
     global_registry().remove(id);
 }
 
 /// Removes the process manifest file and stops the loopback hit-test server on clean shutdown.
-pub(crate) fn shutdown() {
+pub fn shutdown() {
     global_registry().shutdown();
 }
 
@@ -1349,7 +1349,7 @@ mod tests {
             panic!("hit-test server should be running after upsert");
         };
 
-        let test_result: Result<(), String> = crate::live::RT.block_on(async {
+        let test_result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .build()

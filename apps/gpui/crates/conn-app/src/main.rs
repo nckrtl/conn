@@ -18,17 +18,16 @@ pub(crate) use conn_ui::icons;
 mod live;
 mod menus;
 mod orbit_sync;
-mod orbit_tasks;
+pub(crate) use conn_panel_browser::orbit_tasks;
 #[cfg(test)]
 mod overlay_guard_tests;
 mod palette;
 mod panic_log;
 pub(crate) mod pr_link;
-mod preview_host;
+pub(crate) use conn_panel_browser::preview_host;
 #[cfg(any(test, feature = "badge-bench"))]
 mod render_stats;
-mod runtime_warmup;
-mod screen_anchor;
+pub(crate) use conn_panel_browser::runtime_warmup;
 pub(crate) use conn_settings_ui as settings;
 mod shell;
 mod sidebar;
@@ -41,8 +40,6 @@ mod turning;
 #[cfg(test)]
 mod ui_tests;
 mod vibrancy;
-mod web_keyboard;
-mod web_pointer;
 mod workspace_editor;
 mod workspace_image;
 

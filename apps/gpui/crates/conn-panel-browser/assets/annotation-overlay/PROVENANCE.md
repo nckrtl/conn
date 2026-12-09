@@ -18,7 +18,7 @@
   host stays a plain layer in `<body>`. Shadow roots that hold a modal are watched too. The host stops its own
   key, pointer, mouse and click events in the bubble phase, so page shortcuts and a modal's dismiss handlers do
   not act on them.
-  Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
+  Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 - **Pins anchored to their element** (the readable `connAnchor*` and `connReflow*` block, plus the call sites in the
   pin, draft and edit code). Every pin follows the element it was made on, not only pins inside modals: through
   inner scroll containers (also inside open shadow roots), fixed and sticky shells, viewport resizes, layout shifts
@@ -50,11 +50,11 @@
   anchored pin or draft is shown (annotate mode off, for example).
   Anchors stay when annotate mode ends or the overlay stops; they go when their annotation goes. The composer's
   metadata list hides `connAnchor`. Conn Server keeps `metadata` in the annotation payload, so no contract changed.
-  Tests: `crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
+  Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
 ## Bridge contract expected by `inject.js`
 
-Provided by `crates/conn-app/src/panels/browser_overlay_bridge.js` over CEF's suppressed `__CONN_OVERLAY_RPC__:` console bridge:
+Provided by `crates/conn-panel-browser/src/browser_overlay_bridge.js` over CEF's suppressed `__CONN_OVERLAY_RPC__:` console bridge:
 
 - `window.__CONN_ANNOTATIONS__`: `{ list(), submit(capture), remove(ids), subscribe(onChange) }` + `window.__connAnnotationsChanged()`
 - `window.__ANNOTATOR_HOST__`: `{ dictation(action, { signal }), dictationSession(action, session, { signal }) }` -> `conn_desktop::operator::OperatorClient` with the page's `Origin` header

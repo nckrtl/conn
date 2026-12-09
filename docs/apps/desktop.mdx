@@ -23,6 +23,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 | `conn-desktop` | Desktop-only non-UI backends: Database (`sqlx`), local API/MCP clients, Vault/Keychain, Operator hooks, and Application Support storage wrapping `conn-orbit`. |
 | `conn-web` | On-demand Chromium runtime built on `cef-rs` (`cef = "=156.4.0"`), loaded lazily via `dlopen` only when a browser or web-panel tab opens. |
 | `conn-preview-driver` | Desktop Chrome DevTools Protocol (CDP) runner (`DesktopTabRunner`) that handles server `preview_*` calls against the user's live CEF tab. |
+| `conn-panel-browser` | Collaborative Browser panel, declarative native-chrome browser, isolated web surfaces, bundled/Orbit web-panel host (`WebPanelHost`, `WebBridge`, `web_host_bridge`), preview-host driver wiring, and Annotator surface hit-testing. |
 | `conn-panel-files` | Native Files panel: lazy tree (`projects.listEntries`), search (`projects.searchEntries`), breadcrumbs, image preview, and syntax-highlighted `gpui-kit` read-only preview (`projects.readFile`). |
 | `conn-panel-diff` | Native Git/turn diff viewer with inline and split rendering. |
 | `conn-panel-terminal` | Native GPU-rendered terminal emulator backed by `alacritty_terminal = "=0.26.0"` over server PTY RPC streams. |

@@ -14,11 +14,11 @@ use super::BrowserPanel;
 use super::favicons;
 use super::history::{BrowserHistory, HistoryEntry, MAX_ENTRIES_PER_PROJECT};
 use super::visits::now_ms;
-use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::alpha;
-use crate::panels::color::to_hsla;
-use crate::panels::header::superhero_icon;
-use crate::sidebar::tree::focus_ring;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::alpha;
+use conn_ui::chrome::focus_ring;
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 /// `recents.slice(0, 8)`.
 const RECENT_LIMIT: usize = 8;
@@ -694,7 +694,7 @@ mod tests {
         // `current_platform(true)` needs the main thread, which libtest does not give a test.
         let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
             std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
-            std::sync::Arc::new(crate::superhero::AppAssets),
+            std::sync::Arc::new(conn_assets::superhero::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );
         for (theme_id, look) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
@@ -703,8 +703,8 @@ mod tests {
             for (name, key) in [("history", "shots-history"), ("empty", "shots-empty")] {
                 let (window, panel) = ctx.update(|cx| {
                     gpui_kit::init(cx);
-                    crate::fonts::register(cx);
-                    crate::theme::apply_kit_theme(&tokens, cx);
+                    conn_assets::fonts::register(cx);
+                    conn_ui::theme::apply_kit_theme(&tokens, cx);
                     let tokens = tokens.clone();
                     gpui_kit::open_window(
                         WindowOptions {

@@ -12,11 +12,7 @@ use gpui_kit::{AnyElement, Div, Hsla, ParentElement as _, Styled as _, div, px};
 use super::color::{chat_page, hsla};
 use super::icons;
 
-/// The padding between a card's edge and its body.
-pub const CARD_INSET_PX: f32 = 3.0;
-/// A card's corner radius; its body's is this less the inset.
-pub const CARD_RADIUS_PX: f32 = 14.0;
-pub const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
+pub use conn_ui::chrome::{CARD_BODY_RADIUS_PX, CARD_INSET_PX, CARD_RADIUS_PX};
 pub const CARD_HEADER_HEIGHT_PX: f32 = 30.0;
 /// A header's side padding; the side that holds actions takes [`CARD_ACTIONS_PAD_PX`].
 pub const CARD_HEADER_PAD_PX: f32 = 11.0;

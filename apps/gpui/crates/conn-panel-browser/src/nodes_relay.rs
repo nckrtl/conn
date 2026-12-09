@@ -24,7 +24,7 @@ const ENDPOINT: &str = "wss://panel-dev.orbit-panel.test:5173/__conn/nodes-v1";
 const LEASE: Duration = Duration::from_secs(8);
 const PAIRING: Duration = Duration::from_secs(120);
 
-#[derive(Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Phase {
     #[default]
@@ -35,9 +35,9 @@ enum Phase {
     Ready,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Status {
+pub struct Status {
     state: Phase,
     selection_id: Option<Uuid>,
     browser: Option<Uuid>,
@@ -77,7 +77,13 @@ impl State {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Relay(Arc<Mutex<State>>);
+pub struct Relay(Arc<Mutex<State>>);
+
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Relay").finish_non_exhaustive()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -98,30 +104,25 @@ type Rejection = (u16, &'static str);
 type ReadFuture = Pin<Box<dyn Future<Output = (Value, Value)> + Send>>;
 
 impl Relay {
-    pub(super) fn user_input(&self) {
+    pub fn user_input(&self) {
         self.0
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .gesture = Some(Instant::now());
     }
 
-    pub(super) fn status(&self) -> Status {
+    pub fn status(&self) -> Status {
         let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         state.expire_selection();
         state.status.clone()
     }
 
-    pub(super) fn revoke(&self, reason: &'static str) {
+    pub fn revoke(&self, reason: &'static str) {
         let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         state.detach(reason);
     }
 
-    pub(super) fn command(
-        &self,
-        path: &str,
-        body: &[u8],
-        origin: &str,
-    ) -> Result<Status, Rejection> {
+    pub fn command(&self, path: &str, body: &[u8], origin: &str) -> Result<Status, Rejection> {
         let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         state.expire_selection();
         match path {

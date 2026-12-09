@@ -16,16 +16,17 @@
 use std::path::{Path, PathBuf};
 
 /// The source files of `conn-app`, `conn-ui`, `conn-markdown`, `conn-settings-ui`,
-/// `conn-annotations`, and `conn-panel-device`, without test-only files.
+/// `conn-annotations`, `conn-panel-browser`, and `conn-panel-device`, without test-only files.
 fn sources() -> Vec<(PathBuf, String)> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-ui/src");
     let markdown = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-markdown/src");
     let settings = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-settings-ui/src");
     let annotations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-annotations/src");
+    let browser = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-panel-browser/src");
     let device = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-panel-device/src");
     let mut files = Vec::new();
-    for root in [app, ui, markdown, settings, annotations, device] {
+    for root in [app, ui, markdown, settings, annotations, browser, device] {
         collect(&root, &mut files);
     }
     files
@@ -87,6 +88,7 @@ fn the_guard_reads_the_sources() {
     );
     for expected in [
         "conn-annotations/src/lib.rs",
+        "conn-panel-browser/src/lib.rs",
         "conn-panel-device/src/lib.rs",
     ] {
         assert!(

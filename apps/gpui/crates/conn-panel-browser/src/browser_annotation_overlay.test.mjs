@@ -1,6 +1,6 @@
 // Tests that the annotation overlay (`assets/annotation-overlay/inject.js`) works above modals and
 // keeps pins on their elements.
-// Run with `node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs` from `apps/gpui`.
+// Run with `node --test crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` from `apps/gpui`.
 //
 // The tests drive a real headless Chrome over the DevTools protocol, because the Top Layer, modal
 // inertness and popover light dismiss only exist in a browser and only react to trusted input.
@@ -20,7 +20,7 @@ import { inflateSync } from "node:zlib";
 const PREFIX = "__CONN_OVERLAY_RPC__:";
 const bridgeSource = readFileSync(new URL("./browser_overlay_bridge.js", import.meta.url), "utf8");
 const overlaySource = readFileSync(
-  new URL("../../assets/annotation-overlay/inject.js", import.meta.url),
+  new URL("../assets/annotation-overlay/inject.js", import.meta.url),
   "utf8",
 );
 const CONFIGURE =

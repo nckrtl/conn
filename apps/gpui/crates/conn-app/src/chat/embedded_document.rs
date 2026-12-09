@@ -11,13 +11,11 @@
 
 #[cfg(target_os = "macos")]
 mod av_player;
-mod input;
-mod local_page;
 #[cfg(target_os = "macos")]
 mod native_video;
 mod protocol;
 mod video;
-mod view;
+use conn_panel_browser::isolated_surface as view;
 
 use std::collections::VecDeque;
 use std::fmt;

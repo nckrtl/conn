@@ -7,12 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use conn_state::{FocusedRow, TreeRow, focused_row, restore_target};
-use conn_theme::Tokens;
-use gpui_kit::{
-    App, Bounds, BoxShadow, FocusHandle, Pixels, Point, ScrollHandle, Window, point, px,
-};
-
-use crate::theme::hsla;
+use gpui_kit::{App, Bounds, FocusHandle, Pixels, Point, ScrollHandle, Window, point, px};
 
 /// What a row needs to take the keyboard: its focus handle, and where it was last painted (for
 /// a menu opened below it, and to scroll it into view).
@@ -22,17 +17,7 @@ pub(crate) struct RowFocus {
     pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-/// `focus-visible:ring-2 ring-inset ring-ring`: the ring a keyboard-focused row shows.
-#[must_use]
-pub(crate) fn focus_ring(tokens: &Tokens) -> BoxShadow {
-    BoxShadow {
-        color: hsla(tokens.ring),
-        offset: point(px(0.0), px(0.0)),
-        blur_radius: px(0.0),
-        spread_radius: px(2.0),
-        inset: true,
-    }
-}
+pub(crate) use conn_ui::chrome::focus_ring;
 
 /// The sidebar rows the keyboard can reach. Rebuilt on every render of the sidebar.
 pub(crate) struct SidebarTree {

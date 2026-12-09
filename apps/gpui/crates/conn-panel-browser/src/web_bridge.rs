@@ -35,50 +35,46 @@ const MAX_STATIC_FILE_BYTES: u64 = 50 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capability required to call `POST /api/send` for arbitrary URLs (loopback panels only).
-pub(crate) const CAPABILITY_API_SEND: &str = "api.send";
+pub const CAPABILITY_API_SEND: &str = "api.send";
 
 /// Scoped capability allowing trusted Orbit-hosted panels (`https://*.orbit` / `https://*.test`)
 /// to call `POST /api/send` strictly for `https://gateway.orbit/api/v1/*` requests.
-pub(crate) const CAPABILITY_ORBIT_GATEWAY: &str = "orbit.gateway";
+pub const CAPABILITY_ORBIT_GATEWAY: &str = "orbit.gateway";
 
 /// Static directory registration for one web-panel add-on.
 #[derive(Clone, Debug)]
-pub(crate) struct StaticAddonRoot {
+pub struct StaticAddonRoot {
     /// Canonical root directory of the add-on on disk.
-    pub(crate) root_dir: PathBuf,
+    pub root_dir: PathBuf,
     /// Validated relative path to the add-on's HTML entrypoint (e.g. `"dist/index.html"`).
-    pub(crate) entry_rel_path: String,
+    pub entry_rel_path: String,
 }
 
 /// Configuration for a [`WebBridge`] instance.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct WebBridgeConfig {
-    #[cfg_attr(
-        all(not(feature = "panel-api"), not(test)),
-        expect(dead_code, reason = "Nodes sessions require panel-api")
-    )]
-    pub(crate) orbit_panel: bool,
+pub struct WebBridgeConfig {
+    pub orbit_panel: bool,
     /// Registered add-on static roots keyed by add-on id.
-    pub(crate) static_roots: HashMap<String, StaticAddonRoot>,
+    pub static_roots: HashMap<String, StaticAddonRoot>,
     /// Capabilities granted to callers holding this bridge's bearer token.
-    pub(crate) capabilities: HashSet<String>,
+    pub capabilities: HashSet<String>,
     /// Additional exact `Origin` values (e.g. `https://orbit-panel.test`) allowed by CORS
     /// alongside loopback origins for this panel's isolated bridge.
-    pub(crate) allowed_origins: HashSet<String>,
+    pub allowed_origins: HashSet<String>,
     /// The saved-requests file this bridge may read and write. Set by the host for the bundled
     /// API Client only, never from a manifest.
-    pub(crate) requests_store: Option<PathBuf>,
+    pub requests_store: Option<PathBuf>,
     /// The page origin allowed to call `/api/requests` (the configured dev origin); `None` means
     /// the bridge's own origin, which serves the bundled files.
-    pub(crate) requests_origin: Option<String>,
+    pub requests_origin: Option<String>,
     /// Optional channel receiving `(method, url, response)` for every `/api/send` call made by a
     /// trusted bundled API Client (`requests_store.is_some()`), feeding the docked debug toolbar.
     #[cfg(feature = "panel-api")]
-    pub(crate) api_response_tx:
+    pub api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
     /// Live host handles (thread `Connection`, Orbit Tasks NATS runtime, host-action channel)
     /// wired strictly for trusted bundled panels holding `conn.*` capabilities.
-    pub(crate) host_runtime: Option<super::web_host_bridge::HostBridgeRuntime>,
+    pub host_runtime: Option<super::web_host_bridge::HostBridgeRuntime>,
 }
 
 /// A newly opened API page must read after pages already closing on the same store.
@@ -135,7 +131,7 @@ struct BridgeState {
 /// authenticated General owner from an owner-qualified project and from unresolved ownership.
 #[cfg(feature = "panel-mcp")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum McpEditorScope {
+pub enum McpEditorScope {
     /// Ownership or environment confirmation is not yet established; editor binding is cleared.
     #[default]
     Unresolved,
@@ -148,7 +144,7 @@ pub(crate) enum McpEditorScope {
 }
 
 /// Loopback HTTP bridge bound to `127.0.0.1:0`. Dropping it signals clean shutdown.
-pub(crate) struct WebBridge {
+pub struct WebBridge {
     #[cfg(feature = "panel-api")]
     pub(super) nodes: Option<super::nodes_relay::Relay>,
     port: u16,
@@ -170,8 +166,8 @@ impl fmt::Debug for WebBridge {
 
 impl WebBridge {
     /// Binds an ephemeral loopback port with default `"api.send"` capability and no static roots.
-    #[cfg(all(test, feature = "panel-api"))]
-    pub(crate) fn start() -> io::Result<Self> {
+    #[cfg(all(any(test, feature = "test-support"), feature = "panel-api"))]
+    pub fn start() -> io::Result<Self> {
         let mut capabilities = HashSet::new();
         capabilities.insert(CAPABILITY_API_SEND.to_owned());
         Self::start_with_config(WebBridgeConfig {
@@ -181,8 +177,8 @@ impl WebBridge {
     }
 
     /// Binds an ephemeral loopback port with explicit static add-on roots and capabilities,
-    /// spawning the accept loop on [`crate::live::RT`].
-    pub(crate) fn start_with_config(config: WebBridgeConfig) -> io::Result<Self> {
+    /// spawning the accept loop on [`conn_ui::RT`].
+    pub fn start_with_config(config: WebBridgeConfig) -> io::Result<Self> {
         let token = random_token_hex()?;
         let std_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = std_listener.local_addr()?.port();
@@ -190,7 +186,7 @@ impl WebBridge {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let listener = {
-            let _guard = crate::live::RT.enter();
+            let _guard = conn_ui::RT.enter();
             TcpListener::from_std(std_listener)?
         };
         #[cfg(feature = "panel-mcp")]
@@ -236,7 +232,7 @@ impl WebBridge {
             host,
         });
 
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -281,10 +277,7 @@ impl WebBridge {
 
     /// Keep the page's project ID on the wire and resolve its storage key on the host.
     #[cfg(feature = "panel-api")]
-    pub(crate) fn set_requests_scope(
-        &self,
-        project: Option<&conn_api_client::store::ApiProjectScope>,
-    ) {
+    pub fn set_requests_scope(&self, project: Option<&conn_api_client::store::ApiProjectScope>) {
         let Some(access) = &self.requests_access else {
             return;
         };
@@ -308,7 +301,7 @@ impl WebBridge {
     /// Authoritative MCP editor scope for the shown thread, distinguishing an explicit
     /// authenticated General owner from an owner-qualified project and from unresolved ownership.
     #[cfg(feature = "panel-mcp")]
-    pub(crate) fn set_mcp_context(
+    pub fn set_mcp_context(
         &self,
         context: &super::web_panel::WebPanelContext,
         scope: &McpEditorScope,
@@ -345,27 +338,27 @@ impl WebBridge {
     }
 
     #[cfg(feature = "panel-mcp")]
-    pub(crate) fn set_mcp_editor_visible(&self, visible: bool) {
+    pub fn set_mcp_editor_visible(&self, visible: bool) {
         if let Some(mcp) = &self.mcp {
             mcp.set_config_visible(visible);
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.port
     }
 
     /// Base URL of this bridge (`http://127.0.0.1:<port>`).
     #[must_use]
-    pub(crate) fn url(&self) -> String {
+    pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
     /// Per-session 32-byte hex bearer token (64 hex chars).
     #[must_use]
-    pub(crate) fn token(&self) -> &str {
+    pub fn token(&self) -> &str {
         &self.token
     }
 }
@@ -381,7 +374,7 @@ impl Drop for WebBridge {
         }
         #[cfg(feature = "panel-mcp")]
         if let Some(mcp) = self.mcp.take() {
-            crate::live::RT.spawn(async move { mcp.disconnect_all().await });
+            conn_ui::RT.spawn(async move { mcp.disconnect_all().await });
         }
     }
 }
@@ -418,7 +411,7 @@ fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::b
     // The channel is bounded, so it is always drained; tool-list changes and closes reach the
     // bridge's state. The observer holds no session, so the loop ends with the bridge.
     let observe = bridge.event_observer();
-    crate::live::RT.spawn(async move {
+    conn_ui::RT.spawn(async move {
         while let Some(event) = events.recv().await {
             observe(&event);
         }
@@ -446,8 +439,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Returns `true` only when `raw` targets the Orbit Gateway API (`https://gateway.orbit/api/v1/...`)
 /// with no embedded credentials or non-default port.
-#[cfg(any(test, feature = "panel-api"))]
-pub(crate) fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
+#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
+pub fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
     };
@@ -477,7 +470,7 @@ pub(crate) fn is_allowed_orbit_gateway_url(raw: &str) -> bool {
 /// True when a path segment percent-decodes to `.` or `..`, holds `/` or `\`, or fails to
 /// decode. Orbit's Caddy decodes and resolves these before routing. Mirrors
 /// `conn_orbit::gateway::has_unsafe_segment`, which conn-app does not depend on.
-#[cfg(any(test, feature = "panel-api"))]
+#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
 fn has_unsafe_path_segment(path: &str) -> bool {
     path.split('/')
         .any(|segment| match percent_decode_segment(segment) {
@@ -488,7 +481,7 @@ fn has_unsafe_path_segment(path: &str) -> bool {
         })
 }
 
-#[cfg(any(test, feature = "panel-api"))]
+#[cfg(any(test, feature = "test-support", feature = "panel-api"))]
 fn percent_decode_segment(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -594,7 +587,7 @@ pub(super) fn json_error_body(message: &str) -> Vec<u8> {
 
 /// Maps a file extension to an accurate HTTP `Content-Type` header value.
 #[must_use]
-pub(crate) fn content_type_for_path(path: &Path) -> &'static str {
+pub fn content_type_for_path(path: &Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1563,7 +1556,7 @@ mod tests {
             tokio::join!(server, client).1
         }
         let change = json!({"action":"configureServer","ownerKey":"local:A","projectKey":"p","change":{"op":"create"}});
-        crate::live::RT.block_on(async {
+        conn_ui::RT.block_on(async {
             assert_eq!(post(&state, change.clone()).await.0, 403);
             state.capabilities.insert(CAPABILITY_MCP_CONFIGURE.into());
             assert!(
@@ -1577,7 +1570,7 @@ mod tests {
             assert!(
                 response["error"].is_null() && response["result"]["servers"][0]["selected"] == true
             );
-            let context = super::super::web_panel::WebPanelContext {
+            let context = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "linked:B".into(),
                 thread_id: Some("B".into()),
@@ -1608,7 +1601,7 @@ mod tests {
             );
             assert!(post(&state, config("linked:B", "linked:p")).await.1["error"].is_string());
             // Confirmed linked General binds the native "default" bucket with no workspace root.
-            let linked_general = crate::panels::web_panel::WebPanelContext {
+            let linked_general = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "linked:G".into(),
                 thread_id: Some("G".into()),
@@ -1621,7 +1614,7 @@ mod tests {
             let gen_cfg = post(&state, config("linked:G", "default")).await.1;
             assert_eq!(gen_cfg["result"]["imports"], json!([]));
             // Unresolved primary ownership clears editor binding and refuses "default".
-            let unresolved = crate::panels::web_panel::WebPanelContext {
+            let unresolved = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "local:U".into(),
                 thread_id: Some("U".into()),
@@ -1827,7 +1820,7 @@ mod tests {
         })
         .expect("start bridge");
 
-        let result: Result<(), String> = crate::live::RT.block_on(async {
+        let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
 
             // 1. GET /panels/<id>/ -> serves entry HTML
@@ -1967,7 +1960,7 @@ mod tests {
             "32 random bytes encode as 64 hex chars"
         );
 
-        let result: Result<(), String> = crate::live::RT.block_on(async {
+        let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
             let health_url = format!("{}/health", bridge.url());
             let send_url = format!("{}/api/send", bridge.url());
@@ -2114,7 +2107,7 @@ mod tests {
                 ..WebBridgeConfig::default()
             })
             .unwrap();
-            crate::live::RT.block_on(async {
+            conn_ui::RT.block_on(async {
                 let client = reqwest::Client::new();
                 let url = format!("{}/api/desktop-nodes", bridge.url());
                 let get =
@@ -2225,7 +2218,7 @@ mod tests {
         })
         .expect("start scoped orbit.gateway bridge");
 
-        let result: Result<(), String> = crate::live::RT.block_on(async {
+        let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
             let send_url = format!("{}/api/send", bridge.url());
 
@@ -2305,7 +2298,7 @@ mod tests {
         let old = open();
         let closing = old.begin_requests_close().unwrap();
         let new = open();
-        crate::live::RT.block_on(async {
+        conn_ui::RT.block_on(async {
             let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
             let read = client.get(format!("{}/api/requests", new.url())).bearer_auth(new.token()).send();
             tokio::pin!(read);
@@ -2358,7 +2351,7 @@ mod tests {
         };
         foreign.set_requests_scope(Some(&primary("proj-a")));
 
-        let result: Result<(), String> = crate::live::RT.block_on(async {
+        let result: Result<(), String> = conn_ui::RT.block_on(async {
             let client = reqwest::Client::new();
             let get = |bridge: &WebBridge, token: &str| {
                 client
@@ -2504,7 +2497,7 @@ mod tests {
             }
         });
 
-        let result: Result<(), String> = crate::live::RT.block_on(async {
+        let result: Result<(), String> = conn_ui::RT.block_on(async {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let store_path = dir.path().join("api-requests.json");
             let mut caps = HashSet::new();

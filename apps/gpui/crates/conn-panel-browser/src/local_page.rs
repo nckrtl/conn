@@ -37,14 +37,14 @@ const WAKE_TIMEOUT: Duration = Duration::from_millis(500);
 /// The host page's path and the console prefix are capabilities, so they must come from the OS
 /// and never from a process-local hasher. A failure is an error: callers must not fall back to
 /// anything weaker.
-pub(super) fn random_hex() -> io::Result<String> {
+pub fn random_hex() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Serves one page on loopback until dropped.
-pub(super) struct LocalPage {
+pub struct LocalPage {
     port: u16,
     token: String,
     stop: Arc<AtomicBool>,
@@ -59,7 +59,7 @@ impl std::fmt::Debug for LocalPage {
 }
 
 impl LocalPage {
-    pub(super) fn serve(html: String) -> io::Result<Self> {
+    pub fn serve(html: String) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let token = random_hex()?;
@@ -85,7 +85,7 @@ impl LocalPage {
     }
 
     /// Where the browser loads the page. The path is the token, so keep it out of logs.
-    pub(super) fn url(&self) -> String {
+    pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/{}", self.port, self.token)
     }
 }

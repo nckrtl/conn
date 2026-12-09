@@ -1,20 +1,16 @@
 //! Right-panel surfaces for `conn-app`: Conn tab header, Files explorer + source preview,
 //! Diff viewer, local PTY Terminal, and Browser surface.
 
-pub(crate) mod addons;
-mod address;
-pub(crate) use conn_annotations as annotations;
-pub(crate) mod annotator_surfaces;
-mod browser;
-mod browser_context_menu;
-mod browser_inline_logins;
-mod browser_passkeys;
-#[cfg(feature = "panel-database")]
-use conn_panel_database as database;
-mod declarative_browser;
 pub(crate) use self::declarative_browser::is_enabled as declarative_browser_enabled;
 #[cfg(test)]
 pub(crate) use self::declarative_browser::set_test_enabled as set_test_declarative_browser_enabled;
+pub(crate) use conn_annotations as annotations;
+pub(crate) use conn_panel_browser::{
+    addons, annotator_surfaces, browser, declarative_browser, web_bridge, web_host_bridge,
+    web_panel,
+};
+#[cfg(feature = "panel-database")]
+use conn_panel_database as database;
 use conn_panel_device as device;
 use conn_panel_diff as diff;
 pub(crate) use conn_ui::chrome;
@@ -79,14 +75,9 @@ pub(crate) mod header;
 use conn_panel_web_toolbar as web_toolbar;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
-#[cfg(feature = "panel-api")]
-mod nodes_relay;
-mod web_bridge;
-mod web_host_bridge;
+pub(crate) use conn_panel_terminal::target as terminal_target;
 #[cfg(feature = "panel-mcp")]
 pub(crate) use web_bridge::McpEditorScope;
-pub(crate) mod web_panel;
-pub(crate) use conn_panel_terminal::target as terminal_target;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -3748,5 +3739,414 @@ fn agent_mcp_server(
         command: spec.command,
         headers: spec.headers.map(|m| McpPairs(m.into_iter().collect())),
         env: spec.env.map(|m| McpPairs(m.into_iter().collect())),
+    }
+}
+
+#[cfg(test)]
+mod right_panel_bridge_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use conn_state::{PanelOwner, RightPanelTab};
+    use conn_theme::Tokens;
+    use gpui_kit::AppContext as _;
+    use serde_json::json;
+
+    use super::{RightPanel, RightPanelEvent, addons, web_host_bridge, web_panel};
+    use web_panel::{WebPanelContext, WebPanelEvent};
+
+    #[gpui_kit::test]
+    fn cross_environment_panel_switch_preserves_owner_connections_and_filters_parked_actions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+        });
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let bundled = temp.path().join("bundled");
+        let pr_dir = bundled.join(web_host_bridge::PULL_REQUEST_ADDON_ID);
+        std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
+        std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
+        std::fs::write(
+            pr_dir.join("conn-panel.json"),
+            json!({
+                "id": web_host_bridge::PULL_REQUEST_ADDON_ID,
+                "name": "Pull request",
+                "entry": "dist/index.html",
+                "capabilities": [
+                    web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS,
+                    web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
+                    web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        let _user = addons::set_test_panels_dir(temp.path().join("user"));
+        let _bundled = addons::set_test_bundled_panels_dir(Some(bundled));
+
+        let (conn_a, _ev_a) = conn_client::Connection::start(
+            conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:1").expect("url"),
+                credential: conn_client::Credential::Bearer("tok-a".to_owned()),
+            },
+            conn_ui::RT.handle(),
+        );
+        let (conn_b, _ev_b) = conn_client::Connection::start(
+            conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:2").expect("url"),
+                credential: conn_client::Credential::Bearer("tok-b".to_owned()),
+            },
+            conn_ui::RT.handle(),
+        );
+
+        let owner_a = PanelOwner::new("env-a", "thread-a");
+        let owner_b = PanelOwner::new("env-b", "thread-b");
+        let addon_id = web_host_bridge::PULL_REQUEST_ADDON_ID;
+        let prompts_received = Arc::new(AtomicUsize::new(0));
+        let prompts_clone = Arc::clone(&prompts_received);
+
+        let window = cx.update(|cx| {
+            cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
+                let panel = cx.new(|cx| RightPanel::new(tokens.clone(), None, window, cx));
+                cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
+                    if matches!(event, RightPanelEvent::SendPrompt(_)) {
+                        prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .detach();
+                panel
+            })
+            .expect("open window")
+        });
+
+        let host_a = window
+            .update(cx, |panel, window, cx| {
+                panel.set_owner(Some(owner_a.clone()), cx);
+                panel.set_context(
+                    Some("proj-a".to_owned()),
+                    None,
+                    Some(conn_a.clone()),
+                    Some("thread-a".to_owned()),
+                    None,
+                    cx,
+                );
+                panel.set_tab(RightPanelTab::Addon(addon_id.to_owned()), cx);
+                panel
+                    .ensure_owner_web_panel(
+                        &owner_a,
+                        &RightPanelTab::Addon(addon_id.to_owned()),
+                        WebPanelContext::default(),
+                        window,
+                        cx,
+                    )
+                    .expect("mount host A")
+            })
+            .expect("window update");
+
+        let watch_a = cx.read(|cx| {
+            let h = host_a.read(cx);
+            assert!(
+                h.connection_for_test()
+                    .as_ref()
+                    .is_some_and(|c| c.same_connection(&conn_a)),
+                "host A must start with conn_a"
+            );
+            let mut rx = h.subscribe_connection_for_test();
+            let _ = rx.borrow_and_update();
+            rx
+        });
+
+        let host_b = window
+            .update(cx, |panel, window, cx| {
+                panel.set_connection(Some(conn_b.clone()), cx);
+                assert!(
+                    panel
+                        .addon_host_for_test(addon_id)
+                        .expect("host A still mounted")
+                        .read(cx)
+                        .connection_for_test()
+                        .as_ref()
+                        .is_some_and(|c| c.same_connection(&conn_a)),
+                    "set_connection must not clobber departing owner's web panel"
+                );
+                panel.set_owner(Some(owner_b.clone()), cx);
+                panel.set_context(
+                    Some("proj-b".to_owned()),
+                    None,
+                    None,
+                    Some("thread-b".to_owned()),
+                    None,
+                    cx,
+                );
+                let parked_a = panel
+                    .parked_addon_host_for_test(&owner_a, addon_id)
+                    .expect("host A parked");
+                assert!(
+                    parked_a
+                        .read(cx)
+                        .connection_for_test()
+                        .as_ref()
+                        .is_some_and(|c| c.same_connection(&conn_a)),
+                    "parked host A must keep conn_a"
+                );
+                panel
+                    .ensure_owner_web_panel(
+                        &owner_b,
+                        &RightPanelTab::Addon(addon_id.to_owned()),
+                        WebPanelContext::default(),
+                        window,
+                        cx,
+                    )
+                    .expect("mount host B")
+            })
+            .expect("window update");
+
+        cx.read(|cx| {
+            assert!(
+                host_b.read(cx).connection_for_test().is_none(),
+                "disconnected linked thread must not inherit previous environment connection"
+            );
+        });
+
+        window
+            .update(cx, |panel, _, cx| {
+                panel.set_owner(Some(owner_a.clone()), cx);
+                panel.set_context(
+                    Some("proj-a".to_owned()),
+                    None,
+                    Some(conn_a.clone()),
+                    Some("thread-a".to_owned()),
+                    None,
+                    cx,
+                );
+            })
+            .expect("window update");
+        assert!(
+            !watch_a.has_changed().unwrap_or(true),
+            "re-applying same conn_a must not notify connection_tx"
+        );
+
+        cx.update(|cx| {
+            host_b.update(cx, |_, cx| {
+                cx.emit(WebPanelEvent::HostAction(
+                    web_host_bridge::HostPanelAction::SendPrompt {
+                        prompt: "from parked B".to_owned(),
+                    },
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            prompts_received.load(Ordering::SeqCst),
+            0,
+            "foreground action from parked owner B must be ignored"
+        );
+
+        cx.update(|cx| {
+            host_a.update(cx, |_, cx| {
+                cx.emit(WebPanelEvent::HostAction(
+                    web_host_bridge::HostPanelAction::SendPrompt {
+                        prompt: "from active A".to_owned(),
+                    },
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            prompts_received.load(Ordering::SeqCst),
+            1,
+            "foreground action from active owner A must be delivered"
+        );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[gpui_kit::test]
+    fn closing_api_keeps_page_until_save_acknowledgement_or_timeout(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        use conn_preview_driver::Cdp;
+        use conn_state::PanelSurface;
+        use serde_json::Value;
+
+        struct Page(tokio::sync::watch::Receiver<bool>);
+        impl Cdp for Page {
+            fn send(&self, method: &str, params: Value) -> conn_preview_driver::CdpFuture {
+                assert_eq!(method, "Runtime.evaluate");
+                assert!(
+                    params["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("flushSavedRequests")
+                );
+                assert_eq!(params["awaitPromise"], true);
+                let mut acknowledged = self.0.clone();
+                Box::pin(async move {
+                    acknowledged
+                        .wait_for(|done| *done)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({"result": {"value": true}}))
+                })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                unreachable!("no preview attached")
+            }
+        }
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+        });
+        let store = tempfile::tempdir().unwrap();
+        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
+            store.path(),
+        )));
+        for responds in [true, false] {
+            let (ack, waiting) = tokio::sync::watch::channel(false);
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
+                let addon = addons::find_addon(addons::API_CLIENT_ADDON_ID, &panel.addons).unwrap();
+                let mut config = web_panel::WebPanelConfig::for_addon(addon);
+                assert!(config.requests_store.is_some());
+                config.requests_store = Some(store.path().join("requests.json"));
+                let host = cx.new(|cx| {
+                    let mut host = web_panel::WebPanelHost::new(
+                        config,
+                        tokens.clone(),
+                        context,
+                        panel.card_clip.clone(),
+                        window,
+                        cx,
+                    );
+                    host.set_test_page(Arc::new(Page(waiting)));
+                    host
+                });
+                panel
+                    .addon_hosts
+                    .insert(addons::API_CLIENT_ADDON_ID.into(), host);
+                panel
+            });
+            let surface = panel.update(cx, |panel, cx| {
+                let surface = panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
+                    .read(cx)
+                    .surface_weak();
+                panel.close_surface(
+                    &PanelSurface::Kind(RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.into())),
+                    cx,
+                );
+                assert!(!panel.addon_hosts.contains_key(addons::API_CLIENT_ADDON_ID));
+                surface
+            });
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_some(),
+                "keep the closing page alive for its write"
+            );
+            if responds {
+                ack.send(true).unwrap();
+            } else {
+                cx.executor().advance_clock(Duration::from_secs(2));
+            }
+            cx.run_until_parked();
+            assert!(
+                surface.upgrade().is_none(),
+                "release the page on acknowledgement or timeout"
+            );
+        }
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[gpui_kit::test]
+    fn closing_orbit_revokes_nodes_but_switching_tabs_preserves_selection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use conn_state::PanelSurface;
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+        });
+        for shell_close in [false, true] {
+            let (panel, _) = cx.add_window_view(|window, cx| {
+                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                let context = panel.web_panel_context();
+                let host = cx.new(|cx| {
+                    web_panel::WebPanelHost::new(
+                        web_panel::WebPanelConfig {
+                            id: "orbit".into(),
+                            label: "Orbit".into(),
+                            external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
+                            static_root: None,
+                            capabilities: vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.into()],
+                            requests_store: None,
+                        },
+                        tokens.clone(),
+                        context,
+                        panel.card_clip.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                panel.addon_hosts.insert("orbit".into(), host);
+                panel
+            });
+            let relay = panel.read_with(cx, |panel, cx| {
+                panel.addon_hosts["orbit"]
+                    .read(cx)
+                    .nodes_relay_for_test()
+                    .unwrap()
+            });
+            let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
+            panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
+            relay.user_input();
+            let selected = relay
+                .command(
+                    "/api/desktop-nodes/select",
+                    br#"{"projectId":89,"instanceId":4197}"#,
+                    "http://127.0.0.1:12345",
+                )
+                .unwrap();
+            panel.update(cx, |panel, cx| panel.set_tab(RightPanelTab::Files, cx));
+            assert_eq!(
+                serde_json::to_value(relay.status()).unwrap()["state"],
+                "awaitingBrowser"
+            );
+            panel.update(cx, |panel, cx| {
+                if shell_close {
+                    panel.close_surface(&orbit, cx);
+                } else {
+                    panel.close_tab(&orbit, cx);
+                }
+                assert!(!panel.addon_hosts.contains_key("orbit"));
+            });
+            let status = serde_json::to_value(relay.status()).unwrap();
+            assert_eq!(status["state"], "detached");
+            assert_eq!(status["reason"], "Panel closed");
+            let pair = serde_json::to_vec(&json!({
+                "selectionId": serde_json::to_value(selected).unwrap()["selectionId"],
+                "browserId": uuid::Uuid::new_v4()
+            }))
+            .unwrap();
+            assert_eq!(
+                relay
+                    .command("/api/desktop-nodes/pair", &pair, "http://127.0.0.1:12345")
+                    .err()
+                    .unwrap()
+                    .0,
+                409
+            );
+        }
     }
 }

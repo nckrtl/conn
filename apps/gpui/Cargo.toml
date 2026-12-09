@@ -23,6 +23,7 @@ conn-image-cache = { path = "../../crates/conn-image-cache" }
 conn-markdown = { path = "crates/conn-markdown" }
 conn-mcp-client = { path = "../../crates/conn-mcp-client" }
 conn-orbit = { path = "../../crates/conn-orbit" }
+conn-panel-browser = { path = "crates/conn-panel-browser" }
 conn-panel-database = { path = "crates/conn-panel-database" }
 conn-panel-device = { path = "crates/conn-panel-device" }
 conn-panel-diff = { path = "crates/conn-panel-diff" }

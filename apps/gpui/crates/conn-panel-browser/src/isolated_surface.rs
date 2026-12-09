@@ -32,13 +32,15 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use super::input::{map_cursor_style, map_modifiers, map_mouse_button};
-use super::local_page::{LocalPage, random_hex};
-use super::protocol::MAX_MESSAGE_BYTES;
-use crate::a11y::ConnA11yExt as _;
-use crate::chat::color::hsla;
-use crate::panels::annotator_surfaces::{self, SurfaceHitTester};
+use crate::annotator_surfaces::{self, SurfaceHitTester};
+use crate::input::{map_cursor_style, map_modifiers, map_mouse_button};
+use crate::local_page::{LocalPage, random_hex};
 use crate::runtime_warmup;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::theme::hsla;
+
+/// Maximum serialized guest-message byte length accepted across the isolated surface bridge.
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 
 const SCROLL_LINE_PX: f32 = 40.0;
 const UI_TEXT_PX: f32 = 13.0;
@@ -61,7 +63,7 @@ pub(super) enum SurfacePhase {
 }
 
 /// A signed URL: a secret, so it never prints.
-pub(super) struct SecretUrl(pub(super) String);
+pub struct SecretUrl(pub String);
 
 impl fmt::Debug for SecretUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,7 +73,7 @@ impl fmt::Debug for SecretUrl {
 
 /// What the page tells the owner.
 #[derive(Debug)]
-pub(crate) enum SurfaceEvent {
+pub enum SurfaceEvent {
     /// The host page finished loading; its script is ready for [`IsolatedSurface::run_js`].
     /// `url` is the main frame's final URL, after redirects.
     PageLoaded { url: String },
@@ -90,11 +92,11 @@ pub(crate) enum SurfaceEvent {
 
 type DocumentStartHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-pub(crate) struct IsolatedSurface {
+pub struct IsolatedSurface {
     tokens: Tokens,
     ax_id: SharedString,
     ax_label: SharedString,
-    panel_clip: Option<crate::shell::CardClip>,
+    panel_clip: Option<conn_ui::chrome::CardClip>,
     prefix: Rc<RefCell<String>>,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
@@ -102,11 +104,11 @@ pub(crate) struct IsolatedSurface {
     /// Serves the host page; dropping it stops the server.
     _page_server: Option<LocalPage>,
     focus_handle: FocusHandle,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     last_release: Option<Point<Pixels>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     last_move: Option<(Point<Pixels>, bool)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<BrowserView>>>,
     /// Optional Annotator surface identity `(id, label)` published while this surface is visible.
@@ -195,7 +197,7 @@ fn apply_hidden(
 impl IsolatedSurface {
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
-    pub(super) fn new(
+    pub fn new(
         page: impl FnOnce(&str) -> String,
         ax_id: impl Into<SharedString>,
         ax_label: impl Into<SharedString>,
@@ -230,11 +232,11 @@ impl IsolatedSurface {
             page_url,
             _page_server: page_server,
             focus_handle: cx.focus_handle(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             last_release: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             last_move: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
@@ -272,11 +274,11 @@ impl IsolatedSurface {
     }
 
     /// Loads a web panel’s URL directly and clips its frames to the enclosing shell card.
-    pub(crate) fn new_url(
+    pub fn new_url(
         page_url: String,
         ax_id: impl Into<SharedString>,
         ax_label: impl Into<SharedString>,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         tokens: Tokens,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -295,11 +297,11 @@ impl IsolatedSurface {
             page_url,
             _page_server: None,
             focus_handle: cx.focus_handle(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             last_release: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             last_move: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
             annotator_surface: None,
@@ -335,11 +337,7 @@ impl IsolatedSurface {
     }
 
     /// Publishes this surface's live CEF viewport to Annotator under `(id, label)` while visible.
-    pub(crate) fn set_annotator_surface(
-        &mut self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-    ) {
+    pub fn set_annotator_surface(&mut self, id: impl Into<String>, label: impl Into<String>) {
         let next_id = id.into();
         if let Some((prev_id, _)) = &self.annotator_surface
             && *prev_id != next_id
@@ -351,24 +349,24 @@ impl IsolatedSurface {
 
     /// Returns a clone of the live CEF CDP handle once the offscreen view has been created.
     #[must_use]
-    pub(crate) fn cdp(&self) -> Option<conn_web::CdpHandle> {
+    pub fn cdp(&self) -> Option<conn_web::CdpHandle> {
         self.view.borrow().as_ref().and_then(BrowserView::cdp)
     }
 
     /// The page's automation channel once the offscreen view exists, for the preview host.
     #[must_use]
-    pub(crate) fn control(&self) -> Option<conn_web::PageControl> {
+    pub fn control(&self) -> Option<conn_web::PageControl> {
         self.view.borrow().as_ref().and_then(BrowserView::control)
     }
 
     /// Sets the per-surface random console prefix used to receive JSON messages via
     /// [`SurfaceEvent::Message`]. Call before the CEF view is created.
-    pub(crate) fn set_console_prefix(&mut self, prefix: String) {
+    pub fn set_console_prefix(&mut self, prefix: String) {
         *self.prefix.borrow_mut() = prefix;
     }
 
     /// Registers a document-start script hook invoked on each main-frame document boot.
-    pub(crate) fn set_document_start_script(
+    pub fn set_document_start_script(
         &mut self,
         hook: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) {
@@ -382,7 +380,7 @@ impl IsolatedSurface {
 
     /// Holds the page's main frame to `origin`: Chromium cancels every navigation and redirect
     /// off it before it commits, and a user's click there becomes [`SurfaceEvent::OpenTab`].
-    pub(crate) fn set_navigation_origin(&mut self, origin: Option<String>) {
+    pub fn set_navigation_origin(&mut self, origin: Option<String>) {
         if let Some(view) = self.view.borrow().as_ref() {
             view.set_navigation_origin(origin.clone());
         }
@@ -391,7 +389,7 @@ impl IsolatedSurface {
 
     /// Makes the page while the surface is hidden, at `bounds` until it is laid out, so an
     /// agent can drive it. Chromium starts first if it is not running yet.
-    pub(crate) fn make_view_while_hidden(&mut self, bounds: WebRect, cx: &mut Context<'_, Self>) {
+    pub fn make_view_while_hidden(&mut self, bounds: WebRect, cx: &mut Context<'_, Self>) {
         self.view_while_hidden.set(true);
         if self.last_bounds.get().is_none() {
             self.last_bounds.set(Some(bounds));
@@ -417,7 +415,7 @@ impl IsolatedSurface {
     /// Returns an error message when this surface cannot load its page (for example, Chromium
     /// failed to start or is disabled in tests).
     #[must_use]
-    pub(crate) fn unavailable_reason(&self) -> Option<String> {
+    pub fn unavailable_reason(&self) -> Option<String> {
         match &self.phase {
             SurfacePhase::Failed(why) => Some(why.clone()),
             SurfacePhase::PageUnavailable => Some("Web panel page is unavailable.".to_owned()),
@@ -428,13 +426,13 @@ impl IsolatedSurface {
         }
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+    pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens;
         cx.notify();
     }
 
     /// Hidden surfaces stop painting and mute; showing one starts the runtime if it had not.
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible.get() == visible {
             return;
         }
@@ -450,19 +448,19 @@ impl IsolatedSurface {
         cx.notify();
     }
 
-    pub(super) fn has_view(&self) -> bool {
+    pub fn has_view(&self) -> bool {
         self.view.borrow().is_some()
     }
 
     /// Runs `code` in the host page. The owner builds it from trusted text and JSON only.
-    pub(crate) fn run_js(&self, code: &str) {
+    pub fn run_js(&self, code: &str) {
         if let Some(view) = self.view.borrow().as_ref() {
             view.execute_javascript(code);
         }
     }
 
     /// Loads the host page again, which replaces everything the previous one held.
-    pub(crate) fn reload_page(&self) {
+    pub fn reload_page(&self) {
         if let Some(view) = self.view.borrow().as_ref() {
             view.load_url(&self.page_url);
         }
@@ -674,8 +672,12 @@ impl IsolatedSurface {
         });
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "panel-api"))]
-    pub(crate) fn set_frame_for_test(
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "macos",
+        feature = "panel-api"
+    ))]
+    pub fn set_frame_for_test(
         &mut self,
         frame: Option<Arc<RenderImage>>,
         cx: &mut Context<'_, Self>,
@@ -725,18 +727,18 @@ impl IsolatedSurface {
 
     /// Records a pointer event as the page receives it, view or not.
     fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.sent_pointer.push((_kind, _x, _y));
     }
 
     /// The pointer events sent to the page, in page coordinates.
-    #[cfg(test)]
-    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
         &self.sent_pointer
     }
 
-    #[cfg(test)]
-    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
         let bounds = self.last_bounds.get()?;
         Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
@@ -779,7 +781,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
             return;
         };
         self.note_sent("up", x, y);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.last_release = Some(event.position);
         }
@@ -800,7 +802,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
             return;
         };
         self.note_sent("move", x, y);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.last_move = Some((event.position, leave));
         }
@@ -995,7 +997,7 @@ impl Render for IsolatedSurface {
             },
             move |bounds, hitbox, window, cx| {
                 let corners = panel_clip.as_ref().map_or_else(
-                    || Corners::all(px(crate::chat::card_face::CARD_BODY_RADIUS_PX)),
+                    || Corners::all(px(conn_ui::chrome::CARD_BODY_RADIUS_PX)),
                     |clip| clip.frame_corners(bounds),
                 );
                 crate::web_pointer::listen(
@@ -1053,8 +1055,8 @@ impl Render for IsolatedSurface {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::panels::shots;
-    use crate::shell::{CardClip, CardJoin};
+    use crate::shots;
+    use conn_ui::chrome::{CardClip, CardJoin};
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, MouseButton, point};
 

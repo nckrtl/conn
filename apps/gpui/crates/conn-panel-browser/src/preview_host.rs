@@ -11,7 +11,7 @@
 //! [`panel_tab_id`]. Its handle carries a [`PagePolicy`]: navigation stays on the panel's origin,
 //! a panel whose bridge grants any capability runs no agent scripts, and no answer carries the
 //! bridge credentials of the panel's address. Each thread has its own page, and
-//! [`while_serving`] checks that the page still belongs to the requesting tab.
+//! `while_serving` checks that the page still belongs to the requesting tab.
 //!
 //! A panel remounts when its bridge grant changes, so a request is checked against the policy
 //! of the page it runs on once that page is ready, and reaches the page only while that policy
@@ -68,7 +68,7 @@ const OPEN_RETRY: Duration = Duration::from_secs(1);
 const PANEL_TAB_BIT: BrowserTabId = 1 << 63;
 
 /// The stable desktop-tab id of add-on `addon`'s panel in `owner`'s thread.
-pub(crate) fn panel_tab_id(owner: &PanelOwner, addon: &str) -> BrowserTabId {
+pub fn panel_tab_id(owner: &PanelOwner, addon: &str) -> BrowserTabId {
     // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in [&owner.environment, &owner.thread, addon] {
@@ -81,13 +81,13 @@ pub(crate) fn panel_tab_id(owner: &PanelOwner, addon: &str) -> BrowserTabId {
 }
 
 /// Whether `id` names a web-panel tab rather than a Browser tab.
-pub(crate) fn is_panel_tab(id: BrowserTabId) -> bool {
+pub fn is_panel_tab(id: BrowserTabId) -> bool {
     id & PANEL_TAB_BIT != 0
 }
 
 /// What the host asks the UI thread to do: the page lives in a GPUI entity.
 #[derive(Debug)]
-pub(crate) enum UiRequest {
+pub enum UiRequest {
     PanelRecordClosed {
         owner: PanelOwner,
         record: String,
@@ -122,7 +122,7 @@ pub(crate) enum UiRequest {
 
 /// What the host reads from a tab's page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PageFacts {
+pub struct PageFacts {
     pub url: String,
     pub title: String,
     pub loading: bool,
@@ -139,7 +139,7 @@ pub(crate) struct PageFacts {
 #[derive(Clone)]
 enum Page {
     Cef(PageControl),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Scripted(Arc<dyn Cdp>),
 }
 
@@ -147,7 +147,7 @@ impl Page {
     fn cdp(&self) -> Arc<dyn Cdp> {
         match self {
             Self::Cef(control) => Arc::new(CefCdp(control.cdp())),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(cdp) => cdp.clone(),
         }
     }
@@ -156,7 +156,7 @@ impl Page {
     fn control(&self) -> Option<&PageControl> {
         match self {
             Self::Cef(control) => Some(control),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Scripted(_) => None,
         }
     }
@@ -193,7 +193,7 @@ fn same_limits(a: &PagePolicy, b: &PagePolicy) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct BrowserHandle {
+pub struct BrowserHandle {
     facts: Mutex<PageFacts>,
     mount: Mutex<Mount>,
     dialog_listener: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -207,7 +207,7 @@ pub(crate) struct BrowserHandle {
 }
 
 /// Which web-panel tab the shared panel page shows now; see [`BrowserHandle::set_panel_gate`].
-pub(crate) type PanelGate = watch::Receiver<Option<BrowserTabId>>;
+pub type PanelGate = watch::Receiver<Option<BrowserTabId>>;
 
 impl std::fmt::Debug for BrowserHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -220,16 +220,16 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl BrowserHandle {
-    pub(crate) fn last_panel_call(&self) -> Option<Instant> {
+    pub fn last_panel_call(&self) -> Option<Instant> {
         *locked(&self.panel_calls)
     }
 
-    pub(crate) fn panel_busy(&self) -> bool {
+    pub fn panel_busy(&self) -> bool {
         Arc::strong_count(&self.panel_calls) > 1
     }
 
     /// Records the page's facts. Returns `true` if they changed.
-    pub(crate) fn set_facts(&self, facts: PageFacts) -> bool {
+    pub fn set_facts(&self, facts: PageFacts) -> bool {
         let mut held = locked(&self.facts);
         if *held == facts {
             return false;
@@ -238,12 +238,12 @@ impl BrowserHandle {
         true
     }
 
-    pub(crate) fn facts(&self) -> PageFacts {
+    pub fn facts(&self) -> PageFacts {
         locked(&self.facts).clone()
     }
 
     /// The tab's address and title while it has no page, so a status read can answer.
-    pub(crate) fn set_resting_facts(&self, url: &str, title: &str) {
+    pub fn set_resting_facts(&self, url: &str, title: &str) {
         if self.page().is_none() {
             let mut facts = locked(&self.facts);
             if facts.url != url || facts.title != title {
@@ -254,13 +254,13 @@ impl BrowserHandle {
     }
 
     /// The Chromium page came or went.
-    pub(crate) fn set_control(&self, control: Option<PageControl>) {
+    pub fn set_control(&self, control: Option<PageControl>) {
         self.set_page(control.map(Page::Cef));
     }
 
     /// A scripted page came or went, as a Chromium page does in the app.
-    #[cfg(test)]
-    pub(crate) fn set_scripted_page(&self, cdp: Option<Arc<dyn Cdp>>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_scripted_page(&self, cdp: Option<Arc<dyn Cdp>>) {
         self.set_page(cdp.map(Page::Scripted));
     }
 
@@ -319,7 +319,7 @@ impl BrowserHandle {
     /// What agents may do on the page. A change to what it allows starts a new generation:
     /// requests cleared before it no longer reach the page, and the page held now is not driven
     /// until a page comes under the new policy.
-    pub(crate) fn set_policy(&self, policy: PagePolicy) {
+    pub fn set_policy(&self, policy: PagePolicy) {
         let mut mount = locked(&self.mount);
         if !same_limits(&mount.policy, &policy) {
             mount.generation += 1;
@@ -335,7 +335,7 @@ impl BrowserHandle {
 
     /// For a web-panel tab, the page's record of whose thread it shows. `None` until the panel
     /// mounts.
-    pub(crate) fn set_panel_gate(&self, gate: Option<PanelGate>) {
+    pub fn set_panel_gate(&self, gate: Option<PanelGate>) {
         *locked(&self.panel_gate) = gate;
     }
 
@@ -379,7 +379,13 @@ async fn while_serving<T>(
 }
 
 /// Adapts the page's CEF CDP handle to the driver's [`Cdp`].
-pub(crate) struct CefCdp(pub(crate) CdpHandle);
+pub struct CefCdp(pub CdpHandle);
+
+impl std::fmt::Debug for CefCdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CefCdp").finish_non_exhaustive()
+    }
+}
 
 impl Cdp for CefCdp {
     fn send(&self, method: &str, params: Value) -> CdpFuture {
@@ -469,10 +475,10 @@ impl PageTarget for BrowserHandle {
 
 /// The handles of every tab the app knows, shared by the host and the Browser panel.
 #[derive(Debug, Default)]
-pub(crate) struct Handles(Mutex<HashMap<BrowserTabId, Arc<BrowserHandle>>>);
+pub struct Handles(Mutex<HashMap<BrowserTabId, Arc<BrowserHandle>>>);
 
 impl Handles {
-    pub(crate) fn get_or_create(&self, id: BrowserTabId) -> Arc<BrowserHandle> {
+    pub fn get_or_create(&self, id: BrowserTabId) -> Arc<BrowserHandle> {
         locked(&self.0).entry(id).or_default().clone()
     }
 
@@ -487,7 +493,7 @@ impl Handles {
 
 /// A browser tab, or web panel, the app holds.
 #[derive(Clone, Debug)]
-pub(crate) struct DesiredTab {
+pub struct DesiredTab {
     pub owner: PanelOwner,
     pub id: BrowserTabId,
     /// The address the tab shows or will load, and its title, while it has no page.
@@ -499,7 +505,7 @@ pub(crate) struct DesiredTab {
 
 /// An environment's connection, as the host needs it.
 #[derive(Clone)]
-pub(crate) struct EnvConnection {
+pub struct EnvConnection {
     pub environment: String,
     pub api: Arc<dyn PreviewApi>,
     /// The connection behind `api`, to tell a new connection from the same one. `None` in tests,
@@ -508,9 +514,18 @@ pub(crate) struct EnvConnection {
     pub connected: bool,
 }
 
+impl std::fmt::Debug for EnvConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvConnection")
+            .field("environment", &self.environment)
+            .field("connected", &self.connected)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EnvConnection {
     /// An environment reached through `connection`.
-    pub(crate) fn of(environment: String, connection: &Connection, connected: bool) -> Self {
+    pub fn of(environment: String, connection: &Connection, connected: bool) -> Self {
         Self {
             environment,
             api: Arc::new(connection.clone()),
@@ -611,7 +626,7 @@ struct HostedTab {
 }
 
 /// Hosts the app's browser tabs for agents.
-pub(crate) struct PreviewHost {
+pub struct PreviewHost {
     runtime: tokio::runtime::Handle,
     device: String,
     handles: Arc<Handles>,
@@ -634,7 +649,7 @@ impl std::fmt::Debug for PreviewHost {
 
 impl PreviewHost {
     /// A host that runs on `runtime`; `ui` carries what only the UI thread can do.
-    pub(crate) fn new(
+    pub fn new(
         runtime: tokio::runtime::Handle,
         device: String,
         ui: mpsc::UnboundedSender<UiRequest>,
@@ -651,16 +666,16 @@ impl PreviewHost {
         }
     }
 
-    pub(crate) fn handles(&self) -> Arc<Handles> {
+    pub fn handles(&self) -> Arc<Handles> {
         self.handles.clone()
     }
 
-    pub(crate) fn set_device_name(&mut self, device: String) {
+    pub fn set_device_name(&mut self, device: String) {
         self.device = device;
     }
 
     /// Brings the hosted tabs and environment links in line with what the app holds.
-    pub(crate) fn sync(&mut self, envs: Vec<EnvConnection>, tabs: Vec<DesiredTab>) {
+    pub fn sync(&mut self, envs: Vec<EnvConnection>, tabs: Vec<DesiredTab>) {
         let mut renewed = HashSet::new();
         for env in &envs {
             match self.envs.get(&env.environment) {
@@ -820,7 +835,7 @@ impl PreviewHost {
     }
 
     /// Reports each tab's navigation to its server (`preview.reportStatus`) when it changed.
-    pub(crate) fn report_status(&mut self) {
+    pub fn report_status(&mut self) {
         for (id, hosted) in &mut self.tabs {
             let Some(snapshot) = locked(&hosted.state.snapshot).clone() else {
                 continue;
@@ -854,7 +869,7 @@ impl PreviewHost {
     }
 
     /// Closes every hosted tab's record, for the app's quit. Waits a moment for the server.
-    pub(crate) fn close_all(&mut self) {
+    pub fn close_all(&mut self) {
         let mut closes = Vec::new();
         for (_, hosted) in self.tabs.drain() {
             hosted.task.abort();
@@ -889,7 +904,7 @@ impl PreviewHost {
 
     /// The browser tab whose record on `environment`'s server is `record`, for an agent's
     /// `panel_open` that names a desktop tab.
-    pub(crate) fn browser_tab_of(&self, environment: &str, record: &str) -> Option<BrowserTabId> {
+    pub fn browser_tab_of(&self, environment: &str, record: &str) -> Option<BrowserTabId> {
         self.tabs.iter().find_map(|(id, hosted)| {
             (!is_panel_tab(*id)
                 && hosted.environment == environment
@@ -900,7 +915,7 @@ impl PreviewHost {
         })
     }
 
-    pub(crate) fn panel_record_matches(
+    pub fn panel_record_matches(
         &self,
         tab: BrowserTabId,
         owner: &PanelOwner,
@@ -915,8 +930,8 @@ impl PreviewHost {
     }
 
     /// The hosted tabs, each with its server tab id once it has a record.
-    #[cfg(test)]
-    pub(crate) fn hosted_for_test(&self) -> Vec<(BrowserTabId, Option<String>)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hosted_for_test(&self) -> Vec<(BrowserTabId, Option<String>)> {
         let mut out: Vec<_> = self
             .tabs
             .iter()
@@ -1473,5 +1488,5 @@ fn request_navigation_url(input: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests;

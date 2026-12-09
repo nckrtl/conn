@@ -31,25 +31,25 @@ use super::web_bridge::{build_http_response, json_error_body, read_exact_body_by
 use crate::orbit_tasks::OrbitTasksRuntime;
 
 /// Bundled Linked items web panel id (`apps/gpui/panels/linked-items`).
-pub(crate) const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
+pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
 /// Bundled Tasks web panel id (`apps/gpui/panels/tasks`).
-pub(crate) const TASKS_ADDON_ID: &str = "tasks-addon";
+pub const TASKS_ADDON_ID: &str = "tasks-addon";
 /// Bundled Pull request + Inbox web panel id (`apps/gpui/panels/pull-request`).
-pub(crate) const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
+pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
 
 /// Capability allowing the bundled Linked items panel to call its allowlisted server RPCs.
-pub(crate) const CAPABILITY_CONN_RPC_LINKED_ITEMS: &str = "conn.rpc.linked_items";
+pub const CAPABILITY_CONN_RPC_LINKED_ITEMS: &str = "conn.rpc.linked_items";
 /// Capability allowing the bundled Pull request panel to call its allowlisted server RPCs and
 /// `POST /conn/pull-requests/diff`.
-pub(crate) const CAPABILITY_CONN_RPC_PULL_REQUESTS: &str = "conn.rpc.pull_requests";
+pub const CAPABILITY_CONN_RPC_PULL_REQUESTS: &str = "conn.rpc.pull_requests";
 /// Capability allowing the bundled Linked items panel to subscribe to its live SSE feeds.
-pub(crate) const CAPABILITY_CONN_EVENTS_LINKED_ITEMS: &str = "conn.events.linked_items";
+pub const CAPABILITY_CONN_EVENTS_LINKED_ITEMS: &str = "conn.events.linked_items";
 /// Capability allowing the bundled Tasks panel to subscribe to app-level Orbit NATS updates.
-pub(crate) const CAPABILITY_CONN_EVENTS_ORBIT_TASKS: &str = "conn.events.orbit_tasks";
+pub const CAPABILITY_CONN_EVENTS_ORBIT_TASKS: &str = "conn.events.orbit_tasks";
 /// Capability allowing the bundled Pull request panel to subscribe to PR refresh & shell SSE feeds.
-pub(crate) const CAPABILITY_CONN_EVENTS_PULL_REQUESTS: &str = "conn.events.pull_requests";
+pub const CAPABILITY_CONN_EVENTS_PULL_REQUESTS: &str = "conn.events.pull_requests";
 /// Capability allowing trusted bundled panels to dispatch allowlisted desktop shell intents.
-pub(crate) const CAPABILITY_CONN_HOST_ACTIONS: &str = "conn.host.actions";
+pub const CAPABILITY_CONN_HOST_ACTIONS: &str = "conn.host.actions";
 
 /// Maximum request body accepted by `/conn/rpc`, `/conn/pull-requests/diff`, and `/conn/host-action`.
 const MAX_HOST_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -103,7 +103,7 @@ const PULL_REQUESTS_RPC_METHODS: &[&str] = &[
 /// Returns `true` when `panel_id` is allowed to hold the bundled-only `conn.*` `capability`
 /// based on both the explicit `(panel_id, capability)` table and canonical bundle containment.
 #[must_use]
-pub(crate) fn bundled_host_capability_eligible(
+pub fn bundled_host_capability_eligible(
     panel_id: &str,
     capability: &str,
     served_root: Option<&Path>,
@@ -141,7 +141,7 @@ pub(crate) fn bundled_host_capability_eligible(
 /// Strictly allowlisted desktop shell intents dispatched by bundled panels via `POST /conn/host-action`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
-pub(crate) enum HostPanelAction {
+pub enum HostPanelAction {
     #[serde(rename_all = "camelCase")]
     OpenPullRequest {
         #[serde(default)]
@@ -192,13 +192,13 @@ pub(crate) enum HostPanelAction {
 
 /// Live host handles wired into [`super::web_bridge::WebBridge`] for trusted bundled panels.
 #[derive(Clone, Default)]
-pub(crate) struct HostBridgeRuntime {
+pub struct HostBridgeRuntime {
     /// Dynamic owning thread [`Connection`] (`primary` or linked environment).
-    pub(crate) connection: Option<watch::Receiver<Option<Connection>>>,
+    pub connection: Option<watch::Receiver<Option<Connection>>>,
     /// App-owned Orbit Tasks NATS runtime for `conn.events.orbit_tasks`.
-    pub(crate) orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
+    pub orbit_tasks: Option<Arc<OrbitTasksRuntime>>,
     /// Channel delivering validated [`HostPanelAction`] intents to `WebPanelHost`.
-    pub(crate) host_action_tx: Option<mpsc::Sender<HostPanelAction>>,
+    pub host_action_tx: Option<mpsc::Sender<HostPanelAction>>,
 }
 
 impl fmt::Debug for HostBridgeRuntime {
@@ -212,14 +212,15 @@ impl fmt::Debug for HostBridgeRuntime {
 }
 
 /// Shared state held inside `BridgeState` for `/conn/*` endpoints.
-pub(crate) struct HostBridgeState {
-    pub(crate) local_origin: String,
-    pub(crate) runtime: HostBridgeRuntime,
+#[derive(Debug)]
+pub struct HostBridgeState {
+    pub local_origin: String,
+    pub runtime: HostBridgeRuntime,
     active_sse: Arc<AtomicUsize>,
 }
 
 impl HostBridgeState {
-    pub(crate) fn new(local_origin: String, runtime: HostBridgeRuntime) -> Self {
+    pub fn new(local_origin: String, runtime: HostBridgeRuntime) -> Self {
         Self {
             local_origin,
             runtime,
@@ -250,11 +251,7 @@ struct ConnRpcRequest {
 /// Checks whether `method` (and for `orchestration.dispatchCommand`, its `payload.type`) is
 /// permitted by `capabilities`.
 #[must_use]
-pub(crate) fn is_conn_rpc_allowed(
-    capabilities: &HashSet<String>,
-    method: &str,
-    payload: &Value,
-) -> bool {
+pub fn is_conn_rpc_allowed(capabilities: &HashSet<String>, method: &str, payload: &Value) -> bool {
     if method == "orchestration.dispatchCommand" {
         if !capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS) {
             return false;
@@ -281,7 +278,7 @@ pub(crate) fn is_conn_rpc_allowed(
 /// rejecting leading/trailing whitespace and ASCII control characters so WHATWG URL parsing
 /// cannot diverge from OS URL launchers (`open`).
 #[must_use]
-pub(crate) fn is_http_or_https_url(raw: &str) -> bool {
+pub fn is_http_or_https_url(raw: &str) -> bool {
     if raw.is_empty() || raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
@@ -292,7 +289,7 @@ pub(crate) fn is_http_or_https_url(raw: &str) -> bool {
 }
 
 /// Validates both capability authorization and payload invariants for a [`HostPanelAction`].
-pub(crate) fn validate_host_action(
+pub fn validate_host_action(
     capabilities: &HashSet<String>,
     action: &HostPanelAction,
 ) -> Result<(), (u16, &'static str)> {
@@ -385,14 +382,14 @@ pub(crate) fn validate_host_action(
 
 /// Returns `true` if `capabilities` grants at least one `conn.rpc.*` capability.
 #[must_use]
-pub(crate) fn has_any_conn_rpc_capability(capabilities: &HashSet<String>) -> bool {
+pub fn has_any_conn_rpc_capability(capabilities: &HashSet<String>) -> bool {
     capabilities.contains(CAPABILITY_CONN_RPC_LINKED_ITEMS)
         || capabilities.contains(CAPABILITY_CONN_RPC_PULL_REQUESTS)
 }
 
 /// Returns `true` if `capabilities` grants at least one `conn.events.*` subscription.
 #[must_use]
-pub(crate) fn has_any_conn_events_capability(capabilities: &HashSet<String>) -> bool {
+pub fn has_any_conn_events_capability(capabilities: &HashSet<String>) -> bool {
     capabilities.contains(CAPABILITY_CONN_EVENTS_LINKED_ITEMS)
         || capabilities.contains(CAPABILITY_CONN_EVENTS_ORBIT_TASKS)
         || capabilities.contains(CAPABILITY_CONN_EVENTS_PULL_REQUESTS)
@@ -423,7 +420,7 @@ fn client_error_response(err: ClientError, cors: &str) -> Vec<u8> {
 }
 
 /// Handles `POST /conn/rpc`.
-pub(crate) async fn handle_conn_rpc(
+pub async fn handle_conn_rpc(
     stream: &mut TcpStream,
     origin: Option<&str>,
     body_prefix: Vec<u8>,
@@ -515,7 +512,7 @@ pub(crate) async fn handle_conn_rpc(
 }
 
 /// Handles `POST /conn/pull-requests/diff`, proxying `conn.pull_request_diff_page(...)`.
-pub(crate) async fn handle_conn_pull_request_diff(
+pub async fn handle_conn_pull_request_diff(
     stream: &mut TcpStream,
     origin: Option<&str>,
     body_prefix: Vec<u8>,
@@ -593,7 +590,7 @@ pub(crate) async fn handle_conn_pull_request_diff(
 }
 
 /// Handles `POST /conn/host-action`.
-pub(crate) async fn handle_conn_host_action(
+pub async fn handle_conn_host_action(
     stream: &mut TcpStream,
     origin: Option<&str>,
     body_prefix: Vec<u8>,
@@ -832,7 +829,7 @@ impl Drop for ActiveServerStreams {
 
 /// Streams SSE events for `GET /conn/events`, handling auth/origin/capability checks, live
 /// `Connection` swaps, Orbit Tasks NATS updates, and clean cancellation on disconnect or shutdown.
-pub(crate) async fn handle_conn_events_sse(
+pub async fn handle_conn_events_sse(
     stream: &mut TcpStream,
     origin: Option<&str>,
     capabilities: &HashSet<String>,
@@ -1094,7 +1091,7 @@ mod tests {
     use conn_desktop::orbit::fixtures::{FixtureScenario, FixtureTransport};
 
     use super::*;
-    use crate::panels::web_bridge::{WebBridge, WebBridgeConfig};
+    use crate::web_bridge::{WebBridge, WebBridgeConfig};
 
     #[test]
     fn bundled_host_capability_requires_exact_panel_and_canonical_bundle_dir() {

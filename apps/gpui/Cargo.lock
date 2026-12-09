@@ -1288,6 +1288,7 @@ dependencies = [
  "conn-panel-terminal",
  "conn-preview-driver",
  "conn-process",
+ "conn-settings-ui",
  "conn-state",
  "conn-state-testkit",
  "conn-theme",
@@ -1627,6 +1628,28 @@ dependencies = [
 name = "conn-process"
 version = "0.1.0"
 dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "conn-settings-ui"
+version = "0.1.0"
+dependencies = [
+ "conn-assets",
+ "conn-client",
+ "conn-contract",
+ "conn-desktop",
+ "conn-panel-files",
+ "conn-panel-terminal",
+ "conn-state",
+ "conn-theme",
+ "conn-ui",
+ "futures",
+ "gpui-kit",
+ "gpui-pre-apple",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

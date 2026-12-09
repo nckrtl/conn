@@ -24,7 +24,7 @@ use super::{
     BoxFuture, LocalPasswordsBackend, PasswordsView, SecretsLoad, ServerPasswordsBackend,
     update_test_login_input,
 };
-use crate::theme::apply_kit_theme;
+use conn_ui::theme::apply_kit_theme;
 
 #[derive(Clone)]
 struct FakeLocalBackend {
@@ -209,7 +209,7 @@ impl ServerPasswordsBackend for FakeServerBackend {
 
 fn config_with_autofill(block_scripts: bool, allow_subdomains: bool) -> Arc<ServerConfigState> {
     let mut snapshot: Value = serde_json::from_str(include_str!(
-        "../../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
     ))
     .expect("fixture is JSON");
     snapshot["config"]["settings"]["credentialAutofill"] = json!({
@@ -975,7 +975,7 @@ fn vault_provider_row_covers_ok_locked_unavailable_and_recheck(cx: &mut TestAppC
     );
 }
 
-/// Local backend whose Vault check runs the real `VaultClient` and `crate::live::RT` path
+/// Local backend whose Vault check runs the real `VaultClient` and `conn_ui::RT` path
 /// against a fake `--conn-bridge` binary. Vaultwarden calls stay on the in-memory fake.
 struct BridgeVaultBackend {
     base: FakeLocalBackend,
@@ -1240,8 +1240,8 @@ fn vaultwarden_zero_and_single_collection_check_edges(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn settings_modal_nav_and_search_include_passwords(cx: &mut TestAppContext) {
-    use crate::orbit_sync::OrbitSettingsInfo;
-    use crate::settings::{SettingsConnectionInfo, SettingsModal, SettingsPage};
+    use crate::orbit_info::OrbitSettingsInfo;
+    use crate::{SettingsConnectionInfo, SettingsModal, SettingsPage};
 
     let local = Arc::new(FakeLocalBackend::new());
     let local_for_modal = Arc::clone(&local);

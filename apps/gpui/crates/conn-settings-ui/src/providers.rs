@@ -34,8 +34,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::controls::{settings_row, settings_section};
-use crate::a11y::ConnA11yExt as _;
-use crate::theme::{hsla, hsla_alpha};
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::theme::{hsla, hsla_alpha};
 
 /// What [`ProvidersView::new`] starts from.
 pub(crate) struct ProvidersInit {
@@ -445,7 +445,7 @@ pub(crate) fn styled_button(
 ) -> AnyElement {
     let disabled_primary = primary && on_click.is_none();
     let (primary_bg, primary_fg) = if disabled_primary {
-        crate::theme::disabled_primary(tokens)
+        conn_ui::theme::disabled_primary(tokens)
     } else {
         (hsla(tokens.primary), hsla(tokens.primary_foreground))
     };

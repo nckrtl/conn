@@ -27,7 +27,7 @@ mod preview_host;
 mod render_stats;
 mod runtime_warmup;
 mod screen_anchor;
-mod settings;
+pub(crate) use conn_settings_ui as settings;
 mod shell;
 mod sidebar;
 mod stderr_log;

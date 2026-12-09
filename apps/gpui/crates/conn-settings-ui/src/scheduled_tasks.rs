@@ -29,16 +29,16 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 
-use crate::a11y::ConnA11yExt as _;
-use crate::icons;
-use crate::settings::controls::{pill_switch, settings_row, settings_section};
-use crate::theme::hsla;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::controls::{pill_switch, settings_row, settings_section};
+use conn_ui::icons;
+use conn_ui::theme::hsla;
 
 /// Lightweight project entry passed from `ConnApp` into Settings › Scheduled tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScheduledTaskProjectOption {
-    pub(crate) id: String,
-    pub(crate) name: String,
+pub struct ScheduledTaskProjectOption {
+    pub id: String,
+    pub name: String,
 }
 
 const WEEKDAY_ORDER: [(i64, &str); 7] = [
@@ -1032,7 +1032,7 @@ impl ScheduledTasksView {
                                         .bg(hsla(self.tokens.shell_control))
                                         .border_1()
                                         .border_color(hsla(self.tokens.shell_control_raised_border))
-                                        .font_family(crate::theme::MONO_FONT)
+                                        .font_family(conn_ui::theme::MONO_FONT)
                                         .text_size(px(11.0))
                                         .text_color(muted)
                                         .truncate()
@@ -1757,7 +1757,7 @@ impl ScheduledTasksView {
                             .p(px(10.0))
                             .rounded(px(6.0))
                             .bg(hsla(self.tokens.shell_control))
-                            .font_family(crate::theme::MONO_FONT)
+                            .font_family(conn_ui::theme::MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(fg)
                             .child(body),

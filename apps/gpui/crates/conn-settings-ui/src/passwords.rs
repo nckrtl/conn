@@ -46,9 +46,9 @@ use super::controls::{
     settings_section_with_header_action,
 };
 use super::providers::styled_button;
-use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::MODAL_LAYER_PRIORITY;
-use crate::theme::{hsla, hsla_alpha};
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::MODAL_LAYER_PRIORITY;
+use conn_ui::theme::{hsla, hsla_alpha};
 
 const DEFAULT_VAULTWARDEN_SERVER: &str = "https://vault.orbit";
 const DEFAULT_BLOCK_SCRIPTS_AFTER_FILL: bool = true;
@@ -74,13 +74,13 @@ pub(crate) trait LocalPasswordsBackend: Send + Sync + 'static {
 }
 
 /// Production backend bridging `conn_desktop::vaultwarden` and `conn_desktop::vault` onto
-/// `crate::live::RT`.
+/// `conn_ui::RT`.
 struct LiveLocalPasswordsBackend;
 
 impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
     fn vw_status(&self) -> BoxFuture<Result<Option<vw::Connection>, String>> {
         Box::pin(async move {
-            let task = crate::live::RT.spawn(async move {
+            let task = conn_ui::RT.spawn(async move {
                 vw::status().await.map_err(|err| {
                     let msg = err.to_string();
                     if msg.trim().is_empty() {
@@ -99,7 +99,7 @@ impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
 
     fn vw_check(&self, account: vw::Account) -> BoxFuture<Result<Vec<vw::Collection>, String>> {
         Box::pin(async move {
-            let task = crate::live::RT
+            let task = conn_ui::RT
                 .spawn(async move { vw::check(&account).await.map_err(|err| err.to_string()) });
             match task.await {
                 Ok(res) => res,
@@ -114,7 +114,7 @@ impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
         collection: vw::Collection,
     ) -> BoxFuture<Result<vw::Connection, String>> {
         Box::pin(async move {
-            let task = crate::live::RT.spawn(async move {
+            let task = conn_ui::RT.spawn(async move {
                 vw::save(&account, &collection)
                     .await
                     .map_err(|err| err.to_string())
@@ -128,7 +128,7 @@ impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
 
     fn vw_disconnect(&self) -> BoxFuture<Result<(), String>> {
         Box::pin(async move {
-            let task = crate::live::RT
+            let task = conn_ui::RT
                 .spawn(async move { vw::disconnect().await.map_err(|err| err.to_string()) });
             match task.await {
                 Ok(res) => res,
@@ -142,7 +142,7 @@ impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
     }
 }
 
-/// Asks the Vault bridge behind `client` for its login status on `crate::live::RT`.
+/// Asks the Vault bridge behind `client` for its login status on `conn_ui::RT`.
 fn vault_status_via(client: VaultClient) -> BoxFuture<VaultLoginsResponse> {
     Box::pin(async move {
         if !client.is_installed() {
@@ -152,7 +152,7 @@ fn vault_status_via(client: VaultClient) -> BoxFuture<VaultLoginsResponse> {
                 error: Some("Vault is not installed on this Mac.".to_owned()),
             };
         }
-        let task = crate::live::RT.spawn(async move { client.login_status().await });
+        let task = conn_ui::RT.spawn(async move { client.login_status().await });
         task.await.unwrap_or_else(|_| VaultLoginsResponse {
             status: VaultLoginsStatus::Error,
             items: Vec::new(),
@@ -1249,7 +1249,7 @@ impl PasswordsView {
             .line_height(px(self.geometry.ui_line_height_px))
             .text_color(trigger_color)
             .child(div().min_w_0().truncate().child(trigger_text))
-            .child(crate::panels::header::superhero_icon(
+            .child(conn_ui::icons::superhero_icon(
                 "superhero/chevron-down.svg",
                 12.0,
                 muted,
@@ -1967,7 +1967,7 @@ fn busy_button(
 ) -> AnyElement {
     let disabled_primary = primary && on_click.is_none();
     let (primary_bg, primary_fg) = if disabled_primary {
-        crate::theme::disabled_primary(tokens)
+        conn_ui::theme::disabled_primary(tokens)
     } else {
         (hsla(tokens.primary), hsla(tokens.primary_foreground))
     };
@@ -1978,7 +1978,7 @@ fn busy_button(
     };
     let hover = hsla(tokens.shell_highlight);
     let spinner = busy.then(|| {
-        crate::panels::header::superhero_icon("superhero/spinner.svg", 12.0, fg).with_animation(
+        conn_ui::icons::superhero_icon("superhero/spinner.svg", 12.0, fg).with_animation(
             SharedString::from(format!("{ax_id}-spinner")),
             Animation::new(std::time::Duration::from_secs(1)).repeat(),
             |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),

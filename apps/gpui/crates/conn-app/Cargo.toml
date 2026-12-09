@@ -33,6 +33,7 @@ conn-panel-proto.workspace = true
 conn-panel-terminal.workspace = true
 conn-preview-driver.workspace = true
 conn-process.workspace = true
+conn-settings-ui.workspace = true
 conn-contract.workspace = true
 conn-state.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }

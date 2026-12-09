@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use super::ScheduledTaskProjectOption;
 use super::controls::{pill_switch, settings_row, settings_section};
 use super::providers::styled_button;
-use crate::a11y::ConnA11yExt as _;
-use crate::theme::hsla;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::theme::hsla;
 
 /// The action form while it is open.
 struct Form {
@@ -1086,11 +1086,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::theme::apply_kit_theme;
+    use conn_ui::theme::apply_kit_theme;
 
     fn config() -> Arc<ServerConfigState> {
         let mut snapshot: Value = serde_json::from_str(include_str!(
-            "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+            "../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
         ))
         .expect("fixture is JSON");
         snapshot["config"]["settings"]["defaultThreadEnvMode"] = json!("local");

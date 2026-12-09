@@ -25,10 +25,10 @@ use gpui_kit::{
 };
 
 use super::{ProvidersView, settings_section};
-use crate::a11y::ConnA11yExt as _;
-use crate::panels::chrome::ConnTooltipExt as _;
-use crate::settings::controls::pill_switch;
-use crate::theme::hsla;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::ConnTooltipExt as _;
+use conn_ui::controls::pill_switch;
+use conn_ui::theme::hsla;
 
 const ICON_STAR: &str = "superhero/star.svg";
 const ICON_UP: &str = "superhero/arrow-up.svg";
@@ -740,7 +740,7 @@ impl ProvidersView {
             .justify_center()
             .size(px(22.0))
             .rounded(px(5.0))
-            .child(crate::icons::concept(icon, 12.0, color));
+            .child(conn_ui::icons::concept(icon, 12.0, color));
         match on_click {
             Some(on_click) => base
                 .cursor_pointer()
@@ -1038,7 +1038,7 @@ impl ProvidersView {
             name = name.child(
                 div()
                     .truncate()
-                    .font_family(crate::theme::MONO_FONT)
+                    .font_family(conn_ui::theme::MONO_FONT)
                     .text_size(px(11.0))
                     .text_color(hsla(tokens.muted_foreground))
                     .child(model.slug.clone()),

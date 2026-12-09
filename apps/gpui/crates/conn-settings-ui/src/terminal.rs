@@ -2,7 +2,7 @@
 //!
 //! Web Conn's Typography page has the terminal font family, size and line height; this page
 //! adds the font weight, letter spacing and cursor that a terminal also needs. Values live in
-//! [`crate::terminal_settings`], which saves them and repaints every window.
+//! [`conn_panel_terminal::settings`], which saves them and repaints every window.
 
 use conn_state::terminal_settings::{
     CursorStyle, FONT_WEIGHT_STEP, FONT_WEIGHTS, TerminalSettings, clamp_weight_to_axis,
@@ -17,11 +17,11 @@ use gpui_kit::{
 
 use super::SettingsModal;
 use super::controls::{pill_switch, settings_bare_section, settings_row, settings_section};
-use crate::a11y::ConnA11yExt as _;
-use crate::fonts::axes::{FamilyWeights, family_weights};
-use crate::panels::chrome::{MenuEntry, MenuRow, dropdown_menu};
-use crate::terminal_settings;
-use crate::theme::hsla;
+use conn_assets::fonts::axes::{FamilyWeights, family_weights};
+use conn_panel_terminal::settings as terminal_settings;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{MenuEntry, MenuRow, dropdown_menu};
+use conn_ui::theme::hsla;
 use gpui_kit::prelude::FluentBuilder as _;
 
 const CONTROL_H_PX: f32 = 28.0;
@@ -34,7 +34,7 @@ const WEIGHT_READOUT_W_PX: f32 = 32.0;
 /// The font family the terminal draws with: the saved one, else the theme's monospace font.
 fn effective_family(settings: &TerminalSettings) -> String {
     if settings.font_family.is_empty() {
-        crate::theme::MONO_FONT.to_owned()
+        conn_ui::theme::MONO_FONT.to_owned()
     } else {
         settings.font_family.clone()
     }
@@ -264,8 +264,8 @@ impl SettingsModal {
 
         // The example sits under the rows, in the terminal's colours and the settings above, with
         // no card around it: the terminal box carries its own border (Nick, #336).
-        let example = crate::panels::terminal_demo::render_terminal_demo(&settings, tokens)
-            .into_any_element();
+        let example =
+            conn_panel_terminal::demo::render_terminal_demo(&settings, tokens).into_any_element();
         div()
             .flex()
             .flex_col()
@@ -353,7 +353,7 @@ impl SettingsModal {
                         cx.notify();
                     }))
                     .child(div().min_w_0().truncate().child(weight_label(current)))
-                    .child(crate::panels::header::superhero_icon(
+                    .child(conn_ui::icons::superhero_icon(
                         "superhero/chevron-down.svg",
                         12.0,
                         muted,
@@ -394,7 +394,7 @@ impl SettingsModal {
                         "terminal-font-weight-menu",
                         tokens,
                         entries,
-                        crate::theme::MONO_FONT.into(),
+                        conn_ui::theme::MONO_FONT.into(),
                         CONTROL_H_PX,
                     ));
                 }

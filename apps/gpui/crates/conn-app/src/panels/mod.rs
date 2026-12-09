@@ -114,7 +114,6 @@ use conn_panel_mcp as mcp;
 mod pull_request;
 mod tasks;
 pub(crate) use conn_panel_terminal as terminal;
-pub(crate) use conn_panel_terminal::demo as terminal_demo;
 #[cfg(feature = "panel-api")]
 mod nodes_relay;
 mod web_bridge;

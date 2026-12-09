@@ -36,9 +36,9 @@ use gpui_kit::{
 use serde_json::Value;
 
 use super::{ProvidersView, settings_row, settings_section};
-use crate::a11y::ConnA11yExt as _;
-use crate::settings::controls::pill_switch;
-use crate::theme::hsla;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::controls::pill_switch;
+use conn_ui::theme::hsla;
 
 /// What an input commits.
 #[derive(Clone, Copy, Debug)]
@@ -916,7 +916,7 @@ impl ProvidersView {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(crate::icons::provider_mark(
+            .child(conn_ui::icons::provider_mark(
                 &row.driver,
                 16.0,
                 hsla(tokens.foreground),

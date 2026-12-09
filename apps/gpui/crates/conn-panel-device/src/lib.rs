@@ -11,7 +11,7 @@ mod stream;
 mod ui;
 mod workspace;
 
-use crate::a11y::ConnA11yExt as _;
+use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -45,7 +45,7 @@ use gpui_kit::{
     Render, RenderImage, SharedString, Styled, Window, div, px,
 };
 
-use super::annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, PendingPinDraft};
+use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, PendingPinDraft};
 
 use self::hosts::{
     EasAccountCheckState, HostConfigScreen, SavedHostConfigs, SimlockIdentityCheckState,
@@ -68,9 +68,10 @@ use self::ui::{
     outline_sm_button,
 };
 use self::workspace::{ToolsInputs, WorkspaceMenu, render_workspace};
-use super::chrome::{self, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
-use super::color::to_hsla;
-use super::header::{CONTROL_RADIUS_PX, superhero_icon};
+use conn_ui::chrome::CONTROL_RADIUS_PX;
+use conn_ui::chrome::{self, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 /// How long the panel waits for `device.list` before it leaves the loading view. The server
 /// waits up to 30 s for the device hub alone, and may install tools first.
@@ -86,7 +87,7 @@ struct ScopedOperation {
 }
 
 /// The Device panel entity.
-pub(crate) struct DevicePanel {
+pub struct DevicePanel {
     tokens: Tokens,
     connection: Option<Connection>,
     workspace_root: Option<String>,
@@ -171,7 +172,7 @@ pub(crate) struct DevicePanel {
     screenshot_notice: Option<String>,
 
     // Shared project annotations queue & click-to-annotate state.
-    pub(super) annotations: AnnotationUiState,
+    pub(crate) annotations: AnnotationUiState,
 }
 
 impl EventEmitter<AnnotationAction> for DevicePanel {}
@@ -205,7 +206,7 @@ impl Drop for DevicePanel {
 }
 
 impl DevicePanel {
-    pub(crate) fn new(
+    pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
         window: &mut Window,
@@ -286,7 +287,7 @@ impl DevicePanel {
         panel
     }
 
-    pub(crate) fn sync_annotations(
+    pub fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
         project_ready: bool,
@@ -296,7 +297,7 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(super) fn submit_pending_annotation(
+    pub(crate) fn submit_pending_annotation(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -332,7 +333,7 @@ impl DevicePanel {
         self.annotations.saving = true;
         self.annotations.save_error = None;
         let panel = cx.entity().downgrade();
-        let reply = super::annotations::CreateReply::new(move |result, cx| {
+        let reply = conn_annotations::CreateReply::new(move |result, cx| {
             let _ = panel.update(cx, |panel, cx| {
                 panel.annotations.saving = false;
                 match result {
@@ -351,7 +352,7 @@ impl DevicePanel {
 
     /// Shows or hides the device panel. When hidden, the live stream tears down immediately so
     /// nothing decodes in the background; when shown again, the active device reconnects.
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible == visible {
             return;
         }
@@ -572,14 +573,14 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn reconnect_stream(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn reconnect_stream(&mut self, cx: &mut Context<'_, Self>) {
         self.stop_stream_session(cx);
         self.sync_stream_session(cx);
         cx.notify();
     }
 
     /// Foreground app ID preferring live `/appstate` SSE over the last `device.detail` snapshot.
-    pub(super) fn effective_foreground_app_id(&self) -> Option<&str> {
+    pub(crate) fn effective_foreground_app_id(&self) -> Option<&str> {
         match &self.live_foreground_app {
             Some(Some(live)) => Some(live.id.as_str()),
             Some(None) => None,
@@ -607,7 +608,7 @@ impl DevicePanel {
         is_simlock || device.platform == DevicePlatform::Ios
     }
 
-    pub(super) fn handle_screen_mouse_down(
+    pub(crate) fn handle_screen_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
@@ -675,7 +676,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn handle_screen_mouse_move(&mut self, event: &MouseMoveEvent) {
+    pub(crate) fn handle_screen_mouse_move(&mut self, event: &MouseMoveEvent) {
         let Some((last_x, last_y)) = self.active_touch else {
             return;
         };
@@ -708,7 +709,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn handle_screen_mouse_up(&mut self, event: &MouseUpEvent) {
+    pub(crate) fn handle_screen_mouse_up(&mut self, event: &MouseUpEvent) {
         if event.button != MouseButton::Left {
             return;
         }
@@ -743,7 +744,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn handle_screen_key_down(
+    pub(crate) fn handle_screen_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -847,7 +848,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn handle_screen_key_up(
+    pub(crate) fn handle_screen_key_up(
         &mut self,
         event: &KeyUpEvent,
         window: &mut Window,
@@ -872,7 +873,7 @@ impl DevicePanel {
         cx.stop_propagation();
     }
 
-    pub(super) fn press_hardware_button(&mut self, button: HardwareButton) {
+    pub(crate) fn press_hardware_button(&mut self, button: HardwareButton) {
         if !self.input_connected {
             return;
         }
@@ -881,7 +882,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn rotate_ios_device(&mut self) {
+    pub(crate) fn rotate_ios_device(&mut self) {
         let current = self
             .stream_screen
             .map_or(self.last_ios_orientation, |s| s.orientation);
@@ -897,7 +898,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn capture_screenshot(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn capture_screenshot(&mut self, cx: &mut Context<'_, Self>) {
         if self.screenshot_pending || !self.visible {
             return;
         }
@@ -943,11 +944,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(crate) fn set_connection(
-        &mut self,
-        connection: Option<Connection>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         self.connection = connection;
         self.workspace_root = None;
         self.thread_id = None;
@@ -958,14 +955,14 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+    pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens;
         cx.notify();
     }
 
     /// The latest server config. The saved hosts follow its settings, so a change made from
     /// another client shows here without reopening the screen.
-    pub(crate) fn set_server_config(
+    pub fn set_server_config(
         &mut self,
         config: Arc<conn_state::providers::ServerConfigState>,
         cx: &mut Context<'_, Self>,
@@ -980,7 +977,7 @@ impl DevicePanel {
     }
 
     /// The selected thread and its project folder.
-    pub(crate) fn set_thread(
+    pub fn set_thread(
         &mut self,
         workspace_root: Option<String>,
         thread_id: Option<String>,
@@ -1160,7 +1157,7 @@ impl DevicePanel {
         self.fetch_active_detail(cx);
     }
 
-    pub(super) fn fetch_active_detail(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn fetch_active_detail(&mut self, cx: &mut Context<'_, Self>) {
         let (Some(conn), Some(device)) = (self.connection.clone(), self.active_device().cloned())
         else {
             return;
@@ -1201,7 +1198,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn run_device_action(
+    pub(crate) fn run_device_action(
         &mut self,
         payload: DeviceActionInput,
         cx: &mut Context<'_, Self>,
@@ -1308,7 +1305,7 @@ impl DevicePanel {
     }
 
     #[cfg(test)]
-    pub(super) fn loading_for_test(&self) -> bool {
+    pub(crate) fn loading_for_test(&self) -> bool {
         self.active_device().is_none() && self.loading_without_device()
     }
 
@@ -1328,7 +1325,7 @@ impl DevicePanel {
         }
     }
 
-    pub(super) fn refresh_devices_for_setup(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn refresh_devices_for_setup(&mut self, cx: &mut Context<'_, Self>) {
         self.fetch_device_list(
             DeviceListInput {
                 update_tool: None,
@@ -1339,7 +1336,7 @@ impl DevicePanel {
         );
     }
 
-    pub(super) fn retry_host(&mut self, host_id: String, cx: &mut Context<'_, Self>) {
+    pub(crate) fn retry_host(&mut self, host_id: String, cx: &mut Context<'_, Self>) {
         self.retrying_host_id = Some(host_id.clone());
         self.fetch_device_list(
             DeviceListInput {
@@ -1351,7 +1348,7 @@ impl DevicePanel {
         );
     }
 
-    pub(super) fn inspect_tool_versions(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn inspect_tool_versions(&mut self, cx: &mut Context<'_, Self>) {
         self.fetch_device_list(
             DeviceListInput {
                 update_tool: None,
@@ -1362,7 +1359,7 @@ impl DevicePanel {
         );
     }
 
-    pub(super) fn update_device_tool(
+    pub(crate) fn update_device_tool(
         &mut self,
         tool: DeviceListInputUpdateTool,
         cx: &mut Context<'_, Self>,
@@ -1552,7 +1549,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn return_to_picker(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn return_to_picker(&mut self, cx: &mut Context<'_, Self>) {
         self.active_target = None;
         self.picker_forced = true;
         self.workspace_menu = None;
@@ -1562,7 +1559,7 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(super) fn close_active_device(&mut self, power_off: bool, cx: &mut Context<'_, Self>) {
+    pub(crate) fn close_active_device(&mut self, power_off: bool, cx: &mut Context<'_, Self>) {
         self.workspace_menu = None;
         let (Some(conn), Some(thread_id), Some(target)) = (
             self.connection.clone(),
@@ -1634,7 +1631,7 @@ impl DevicePanel {
         cx.notify();
     }
 
-    pub(super) fn test_ssh_host(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn test_ssh_host(&mut self, cx: &mut Context<'_, Self>) {
         let Some(conn) = self.connection.clone() else {
             return;
         };
@@ -1669,7 +1666,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn check_eas_account(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn check_eas_account(&mut self, cx: &mut Context<'_, Self>) {
         let Some(conn) = self.connection.clone() else {
             return;
         };
@@ -1715,7 +1712,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn check_simlock_identity(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn check_simlock_identity(&mut self, cx: &mut Context<'_, Self>) {
         let Some(conn) = self.connection.clone() else {
             return;
         };
@@ -1761,7 +1758,7 @@ impl DevicePanel {
         .detach();
     }
 
-    pub(super) fn save_ssh_host(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn save_ssh_host(&mut self, cx: &mut Context<'_, Self>) {
         let Ok(host) = (match &self.host_config {
             Some(HostConfigScreen::Ssh(form)) => form.validate(cx),
             _ => return,
@@ -1777,7 +1774,7 @@ impl DevicePanel {
         self.save_settings_patch(serde_json::json!({ "deviceHosts": next }), cx);
     }
 
-    pub(super) fn remove_ssh_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn remove_ssh_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         let next: Vec<_> = self
             .saved_hosts
             .ssh_hosts
@@ -1788,7 +1785,7 @@ impl DevicePanel {
         self.save_settings_patch(serde_json::json!({ "deviceHosts": next }), cx);
     }
 
-    pub(super) fn save_eas_host(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn save_eas_host(&mut self, cx: &mut Context<'_, Self>) {
         let Ok(host) = (match &self.host_config {
             Some(HostConfigScreen::Eas(form)) => form.validate(cx),
             _ => return,
@@ -1804,7 +1801,7 @@ impl DevicePanel {
         self.save_settings_patch(serde_json::json!({ "easDeviceHosts": next }), cx);
     }
 
-    pub(super) fn remove_eas_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn remove_eas_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         let next: Vec<_> = self
             .saved_hosts
             .eas_hosts
@@ -1815,7 +1812,7 @@ impl DevicePanel {
         self.save_settings_patch(serde_json::json!({ "easDeviceHosts": next }), cx);
     }
 
-    pub(super) fn save_simlock_host(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn save_simlock_host(&mut self, cx: &mut Context<'_, Self>) {
         let Ok(host) = (match &self.host_config {
             Some(HostConfigScreen::Simlock(form)) => form.validate(cx),
             _ => return,
@@ -1831,7 +1828,7 @@ impl DevicePanel {
         self.save_settings_patch(serde_json::json!({ "simlockDeviceHosts": next }), cx);
     }
 
-    pub(super) fn remove_simlock_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn remove_simlock_host(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         let next: Vec<_> = self
             .saved_hosts
             .simlock_hosts

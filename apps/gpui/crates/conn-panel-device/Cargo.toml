@@ -1,0 +1,30 @@
+[package]
+name = "conn-panel-device"
+description = "GPUI Device panel (iOS Simulator / Android Emulator streaming, input, setup, and hosts) for Conn."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-annotations.workspace = true
+conn-client.workspace = true
+conn-contract.workspace = true
+conn-state.workspace = true
+conn-theme.workspace = true
+conn-ui.workspace = true
+futures.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+conn-assets.workspace = true
+conn-ui = { workspace = true, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

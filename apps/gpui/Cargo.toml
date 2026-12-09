@@ -12,6 +12,7 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 # Local workspace crates; the shared GPUI-free core lives in the repo-root crates/ workspace.
+conn-annotations = { path = "crates/conn-annotations" }
 conn-api-client = { path = "../../crates/conn-api-client" }
 conn-assets = { path = "crates/conn-assets" }
 conn-cache = { path = "../../crates/conn-cache" }
@@ -24,6 +25,7 @@ conn-markdown = { path = "crates/conn-markdown" }
 conn-mcp-client = { path = "../../crates/conn-mcp-client" }
 conn-orbit = { path = "../../crates/conn-orbit" }
 conn-panel-database = { path = "crates/conn-panel-database" }
+conn-panel-device = { path = "crates/conn-panel-device" }
 conn-panel-diff = { path = "crates/conn-panel-diff" }
 conn-panel-files = { path = "crates/conn-panel-files" }
 conn-panel-laravel-toolbar = { path = "crates/conn-panel-laravel-toolbar" }

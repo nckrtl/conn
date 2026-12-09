@@ -1251,6 +1251,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-annotations"
+version = "0.1.0"
+dependencies = [
+ "conn-desktop",
+ "conn-state",
+ "conn-theme",
+ "conn-ui",
+ "gpui-kit",
+]
+
+[[package]]
 name = "conn-api-client"
 version = "0.1.0"
 dependencies = [
@@ -1267,6 +1278,7 @@ dependencies = [
 name = "conn-app"
 version = "0.1.0"
 dependencies = [
+ "conn-annotations",
  "conn-api-client",
  "conn-assets",
  "conn-cache",
@@ -1279,6 +1291,7 @@ dependencies = [
  "conn-markdown",
  "conn-mcp-client",
  "conn-panel-database",
+ "conn-panel-device",
  "conn-panel-diff",
  "conn-panel-files",
  "conn-panel-laravel-toolbar",
@@ -1497,6 +1510,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "conn-panel-device"
+version = "0.1.0"
+dependencies = [
+ "conn-annotations",
+ "conn-assets",
+ "conn-client",
+ "conn-contract",
+ "conn-state",
+ "conn-theme",
+ "conn-ui",
+ "futures",
+ "gpui-kit",
+ "image",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

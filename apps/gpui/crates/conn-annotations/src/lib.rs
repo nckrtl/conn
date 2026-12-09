@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared Browser & Device Annotation Queue popover, viewport pin overlay, and click-to-annotate
 //! inline comment composer (with Operator voice dictation).
 //!
@@ -22,11 +24,11 @@ use gpui_kit::{
     Subscription, Window, div, point, px,
 };
 
-use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
-use super::color::to_hsla;
-use super::header::{dropdown_glass_shadow, superhero_icon};
-use crate::a11y::ConnA11yExt as _;
-use crate::settings::controls::pill_switch_labeled;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _, dropdown_glass_shadow};
+use conn_ui::color::to_hsla;
+use conn_ui::controls::pill_switch_labeled;
+use conn_ui::icons::superhero_icon;
 use gpui_kit::TestSupportExt as _;
 
 const UI_TEXT_PX: f32 = 13.0;
@@ -39,7 +41,7 @@ const COMPOSER_WIDTH_PX: f32 = 296.0;
 
 /// Actions emitted by a panel's annotation controls up to `RightPanel` -> `ConnApp`.
 #[derive(Clone, Debug)]
-pub(crate) enum AnnotationAction {
+pub enum AnnotationAction {
     /// A new pin. The shell stamps the thread that owns the panel tab it was made in as the
     /// event arrives, and `annotations.create` queues it in that thread (or, for a new-thread
     /// draft, keeps it until the thread launches). `reply` hears the saved record, or why it
@@ -55,16 +57,16 @@ pub(crate) enum AnnotationAction {
 /// Tells the panel that made a pin how `annotations.create` went: the saved record, or the
 /// error to show next to the pin.
 #[derive(Clone)]
-pub(crate) struct CreateReply(Rc<dyn Fn(Result<AnnotationRecord, String>, &mut gpui_kit::App)>);
+pub struct CreateReply(Rc<dyn Fn(Result<AnnotationRecord, String>, &mut gpui_kit::App)>);
 
 impl CreateReply {
-    pub(crate) fn new(
+    pub fn new(
         reply: impl Fn(Result<AnnotationRecord, String>, &mut gpui_kit::App) + 'static,
     ) -> Self {
         Self(Rc::new(reply))
     }
 
-    pub(crate) fn send(&self, result: Result<AnnotationRecord, String>, cx: &mut gpui_kit::App) {
+    pub fn send(&self, result: Result<AnnotationRecord, String>, cx: &mut gpui_kit::App) {
         (self.0)(result, cx);
     }
 }
@@ -77,7 +79,7 @@ impl std::fmt::Debug for CreateReply {
 
 /// Which surface the annotation overlay is mounted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AnnotationSubject {
+pub enum AnnotationSubject {
     Page,
     Device,
 }
@@ -107,18 +109,18 @@ impl AnnotationSubject {
 
 /// Coordinates (and optional detected DOM element) of an annotation currently being authored.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PendingPinDraft {
-    pub(crate) point: AnnotationPinPoint,
+pub struct PendingPinDraft {
+    pub point: AnnotationPinPoint,
     /// Local pixel offset inside the viewport container (for placing the composer card).
-    pub(crate) local_x: f32,
-    pub(crate) local_y: f32,
+    pub local_x: f32,
+    pub local_y: f32,
     /// Exact DOM element detected under the cursor by the injected Browser detector script.
-    pub(crate) detected: Option<DetectedDomElement>,
+    pub detected: Option<DetectedDomElement>,
 }
 
 /// Operator voice dictation phase inside the inline annotation composer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AnnotationDictation {
+pub enum AnnotationDictation {
     #[default]
     Idle,
     Starting(String),
@@ -127,41 +129,54 @@ pub(crate) enum AnnotationDictation {
 }
 
 impl AnnotationDictation {
-    pub(crate) fn session_id(&self) -> Option<&str> {
+    pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::Idle => None,
             Self::Starting(id) | Self::Recording(id) | Self::Transcribing(id) => Some(id.as_str()),
         }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         !matches!(self, Self::Idle)
     }
 }
 
 /// Reusable per-surface annotation UI state owned by `BrowserPanel` and `DevicePanel`.
-pub(crate) struct AnnotationUiState {
-    pub(crate) subject: AnnotationSubject,
-    pub(crate) annotations: Vec<AnnotationRecord>,
-    pub(crate) project_ready: bool,
-    pub(crate) annotating: bool,
-    pub(crate) queue_open: bool,
-    pub(crate) confirming_remove: bool,
-    pub(crate) pending_pin: Option<PendingPinDraft>,
-    pub(crate) hovered_element: Option<DetectedDomElement>,
-    pub(crate) comment_input: Entity<InputState>,
-    pub(crate) dictation: AnnotationDictation,
-    pub(crate) dictation_error: Option<String>,
+pub struct AnnotationUiState {
+    pub subject: AnnotationSubject,
+    pub annotations: Vec<AnnotationRecord>,
+    pub project_ready: bool,
+    pub annotating: bool,
+    pub queue_open: bool,
+    pub confirming_remove: bool,
+    pub pending_pin: Option<PendingPinDraft>,
+    pub hovered_element: Option<DetectedDomElement>,
+    pub comment_input: Entity<InputState>,
+    pub dictation: AnnotationDictation,
+    pub dictation_error: Option<String>,
     /// The pending pin is on its way to the server: it stays open until the server answers.
-    pub(crate) saving: bool,
+    pub saving: bool,
     /// Why the server did not save the pending pin. The pin and its comment stay.
-    pub(crate) save_error: Option<String>,
+    pub save_error: Option<String>,
     next_seq: u64,
     _input_sub: Subscription,
 }
 
+impl std::fmt::Debug for AnnotationUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnnotationUiState")
+            .field("subject", &self.subject)
+            .field("annotations_len", &self.annotations.len())
+            .field("project_ready", &self.project_ready)
+            .field("annotating", &self.annotating)
+            .field("queue_open", &self.queue_open)
+            .field("saving", &self.saving)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AnnotationUiState {
-    pub(crate) fn new<V: 'static>(
+    pub fn new<V: 'static>(
         subject: AnnotationSubject,
         window: &mut Window,
         cx: &mut Context<'_, V>,
@@ -198,7 +213,7 @@ impl AnnotationUiState {
         }
     }
 
-    pub(crate) fn sync(&mut self, annotations: Vec<AnnotationRecord>, project_ready: bool) {
+    pub fn sync(&mut self, annotations: Vec<AnnotationRecord>, project_ready: bool) {
         self.annotations = annotations;
         self.project_ready = project_ready;
         if !project_ready {
@@ -210,11 +225,11 @@ impl AnnotationUiState {
     }
 
     #[must_use]
-    pub(crate) fn counts(&self) -> AnnotationQueueCounts {
+    pub fn counts(&self) -> AnnotationQueueCounts {
         count_annotations(&self.annotations)
     }
 
-    pub(crate) fn toggle_annotating(&mut self) {
+    pub fn toggle_annotating(&mut self) {
         if !self.project_ready {
             return;
         }
@@ -228,14 +243,14 @@ impl AnnotationUiState {
         }
     }
 
-    pub(crate) fn toggle_queue(&mut self) {
+    pub fn toggle_queue(&mut self) {
         self.queue_open = !self.queue_open;
         if !self.queue_open {
             self.confirming_remove = false;
         }
     }
 
-    pub(crate) fn begin_pin<V: 'static>(
+    pub fn begin_pin<V: 'static>(
         &mut self,
         draft: PendingPinDraft,
         window: &mut Window,
@@ -253,10 +268,10 @@ impl AnnotationUiState {
         });
     }
 
-    pub(crate) fn cancel_pin(&mut self) {
+    pub fn cancel_pin(&mut self) {
         if let Some(session_id) = self.dictation.session_id().map(str::to_owned) {
             self.dictation = AnnotationDictation::Idle;
-            crate::live::RT.spawn(async move {
+            conn_ui::RT.spawn(async move {
                 if let Ok(client) = OperatorClient::from_config() {
                     let _ = client.cancel(&session_id).await;
                 }
@@ -268,7 +283,7 @@ impl AnnotationUiState {
         self.pending_pin = None;
     }
 
-    pub(crate) fn next_annotation_id(&mut self) -> String {
+    pub fn next_annotation_id(&mut self) -> String {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let now_ms = SystemTime::now()
@@ -277,7 +292,7 @@ impl AnnotationUiState {
         format!("{}-{now_ms}-{seq}", self.subject.id_prefix())
     }
 
-    pub(crate) fn next_dictation_session_id(&mut self) -> String {
+    pub fn next_dictation_session_id(&mut self) -> String {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let now_ms = SystemTime::now()
@@ -286,7 +301,7 @@ impl AnnotationUiState {
         format!("conn-gpui-ann-{now_ms}-{seq}")
     }
 
-    pub(crate) fn append_transcript<V: 'static>(
+    pub fn append_transcript<V: 'static>(
         &mut self,
         transcript: &str,
         window: &mut Window,
@@ -312,7 +327,7 @@ impl AnnotationUiState {
 }
 
 /// Starts or stops Operator voice dictation for a host entity's [`AnnotationUiState`].
-pub(crate) fn toggle_annotation_dictation<V: 'static>(
+pub fn toggle_annotation_dictation<V: 'static>(
     window: &mut Window,
     cx: &mut Context<'_, V>,
     access: fn(&mut V) -> &mut AnnotationUiState,
@@ -332,7 +347,7 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
             });
             let sid_for_req = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
-                let start_res = crate::live::RT
+                let start_res = conn_ui::RT
                     .spawn(async move {
                         let client = OperatorClient::from_config()?;
                         client.start(&sid_for_req).await
@@ -383,7 +398,7 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
                 // Wait for Operator's own stop/hotkey completion while recording.
                 loop {
                     let sid_wait = session_id.clone();
-                    let wait_res = crate::live::RT
+                    let wait_res = conn_ui::RT
                         .spawn(async move {
                             let client = OperatorClient::from_config()?;
                             client.wait(&sid_wait).await
@@ -431,7 +446,7 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
             });
             let sid_stop = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
-                let stop_res = crate::live::RT
+                let stop_res = conn_ui::RT
                     .spawn(async move {
                         let client = OperatorClient::from_config()?;
                         client.stop(&sid_stop).await
@@ -461,7 +476,7 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
                 state.dictation_error = None;
                 cx.notify();
             });
-            crate::live::RT.spawn(async move {
+            conn_ui::RT.spawn(async move {
                 if let Ok(client) = OperatorClient::from_config() {
                     let _ = client.cancel(&session_id).await;
                 }
@@ -471,16 +486,23 @@ pub(crate) fn toggle_annotation_dictation<V: 'static>(
 }
 
 /// Callbacks wired into the floating Annotation Queue popover.
-pub(crate) struct QueuePopoverCallbacks {
-    pub(crate) on_toggle_annotating: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+pub struct QueuePopoverCallbacks {
+    pub on_toggle_annotating: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+    pub on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
+    pub on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
+    pub on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+}
+
+impl std::fmt::Debug for QueuePopoverCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuePopoverCallbacks")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Anchor placement for [`render_queue_popover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueuePopoverAnchor {
+pub enum QueuePopoverAnchor {
     /// Below the right edge of the Browser toolbar trigger.
     BelowRight,
     /// Left of the Device floating controls rail.
@@ -490,7 +512,7 @@ pub(crate) enum QueuePopoverAnchor {
 /// Conn's `isAnnotationToggleShortcut` (`apps/web/src/annotations/browserAnnotationKeyboard.ts`):
 /// `Cmd/Ctrl+Shift+A`, without Option. The page overlay binds the same chord.
 #[must_use]
-pub(crate) fn is_annotation_toggle_shortcut(keystroke: &gpui_kit::Keystroke) -> bool {
+pub fn is_annotation_toggle_shortcut(keystroke: &gpui_kit::Keystroke) -> bool {
     let m = &keystroke.modifiers;
     (m.platform || m.control) && m.shift && !m.alt && keystroke.key.eq_ignore_ascii_case("a")
 }
@@ -501,7 +523,7 @@ const POPOVER_RADIUS_PX: f32 = 14.0;
 const POPOVER_ROW_RADIUS_PX: f32 = 8.0;
 const POPOVER_ROW_PAD_X_PX: f32 = 10.0;
 /// The numbered circle in front of each annotation. Its outer size is fixed.
-pub(crate) const NUMBER_BADGE_PX: f32 = 18.0;
+pub const NUMBER_BADGE_PX: f32 = 18.0;
 /// The number inside the circle. Small enough that two digits keep room on both sides.
 const NUMBER_BADGE_TEXT_PX: f32 = 9.0;
 
@@ -516,7 +538,7 @@ fn popover_surface(tokens: &Tokens) -> conn_theme::Rgba {
 /// The name of an annotation's state and its status dot, mapped as T3's `StatusDotBadge` does:
 /// done is success, working is info. A question gets the warning colour. `Waiting` is the resting
 /// state, so it shows no dot.
-pub(crate) fn annotation_status(
+pub fn annotation_status(
     qstate: AnnotationQueueState,
     tokens: &Tokens,
 ) -> (&'static str, Option<conn_theme::Rgba>) {
@@ -601,7 +623,7 @@ fn annotation_switch_row(
 
 /// Renders the Conn-styled floating Annotation Queue popover (`AnnotationQueuePopover.tsx`),
 /// on the surface, border, radius, section and heading tokens of the thread Details card.
-pub(crate) fn render_queue_popover(
+pub fn render_queue_popover(
     state: &AnnotationUiState,
     tokens: &Tokens,
     anchor: QueuePopoverAnchor,
@@ -1018,7 +1040,7 @@ pub(crate) fn render_queue_popover(
 ///
 /// `viewport_size` is `(width_px, height_px)` of the host container; when `None`, pins wait until
 /// the first prepaint records bounds.
-pub(crate) fn render_pins_overlay(
+pub fn render_pins_overlay(
     state: &AnnotationUiState,
     tokens: &Tokens,
     viewport_size: Option<(f32, f32)>,
@@ -1243,14 +1265,21 @@ pub(crate) fn render_pins_overlay(
 }
 
 /// Callbacks for the inline pin comment composer card.
-pub(crate) struct PinComposerCallbacks {
-    pub(crate) on_submit: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_cancel: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
-    pub(crate) on_toggle_dictation: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+pub struct PinComposerCallbacks {
+    pub on_submit: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+    pub on_cancel: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+    pub on_toggle_dictation: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+}
+
+impl std::fmt::Debug for PinComposerCallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinComposerCallbacks")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Renders the inline annotation comment card anchored next to the clicked pin point.
-pub(crate) fn render_pin_composer(
+pub fn render_pin_composer(
     state: &AnnotationUiState,
     tokens: &Tokens,
     viewport_size: Option<(f32, f32)>,

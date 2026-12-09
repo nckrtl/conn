@@ -1,0 +1,113 @@
+---
+title: "Development & Checks"
+description: "Build, test, lint, and verification commands across Conn's three Cargo workspaces, SwiftUI iPhone app, and Mintlify documentation site."
+---
+
+Because Conn keeps **three independent Cargo workspaces**, an **XcodeGen SwiftUI project**, and this **Mintlify documentation site** in one repository, always run checks from the right workspace root and follow the repository's build hygiene rules (`AGENTS.md` and `.agents/skills/rust-build-hygiene/SKILL.md`).
+
+## Build & disk hygiene rules
+
+- **Use your own worktree** (`git worktree add`) when running concurrent sessions.
+- **Set `CARGO_INCREMENTAL=0`** for one-shot `check`, `clippy`, and `test` runs to avoid bloating `target/`.
+- **Check free disk space** before starting large Rust builds and remove private `target/` directories when a branch merges or goes idle. Never clear another checkout's target or a shared `CARGO_TARGET_DIR`.
+- **Never run `--release`** outside `tools/check.sh` or dedicated release scripts (and run `cargo clean --release` only on a private target you own).
+- **Track your own PIDs** and stop only processes you started — never run `killall` or `pkill`.
+
+## 1. Shared Rust Core (repo root `crates/`)
+
+Runs in seconds with no window server or macOS UI dependencies (`rust-version = "1.95"`):
+
+```bash
+CARGO_INCREMENTAL=0 cargo fmt --all -- --check
+CARGO_INCREMENTAL=0 cargo clippy --locked --workspace --all-targets -- -D warnings
+CARGO_INCREMENTAL=0 cargo test --locked --workspace
+```
+
+## 2. Conn Server (`apps/server/`)
+
+`apps/server` uses its own workspace (`rust-version = "1.99"`) and runs every `cargo` binary through `tools/cargo-runner` (sealed throwaway `HOME` and allow-listed `PATH`).
+
+```bash
+cd apps/server
+
+# Full verification suite: fmt, clippy (-D warnings), unit/integration tests,
+# wire decode checks, cargo deny, sealed-run proof, release build + examples,
+# capabilities.json gate, Orbit flows, and decoy-HOME canary check
+tools/check.sh
+
+# Run a disposable local server (use CONN_UNSEALED=1 only for real provider logins)
+cargo run -p conn-server -- serve --state-dir /tmp/conn-state --project /path/to/repo
+
+# One-time setup for real Claude Agent SDK sessions from a checkout
+(cd helpers/sdk-host && npm ci)
+
+# Claude conformance check (compares stub CLI argv, env, stdin vs. T3 server)
+crates/conn-provider-claude/tools/conformance/run.sh
+```
+
+<Note>
+  Running `tools/check.sh` on macOS only compiles macOS paths (`#[cfg(target_os = "linux")]` is checked on Linux CI). On a Linux host that already has the pinned toolchain installed as `stable`, set `RUSTUP_TOOLCHAIN=stable RUSTUP_AUTO_INSTALL=0` so `rustup` does not download a duplicate copy.
+</Note>
+
+## 3. Conn Desktop (`apps/gpui/`)
+
+Since 2026-11-26, `apps/gpui` builds, tests, and signs directly on Nick's Mac (not in `nick-vm`):
+
+```bash
+cd apps/gpui
+
+# Layer 1: fmt, clippy (-D warnings), headless #[gpui_kit::test] render & input tests
+scripts/check.sh
+
+# Build & stage bundled Bun web panels into Contents/Resources/panels/
+scripts/stage-panels.sh
+
+# Build Nick's daily /Applications/Conn.app (opt-level = 1, __eh_frame < 16 MiB)
+scripts/dev-daily.sh
+
+# Layer 2: live E2E suite against a seeded disposable :3891 conn-server
+scripts/e2e.py
+```
+
+## 4. Conn iPhone (`apps/ios/`)
+
+Runs directly on Nick's Mac; always create a dedicated iOS simulator for your task, pass its UDID, and delete it afterwards:
+
+```bash
+# 1. Regenerate UniFFI Swift bindings, C header, and modulemap
+apps/ios/scripts/ios-bindings.sh
+
+# 2. Cross-compile release ConnCore.xcframework (arm64 device + Apple Silicon sim)
+apps/ios/scripts/build-core.sh
+
+# 3. Regenerate Xcode project after any project.yml change (commit both)
+xcodegen generate --spec apps/ios/project.yml
+
+# 4. Build and test against your simulator UDID
+xcodebuild \
+  -project apps/ios/Conn.xcodeproj \
+  -scheme Conn \
+  -destination "platform=iOS Simulator,id=<SIMULATOR_UDID>" \
+  test
+```
+
+## 5. Mintlify documentation (`docs/`)
+
+Whenever you change an architectural boundary or operational flow:
+
+```bash
+# 1. Rebuild docs/flows-data.js after editing any docs/flows/*.mmd diagram or page placement
+python3 docs/flows/build.py
+
+# 2. Validate Mintlify schema, MDX frontmatter, and internal links
+cd docs
+npx --yes mint validate
+npx --yes mint broken-links
+
+# 3. Preview locally
+npx --yes mint dev --port 5204
+```
+
+<Tip>
+  Keep `docs/flows-data.js` committed alongside `.mmd` changes so Mintlify renders every interactive sequence diagram immediately without requiring a Python build hook at deploy time.
+</Tip>

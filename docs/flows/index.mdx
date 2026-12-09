@@ -1,0 +1,43 @@
+---
+title: "Operational Flows"
+description: "Interactive Mermaid sequence diagrams covering Conn's core cross-process and cross-machine flows."
+---
+
+Every critical workflow in Conn spans multiple processes — Desktop GPUI, iPhone SwiftUI + UniFFI, Conn Server, SQLite, coding-agent providers, language servers, and Orbit Gateway. When a flow breaks or needs a new capability, **update the sequence diagram here first** so humans and agents share one exact contract before editing code.
+
+Click any step inside a diagram to inspect its exact payload, invariants, and failure branches.
+
+<CardGroup cols={2}>
+  <Card title="Thread Creation & Turn Lifecycle" icon="message-square" href="/flows/thread-lifecycle">
+    `orchestration.dispatchCommand` → SQLite event store → provider streaming → `FromClient::Ack` → async `thread_push_outbox`.
+  </Card>
+  <Card title="Start a Thread on an Orbit Project" icon="rocket" href="/flows/orbit-project-thread">
+    Preflight checks → branch search → ZFS/Btrfs container clone → held session handoff → `/ws` on `/srv/workspace`.
+  </Card>
+  <Card title="Remote Sub-Agent Delegation" icon="network" href="/flows/remote-subagent">
+    `delegate_task` → `PeerLinks` / `orbit_link.rs` → `delegate_task_launch` → 45 s follower loop → parent wake-up or cascading Stop.
+  </Card>
+  <Card title="Orbit Profile & Settings Sync" icon="refresh-cw" href="/flows/profile-sync">
+    WireGuard `GET /me` → pure `conn-orbit` section merges → `409` conflict rebase (3×) → NATS WSS `ProfileUpdatedNotice`.
+  </Card>
+  <Card title="PHP & Laravel Go-to-Definition" icon="folder-code" href="/flows/files-definition">
+    Files panel / `files_definition` → `InternalPaths` → `notify` watcher + 128-entry mtime cache → Phpactor RPC → `phpactor` + `laravel-lsp`.
+  </Card>
+  <Card title="Collaborative Browser & Device Panel" icon="globe" href="/flows/browser-and-devices">
+    `preview_*` over CEF + CDP vs. headless fallback, zero-leak `fill_credential`, and multi-host `conn-devices` + `agent-device`.
+  </Card>
+</CardGroup>
+
+## Editing and rebuilding diagrams
+
+Each diagram is authored as a standard Mermaid sequence diagram in `docs/flows/<name>.mmd` with lane metadata comments (`%% lane ...`) and inline clickable step notes (`%%> ...`).
+
+1. Edit the source `.mmd` file in `docs/flows/`.
+2. Place `<div className="flow-at" data-chart="<name>"></div>` on any `.mdx` page that should render it.
+3. Rebuild the client bundle from the repository root:
+
+```bash
+python3 docs/flows/build.py
+```
+
+`build.py` strips internal review comments (`%% source:`, `%% deviation:`, `%% not built yet:`) and writes `docs/flows-data.js`, which `docs/flow.js` mounts automatically in Mintlify.

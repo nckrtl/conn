@@ -1,0 +1,63 @@
+---
+title: "Browser, Devices & Web Panels"
+description: "Collaborative Chromium browser (CEF + CDP), shared iOS/Android Device panel (agent-device), and bundled or Orbit-hosted web-panel add-ons."
+---
+
+Conn brings web browsers, mobile simulators, and custom web-panel add-ons **into the same thread workspace** so users watch agents inspect apps live, step in to click or sign in at any moment, and leave pinned UI annotations directly on elements.
+
+Click any message in the interactive sequence diagram below to see both the collaborative browser and Device panel flows:
+
+<div className="flow-at" data-chart="browser-and-devices"></div>
+
+## Collaborative browser (`conn-web` + `conn-preview-driver` + `conn-preview`)
+
+Conn separates browser **rendering** from browser **automation** so agents always prefer the visible Desktop browser tab and fall back to headless Chrome only when no Desktop is attached:
+
+- **On-demand CEF (`apps/gpui/crates/conn-web`):** Pins `cef = "=156.4.0"` and loads Chromium lazily via `dlopen` only when a browser tab or web panel opens. Desktop stays lightweight when you are only chatting or reading diffs.
+- **Desktop CDP runner (`apps/gpui/crates/conn-preview-driver`):** `DesktopTabRunner` drives the live CEF tab over Chrome DevTools Protocol using the exact same injected snapshot and action scripts as the server's headless fallback.
+- **Server headless fallback (`apps/server/crates/conn-preview`):** Launches headless Chrome only when no Conn Desktop app is connected to the server, or when rendering inline `html_preview` PNGs.
+- **Compact accessibility snapshots:** `preview_snapshot` returns structured accessibility trees with stable `aria-ref=<ref>` locators (valid until navigation, re-snapshot, or handoff) plus diagnostics and optional screenshots.
+- **Multi-step autonomy (`preview_run`):** Executes multi-step page goals (click, type, select, scroll, wait) in fewer round trips when `TYPESAFE_API_KEY` is configured.
+- **Temporary CDP endpoints (`preview_cdp_endpoint`):** Creates a loopback `127.0.0.1` WebSocket endpoint scoped strictly to the selected Desktop tab for local Playwright/CDP project scripts, closing automatically on stop, tab close, disconnect, or before any Vault fill.
+
+### Zero-leak credential filling
+
+Agents never see passwords or TOTP secrets in tool responses or chat history:
+
+- **Test logins (`save_test_login`, `request_credentials`, `fill_credential`):** Stores development test accounts in Conn's test-login store (`source: 'test'`). `request_credentials` returns IDs, titles, and usernames — never passwords. `fill_credential` injects the value directly into the CEF DOM input over CDP on the matching saved site and returns only a status.
+- **Personal Vault logins:** Remain exclusively user-driven; Conn closes temporary CDP endpoints before any Vault fill so local scripts cannot eavesdrop.
+
+### Browser & Device annotations
+
+Users can drop numbered pins (`#1`, `#2`, …) on UI elements in the Browser or Device panel capturing element selectors, component `file:line`, page URL, and screenshots. Agents work through them via `annotations_list`, `annotations_claim`, `annotations_complete`, and `annotations_release` (with `question: true` to bounce an ambiguous pin back to the user).
+
+## Device panel (`conn-devices` + `agent-device`)
+
+When a thread builds or tests iOS or Android apps — including from a **Linux Orbit container** talking to a **remote Mac host over SSH** — `apps/server/crates/conn-devices` coordinates live simulators inside Desktop's Device panel:
+
+1. **`device_list`:** Discovers iOS Simulators and Android Emulators across every configured local and SSH device host, plus what is already open in this thread.
+2. **`device_open(hostId, deviceId)`:** Boots the simulator if needed, streams it into Desktop's Device panel, and returns a pinned **`agent-device` CLI invocation**.
+3. **Driving & screenshots:** Agents use the returned `agent-device` command for launches, deep links, taps, typing, alerts, and recordings, and call `device_screenshot` to view the screen. Raw `xcrun simctl` / `adb` remain reserved for builds, installs, port forwards, logs, and media/cert tasks that `agent-device` does not perform.
+4. **`device_close`:** Detaches the device from the thread panel (optionally shutting down the simulator with `shutdown: true`).
+
+## Web-panel add-ons and `conn-panel-proto`
+
+Conn supports three extensibility paths for side panels:
+
+1. **Bundled Bun web panels (`apps/gpui/panels/bundled-panels.txt`):** `api` and `mcp` ship inside `Conn GPUI.app/Contents/Resources/panels/<manifest id>` built with pinned Bun versions and staged via `apps/gpui/scripts/stage-panels.sh` (scaffold new ones from `tools/panel-starter/`).
+2. **Orbit-hosted profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 panels). Agents interact with installed web-panel add-ons through:
+   - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus.
+   - `panel_call_tool` — focuses the panel and executes one of its declared tools live.
+   - `panel_set_route` — switches an external add-on panel's URL to an Orbit feature instance (`https://feat-ui.orbit-panel.test`) or resets to its canonical default (`url: null`), syncing `previewUrl` back to the Orbit profile.
+3. **Out-of-process declarative native panels (`crates/conn-panel-proto`):** A lightweight line-delimited JSON stdio protocol (`v1`) allowing external tools to render native GPUI panels without embedding a web view.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Browser & Devices Flow" icon="workflow" href="/flows/browser-and-devices">
+    Dedicated flow page with security lock and SSH device host notes.
+  </Card>
+  <Card title="MCP Tools Reference" icon="wrench" href="/reference/mcp-tools">
+    Complete catalog of preview, device, annotation, and panel tools.
+  </Card>
+</CardGroup>

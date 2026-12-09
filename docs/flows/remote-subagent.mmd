@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% kind: subagent.remote_delegate
+  %% status: reviewed
+  autonumber
+  %% lane Parent icon=terminal pill=caller tone=gray
+  %% lane Local icon=server pill=parent-server tone=blue
+  %% lane Orbit icon=gateway pill=directory tone=green
+  %% lane Remote icon=server pill=peer-server tone=purple
+  participant Parent as Parent Agent<br/>MCP caller thread
+  participant Local as Local Conn Server<br/>conn-mcp · PeerLinks · remote_tasks
+  participant Orbit as Orbit Gateway<br/>/api/v1/conn/environments
+  participant Remote as Remote Conn Server<br/>/mcp · delegate_task_launch
+  Parent->>Local: Call delegate_task<br/>target.environmentId · prompt · model
+  %%> Request:
+  %%> - Parent agent calls `delegate_task` on its local `/mcp` server with `target.environmentId` naming another machine or Orbit container
+  %%> - `conn-mcp` verifies the caller is a live thread (sub-agents inherit narrowed permission caps so a remote child can never exceed parent modes)
+  alt Stored manual link in peer-links.json
+    Note over Local: Reuse stored link token<br/>PeerLinks session pool (max 64)
+    %%> Manual link path:
+    %%> - Environments paired via `conn-server environment link-orbit` or Settings -> Connections reuse their persisted peer bearer in `peer-links.json`
+  else Orbit-linked environment (no manual card)
+    Local->>Orbit: Resolve held session<br/>GET /environments/{id}/session
+    %%> Zero-card handoff:
+    %%> - `orbit_link.rs` calls Orbit Gateway over WireGuard HTTPS (no bearer; OS/Orbit CA via `rustls-platform-verifier`)
+    %%> - Caches the returned `ConnHeldSession` in memory (max 256 held sessions, refreshed 60s before expiry); bearer never touches disk or logs
+    Orbit-->>Local: Target URL & held bearer<br/>ConnHeldSession
+  end
+  Local->>Remote: Launch remote child thread<br/>/mcp · delegate_task_launch (delegatedFrom)
+  %%> What it does:
+  %%> - Forwards `delegate_task_launch` over the peer MCP session carrying `delegatedFrom` metadata so the remote server marks the thread as this parent's child
+  %%> - The remote server creates an ordinary top-level-compatible thread there and starts its first turn immediately
+  Remote-->>Local: Return remote threadId & runId<br/>status: starting
+  Local->>Local: Record remote task & spawn follower<br/>delegated_task.remote.request
+  %%> Durability:
+  %%> - `conn-engine` stores the task locally (without creating a local child thread) so it survives parent-server restarts
+  %%> - Spawns one background follower per open task (`MAX_FOLLOWERS = 1024`)
+  Local-->>Parent: Return taskId & childThreadId<br/>next: end turn, completion wakes you
+  %%> Reactive contract:
+  %%> - Parent ends its turn without polling (`task_status` or `sleep` loops are unnecessary)
+  loop Follower waits in 45 s steps until terminal
+    Local->>Remote: Wait on remote run<br/>conn_thread_wait (45s cap)
+    %%> Resilient following:
+    %%> - Forwarder caps every remote wait at 45s (`FOLLOW_WAIT_MS`) and races it against local cancellation/Stop
+    %%> - If the remote server is temporarily unreachable, the follower backs off from 2s up to 5m and resumes automatically
+    Remote-->>Local: Still running or terminal state<br/>completed · failed · cancelled
+  end
+  alt Remote thread reaches terminal state
+    Local->>Remote: Read final assistant reply<br/>conn_thread_read
+    Remote-->>Local: Final summary text
+    Local->>Local: Complete task & wake parent<br/>delegated_task.remote.complete
+    %%> Parent wake-up:
+    %%> - Records the terminal result in SQLite and delivers a completion message directly into the parent thread, starting a new parent turn automatically
+    Local-->>Parent: Deliver child result<br/>delegated-completion message
+  else Parent cancelled or stopped
+    Local->>Remote: Cancel remote run<br/>task_cancel / conn_thread_interrupt
+    %%> Cascading stop:
+    %%> - Cancelling `taskId` or clicking Stop on the parent cascades cancellation to the remote child; if the remote is briefly offline, the follower persists and delivers the stop on reconnect
+  end

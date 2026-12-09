@@ -1,0 +1,26 @@
+---
+title: "Orbit Profile & Settings Sync"
+description: "Interactive sequence diagram of synchronizing workspaces, themes, desktop preferences, and web panels across Desktop and iPhone via Orbit Gateway and NATS WSS."
+---
+
+Desktop and iPhone share `crates/conn-orbit` for all Orbit profile reads, optimistic section merges, `409` conflict retries, and NATS WebSocket invalidation handling. Click any step below to inspect endpoints, limits, and recovery behavior.
+
+<div className="flow-at" data-chart="profile-sync"></div>
+
+## Sync invariants and limits
+
+- **Schema version (`PROFILE_SCHEMA_VERSION = 1`):** Four independently versioned sections — `workspaces`, `appearance` (max **50** custom themes), `devices.desktop` (max **128** keys), and `panels` (max **64** descriptors).
+- **Pure shared merge logic:** `merge_workspaces`, `merge_appearance`, `merge_device_section`, and `profile_panels_to_wire` live in GPUI-free `crates/conn-orbit` so Desktop and iOS produce byte-identical merges.
+- **Optimistic conflict resolution:** Any stale write returns `409 conn.settings_version_conflict` (`ProfileError::VersionConflict`). The client automatically re-fetches, rebases its merge, and retries up to **`MAX_CONFLICT_ATTEMPTS = 3`** times.
+- **Invalidation-only realtime:** Orbit NATS WSS (`ProfileUpdatedNotice`) carries only invalidation hints, never settings payloads or secrets. Bursts coalesce over **250 ms**, and dropped sockets back off **2 s → 60 s** while falling back to **30 s** HTTPS polling.
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Profiles & Orbit Sync" icon="refresh-cw" href="/concepts/profiles-and-orbit-sync">
+    Detailed breakdown of WireGuard node identity, profile binding, and section schemas.
+  </Card>
+  <Card title="Conn Desktop (GPUI)" icon="monitor" href="/apps/desktop">
+    How themes and Orbit-hosted panels update live in GPUI without restarting.
+  </Card>
+</CardGroup>

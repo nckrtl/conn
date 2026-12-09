@@ -1,0 +1,78 @@
+---
+title: "Conn Server"
+description: "Headless Rust WebSocket, event-store, provider, and MCP server designed for both local Macs and low-memory Orbit Linux containers."
+---
+
+`apps/server` is Conn's headless Rust backend. It serves the canonical client contract over `/ws`, runs an embedded SQLite event store in `conn-engine`, hosts the `/mcp` tool server for agents and Orbit automation, and supervises coding-agent providers — all inside a **single-threaded Tokio runtime** that idles around **4.5 MiB RSS** (versus ~300 MiB for the legacy TypeScript T3 server).
+
+## Design constraints
+
+Conn Server is designed around running **one server per Mac host or per Orbit container**, never one giant multi-tenant monolith:
+
+- **Memory first:** Single-threaded Tokio runtime (`rt`, `net`, `io-util`, `sync`, `time`, `macros` — no work-stealing worker pool). Every blocking operation (`std::fs`, `std::process`, SQLite, `flock`, `fsync`) runs on `spawn_blocking`. Release builds compile with `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, and `panic = "abort"`.
+- **Zero `unsafe`:** The server workspace sets `unsafe_code = "forbid"` across all crates. Process groups, signals, and PTY calls go through safe `rustix` wrappers.
+- **No panics on untrusted input:** Because `panic = "abort"` stops the server immediately, `unwrap_used` and `panic_in_result_fn` are flagged by workspace lints and no external input path (client RPC, provider stdout, `git`, disk files, or SQLite rows) may panic.
+- **Workspace isolation:** `apps/server` keeps its own `Cargo.toml` and `Cargo.lock` so Linux and musl container builds never resolve macOS GPUI, AppKit, or CEF crates.
+
+## Crate map
+
+| Crate | Responsibility |
+| --- | --- |
+| `conn-server` | Axum HTTP/WebSocket listener, typed `MethodTable`, pairing & auth (`auth.json`), sparse `settings.json`, `PeerLinks`, Orbit held sessions (`orbit_link.rs`), `laravel-rust` app state (`app.sqlite`), attention & APNs push, and ordered shutdown (`stop_in_order`). |
+| `conn-engine` | Event-sourced thread runtime backed by bundled SQLite (`engine.sqlite`, `rusqlite 0.37`), command validation, run/queue/steer execution, checkpoints, `pulldown-cmark` in-thread search, and `thread_push_outbox`. |
+| `conn-ws` | Canonical Effect 4 RPC wire frames (`FromClient`, `FromServer`, `Exit`, `CauseReason`), `frame_parts` chunking, and terminal `ack_window` codecs. |
+| `conn-contract` | Hand-owned wire contract types (`generated.rs`, `methods.json`, `sampled.jsonl`) shared by Server, Desktop, and iOS. |
+| `conn-gateway-api` | Generated Orbit Gateway OpenAPI types and operations (`types.rs`, `ops.rs`). |
+| `conn-mcp` | Streamable HTTP `/mcp` server with caller scoping (`Client`, `Thread`, `Subagent`), 112 tools across five hand-owned catalogs, and remote delegated task followers. |
+| `conn-provider` | `Provider` and `Session` traits plus canonical event normalization. |
+| `conn-provider-support` | Shared process-group isolation (`rustix`), secret redaction, bounded stdout framing, and agent scope helpers. |
+| `conn-provider-claude` | Claude adapter driving Anthropic's `@anthropic-ai/claude-agent-sdk` through `helpers/sdk-host`. |
+| `conn-provider-codex` | Codex adapter speaking JSON-RPC over stdio to `codex app-server`. |
+| `conn-provider-acp` | Agent Client Protocol (ACP) stdio adapter for Grok, Antigravity (`agy`), and future ACP agents. |
+| `conn-files` | Workspace file tree, `ignore` + `nucleo-matcher` search, `InternalPaths` sandboxing, and `LaravelNavigation` (Phpactor + `laravel-lsp`). |
+| `conn-vcs` | Git status, diffs, branch listing, worktree lifecycle, and checkout guards. |
+| `conn-terminal` | PTY sessions and windowed terminal output streaming over RPC. |
+| `conn-preview` | Headless Chrome/CDP fallback runner for `preview_*` tools and `html_preview` when no Desktop browser is connected. |
+| `conn-devices` | iOS Simulator and Android Emulator discovery and `agent-device` session binding across local and SSH Mac hosts. |
+| `conn-source-control` / `-core` | GitHub / forge pull request, review guide, issue tracker, and repository cloning services; `-core` holds pure text rules shared with `conn-engine`. |
+| `conn-support` | Pure, stateless helpers (`sha2`, `hmac`, `subtle`, `base64`, `hex`, `uuid`, `getrandom`, atomic writes, `spawn_guard`). |
+
+## State directory layout
+
+The default state directory matches `~/.t3` (override with `--state-dir <path>`). Every test, script, and manual development run passes a disposable `--state-dir`:
+
+```text
+<state-dir>/
+├── engine.sqlite       # Durable event store, threads, runs, projections, thread_push_outbox
+├── app.sqlite          # Feature models owned by laravel-rust (scheduled tasks, annotations, etc.)
+├── auth.json           # Paired client sessions, bearer tokens, WebSocket tickets
+├── settings.json       # Sparse user/server overrides (secrets redacted on wire)
+├── peer-links.json     # Manually linked peer Conn servers (Orbit sessions stay in memory only)
+└── attachments/        # Uploaded images and files referenced by thread turns
+```
+
+## Pairing, auth, and WireGuard trust
+
+- **Human clients (Desktop / iPhone):** Connect with single-use pairing URLs (`http://<host>:<port>/pair#token=<code>`, valid 24 hours) that exchange for a long-lived session stored in `auth.json`, or receive a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`).
+- **WebSocket upgrade:** Authenticated HTTP sessions exchange for short-lived WebSocket tickets before upgrading `/ws?orchestrationProtocol=2`.
+- **Agent `/mcp` callers:** Each running thread receives a thread-scoped bearer token from `McpService::issue_thread_credential` pointing to the server's loopback `/mcp` address.
+- **Orbit Gateway calls:** Host servers push `thread_push_outbox` records and resolve peer sessions over plain WireGuard HTTPS (`rustls-platform-verifier`), with zero static bearer tokens stored on disk.
+
+## Safety: sealed runs and the canary check
+
+Running tests or scripts must never touch a developer's real `~/.t3`, provider logins, `~/.gitconfig`, or external network:
+
+- **Sealed cargo runner:** `apps/server/.cargo/config.toml` runs every test, example, and `cargo run` binary through `tools/cargo-runner` with a throwaway `HOME`, an allow-listed `PATH` excluding provider and host CLIs, and `conn_support::spawn_guard` blocking unexpected subprocesses. Opt out manually only with `CONN_UNSEALED=1` (refused by `tools/check.sh` and CI).
+- **Canary check (`tools/canary.mjs`):** Runs at the end of `tools/check.sh` with a decoy `HOME`, marker env vars, stand-in `SHELL`, marker executables first on `PATH`, and `CONN_NETWORK_LOG`. It fails if any test reads or mutates the decoy home, leaks a marker, invokes a host/provider CLI, or connects outside loopback.
+- **Capabilities gate:** `crates/conn-server/tools/capabilities.json` must stay synchronized with every registered RPC method in `MethodTable`. Unregistered methods return `"not supported"`, and capabilities are advertised only when backed by registered handlers.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Threads & Engine" icon="database" href="/concepts/threads-and-engine">
+    Event store schema, runs, steer/queue/restart semantics, and outbox delivery.
+  </Card>
+  <Card title="Wire Protocol" icon="plug" href="/reference/wire-protocol">
+    Effect 4 RPC frames, ack flow control, MethodTable, and capabilities.
+  </Card>
+</CardGroup>

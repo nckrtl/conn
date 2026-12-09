@@ -1,0 +1,51 @@
+---
+title: "Doc-first workflow"
+description: "How to use sequence diagrams and architecture docs to design and fix Conn flows before writing code."
+---
+
+Conn spans a Rust server, a macOS GPUI client, a SwiftUI iPhone client, multiple coding-agent providers, and Orbit. When a multi-step flow feels flaky or inconsistent — such as thread creation, remote sub-agent wake-ups, profile sync conflicts, or Files panel navigation — jumping straight into code across three workspaces invites drift.
+
+This documentation site is designed to be edited **first**, just like Orbit's docs.
+
+## The loop: diagram first, then code
+
+<Steps>
+  <Step title="Inspect the current flow">
+    Open the relevant page in the **Flows** tab (for example, [Thread lifecycle](/flows/thread-lifecycle) or [Remote sub-agents](/flows/remote-subagent)) and walk through the numbered steps. Every step records the exact RPC method, HTTP route, lock, timeout, and error branch implemented today.
+  </Step>
+  <Step title="Fix the sequence diagram in docs/flows/*.mmd">
+    Edit the source `.mmd` file under `docs/flows/`. Update participant lanes, arrows, `alt`/`opt`/`loop`/`par` frames, and the `%%>` explanation lines until the intended contract is unambiguous — including failure, timeout, restart, and cancellation branches.
+  </Step>
+  <Step title="Rebuild the interactive chart data">
+    Run `python3 docs/flows/build.py` from the repo root. This compiles every placed `.mmd` chart into `docs/flows-data.js` while keeping raw Mermaid syntax valid in git diffs.
+  </Step>
+  <Step title="Update the concept page and hand the diff to an agent">
+    Update the matching page under `docs/concepts/` or `docs/apps/` so prose and diagram agree. An implementing agent can then read the exact `.mmd` contract and target the right crates without guessing protocol behavior.
+  </Step>
+  <Step title="Validate before merging">
+    Run `npx mint validate` and `npx mint broken-links` inside `docs/` alongside the Rust or Swift verification commands for the code change.
+  </Step>
+</Steps>
+
+## Anatomy of a flow `.mmd` file
+
+Every file under `docs/flows/` is valid Mermaid `sequenceDiagram` syntax enhanced with two comment directives that `docs/flow.js` renders interactively:
+
+- **`%% lane <Id> icon=<name> pill=<label> tone=<color>`** styles a participant column. Supported icons: `desktop`, `mobile`, `browser`, `terminal`, `server`, `gateway`, `database`, `workflow`, `lsp`. Supported tones: `gray`, `blue`, `green`, `amber`, `purple`, `red`.
+- **`%%> ...`** lines immediately after a message or `Note over` attach rich expandable details to that step (headings ending with `:`, bullet lists starting with `- `, and inline `` `code` `` spans).
+
+Place a chart on any `.mdx` page with:
+
+```mdx
+<div className="flow-at" data-chart="thread-lifecycle"></div>
+```
+
+Then regenerate the bundle:
+
+```bash
+python3 docs/flows/build.py
+```
+
+<Note>
+Keep every flow chart honest to either the **current code** (`%% status: reviewed`) or an explicitly marked **proposed change** (`%% status: draft`) so readers and agents always know whether a step is live or planned.
+</Note>

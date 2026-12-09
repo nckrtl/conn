@@ -1,0 +1,69 @@
+---
+title: "Wire Protocol"
+description: "Effect 4 RPC over /ws?orchestrationProtocol=2, ack-driven flow control, frame parts, MethodTable registration, and capabilities gating."
+---
+
+All real-time communication between Conn clients (`crates/conn-client` used by Desktop and iPhone) and Conn Server (`apps/server`) runs over a single authenticated WebSocket at **`/ws?orchestrationProtocol=2`** speaking **Effect 4 RPC** JSON framing owned by `apps/server/crates/conn-ws` and `apps/server/crates/conn-contract`.
+
+`conn-client` connects with `yawc` (`rustls-ring`), enabling RFC 7692 `permessage-deflate` compression so large snapshots and diffs transfer efficiently even over mobile links.
+
+## Authentication and pairing
+
+1. **Pairing URL (manual servers):** Conn Server prints a single-use pairing URL (`http://<host>:<port>/pair#token=<code>`, valid 24 hours). Clients exchange the pairing code over HTTP for a long-lived session persisted in `<state-dir>/auth.json` (and iOS `KeychainStore` / macOS Application Support).
+2. **Orbit session handoff:** For Orbit-managed containers and hosts, clients fetch a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`) over WireGuard HTTPS with no pairing card.
+3. **WebSocket ticket upgrade:** Before opening `/ws?orchestrationProtocol=2`, the client exchanges its HTTP session bearer for a short-lived WebSocket upgrade ticket.
+
+## Frame envelopes (`conn-ws`)
+
+Every WebSocket text message carries either a single JSON frame object tagged by `_tag` or a JSON array of frames. Request IDs are numeric counters (`i64`) echoed verbatim (strings are also accepted).
+
+### Client → Server (`FromClient`)
+
+| `_tag` | Fields | Purpose |
+| --- | --- | --- |
+| `Request` | `id`, `tag`, `payload`, `headers`, optional `isNotification`, `discard`, `traceId`, `spanId`, `sampled` | Calls a unary or streaming RPC method (e.g., `orchestration.subscribeShell`). |
+| `Ack` | `requestId` | Signals the client consumed one `Chunk` and grants credit for the next batch. |
+| `Interrupt` | `requestId` | Cancels an in-flight request or stream; server ends it with an `Interrupt` exit. |
+| `Ping` | — | Keepalive sent every **5 s** (5 s timeout); server replies immediately with `Pong`. |
+| `Eof` | — | Client will send no more requests; server closes once active requests finish. |
+
+### Server → Client (`FromServer`)
+
+| `_tag` | Fields | Purpose |
+| --- | --- | --- |
+| `Chunk` | `requestId`, `values` | Non-empty batch of stream items for an open subscription. |
+| `Exit` | `requestId`, `exit` | Terminal frame (`Success { value }` or `Failure { cause: [Fail \| Die \| Interrupt] }`). |
+| `Defect` | `defect` | Connection-level defect; fails all pending requests on the socket. |
+| `Pong` | — | Keepalive reply to `Ping`. |
+| `ClientProtocolError` | `error`, optional `requestIds` | Protocol error failing listed (or all) active requests. |
+| `Request` | `id`, `tag`, `payload`, … | Server-originated RPC request (used for desktop relay actions such as browser preview and panel requests). |
+
+### Layer extensions on top of Effect RPC
+
+- **Frame parts (`conn_ws::frame_parts`):** Splits oversized payloads safely across WebSocket frames and reassembles them transparently on both ends.
+- **Terminal ack window (`conn_ws::ack_window`):** Bounds in-flight PTY output chunks on terminal streams so fast-scrolling logs never starve interactive clicks or grow RSS.
+
+## Method areas & `MethodTable`
+
+`apps/server/crates/conn-server/src/methods/mod.rs` registers **21 handler areas** into `MethodTable` at startup:
+
+```text
+server            orchestration      projects          preview
+local_servers     provider           vcs               git
+files             mcp_apps           terminal          scheduled
+secrets           test_logins        panels            annotations
+devices           source_control     pull_requests     peer_links
+text_generation
+```
+
+Three strict startup checks protect clients from protocol drift:
+
+1. **Contract verification:** Every registered handler checks its RPC tag, unary/stream kind, and scope against `apps/server/crates/conn-contract` at server boot.
+2. **Unregistered = `"not supported"`:** Any method whose backing feature service in `Deps` is `None` stays unregistered and cleanly answers `"not supported"` rather than silently misbehaving.
+3. **Capabilities gate (`capabilities.json`):** `crates/conn-server/tools/capabilities.json` maps advertised server capabilities to registered methods. `tools/check.sh` fails if a registered method's capability is off without a documented reason, or if a capability is advertised with no registered handler.
+
+## Editing the wire contract
+
+1. Update hand-owned types and macros in `apps/server/crates/conn-contract/src/generated.rs` along with its `methods.json` row and `sampled.jsonl` decode sample.
+2. Implement and register the handler in the owning module under `apps/server/crates/conn-server/src/methods/`.
+3. Update `crates/conn-client` and `crates/conn-state` (used by both Desktop and iOS) and verify decode parity with `apps/server/tools/check.sh`.

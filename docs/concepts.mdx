@@ -1,0 +1,67 @@
+---
+title: "Concepts"
+description: "Core vocabulary shared across Conn Server, Conn Desktop, Conn iPhone, and Orbit."
+---
+
+Conn uses a small set of primitives consistently across the server, desktop app, iPhone app, and MCP tool surface.
+
+## Environments
+
+An **Environment** is one running `conn-server` instance on a machine or inside an Orbit container.
+
+- A **local** environment runs on your Mac (or a host you paired with manually via a single-use `http://<host>:<port>/pair#token=<code>` link).
+- A **linked environment** is another `conn-server` reachable either through a persisted manual link (`peer-links.json`) or automatically through **Orbit** (`https://gateway.orbit/api/v1/conn/environments`), where Orbit holds and refreshes scoped sessions in memory with no pairing card.
+
+## Projects and workspaces
+
+A **Project** registers a workspace folder (`workspaceRoot`) on a Conn Server together with saved scripts (`runOnWorktreeCreate`, dev servers, tests, linters) and an optional default model selection.
+
+- Threads belong to one Project and either run in the project root (`local`) or in an isolated git worktree (`worktree`) created on a branch.
+- On **Orbit**, a Project can also be cloned on demand into a fresh container Instance (`/srv/workspace`) with its own embedded `conn-server` (see [Orbit Project thread start](/flows/orbit-project-thread)).
+
+## Threads, runs, and turn items
+
+- A **Thread** is an event-sourced conversation stored in `conn-engine`'s SQLite database. It tracks its project, branch/worktree, provider/model selection, runtime & interaction modes, linked pull requests, linked issues, queued messages, and sub-agent lineage.
+- A **Run** is one execution turn inside a thread (`starting`, `running`, `completed`, `failed`, `cancelled`, `interrupted`, `rolled_back`).
+- **Turn items** are the canonical normalized records streamed by a run: user messages, assistant messages, tool calls, diffs, pending approvals, pending user questions, and delegated completion notices.
+- **Steering vs. queuing:** Sending a message to an active thread can `steer` mid-turn (delivering an update into the running provider turn), `queue` a follow-up run, or `restart` by interrupting the active run first.
+
+## Providers
+
+Conn does not bake a single AI SDK into the engine. `conn-engine` speaks a uniform `Provider` trait (`conn-provider`), implemented by three adapter crates:
+
+- **Claude** (`conn-provider-claude`) — Claude Agent SDK via a Node helper (`helpers/sdk-host`).
+- **Codex** (`conn-provider-codex`) — `codex app-server` over JSON-RPC on stdio.
+- **ACP** (`conn-provider-acp`) — Agent Client Protocol over stdio for Antigravity, Grok, Kiro, fx, and ACP registry agents.
+
+See [Providers](/concepts/providers) for details.
+
+## Sub-agents
+
+A **sub-agent** is a delegated child thread spawned by a parent thread via `delegate_task` (or adopted with `attach_subagent`).
+
+- **Same-server sub-agents** create an app-owned child thread in `conn-engine` and wake the parent automatically when the child finishes.
+- **Remote sub-agents** launch an ordinary thread on a linked environment via `delegate_task_launch`, track it locally with a 45-second follower loop, and deliver the final result back to the parent thread on completion.
+
+See [Sub-agents and linked environments](/concepts/subagents-and-linking).
+
+## Profiles and synced settings
+
+When connected to **Orbit**, each operator device binds to an **Orbit Profile** (`GET /api/v1/conn/me`). Profiles sync four versioned sections across macOS and iOS clients:
+
+| Section | Contents |
+| --- | --- |
+| `workspaces` | Saved projects and environment/server targets. |
+| `appearance` | Light/dark/system mode, theme slots, contrast, and up to 50 custom themes. |
+| `devices.desktop` | Desktop-specific UI preferences (up to 128 keys). |
+| `panels` | Synced Orbit-hosted web panel descriptors (up to 64 panels). |
+
+See [Profiles and Orbit sync](/concepts/profiles-and-orbit-sync).
+
+## Panels
+
+Conn Desktop hosts right-hand workspace panels next to the active thread:
+
+- **Native GPUI panels:** Files (tree + preview + PHP/Laravel definitions), Diff, Terminal (`alacritty_terminal`), Database, API, MCP inspector, Laravel Toolbar, and Device simulator view.
+- **Collaborative Browser (`conn-web`):** On-demand embedded Chromium (CEF) driven jointly by the user and coding agents via `preview_*` tools and CDP.
+- **Web-panel add-ons:** Bundled Bun web panels (`apps/gpui/panels/`) and Orbit-hosted web panels that declare live MCP tools (`panel_list_tools` / `panel_call_tool`) and optional declarative native UI (`conn-panel-proto`).

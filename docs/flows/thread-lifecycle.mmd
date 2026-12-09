@@ -1,0 +1,66 @@
+sequenceDiagram
+  %% kind: thread.lifecycle
+  %% status: reviewed
+  autonumber
+  %% lane Client icon=desktop pill=client tone=gray
+  %% lane Server icon=server pill=ws-rpc tone=blue
+  %% lane Engine icon=database pill=events tone=purple
+  %% lane Provider icon=terminal pill=agent tone=amber
+  %% lane Orbit icon=gateway pill=librarian tone=green
+  participant Client as Desktop / iOS<br/>conn-client · conn-state
+  participant Server as Conn Server<br/>axum · /ws · MethodTable
+  participant Engine as Engine<br/>conn-engine · SQLite
+  participant Provider as Provider<br/>Claude · Codex · ACP
+  participant Orbit as Orbit Gateway<br/>gateway.orbit (optional)
+  Client->>Server: Dispatch thread.create<br/>orchestration.dispatchCommand
+  %%> Request:
+  %%> - Desktop (`conn-app` via `conn-client`) or iOS (`ConnCore` via `conn-ffi`) sends an Effect 4 RPC `FromClient::Request` over `/ws?orchestrationProtocol=2`
+  %%> - `MethodTable` validates payload limits and forces user creation provenance on client-originated commands
+  %%> Why two commands or one launch:
+  %%> - Creating a thread and starting its first turn are distinct durable commands (`thread.create` then `thread.turn.start`), each keyed by a client `commandId` for idempotent retries
+  Server->>Engine: Append thread.created<br/>SQLite event store
+  %%> What it does:
+  %%> - `conn-engine` validates project existence, optional worktree setup (`conn-vcs`), and model/runtime/interaction modes
+  %%> - Appends `thread.created` atomically to SQLite and updates shell/thread read projections
+  Engine-->>Client: Broadcast shell & thread snapshot<br/>FromServer::Chunk + Ack
+  %%> Flow control:
+  %%> - Every active `orchestration.subscribeShell` and `orchestration.subscribeThread` stream receives the new thread immediately
+  %%> - Clients reply with `FromClient::Ack { request_id }` after each `FromServer::Chunk` so streams never stall or overflow
+  Client->>Server: Start first turn<br/>thread.turn.start
+  %%> Request:
+  %%> - Carries user prompt, uploaded attachment IDs, model selection (`providerInstanceId`, `model`, `options`), and interaction/runtime modes
+  %%> - If the thread is already running a turn, `conn_thread_send` or composer actions choose between `steer`, `queue`, or `restart`
+  Server->>Engine: Commit run & enqueue outbox<br/>runs · thread_push_outbox
+  %%> What it does:
+  %%> - Writes the new run row and user message item inside one SQLite transaction
+  %%> - On Orbit-registered host servers, writes a `thread_push_outbox` row in the same commit so the turn never blocks on network I/O
+  par Provider execution
+    Engine->>Provider: Start or resume provider turn<br/>Claude SDK · Codex RPC · ACP stdio
+    %%> Provider adapters:
+    %%> - `conn-provider-claude` drives Claude Code through the Node Agent SDK host (`helpers/sdk-host`)
+    %%> - `conn-provider-codex` speaks JSON-RPC over stdio to `codex app-server`
+    %%> - `conn-provider-acp` speaks Agent Client Protocol over stdio to Antigravity, Grok, Kiro, and registry agents
+    %%> - All adapters run inside `conn-provider-support` process groups (`rustix`) with secret redaction and bounded stdout line framing
+    loop Streaming items & tool calls
+      Provider-->>Engine: Stream delta, tool call, or request<br/>turn-item · approval · user_input
+      %%> What it does:
+      %%> - Normalizes provider-native events into canonical Conn turn items (`assistant_message`, tool activity, diffs, pending approvals/questions)
+      %%> - Persists durable checkpoints and writes incremental projections to SQLite
+      Engine-->>Client: Push incremental thread chunks<br/>subscribeThread · Ack
+      %%> Client rendering:
+      %%> - `conn-client` (on its dedicated Tokio runtime) forwards chunks over a bounded channel to `conn-state` pure reducers
+      %%> - Desktop updates GPUI entities without blocking the Metal UI thread; iOS receives Swift callbacks through UniFFI (`conn-ffi`)
+    end
+    Provider-->>Engine: Complete turn<br/>completed · failed · interrupted
+    %%> Result:
+    %%> - Records `executedModel`, terminal run status, and triggers parent wake-up if this thread is a delegated sub-agent
+    %%> - If queued turns exist in `conn-engine`, the next queued run starts automatically
+  and Async Orbit notification (host servers only)
+    Engine->>Orbit: Push thread metadata<br/>POST /api/v1/conn/environments/{id}/threads
+    %%> What it does:
+    %%> - Background task drains `thread_push_outbox` over WireGuard HTTPS (no bearer token; Orbit identifies the host by WireGuard IP)
+    %%> - Retries 1s, 5s, 30s, then every 5m across server restarts; only the thread title and IDs leave the host
+    Orbit-->>Engine: 2xx Recorded<br/>delete outbox row
+    %%> Result:
+    %%> - Orbit's thread librarian indexes the thread for fleet-wide search and project filing without ever polling the host
+  end

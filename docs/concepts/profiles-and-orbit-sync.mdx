@@ -1,0 +1,66 @@
+---
+title: "Profiles & Orbit Sync"
+description: "How crates/conn-orbit synchronizes workspaces, themes, desktop preferences, and web panels across Desktop and iPhone using WireGuard HTTPS, optimistic locking, and Orbit NATS WebSockets."
+---
+
+When your Mac and iPhone belong to an **Orbit** tailnet, Conn keeps your **workspaces**, **themes**, **desktop preferences**, and **Orbit-hosted web panels** synchronized automatically without login passwords, static bearer tokens, or separate sync code for macOS vs. iOS.
+
+All sync networking, optimistic merge rules, and realtime invalidation live in one GPUI-free crate: **`crates/conn-orbit`** (shared directly by `apps/gpui` and via UniFFI `crates/conn-ffi` by `apps/ios`).
+
+## Zero-token WireGuard authentication
+
+- Clients call `https://gateway.orbit/api/v1/conn/...` over WireGuard with **no `Authorization` header**. Orbit Gateway authenticates the calling Mac or iPhone strictly by its WireGuard peer IP (`GET /api/v1/conn/me` returns the `OrbitNode` record and its bound `profile_id`).
+- Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through **`rustls-platform-verifier`**, trusting the Orbit Root CA installed in macOS Keychain, iOS trust store, or Linux CA bundle.
+
+## Synced profile sections (`PROFILE_SCHEMA_VERSION = 1`)
+
+Each Orbit Conn profile stores four independently versioned sections under `GET / PUT / PATCH /api/v1/conn/profiles/{id}/settings`:
+
+| Section | Contents | Limits & notes |
+| --- | --- | --- |
+| `workspaces` | Saved project and Conn Server workspace connections. | Pure merge via `merge_workspaces` in `crates/conn-orbit/src/profile.rs`. |
+| `appearance` | System/light/dark mode, active light & dark theme slots, contrast, custom themes. | Up to **50** custom themes per profile (`merge_appearance`). |
+| `devices.desktop` | Per-platform desktop UI preferences and layout state. | Up to **128** keys (`merge_device_section`). |
+| `panels` | Orbit-hosted web-panel add-on descriptors and active preview routes. | Up to **64** panels (`profile_panels_to_wire`). |
+
+## Optimistic locking and 3-way conflict retry
+
+Every section carries a monotonically increasing version number inside `SectionMeta`:
+
+1. When a user edits a theme, panel route, or workspace locally, the client applies the pure merge helper from `conn-orbit::profile` and sends an all-or-nothing `PATCH /api/v1/conn/profiles/{id}/settings` with expected base versions.
+2. If another device saved first, Orbit Gateway rejects the write with **`409 conn.settings_version_conflict`** (`ProfileError::VersionConflict`).
+3. `conn-orbit` automatically re-fetches the latest settings document, replays the pure merge onto the newer server state, and retries up to **`MAX_CONFLICT_ATTEMPTS = 3`** times — no lost edits and no manual conflict dialogs.
+
+## Realtime invalidation via Orbit NATS WSS
+
+Click any message in the interactive sequence diagram below to trace the full write, conflict, and realtime propagation path:
+
+<div className="flow-at" data-chart="profile-sync"></div>
+
+Key properties of `crates/conn-orbit/src/realtime.rs`:
+
+- **Invalidation-only notices:** Orbit publishes `ProfileUpdatedNotice` (and task-board invalidations for `TasksFollower`) over NATS WebSockets. Notices never carry secrets or full settings payloads — clients always re-fetch the authoritative document over HTTPS.
+- **250 ms coalescing:** Rapid bursts of edits coalesce over a 250 ms window before triggering a single `GET /profiles/{id}/settings`.
+- **Automatic fallback polling:** If the NATS WebSocket drops, reconnect backs off exponentially from **2 s to 60 s** while a **30 s periodic poll** keeps settings fresh until the socket returns.
+
+## Starting threads on Orbit Projects (`thread_start.rs`)
+
+`crates/conn-orbit/src/thread_start.rs` also powers starting a new coding thread directly on a cloneable Orbit Project from Desktop or iPhone:
+
+1. Lists projects via `GET /api/v1/conn/projects?include_unavailable=1`, filtering by `is_startable()` (`cloneable == true` plus assigned node) while exposing exact `cloneable_reason` diagnostics for unready projects.
+2. Fetches remote branches (25 s timeout) and validates slugified instance names (5 s timeout).
+3. Requests a fast ZFS/Btrfs clone via `POST /api/v1/conn/projects/{slug}/instances`, polls reservation readiness (up to 120 s) and clone finalization (`200 ms` fast poll, then `500 ms`, up to 30 m cap).
+4. Requests a scoped session (`GET /api/v1/conn/environments/{id}/session`) and opens the thread inside `/srv/workspace` (`ORBIT_CLONE_WORKSPACE`).
+
+See [Start a Thread on an Orbit Project](/flows/orbit-project-thread) for the full sequence diagram.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Orbit Profile Sync Flow" icon="workflow" href="/flows/profile-sync">
+    Interactive sequence diagram with conflict retry and fallback rules.
+  </Card>
+  <Card title="Start an Orbit Project Thread" icon="rocket" href="/flows/orbit-project-thread">
+    Interactive sequence diagram for provisioning a container and attaching `/ws`.
+  </Card>
+</CardGroup>

@@ -1,0 +1,26 @@
+---
+title: "PHP & Laravel Go-to-Definition"
+description: "Interactive sequence diagram of Conn Server's LaravelNavigation pipeline combining Phpactor fast RPC, persistent Phpactor LSP, and laravel-lsp."
+---
+
+Whether a user Cmd-hovers or Cmd-clicks inside Conn Desktop's native GPUI Files panel (`conn-panel-files`), or a coding agent invokes `files_definition` over `/mcp`, every PHP and Laravel lookup executes inside `apps/server/crates/conn-files/src/navigation.rs`.
+
+<div className="flow-at" data-chart="files-definition"></div>
+
+## Latency and correctness rules
+
+- **Workspace & secret isolation:** `InternalPaths` canonicalizes every source and target path inside the workspace and blocks `.git` and `laravel-app.key*`. Child processes always have `CONN_LARAVEL_APP_KEY` and `CONN_LARAVEL_APP_PREVIOUS_KEYS` removed from their environment.
+- **Hover never blocks clicks:** Speculative Cmd-hover (`DefinitionMode::Hover`) uses only the 128-entry mtime-verified cache and Phpactor's single-target `rpc goto_definition` fast path (8 s timeout). On a miss, hover returns empty immediately so it never queues a slow full-LSP index ahead of a real click.
+- **Dual-LSP Laravel fallback:** `.blade.php` files inside an `artisan` project route directly to `laravel-lsp`. Regular `.php` clicks (`DefinitionMode::First` or `All`) ask persistent `phpactor` first and fall back to `laravel-lsp` on empty results so string references like `view(...)`, `route(...)`, and `config(...)` still jump accurately.
+- **Automatic cleanup:** Project workers are capped at **8** concurrent workspaces, watch for relevant edits via `notify` (ignoring `.git`, `storage`, `node_modules`, `bootstrap/cache`), and shut down idle child LSP processes after **90 seconds**.
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Files Panel & PHP/Laravel LSP" icon="folder-code" href="/concepts/files-panel-and-lsp">
+    Why the Files panel is native GPUI (not Zed), plus tree/search/editor details and `files_*` MCP tools.
+  </Card>
+  <Card title="Conn Server" icon="server" href="/apps/server">
+    Memory-first design rules that govern `conn-files` worker caps and idle shutdowns.
+  </Card>
+</CardGroup>

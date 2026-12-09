@@ -1,0 +1,27 @@
+---
+title: "Remote Sub-Agent Delegation"
+description: "Interactive sequence diagram of delegating a sub-agent across linked Conn machines or Orbit environments with resilient following and cascading Stop."
+---
+
+When an agent calls `delegate_task` with `target.environmentId`, the local Conn Server resolves credentials through either `peer-links.json` or Orbit Gateway's held-session API, launches the remote child thread, and follows it asynchronously so the parent never polls.
+
+<div className="flow-at" data-chart="remote-subagent"></div>
+
+## Failure modes and guarantees
+
+- **Zero-card Orbit handoff:** Held sessions (`orbit_link.rs`) stay strictly in memory (max **256** held sessions, refreshed **60 s** before expiry) and are never written to disk or printed to logs. Manual peer links in `peer-links.json` pool up to **64** sessions.
+- **Monotonic permission cap:** The remote child can never run with broader runtime or interaction modes than the parent caller.
+- **Resilient 45 s follower steps:** Each open remote task gets one follower (`MAX_FOLLOWERS = 1024`) calling `conn_thread_wait` in **45 s** slices (`FOLLOW_WAIT_MS`) raced against local cancellation. Transient network errors back off from **2 s to 5 m** without losing completion delivery.
+- **Follow-up turns:** Calling `conn_thread_send` on a finished remote child thread starts a fresh remote task with a new `taskId` and reattaches a follower automatically.
+- **Cascading Stop:** Pressing Stop on the parent or calling `task_cancel` forwards `task_cancel` / `conn_thread_interrupt` to the remote server — retrying across reconnects if the remote host was briefly offline.
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Sub-Agents & Linked Environments" icon="network" href="/concepts/subagents-and-linking">
+    Local delegation, `attach_subagent` / `detach_subagent`, and peer link governance.
+  </Card>
+  <Card title="MCP Tools Reference" icon="wrench" href="/reference/mcp-tools">
+    Schemas and caller scoping for `delegate_task`, `task_status`, `task_cancel`, and `conn_environment_links`.
+  </Card>
+</CardGroup>

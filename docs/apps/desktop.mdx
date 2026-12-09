@@ -1,0 +1,84 @@
+---
+title: "Conn Desktop (GPUI)"
+description: "Native macOS 120 fps Metal desktop application built on GPUI, shared Rust core, native side panels, on-demand CEF, and bundled Bun web panels."
+---
+
+`apps/gpui` is Conn's native macOS desktop client. It combines a **120 fps Metal GPUI shell** (`gpui-kit = "=0.9.0"`) with the shared GPUI-free Rust core (`crates/`), native workspace panels, an on-demand Chromium engine (`conn-web`) for the collaborative browser and web-panel add-ons, and full macOS Accessibility instrumentation.
+
+## Threading model
+
+GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, typing, and window resizing completely jank-free:
+
+1. **`conn-client` and `conn-orbit`** execute on a dedicated multi-threaded Tokio runtime.
+2. Incoming WebSocket RPC chunks and Orbit NATS WebSocket notices flow over bounded channels into pure reducers in **`crates/conn-state`**.
+3. Only changed snapshots notify GPUI entities on the main thread — never raw WebSocket parsing, SQL queries, or blocking disk I/O.
+
+## Crate map
+
+| Crate | Owns |
+| --- | --- |
+| `conn-app` | macOS desktop binary: window frame, workspace rail, thread sidebar, 44 px glass header, chat timeline, composer, right-panel container, settings modal, command palette, `superheroicons` 16/solid mapping, AX tree (`a11y.rs`), and scripted automation hooks. |
+| `conn-ui` | Reusable GPUI chrome controls, tooltips, floating surfaces, file icons, color conversion (`to_hsla`), and `ConnA11yExt`. |
+| `conn-desktop` | Desktop-only non-UI backends: Database (`sqlx`), local API/MCP clients, Vault/Keychain, Operator hooks, and Application Support storage wrapping `conn-orbit`. |
+| `conn-web` | On-demand Chromium runtime built on `cef-rs` (`cef = "=156.4.0"`), loaded lazily via `dlopen` only when a browser or web-panel tab opens. |
+| `conn-preview-driver` | Desktop Chrome DevTools Protocol (CDP) runner (`DesktopTabRunner`) that handles server `preview_*` calls against the user's live CEF tab. |
+| `conn-panel-files` | Native Files panel: lazy tree (`projects.listEntries`), search (`projects.searchEntries`), breadcrumbs, image preview, and syntax-highlighted `gpui-kit` read-only preview (`projects.readFile`). |
+| `conn-panel-diff` | Native Git/turn diff viewer with inline and split rendering. |
+| `conn-panel-terminal` | Native GPU-rendered terminal emulator backed by `alacritty_terminal = "=0.26.0"` over server PTY RPC streams. |
+| `conn-panel-database` | Native SQL editor and result grid panel answering `database_query` and `panel_open(panel="database")`. |
+| `conn-panel-api` | Native API client panel backed by `crates/conn-api-client`. |
+| `conn-panel-mcp` | Native MCP inspector panel answering `mcp_connect` and `mcp_call`. |
+| `conn-panel-laravel-toolbar` / `conn-laravel-toolbar` | Native Laravel Debug/Toolbar inspector surface. |
+
+<Note>
+  `apps/gpui/Cargo.toml` imports `conn-panel-files` with `default-features = false`, keeping the legacy optional `zed-files` PHP-only preview feature off in the shipping app. See [Files Panel & PHP/Laravel LSP](/concepts/files-panel-and-lsp) for the full breakdown.
+</Note>
+
+## Native macOS polish and vendored GPUI patches
+
+`apps/gpui/vendor/` carries targeted patches on `gpui-pre-macos` and `gpui-pre-apple` (pinned at `0.3.11`) documented directly in `apps/gpui/Cargo.toml`:
+
+- **Embedded native keyboard focus:** When a native or CEF web view holds focus, non-Cmd/Ctrl keystrokes route to the web view instead of being stolen by hidden GPUI inputs (`another_view_has_the_keyboard`).
+- **Frame pacing (`CVDisplayLink`):** Uses `CVDisplayLink` by default so key-driven frames present immediately without waiting for mouse events (`CONN_GPUI_METAL_DISPLAY_LINK=1` opts back into `CAMetalDisplayLink`).
+- **Variable font weights:** Applies CoreText `wght` variation axes on variable fonts (`weight_variation`).
+- **Dithered shadows:** Uses interleaved gradient noise in `shaders.metal` so dark-mode soft shadows have zero 8-bit banding.
+- **Standard macOS Accessibility (`text_input_a11y`):** Exposes `AXFocusedUIElement`, `AXSelectedTextRange`, `AXValue`, and range bounds for focused unmasked GPUI text inputs while keeping masked password fields private. Every interactive element also registers a stable dotted AX ID via `conn-app/src/a11y.rs` so the Annotator can target UI controls reliably.
+
+## Shell geometry and theming
+
+Conn Desktop follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
+
+- **Geometry:** 18 px window corner radius, 4 px shell inset, 14 px concentric card corners (`--shell-corner`), 44 px transparent glass header (`--shell-header-height`) with traffic lights centered on 44 px, 0.5 px inner borders, and 1 px two-tone dividers switching at 44 px.
+- **Typography:** `13 px` (`text-ui`, `20 px` line height) sans-serif for chrome, trees, and controls; monospace only for code and terminal surfaces; `tabular-nums` for aligned counters.
+- **Icons:** Every chrome and timeline icon is a `superheroicons` 16/solid glyph mapped in `crates/conn-app/src/superhero.rs`.
+- **Themes:** Views read semantic tokens derived from `crates/conn-theme` (built-ins like Dark Ocean, T3 Light/Dark, Grove, Ocean, Ember, Iris, plus up to 50 Orbit-synced custom themes).
+
+## Bundled and Orbit-hosted web panels
+
+Alongside native GPUI panels, Conn Desktop supports two kinds of web-panel add-ons hosted inside `conn-web`:
+
+1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
+2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`.
+
+<Warning>
+  Web-panel hosts can outlive closed tabs. Explicit tab close revokes the panel's Nodes session, whereas switching tabs keeps the session alive.
+</Warning>
+
+## Build profiles and daily app hygiene
+
+`apps/gpui/Cargo.toml` defines three profiles tuned for macOS arm64:
+
+- **`dev`:** Workspace crates at `opt-level = 0` with `debug = "line-tables-only"`, while dependencies plus `conn-client` and `conn-state` build at `opt-level = 2` (`debug = false` for deps) so large thread snapshots decode at full speed and `target/` does not bloat past 140 GB.
+- **`dev-daily` (`scripts/dev-daily.sh`):** Builds Nick's daily `/Applications/Conn.app` at `opt-level = 1`, `debug-assertions = false`, `overflow-checks = true`. At `opt-level = 0`, `conn-app`'s `__eh_frame` exceeds Apple's 16 MiB arm64 compact unwind limit (~34 MiB); `opt-level = 1` keeps it around ~13.6 MiB so `catch_unwind` remains reliable.
+- **`release`:** `opt-level = 3`, `codegen-units = 1`, `lto = "thin"`, `strip = true` (leaving `sqlez_macros` unstripped for rustc proc-macro loading).
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Files Panel & PHP/Laravel LSP" icon="folder-code" href="/concepts/files-panel-and-lsp">
+    How the native GPUI Files panel pairs with server-side Phpactor and `laravel-lsp`.
+  </Card>
+  <Card title="Browser, Devices & Add-on Panels" icon="globe" href="/concepts/browser-and-devices">
+    CEF-on-demand, collaborative CDP driving, Device panel streaming, and web panels.
+  </Card>
+</CardGroup>

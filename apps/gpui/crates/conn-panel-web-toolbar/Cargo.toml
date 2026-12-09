@@ -1,6 +1,6 @@
 [package]
-name = "conn-panel-laravel-toolbar"
-description = "GPUI Laravel debug toolbar panel for Conn."
+name = "conn-panel-web-toolbar"
+description = "GPUI web debug toolbar panel for Conn."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,10 +10,10 @@ rust-version.workspace = true
 [dependencies]
 conn-api-client.workspace = true
 conn-desktop.workspace = true
-conn-laravel-toolbar.workspace = true
 conn-theme.workspace = true
 conn-ui.workspace = true
 conn-web.workspace = true
+conn-web-toolbar.workspace = true
 gpui-kit.workspace = true
 reqwest.workspace = true
 serde.workspace = true

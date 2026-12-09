@@ -1,6 +1,6 @@
 [package]
-name = "conn-laravel-toolbar"
-description = "GPUI-free Laravel Toolbar payload parser, store, feed, layout, SQL highlighter, and Orbit tool logic."
+name = "conn-web-toolbar"
+description = "GPUI-free web debug toolbar payload parser, store, feed, layout, SQL highlighter, and Orbit tool logic."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

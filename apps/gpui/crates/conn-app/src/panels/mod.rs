@@ -103,8 +103,8 @@ pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
 pub(crate) mod header;
-#[cfg(feature = "panel-laravel-toolbar")]
-use conn_panel_laravel_toolbar as laravel_toolbar;
+#[cfg(feature = "panel-web-toolbar")]
+use conn_panel_web_toolbar as web_toolbar;
 use conn_theme::highlight;
 pub(crate) mod linked_items;
 mod pull_request;
@@ -144,12 +144,12 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-#[cfg(feature = "panel-laravel-toolbar")]
-use self::laravel_toolbar::LaravelToolbarEvent;
 use self::linked_items::LinkedItemsPanel;
 use self::pull_request::PullRequestPanel;
 use self::tasks::TasksPanel;
 use self::terminal::TerminalPanel;
+#[cfg(feature = "panel-web-toolbar")]
+use self::web_toolbar::WebToolbarEvent;
 use crate::a11y::ConnA11yExt as _;
 
 /// Whether a right-panel surface is compiled into this build.
@@ -631,7 +631,7 @@ impl RightPanel {
             &panel,
             window,
             |this, _, event: &declarative_browser::DeclarativeBrowserEvent, window, cx| {
-                #[cfg(not(feature = "panel-laravel-toolbar"))]
+                #[cfg(not(feature = "panel-web-toolbar"))]
                 let _ = (this, window);
                 match event {
                     declarative_browser::DeclarativeBrowserEvent::TitleChanged => {
@@ -656,7 +656,7 @@ impl RightPanel {
                             action: action.clone(),
                         });
                     }
-                    #[cfg(feature = "panel-laravel-toolbar")]
+                    #[cfg(feature = "panel-web-toolbar")]
                     declarative_browser::DeclarativeBrowserEvent::OpenDatabaseQuery(sql) => {
                         this.open_database_query(sql.clone(), window, cx);
                     }
@@ -829,14 +829,14 @@ impl RightPanel {
         )
         .detach();
         // "Open in Database" on a query of the debug bar.
-        #[cfg(feature = "panel-laravel-toolbar")]
+        #[cfg(feature = "panel-web-toolbar")]
         {
             let toolbar = browser.read(cx).laravel_toolbar();
             cx.subscribe_in(
                 &toolbar,
                 window,
-                |this, _, event: &LaravelToolbarEvent, window, cx| match event {
-                    LaravelToolbarEvent::OpenQuery(sql) => {
+                |this, _, event: &WebToolbarEvent, window, cx| match event {
+                    WebToolbarEvent::OpenQuery(sql) => {
                         this.open_database_query(sql.clone(), window, cx);
                     }
                 },
@@ -1544,7 +1544,7 @@ impl RightPanel {
                         addon_id: addon_id.clone(),
                     });
                 }
-                #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+                #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
                 web_panel::WebPanelEvent::OpenQuery(sql) => {
                     this.open_database_query(sql.clone(), window, cx);
                 }
@@ -2023,7 +2023,7 @@ impl RightPanel {
 
     /// Opens a SQL query handed over from another surface (e.g. the Laravel toolbar) in the
     /// Database panel when that feature is enabled.
-    #[cfg(feature = "panel-laravel-toolbar")]
+    #[cfg(feature = "panel-web-toolbar")]
     fn open_database_query(
         &mut self,
         sql: String,

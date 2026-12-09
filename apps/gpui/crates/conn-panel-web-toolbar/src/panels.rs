@@ -1,13 +1,13 @@
 //! The Timings, Memory, Database, Models and Environment panels
 //! (`apps/web/src/laravelToolbar/ui/panels.tsx`).
 
-use conn_laravel_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
-use conn_laravel_toolbar::model::{
+use conn_web_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
+use conn_web_toolbar::model::{
     self, ToolbarData, error_reporting_label, format_bytes, format_count, format_ms, format_uptime,
     ini_switch, inline_bindings, php_limit, queries, short_location, stages, toolbar_models,
     wall_time_ms,
 };
-use conn_laravel_toolbar::sql::{SqlKind, sql_fragments};
+use conn_web_toolbar::sql::{SqlKind, sql_fragments};
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,7 +21,7 @@ use super::parts::{
     empty_row, head_row, key_value_rows, row_marker, section, sort_header, source_link, stage_bar,
     stat, stat_strip, underline_tabs,
 };
-use super::{LaravelToolbar, PanelId};
+use super::{PanelId, WebToolbar};
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::color::to_hsla;
 use conn_ui::theme::hsla_alpha;
@@ -64,7 +64,7 @@ fn text_or_dash(value: Option<String>) -> String {
     value.unwrap_or_else(|| "–".to_owned())
 }
 
-impl LaravelToolbar {
+impl WebToolbar {
     fn selected_data(&self) -> Option<ToolbarData> {
         self.store
             .tab(&self.tab_key)

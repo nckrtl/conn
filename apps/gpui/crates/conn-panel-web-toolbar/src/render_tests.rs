@@ -4,8 +4,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use conn_laravel_toolbar::model::ToolbarData;
 use conn_theme::Tokens;
+use conn_web_toolbar::model::ToolbarData;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use super::{LaravelToolbar, LaravelToolbarEvent, PanelId};
+use super::{PanelId, WebToolbar, WebToolbarEvent};
 use conn_ui::theme::apply_kit_theme;
 
 fn data(value: Value) -> ToolbarData {
@@ -75,7 +75,7 @@ fn payload() -> ToolbarData {
     }))
 }
 
-fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<LaravelToolbar>) {
+fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
@@ -93,7 +93,7 @@ fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<LaravelToolbar>) {
             |window, cx| {
                 window.activate_window();
                 cx.new(|cx| {
-                    let mut bar = LaravelToolbar::new(
+                    let mut bar = WebToolbar::new(
                         tokens,
                         Rc::new(RefCell::new(None)),
                         Rc::new(Cell::new(Some(conn_web::Rect {
@@ -226,7 +226,7 @@ fn open_in_database_emits_the_query_with_its_bindings(cx: &mut TestAppContext) {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
     cx.update(|cx| {
-        cx.subscribe(&bar, move |_, event: &LaravelToolbarEvent, _| {
+        cx.subscribe(&bar, move |_, event: &WebToolbarEvent, _| {
             sink.borrow_mut().push(event.clone());
         })
         .detach();
@@ -234,13 +234,13 @@ fn open_in_database_emits_the_query_with_its_bindings(cx: &mut TestAppContext) {
     });
     assert_eq!(
         &*seen.borrow(),
-        &[LaravelToolbarEvent::OpenQuery("select 1".to_owned())]
+        &[WebToolbarEvent::OpenQuery("select 1".to_owned())]
     );
 }
 
 #[gpui_kit::test]
 fn the_orbit_panel_renders_every_tab_for_a_known_instance(cx: &mut TestAppContext) {
-    use conn_laravel_toolbar::orbit::{
+    use conn_web_toolbar::orbit::{
         Dependency, OrbitDependencies, OrbitPage, OrbitProcess, ProcessStatus,
     };
 

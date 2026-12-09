@@ -29,7 +29,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 | `conn-panel-database` | Native SQL editor and result grid panel answering `database_query` and `panel_open(panel="database")`. |
 | `conn-annotations` | Shared Browser and Device annotation queue popover, pin overlay, and click-to-annotate composer. |
 | `conn-panel-device` | Native iOS Simulator and Android Emulator Device panel (H.264/MJPEG video streaming, input, setup, and host management). |
-| `conn-panel-laravel-toolbar` / `conn-laravel-toolbar` | Native Laravel Debug/Toolbar inspector surface. |
+| `conn-panel-web-toolbar` / `conn-web-toolbar` | Native framework-neutral web debug toolbar inspector surface and protocol parser. |
 
 <Note>
   `apps/gpui/Cargo.toml` imports `conn-panel-files` with `default-features = false`, keeping the legacy optional `zed-files` PHP-only preview feature off in the shipping app. See [Files Panel & PHP/Laravel LSP](/concepts/files-panel-and-lsp) for the full breakdown.

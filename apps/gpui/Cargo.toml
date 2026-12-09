@@ -20,7 +20,6 @@ conn-client = { path = "../../crates/conn-client" }
 conn-database = { path = "../../crates/conn-database", default-features = false }
 conn-desktop = { path = "crates/conn-desktop" }
 conn-image-cache = { path = "../../crates/conn-image-cache" }
-conn-laravel-toolbar = { path = "crates/conn-laravel-toolbar" }
 conn-markdown = { path = "crates/conn-markdown" }
 conn-mcp-client = { path = "../../crates/conn-mcp-client" }
 conn-orbit = { path = "../../crates/conn-orbit" }
@@ -28,9 +27,9 @@ conn-panel-database = { path = "crates/conn-panel-database" }
 conn-panel-device = { path = "crates/conn-panel-device" }
 conn-panel-diff = { path = "crates/conn-panel-diff" }
 conn-panel-files = { path = "crates/conn-panel-files" }
-conn-panel-laravel-toolbar = { path = "crates/conn-panel-laravel-toolbar" }
 conn-panel-proto = { path = "../../crates/conn-panel-proto" }
 conn-panel-terminal = { path = "crates/conn-panel-terminal" }
+conn-panel-web-toolbar = { path = "crates/conn-panel-web-toolbar" }
 conn-preview-driver = { path = "crates/conn-preview-driver" }
 conn-process = { path = "../../crates/conn-process" }
 conn-settings-ui = { path = "crates/conn-settings-ui" }
@@ -39,6 +38,7 @@ conn-state-testkit = { path = "../../crates/conn-state-testkit" }
 conn-theme = { path = "../../crates/conn-theme" }
 conn-ui = { path = "crates/conn-ui" }
 conn-web = { path = "crates/conn-web" }
+conn-web-toolbar = { path = "crates/conn-web-toolbar" }
 
 # Shared wire and contract crates from the sibling conn-server app in this monorepo.
 conn-ws = { path = "../server/crates/conn-ws" }

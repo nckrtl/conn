@@ -1547,6 +1547,23 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         });
     }
 
+    // Opening the legacy Linked items tab normalizes to `linked-items-addon`.
+    {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_right_panel_tab(RightPanelTab::LinkedItems, cx);
+            })
+        });
+        render_frames(cx, window);
+        cx.read(|cx| {
+            assert_eq!(
+                app.read(cx).layout().right_panel_tab,
+                RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned()),
+                "legacy LinkedItems tab normalizes to linked-items-addon"
+            );
+        });
+    }
+
     // Discovered add-on panels stay unmounted until their tab is opened.
     let addon_dir = tempfile::TempDir::new().expect("tempdir for addon");
     std::fs::create_dir_all(addon_dir.path().join("dist")).expect("dist dir");

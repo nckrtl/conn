@@ -58,7 +58,7 @@ Conn Desktop follows strict geometric and token rules defined in `apps/gpui/docs
 
 Alongside native GPUI panels, Conn Desktop supports two kinds of web-panel add-ons hosted inside `conn-web`:
 
-1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
+1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
 2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`.
 
 <Warning>

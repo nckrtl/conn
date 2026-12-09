@@ -4,3 +4,4 @@
 # stages each at Contents/Resources/panels/<manifest id>.
 apps/gpui/panels/api
 apps/gpui/panels/mcp
+apps/gpui/panels/linked-items

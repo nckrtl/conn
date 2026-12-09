@@ -742,8 +742,8 @@ impl ConnApp {
     }
 
     /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`, `RightPanelTab::Mcp` →
-    /// `Addon("mcp-addon")`), or Tasks when the shown thread has no project and `tab` is an add-on
-    /// that needs one.
+    /// `Addon("mcp-addon")`, `RightPanelTab::LinkedItems` → `Addon("linked-items-addon")`), or
+    /// Tasks when the shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
             RightPanelTab::Api => {
@@ -751,6 +751,9 @@ impl ConnApp {
             }
             RightPanelTab::Mcp => {
                 RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned())
+            }
+            RightPanelTab::LinkedItems => {
+                RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
             other => other,
         };
@@ -919,10 +922,12 @@ impl ConnApp {
     }
 
     /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser and
-    /// Tasks are always available; project/thread surfaces (including Pull request and Linked
-    /// items, which render Conn's link/empty states when no PR is attached yet) need a thread.
-    /// A thread without a project has them all, Files too: it browses the thread's folder. Such a
-    /// thread lacks only the add-ons that need a project.
+    /// Tasks are always available; thread-scoped native surfaces (including Pull request, which
+    /// renders Conn's link/empty state when no PR is attached yet) need a thread. A thread without
+    /// a project has them all, Files too: it browses the thread's folder. Add-ons honor their
+    /// manifest's `needsProject` flag (so `linked-items-addon`, `api-addon`, and `mcp-addon` with
+    /// `needsProject: false` remain available even with no thread selected and render their own
+    /// empty state when needed).
     pub(super) fn available_right_panel_tabs(&self) -> Vec<RightPanelTab> {
         let thread = self.layout.selected_thread_id.is_some();
         let has_project = self.shown_thread_has_project();
@@ -946,7 +951,8 @@ impl ConnApp {
         tabs
     }
 
-    /// The surface a menu letter opens; `R` opens `api-addon` and `I` opens `mcp-addon`.
+    /// The surface a menu letter opens; `R` opens `api-addon`, `I` opens `mcp-addon`, and `L`
+    /// opens `linked-items-addon`.
     fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
         resolve_menu_shortcut_tab(key, &self.panel_addons)
     }
@@ -1012,7 +1018,8 @@ impl ConnApp {
     }
 }
 
-/// Resolves a menu letter to the surface it opens; `R` opens `api-addon` and `I` opens `mcp-addon`.
+/// Resolves a menu letter to the surface it opens; `R` opens `api-addon`, `I` opens `mcp-addon`,
+/// and `L` opens `linked-items-addon`.
 #[must_use]
 pub(crate) fn resolve_menu_shortcut_tab(
     key: &str,
@@ -1025,6 +1032,10 @@ pub(crate) fn resolve_menu_shortcut_tab(
     }
     if tab == RightPanelTab::Mcp {
         return crate::panels::mcp_client_addon(addons)
+            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
+    }
+    if tab == RightPanelTab::LinkedItems {
+        return crate::panels::linked_items_addon(addons)
             .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
     }
     Some(tab)

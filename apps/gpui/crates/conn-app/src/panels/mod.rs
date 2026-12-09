@@ -106,7 +106,6 @@ pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
 use conn_theme::highlight;
-pub(crate) mod linked_items;
 mod pull_request;
 mod tasks;
 pub(crate) use conn_panel_terminal as terminal;
@@ -145,7 +144,6 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-use self::linked_items::LinkedItemsPanel;
 use self::pull_request::PullRequestPanel;
 use self::tasks::TasksPanel;
 use self::terminal::TerminalPanel;
@@ -156,7 +154,10 @@ use crate::a11y::ConnA11yExt as _;
 /// Whether a right-panel surface is compiled into this build.
 #[must_use]
 pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
-    if matches!(tab, RightPanelTab::Api | RightPanelTab::Mcp) {
+    if matches!(
+        tab,
+        RightPanelTab::Api | RightPanelTab::Mcp | RightPanelTab::LinkedItems
+    ) {
         return false;
     }
     #[cfg(not(feature = "panel-database"))]
@@ -182,6 +183,14 @@ pub(crate) fn mcp_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons:
     addons
         .iter()
         .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+}
+
+/// The Linked items add-on that stands in for the retired native Linked items panel (menu row and `L` shortcut).
+#[must_use]
+pub(crate) fn linked_items_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    addons
+        .iter()
+        .find(|addon| addon.manifest.id == addons::LINKED_ITEMS_ADDON_ID)
 }
 
 /// What the right panel asks of the shell.
@@ -362,7 +371,6 @@ pub struct RightPanel {
     tasks: Entity<TasksPanel>,
     pull_request: Entity<PullRequestPanel>,
     pull_requests: Option<Entity<pull_request::inbox::PullRequestInbox>>,
-    linked_items: Entity<LinkedItemsPanel>,
     device: Option<Entity<DevicePanel>>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
@@ -501,10 +509,6 @@ impl RightPanel {
             },
         )
         .detach();
-        let linked_items =
-            cx.new(|cx| LinkedItemsPanel::new(tokens.clone(), connection.clone(), window, cx));
-        cx.subscribe(&linked_items, Self::on_linked_items_event)
-            .detach();
 
         Self {
             card_clip: Default::default(),
@@ -560,7 +564,6 @@ impl RightPanel {
             tasks,
             pull_request,
             pull_requests: None,
-            linked_items,
             device: None,
             server_config: None,
             chrome: true,
@@ -1549,7 +1552,8 @@ impl RightPanel {
         let visible = self.surface_visible
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                 || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID));
+                || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
+                || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -2341,8 +2345,6 @@ impl RightPanel {
         if let Some(pull_requests) = &self.pull_requests {
             pull_requests.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
-        self.linked_items
-            .update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         for (_, browser) in &self.browsers {
             browser.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
@@ -2399,8 +2401,6 @@ impl RightPanel {
         if let Some(pull_requests) = &self.pull_requests {
             pull_requests.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
-        self.linked_items
-            .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
@@ -2627,11 +2627,10 @@ impl RightPanel {
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
         let (show_browser, show_device) =
             (shows(RightPanelTab::Browser), shows(RightPanelTab::Device));
-        let (show_diff, show_pr, show_pr_inbox, show_linked) = (
+        let (show_diff, show_pr, show_pr_inbox) = (
             shows(RightPanelTab::Diff),
             shows(RightPanelTab::PullRequest),
             shows(RightPanelTab::PullRequests),
-            shows(RightPanelTab::LinkedItems),
         );
         for (id, browser) in &self.browsers {
             let show = show_browser && self.active_browser == Some(*id);
@@ -2655,12 +2654,14 @@ impl RightPanel {
             let show = self.surface_visible
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                     || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                    || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID));
+                    || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
+                    || (self.tab == RightPanelTab::LinkedItems
+                        && id == addons::LINKED_ITEMS_ADDON_ID));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
-        // Diff, Pull request and Linked items load only while shown, as in Conn. Before, every
-        // thread switch fired their git, GitHub and three full `getThreadProjection` calls
-        // whether or not the right panel was open, competing with the thread snapshot.
+        // Diff and Pull request load only while shown, as in Conn. Before, every thread switch
+        // fired their git and GitHub calls whether or not the right panel was open, competing
+        // with the thread snapshot.
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_active(show_diff, cx));
         }
@@ -2669,8 +2670,6 @@ impl RightPanel {
         if let Some(pull_requests) = &self.pull_requests {
             pull_requests.update(cx, |p, cx| p.set_active(show_pr_inbox, cx));
         }
-        self.linked_items
-            .update(cx, |p, cx| p.set_active(show_linked, cx));
     }
 
     /// Switches the active right-panel tab (opening it if not yet open), lazily spawning the
@@ -2679,6 +2678,9 @@ impl RightPanel {
         let tab = match tab {
             RightPanelTab::Api => RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned()),
             RightPanelTab::Mcp => RightPanelTab::Addon(addons::MCP_ADDON_ID.to_owned()),
+            RightPanelTab::LinkedItems => {
+                RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
+            }
             other => other,
         };
         if tab == RightPanelTab::File {
@@ -3027,7 +3029,16 @@ impl Render for RightPanel {
             RightPanelTab::Tasks => self.tasks.clone().into_any_element(),
             RightPanelTab::PullRequests => self.ensure_pull_requests(window, cx).into_any_element(),
             RightPanelTab::PullRequest => self.pull_request.clone().into_any_element(),
-            RightPanelTab::LinkedItems => self.linked_items.clone().into_any_element(),
+            RightPanelTab::LinkedItems => {
+                match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
+                    Some(host) => host.into_any_element(),
+                    None => chrome::empty_state(
+                        &self.tokens,
+                        "The Linked items panel add-on is not installed.",
+                    )
+                    .into_any_element(),
+                }
+            }
             RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
             RightPanelTab::Addon(id) => {
                 let id = id.clone();
@@ -3231,45 +3242,8 @@ impl RightPanel {
     }
 }
 
-/// Hands the selected thread's project and folder to the project-scoped surfaces.
+/// Handles trusted bundled web-panel host actions.
 impl RightPanel {
-    fn on_linked_items_event(
-        &mut self,
-        _: Entity<LinkedItemsPanel>,
-        event: &linked_items::LinkedItemsEvent,
-        cx: &mut Context<'_, Self>,
-    ) {
-        match event {
-            linked_items::LinkedItemsEvent::OpenPullRequest {
-                project_id,
-                host,
-                repository,
-                number,
-                url,
-            } => {
-                let Some(project_id) = project_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| self.project_id.clone())
-                else {
-                    open_external(url);
-                    return;
-                };
-                let (host, repository, number, url) =
-                    (host.clone(), repository.clone(), *number, url.clone());
-                self.pull_request.update(cx, |p, cx| {
-                    p.open_pull_request(project_id, Some(host), repository, number, Some(url), cx);
-                });
-                self.set_tab(RightPanelTab::PullRequest, cx);
-                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
-            }
-            // Conn opens an Issue surface; until conn-gpui has one, the tracker's page.
-            linked_items::LinkedItemsEvent::OpenIssue { url, .. } => open_external(url),
-        }
-    }
-
     fn handle_web_panel_host_action(
         &mut self,
         owner: Option<conn_state::PanelOwner>,
@@ -3359,10 +3333,6 @@ fn for_each_thread_panel(
     let pr_fields = thread_shell.map(pull_request::PrThreadFields::from);
     panel.pull_request.update(cx, |p, cx| {
         p.set_thread(workspace_root.clone(), thread_id.clone(), pr_fields, cx);
-    });
-    let linked_shell = thread_shell.map(conn_contract::to_json);
-    panel.linked_items.update(cx, |p, cx| {
-        p.set_thread(workspace_root.clone(), thread_id.clone(), linked_shell, cx);
     });
     if let Some(device) = &panel.device {
         device.update(cx, |p, cx| {

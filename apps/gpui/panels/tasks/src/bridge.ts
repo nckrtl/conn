@@ -10,6 +10,31 @@ export interface SseEvent {
   data: unknown;
 }
 
+export function normalizeTrustedBridgeConfig(
+  candidate: unknown,
+): ConnPanelBridgeConfig | null {
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as { url?: unknown; token?: unknown };
+  if (typeof obj.url !== "string" || !obj.url.trim()) return null;
+  try {
+    const parsed = new URL(obj.url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    const sameOrigin =
+      typeof window !== "undefined" &&
+      window.location?.origin &&
+      window.location.origin !== "null" &&
+      parsed.origin === window.location.origin;
+    if (!isLoopback && !sameOrigin) return null;
+    const normalizedUrl = parsed.toString().replace(/\/+$/, "");
+    const token = typeof obj.token === "string" ? obj.token : "";
+    return { url: normalizedUrl, token };
+  } catch {
+    return null;
+  }
+}
+
 export function applyTheme(theme: ConnPanelTheme): void {
   const root = document.documentElement;
   root.dataset.appearance = theme.appearance;
@@ -19,6 +44,28 @@ export function applyTheme(theme: ConnPanelTheme): void {
     const key = rawKey.startsWith("--") ? rawKey : `--${rawKey}`;
     root.style.setProperty(key, value);
   }
+}
+
+export function extractOrbitErrorMessage(parsed: unknown, status: number): string {
+  if (parsed && typeof parsed === "object") {
+    const obj = parsed as { message?: unknown; error?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) {
+      return obj.message;
+    }
+    if (typeof obj.error === "string" && obj.error.trim()) {
+      return obj.error;
+    }
+    if (obj.error && typeof obj.error === "object") {
+      const nested = obj.error as { message?: unknown; code?: unknown };
+      if (typeof nested.message === "string" && nested.message.trim()) {
+        return nested.message;
+      }
+      if (typeof nested.code === "string" && nested.code.trim()) {
+        return nested.code;
+      }
+    }
+  }
+  return `Orbit Gateway returned ${status}`;
 }
 
 export async function orbitGatewayGet<T = unknown>(
@@ -56,11 +103,10 @@ export async function orbitGatewayGet<T = unknown>(
     parsed = null;
   }
   if (reply.status < 200 || reply.status >= 300) {
-    const errObj = parsed as { message?: string; error?: string } | null;
     return {
       status: reply.status,
       body: parsed,
-      error: errObj?.message || errObj?.error || `Orbit Gateway returned ${reply.status}`,
+      error: extractOrbitErrorMessage(parsed, reply.status),
     };
   }
   return { status: reply.status, body: parsed, error: null };
@@ -90,6 +136,7 @@ export function subscribeConnEvents(
 ): () => void {
   let stopped = false;
   let controller: AbortController | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let retryDelayMs = 500;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -105,9 +152,19 @@ export function subscribeConnEvents(
         },
         signal: controller.signal,
       });
+      if (res.status === 401 || res.status === 403) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
+        stopped = true;
+        return;
+      }
       if (!res.ok || !res.body) throw new Error(`SSE failed (${res.status})`);
       retryDelayMs = 500;
       const reader = res.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder();
       let buffer = "";
       let eventName = "message";
@@ -130,20 +187,34 @@ export function subscribeConnEvents(
         dataLines = [];
       };
 
-      while (!stopped) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl = buffer.indexOf("\n");
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl).replace(/\r$/, "");
-          buffer = buffer.slice(nl + 1);
-          if (line === "") flush();
-          else if (line.startsWith(":")) {
-            // keepalive
-          } else if (line.startsWith("event:")) eventName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-          nl = buffer.indexOf("\n");
+      try {
+        while (!stopped) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let nl = buffer.indexOf("\n");
+          while (nl >= 0) {
+            const line = buffer.slice(0, nl).replace(/\r$/, "");
+            buffer = buffer.slice(nl + 1);
+            if (line === "") flush();
+            else if (line.startsWith(":")) {
+              // keepalive
+            } else if (line.startsWith("event:")) eventName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+            nl = buffer.indexOf("\n");
+          }
+        }
+      } finally {
+        if (activeReader === reader) activeReader = null;
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
         }
       }
     } catch {
@@ -161,6 +232,11 @@ export function subscribeConnEvents(
     stopped = true;
     if (retryTimer !== null) clearTimeout(retryTimer);
     controller?.abort();
+    const readerToCancel = activeReader;
+    activeReader = null;
+    if (readerToCancel) {
+      void readerToCancel.cancel().catch(() => {});
+    }
   };
 }
 
@@ -169,11 +245,16 @@ export function bootstrapConnPanel(callbacks: {
   onContext: (context: ConnPanelContext) => void;
   tools: () => WebMcpTool[];
 }): void {
+  const deliverBridge = (raw: unknown): void => {
+    const normalized = normalizeTrustedBridgeConfig(raw);
+    if (normalized) callbacks.onBridge(normalized);
+  };
+
   const params = new URLSearchParams(window.location.search);
   const bridgeUrl = params.get("bridge");
   const bridgeToken = params.get("token");
   if (bridgeUrl) {
-    callbacks.onBridge({ url: bridgeUrl, token: bridgeToken ?? "" });
+    deliverBridge({ url: bridgeUrl, token: bridgeToken ?? "" });
   }
   const ownerKey = params.get("ownerKey");
   if (ownerKey) {
@@ -187,13 +268,17 @@ export function bootstrapConnPanel(callbacks: {
 
   const api = {
     setBridge(bridge: ConnPanelBridgeConfig) {
-      callbacks.onBridge(bridge);
+      deliverBridge(bridge);
     },
     setTheme(theme: ConnPanelTheme) {
-      applyTheme(theme);
+      if (theme && typeof theme === "object" && theme.vars && typeof theme.vars === "object") {
+        applyTheme(theme);
+      }
     },
     setContext(context: ConnPanelContext) {
-      callbacks.onContext(context);
+      if (context && typeof context === "object") {
+        callbacks.onContext(context);
+      }
     },
     async handleToolCall(toolName: string, args: unknown) {
       const tool = callbacks.tools().find((t) => t.name === toolName);
@@ -218,6 +303,10 @@ export function bootstrapConnPanel(callbacks: {
   }
 
   if (navigator.modelContext?.provideContext) {
-    navigator.modelContext.provideContext({ tools: callbacks.tools() });
+    try {
+      navigator.modelContext.provideContext({ tools: callbacks.tools() });
+    } catch {
+      // Keep window.__connPanel.handleToolCall fallback active even if provideContext throws.
+    }
   }
 }

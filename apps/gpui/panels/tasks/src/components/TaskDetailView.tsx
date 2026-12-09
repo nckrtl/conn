@@ -17,11 +17,26 @@ import {
   Server,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
-import Markdown from "react-markdown";
+import { useMemo, useState } from "react";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { formatDuration, formatRelativeTime, formatTokens } from "@/lib/tasks";
 import type { SubtaskStatus, TaskAgent, TaskDetail } from "@/types";
+
+function parseHttpUrl(href: string | undefined): string | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    // Reject relative or malformed URLs so CEF never navigates away from the panel bundle.
+  }
+  return null;
+}
 
 function SubtaskIcon({ status }: { status: SubtaskStatus }) {
   switch (status) {
@@ -60,6 +75,36 @@ export function TaskDetailView({
 }) {
   const [tab, setTab] = useState<"overview" | "subtasks" | "agents">("overview");
   const [expandedSubtasks, setExpandedSubtasks] = useState<Record<number, boolean>>({});
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      a({ href, children }) {
+        const safeUrl = parseHttpUrl(href);
+        if (!safeUrl) {
+          return <span>{children}</span>;
+        }
+        return (
+          <a
+            href={safeUrl}
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenPullRequest(safeUrl);
+            }}
+            className="underline decoration-muted-foreground/60 underline-offset-2 text-primary hover:opacity-80 cursor-pointer"
+          >
+            {children}
+          </a>
+        );
+      },
+      img({ alt }) {
+        return (
+          <span className="inline-block rounded bg-secondary px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            {alt?.trim() ? `[image: ${alt.trim()}]` : "[image]"}
+          </span>
+        );
+      },
+    }),
+    [onOpenPullRequest],
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
@@ -213,7 +258,9 @@ export function TaskDetailView({
             {tab === "overview" && (
               <div className="markdown-brief text-[13px] text-foreground/90">
                 {detail.brief?.trim() ? (
-                  <Markdown remarkPlugins={[remarkGfm]}>{detail.brief}</Markdown>
+                  <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                    {detail.brief}
+                  </Markdown>
                 ) : (
                   <span className="text-xs text-muted-foreground">No brief provided.</span>
                 )}
@@ -257,10 +304,12 @@ export function TaskDetailView({
                         <div className="border-t border-border px-3 py-2.5 text-xs text-foreground/90">
                           {sub.brief && (
                             <div className="markdown-brief">
-                              <Markdown remarkPlugins={[remarkGfm]}>{sub.brief}</Markdown>
+                              <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                                {sub.brief}
+                              </Markdown>
                             </div>
                           )}
-                          {sub.deliverables.length > 0 && (
+                          {Array.isArray(sub.deliverables) && sub.deliverables.length > 0 && (
                             <div className="mt-2 pt-2 border-t border-border/60">
                               <div className="text-[11px] font-medium text-muted-foreground mb-1">
                                 Deliverables

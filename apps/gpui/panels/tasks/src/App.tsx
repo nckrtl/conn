@@ -25,6 +25,7 @@ import {
   ALL_LANES,
   INSIGHTS,
   decodeTaskInsights,
+  extractTasksPage,
   filterTasks,
   formatRelativeTime,
   groupTasksByLane,
@@ -69,6 +70,10 @@ export function App() {
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  const listReqIdRef = useRef(0);
+  const insightsReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+
   const stateRef = useRef({
     bridge,
     context,
@@ -79,6 +84,12 @@ export function App() {
     selectedTaskId,
   });
   stateRef.current = { bridge, context, tasks, insights, settings, query, selectedTaskId };
+
+  const setBridgeIfChanged = useCallback((next: ConnPanelBridgeConfig) => {
+    setBridge((prev) =>
+      prev && prev.url === next.url && prev.token === next.token ? prev : next,
+    );
+  }, []);
 
   const updateSettings = useCallback((updater: (prev: BoardSettings) => BoardSettings) => {
     setSettings((prev) => {
@@ -91,6 +102,7 @@ export function App() {
   const loadTasks = useCallback(async (quiet: boolean) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
+    const reqId = ++listReqIdRef.current;
     if (!quiet) setLoadingList(true);
     try {
       const all: TaskSummary[] = [];
@@ -98,11 +110,11 @@ export function App() {
       for (let page = 0; page < 8; page++) {
         const qs = new URLSearchParams({ limit: "100" });
         if (cursor) qs.set("cursor", cursor);
-        const res = await orbitGatewayGet<{
-          tasks?: TaskSummary[];
-          data?: TaskSummary[];
-          next_cursor?: string | null;
-        }>(activeBridge, `${ORBIT_BASE}/conn/tasks?${qs.toString()}`);
+        const res = await orbitGatewayGet(
+          activeBridge,
+          `${ORBIT_BASE}/conn/tasks?${qs.toString()}`,
+        );
+        if (reqId !== listReqIdRef.current) return;
         if (res.error) {
           if (!quiet || stateRef.current.tasks.length === 0) {
             setListError(res.error);
@@ -110,113 +122,163 @@ export function App() {
           setLoadingList(false);
           return;
         }
-        const rows = Array.isArray(res.body?.tasks)
-          ? res.body.tasks
-          : Array.isArray(res.body?.data)
-            ? res.body.data
-            : [];
+        const { rows, nextCursor } = extractTasksPage(res.body);
         all.push(...rows);
-        cursor = res.body?.next_cursor ?? null;
+        cursor = nextCursor;
         if (!cursor) break;
       }
+      if (reqId !== listReqIdRef.current) return;
       setTasks(all);
       setListError(null);
       setNowMs(Date.now());
     } catch (err) {
+      if (reqId !== listReqIdRef.current) return;
       if (!quiet || stateRef.current.tasks.length === 0) {
         setListError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setLoadingList(false);
+      if (reqId === listReqIdRef.current) {
+        setLoadingList(false);
+      }
     }
   }, []);
 
-  const loadInsights = useCallback(async (period: InsightsPeriod) => {
-    const activeBridge = stateRef.current.bridge;
-    if (!activeBridge) return;
-    const res = await orbitGatewayGet(
-      activeBridge,
-      `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`,
-    );
-    if (!res.error && res.body) {
-      const decoded = decodeTaskInsights(res.body, period);
+  const fetchInsights = useCallback(
+    async (
+      activeBridge: ConnPanelBridgeConfig,
+      period: InsightsPeriod,
+    ): Promise<TaskInsights | null> => {
+      try {
+        const res = await orbitGatewayGet(
+          activeBridge,
+          `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`,
+        );
+        if (!res.error && res.body) {
+          return decodeTaskInsights(res.body, period);
+        }
+      } catch {
+        // Insights are best-effort and do not block the task board.
+      }
+      return null;
+    },
+    [],
+  );
+
+  const loadInsights = useCallback(
+    async (period: InsightsPeriod) => {
+      const activeBridge = stateRef.current.bridge;
+      if (!activeBridge) return;
+      const reqId = ++insightsReqIdRef.current;
+      const decoded = await fetchInsights(activeBridge, period);
+      if (reqId !== insightsReqIdRef.current) return;
       if (decoded) setInsights(decoded);
-    }
-  }, []);
+    },
+    [fetchInsights],
+  );
 
   const loadTaskDetail = useCallback(async (taskId: number, quiet: boolean) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
+    const reqId = ++detailReqIdRef.current;
     if (!quiet) {
       setDetailLoading(true);
       setDetailError(null);
     }
-    const res = await orbitGatewayGet<{ task?: TaskDetail; data?: TaskDetail } & Partial<TaskDetail>>(
-      activeBridge,
-      `${ORBIT_BASE}/conn/tasks/${taskId}`,
-    );
-    if (stateRef.current.selectedTaskId !== taskId) return;
-    setDetailLoading(false);
-    if (res.error || !res.body) {
-      if (!quiet) setDetailError(res.error || "Could not load task details.");
-      return;
-    }
-    const candidate = (res.body.task ?? res.body.data ?? res.body) as TaskDetail;
-    if (candidate && typeof candidate.id === "number") {
-      setDetail({
-        ...candidate,
-        subtasks: Array.isArray(candidate.subtasks) ? candidate.subtasks : [],
-        agents: Array.isArray(candidate.agents) ? candidate.agents : [],
-      });
-      setDetailError(null);
+    try {
+      const res = await orbitGatewayGet<
+        { task?: TaskDetail; data?: TaskDetail } & Partial<TaskDetail>
+      >(activeBridge, `${ORBIT_BASE}/conn/tasks/${taskId}`);
+      if (reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId) return;
+      if (res.error || !res.body) {
+        if (!quiet) setDetailError(res.error || "Could not load task details.");
+        return;
+      }
+      const candidate = (res.body.task ?? res.body.data ?? res.body) as TaskDetail;
+      if (candidate && typeof candidate.id === "number") {
+        const subtasks = Array.isArray(candidate.subtasks)
+          ? [...candidate.subtasks]
+              .map((sub) => ({
+                ...sub,
+                deliverables: Array.isArray(sub.deliverables) ? sub.deliverables : [],
+              }))
+              .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+          : [];
+        setDetail({
+          ...candidate,
+          subtasks,
+          agents: Array.isArray(candidate.agents) ? candidate.agents : [],
+        });
+        setDetailError(null);
+      }
+    } catch (err) {
+      if (reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId) return;
+      if (!quiet) {
+        setDetailError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (reqId === detailReqIdRef.current) {
+        setDetailLoading(false);
+      }
     }
   }, []);
 
-  const openTask = useCallback(
-    (taskId: number) => {
-      setSelectedTaskId(taskId);
-      setDetail(null);
-      setDetailError(null);
-      void loadTaskDetail(taskId, false);
-    },
-    [loadTaskDetail],
-  );
+  const openTask = useCallback((taskId: number) => {
+    setSelectedTaskId(taskId);
+    setDetail(null);
+    setDetailError(null);
+  }, []);
 
   const openPullRequest = useCallback(async (url: string) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
-    const parts = parsePullRequestUrlParts(url);
-    if (parts) {
-      await dispatchHostAction(activeBridge, {
-        action: "openPullRequest",
-        projectId: stateRef.current.context?.projectId ?? null,
-        host: parts.host,
-        repository: parts.repository,
-        number: parts.number,
-        url: parts.url,
-      });
-    } else {
-      await dispatchHostAction(activeBridge, { action: "openExternal", url });
+    try {
+      const parts = parsePullRequestUrlParts(url);
+      if (parts) {
+        const rawProjectId = stateRef.current.context?.projectId;
+        const projectId =
+          typeof rawProjectId === "string" && rawProjectId.trim() ? rawProjectId.trim() : null;
+        await dispatchHostAction(activeBridge, {
+          action: "openPullRequest",
+          projectId,
+          host: parts.host,
+          repository: parts.repository,
+          number: parts.number,
+          url: parts.url,
+        });
+      } else {
+        await dispatchHostAction(activeBridge, { action: "openExternal", url });
+      }
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const openAgent = useCallback(async (taskId: number, taskTitle: string, agent: TaskAgent) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge || !agent.conn) return;
-    const roleLabel =
-      agent.role.charAt(0).toUpperCase() + agent.role.slice(1) + (agent.attempt && agent.attempt > 1 ? ` #${agent.attempt}` : "");
-    const detailText = [agent.provider, agent.model, agent.effort].filter(Boolean).join(" · ");
-    await dispatchHostAction(activeBridge, {
-      action: "openTaskAgent",
-      environmentId: agent.conn.environment_id,
-      threadId: agent.conn.thread_id,
-      taskId,
-      agentLabel: taskTitle,
-      agentRole: detailText ? `${roleLabel} · ${detailText}` : roleLabel,
-    });
+    try {
+      const rawRole = typeof agent.role === "string" && agent.role.trim() ? agent.role.trim() : "agent";
+      const roleLabel =
+        rawRole.charAt(0).toUpperCase() +
+        rawRole.slice(1) +
+        (agent.attempt && agent.attempt > 1 ? ` #${agent.attempt}` : "");
+      const detailText = [agent.provider, agent.model, agent.effort].filter(Boolean).join(" · ");
+      await dispatchHostAction(activeBridge, {
+        action: "openTaskAgent",
+        environmentId: agent.conn.environment_id,
+        threadId: agent.conn.thread_id,
+        taskId,
+        agentLabel: taskTitle,
+        agentRole: detailText ? `${roleLabel} · ${detailText}` : roleLabel,
+      });
+    } catch (err) {
+      setDetailError(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   const buildTools = useCallback((): WebMcpTool[] => {
+    const validLanes = new Set<string>(ALL_LANES.map((l) => l.id));
+    const validInsights = new Set<string>(INSIGHTS.map((i) => i.id));
     return [
       {
         name: "list_tasks",
@@ -226,17 +288,21 @@ export function App() {
           type: "object",
           properties: {
             query: { type: "string" },
-            lane: { type: "string" },
+            lane: {
+              type: "string",
+              enum: ["attention", "in_progress", "review", "backlog", "done"],
+            },
           },
         },
         execute: async (input) => {
           const q = typeof input.query === "string" ? input.query : stateRef.current.query;
           const filtered = filterTasks(stateRef.current.tasks, q);
           const grouped = groupTasksByLane(filtered);
-          const lane = typeof input.lane === "string" ? (input.lane as TaskLane) : null;
+          const lane = typeof input.lane === "string" ? input.lane : null;
           return {
             total: filtered.length,
-            tasks: lane && lane in grouped ? grouped[lane] : filtered,
+            tasks:
+              lane && Object.hasOwn(grouped, lane) ? grouped[lane as TaskLane] : filtered,
           };
         },
       },
@@ -280,10 +346,15 @@ export function App() {
             input.period === "24h" || input.period === "7d" || input.period === "30d"
               ? input.period
               : stateRef.current.settings.insightPeriod;
-          if (period !== stateRef.current.insights?.period) {
-            await loadInsights(period);
+          if (stateRef.current.insights?.period === period) {
+            return { period, insights: stateRef.current.insights };
           }
-          return { period, insights: stateRef.current.insights };
+          const activeBridge = stateRef.current.bridge;
+          if (!activeBridge) {
+            return { period, insights: null };
+          }
+          const fetched = await fetchInsights(activeBridge, period);
+          return { period, insights: fetched };
         },
       },
       {
@@ -302,10 +373,14 @@ export function App() {
           if (typeof input.query === "string") setQuery(input.query);
           updateSettings((prev) => ({
             hiddenLanes: Array.isArray(input.hiddenLanes)
-              ? (input.hiddenLanes as TaskLane[])
+              ? input.hiddenLanes.filter(
+                  (l): l is TaskLane => typeof l === "string" && validLanes.has(l),
+                )
               : prev.hiddenLanes,
             hiddenInsights: Array.isArray(input.hiddenInsights)
-              ? (input.hiddenInsights as InsightId[])
+              ? input.hiddenInsights.filter(
+                  (i): i is InsightId => typeof i === "string" && validInsights.has(i),
+                )
               : prev.hiddenInsights,
             insightPeriod:
               input.insightPeriod === "24h" ||
@@ -318,15 +393,15 @@ export function App() {
         },
       },
     ];
-  }, [loadInsights, openTask, updateSettings]);
+  }, [fetchInsights, openTask, updateSettings]);
 
   useEffect(() => {
     bootstrapConnPanel({
-      onBridge: setBridge,
+      onBridge: setBridgeIfChanged,
       onContext: setContext,
       tools: buildTools,
     });
-  }, [buildTools]);
+  }, [buildTools, setBridgeIfChanged]);
 
   // Minute clock for relative timestamps
   useEffect(() => {
@@ -338,7 +413,6 @@ export function App() {
   useEffect(() => {
     if (!bridge) return;
     void loadTasks(false);
-    void loadInsights(stateRef.current.settings.insightPeriod);
 
     const stopSse = subscribeConnEvents(bridge, ({ event, data }) => {
       if (event === "orbit.tasks.status" && data && typeof data === "object") {
@@ -368,7 +442,14 @@ export function App() {
     };
   }, [bridge, loadInsights, loadTaskDetail, loadTasks]);
 
-  // Reload insights whenever period changes
+  // Load selected task detail whenever either bridge or selectedTaskId becomes ready
+  useEffect(() => {
+    if (bridge && selectedTaskId !== null) {
+      void loadTaskDetail(selectedTaskId, false);
+    }
+  }, [bridge, loadTaskDetail, selectedTaskId]);
+
+  // Reload insights whenever bridge or period changes
   useEffect(() => {
     if (bridge) {
       void loadInsights(settings.insightPeriod);
@@ -394,6 +475,7 @@ export function App() {
   if (selectedTaskId !== null) {
     return (
       <TaskDetailView
+        key={selectedTaskId}
         detail={detail}
         loading={detailLoading}
         error={detailError}
@@ -575,6 +657,13 @@ export function App() {
             {query.trim() ? "No matching tasks." : "Nothing here yet."}
           </div>
         )}
+
+        {filtered.length > 0 &&
+          ALL_LANES.every((lane) => hiddenLaneSet.has(lane.id) || grouped[lane.id].length === 0) && (
+            <div className="py-12 text-center text-xs text-muted-foreground">
+              All matching lanes are hidden in View settings.
+            </div>
+          )}
 
         {filtered.length > 0 && (
           <div className="flex flex-col gap-4">

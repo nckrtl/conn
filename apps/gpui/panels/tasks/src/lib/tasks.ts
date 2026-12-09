@@ -78,6 +78,33 @@ export function saveBoardSettings(settings: BoardSettings): void {
   }
 }
 
+export function extractTasksPage(body: unknown): {
+  rows: TaskSummary[];
+  nextCursor: string | null;
+} {
+  if (!body || typeof body !== "object") {
+    return { rows: [], nextCursor: null };
+  }
+  const obj = body as {
+    tasks?: unknown;
+    data?: unknown;
+    next_cursor?: unknown;
+    meta?: { next_cursor?: unknown } | null;
+  };
+  const rows = Array.isArray(obj.tasks)
+    ? (obj.tasks as TaskSummary[])
+    : Array.isArray(obj.data)
+      ? (obj.data as TaskSummary[])
+      : [];
+  const metaCursor =
+    typeof obj.meta?.next_cursor === "string" && obj.meta.next_cursor.trim()
+      ? obj.meta.next_cursor
+      : null;
+  const topCursor =
+    typeof obj.next_cursor === "string" && obj.next_cursor.trim() ? obj.next_cursor : null;
+  return { rows, nextCursor: metaCursor ?? topCursor };
+}
+
 export function laneForTask(task: TaskSummary): TaskLane {
   if (task.attention) return "attention";
   switch (task.status) {
@@ -96,6 +123,8 @@ export function laneForTask(task: TaskSummary): TaskLane {
     case "completed":
     case "cancelled":
       return "done";
+    default:
+      return "backlog";
   }
 }
 
@@ -293,16 +322,37 @@ export function parsePullRequestUrlParts(
   url: string,
 ): { host: string; repository: string; number: number; url: string } | null {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    const host = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+    const host = (parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname).toLowerCase();
     const segs = parsed.pathname.split("/").filter(Boolean);
+    // GitLab: /<group...>/<repo>/-/merge_requests/<n>
+    for (let i = 2; i < segs.length - 2; i++) {
+      if (segs[i] === "-" && segs[i + 1] === "merge_requests") {
+        const raw = segs[i + 2] ?? "";
+        const num = Number.parseInt(raw, 10);
+        if (Number.isInteger(num) && num > 0 && String(num) === raw) {
+          return { host, repository: segs.slice(0, i).join("/"), number: num, url: parsed.toString() };
+        }
+      }
+    }
+    // Azure DevOps: /<org>/<project>/_git/<repo>/pullrequest/<n>
+    const adoIdx = segs.indexOf("pullrequest");
+    if (adoIdx >= 4 && segs[adoIdx - 2] === "_git") {
+      const raw = segs[adoIdx + 1] ?? "";
+      const num = Number.parseInt(raw, 10);
+      if (Number.isInteger(num) && num > 0 && String(num) === raw) {
+        return { host, repository: segs.slice(0, adoIdx).join("/"), number: num, url: parsed.toString() };
+      }
+    }
+    // GitHub / Forgejo / Gitea / Bitbucket
     for (const marker of ["pull", "pulls", "pull-requests"]) {
       const idx = segs.indexOf(marker);
       if (idx >= 2 && segs[idx + 1]) {
-        const num = Number.parseInt(segs[idx + 1]!, 10);
-        if (Number.isInteger(num) && num > 0) {
-          return { host, repository: segs.slice(0, idx).join("/"), number: num, url };
+        const raw = segs[idx + 1]!;
+        const num = Number.parseInt(raw, 10);
+        if (Number.isInteger(num) && num > 0 && String(num) === raw) {
+          return { host, repository: segs.slice(0, idx).join("/"), number: num, url: parsed.toString() };
         }
       }
     }

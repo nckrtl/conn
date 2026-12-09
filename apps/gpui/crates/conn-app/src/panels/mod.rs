@@ -2599,7 +2599,9 @@ impl RightPanel {
     /// Shows one Orbit task's detail in the Tasks web panel via WebMCP. The caller selects the Tasks tab.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
-        self.task_agent_overlay = None;
+        if self.task_agent_overlay.take().is_some() {
+            cx.emit(RightPanelEvent::CloseTaskAgent);
+        }
         if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
             self.pending_open_task_id = None;
             host.update(cx, |panel, cx| {
@@ -2625,6 +2627,28 @@ impl RightPanel {
     #[cfg(test)]
     pub(crate) fn selected_task_for_test(&self, _cx: &gpui_kit::App) -> Option<i64> {
         self.selected_task_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_agent_overlay_open_for_test(&self) -> bool {
+        self.task_agent_overlay.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_task_agent_overlay_for_test(
+        &mut self,
+        task_id: i64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let action = web_host_bridge::HostPanelAction::OpenTaskAgent {
+            environment_id: "env-a".to_owned(),
+            thread_id: "t-agent".to_owned(),
+            task_id: Some(task_id),
+            agent_label: Some("Worker".to_owned()),
+            agent_role: Some("coder".to_owned()),
+        };
+        let owner = self.owner.clone();
+        self.handle_web_panel_host_action(owner, &action, cx);
     }
 
     /// Whether live surfaces (native CEF browser view, device video/input streams) may run:
@@ -2714,6 +2738,7 @@ impl RightPanel {
             RightPanelTab::LinkedItems => {
                 RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
+            RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             other => other,
         };
         if tab == RightPanelTab::File {
@@ -2869,8 +2894,23 @@ impl RightPanel {
     }
 
     fn drop_closed_web_panel(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
+        let is_tasks = matches!(surface, PanelSurface::Kind(RightPanelTab::Tasks))
+            || matches!(
+                surface,
+                PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::TASKS_ADDON_ID
+            );
+        if is_tasks {
+            self.selected_task_id = None;
+            self.pending_open_task_id = None;
+            if self.task_agent_overlay.take().is_some() {
+                cx.emit(RightPanelEvent::CloseTaskAgent);
+            }
+        }
         let host = match surface {
             PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
+            PanelSurface::Kind(RightPanelTab::Tasks) => {
+                self.addon_hosts.remove(addons::TASKS_ADDON_ID)
+            }
             _ => None,
         };
         if let Some(host) = host {

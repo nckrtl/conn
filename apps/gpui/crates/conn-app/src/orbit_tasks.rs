@@ -1,8 +1,8 @@
 //! App-level Orbit Tasks client and shared NATS realtime follower (`EVENTS` + `PROFILE_NOTICES`).
 //!
 //! Owned directly by [`crate::app::ConnApp`] so Orbit fleet and profile notices stay alive even
-//! when the Tasks panel is not mounted, and shared with both the native `TasksPanel` (until
-//! retired) and bundled web panels subscribing to `GET /conn/events` (`conn.events.orbit_tasks`).
+//! when the Tasks panel is not mounted, and shared with bundled web panels subscribing to
+//! `GET /conn/events` (`conn.events.orbit_tasks`).
 
 use std::fmt;
 use std::sync::Arc;

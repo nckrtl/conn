@@ -541,7 +541,12 @@ impl ConnApp {
                     }
                 }
                 if shown {
-                    app.select_right_panel_tab(tab.clone(), cx);
+                    let display_tab = if addon_id == crate::panels::addons::TASKS_ADDON_ID {
+                        conn_state::RightPanelTab::Tasks
+                    } else {
+                        tab.clone()
+                    };
+                    app.select_right_panel_tab(display_tab, cx);
                 }
                 app.right_panel.update(cx, |panel, cx| {
                     let host =

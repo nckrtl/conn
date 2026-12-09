@@ -755,6 +755,9 @@ impl ConnApp {
             RightPanelTab::LinkedItems => {
                 RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
+            RightPanelTab::Addon(id) if id == crate::panels::addons::TASKS_ADDON_ID => {
+                RightPanelTab::Tasks
+            }
             other => other,
         };
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {

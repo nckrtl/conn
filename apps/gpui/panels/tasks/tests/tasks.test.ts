@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { extractOrbitErrorMessage } from "../src/bridge";
 import {
   INSIGHTS,
   computeInsightChange,
   decodeTaskInsights,
+  extractTasksPage,
   filterTasks,
   formatDuration,
   formatInsightValue,
   formatTokens,
   groupTasksByLane,
   laneForTask,
+  parsePullRequestUrlParts,
 } from "../src/lib/tasks";
 import type { TaskSummary } from "../src/types";
 
@@ -71,5 +74,46 @@ describe("tasks panel domain logic", () => {
     );
     expect(decoded?.current.merged).toBe(12);
     expect(decoded?.daily).toHaveLength(1);
+  });
+
+  test("decodes structured Orbit Gateway error envelopes as plain strings", () => {
+    expect(
+      extractOrbitErrorMessage(
+        { error: { code: "peer.identity_unknown", message: "This machine is not linked." } },
+        403,
+      ),
+    ).toBe("This machine is not linked.");
+    expect(extractOrbitErrorMessage({ error: { code: "tasks.disabled" } }, 409)).toBe(
+      "tasks.disabled",
+    );
+    expect(extractOrbitErrorMessage({ error: "plain failure" }, 500)).toBe("plain failure");
+    expect(extractOrbitErrorMessage(null, 502)).toBe("Orbit Gateway returned 502");
+  });
+
+  test("extracts meta.next_cursor pagination and falls back unknown statuses to backlog", () => {
+    const page = extractTasksPage({
+      data: [makeTask({ id: 7, status: "future_unknown_status" as TaskSummary["status"] })],
+      meta: { next_cursor: "cursor-page-2" },
+    });
+    expect(page.rows).toHaveLength(1);
+    expect(page.nextCursor).toBe("cursor-page-2");
+    expect(laneForTask(page.rows[0]!)).toBe("backlog");
+    expect(groupTasksByLane(page.rows).backlog.map((t) => t.id)).toEqual([7]);
+  });
+
+  test("parses GitHub, GitLab, and Bitbucket pull request URLs", () => {
+    expect(parsePullRequestUrlParts("https://github.com/nckrtl/conn/pull/715")).toEqual({
+      host: "github.com",
+      repository: "nckrtl/conn",
+      number: 715,
+      url: "https://github.com/nckrtl/conn/pull/715",
+    });
+    expect(parsePullRequestUrlParts("https://gitlab.com/org/sub/repo/-/merge_requests/42")).toEqual({
+      host: "gitlab.com",
+      repository: "org/sub/repo",
+      number: 42,
+      url: "https://gitlab.com/org/sub/repo/-/merge_requests/42",
+    });
+    expect(parsePullRequestUrlParts("https://example.com/docs")).toBeNull();
   });
 });

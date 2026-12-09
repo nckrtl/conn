@@ -56,7 +56,7 @@ export function InsightsBar({
   const hiddenSet = useMemo(() => new Set(hiddenInsights), [hiddenInsights]);
   const visible = useMemo(() => INSIGHTS.filter((i) => !hiddenSet.has(i.id)), [hiddenSet]);
 
-  const expandedSpec = expanded ? INSIGHTS.find((i) => i.id === expanded) ?? null : null;
+  const expandedSpec = expanded ? visible.find((i) => i.id === expanded) ?? null : null;
   const expandedSeries = useMemo(
     () => (expanded ? insightSeries(insights, expanded) : []),
     [insights, expanded],

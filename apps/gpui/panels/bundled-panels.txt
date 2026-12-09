@@ -5,3 +5,4 @@
 apps/gpui/panels/api
 apps/gpui/panels/mcp
 apps/gpui/panels/linked-items
+apps/gpui/panels/tasks

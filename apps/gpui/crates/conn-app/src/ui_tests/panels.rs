@@ -3579,3 +3579,126 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
         );
     });
 }
+
+#[gpui_kit::test]
+fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (window, app) = mount_two_thread_app(cx);
+    let tasks_dir = tempfile::TempDir::new().expect("tempdir for tasks addon");
+    std::fs::create_dir_all(tasks_dir.path().join("dist")).expect("dist dir");
+    std::fs::write(tasks_dir.path().join("dist/index.html"), "<!doctype html>").expect("entry");
+    let tasks_addon = crate::panels::addons::PanelAddon {
+        manifest: crate::panels::addons::PanelAddonManifest {
+            id: crate::panels::addons::TASKS_ADDON_ID.to_owned(),
+            name: "Tasks".to_owned(),
+            icon: Some("tasks".to_owned()),
+            needs_project: false,
+            entry: Some("dist/index.html".to_owned()),
+            url: None,
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            settings: None,
+            order: None,
+            capabilities: vec![
+                "orbit.gateway".to_owned(),
+                "conn.events.orbit_tasks".to_owned(),
+                "conn.host.actions".to_owned(),
+            ],
+            webmcp: true,
+            tools: Vec::new(),
+        },
+        root_dir: Some(std::fs::canonicalize(tasks_dir.path()).expect("canonical tasks root")),
+        entry_rel_path: Some("dist/index.html".to_owned()),
+        synced: false,
+        bundled: true,
+    };
+
+    let close_events = Rc::new(Cell::new(0usize));
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let _sub = cx.update(|cx| {
+        let close_events = Rc::clone(&close_events);
+        cx.subscribe(&right_panel, move |_, event, _| {
+            if matches!(event, crate::panels::RightPanelEvent::CloseTaskAgent) {
+                close_events.set(close_events.get() + 1);
+            }
+        })
+    });
+
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, _| {
+            panel.set_addons_for_test(std::sync::Arc::from([tasks_addon]));
+        });
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(
+                conn_state::RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned()),
+                cx,
+            );
+        });
+    });
+    render_frames(cx, window);
+
+    // Selecting `tasks-addon` normalizes to `RightPanelTab::Tasks` and mounts the bundled host.
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::Tasks
+        );
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID)
+        );
+    });
+
+    // Opening a task agent sets the overlay; calling `open_task` clears it and emits CloseTaskAgent.
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.open_task_agent_overlay_for_test(42, cx);
+        });
+    });
+    cx.read(|cx| assert!(right_panel.read(cx).task_agent_overlay_open_for_test()));
+
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.open_task(99, cx);
+        });
+    });
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert_eq!(panel.selected_task_for_test(cx), Some(99));
+        assert!(!panel.task_agent_overlay_open_for_test());
+    });
+    assert_eq!(
+        close_events.get(),
+        1,
+        "open_task must emit CloseTaskAgent when clearing an active overlay"
+    );
+
+    // Closing the Tasks tab clears overlay/selection, emits CloseTaskAgent, and drops the host.
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.open_task_agent_overlay_for_test(42, cx);
+        });
+        app.update(cx, |app, cx| {
+            app.close_right_panel_tab(
+                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::Tasks),
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert_eq!(panel.selected_task_for_test(cx), None);
+        assert!(!panel.task_agent_overlay_open_for_test());
+        assert!(!panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID));
+    });
+    assert_eq!(
+        close_events.get(),
+        2,
+        "closing Tasks surface must emit CloseTaskAgent when an overlay was active"
+    );
+}

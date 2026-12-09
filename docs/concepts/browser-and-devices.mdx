@@ -44,7 +44,7 @@ When a thread builds or tests iOS or Android apps — including from a **Linux O
 
 Conn supports three extensibility paths for side panels:
 
-1. **Bundled Bun web panels (`apps/gpui/panels/bundled-panels.txt`):** `api`, `mcp`, and `linked-items` ship inside `Conn GPUI.app/Contents/Resources/panels/<manifest id>` built with pinned Bun versions and staged via `apps/gpui/scripts/stage-panels.sh` (scaffold new ones from `tools/panel-starter/`).
+1. **Bundled Bun web panels (`apps/gpui/panels/bundled-panels.txt`):** `api`, `mcp`, `linked-items`, and `tasks` ship inside `Conn GPUI.app/Contents/Resources/panels/<manifest id>` built with pinned Bun versions and staged via `apps/gpui/scripts/stage-panels.sh` (scaffold new ones from `tools/panel-starter/`).
 2. **Orbit-hosted profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 panels). Agents interact with installed web-panel add-ons through:
    - `panel_list_tools` — inspects panel IDs, backing Orbit projects, active/default routes, and live JSON tool schemas without stealing focus.
    - `panel_call_tool` — focuses the panel and executes one of its declared tools live.

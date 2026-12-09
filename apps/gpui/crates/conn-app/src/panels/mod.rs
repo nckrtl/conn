@@ -107,7 +107,7 @@ pub(crate) mod header;
 use conn_panel_web_toolbar as web_toolbar;
 use conn_theme::highlight;
 mod pull_request;
-mod tasks;
+mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 #[cfg(feature = "panel-api")]
 mod nodes_relay;
@@ -145,7 +145,9 @@ use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
 use self::pull_request::PullRequestPanel;
-use self::tasks::TasksPanel;
+use self::task_agent_overlay::{
+    TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
+};
 use self::terminal::TerminalPanel;
 #[cfg(feature = "panel-web-toolbar")]
 use self::web_toolbar::WebToolbarEvent;
@@ -368,7 +370,12 @@ pub struct RightPanel {
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
-    tasks: Entity<TasksPanel>,
+    /// Native read-only ChatView overlay shown over `tasks-addon` while viewing a task agent.
+    task_agent_overlay: Option<TaskAgentOverlayState>,
+    /// Last task id requested via [`Self::open_task`], dispatched to `tasks-addon` via WebMCP.
+    selected_task_id: Option<i64>,
+    /// Pending task id not yet sent to a mounted `tasks-addon` host.
+    pending_open_task_id: Option<i64>,
     pull_request: Entity<PullRequestPanel>,
     pull_requests: Option<Entity<pull_request::inbox::PullRequestInbox>>,
     device: Option<Entity<DevicePanel>>,
@@ -398,14 +405,31 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
-    /// Hands the Tasks panel the read-only chat its agent page draws (`None` closes it).
+    /// Hands the Tasks surface's native agent overlay the read-only chat (`None` closes it).
     pub(crate) fn set_task_agent_chat(
         &mut self,
         chat: Option<Entity<crate::chat::ChatView>>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.tasks
-            .update(cx, |tasks, cx| tasks.set_agent_chat(chat, cx));
+        match chat {
+            Some(chat) => {
+                if let Some(overlay) = &mut self.task_agent_overlay {
+                    overlay.chat = Some(chat);
+                } else {
+                    self.task_agent_overlay = Some(TaskAgentOverlayState {
+                        task_id: self.selected_task_id,
+                        title: "Task agent".to_owned(),
+                        detail: String::new(),
+                        chat: Some(chat),
+                    });
+                }
+            }
+            None => {
+                self.task_agent_overlay = None;
+            }
+        }
+        self.sync_surface_visibility(cx);
+        cx.notify();
     }
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
@@ -478,22 +502,6 @@ impl RightPanel {
         )
         .detach();
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
-        let tasks =
-            cx.new(|cx| TasksPanel::new(tokens.clone(), Arc::clone(&orbit_tasks), window, cx));
-        cx.subscribe(
-            &tasks,
-            |_, _, event: &tasks::TasksPanelEvent, cx| match event {
-                tasks::TasksPanelEvent::OpenAgent {
-                    environment_id,
-                    thread_id,
-                } => cx.emit(RightPanelEvent::OpenTaskAgent {
-                    environment_id: environment_id.clone(),
-                    thread_id: thread_id.clone(),
-                }),
-                tasks::TasksPanelEvent::CloseAgent => cx.emit(RightPanelEvent::CloseTaskAgent),
-            },
-        )
-        .detach();
         let pull_request =
             cx.new(|cx| PullRequestPanel::new(tokens.clone(), connection.clone(), window, cx));
         cx.subscribe(
@@ -561,7 +569,9 @@ impl RightPanel {
             addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
-            tasks,
+            task_agent_overlay: None,
+            selected_task_id: None,
+            pending_open_task_id: None,
             pull_request,
             pull_requests: None,
             device: None,
@@ -1550,10 +1560,12 @@ impl RightPanel {
             )
         });
         let visible = self.surface_visible
+            && !(id == addons::TASKS_ADDON_ID && self.task_agent_overlay.is_some())
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                 || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
                 || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
-                || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID));
+                || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID)
+                || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -2394,8 +2406,6 @@ impl RightPanel {
         if let Some(database) = &self.database {
             database.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
-        self.tasks
-            .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         self.pull_request
             .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         if let Some(pull_requests) = &self.pull_requests {
@@ -2586,15 +2596,59 @@ impl RightPanel {
         self.diff.as_ref().map(|diff| diff.read(cx).focus_state())
     }
 
-    /// Shows one Orbit task's detail in the Tasks panel. The caller selects the Tasks tab.
+    /// Shows one Orbit task's detail in the Tasks web panel via WebMCP. The caller selects the Tasks tab.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
-        self.tasks
-            .update(cx, |panel, cx| panel.open_task(task_id, cx));
+        self.selected_task_id = Some(task_id);
+        if self.task_agent_overlay.take().is_some() {
+            cx.emit(RightPanelEvent::CloseTaskAgent);
+        }
+        if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
+            self.pending_open_task_id = None;
+            host.update(cx, |panel, cx| {
+                let rx = panel.invoke_tool_with(
+                    "open_task",
+                    serde_json::json!({ "taskId": task_id }),
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = rx.await;
+                })
+                .detach();
+            });
+        } else {
+            self.pending_open_task_id = Some(task_id);
+        }
+        self.sync_surface_visibility(cx);
+        cx.notify();
     }
 
     #[cfg(test)]
-    pub(crate) fn selected_task_for_test(&self, cx: &gpui_kit::App) -> Option<i64> {
-        self.tasks.read(cx).navigation().task_id
+    pub(crate) fn selected_task_for_test(&self, _cx: &gpui_kit::App) -> Option<i64> {
+        self.selected_task_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_agent_overlay_open_for_test(&self) -> bool {
+        self.task_agent_overlay.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_task_agent_overlay_for_test(
+        &mut self,
+        task_id: i64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let action = web_host_bridge::HostPanelAction::OpenTaskAgent {
+            environment_id: "env-a".to_owned(),
+            thread_id: "t-agent".to_owned(),
+            task_id: Some(task_id),
+            agent_label: Some("Worker".to_owned()),
+            agent_role: Some("coder".to_owned()),
+        };
+        let owner = self.owner.clone();
+        self.handle_web_panel_host_action(owner, &action, cx);
     }
 
     /// Whether live surfaces (native CEF browser view, device video/input streams) may run:
@@ -2651,12 +2705,15 @@ impl RightPanel {
             device.update(cx, |d, cx| d.set_visible(show_device, cx));
         }
         for (id, host) in &self.addon_hosts {
+            let is_tasks = id == addons::TASKS_ADDON_ID;
             let show = self.surface_visible
+                && !(is_tasks && self.task_agent_overlay.is_some())
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                     || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
                     || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
                     || (self.tab == RightPanelTab::LinkedItems
-                        && id == addons::LINKED_ITEMS_ADDON_ID));
+                        && id == addons::LINKED_ITEMS_ADDON_ID)
+                    || (is_tasks && self.tab == RightPanelTab::Tasks));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
         // Diff and Pull request load only while shown, as in Conn. Before, every thread switch
@@ -2681,6 +2738,7 @@ impl RightPanel {
             RightPanelTab::LinkedItems => {
                 RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
+            RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             other => other,
         };
         if tab == RightPanelTab::File {
@@ -2836,8 +2894,23 @@ impl RightPanel {
     }
 
     fn drop_closed_web_panel(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
+        let is_tasks = matches!(surface, PanelSurface::Kind(RightPanelTab::Tasks))
+            || matches!(
+                surface,
+                PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::TASKS_ADDON_ID
+            );
+        if is_tasks {
+            self.selected_task_id = None;
+            self.pending_open_task_id = None;
+            if self.task_agent_overlay.take().is_some() {
+                cx.emit(RightPanelEvent::CloseTaskAgent);
+            }
+        }
         let host = match surface {
             PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
+            PanelSurface::Kind(RightPanelTab::Tasks) => {
+                self.addon_hosts.remove(addons::TASKS_ADDON_ID)
+            }
             _ => None,
         };
         if let Some(host) = host {
@@ -3026,7 +3099,7 @@ impl Render for RightPanel {
                 None => chrome::empty_state(&self.tokens, "The MCP panel add-on is not installed.")
                     .into_any_element(),
             },
-            RightPanelTab::Tasks => self.tasks.clone().into_any_element(),
+            RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
             RightPanelTab::PullRequests => self.ensure_pull_requests(window, cx).into_any_element(),
             RightPanelTab::PullRequest => self.pull_request.clone().into_any_element(),
             RightPanelTab::LinkedItems => {
@@ -3042,13 +3115,17 @@ impl Render for RightPanel {
             RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
             RightPanelTab::Addon(id) => {
                 let id = id.clone();
-                match self.ensure_addon_host(&id, window, cx) {
-                    Some(host) => host.into_any_element(),
-                    None => chrome::empty_state(
-                        &self.tokens,
-                        format!("Add-on panel \"{id}\" is not installed."),
-                    )
-                    .into_any_element(),
+                if id == addons::TASKS_ADDON_ID {
+                    self.render_tasks_surface(window, cx)
+                } else {
+                    match self.ensure_addon_host(&id, window, cx) {
+                        Some(host) => host.into_any_element(),
+                        None => chrome::empty_state(
+                            &self.tokens,
+                            format!("Add-on panel \"{id}\" is not installed."),
+                        )
+                        .into_any_element(),
+                    }
                 }
             }
         };
@@ -3300,17 +3377,108 @@ impl RightPanel {
             web_host_bridge::HostPanelAction::OpenTaskAgent {
                 environment_id,
                 thread_id,
-                ..
+                task_id,
+                agent_label,
+                agent_role,
             } => {
+                if let Some(id) = task_id {
+                    self.selected_task_id = Some(*id);
+                }
+                self.task_agent_overlay = Some(TaskAgentOverlayState {
+                    task_id: *task_id,
+                    title: agent_label
+                        .clone()
+                        .unwrap_or_else(|| "Task agent".to_owned()),
+                    detail: agent_role.clone().unwrap_or_default(),
+                    chat: None,
+                });
+                self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
                     environment_id: environment_id.clone(),
                     thread_id: thread_id.clone(),
                 });
+                cx.notify();
             }
             web_host_bridge::HostPanelAction::CloseTaskAgent => {
+                self.task_agent_overlay = None;
+                self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::CloseTaskAgent);
+                cx.notify();
             }
             web_host_bridge::HostPanelAction::OpenTab { .. } => {}
+        }
+    }
+    fn render_tasks_surface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        if let Some(overlay) = &self.task_agent_overlay {
+            let entity = cx.entity();
+            let on_board_entity = entity.clone();
+            let on_task_entity = entity;
+            return render_task_agent_overlay(
+                &self.tokens,
+                overlay,
+                TaskAgentOverlayCallbacks {
+                    on_board: Rc::new(move |_, cx| {
+                        on_board_entity.update(cx, |this, cx| {
+                            this.task_agent_overlay = None;
+                            this.selected_task_id = None;
+                            if let Some(host) =
+                                this.addon_hosts.get(addons::TASKS_ADDON_ID).cloned()
+                            {
+                                host.update(cx, |panel, cx| {
+                                    let rx = panel.invoke_tool_with(
+                                        "close_task",
+                                        serde_json::json!({}),
+                                        web_panel::TOOL_CALL_TIMEOUT,
+                                        web_panel::ToolCallContextScope::Any,
+                                        cx,
+                                    );
+                                    cx.spawn(async move |_, _| {
+                                        let _ = rx.await;
+                                    })
+                                    .detach();
+                                });
+                            }
+                            this.sync_surface_visibility(cx);
+                            cx.emit(RightPanelEvent::CloseTaskAgent);
+                            cx.notify();
+                        });
+                    }),
+                    on_task: Rc::new(move |_, cx| {
+                        on_task_entity.update(cx, |this, cx| {
+                            this.task_agent_overlay = None;
+                            this.sync_surface_visibility(cx);
+                            cx.emit(RightPanelEvent::CloseTaskAgent);
+                            cx.notify();
+                        });
+                    }),
+                },
+            );
+        }
+        match self.ensure_addon_host(addons::TASKS_ADDON_ID, window, cx) {
+            Some(host) => {
+                if let Some(task_id) = self.pending_open_task_id.take() {
+                    host.update(cx, |panel, cx| {
+                        let rx = panel.invoke_tool_with(
+                            "open_task",
+                            serde_json::json!({ "taskId": task_id }),
+                            web_panel::TOOL_CALL_TIMEOUT,
+                            web_panel::ToolCallContextScope::Any,
+                            cx,
+                        );
+                        cx.spawn(async move |_, _| {
+                            let _ = rx.await;
+                        })
+                        .detach();
+                    });
+                }
+                host.into_any_element()
+            }
+            None => chrome::empty_state(&self.tokens, "The Tasks panel add-on is not installed.")
+                .into_any_element(),
         }
     }
 }
@@ -3353,9 +3521,8 @@ fn for_each_project_panel(
             p.set_project(project_key.clone(), workspace_root.clone(), cx);
         });
     }
-    panel.tasks.update(cx, |p, cx| {
-        p.set_project(project_key, workspace_root, cx);
-    });
+    #[cfg(not(feature = "panel-database"))]
+    let _ = (panel, project_key, workspace_root, cx);
 }
 
 #[cfg(feature = "panel-mcp")]

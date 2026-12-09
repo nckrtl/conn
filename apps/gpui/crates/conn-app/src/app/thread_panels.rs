@@ -301,6 +301,7 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     let mcp_addon = RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned());
     let linked_items_addon =
         RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned());
+    let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
         let old_active = thread.active;
         let mut new_active = None;
@@ -313,6 +314,8 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
                     *tab = mcp_addon.clone();
                 } else if *tab == RightPanelTab::LinkedItems {
                     *tab = linked_items_addon.clone();
+                } else if *tab == tasks_addon {
+                    *tab = RightPanelTab::Tasks;
                 }
             }
             let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
@@ -478,6 +481,34 @@ mod tests {
             ]
         );
         assert_eq!(saved_linked.threads[0].active, Some(1));
+
+        // Addon("tasks-addon") normalizes to RightPanelTab::Tasks and deduplicates cleanly.
+        let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
+        let mut saved_tasks = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Tasks,
+                },
+                SavedSurface::Panel { tab: tasks_addon },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ],
+            Some(2),
+        );
+        normalize_retired_panel_tabs(&mut saved_tasks);
+        assert_eq!(
+            saved_tasks.threads[0].tabs,
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Tasks,
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ]
+        );
+        assert_eq!(saved_tasks.threads[0].active, Some(1));
     }
 
     #[test]

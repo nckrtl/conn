@@ -24,7 +24,8 @@ const STRIPS: usize = 10;
 /// The most the whole link lightens, at the middle of the glint.
 const LIFT: f32 = 0.5;
 
-pub(super) struct LinkGlint {
+#[derive(Debug)]
+pub(crate) struct LinkGlint {
     /// The paragraph's span id.
     span: SharedString,
     range: Range<usize>,
@@ -37,7 +38,7 @@ impl Global for LinkGlint {}
 
 /// Starts the glint on `range` of the paragraph `span`, from the press at `at`, replacing any
 /// glint still playing.
-pub(super) fn start(span: &str, range: Range<usize>, at: Point<Pixels>, cx: &mut App) {
+pub fn start(span: &str, range: Range<usize>, at: Point<Pixels>, cx: &mut App) {
     if cx.reduce_motion() || range.is_empty() {
         return;
     }
@@ -52,7 +53,7 @@ pub(super) fn start(span: &str, range: Range<usize>, at: Point<Pixels>, cx: &mut
 
 /// The range glinting in paragraph `span`, where it was pressed, and how far through it is (0 to
 /// 1), while it plays.
-pub(super) fn playing(span: &str, cx: &App) -> Option<(Range<usize>, Point<Pixels>, f32)> {
+pub fn playing(span: &str, cx: &App) -> Option<(Range<usize>, Point<Pixels>, f32)> {
     let glint = cx.try_global::<LinkGlint>()?;
     if glint.span.as_ref() != span {
         return None;
@@ -67,7 +68,7 @@ pub(super) fn playing(span: &str, cx: &App) -> Option<(Range<usize>, Point<Pixel
 
 /// The paragraph and range of the last glint started, for tests.
 #[cfg(test)]
-pub(super) fn last(cx: &App) -> Option<(String, Range<usize>)> {
+pub fn last(cx: &App) -> Option<(String, Range<usize>)> {
     cx.try_global::<LinkGlint>()
         .map(|glint| (glint.span.to_string(), glint.range.clone()))
 }
@@ -83,7 +84,7 @@ fn shine(color: Hsla) -> Hsla {
 
 /// `color` taken `strength` (0 to 1) of the way to [`shine`], solid. The copy covers the words'
 /// own glyphs exactly, so this looks the same as a see-through shine over them.
-pub(super) fn lit(color: Hsla, strength: f32) -> Hsla {
+pub fn lit(color: Hsla, strength: f32) -> Hsla {
     let (from, to) = (Rgba::from(color), Rgba::from(shine(color)));
     let k = strength.clamp(0., 1.);
     let mix = |a: f32, b: f32| a + (b - a) * k;
@@ -97,7 +98,7 @@ pub(super) fn lit(color: Hsla, strength: f32) -> Hsla {
 
 /// The runs of `runs` over `bytes`, lit by `strength`: no underline, strikethrough or background,
 /// which the text painted under them already has.
-pub(super) fn lit_runs(runs: &[TextRun], bytes: Range<usize>, strength: f32) -> Vec<TextRun> {
+pub fn lit_runs(runs: &[TextRun], bytes: Range<usize>, strength: f32) -> Vec<TextRun> {
     let mut lit_runs = Vec::new();
     let mut ix = 0;
     for run in runs {
@@ -151,11 +152,11 @@ fn frame(t: f32, width: Pixels, at: Pixels) -> (f32, Vec<(Pixels, Pixels, f32)>)
 
 /// One row of a link in the window: its left and right edges, top and height.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Row {
-    pub(super) left: Pixels,
-    pub(super) right: Pixels,
-    pub(super) top: Pixels,
-    pub(super) height: Pixels,
+pub struct Row {
+    pub left: Pixels,
+    pub right: Pixels,
+    pub top: Pixels,
+    pub height: Pixels,
 }
 
 /// How far along a link, its `rows` laid end to end, the point `at` is: on the row it is on, or
@@ -217,7 +218,7 @@ fn layers(rows: &[Row], at: Point<Pixels>, t: f32) -> Vec<(usize, Pixels, Pixels
 
 /// Paints one frame of the glint pressed at `at`, `t` through, over `rows`: `draw(row, strength)`
 /// paints that row's text lit by `strength`, inside the mask this sets. Asks for the next frame.
-pub(super) fn paint(
+pub fn paint(
     rows: &[Row],
     at: Point<Pixels>,
     t: f32,
@@ -242,7 +243,7 @@ pub(super) fn paint(
 /// GPUI counts a line's end index as part of that line, so a character that opens a wrapped row
 /// starts where the row before ends. It goes on the row it ends on; a space that ends a row has
 /// no width there and is left out, so the row's text starts on its first word.
-pub(super) fn text_rows(
+pub fn text_rows(
     text: &str,
     range: Range<usize>,
     origin_x: Pixels,

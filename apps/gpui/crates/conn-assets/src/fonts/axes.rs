@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 /// What a family offers for the font weight.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum FamilyWeights {
+pub enum FamilyWeights {
     /// A variable font with a weight axis: any weight from `min` to `max` (CSS units).
     Variable { min: f32, max: f32 },
     /// A static family: only these weights, ascending.
@@ -25,7 +25,7 @@ thread_local! {
 
 /// The weights `family` offers, remembered after the first lookup.
 #[must_use]
-pub(crate) fn family_weights(family: &str) -> FamilyWeights {
+pub fn family_weights(family: &str) -> FamilyWeights {
     let key = family.trim().to_owned();
     if let Some(found) = CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
         return found;
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn the_bundled_jetbrains_mono_has_a_100_to_800_weight_axis() {
         assert_eq!(
-            family_weights(crate::theme::MONO_FONT),
+            family_weights(conn_ui::theme::MONO_FONT),
             FamilyWeights::Variable {
                 min: 100.0,
                 max: 800.0

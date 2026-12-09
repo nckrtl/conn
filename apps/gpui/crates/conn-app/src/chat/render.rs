@@ -67,6 +67,7 @@ impl ChatView {
                     markdown::LinkMenuTarget::Thread(_) => {}
                 });
             })),
+            is_previewable_link: Some(super::link_preview::is_previewable),
             on_link_hover: Some(Rc::new(move |event, _window, cx| {
                 let _ = entity_hover.update(cx, |view, cx| view.link_hover(event, cx));
             })),

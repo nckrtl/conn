@@ -21,7 +21,7 @@ const SWITCH_INSET_PX: f32 = 2.0;
 /// Raised `Kbd` key cap matching Conn's `ui/kbd.tsx` (`variant="raised"`):
 /// `shell_highlight` fill and `foreground` text, 20px tall, 4px radius.
 #[must_use]
-pub(crate) fn kbd_cap(label: &str, tokens: &Tokens) -> Div {
+pub fn kbd_cap(label: &str, tokens: &Tokens) -> Div {
     div()
         .flex()
         .items_center()
@@ -42,7 +42,7 @@ pub(crate) fn kbd_cap(label: &str, tokens: &Tokens) -> Div {
 /// `9999px` pill track, checked color `tokens.switch_on`, unchecked `tokens.input`,
 /// concentric round thumb (`tokens.background`).
 #[must_use]
-pub(crate) fn pill_switch(
+pub fn pill_switch(
     id: impl Into<ElementId>,
     checked: bool,
     tokens: &Tokens,
@@ -59,7 +59,7 @@ pub(crate) fn pill_switch(
 
 /// Pill switch with an explicit AccessKit label.
 #[must_use]
-pub(crate) fn pill_switch_labeled(
+pub fn pill_switch_labeled(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,
@@ -110,7 +110,7 @@ pub(crate) fn pill_switch_labeled(
 
 /// Non-interactive pill switch (e.g. always-on protection or unavailable server-scoped setting).
 #[must_use]
-pub(crate) fn disabled_pill_switch(
+pub fn disabled_pill_switch(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,
@@ -162,7 +162,7 @@ pub(crate) fn disabled_pill_switch(
 /// `shell_settings_card_border` border, `8px` radius) whose square rows are
 /// divided by `1px` `shell_divider_raised` with no trailing divider.
 #[must_use]
-pub(crate) fn settings_section(
+pub fn settings_section(
     title: &str,
     rows: Vec<AnyElement>,
     tokens: &Tokens,
@@ -174,7 +174,7 @@ pub(crate) fn settings_section(
 /// Same as [`settings_section`] with an optional right-aligned header action (such as
 /// `Add test login` beside the `Test logins` heading).
 #[must_use]
-pub(crate) fn settings_section_with_header_action(
+pub fn settings_section_with_header_action(
     title: &str,
     header_action: Option<AnyElement>,
     rows: Vec<AnyElement>,
@@ -241,7 +241,7 @@ pub(crate) fn settings_section_with_header_action(
 /// A titled region with no card around its content: the title, then `content` as it is. The
 /// terminal example uses it, as its own box carries the border (Nick, #336).
 #[must_use]
-pub(crate) fn settings_bare_section(
+pub fn settings_bare_section(
     title: &str,
     content: AnyElement,
     tokens: &Tokens,
@@ -275,7 +275,7 @@ pub(crate) fn settings_bare_section(
 /// Trailing controls align with the title line (`items_start`), and secondary
 /// descriptions use `tokens.muted_foreground_raised` at `13px`/`20px`.
 #[must_use]
-pub(crate) fn settings_row(
+pub fn settings_row(
     title: &str,
     description: Option<&str>,
     trailing: AnyElement,
@@ -289,7 +289,7 @@ pub(crate) fn settings_row(
 /// Same as [`settings_row`], using an explicit `row_id` slug for the element ID and AccessKit
 /// group ID so dynamic rows (nodes, instances, linked environments) never collide across sections.
 #[must_use]
-pub(crate) fn settings_row_with_id(
+pub fn settings_row_with_id(
     row_id: &str,
     title: &str,
     description: Option<&str>,

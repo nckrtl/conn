@@ -4,7 +4,7 @@
 //! only. `tables.rs` holds the theme's tables, copied from the design lab's `pierreIcons.ts`. The
 //! lookup follows Zed's `FileIcons::get_icon`: the whole name, then each dotted suffix, then the
 //! stem, then the default. Pierre has no PHP or Blade icon: `php-conn` and `blade-conn` are Nick's
-//! own SVGs. See `conn-app/assets/icons/files/PROVENANCE.md`.
+//! own SVGs. See `conn-assets/assets/icons/files/PROVENANCE.md`.
 //!
 //! The lookup is pure and returns embedded asset paths (`files/<name>.svg`). A Pierre icon keeps
 //! its own colours, so it is drawn as an image ([`icon_img`]), not as a tinted glyph. Folders get

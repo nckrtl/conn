@@ -57,6 +57,7 @@ mod shell_event_tests;
 mod sidebar_keys;
 mod sidebar_more;
 mod task_agent;
+mod terminal_drawer;
 #[cfg(test)]
 mod test_hooks;
 mod thread_actions;

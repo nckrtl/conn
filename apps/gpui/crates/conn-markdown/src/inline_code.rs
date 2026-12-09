@@ -17,10 +17,10 @@ use gpui_kit::{
 };
 
 /// `font-size: 0.85em`.
-pub(super) const CODE_EM: f32 = 0.85;
+pub const CODE_EM: f32 = 0.85;
 /// Gap between an inline chip's leading icon and its label, matching web's `gap-[0.2em]` (rounded
 /// cleanly at 14px).
-pub(super) const ICON_GAP_EM: f32 = 0.25;
+pub const ICON_GAP_EM: f32 = 0.25;
 /// `padding: 0.1em 0.35em`, in em of the code's own size.
 const PAD_Y_EM: f32 = 0.1;
 const PAD_X_EM: f32 = 0.35;
@@ -32,12 +32,12 @@ const RADIUS_PX: f32 = 4.0;
 const NBSP: char = '\u{a0}';
 
 /// Horizontal room a chip adds on each side of its text (`0.35em` padding + 1px border).
-pub(super) fn chip_pad_x(code_px: f32) -> f32 {
+pub fn chip_pad_x(code_px: f32) -> f32 {
     PAD_X_EM * code_px + BORDER_PX
 }
 
 /// Horizontal room a leading `1em` icon plus its gap reserves inside an inline context chip.
-pub(super) fn icon_lead_px(font_px: f32) -> f32 {
+pub fn icon_lead_px(font_px: f32) -> f32 {
     font_px + font_px * ICON_GAP_EM
 }
 
@@ -47,7 +47,7 @@ fn chip_pad_y(code_px: f32) -> f32 {
 }
 
 /// Number of no-break spaces (`space_px` wide each) that reserve `width` px, at least one.
-pub(super) fn nbsp_count(width: f32, space_px: f32) -> usize {
+pub fn nbsp_count(width: f32, space_px: f32) -> usize {
     if space_px <= 0.0 {
         return 1;
     }
@@ -57,7 +57,7 @@ pub(super) fn nbsp_count(width: f32, space_px: f32) -> usize {
 /// Line height to paint the code with so its baseline lands on the body text's baseline: GPUI
 /// centres a line's ascent + descent inside its line height, so the two fonts need different
 /// line heights to share a baseline.
-pub(super) fn code_line_height(
+pub fn code_line_height(
     body_line_height: f32,
     body_ascent: f32,
     body_descent: f32,
@@ -69,7 +69,7 @@ pub(super) fn code_line_height(
 
 /// Leading icon painted inside an inline context chip (file link or thread link).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ChipIcon {
+pub enum ChipIcon {
     /// Colored Pierre file icon drawn via `file_icons::icon_img` (preserves SVG colors).
     File(&'static str),
     /// Monochrome superheroicon glyph tinted with `color`.
@@ -78,7 +78,7 @@ pub(super) enum ChipIcon {
 
 /// How a chip's backdrop and outer box padding are painted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChipBackground {
+pub enum ChipBackground {
     /// Default inline-code pill fill (`InlineCodeText.background`) with horizontal/vertical pad.
     Code,
     /// No pill fill or box padding: clean inline context chip (file link, thread link).
@@ -86,35 +86,35 @@ pub(super) enum ChipBackground {
 }
 
 /// Where a chip goes in a paragraph, planned while the text is built.
-pub(super) struct ChipPlan {
+pub(crate) struct ChipPlan {
     /// Byte range of the reserved no-break spaces in the paragraph text.
-    pub(super) range: Range<usize>,
+    pub range: Range<usize>,
     /// How many reserved spaces, and the width of one.
-    pub(super) nbsp: usize,
-    pub(super) space_px: f32,
+    pub nbsp: usize,
+    pub space_px: f32,
     /// The label, shaped at `code_px` in `font_family` / `font_weight`.
-    pub(super) shaped: ShapedLine,
-    pub(super) color: Hsla,
-    pub(super) code_px: f32,
+    pub shaped: ShapedLine,
+    pub color: Hsla,
+    pub code_px: f32,
     /// The font the text is shaped in, to shape it again when the chip wraps across lines.
-    pub(super) font_family: &'static str,
-    pub(super) font_weight: FontWeight,
+    pub font_family: &'static str,
+    pub font_weight: FontWeight,
     /// Whether to draw the inline-code pill backdrop behind the chip.
-    pub(super) background: ChipBackground,
+    pub background: ChipBackground,
     /// Optional leading icon painted flush before the chip label.
-    pub(super) icon: Option<ChipIcon>,
+    pub icon: Option<ChipIcon>,
 }
 
 /// What [`InlineCodeText`] paints: the paragraph element, its text layout and its chips.
-pub(super) struct Built {
-    pub(super) inner: AnyElement,
-    pub(super) layout: TextLayout,
-    pub(super) chips: Vec<ChipPlan>,
+pub(crate) struct Built {
+    pub inner: AnyElement,
+    pub layout: TextLayout,
+    pub chips: Vec<ChipPlan>,
 }
 
 /// A paragraph with inline code chips. The paragraph is built on first layout, when the window's
 /// text system can measure the code.
-pub(super) struct InlineCodeText {
+pub(crate) struct InlineCodeText {
     build: Option<Box<dyn FnOnce(&mut Window) -> Built>>,
     background: Hsla,
     /// The paragraph's span id, which a pressed chip link glints under (`link_glint`).
@@ -123,7 +123,7 @@ pub(super) struct InlineCodeText {
 }
 
 impl InlineCodeText {
-    pub(super) fn new(
+    pub(crate) fn new(
         background: Hsla,
         span_id: impl Into<SharedString>,
         build: impl FnOnce(&mut Window) -> Built + 'static,
@@ -138,7 +138,7 @@ impl InlineCodeText {
 }
 
 /// `ShapedLine` of `text` in `font` at `size`, one run of `color`.
-pub(super) fn shape(
+pub fn shape(
     window: &Window,
     text: &str,
     font: gpui_kit::Font,
@@ -197,8 +197,8 @@ fn chip_fragments(
 }
 
 /// Where the chips of the last paint went, for layout tests: `(left, top, width)` per fragment.
-#[cfg(test)]
-pub(super) mod painted_chips {
+#[cfg(any(test, feature = "test-support"))]
+pub mod painted_chips {
     use std::cell::RefCell;
 
     use super::Pixels;
@@ -207,11 +207,11 @@ pub(super) mod painted_chips {
         static PAINTED: RefCell<Vec<(Pixels, Pixels, Pixels)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(in crate::chat) fn record(left: Pixels, top: Pixels, width: Pixels) {
+    pub fn record(left: Pixels, top: Pixels, width: Pixels) {
         PAINTED.with(|painted| painted.borrow_mut().push((left, top, width)));
     }
 
-    pub(in crate::chat) fn take() -> Vec<(Pixels, Pixels, Pixels)> {
+    pub fn take() -> Vec<(Pixels, Pixels, Pixels)> {
         PAINTED.with(|painted| std::mem::take(&mut *painted.borrow_mut()))
     }
 }
@@ -247,7 +247,7 @@ impl InlineCodeText {
             let icon_y = y + px((line_height - icon_px) / 2.0);
             let mut el: AnyElement = match icon {
                 ChipIcon::File(asset) => {
-                    crate::file_icons::icon_img(asset, icon_px).into_any_element()
+                    conn_ui::file_icons::icon_img(asset, icon_px).into_any_element()
                 }
                 ChipIcon::Glyph { path, color } => {
                     super::icons::icon(path, icon_px, color).into_any_element()
@@ -321,7 +321,7 @@ impl InlineCodeText {
             let mut cursor = 0;
             for (index, &(x, y, count)) in fragments.iter().enumerate() {
                 let width = count as f32 * chip.space_px;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 painted_chips::record(x, y, px(width));
                 if chip.background == ChipBackground::Code {
                     window.paint_quad(

@@ -187,7 +187,7 @@ impl ConnApp {
                         .min_w_0()
                         .child(self.chat.clone()),
                 )
-                .child(crate::panels::terminal_drawer::render_terminal_drawer(
+                .child(super::terminal_drawer::render_terminal_drawer(
                     &terminal,
                     clamp_terminal_drawer_height(self.terminal_drawer_height, viewport_h),
                     &self.tokens,

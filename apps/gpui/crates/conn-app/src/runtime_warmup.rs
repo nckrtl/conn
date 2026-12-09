@@ -10,10 +10,15 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use conn_web::{EarlyZoneStatus, WebError, WebRuntime};
-use gpui_kit::App;
+use conn_web::{EarlyZoneStatus, WebError, WebRuntime, WebRuntimeState};
+use gpui_kit::{App, AsyncApp};
 
 static BEGUN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Called on the main thread each time a start settles: CEF runs, or the start failed.
+    static SETTLED: std::cell::RefCell<Vec<Box<dyn Fn(&mut App)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
 /// Held while the download or the helper apps are being prepared, so the launch preparation and
 /// a first use never do that file work at the same time.
@@ -35,6 +40,33 @@ pub(crate) fn disabled() -> bool {
 #[must_use]
 pub(crate) fn failure() -> Option<String> {
     FAILURE.lock().ok().and_then(|f| f.clone())
+}
+
+/// Whether this process can host agent browser tabs: false once its browser cannot run (CEF
+/// failed to initialize, or another Conn holds the browser profile). Agents then get no desktop
+/// tab from this app, so another app or the server can serve them.
+#[must_use]
+pub(crate) fn hosts_agent_tabs() -> bool {
+    WebRuntime::global().unusable().is_none()
+}
+
+/// Calls `observer` on the main thread each time a start settles.
+pub(crate) fn on_settled(observer: impl Fn(&mut App) + 'static) {
+    SETTLED.with(|settled| settled.borrow_mut().push(Box::new(observer)));
+}
+
+fn notify_settled(cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        let observers = SETTLED.with(|settled| std::mem::take(&mut *settled.borrow_mut()));
+        for observer in &observers {
+            observer(cx);
+        }
+        SETTLED.with(|settled| {
+            let mut settled = settled.borrow_mut();
+            let added = std::mem::replace(&mut *settled, observers);
+            settled.extend(added);
+        });
+    });
 }
 
 /// Whether a warm-up is under way (download, helpers, framework, or the start itself).
@@ -99,7 +131,7 @@ fn begin_inner(cx: &mut App) {
         ));
         return;
     }
-    cx.spawn(async move |_cx| {
+    cx.spawn(async move |cx| {
         let prepared = rx.await;
         match prepared {
             Ok(Ok(())) => {
@@ -111,11 +143,22 @@ fn begin_inner(cx: &mut App) {
                 );
                 if let Err(err) = result {
                     fail(&err.to_string());
+                } else {
+                    // `cef_initialize` runs from a run-loop timer after `start` returns.
+                    let began = std::time::Instant::now();
+                    while WebRuntime::global().state() == WebRuntimeState::Starting
+                        && began.elapsed() < std::time::Duration::from_secs(60)
+                    {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                    }
                 }
             }
             Ok(Err(err)) => fail(&err.to_string()),
             Err(_) => fail("the Chromium warm-up thread ended without a result"),
         }
+        notify_settled(cx);
     })
     .detach();
 }

@@ -797,11 +797,21 @@ itself, so nothing new is advertised.
   that reads test logins; T3 sends it to any `preview:operate` host. Other hosts still serve
   every other call, and `fill_credential` refuses with `capability_denied` before it reads the
   secret (2026-11-26; tests in `relay/tests.rs`, `conn-mcp` and `methods/preview/tests.rs`).
-  Bounds T3 does not have: 64 registered desktop tabs, 128 desktop tab
+  Bounds T3 does not have: 256 registered desktop tabs, 512 desktop tab
   records, 256 pending requests, 256 agent assignments, 64 queued requests per desktop (a
   full queue answers `RequestQueueClosedError`). `preview_status` reads the desktop tabs one
   after another (T3: four at a time). `preview_act` input is not decoded per action before it
   reaches the desktop (T3 answers `invalid_request` first).
+- **Full relay (2026-12-09):** a desktop keeps the tabs of all its threads registered, and 74
+  parked tabs once filled the 64-host bound, so a new thread's tab never registered. Now a
+  registration over the bound evicts the least recently used Browser tab host that serves no
+  request and has been idle for 10 minutes; its stream ends and its desktop registers it again
+  when needed. The idle time keeps hosts over the bound from evicting each other every second.
+  Web panel tabs are never evicted. A record over its bound replaces the oldest record no
+  desktop hosts, without a `closed` event; a desktop may restore a dropped record even when
+  this server allocated its id. When nothing can be evicted, the registration is refused and, for a minute,
+  `panel_open` and `preview_*` say that the relay is full instead of blaming an older Conn
+  (tests in `relay/tests.rs`, `tabs/desktop.rs` and `conn-mcp`).
 
 ## Remote delegation and the Orbit Gateway link (2026-11-20)
 

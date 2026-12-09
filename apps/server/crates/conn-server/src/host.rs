@@ -1144,7 +1144,8 @@ mod tests {
     }
 
     /// T3's deletion effect (`preview.cleanup`) frees the deleted thread's desktop tabs: the
-    /// other thread's tabs stay, a full registry takes a new tab, and a replay is harmless.
+    /// other thread's tabs stay, a new tab opens, and a replay is harmless. (A full registry makes
+    /// room on its own; `conn-preview`'s desktop tests cover that.)
     #[tokio::test(flavor = "current_thread")]
     async fn delete_closes_the_threads_desktop_previews() {
         let dir =
@@ -1161,10 +1162,9 @@ mod tests {
         })
         .unwrap();
         let kept = previews.open_desktop("kept", &json!({})).unwrap();
-        while previews.open_desktop("deleted", &json!({})).is_ok() {}
-        previews
-            .open_desktop("newcomer", &json!({}))
-            .expect_err("the registry is full");
+        for _ in 0..8 {
+            previews.open_desktop("deleted", &json!({})).unwrap();
+        }
 
         let sessions = |thread: &str| {
             previews.list(thread)["sessions"]

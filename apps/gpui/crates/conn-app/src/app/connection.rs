@@ -25,6 +25,7 @@ impl ConnApp {
         let (connection, events) = Connection::start(config, crate::live::RT.handle());
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
+        connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
         connection.subscribe_panel_requests(Some(device_name));
         (connection, events)
     }

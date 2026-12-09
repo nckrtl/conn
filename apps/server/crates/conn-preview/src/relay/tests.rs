@@ -710,3 +710,92 @@ async fn a_fill_reaches_only_a_host_whose_session_may_read_secrets() {
     );
     assert!(task.await.unwrap().unwrap().is_ok());
 }
+
+fn register_tab(
+    relay: &Relay,
+    thread: &str,
+    tab: &str,
+    panel: bool,
+) -> Result<String, &'static str> {
+    relay.register(
+        "s1",
+        "env",
+        thread,
+        tab,
+        "Mac",
+        SecretAccess::Allowed,
+        panel,
+    )
+}
+
+/// A desktop's parked tabs must not lock new threads out: with the relay full, a new thread's
+/// tab still registers, and the least recently used idle Browser tab host makes room.
+#[tokio::test(start_paused = true)]
+async fn a_full_relay_evicts_the_least_recently_used_idle_tab_for_a_new_thread() {
+    let relay = Relay::default();
+    let mut feeds = Vec::new();
+    for i in 0..MAX_HOSTS {
+        let id = register_tab(&relay, &format!("parked-{i}"), &format!("tab-{i}"), false).unwrap();
+        feeds.push(relay.requests("s1", &id).unwrap());
+    }
+    // Hosts that registered moments ago are not idle yet: nothing is evicted.
+    assert_eq!(
+        register_tab(&relay, "early", "early-tab", false),
+        Err("binding")
+    );
+    assert!(relay.full());
+    tokio::time::advance(EVICT_IDLE).await;
+    // An agent uses the oldest tab, so the next oldest is the least recently used one.
+    let used = relay.invoke(RelayCall {
+        thread: "parked-0",
+        ..call("status", Some("tab-0"), true)
+    });
+    let ((), _) = tokio::join!(
+        async {
+            let event = request(&mut feeds[0]).await;
+            answer(&relay, "s1", &event, json!({"ok":true,"result":{}}));
+        },
+        used
+    );
+
+    let id = register_tab(&relay, "new-thread", "new-tab", false).unwrap();
+    let _feed = relay.requests("s1", &id).unwrap();
+    assert_eq!(relay.tabs("env", "new-thread").len(), 1);
+    assert!(
+        relay.tabs("env", "parked-1").is_empty(),
+        "the LRU tab was evicted"
+    );
+    assert_eq!(relay.tabs("env", "parked-0").len(), 1, "the used tab stays");
+    // The evicted host's stream ends, so its desktop registers again when it needs to.
+    while feeds[1].receiver.recv().await.is_some() {}
+    // Its new registration cannot evict another host at once: the hosts it would evict are idle,
+    // but the one just registered is not, so churn stays bounded by the idle time per host.
+    let again = register_tab(&relay, "parked-1", "tab-1", false).unwrap();
+    let _again = relay.requests("s1", &again).unwrap();
+    assert!(
+        relay.tabs("env", "parked-2").is_empty(),
+        "the next LRU tab went"
+    );
+    assert_eq!(
+        relay.tabs("env", "new-thread").len(),
+        1,
+        "the fresh tab stays"
+    );
+}
+
+/// Web panels are never evicted, nor is a host serving a request. With nothing to evict, the
+/// registration is refused and the relay reports itself full.
+#[tokio::test]
+async fn a_relay_full_of_web_panels_refuses_and_reports_full() {
+    let relay = Relay::default();
+    for i in 0..MAX_HOSTS {
+        register_tab(&relay, &format!("thread-{i}"), &format!("panel-{i}"), true).unwrap();
+    }
+    assert!(!relay.full(), "full only after a refusal");
+    assert_eq!(
+        register_tab(&relay, "new-thread", "new-tab", false),
+        Err("binding")
+    );
+    assert!(relay.full());
+    assert_eq!(relay.tabs("env", "thread-0").len(), 1);
+}

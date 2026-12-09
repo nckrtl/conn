@@ -247,6 +247,24 @@ pub struct Connection {
     auth_rejected: Arc<AtomicBool>,
     identity_mismatch: Arc<std::sync::Mutex<Option<String>>>,
     expected_environment: Arc<std::sync::Mutex<Option<String>>>,
+    panels: Arc<std::sync::Mutex<PanelSubscriptionState>>,
+}
+
+/// What this connection's `panels.requests` subscription says, kept so a change of
+/// [`Connection::set_hosts_agent_tabs`] can subscribe again with the same input.
+#[derive(Debug)]
+struct PanelSubscriptionState {
+    hosts_agent_tabs: bool,
+    current: Option<conn_contract::source::DesktopPanelSubscription>,
+}
+
+impl Default for PanelSubscriptionState {
+    fn default() -> Self {
+        Self {
+            hosts_agent_tabs: true,
+            current: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for Connection {
@@ -311,6 +329,7 @@ impl Connection {
             auth_rejected,
             identity_mismatch,
             expected_environment,
+            panels: Arc::default(),
         };
         (conn, events_rx)
     }
@@ -952,16 +971,43 @@ impl Connection {
         files_thread: Option<String>,
         files_only: bool,
     ) {
+        let mut panels = self
+            .panels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let input = conn_contract::source::DesktopPanelSubscription {
             panel: conn_contract::AgentPanelSubscribeInput { device_name },
             files_thread,
             files_only,
             // This client's app hosts agent browser tabs (`preview::host`), so the server may
             // ask it to open its Browser panel for an agent that has no tab yet. The Electron
-            // desktop sends no such flag, and the server never asks it.
-            hosts_agent_tabs: !files_only,
+            // desktop sends no such flag, and the server never asks it. An app whose browser
+            // cannot run says so with [`Self::set_hosts_agent_tabs`].
+            hosts_agent_tabs: !files_only && panels.hosts_agent_tabs,
         };
+        panels.current = Some(input.clone());
         let _ = self.cmd_tx.send(Command::SubscribePanelRequests(input));
+    }
+
+    /// Whether this client hosts agent browser tabs. An app whose browser cannot run (another
+    /// process holds its profile, or it failed to start) says false, so the server stops asking
+    /// it to open Browser tabs for agents. A live `panels.requests` subscription is renewed with
+    /// the new value.
+    pub fn set_hosts_agent_tabs(&self, hosts: bool) {
+        let mut panels = self
+            .panels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if panels.hosts_agent_tabs == hosts {
+            return;
+        }
+        panels.hosts_agent_tabs = hosts;
+        if let Some(input) = panels.current.as_mut() {
+            input.hosts_agent_tabs = hosts && !input.files_only;
+            let _ = self
+                .cmd_tx
+                .send(Command::SubscribePanelRequests(input.clone()));
+        }
     }
 
     pub fn same_connection(&self, other: &Self) -> bool {
@@ -970,6 +1016,10 @@ impl Connection {
 
     /// Stops listening to `panels.requests`.
     pub fn unsubscribe_panel_requests(&self) {
+        self.panels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current = None;
         let _ = self.cmd_tx.send(Command::UnsubscribePanelRequests);
     }
 

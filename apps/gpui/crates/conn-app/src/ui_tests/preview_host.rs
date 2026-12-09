@@ -136,6 +136,65 @@ fn browser_tabs_register_per_thread_and_follow_the_connection(cx: &mut TestAppCo
     wait_for("the last stream to end", || server.live_streams() == 0);
 }
 
+/// An app whose browser cannot run (CEF failed, or another Conn holds the profile) hosts no agent
+/// tabs: its registrations end without closing their records, so another app's can take them, and
+/// they come back once the browser can run again.
+#[gpui_kit::test]
+fn an_app_whose_browser_cannot_run_hosts_no_agent_tabs(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    let server = Arc::new(FakeServer::default());
+    let environment = cx.update(|cx| {
+        app.read(cx)
+            .panel_owner_for_test("thread-selected")
+            .environment
+    });
+    let link = EnvConnection {
+        environment,
+        api: server.clone(),
+        connection: None,
+        connected: true,
+    };
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_preview_envs_for_test(vec![link], cx);
+            app.open_browser_tab("https://one.example/".into(), false, cx)
+        })
+    });
+    for _ in 0..3 {
+        let _ = cx.update_window(window, |_, w, cx| w.render_frame(cx));
+        cx.run_until_parked();
+    }
+    wait_for("the registration", || server.live_streams() == 1);
+
+    cx.update(|cx| app.update(cx, |app, cx| app.set_browser_unusable_for_test(true, cx)));
+    wait_for("the stream to end", || server.live_streams() == 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        server.registrations().len(),
+        1,
+        "no registration while it cannot run"
+    );
+    assert!(server.closed().is_empty(), "the tab's record stays");
+
+    cx.update(|cx| app.update(cx, |app, cx| app.set_browser_unusable_for_test(false, cx)));
+    wait_for("the registration to come back", || {
+        server.live_streams() == 1
+    });
+    assert_eq!(server.registrations().len(), 2);
+    assert_eq!(server.registrations()[1], server.registrations()[0]);
+
+    // Close the tab so its host ends here, not during teardown on the host's runtime.
+    let tab = cx.update(|cx| app.read(cx).right_panel_tabs().tabs()[0].clone());
+    cx.update(|cx| app.update(cx, |app, cx| app.close_right_panel_tab(&tab, cx)));
+    for _ in 0..3 {
+        let _ = cx.update_window(window, |_, w, cx| w.render_frame(cx));
+        cx.run_until_parked();
+    }
+    wait_for("the close", || server.closed().len() == 1);
+    wait_for("the stream to end", || server.live_streams() == 0);
+}
+
 /// Chromium starts on its first use, not at launch: opening threads asks for nothing; a Browser
 /// tab asks for it; and an agent's page in a hidden tab, made with no frame drawn, asks for it too.
 #[gpui_kit::test]

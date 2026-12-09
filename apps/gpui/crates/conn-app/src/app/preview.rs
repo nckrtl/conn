@@ -59,9 +59,43 @@ impl ConnApp {
         }
         let device = self.device_name();
         self.preview_host.set_device_name(device);
+        let envs = if self.browser_unusable {
+            // A browser that cannot run would hold registrations it can never serve, in place of
+            // another app's. Offline links end each registration and keep its record.
+            envs.into_iter()
+                .map(|env| EnvConnection {
+                    connected: false,
+                    ..env
+                })
+                .collect()
+        } else {
+            envs
+        };
         self.preview_host.sync(envs, tabs);
         self.right_panel
             .update(cx, |panel, cx| panel.set_addon_preview_tabs(panel_tabs, cx));
+    }
+
+    /// A Chromium start settled. When the browser turned unusable (or usable again), tells every
+    /// server whether this app hosts agent tabs, and hosts its tabs again or stops.
+    pub(crate) fn browser_runtime_settled(&mut self, cx: &mut Context<'_, Self>) {
+        let unusable = !crate::runtime_warmup::hosts_agent_tabs();
+        if unusable == self.browser_unusable {
+            return;
+        }
+        self.browser_unusable = unusable;
+        if unusable {
+            log::warn!("the browser cannot run here, so this app stops hosting agent browser tabs");
+        }
+        let connections = self.connection.iter().cloned().chain(
+            self.linked_links()
+                .into_iter()
+                .map(|(_, connection, _)| connection),
+        );
+        for connection in connections {
+            connection.set_hosts_agent_tabs(!unusable);
+        }
+        self.sync_preview_host(cx);
     }
 
     /// Every thread's open web-panel tab, as `(owner, add-on id)`. Drafts have no server thread.
@@ -302,6 +336,17 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.preview_test_envs = Some(envs);
+        self.sync_preview_host(cx);
+    }
+
+    /// Marks this process's browser as unusable (or usable again), as a settled start would.
+    #[cfg(test)]
+    pub(crate) fn set_browser_unusable_for_test(
+        &mut self,
+        unusable: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.browser_unusable = unusable;
         self.sync_preview_host(cx);
     }
 

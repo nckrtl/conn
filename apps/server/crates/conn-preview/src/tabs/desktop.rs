@@ -5,8 +5,10 @@ use super::{Error, Inner, Preview, State, base36, lock, normalize_url, now};
 use crate::relay::{DesktopFeed, DesktopTab, RelayCall, RelayFailure, Relayed, SecretAccess};
 use serde_json::{Value, json};
 
-/// Desktop tab records on one server. T3 has no bound; an open over it fails.
-const MAX_DESKTOP_TABS: usize = 128;
+/// Desktop tab records on one server. T3 has no bound. A record over it replaces the oldest record
+/// that no desktop hosts right now ([`make_room`]). It sits above the relay's host bound, so a
+/// record no desktop hosts always exists when the records are full.
+const MAX_DESKTOP_TABS: usize = 2 * crate::relay::MAX_HOSTS;
 
 #[derive(Debug)]
 pub(super) struct DesktopSession {
@@ -45,6 +47,35 @@ pub(super) fn close(inner: &Inner, state: &mut State, thread: &str, tab: Option<
     }
 }
 
+/// Whether `id` (`tab_<base36 sequence>_<epoch>`) is one this server's allocator already gave out.
+fn allocated(id: &str, epoch: &str, sequence: u64) -> bool {
+    id.strip_prefix("tab_")
+        .and_then(|rest| rest.strip_suffix(epoch))
+        .and_then(|rest| rest.strip_suffix('_'))
+        .and_then(|n| u64::from_str_radix(n, 36).ok())
+        .is_some_and(|n| (1..=sequence).contains(&n))
+}
+
+/// Makes room for one more record. Over the bound, the oldest record no desktop hosts goes: its
+/// desktop restores it when it registers the tab again. No `closed` event is sent, because the
+/// desktop still shows the tab. False when every record is hosted.
+fn make_room(inner: &Inner, state: &mut State) -> bool {
+    if state.desktop.len() < MAX_DESKTOP_TABS {
+        return true;
+    }
+    let unhosted = state
+        .desktop
+        .iter()
+        .position(|s| inner.relay.host_of(&s.thread, &s.id).is_none());
+    match unhosted {
+        Some(index) => {
+            state.desktop.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
 fn emit(inner: &Inner, state: &mut State, mut event: Value) {
     state.revision += 1;
     event["serverEpoch"] = json!(inner.epoch);
@@ -68,7 +99,7 @@ impl Preview {
             .map(normalize_url)
             .transpose()?;
         let mut state = lock(&self.0.state);
-        if state.desktop.len() >= MAX_DESKTOP_TABS {
+        if !make_room(&self.0, &mut state) {
             return Err(Error("Too many desktop preview tabs are open.".into()));
         }
         state.sequence += 1;
@@ -119,11 +150,13 @@ impl Preview {
             return existing.thread == thread;
         }
         // Ids with this server's epoch come only from its own allocator; an unknown one could
-        // collide with a tab it opens later.
-        if state.desktop.len() >= MAX_DESKTOP_TABS
-            || id.is_empty()
-            || id.ends_with(self.0.epoch.as_str())
-        {
+        // collide with a tab it opens later. One it already allocated (a record `make_room`
+        // dropped) cannot, so its desktop may restore it.
+        let own = id.ends_with(self.0.epoch.as_str());
+        if id.is_empty() || (own && !allocated(id, &self.0.epoch, state.sequence)) {
+            return false;
+        }
+        if !make_room(&self.0, &mut state) {
             return false;
         }
         // Host identity belongs to the live relay, never the page's saved state.
@@ -278,6 +311,12 @@ impl Preview {
         self.0.relay.tabs(environment_id, thread)
     }
 
+    /// Whether the desktop tab relay is full: it refused a registration for lack of room within
+    /// the last minute. No desktop can register a new tab until one goes.
+    pub fn desktop_relay_full(&self) -> bool {
+        self.0.relay.full()
+    }
+
     /// The registered desktop tab `tab` of `thread`, if a desktop hosts it.
     pub fn desktop_tab(&self, environment_id: &str, thread: &str, tab: &str) -> Option<DesktopTab> {
         self.0.relay.tab(environment_id, thread, tab)
@@ -298,5 +337,76 @@ impl Preview {
     /// server's browser takes it.
     pub async fn relay(&self, call: RelayCall<'_>) -> Option<Result<Relayed, RelayFailure>> {
         self.0.relay.invoke(call).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(thread: &str, tab: &str) -> Value {
+        json!({
+            "environmentId": "env", "threadId": thread, "tabId": tab, "deviceName": "Mac",
+            "snapshot": {
+                "threadId": thread, "tabId": tab, "runtime": "desktop",
+                "navStatus": {"_tag": "Idle"}, "canGoBack": false, "canGoForward": false,
+                "viewport": {"_tag": "fill"}, "updatedAt": "2026-12-09T00:00:00Z",
+            },
+        })
+    }
+
+    /// Records of tabs no desktop hosts must not lock a new thread's tab out: at the bound, the
+    /// oldest unhosted record makes room, and a hosted one is kept.
+    #[tokio::test]
+    async fn full_records_make_room_for_a_new_threads_tab() {
+        let root = std::env::temp_dir().join(format!("conn-desktop-{}", conn_support::uuid_v4()));
+        let preview = Preview::new(root);
+        let hosted = preview
+            .desktop_register("s", "env", &binding("t-0", "tab-0"), SecretAccess::Allowed)
+            .unwrap();
+        let _feed = preview.desktop_requests("s", &hosted).unwrap();
+        // A tab this server opened, then left unhosted: the oldest unhosted record.
+        let own = preview
+            .open_desktop("t-own", &json!({"url": "http://localhost:3000"}))
+            .unwrap();
+        for i in 2..MAX_DESKTOP_TABS {
+            assert!(
+                preview
+                    .restore_desktop(&binding(&format!("t-{i}"), &format!("tab-{i}"))["snapshot"])
+            );
+        }
+        assert!(
+            preview
+                .desktop_register(
+                    "s",
+                    "env",
+                    &binding("new", "new-tab"),
+                    SecretAccess::Allowed
+                )
+                .is_ok()
+        );
+        let state = lock(&preview.0.state);
+        assert_eq!(state.desktop.len(), MAX_DESKTOP_TABS);
+        assert!(
+            find(&state, "t-0", "tab-0").is_some(),
+            "the hosted record stays"
+        );
+        let own_id = own["tabId"].as_str().unwrap();
+        assert!(
+            find(&state, "t-own", own_id).is_none(),
+            "the oldest unhosted record went"
+        );
+        assert!(find(&state, "new", "new-tab").is_some());
+        drop(state);
+        // Its desktop can still restore it: this server gave out that id.
+        assert!(preview.restore_desktop(&own));
+        let state = lock(&preview.0.state);
+        assert!(find(&state, "t-own", own_id).is_some());
+        assert!(find(&state, "t-2", "tab-2").is_none());
+        drop(state);
+        // An id with this epoch that the allocator never gave out is still refused.
+        let mut unknown = own.clone();
+        unknown["tabId"] = json!(format!("tab_zzzz_{}", preview.0.epoch));
+        assert!(!preview.restore_desktop(&unknown));
     }
 }

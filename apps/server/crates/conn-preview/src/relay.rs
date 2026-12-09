@@ -31,8 +31,17 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-/// Registered desktop tabs. T3 has no bound; a registration over it is refused.
-const MAX_HOSTS: usize = 64;
+/// Registered desktop tabs, across all desktops. T3 has no bound. A registration over it evicts
+/// the least recently used idle Browser tab host ([`State::evictable`]); with none, it is refused.
+/// A desktop keeps tabs of many threads registered, so the bound sits well above one desktop's
+/// usual count: a host costs a few hundred bytes until it queues requests.
+pub(crate) const MAX_HOSTS: usize = 256;
+/// How long a registration refused for lack of room keeps the relay reported as full.
+const FULL_REPORT: Duration = Duration::from_secs(60);
+/// How long a host must go without a request before a new registration may evict it. A host that
+/// was just evicted registers again as recently used, so it cannot evict another at once: hosts
+/// over the bound wait (and the relay reports full) instead of evicting each other every second.
+const EVICT_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Requests waiting for a desktop answer, across all desktops.
 const MAX_PENDING: usize = 256;
 /// Agents whose current tab is a desktop tab; the oldest goes first.
@@ -139,6 +148,10 @@ struct Host {
     sender: mpsc::Sender<Value>,
     receiver: Option<mpsc::Receiver<Value>>,
     subscribed: bool,
+    /// The relay's clock when the host registered or last took a request.
+    last_used: u64,
+    /// When the host registered or last took a request.
+    used_at: tokio::time::Instant,
 }
 
 #[derive(Debug)]
@@ -162,6 +175,33 @@ struct State {
     pending: Vec<(String, Pending)>,
     assignments: Vec<Assignment>,
     sequence: u64,
+    /// Ticks on each registration and request, to order hosts by use.
+    clock: u64,
+    /// When a registration was last refused for lack of room.
+    refused_full: Option<tokio::time::Instant>,
+}
+
+impl State {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// The host to evict for a new registration: the least recently used Browser tab host with no
+    /// request in flight, idle for at least [`EVICT_IDLE`]. A web panel's tab is never evicted: the panel shows it to the user.
+    fn evictable(&self) -> Option<String> {
+        self.hosts
+            .iter()
+            .filter(|h| !h.panel && h.used_at.elapsed() >= EVICT_IDLE)
+            .filter(|h| {
+                !self
+                    .pending
+                    .iter()
+                    .any(|(_, p)| p.connection_id == h.connection_id)
+            })
+            .min_by_key(|h| h.last_used)
+            .map(|h| h.connection_id.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -272,8 +312,15 @@ impl Relay {
             return Err("conflict");
         }
         if state.hosts.len() >= MAX_HOSTS {
-            return Err("binding");
+            // A desktop's parked tabs must not lock out a new thread's tab. The evicted host's
+            // stream ends, and its desktop registers it again when it needs it.
+            let Some(victim) = state.evictable() else {
+                state.refused_full = Some(tokio::time::Instant::now());
+                return Err("binding");
+            };
+            disconnect(&mut state, &victim);
         }
+        let last_used = state.tick();
         let connection_id = conn_support::uuid_v4();
         let (sender, receiver) = mpsc::channel(QUEUE);
         let _ = sender.try_send(json!({"type":"connected","connectionId":connection_id}));
@@ -290,6 +337,8 @@ impl Relay {
             sender,
             receiver: Some(receiver),
             subscribed: false,
+            last_used,
+            used_at: tokio::time::Instant::now(),
         });
         drop(state);
         // Registration and its stream are separate calls: a client that goes away between
@@ -368,6 +417,16 @@ impl Relay {
             .filter(|h| h.environment_id == environment_id && h.thread == thread)
             .map(Host::listing)
             .collect()
+    }
+
+    /// Whether the relay is full: it refused a registration for lack of room within the last
+    /// minute and still has no room. Agents then learn why their desktop tab did not register.
+    pub(crate) fn full(&self) -> bool {
+        let state = lock(&self.0);
+        state.hosts.len() >= MAX_HOSTS
+            && state
+                .refused_full
+                .is_some_and(|at| at.elapsed() < FULL_REPORT)
     }
 
     /// The registered desktop tab `tab` of `thread`, if a desktop hosts it.
@@ -501,6 +560,15 @@ impl Relay {
                 host.tab.clone(),
                 host.panel,
             );
+            let now = state.tick();
+            if let Some(used) = state
+                .hosts
+                .iter_mut()
+                .find(|h| h.connection_id == connection_id)
+            {
+                used.last_used = now;
+                used.used_at = tokio::time::Instant::now();
+            }
             // A call that names a panel leaves the agent's current tab where it was.
             let update_current_tab = call.update_current_tab && !panel;
             let timeout_ms = call.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);

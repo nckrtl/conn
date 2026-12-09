@@ -351,9 +351,14 @@ async fn browser_tab(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if hosted().is_empty() {
-        return Err(ToolError::Message(
-            "The Conn desktop showed the browser panel, but no desktop tab registered for this thread. It may run an older Conn.".into(),
-        ));
+        return Err(ToolError::Message(if preview.desktop_relay_full() {
+            format!(
+                "The Conn desktop showed the browser panel, but its tab could not register: {}",
+                super::preview::relay_full_advice()
+            )
+        } else {
+            "The Conn desktop showed the browser panel, but no desktop tab registered for this thread in time. Retry in a few seconds. If it keeps failing, the desktop may run an older Conn.".into()
+        }));
     }
     let (operation, input) = match str_arg(args, "url") {
         Some(url) => ("navigate", json!({ "url": url })),

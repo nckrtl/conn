@@ -69,7 +69,7 @@ impl ConnApp {
         let Ok(json) = std::fs::read_to_string(&path) else {
             return;
         };
-        let Some(saved) = SavedThreadPanels::from_json(&json) else {
+        let Some(mut saved) = SavedThreadPanels::from_json(&json) else {
             let backup = path.with_extension("json.bak");
             if !backup.exists()
                 && let Err(error) = std::fs::rename(&path, &backup)
@@ -78,6 +78,7 @@ impl ConnApp {
             }
             return;
         };
+        normalize_retired_panel_tabs(&mut saved);
         self.primary_environment = saved.primary_environment.clone();
         self.panel_saves.written = Some(saved.clone());
         for (id, url) in self.thread_panels.restore(saved) {
@@ -291,6 +292,39 @@ impl ConnApp {
     }
 }
 
+/// Normalizes retired native panel tabs persisted in older `thread-panels.json` files to their
+/// bundled web-panel add-on equivalents, adjusting each thread's `active` index on deduplication.
+fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
+    use conn_state::{RightPanelTab, SavedSurface};
+
+    let api_addon = RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned());
+    for thread in &mut saved.threads {
+        let old_active = thread.active;
+        let mut new_active = None;
+        let mut out = Vec::with_capacity(thread.tabs.len());
+        for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
+            if matches!(surface, SavedSurface::Panel { ref tab } if *tab == RightPanelTab::Api) {
+                surface = SavedSurface::Panel {
+                    tab: api_addon.clone(),
+                };
+            }
+            let target_idx = match out.iter().position(|entry| entry == &surface) {
+                Some(existing_idx) => existing_idx,
+                None => {
+                    let idx = out.len();
+                    out.push(surface);
+                    idx
+                }
+            };
+            if old_active == Some(old_idx) {
+                new_active = Some(target_idx);
+            }
+        }
+        thread.tabs = out;
+        thread.active = new_active.filter(|&idx| idx < thread.tabs.len());
+    }
+}
+
 /// Writes `json` with an atomic rename; `true` once it landed.
 fn write_layout(path: &Path, json: &str) -> bool {
     match conn_ui::prefs::write_private_file(path, json) {
@@ -299,5 +333,80 @@ fn write_layout(path: &Path, json: &str) -> bool {
             eprintln!("could not save thread panels: {error}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conn_state::{RightPanelTab, SavedSurface, SavedThreadPanel};
+
+    fn saved_with(tabs: Vec<SavedSurface>, active: Option<usize>) -> SavedThreadPanels {
+        SavedThreadPanels {
+            version: SavedThreadPanels::VERSION,
+            primary_environment: None,
+            threads: vec![SavedThreadPanel {
+                owner: conn_state::PanelOwner::new("local", "t1"),
+                open: true,
+                maximized: false,
+                terminal_open: false,
+                width: None,
+                tabs,
+                active,
+            }],
+        }
+    }
+
+    #[test]
+    fn normalize_retired_api_tab_rewrites_dedups_and_tracks_active() {
+        let api_addon = RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned());
+        let mut saved = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Api,
+                },
+                SavedSurface::Panel {
+                    tab: api_addon.clone(),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Api,
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Diff,
+                },
+            ],
+            Some(3),
+        );
+        normalize_retired_panel_tabs(&mut saved);
+        let thread = &saved.threads[0];
+        assert_eq!(
+            thread.tabs,
+            vec![
+                SavedSurface::Panel {
+                    tab: api_addon.clone(),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Diff,
+                },
+            ]
+        );
+        assert_eq!(thread.active, Some(1));
+
+        // Active pointing at the duplicate legacy tab collapses onto the surviving add-on index.
+        let mut saved_dup_active = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Diff,
+                },
+                SavedSurface::Panel { tab: api_addon },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Api,
+                },
+            ],
+            Some(2),
+        );
+        normalize_retired_panel_tabs(&mut saved_dup_active);
+        assert_eq!(saved_dup_active.threads[0].tabs.len(), 2);
+        assert_eq!(saved_dup_active.threads[0].active, Some(1));
     }
 }

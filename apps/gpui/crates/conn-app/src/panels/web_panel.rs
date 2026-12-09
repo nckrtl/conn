@@ -6,14 +6,22 @@
 //! offline add-on static assets) and pushes theme tokens + active thread/project context live via
 //! `window.__connPanel` without reloading the page.
 
+#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+use conn_panel_laravel_toolbar::{LaravelToolbar, LaravelToolbarEvent};
 use conn_preview_driver::{Cdp, PagePolicy};
 use conn_state::BrowserTabId;
 use conn_theme::{Appearance, Rgba, Tokens};
+#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div,
@@ -233,6 +241,8 @@ impl WebPanelConfig {
             allowed_origins,
             requests_store,
             requests_origin: self.credential_origin(None),
+            #[cfg(feature = "panel-api")]
+            api_response_tx: None,
         }
     }
 
@@ -948,6 +958,9 @@ pub(crate) enum WebPanelEvent {
     PageChanged,
     /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
     FocusRequested,
+    /// The docked debug toolbar on `api-addon` asked to run a SQL query in the Database panel.
+    #[cfg(feature = "panel-laravel-toolbar")]
+    OpenQuery(String),
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
     OpenTab {
@@ -1038,6 +1051,15 @@ pub(crate) struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
+    /// Docked native debug toolbar for the trusted bundled API Client (`api-addon`).
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    laravel_toolbar: Option<Entity<LaravelToolbar>>,
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    toolbar_area: Option<Rc<Cell<Option<conn_web::Rect>>>>,
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    _toolbar_sub: Option<Subscription>,
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    _toolbar_task: Option<gpui_kit::Task<()>>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
@@ -1075,8 +1097,22 @@ impl WebPanelHost {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        let mut api_response_rx = None;
         let bridge = if config.needs_bridge() {
-            match WebBridge::start_with_config(config.bridge_config()) {
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            let bridge_config = {
+                let mut cfg = config.bridge_config();
+                if cfg.requests_store.is_some() {
+                    let (tx, rx) = tokio::sync::mpsc::channel(32);
+                    cfg.api_response_tx = Some(tx);
+                    api_response_rx = Some(rx);
+                }
+                cfg
+            };
+            #[cfg(not(all(feature = "panel-api", feature = "panel-laravel-toolbar")))]
+            let bridge_config = config.bridge_config();
+            match WebBridge::start_with_config(bridge_config) {
                 Ok(bridge) => Some(bridge),
                 Err(err) => {
                     log::warn!("could not start web panel loopback bridge: {err}");
@@ -1086,6 +1122,45 @@ impl WebPanelHost {
         } else {
             None
         };
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        let (laravel_toolbar, toolbar_area, _toolbar_sub, _toolbar_task) =
+            if let Some(mut rx) = api_response_rx {
+                let area = Rc::new(Cell::new(None));
+                let tab_key = api_toolbar_tab_key(&context);
+                let root = context.workspace_root.clone().map(std::path::PathBuf::from);
+                let toolbar = cx.new(|cx| {
+                    let mut bar = LaravelToolbar::new(
+                        tokens.clone(),
+                        Rc::new(RefCell::new(None)),
+                        area.clone(),
+                        cx,
+                    );
+                    bar.set_tab_key(&tab_key, cx);
+                    bar.set_project_root(root, cx);
+                    bar
+                });
+                let sub = cx.subscribe(
+                    &toolbar,
+                    |_, _, event: &LaravelToolbarEvent, cx| match event {
+                        LaravelToolbarEvent::OpenQuery(sql) => {
+                            cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
+                        }
+                    },
+                );
+                let bar_weak = toolbar.downgrade();
+                let task = cx.spawn(async move |_, cx| {
+                    while let Some((method, url, response)) = rx.recv().await {
+                        let Ok(()) = bar_weak.update(cx, |bar, cx| {
+                            bar.receive_http_response(&method, &url, &response, cx);
+                        }) else {
+                            break;
+                        };
+                    }
+                });
+                (Some(toolbar), Some(area), Some(sub), Some(task))
+            } else {
+                (None, None, None, None)
+            };
         #[cfg(feature = "panel-api")]
         if let Some(bridge) = &bridge {
             bridge.set_requests_scope(context.requests_scope.as_ref());
@@ -1207,6 +1282,14 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            laravel_toolbar,
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            toolbar_area,
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            _toolbar_sub,
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            _toolbar_task,
         }
     }
 
@@ -1475,11 +1558,25 @@ impl WebPanelHost {
 
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens.clone();
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        if let Some(toolbar) = &self.laravel_toolbar {
+            toolbar.update(cx, |bar, cx| bar.set_tokens(tokens.clone(), cx));
+        }
         self.surface
             .update(cx, |surface, cx| surface.set_tokens(tokens, cx));
         if self.page_loaded {
             self.push_theme(cx);
         }
+    }
+
+    /// Syncs the active Orbit environment id to the docked debug toolbar (when present).
+    pub(crate) fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        if let Some(toolbar) = &self.laravel_toolbar {
+            toolbar.update(cx, |bar, cx| bar.set_environment(environment_id, cx));
+        }
+        #[cfg(not(all(feature = "panel-api", feature = "panel-laravel-toolbar")))]
+        let _ = (environment_id, cx);
     }
 
     /// Refresh the picker and editor after a native assignment without remounting the guest.
@@ -1500,6 +1597,15 @@ impl WebPanelHost {
         #[cfg(feature = "panel-api")]
         if let Some(bridge) = &self.bridge {
             bridge.set_requests_scope(context.requests_scope.as_ref());
+        }
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        if let Some(toolbar) = &self.laravel_toolbar {
+            let tab_key = api_toolbar_tab_key(&context);
+            let root = context.workspace_root.clone().map(std::path::PathBuf::from);
+            toolbar.update(cx, |bar, cx| {
+                bar.set_tab_key(&tab_key, cx);
+                bar.set_project_root(root, cx);
+            });
         }
         self.context = context;
         if self.page_loaded {
@@ -1835,9 +1941,50 @@ impl WebPanelHost {
     }
 }
 
+#[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
+    let key = context
+        .requests_scope
+        .as_ref()
+        .map(conn_api_client::store::ApiProjectScope::key)
+        .or(context.project_id.as_deref())
+        .unwrap_or(context.owner_key.as_str());
+    format!("api:{key}")
+}
+
 impl Render for WebPanelHost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
-        div().size_full().child(self.surface.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+        if let (Some(toolbar), Some(area)) = (&self.laravel_toolbar, &self.toolbar_area) {
+            let bar = toolbar.read(cx).is_visible().then(|| toolbar.clone());
+            let area = area.clone();
+            return v_flex()
+                .relative()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(self.surface.clone()))
+                .children(bar)
+                .child(
+                    gpui_kit::canvas(
+                        move |bounds, _window, _cx| {
+                            area.set(Some(conn_web::Rect {
+                                x: f32::from(bounds.origin.x),
+                                y: f32::from(bounds.origin.y),
+                                width: f32::from(bounds.size.width),
+                                height: f32::from(bounds.size.height) - 48.0,
+                            }));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .into_any_element();
+        }
+        let _ = cx;
+        div()
+            .size_full()
+            .child(self.surface.clone())
+            .into_any_element()
     }
 }
 

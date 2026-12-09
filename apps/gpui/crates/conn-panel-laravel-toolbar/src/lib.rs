@@ -235,7 +235,20 @@ impl LaravelToolbar {
         response: &conn_api_client::ApiResponse,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(receipt) = conn_laravel_toolbar::headers::toolbar_receipt(request, response)
+        self.receive_http_response(&request.method, &request.url, response, cx);
+    }
+
+    /// Feeds toolbar headers from any HTTP response executed by an API client (`method`, `url`)
+    /// into the bar. A response without toolbar data changes nothing.
+    pub fn receive_http_response(
+        &mut self,
+        method: &str,
+        url: &str,
+        response: &conn_api_client::ApiResponse,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(receipt) =
+            conn_laravel_toolbar::headers::toolbar_receipt_for_http(method, url, response)
         else {
             return;
         };

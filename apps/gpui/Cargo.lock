@@ -1278,7 +1278,6 @@ dependencies = [
  "conn-laravel-toolbar",
  "conn-markdown",
  "conn-mcp-client",
- "conn-panel-api",
  "conn-panel-database",
  "conn-panel-diff",
  "conn-panel-files",
@@ -1480,21 +1479,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "conn-panel-api"
-version = "0.1.0"
-dependencies = [
- "conn-api-client",
- "conn-panel-laravel-toolbar",
- "conn-theme",
- "conn-ui",
- "conn-web",
- "gpui-kit",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

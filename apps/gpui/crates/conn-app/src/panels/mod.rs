@@ -5,8 +5,6 @@ pub(crate) mod addons;
 mod address;
 pub(crate) mod annotations;
 pub(crate) mod annotator_surfaces;
-#[cfg(feature = "panel-api")]
-use conn_panel_api as api;
 mod browser;
 mod browser_context_menu;
 mod browser_inline_logins;
@@ -136,8 +134,6 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
 
-#[cfg(feature = "panel-api")]
-use self::api::ApiPanel;
 use self::browser::{BrowserPanel, BrowserTabEvent, Navigation};
 use self::color::to_hsla;
 #[cfg(feature = "panel-database")]
@@ -163,7 +159,6 @@ use crate::a11y::ConnA11yExt as _;
 /// Whether a right-panel surface is compiled into this build.
 #[must_use]
 pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
-    #[cfg(not(feature = "panel-api"))]
     if matches!(tab, RightPanelTab::Api) {
         return false;
     }
@@ -338,8 +333,6 @@ pub struct RightPanel {
     history_project: Option<String>,
     history_hostname: Option<String>,
     annotations: Option<(Vec<AnnotationRecord>, bool)>,
-    #[cfg(feature = "panel-api")]
-    api: Option<Entity<ApiPanel>>,
     #[cfg(feature = "panel-api")]
     requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     /// Discovered web-panel add-ons (`~/.conn/panels/*/conn-panel.json`).
@@ -528,8 +521,6 @@ impl RightPanel {
             history_project: None,
             history_hostname: None,
             annotations: None,
-            #[cfg(feature = "panel-api")]
-            api: None,
             #[cfg(feature = "panel-api")]
             requests_scope: None,
             addons: Arc::from(addons::load_addons()),
@@ -1250,42 +1241,6 @@ impl RightPanel {
         self.sync_surface_visibility(cx);
     }
 
-    /// Mounts the API panel on first use with the latest theme tokens and project/environment context.
-    #[cfg(feature = "panel-api")]
-    fn ensure_api(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> Entity<ApiPanel> {
-        if let Some(api) = &self.api {
-            return api.clone();
-        }
-        let tokens = self.tokens.clone();
-        let api = cx.new(|cx| ApiPanel::new(tokens, window, cx));
-        #[cfg(feature = "panel-laravel-toolbar")]
-        {
-            let api_toolbar = api.read(cx).laravel_toolbar();
-            cx.subscribe_in(
-                &api_toolbar,
-                window,
-                |this, _, event: &LaravelToolbarEvent, window, cx| match event {
-                    LaravelToolbarEvent::OpenQuery(sql) => {
-                        this.open_database_query(sql.clone(), window, cx);
-                    }
-                },
-            )
-            .detach();
-        }
-        let environment = self.environment_id.clone();
-        let project = self.requests_scope.clone();
-        let root = self.workspace_root.clone();
-        api.update(cx, |p, cx| {
-            if let Some(environment) = environment {
-                p.set_environment(environment, cx);
-            }
-            p.set_project(project, cx);
-            p.set_workspace_root(root, cx);
-        });
-        self.api = Some(api.clone());
-        api
-    }
-
     /// Returns the shared list of discovered web-panel add-ons.
     pub(crate) fn addons_arc(&self) -> Arc<[addons::PanelAddon]> {
         Arc::clone(&self.addons)
@@ -1555,6 +1510,7 @@ impl RightPanel {
         let visible = self.surface_visible
             && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
         let serving = self.addon_serving_tab(id);
+        let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
             #[cfg(feature = "panel-mcp")]
             panel.bind_mcp_editor(
@@ -1562,10 +1518,13 @@ impl RightPanel {
                 self.linked_environment.is_some(),
                 self.owner.as_ref().map(|o| o.environment.as_str()),
             );
+            if let Some(environment_id) = environment_id {
+                panel.set_environment(environment_id, cx);
+            }
             panel.set_visible(visible, cx);
             panel.set_serving_tab(serving, cx);
         });
-        self.subscribe_panel_events(&host, self.owner.clone(), id.to_owned(), cx);
+        self.subscribe_panel_events(&host, self.owner.clone(), id.to_owned(), window, cx);
         self.addon_hosts.insert(id.to_owned(), host.clone());
         self.attach_addon_preview(id, cx);
         Some(host)
@@ -1576,11 +1535,13 @@ impl RightPanel {
         host: &Entity<web_panel::WebPanelHost>,
         owner: Option<conn_state::PanelOwner>,
         addon_id: String,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        cx.subscribe(
+        cx.subscribe_in(
             host,
-            move |this, _, event: &web_panel::WebPanelEvent, cx| match event {
+            window,
+            move |this, _, event: &web_panel::WebPanelEvent, window, cx| match event {
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
@@ -1591,7 +1552,12 @@ impl RightPanel {
                         addon_id: addon_id.clone(),
                     });
                 }
+                #[cfg(feature = "panel-laravel-toolbar")]
+                web_panel::WebPanelEvent::OpenQuery(sql) => {
+                    this.open_database_query(sql.clone(), window, cx);
+                }
                 web_panel::WebPanelEvent::OpenTab { url, background } => {
+                    let _ = window;
                     cx.emit(RightPanelEvent::OpenPanelBrowserTab {
                         owner: owner.clone(),
                         url: url.clone(),
@@ -1766,6 +1732,7 @@ impl RightPanel {
                 )
             });
             host.update(cx, |page, cx| {
+                page.set_environment(owner.environment.clone(), cx);
                 page.set_visible(false, cx);
                 if let RightPanelTab::Addon(id) = tab {
                     page.set_serving_tab(Some(crate::preview_host::panel_tab_id(owner, id)), cx);
@@ -1775,7 +1742,7 @@ impl RightPanel {
                 RightPanelTab::Addon(id) => id.clone(),
                 _ => String::new(),
             };
-            self.subscribe_panel_events(&host, Some(owner.clone()), addon_id, cx);
+            self.subscribe_panel_events(&host, Some(owner.clone()), addon_id, window, cx);
             self.parked_web_panels
                 .entry(owner.clone())
                 .or_default()
@@ -2318,9 +2285,9 @@ impl RightPanel {
         self.files.clone()
     }
 
-    #[cfg(all(test, feature = "panel-api"))]
-    pub(crate) fn api_for_test(&self) -> Option<Entity<ApiPanel>> {
-        self.api.clone()
+    #[cfg(test)]
+    pub(crate) fn addon_host_mounted_for_test(&self, id: &str) -> bool {
+        self.addon_hosts.contains_key(id)
     }
 
     #[cfg(all(test, feature = "panel-database"))]
@@ -2444,10 +2411,6 @@ impl RightPanel {
         }
         self.terminal
             .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        #[cfg(feature = "panel-api")]
-        if let Some(api) = &self.api {
-            api.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        }
         for host in self.addon_hosts.values() {
             host.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
@@ -2482,10 +2445,9 @@ impl RightPanel {
 
     /// The Conn server (Orbit environment) the thread runs on.
     pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
-        #[cfg(feature = "panel-api")]
-        if let Some(api) = &self.api {
-            api.update(cx, |api, cx| {
-                api.set_environment(environment_id.clone(), cx)
+        for host in self.addon_hosts.values() {
+            host.update(cx, |host, cx| {
+                host.set_environment(environment_id.clone(), cx);
             });
         }
         for (_, browser) in &self.browsers {
@@ -2535,11 +2497,8 @@ impl RightPanel {
     pub(crate) fn set_api_scope(
         &mut self,
         scope: Option<conn_api_client::store::ApiProjectScope>,
-        cx: &mut Context<'_, Self>,
+        _cx: &mut Context<'_, Self>,
     ) {
-        if let Some(api) = &self.api {
-            api.update(cx, |panel, cx| panel.set_project(scope.clone(), cx));
-        }
         self.requests_scope = scope;
     }
 
@@ -3071,12 +3030,14 @@ impl Render for RightPanel {
                     }
                 }
             }
-            #[cfg(feature = "panel-api")]
-            RightPanelTab::Api => self.ensure_api(window, cx).into_any_element(),
-            #[cfg(not(feature = "panel-api"))]
             RightPanelTab::Api => {
-                chrome::empty_state(&self.tokens, "The API panel is not enabled in this build.")
-                    .into_any_element()
+                match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
+                    Some(host) => host.into_any_element(),
+                    None => {
+                        chrome::empty_state(&self.tokens, "The API panel add-on is not installed.")
+                            .into_any_element()
+                    }
+                }
             }
             #[cfg(feature = "panel-database")]
             RightPanelTab::Database => self.ensure_database(window, cx).into_any_element(),
@@ -3381,10 +3342,6 @@ fn for_each_project_panel(
         database.update(cx, |p, cx| {
             p.set_project(project_key.clone(), workspace_root.clone(), cx);
         });
-    }
-    #[cfg(feature = "panel-api")]
-    if let Some(api) = &panel.api {
-        api.update(cx, |p, cx| p.set_workspace_root(workspace_root.clone(), cx));
     }
     panel.tasks.update(cx, |p, cx| {
         p.set_project(project_key, workspace_root, cx);

@@ -232,6 +232,16 @@ pub fn toolbar_receipt(
     request: &ApiRequestDraft,
     response: &ApiResponse,
 ) -> Option<ToolbarReceipt> {
+    toolbar_receipt_for_http(&request.method, &request.url, response)
+}
+
+/// The toolbar data in a successful HTTP response from an API client request (`method`, `url`),
+/// without requiring a full [`ApiRequestDraft`].
+pub fn toolbar_receipt_for_http(
+    method: &str,
+    url: &str,
+    response: &ApiResponse,
+) -> Option<ToolbarReceipt> {
     if response.error.is_some() {
         return None;
     }
@@ -257,12 +267,12 @@ pub fn toolbar_receipt(
         }
         ToolbarHeaderPayload::Summary { id, row } => {
             let row = row.unwrap_or_else(|| {
-                let uri = url::Url::parse(&request.url)
-                    .map(|url| url.path().to_owned())
-                    .unwrap_or_else(|_| request.url.clone());
+                let uri = url::Url::parse(url)
+                    .map(|parsed| parsed.path().to_owned())
+                    .unwrap_or_else(|_| url.to_owned());
                 ToolbarHistoryRow {
                     is_xhr: Some(true),
-                    method: request.method.clone(),
+                    method: method.to_owned(),
                     uri,
                     ..minimal_toolbar_row(&id, None, None)
                 }
@@ -634,5 +644,32 @@ mod tests {
         assert_eq!(format_bytes(-14162), "-13.83 KB", "freed memory");
         assert_eq!(format_bytes(20 * 1024 * 1024), "20.00 MB", "megabytes");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB", "gigabytes");
+    }
+
+    #[test]
+    fn builds_receipt_directly_from_http_method_url_and_response() {
+        let summary = json!({ "request_id": "req-http-1" });
+        let receipt = toolbar_receipt_for_http(
+            "PUT",
+            "https://app.test/api/orders/42?expand=items",
+            &response(
+                "https://app.test/api/orders/42?expand=items",
+                vec![ApiHeader::new("X-Toolbar-Summary", base64(&summary))],
+            ),
+        )
+        .expect("receipt for http");
+        assert_eq!(receipt.origin, "https://app.test");
+        assert_eq!(receipt.row.id, "req-http-1");
+        assert_eq!(receipt.row.method, "PUT");
+        assert_eq!(receipt.row.uri, "/api/orders/42");
+        assert_eq!(receipt.row.is_xhr, Some(true));
+        assert!(
+            toolbar_receipt_for_http(
+                "GET",
+                "https://app.test/health",
+                &response("https://app.test/health", Vec::new()),
+            )
+            .is_none()
+        );
     }
 }

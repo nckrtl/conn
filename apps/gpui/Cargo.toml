@@ -23,7 +23,6 @@ conn-laravel-toolbar = { path = "crates/conn-laravel-toolbar" }
 conn-markdown = { path = "crates/conn-markdown" }
 conn-mcp-client = { path = "../../crates/conn-mcp-client" }
 conn-orbit = { path = "../../crates/conn-orbit" }
-conn-panel-api = { path = "crates/conn-panel-api" }
 conn-panel-database = { path = "crates/conn-panel-database" }
 conn-panel-diff = { path = "crates/conn-panel-diff" }
 conn-panel-files = { path = "crates/conn-panel-files" }

@@ -71,6 +71,11 @@ pub(crate) struct WebBridgeConfig {
     /// The page origin allowed to call `/api/requests` (the configured dev origin); `None` means
     /// the bridge's own origin, which serves the bundled files.
     pub(crate) requests_origin: Option<String>,
+    /// Optional channel receiving `(method, url, response)` for every `/api/send` call made by a
+    /// trusted bundled API Client (`requests_store.is_some()`), feeding the docked debug toolbar.
+    #[cfg(feature = "panel-api")]
+    pub(crate) api_response_tx:
+        Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
 }
 
 /// A newly opened API page must read after pages already closing on the same store.
@@ -117,6 +122,9 @@ struct BridgeState {
         expect(dead_code, reason = "Saved-request routes require panel-api")
     )]
     requests: Option<RequestsAccess>,
+    #[cfg(feature = "panel-api")]
+    api_response_tx:
+        Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
 }
 
 /// Authoritative MCP storage scope for the shown thread, distinguishing an explicit
@@ -163,12 +171,8 @@ impl WebBridge {
         let mut capabilities = HashSet::new();
         capabilities.insert(CAPABILITY_API_SEND.to_owned());
         Self::start_with_config(WebBridgeConfig {
-            orbit_panel: false,
-            static_roots: HashMap::new(),
             capabilities,
-            allowed_origins: HashSet::new(),
-            requests_store: None,
-            requests_origin: None,
+            ..WebBridgeConfig::default()
         })
     }
 
@@ -220,6 +224,8 @@ impl WebBridge {
             capabilities: config.capabilities,
             allowed_origins: config.allowed_origins,
             requests,
+            #[cfg(feature = "panel-api")]
+            api_response_tx: config.api_response_tx,
         });
 
         crate::live::RT.spawn(async move {
@@ -1136,6 +1142,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                                     } else {
                                         let api_response =
                                             conn_api_client::send(&api_request).await;
+                                        if state.requests.is_some()
+                                            && let Some(tx) = &state.api_response_tx
+                                        {
+                                            let _ = tx.try_send((
+                                                api_request.method.clone(),
+                                                api_request.url.clone(),
+                                                api_response.clone(),
+                                            ));
+                                        }
                                         let body = serde_json::to_vec(&api_response)
                                             .unwrap_or_else(|_| {
                                                 json_error_body("Failed to serialize response")
@@ -1388,6 +1403,8 @@ mod tests {
             allowed_origins: HashSet::new(),
             capabilities: HashSet::new(),
             requests: None,
+            #[cfg(feature = "panel-api")]
+            api_response_tx: None,
         };
         async fn post(state: &BridgeState, body: serde_json::Value) -> (u16, serde_json::Value) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1407,6 +1424,8 @@ mod tests {
                         capabilities: state.capabilities.clone(),
                         allowed_origins: state.allowed_origins.clone(),
                         requests: None,
+                        #[cfg(feature = "panel-api")]
+                        api_response_tx: None,
                     }),
                 )
                 .await;
@@ -1683,12 +1702,8 @@ mod tests {
             },
         );
         let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            orbit_panel: false,
             static_roots,
-            capabilities: HashSet::new(), // no api.send capability
-            allowed_origins: HashSet::new(),
-            requests_store: None,
-            requests_origin: None,
+            ..WebBridgeConfig::default()
         })
         .expect("start bridge");
 
@@ -1970,15 +1985,13 @@ mod tests {
         ] {
             let bridge = WebBridge::start_with_config(WebBridgeConfig {
                 orbit_panel: is_orbit,
-                static_roots: HashMap::new(),
                 capabilities: if has_grant {
                     HashSet::from([CAPABILITY_ORBIT_GATEWAY.to_owned()])
                 } else {
                     HashSet::new()
                 },
                 allowed_origins: HashSet::from([origin.to_owned()]),
-                requests_store: None,
-                requests_origin: None,
+                ..WebBridgeConfig::default()
             })
             .unwrap();
             crate::live::RT.block_on(async {
@@ -2086,12 +2099,9 @@ mod tests {
         allowed_origins.insert("https://orbit-panel.test".to_owned());
 
         let bridge = WebBridge::start_with_config(WebBridgeConfig {
-            orbit_panel: false,
-            static_roots: HashMap::new(),
             capabilities,
             allowed_origins,
-            requests_store: None,
-            requests_origin: None,
+            ..WebBridgeConfig::default()
         })
         .expect("start scoped orbit.gateway bridge");
 
@@ -2349,6 +2359,105 @@ mod tests {
             reread.by_project_key.len(),
             3,
             "two primary projects and one linked project"
+        );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn api_send_notifies_toolbar_only_when_requests_store_is_trusted() {
+        use std::io::{Read as _, Write as _};
+
+        // Tiny local HTTP echo server so `/api/send` stays 100% offline.
+        let target_listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind local echo server");
+        let target_port = target_listener.local_addr().expect("echo addr").port();
+        let target_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = target_listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let result: Result<(), String> = crate::live::RT.block_on(async {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let store_path = dir.path().join("api-requests.json");
+            let mut caps = HashSet::new();
+            caps.insert(CAPABILITY_API_SEND.to_owned());
+
+            // 1. Trusted bundled api-addon (`requests_store: Some(...)`) emits toolbar receipts.
+            let (trusted_tx, mut trusted_rx) = tokio::sync::mpsc::channel(4);
+            let trusted = WebBridge::start_with_config(WebBridgeConfig {
+                capabilities: caps.clone(),
+                requests_store: Some(store_path),
+                api_response_tx: Some(trusted_tx),
+                ..WebBridgeConfig::default()
+            })
+            .map_err(|e| e.to_string())?;
+
+            // 2. Untrusted foreign/external panel (`requests_store: None`) must NEVER emit receipts.
+            let (untrusted_tx, mut untrusted_rx) = tokio::sync::mpsc::channel(4);
+            let untrusted = WebBridge::start_with_config(WebBridgeConfig {
+                capabilities: caps,
+                requests_store: None,
+                api_response_tx: Some(untrusted_tx),
+                ..WebBridgeConfig::default()
+            })
+            .map_err(|e| e.to_string())?;
+
+            let client = reqwest::Client::new();
+            let payload = serde_json::json!({
+                "method": "GET",
+                "url": format!("http://127.0.0.1:{target_port}/ping"),
+                "headers": [],
+                "body": null
+            });
+
+            let res1 = client
+                .post(format!("http://127.0.0.1:{}/api/send", trusted.port))
+                .bearer_auth(trusted.token())
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if res1.status() != 200 {
+                return Err(format!("trusted /api/send status {}", res1.status()));
+            }
+            let (method, url, resp) = trusted_rx
+                .try_recv()
+                .map_err(|_| "trusted api-addon should emit toolbar response".to_owned())?;
+            assert_eq!(method, "GET");
+            assert_eq!(url, format!("http://127.0.0.1:{target_port}/ping"));
+            assert_eq!(resp.status, 200);
+
+            let res2 = client
+                .post(format!("http://127.0.0.1:{}/api/send", untrusted.port))
+                .bearer_auth(untrusted.token())
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if res2.status() != 200 {
+                return Err(format!("untrusted /api/send status {}", res2.status()));
+            }
+            assert!(
+                untrusted_rx.try_recv().is_err(),
+                "untrusted bridge without requests_store must never feed the docked toolbar"
+            );
+
+            drop(trusted);
+            drop(untrusted);
+            Ok(())
+        });
+        let _ = target_thread.join();
+        assert!(
+            result.is_ok(),
+            "api_send toolbar trust test failed: {result:?}"
         );
     }
 }

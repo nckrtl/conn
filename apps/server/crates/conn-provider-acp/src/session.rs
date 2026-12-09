@@ -167,6 +167,10 @@ pub(crate) struct Config {
     /// (`applyAntigravityAcpModelSelection`'s `defaultModel`).
     pub default_model: Option<String>,
     pub profile: Option<std::path::PathBuf>,
+    /// Antigravity's app-data folder for this session (its slot, `antigravity_slot`): the
+    /// native conversations and brains the work readers read. A resume first copies a
+    /// conversation still in the legacy shared folder of `profile` into it.
+    pub app_data: Option<std::path::PathBuf>,
     pub skill_cli: Option<(String, Vec<(String, String)>)>,
     /// Told about the session's config options and commands as the agent reports them.
     pub observer: Option<Observer>,
@@ -1206,7 +1210,7 @@ impl AcpSession {
         }
         inner.check_abandoned(run_id)?;
         inner.await_profile_mcp_servers(run_id).await?;
-        let step_boundary = if let Some(path) = inner.config.profile.clone() {
+        let step_boundary = if let Some(path) = inner.config.app_data.clone() {
             let session = inner
                 .state
                 .lock()
@@ -1996,6 +2000,23 @@ impl Inner {
                 "The ACP agent did not advertise conversation loading or resumption",
             ));
         };
+        // A conversation from before per-thread app-data folders is still in the profile's
+        // shared folder: copy it into this session's folder first (`antigravity_slot`).
+        if let (Some(slot), Some(profile)) = (&self.config.app_data, &self.config.profile)
+            && slot != &profile.join(crate::antigravity_slot::LEGACY)
+        {
+            let legacy = profile.join(crate::antigravity_slot::LEGACY);
+            let (slot, id) = (slot.clone(), session_id.to_owned());
+            let migrated = tokio::task::spawn_blocking(move || {
+                crate::antigravity_slot::migrate(&legacy, &slot, &id)
+            })
+            .await;
+            if let Ok(Err(error)) = migrated {
+                eprintln!(
+                    "Could not copy the Antigravity conversation into its thread folder: {error}"
+                );
+            }
+        }
         let params = self.session_setup_params(initialize, Some(session_id));
         let (tx, mut rx) = tokio::sync::watch::channel(None);
         // A prompt may proceed after Grok stops emitting replay. An import needs the
@@ -3076,7 +3097,7 @@ impl Inner {
             elapsed.await;
             let Some(inner) = weak.upgrade() else { return };
             let mut state = inner.state.lock().await;
-            if let Some(profile) = inner.config.profile.clone()
+            if let Some(profile) = inner.config.app_data.clone()
                 && state.mapper.recheck_reply(&timer)
                 && let Some(session) = state.session_id.clone()
             {
@@ -3175,7 +3196,7 @@ impl Inner {
         let turn = state.mapper.current_provider_turn_id().map(str::to_owned);
         let session = state.session_id.clone().unwrap_or_default();
         drop(state);
-        let active = if let Some(profile) = self.config.profile.clone() {
+        let active = if let Some(profile) = self.config.app_data.clone() {
             tokio::task::spawn_blocking(move || {
                 crate::antigravity_work::active_children(&profile, &session, &ids)
             })
@@ -3210,7 +3231,7 @@ impl Inner {
         let mut outcome = outcome;
         let mut native_reply_pending = false;
         let mut executed_model = None;
-        if let Some(profile) = self.config.profile.clone()
+        if let Some(profile) = self.config.app_data.clone()
             && matches!(&outcome,PromptOutcome::Stopped(r) if r=="end_turn" || r=="refusal")
         {
             let state = self.state.lock().await;
@@ -4526,6 +4547,11 @@ impl Session for AcpSession {
         input: conn_provider::ForkThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
+            if !self.inner.config.flavor.native_fork {
+                return Err(ProviderError::Unsupported {
+                    operation: "fork_thread",
+                });
+            }
             let source = to_json(&input.source_provider_thread);
             let native = source["nativeThreadRef"]["nativeId"]
                 .as_str()
@@ -5267,6 +5293,7 @@ mod spawn_tests {
             self_command: "/conn-server".into(),
             default_model: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             observer: None,
             tool_results: None,
@@ -5933,6 +5960,7 @@ mod spawn_tests {
         config.flavor = &crate::antigravity::ANTIGRAVITY;
         config.instance_id = "antigravity".into();
         config.profile = Some(profile.clone());
+        config.app_data = Some(profile.join("antigravity-acp"));
         let (tx, _events) = mpsc::channel(64);
         let (session, _) =
             AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
@@ -6308,6 +6336,7 @@ mod drain_tests {
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,

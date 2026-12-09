@@ -196,6 +196,14 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
             .map(std::path::PathBuf::from),
         auth_method: None,
         profile: golden["profile"].as_str().map(std::path::PathBuf::from),
+        app_data: golden["appData"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                golden["profile"]
+                    .as_str()
+                    .map(|p| std::path::Path::new(p).join("antigravity-acp"))
+            }),
         skill_cli: None,
         default_model: None,
         observer: None,
@@ -1444,6 +1452,87 @@ async fn antigravity_resume_of_an_unknown_session_fails_as_a_recoverable_resume(
     }
 }
 
+/// Each Antigravity thread has its own app-data folder, so the fork's process could not load
+/// the source's conversation: `fork_thread` is unsupported, and the engine sends portable
+/// history instead. No `session/fork` reaches the agent.
+#[tokio::test]
+async fn antigravity_fork_is_unsupported() {
+    let mut fixture = antigravity_turn_with_thinking_level();
+    let calls = fixture["calls"].as_array_mut().unwrap();
+    let at = calls
+        .iter()
+        .position(|c| c["method"] == "startTurn")
+        .unwrap();
+    let source = calls[at]["input"]["providerThread"].clone();
+    calls.insert(
+        at,
+        json!({"method": "forkThread",
+            "input": {"sourceProviderThread": source, "targetThreadId": "child"}}),
+    );
+    let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+    assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+    assert!(run.errors[0].starts_with("fork: "), "{:?}", run.errors);
+    assert!(run.errors[0].contains("fork_thread"), "{:?}", run.errors);
+    let script = crate::lock(&run.script);
+    assert!(script.complete(), "{:?}", script.failure);
+    assert!(!script.written.iter().any(|f| f["method"] == "session/fork"));
+}
+
+/// A conversation from before per-thread app-data folders is still in the profile's shared
+/// `antigravity-acp/`: the resume copies it, with its brain, into the thread's folder before
+/// `session/resume` goes, and leaves the shared copy as it was.
+#[tokio::test]
+async fn antigravity_resume_copies_a_legacy_conversation_into_the_thread_folder() {
+    let profile =
+        std::env::temp_dir().join(format!("conn-agy-migrate-{}", conn_support::uuid_v4()));
+    let id = "00000000-0000-4000-8000-0000000000aa";
+    let legacy = profile.join("antigravity-acp");
+    std::fs::create_dir_all(legacy.join("conversations")).unwrap();
+    std::fs::write(legacy.join(format!("conversations/{id}.db")), "db").unwrap();
+    std::fs::create_dir_all(legacy.join(format!("brain/{id}"))).unwrap();
+    std::fs::write(legacy.join(format!("brain/{id}/notes.md")), "n").unwrap();
+    let slot = profile.join("threads/0123456789abcdef01234567");
+    std::fs::create_dir_all(&slot).unwrap();
+
+    let mut fixture = antigravity_turn_with_thinking_level();
+    fixture["profile"] = json!(profile.to_str().unwrap());
+    fixture["appData"] = json!(slot.to_str().unwrap());
+    let calls = fixture["calls"].as_array_mut().unwrap();
+    let at = calls
+        .iter()
+        .position(|c| c["method"] == "startTurn")
+        .unwrap();
+    let mut thread = calls[at]["input"]["providerThread"].clone();
+    thread["nativeThreadRef"]["nativeId"] = json!(id);
+    calls.truncate(at);
+    calls.push(json!({"method": "resumeThread", "input": {"providerThread": thread}}));
+    let script = fixture["transcripts"][0].as_array_mut().unwrap();
+    let init = script
+        .iter_mut()
+        .find(|r| r["frame"]["method"] == "initialize" && r["frame"]["kind"] == "response")
+        .unwrap();
+    init["frame"]["result"]["agentCapabilities"]["sessionCapabilities"]["resume"] = json!({});
+    let at = script
+        .iter()
+        .position(|r| r["frame"]["params"]["configId"] == "thought_level")
+        .unwrap();
+    script.truncate(at);
+    script.push(wire_request("session/resume", json!("<any>")));
+    script.push(json!({"type": "emit_inbound", "frame": {"kind": "response",
+        "method": "session/resume",
+        "error": {"code": -32002, "message": "stop here"}}}));
+    let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
+    assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+    assert_eq!(
+        std::fs::read_to_string(slot.join(format!("conversations/{id}.db"))).unwrap(),
+        "db"
+    );
+    assert!(slot.join(format!("brain/{id}/notes.md")).is_file());
+    assert!(legacy.join(format!("conversations/{id}.db")).is_file());
+    assert!(legacy.join(format!("brain/{id}/notes.md")).is_file());
+    std::fs::remove_dir_all(&profile).unwrap();
+}
+
 /// agy 1.5.26 loads client MCP servers lazily unless `session/new` names them in
 /// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there. Its entry is
 /// the stdio bridge without a bearer even though agy offers HTTP (Conn's divergence from T3:
@@ -2614,6 +2703,7 @@ impl MockAgyHarness {
             self_command: "/conn-server".into(),
             attachments_dir: None,
             auth_method: None,
+            app_data: profile.as_ref().map(|p| p.join("antigravity-acp")),
             profile,
             skill_cli: None,
             default_model: None,
@@ -6546,6 +6636,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         attachments_dir: None,
         auth_method: None,
         profile: None,
+        app_data: None,
         skill_cli: None,
         default_model: None,
         observer: None,
@@ -6870,6 +6961,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         attachments_dir: None,
         auth_method: None,
         profile: None,
+        app_data: None,
         skill_cli: None,
         default_model: None,
         observer: None,
@@ -7736,6 +7828,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         attachments_dir: None,
         auth_method: None,
         profile: None,
+        app_data: None,
         skill_cli: None,
         default_model: None,
         observer: None,
@@ -8265,6 +8358,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,
@@ -9161,6 +9255,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,
@@ -9600,6 +9695,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         attachments_dir: None,
         auth_method: None,
         profile: None,
+        app_data: None,
         skill_cli: None,
         default_model: None,
         observer: None,
@@ -9895,6 +9991,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,
@@ -10333,6 +10430,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,
@@ -10698,6 +10796,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,
@@ -11043,6 +11142,7 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         attachments_dir: None,
         auth_method: None,
         profile: None,
+        app_data: None,
         skill_cli: None,
         default_model: None,
         observer: None,

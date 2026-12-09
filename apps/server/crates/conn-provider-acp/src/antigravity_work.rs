@@ -1,4 +1,5 @@
-//! Read native Antigravity trajectories and child transcripts under the instance profile.
+//! Read native Antigravity trajectories and child transcripts in an agy app-data folder (a
+//! thread's slot, `antigravity_slot`). The `profile` parameters name that folder.
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
@@ -47,10 +48,7 @@ fn database(profile: &Path, session: &str) -> Option<Connection> {
     if !native_id(session) {
         return None;
     }
-    let path = managed_file(
-        profile,
-        &["antigravity-acp", "conversations", &format!("{session}.db")],
-    )?;
+    let path = managed_file(profile, &["conversations", &format!("{session}.db")])?;
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -250,13 +248,7 @@ fn managed_dir(root: &Path, parts: &[&str]) -> Option<PathBuf> {
 }
 
 fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
-    let parent = [
-        "antigravity-acp",
-        "brain",
-        session,
-        ".system_generated",
-        "subagents",
-    ];
+    let parent = ["brain", session, ".system_generated", "subagents"];
     let dir = managed_dir(profile, &parent)?;
     let mut found = Vec::new();
     let mut is_swarm = true;
@@ -273,13 +265,7 @@ fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
         if children > 64 {
             return None;
         }
-        let inbox = [
-            "antigravity-acp",
-            "brain",
-            child,
-            ".system_generated",
-            "messages",
-        ];
+        let inbox = ["brain", child, ".system_generated", "messages"];
         let Some(dir) = managed_dir(profile, &inbox) else {
             continue;
         };
@@ -448,7 +434,6 @@ fn transcript(profile: &Path, child: &Child, cap: usize) -> Option<(Vec<Value>, 
     let path = managed_file(
         profile,
         &[
-            "antigravity-acp",
             "brain",
             &child.id,
             ".system_generated",
@@ -539,13 +524,7 @@ pub(crate) fn children(
 }
 
 fn inbox(root: &Path, session: &str, budget: &mut u64) -> Option<Vec<Value>> {
-    let parts = [
-        "antigravity-acp",
-        "brain",
-        session,
-        ".system_generated",
-        "messages",
-    ];
+    let parts = ["brain", session, ".system_generated", "messages"];
     let Some(dir) = managed_dir(root, &parts) else {
         return Some(Vec::new());
     };
@@ -586,24 +565,11 @@ pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec
                 id.map(str::to_owned)
             })
             .collect();
-        let parts = [
-            "antigravity-acp",
-            "brain",
-            root,
-            ".system_generated",
-            "subagents",
-        ];
+        let parts = ["brain", root, ".system_generated", "subagents"];
         let dir = managed_dir(profile, &parts)?;
         let swarm = managed_file(
             profile,
-            &[
-                "antigravity-acp",
-                "brain",
-                root,
-                ".system_generated",
-                "swarm",
-                "members.json",
-            ],
+            &["brain", root, ".system_generated", "swarm", "members.json"],
         )
         .and_then(|p| read_json(&p))
         .unwrap_or(Value::Null);
@@ -668,13 +634,7 @@ pub(crate) fn pending_reply(profile: &Path, session: &str) -> bool {
     if !native_id(session) {
         return false;
     }
-    let parts = [
-        "antigravity-acp",
-        "brain",
-        session,
-        ".system_generated",
-        "messages",
-    ];
+    let parts = ["brain", session, ".system_generated", "messages"];
     let unread = || -> Option<bool> {
         let dir = managed_dir(profile, &parts)?;
         let receipts = match dir.join("read.json").symlink_metadata() {
@@ -725,7 +685,6 @@ pub(crate) fn pending_reply(profile: &Path, session: &str) -> bool {
         let path = managed_file(
             profile,
             &[
-                "antigravity-acp",
                 "brain",
                 session,
                 ".system_generated",
@@ -772,7 +731,6 @@ pub(crate) fn executed_model(profile: &Path, session: &str) -> Option<String> {
     let path = managed_file(
         profile,
         &[
-            "antigravity-acp",
             "brain",
             session,
             ".system_generated",
@@ -828,17 +786,17 @@ mod tests {
         let dir = test_folder();
         write(
             &dir,
-            "antigravity-acp/brain/root/.system_generated/subagents/child.json",
+            "brain/root/.system_generated/subagents/child.json",
             r#"{"conversationId":"child","subagentDescriptor":{"role":"researcher"}}"#,
         );
         write(
             &dir,
-            "antigravity-acp/brain/child/.system_generated/messages/1.json",
+            "brain/child/.system_generated/messages/1.json",
             r#"{"sender":"root","content":"Inspect the build","sourceMetadata":{"tool":{"conversationId":"root","toolCall":{"name":"invoke_subagent","id":"call"}}}}"#,
         );
         write(
             &dir,
-            "antigravity-acp/brain/child/.system_generated/logs/transcript.jsonl",
+            "brain/child/.system_generated/logs/transcript.jsonl",
             r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"Finished"}"#,
         );
         let result = children(&dir, "root", "call", &Value::Null, &[]);
@@ -852,8 +810,8 @@ mod tests {
     #[test]
     fn a_native_reply_stays_open_only_for_unread_high_priority_or_a_trailing_system_step() {
         let profile = test_folder();
-        let messages = "antigravity-acp/brain/root/.system_generated/messages";
-        let log = "antigravity-acp/brain/root/.system_generated/logs/transcript.jsonl";
+        let messages = "brain/root/.system_generated/messages";
+        let log = "brain/root/.system_generated/logs/transcript.jsonl";
         write(
             &profile,
             &format!("{messages}/1.json"),
@@ -880,7 +838,7 @@ mod tests {
     #[test]
     fn the_executed_model_is_the_latest_planner_model_since_the_prompt() {
         let profile = test_folder();
-        let log = "antigravity-acp/brain/root/.system_generated/logs/transcript.jsonl";
+        let log = "brain/root/.system_generated/logs/transcript.jsonl";
         write(
             &profile,
             log,
@@ -908,7 +866,7 @@ mod tests {
     #[test]
     fn last_turn_error_cannot_leak_into_the_next_turn() {
         let dir = test_folder();
-        let parent = dir.join("antigravity-acp/conversations");
+        let parent = dir.join("conversations");
         std::fs::create_dir_all(&parent).unwrap();
         let db = Connection::open(parent.join("root.db")).unwrap();
         db.execute_batch("create table steps(idx integer,step_type integer,step_payload blob); insert into steps values(1,17,cast('Error 503, Message: unavailable' as blob))").unwrap();
@@ -928,35 +886,35 @@ mod tests {
         let busy_child = "child-busy";
         write(
             &dir,
-            &format!("antigravity-acp/brain/{root}/.system_generated/subagents/{idle_child}.json"),
+            &format!("brain/{root}/.system_generated/subagents/{idle_child}.json"),
             &format!(
                 r#"{{"conversationId":"{idle_child}","subagentDescriptor":{{"typeName":"self","role":"self"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
             ),
         );
         write(
             &dir,
-            &format!("antigravity-acp/brain/{idle_child}/.system_generated/messages/launch.json"),
+            &format!("brain/{idle_child}/.system_generated/messages/launch.json"),
             &format!(
                 r#"{{"sender":"{root}","content":"Reply directly with PONG.","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_idle","name":"invoke_subagent"}}}}}}}}"#
             ),
         );
         write(
             &dir,
-            &format!("antigravity-acp/brain/{root}/.system_generated/messages/idle.json"),
+            &format!("brain/{root}/.system_generated/messages/idle.json"),
             &format!(
                 r#"{{"id":"idle","recipient":"{root}","sender":"system","priority":"MESSAGE_PRIORITY_HIGH","content":"Subagent {idle_child} has gone idle.","sourceMetadata":{{"conversationId":"{idle_child}","stepIndex":1,"rootConversationId":"{root}","contentKind":"CONTENT_KIND_CONVERSATION"}}}}"#
             ),
         );
         write(
             &dir,
-            &format!("antigravity-acp/brain/{root}/.system_generated/subagents/{busy_child}.json"),
+            &format!("brain/{root}/.system_generated/subagents/{busy_child}.json"),
             &format!(
                 r#"{{"conversationId":"{busy_child}","subagentDescriptor":{{"typeName":"self","role":"self"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
             ),
         );
         write(
             &dir,
-            &format!("antigravity-acp/brain/{busy_child}/.system_generated/messages/launch.json"),
+            &format!("brain/{busy_child}/.system_generated/messages/launch.json"),
             &format!(
                 r#"{{"sender":"{root}","content":"Still working.","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_busy","name":"invoke_subagent"}}}}}}}}"#
             ),

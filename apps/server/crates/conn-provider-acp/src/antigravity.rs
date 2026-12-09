@@ -687,13 +687,21 @@ fn quote(value: &str) -> String {
 }
 
 /// `buildAntigravityAcpSpawnInput` for the `agy` CLI: `agy acp --gemini-dir <profile>
-/// --app-data-dir antigravity-acp [--log-file <log>]`, the inherited environment without the keys the driver owns
+/// --app-data-dir <app_data> [--log-file <log>]`, the inherited environment without the keys the driver owns
 /// (`removedEnvironmentKeys`), then its own. `TMPDIR` is the process's own temp folder.
 /// One accepted difference: `BROWSER` runs this server (`<self> antigravity-browser -- %s`),
 /// where T3 runs its Node with an inline script; both only report the sign-in URL.
+/// Another: T3 passes `antigravity-acp` to every process; Conn passes the process's slot
+/// (`threads/<key>` or `disposable/<uuid>`, `antigravity_slot`), so a boot resumes only its
+/// own thread's conversations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch input T3 builds from these parts"
+)]
 pub(crate) fn launch(
     executable: &Path,
     dirs: &Directories,
+    app_data: &str,
     settings: &AntigravitySettings,
     base_env: &[(String, String)],
     self_command: &str,
@@ -742,7 +750,7 @@ pub(crate) fn launch(
         gemini_home,
         "--app-data-dir".into(),
         // The CLI joins this beneath gemini-dir.
-        "antigravity-acp".into(),
+        app_data.into(),
     ];
     if let Some(log_file) = log_file {
         args.extend(["--log-file".into(), log_file.display().to_string()]);
@@ -1485,6 +1493,7 @@ pub static ANTIGRAVITY: Flavor = Flavor {
     // owning `agy` process's `CONN_ACP_MCP_AUTHORIZATION` instead (README, "/mcp").
     mcp_over_http: false,
     mcp_credential_from_process_env: true,
+    native_fork: false,
     supports_image_prompts: true,
     rpc_failure,
     stdout_signal: Some(stdout_signal),
@@ -3194,6 +3203,7 @@ mod tests {
             launch(
                 Path::new("/bin/agy"),
                 &dirs,
+                "threads/0123456789abcdef01234567",
                 &settings,
                 &[],
                 "/conn",
@@ -3207,7 +3217,7 @@ mod tests {
             "--gemini-dir",
             "/state/profile",
             "--app-data-dir",
-            "antigravity-acp",
+            "threads/0123456789abcdef01234567",
         ];
         assert_eq!(run(None), base);
         let log = profile_mcp_log_file(&dirs.profile);

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::antigravity::{self, AntigravitySettings, Directories, Observed};
+use crate::antigravity_slot::{self, SlotPath};
 use crate::session::{self, AcpSession, OpenControl, OpenError, SessionNew, SpawnError};
 use crate::{ANTIGRAVITY, MAX_LINE_BYTES, lock, stop_process};
 
@@ -90,16 +91,22 @@ impl AntigravityProvider {
         }
     }
 
-    /// The agent process for a session in `cwd`: `agy acp` from the resolved executable.
+    /// The agent process for a session in `cwd`: `agy acp` from the resolved executable, in
+    /// the thread's own app-data slot (a disposable one without a thread), which it also
+    /// returns.
     async fn session_spawner(
         &self,
         cwd: &str,
         thread: Option<&str>,
         servers: &[conn_provider::McpServer],
-    ) -> ProviderResult<session::Spawner> {
+    ) -> ProviderResult<(session::Spawner, SlotPath)> {
+        let slot = match thread {
+            Some(thread) => antigravity_slot::thread_slot(&self.dirs.profile, thread),
+            None => antigravity_slot::disposable_slot(&self.dirs.profile),
+        };
         #[cfg(test)]
         if let Some(spawner) = &self.test_spawner {
-            return Ok(spawner.clone());
+            return Ok((spawner.clone(), slot));
         }
         let executable = self
             .resolve()
@@ -112,14 +119,18 @@ impl AntigravityProvider {
         if let Some(thread) = thread {
             session::apply_thread_environment(&mut env, thread, servers, &self.self_command());
         }
-        Ok(spawner(
-            executable,
-            self.dirs.clone(),
-            self.settings.clone(),
-            env,
-            self.self_command(),
-            cwd.to_owned(),
-            thread.map(str::to_owned),
+        Ok((
+            spawner(
+                executable,
+                self.dirs.clone(),
+                slot.clone(),
+                self.settings.clone(),
+                env,
+                self.self_command(),
+                cwd.to_owned(),
+                thread.map(str::to_owned),
+            ),
+            slot,
         ))
     }
 
@@ -274,7 +285,7 @@ impl AntigravityProvider {
             }));
         }
         let workspace = thread.is_some();
-        let spawner = self
+        let (spawner, slot) = self
             .session_spawner(&cwd, thread.as_deref(), &mcp_servers)
             .await?;
         let (dirs, settings) = (self.dirs.clone(), self.settings.clone());
@@ -311,6 +322,7 @@ impl AntigravityProvider {
             // A thread applies the configured default; a model refresh starts, as T3's does,
             // from the model the agent has selected.
             profile: Some(self.dirs.profile.clone()),
+            app_data: Some(slot.dir),
             skill_cli: None,
             default_model: workspace
                 .then(|| antigravity::catalog(&self.config.model_manifest))
@@ -401,7 +413,9 @@ impl AntigravityProvider {
             Err(error) => Err(error),
         };
         // T3's finalizer (`AntigravityDriver.ts` `makeDisposableRuntime`): the agent has
-        // stopped, so its files for this workspace can go, found by the id it returned. Beyond
+        // stopped, so its files for this workspace can go, found by the id it returned. The
+        // process's disposable slot went with it (`antigravity_slot`); this sweeps the legacy
+        // shared folder too. Beyond
         // T3: when the open ended with `session/new` unanswered, the agent may have stored the
         // session already; its `.meta` names this scratch folder.
         let session_new = std::mem::take(&mut *lock(&session_new));
@@ -517,6 +531,8 @@ const PROFILE_OPERATION: &str = "prepare-profile";
 /// `AntigravityDriver.ts` texts for the server's own setup steps, copied by hand.
 const SETUP_WORKSPACE_FAILED: &str = "Could not create an Antigravity setup workspace.";
 const RUNTIME_TEMP_FAILED: &str = "Could not create an Antigravity runtime temp directory.";
+/// The thread's app-data folder could not be made ready (or another process still holds it).
+const SLOT_FAILED: &str = "Could not prepare the Antigravity thread folder.";
 /// T3's `refreshModels` limit for the throwaway session.
 const MODEL_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 /// `AntigravityAuth.ts` texts for a failed credential check, copied by hand.
@@ -584,9 +600,14 @@ fn refresh_failure_detail(error: &ProviderError) -> String {
 /// Starts `agy acp` with a fresh temp folder of its own (`run-<random>` under the runtime
 /// temp folder); the folder goes when the process has ended. Blocking: the session runs it on
 /// a blocking thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one process start needs each part"
+)]
 fn spawner(
     executable: PathBuf,
     dirs: Directories,
+    slot: SlotPath,
     settings: AntigravitySettings,
     base_env: Vec<(String, String)>,
     self_command: String,
@@ -594,6 +615,12 @@ fn spawner(
     thread: Option<String>,
 ) -> session::Spawner {
     Arc::new(move || {
+        // Held until the process has ended: one process per slot.
+        let held =
+            antigravity_slot::Held::acquire(&dirs.profile, slot.clone()).map_err(|error| {
+                eprintln!("Could not prepare the Antigravity thread folder: {error}");
+                SpawnError::Setup(SLOT_FAILED)
+            })?;
         let run_temp = make_run_temp(&dirs.runtime_temp)
             .map_err(|_| SpawnError::Setup(RUNTIME_TEMP_FAILED))?;
         // T3's `prepareSpawn`: a log of this process's own, only when the profile lists enabled
@@ -607,6 +634,7 @@ fn spawner(
         let launch = antigravity::launch(
             &executable,
             &dirs,
+            &slot.relative,
             &settings,
             &base_env,
             &self_command,
@@ -650,9 +678,13 @@ fn spawner(
                 Box::pin(async move {
                     stop_process(process, kind).await;
                     // Best effort: the next instance start sweeps nothing, so a folder that
-                    // stays (a child still holding it) is left for the OS temp policy.
-                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&run_temp))
-                        .await;
+                    // stays (a child still holding it) is left for the OS temp policy. The
+                    // slot's account files are reconciled and its lock released only now.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_dir_all(&run_temp);
+                        held.release();
+                    })
+                    .await;
                 })
             }),
         })
@@ -745,8 +777,9 @@ impl Provider for AntigravityProvider {
         let profile = self.dirs.profile.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
+                let app_data = antigravity_slot::app_data_for_session(&profile, &root_session_id);
                 crate::antigravity_work::children(
-                    &profile,
+                    &app_data,
                     &root_session_id,
                     &native_task_id,
                     &launch,
@@ -792,7 +825,7 @@ impl Provider for AntigravityProvider {
                 .ok_or(ProviderError::SessionStopped)?
                 .to_string_lossy()
                 .into_owned();
-            let spawner = self.session_spawner(&cwd, None, &[]).await?;
+            let (spawner, _) = self.session_spawner(&cwd, None, &[]).await?;
             // From the first poll of generate onward, the worker owns cleanup through child exit.
             scratch.0.take();
             crate::text_generation::Helper {
@@ -2094,6 +2127,13 @@ done
         let script = format!(
             r#"#!/bin/sh
 echo $$ > '{pid}'
+app=antigravity-acp
+prev=
+for arg in "$@"; do
+  [ "$prev" = --app-data-dir ] && app="$arg"
+  prev="$arg"
+done
+printf '%s' "$app" > '{app_data}'
 while IFS= read -r line; do
   id=${{line##*,\"id\":}}
   id=${{id%%[,\}}]*}}
@@ -2102,7 +2142,7 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       cwd=${{line#*\"cwd\":\"}}
       cwd=${{cwd%%\"*}}
-      acp="$GEMINI_HOME/antigravity-acp"
+      acp="$GEMINI_HOME/$app"
       mkdir -p "$acp/conversations" "$acp/brain/{session_id}"
       printf 'db' > "$acp/conversations/{session_id}.db"
       printf 'wal' > "$acp/conversations/{session_id}.db-wal"
@@ -2115,6 +2155,7 @@ while IFS= read -r line; do
 done
 "#,
             pid = root.join("pid").display(),
+            app_data = root.join("app-data").display(),
         );
         conn_support::test_util::executable(&path, &script).unwrap();
         path
@@ -2159,6 +2200,68 @@ done
         }
         assert!(!pid_alive(pid(&root)), "the agent still runs");
         assert_eq!(leftovers(&provider), Vec::<PathBuf>::new());
+        // The check ran in a disposable app-data folder of its own, gone with the process;
+        // the shared folder never saw its session.
+        let app_data = std::fs::read_to_string(root.join("app-data")).unwrap();
+        assert!(app_data.starts_with("disposable/"), "{app_data}");
+        assert!(!provider.dirs.profile.join(&app_data).exists());
+        assert_eq!(
+            std::fs::read_dir(provider.dirs.profile.join("disposable"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A thread's `agy` runs in that thread's own app-data slot (`threads/<key>`), linked to
+    /// the shared account files, and holds the slot's lock until it is stopped; the thread's
+    /// process environment carries both credential names.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_thread_process_runs_in_its_own_locked_slot() {
+        let root = fresh("thread-slot");
+        let provider = provider(&root, &session_stub(&root, "unused"));
+        let shared = provider.dirs.profile.join(antigravity_slot::LEGACY);
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("acp_token.json"), "token").unwrap();
+        let (spawner, slot) = provider
+            .session_spawner(root.to_str().unwrap(), Some("thread-1"), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            slot,
+            antigravity_slot::thread_slot(&provider.dirs.profile, "thread-1")
+        );
+        let spawned = tokio::task::spawn_blocking(move || spawner())
+            .await
+            .unwrap()
+            .unwrap();
+        while !root.join("app-data").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("app-data")).unwrap(),
+            slot.relative
+        );
+        assert!(
+            slot.dir
+                .join("acp_token.json")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        let lock_file = std::fs::File::options()
+            .write(true)
+            .open(slot.dir.join(".conn.lock"))
+            .unwrap();
+        assert!(matches!(
+            lock_file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        (spawned.stop)(session::StopKind::Kill).await;
+        lock_file.try_lock().unwrap();
+        assert!(slot.dir.exists(), "a thread slot stays");
+        assert!(!pid_alive(pid(&root)), "the agent still runs");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2170,13 +2273,20 @@ done
         const SESSION: &str = "4b6f0f2e-9c1d-4a7b-8e3f-2d5c6b7a8f90";
         let root = fresh("cancel-session");
         let provider = provider(&root, &session_stub_replying(&root, SESSION, false));
-        let acp = provider.dirs.profile.join("antigravity-acp");
-        let meta = acp.join(format!("conversations/{SESSION}.meta"));
-        let stored = meta.clone();
+        // The agent stores the session in its disposable app-data folder.
+        let (profile, recorded) = (provider.dirs.profile.clone(), root.join("app-data"));
         let error = provider
             .credential_check(CredentialCheck {
                 abort: Box::pin(async move {
-                    while !stored.exists() {
+                    loop {
+                        let stored = std::fs::read_to_string(&recorded).ok().map(|app| {
+                            profile
+                                .join(app)
+                                .join(format!("conversations/{SESSION}.meta"))
+                        });
+                        if stored.is_some_and(|meta| meta.exists()) {
+                            break;
+                        }
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
                 }),
@@ -2191,13 +2301,10 @@ done
                 detail: CREDENTIALS_FAILED.into(),
             }
         );
-        for left in [
-            meta,
-            acp.join(format!("conversations/{SESSION}.db")),
-            acp.join(format!("brain/{SESSION}")),
-        ] {
-            assert!(!left.exists(), "{} is left", left.display());
-        }
+        let app_data = std::fs::read_to_string(root.join("app-data")).unwrap();
+        assert!(app_data.starts_with("disposable/"), "{app_data}");
+        let acp = provider.dirs.profile.join(app_data);
+        assert!(!acp.exists(), "{} is left", acp.display());
         assert!(!pid_alive(pid(&root)), "the agent still runs");
         assert_eq!(leftovers(&provider), Vec::<PathBuf>::new());
         let _ = std::fs::remove_dir_all(&root);

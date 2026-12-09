@@ -1646,11 +1646,9 @@ dependencies = [
  "conn-ui",
  "futures",
  "gpui-kit",
- "gpui-pre-apple",
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
 ]
 
 [[package]]

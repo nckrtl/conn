@@ -40,10 +40,11 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 | `crates/conn-ffi` | UniFFI Swift/iOS bridge wrapping `conn-client` + `conn-state` + `conn-orbit` (Tokio runtime, event pump, snapshot coalescing, generated FFI bindings) | `gpui` / `gpui-kit` / `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-assets` | Embedded fonts (`JetBrains Mono`), superheroicons, brand marks, and Pierre file icons | `conn-ui` / `conn-state` / `conn-desktop` / app views |
 | `apps/gpui/crates/conn-markdown` | GPUI markdown renderer, inline code chips, card faces, link glint/hover, selection, artifact templates | `conn-app` / `conn-web` |
+| `apps/gpui/crates/conn-settings-ui` | GPUI Settings modal (Appearance, Editor, Terminal, Projects, Providers, Passwords, Connections, Scheduled Tasks) and Orbit settings display DTOs | `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-desktop` | Desktop-only native right-panel backends (API, Database/`sqlx`, MCP stdio/HTTP, Operator, Vault, desktop Orbit panel state & local Application Support storage re-exporting `conn-orbit`) | `gpui` / `gpui-kit` / `conn-app` |
-| `apps/gpui/crates/conn-app` | GPUI desktop binary: macOS window frame, workspace rail, thread sidebar, 44px header, chat timeline, composer, right panel (Files, Diff, Terminal, Browser, etc.), Settings modal, command palette, automation hook | direct raw WS protocol logic |
+| `apps/gpui/crates/conn-app` | GPUI desktop binary: macOS window frame, workspace rail, thread sidebar, 44px header, chat timeline, composer, right panel (Files, Diff, Terminal, Browser, etc.), command palette, automation hook | direct raw WS protocol logic |
 
-- `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, and `conn-markdown` stay `#![forbid(unsafe_code)]`.
+- `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, `conn-markdown`, and `conn-settings-ui` stay `#![forbid(unsafe_code)]`.
 - `unsafe` is permitted only in `conn-app` (macOS AppKit/Metal window shims), `conn-web` (CEF FFI), and generated UniFFI scaffolding inside `conn-ffi` (hand-written code in `conn-ffi` must remain free of `unsafe`); every hand-written `unsafe` block must carry a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
 - Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` 100% GPUI-free so `cargo test --workspace` at the repo root runs them in seconds with no window server and so the same Rust core can be exposed to the pure SwiftUI iOS client via UniFFI.
 

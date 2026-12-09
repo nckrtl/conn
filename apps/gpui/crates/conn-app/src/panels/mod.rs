@@ -358,6 +358,9 @@ pub struct RightPanel {
     pr_addon_last_mode: Option<PrAddonMode>,
     /// Pending WebMCP command (`open_pull_request`, `open_inbox`, or `open_detail`) for `pull-request-addon`.
     pending_pr_command: Option<(&'static str, serde_json::Value)>,
+    /// Completion signal for an in-flight `pull-request-addon` transition dispatched to the host,
+    /// so an immediately following agent tool call awaits it before invoking on CDP.
+    in_flight_pr_transition: Option<tokio::sync::watch::Receiver<bool>>,
     device: Option<Entity<DevicePanel>>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
@@ -540,6 +543,7 @@ impl RightPanel {
             pull_requests_opened: false,
             pr_addon_last_mode: None,
             pending_pr_command: None,
+            in_flight_pr_transition: None,
             device: None,
             server_config: None,
             chrome: true,
@@ -1283,13 +1287,81 @@ impl RightPanel {
         self.addon_hosts.contains_key(id)
     }
 
-    pub(crate) fn has_pending_open_pull_request(&self) -> bool {
-        matches!(self.pending_pr_command, Some(("open_pull_request", _)))
+    /// Plans the right-panel tab, any in-flight PR transition to await, and any prerequisite
+    /// WebMCP transition command for an agent tool call targeting `pull-request-addon` on the
+    /// shown thread.
+    ///
+    /// Updates `pr_addon_last_mode` and consumes any queued `pending_pr_command` up front so the
+    /// subsequent tab selection does not fire a competing mode transition, and returns:
+    /// - the `RightPanelTab` to show,
+    /// - any already-dispatched PR transition receiver still in flight, and
+    /// - any prerequisite `(tool, args)` that the caller must await to completion before invoking
+    ///   `tool_name`.
+    pub(crate) fn plan_pr_agent_tool(
+        &mut self,
+        tool_name: &str,
+        active_surface_is_inbox: bool,
+    ) -> (
+        RightPanelTab,
+        Option<tokio::sync::watch::Receiver<bool>>,
+        Option<(&'static str, serde_json::Value)>,
+    ) {
+        let in_flight = self
+            .in_flight_pr_transition
+            .clone()
+            .filter(|rx| !*rx.borrow());
+        match tool_name {
+            "open_inbox" => {
+                self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
+                self.pending_pr_command = None;
+                (RightPanelTab::PullRequests, in_flight, None)
+            }
+            "get_pr_state" | "refresh_pr" => {
+                if active_surface_is_inbox {
+                    let prereq = match self.pending_pr_command.take() {
+                        Some(("open_inbox", args)) => Some(("open_inbox", args)),
+                        _ if self.pr_addon_last_mode != Some(PrAddonMode::Inbox) => {
+                            Some(("open_inbox", serde_json::json!({})))
+                        }
+                        _ => None,
+                    };
+                    self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
+                    (RightPanelTab::PullRequests, in_flight, prereq)
+                } else {
+                    let pending = self.pending_pr_command.take();
+                    let mounted = self.addon_mounted(addons::PULL_REQUEST_ADDON_ID);
+                    let prereq = match pending {
+                        Some(("open_pull_request", args)) => Some(("open_pull_request", args)),
+                        Some(("open_detail", args)) if mounted => Some(("open_detail", args)),
+                        _ if mounted && self.pr_addon_last_mode != Some(PrAddonMode::Detail) => {
+                            Some(("open_detail", serde_json::json!({})))
+                        }
+                        _ => None,
+                    };
+                    self.pr_addon_last_mode = Some(PrAddonMode::Detail);
+                    (RightPanelTab::PullRequest, in_flight, prereq)
+                }
+            }
+            _ => {
+                self.pr_addon_last_mode = Some(PrAddonMode::Detail);
+                self.pending_pr_command = None;
+                (RightPanelTab::PullRequest, in_flight, None)
+            }
+        }
     }
 
-    pub(crate) fn prepare_pr_agent_tool(&mut self, mode: PrAddonMode) {
-        self.pr_addon_last_mode = Some(mode);
-        self.pending_pr_command = None;
+    pub(crate) fn track_pr_transition(&mut self, done_rx: tokio::sync::watch::Receiver<bool>) {
+        self.in_flight_pr_transition = Some(done_rx);
+    }
+
+    pub(crate) fn clear_pr_addon_last_mode_if(
+        &mut self,
+        owner: &conn_state::PanelOwner,
+        expected: PrAddonMode,
+    ) {
+        if self.owner.as_ref() == Some(owner) && self.pr_addon_last_mode == Some(expected) {
+            self.pr_addon_last_mode = None;
+        }
     }
 
     pub(crate) fn flush_pending_pr_command(
@@ -1298,6 +1370,8 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some((tool, args)) = self.pending_pr_command.take() {
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            self.in_flight_pr_transition = Some(done_rx);
             host.update(cx, |panel, cx| {
                 let rx = panel.invoke_tool_with(
                     tool,
@@ -1308,6 +1382,7 @@ impl RightPanel {
                 );
                 cx.spawn(async move |_, _| {
                     let _ = rx.await;
+                    let _ = done_tx.send(true);
                 })
                 .detach();
             });
@@ -1899,6 +1974,7 @@ impl RightPanel {
         // leaks into thread B when the right panel is closed or switches owners.
         self.pending_pr_command = None;
         self.pr_addon_last_mode = None;
+        self.in_flight_pr_transition = None;
         self.tabs = RightPanelTabs::default();
         let mut pages = HashMap::new();
         pages.extend(
@@ -2233,6 +2309,7 @@ impl RightPanel {
             self.addon_hosts.clear();
             self.pending_pr_command = None;
             self.pr_addon_last_mode = None;
+            self.in_flight_pr_transition = None;
             self.tabs = RightPanelTabs::default();
         }
         #[cfg(not(feature = "panel-database"))]
@@ -2733,6 +2810,8 @@ impl RightPanel {
         self.pr_addon_last_mode = Some(mode);
         self.pending_pr_command = None;
         if let Some(panel_host) = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned() {
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            self.in_flight_pr_transition = Some(done_rx);
             panel_host.update(cx, |panel, cx| {
                 let rx = panel.invoke_tool_with(
                     tool,
@@ -2743,6 +2822,7 @@ impl RightPanel {
                 );
                 cx.spawn(async move |_, _| {
                     let _ = rx.await;
+                    let _ = done_tx.send(true);
                 })
                 .detach();
             });
@@ -2991,6 +3071,7 @@ impl RightPanel {
             } else {
                 self.pending_pr_command = None;
                 self.pr_addon_last_mode = None;
+                self.in_flight_pr_transition = None;
                 self.addon_hosts.remove(addons::PULL_REQUEST_ADDON_ID)
             }
         } else {

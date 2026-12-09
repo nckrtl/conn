@@ -2040,6 +2040,9 @@ impl WebPanelHost {
         }
         let pending = std::mem::take(&mut self.pending_tool_calls);
         let cdp = self.tool_cdp(cx);
+        let expected_origin = super::addons::origin_of_url(&self.target_url);
+        let invoke_key = self.webmcp_invoke_key.clone();
+        let mut ready = Vec::with_capacity(pending.len());
         for call in pending {
             let Some(cdp) = cdp.clone() else {
                 let _ = call
@@ -2051,24 +2054,30 @@ impl WebPanelHost {
                 let _ = call.reply.send(Err(error));
                 continue;
             }
-            let expected_origin = super::addons::origin_of_url(&self.target_url);
-            let eval_rx = evaluate_tool_call_on_cdp(
-                cdp,
-                &call.tool,
-                &call.args,
-                Some(&self.webmcp_invoke_key),
-                expected_origin.as_deref(),
-                call.timeout,
-            );
-            let reply = call.reply;
-            crate::live::RT.spawn(async move {
+            ready.push((cdp, call));
+        }
+        if ready.is_empty() {
+            return;
+        }
+        // Drain cold-queued tool calls strictly in FIFO order so prerequisite state transitions
+        // (such as `open_inbox` before `get_pr_state`) complete before subsequent calls dispatch.
+        crate::live::RT.spawn(async move {
+            for (cdp, call) in ready {
+                let eval_rx = evaluate_tool_call_on_cdp(
+                    cdp,
+                    &call.tool,
+                    &call.args,
+                    Some(&invoke_key),
+                    expected_origin.as_deref(),
+                    call.timeout,
+                );
                 let outcome = match eval_rx.await {
                     Ok(res) => res,
                     Err(_) => Err("Panel tool call cancelled.".to_owned()),
                 };
-                let _ = reply.send(outcome);
-            });
-        }
+                let _ = call.reply.send(outcome);
+            }
+        });
     }
 
     fn push_bridge(&self, loaded_url: &str, cx: &Context<'_, Self>) {

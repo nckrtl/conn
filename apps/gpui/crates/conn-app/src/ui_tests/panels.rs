@@ -4128,21 +4128,85 @@ fn pull_request_agent_tool_routing_preserves_inbox_and_avoids_open_detail_race(
             "open_pull_request adds exactly one tool call without a competing open_detail"
         );
     });
+}
 
-    // 4. Cold `get_pr_state` when `PullRequests` is already the active tab (panel closed before
-    // first render) preserves `PullRequests` and flushes `open_inbox` before `get_pr_state`.
+#[gpui_kit::test]
+async fn pull_request_agent_tool_sequences_prerequisite_before_followup(cx: &mut TestAppContext) {
+    use crate::panels::web_panel::TestPanelPages;
+    use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static STARTED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static EVENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let events = EVENTS.get_or_init(|| Mutex::new(Vec::new()));
+    events.lock().unwrap().clear();
+
+    struct SequencedPrPage;
+    impl Cdp for SequencedPrPage {
+        fn send(&self, _method: &str, params: serde_json::Value) -> CdpFuture {
+            let expr = params["expression"].as_str().unwrap_or("").to_owned();
+            Box::pin(async move {
+                let events = EVENTS.get().unwrap();
+                if expr.contains(")(\"open_inbox\",") {
+                    events.lock().unwrap().push("start:open_inbox".to_owned());
+                    STARTED.add_permits(1);
+                    GATE.acquire().await.unwrap().forget();
+                    events.lock().unwrap().push("end:open_inbox".to_owned());
+                    return Ok(serde_json::json!({
+                        "result": { "value": { "ok": true, "viewMode": "inbox" } }
+                    }));
+                }
+                if expr.contains(")(\"open_detail\",") {
+                    events.lock().unwrap().push("start:open_detail".to_owned());
+                    STARTED.add_permits(1);
+                    GATE.acquire().await.unwrap().forget();
+                    events.lock().unwrap().push("end:open_detail".to_owned());
+                    return Ok(serde_json::json!({
+                        "result": { "value": { "ok": true, "viewMode": "detail" } }
+                    }));
+                }
+                if expr.contains(")(\"get_pr_state\",") {
+                    events.lock().unwrap().push("start:get_pr_state".to_owned());
+                    return Ok(serde_json::json!({
+                        "result": { "value": { "ok": true } }
+                    }));
+                }
+                Ok(serde_json::json!({}))
+            })
+        }
+
+        fn on_event(&self, _: EventListener) -> Subscription {
+            Subscription::new(|| {})
+        }
+    }
+
+    cx.executor().allow_parking();
+    let (window, app) = mount_two_thread_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    let pr_addon = make_test_pr_addon(pr_dir.path());
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+
     cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| Arc::new(SequencedPrPage),
+            loaded: false,
+        });
         app.update(cx, |app, cx| {
-            app.select_thread("thread-other", cx);
+            app.set_panel_addons_for_test(vec![pr_addon], cx);
+            app.select_thread("thread-selected", cx);
             app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
         });
     });
-    let other_owner = cx.read(|cx| app.read(cx).panel_owner_of_thread("thread-other"));
-    let _rx_cold_state = cx
+    let owner = cx.read(|cx| app.read(cx).panel_owner_of_thread("thread-selected"));
+
+    // 1. Cold `get_pr_state` while `PullRequests` is active: `open_inbox` must run and finish
+    // BEFORE `get_pr_state` is dispatched on CDP.
+    let rx_cold = cx
         .update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| {
                 app.start_addon_tool_call(
-                    &other_owner,
+                    &owner,
                     crate::panels::addons::PULL_REQUEST_ADDON_ID,
                     "get_pr_state",
                     serde_json::json!({}),
@@ -4152,22 +4216,81 @@ fn pull_request_agent_tool_routing_preserves_inbox_and_avoids_open_detail_race(
             })
         })
         .expect("window update")
-        .expect("cold get_pr_state on PullRequests starts");
+        .expect("cold get_pr_state starts");
+
+    let host = cx.read(|cx| {
+        right_panel
+            .read(cx)
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("host mounted")
+    });
+    cx.update(|cx| host.update(cx, |h, cx| h.page_loaded_for_test(cx)));
+
+    // Wait until `open_inbox` is blocked at GATE, then verify `get_pr_state` has NOT started yet.
+    STARTED.acquire().await.unwrap().forget();
+    cx.run_until_parked();
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &["start:open_inbox"],
+        "get_pr_state must wait until prerequisite open_inbox completes"
+    );
+
+    GATE.add_permits(1);
+    let cold_res = rx_cold.await.expect("cold rx").expect("cold ok");
+    assert_eq!(cold_res, serde_json::json!({ "ok": true }));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &["start:open_inbox", "end:open_inbox", "start:get_pr_state"],
+        "cold get_pr_state must execute strictly after open_inbox finishes"
+    );
+
+    // 2. Hot `get_pr_state` after switching from `PullRequests` (Inbox) -> `Files`: `open_detail`
+    // must run and finish BEFORE `get_pr_state` is dispatched on CDP.
+    events.lock().unwrap().clear();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(conn_state::RightPanelTab::Files, cx);
+        });
+    });
+    let rx_hot = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "get_pr_state",
+                    serde_json::json!({}),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("hot get_pr_state starts");
+
+    STARTED.acquire().await.unwrap().forget();
+    cx.run_until_parked();
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &["start:open_detail"],
+        "hot get_pr_state after Inbox -> Files must wait until open_detail completes"
+    );
+
+    GATE.add_permits(1);
+    let hot_res = rx_hot.await.expect("hot rx").expect("hot ok");
+    assert_eq!(hot_res, serde_json::json!({ "ok": true }));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &["start:open_detail", "end:open_detail", "start:get_pr_state"],
+        "hot get_pr_state must execute strictly after open_detail finishes"
+    );
     cx.read(|cx| {
         assert_eq!(
             app.read(cx).layout().right_panel_tab,
-            conn_state::RightPanelTab::PullRequests,
-            "cold get_pr_state on PullRequests preserves PullRequests tab"
+            conn_state::RightPanelTab::PullRequest
         );
-        assert_eq!(right_panel.read(cx).pending_pr_command_for_test(), None);
-        let host = right_panel
-            .read(cx)
-            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
-            .expect("other thread host mounted");
-        assert_eq!(
-            host.read(cx).invoked_tools_for_test(),
-            &["open_inbox", "get_pr_state"],
-            "cold get_pr_state on PullRequests flushes open_inbox first"
-        );
+    });
+    cx.update(|cx| {
+        cx.remove_global::<TestPanelPages>();
     });
 }

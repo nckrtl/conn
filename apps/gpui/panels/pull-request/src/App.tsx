@@ -145,6 +145,7 @@ export function App() {
     viewMode,
     activeTab,
     explicitTarget,
+    resolvedTarget,
     target,
     targetKey,
     detail,
@@ -153,13 +154,6 @@ export function App() {
     codeFiles,
     diffsByPath,
   });
-  stateRef.current.viewMode = viewMode;
-  stateRef.current.activeTab = activeTab;
-  stateRef.current.explicitTarget = explicitTarget;
-  stateRef.current.target = target;
-  stateRef.current.targetKey = targetKey;
-  stateRef.current.detail = detail;
-  stateRef.current.activity = activity;
   stateRef.current.codeLoadedForKey = codeLoadedForKey;
   stateRef.current.codeFiles = codeFiles;
   stateRef.current.diffsByPath = diffsByPath;
@@ -177,6 +171,42 @@ export function App() {
     setContext(next);
   }, []);
 
+  const setViewModeSynced = useCallback((next: PanelViewMode) => {
+    stateRef.current.viewMode = next;
+    setViewMode(next);
+  }, []);
+
+  const setActiveTabSynced = useCallback((next: DetailTab) => {
+    stateRef.current.activeTab = next;
+    setActiveTab(next);
+  }, []);
+
+  const setExplicitTargetSynced = useCallback((next: ResolvedPullRequestTarget | null) => {
+    stateRef.current.explicitTarget = next;
+    const effective = next ?? stateRef.current.resolvedTarget;
+    stateRef.current.target = effective;
+    stateRef.current.targetKey = makeTargetKey(effective);
+    setExplicitTarget(next);
+  }, []);
+
+  const setResolvedTargetSynced = useCallback((next: ResolvedPullRequestTarget | null) => {
+    stateRef.current.resolvedTarget = next;
+    const effective = stateRef.current.explicitTarget ?? next;
+    stateRef.current.target = effective;
+    stateRef.current.targetKey = makeTargetKey(effective);
+    setResolvedTarget(next);
+  }, []);
+
+  const setDetailSynced = useCallback((next: PullRequestDetail | null) => {
+    stateRef.current.detail = next;
+    setDetail(next);
+  }, []);
+
+  const setActivitySynced = useCallback((next: PullRequestActivity | null) => {
+    stateRef.current.activity = next;
+    setActivity(next);
+  }, []);
+
   const clearPerPrState = useCallback(() => {
     loadedDetailKeyRef.current = null;
     pendingJumpPathRef.current = null;
@@ -186,8 +216,8 @@ export function App() {
     codeGenRef.current += 1;
     reviewerGenRef.current += 1;
     labelGenRef.current += 1;
-    setDetail(null);
-    setActivity(null);
+    setDetailSynced(null);
+    setActivitySynced(null);
     setLoadingDetail(false);
     setLoadingActivity(false);
     setActionPending(false);
@@ -204,11 +234,15 @@ export function App() {
     setLoadingCodeFiles(false);
     setDiffsByPath({});
     setSelectedFilePath(null);
-  }, []);
+  }, [setActivitySynced, setDetailSynced]);
 
-  const setResolvedTargetIfChanged = useCallback((next: ResolvedPullRequestTarget | null) => {
-    setResolvedTarget((prev) => (makeTargetKey(prev) === makeTargetKey(next) ? prev : next));
-  }, []);
+  const setResolvedTargetIfChanged = useCallback(
+    (next: ResolvedPullRequestTarget | null) => {
+      if (makeTargetKey(stateRef.current.resolvedTarget) === makeTargetKey(next)) return;
+      setResolvedTargetSynced(next);
+    },
+    [setResolvedTargetSynced],
+  );
 
   // Reset explicit target & resolved PR when active thread changes.
   const prevThreadKeyRef = useRef<string | null>(null);
@@ -218,12 +252,12 @@ export function App() {
       lastTargetKeyRef.current = null;
       resolvedSourceRef.current = null;
       resolvedBranchRef.current = null;
-      setExplicitTarget(null);
-      setResolvedTarget(null);
+      setExplicitTargetSynced(null);
+      setResolvedTargetSynced(null);
       clearPerPrState();
     }
     prevThreadKeyRef.current = key;
-  }, [clearPerPrState, context]);
+  }, [clearPerPrState, context, setExplicitTargetSynced, setResolvedTargetSynced]);
 
   // Auto-resolve thread PR when no explicit PR target is pinned.
   useEffect(() => {
@@ -348,7 +382,7 @@ export function App() {
           return;
         }
         loadedDetailKeyRef.current = expectedKey;
-        setDetail(det);
+        setDetailSynced(det);
         setDetailError(null);
         setLoadingDetail(false);
       } catch (err) {
@@ -370,7 +404,7 @@ export function App() {
         if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
           return;
         }
-        setActivity(act);
+        setActivitySynced(act);
       } catch (err) {
         if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
           return;
@@ -382,7 +416,7 @@ export function App() {
         }
       }
     },
-    [],
+    [setActivitySynced, setDetailSynced],
   );
 
   useEffect(() => {
@@ -546,15 +580,15 @@ export function App() {
     (path: string) => {
       const cur = stateRef.current;
       if (cur.targetKey && cur.codeLoadedForKey === cur.targetKey) {
-        setActiveTab("code");
+        setActiveTabSynced("code");
         handleSelectFile(path);
       } else {
         pendingJumpPathRef.current = path;
         setSelectedFilePath(path);
-        setActiveTab("code");
+        setActiveTabSynced("code");
       }
     },
-    [handleSelectFile],
+    [handleSelectFile, setActiveTabSynced],
   );
 
   // Live SSE updates (`pullRequests.refresh`, `orchestration.shell`, `connection`).
@@ -722,9 +756,10 @@ export function App() {
           };
           const nextKey = makeTargetKey(next);
           if (stateRef.current.targetKey !== nextKey) {
-            setExplicitTarget(next);
+            clearPerPrState();
+            setExplicitTargetSynced(next);
           }
-          setViewMode("detail");
+          setViewModeSynced("detail");
           return { ok: true, viewMode: "detail", repository, number };
         },
       },
@@ -749,6 +784,7 @@ export function App() {
             args.state === "merged"
           ) {
             setInboxState(args.state);
+            inboxSnapshotRef.current = { ...inboxSnapshotRef.current, state: args.state };
             filterSpecified = true;
           }
           if (
@@ -757,16 +793,21 @@ export function App() {
             args.involvement === "authored"
           ) {
             setInboxInvolvement(args.involvement);
+            inboxSnapshotRef.current = {
+              ...inboxSnapshotRef.current,
+              involvement: args.involvement,
+            };
             filterSpecified = true;
           }
           if (typeof args.query === "string") {
             setInboxQuery(args.query);
+            inboxSnapshotRef.current = { ...inboxSnapshotRef.current, query: args.query };
             filterSpecified = true;
           }
           if (filterSpecified) {
             setInboxCommandNonce((n) => n + 1);
           }
-          setViewMode("inbox");
+          setViewModeSynced("inbox");
           return { ok: true, viewMode: "inbox" };
         },
       },
@@ -776,7 +817,7 @@ export function App() {
           "Switch the Pull request panel back to the Pull request detail view without changing the active detail tab.",
         inputSchema: { type: "object", properties: {} },
         execute: async () => {
-          setViewMode("detail");
+          setViewModeSynced("detail");
           return { ok: true, viewMode: "detail", activeTab: stateRef.current.activeTab };
         },
       },
@@ -842,8 +883,8 @@ export function App() {
           if (tab !== "description" && tab !== "checks" && tab !== "timeline" && tab !== "code") {
             throw new Error("tab must be one of: description, checks, timeline, code");
           }
-          setViewMode("detail");
-          setActiveTab(tab);
+          setViewModeSynced("detail");
+          setActiveTabSynced(tab);
           return { ok: true, activeTab: tab };
         },
       },
@@ -857,7 +898,7 @@ export function App() {
         },
       },
     ];
-  }, [handleRefresh]);
+  }, [clearPerPrState, handleRefresh, setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced]);
 
   useEffect(() => {
     return bootstrapConnPanel({
@@ -889,36 +930,39 @@ export function App() {
   }, []);
 
   const handleBackToInbox = useCallback(() => {
-    setViewMode("inbox");
+    setViewModeSynced("inbox");
     const activeBridge = stateRef.current.bridge;
     if (activeBridge) {
       void dispatchHostAction(activeBridge, { action: "openPullRequestsInbox" }).catch(() => {
         // Local view switch already succeeded.
       });
     }
-  }, []);
+  }, [setViewModeSynced]);
 
-  const handleOpenFromInbox = useCallback((next: ResolvedPullRequestTarget) => {
-    setExplicitTarget(next);
-    setViewMode("detail");
-    setActiveTab("description");
-    const activeBridge = stateRef.current.bridge;
-    const safeUrl = isSafeExternalUrl(next.url);
-    const host =
-      next.reference.host?.trim() || (safeUrl ? parsePullRequestUrl(safeUrl)?.host : undefined);
-    if (activeBridge && safeUrl && host) {
-      void dispatchHostAction(activeBridge, {
-        action: "openPullRequest",
-        ...(next.reference.projectId.trim() ? { projectId: next.reference.projectId.trim() } : {}),
-        host,
-        repository: next.reference.repository,
-        number: next.reference.number,
-        url: safeUrl,
-      }).catch(() => {
-        // Local detail navigation already succeeded.
-      });
-    }
-  }, []);
+  const handleOpenFromInbox = useCallback(
+    (next: ResolvedPullRequestTarget) => {
+      setExplicitTargetSynced(next);
+      setViewModeSynced("detail");
+      setActiveTabSynced("description");
+      const activeBridge = stateRef.current.bridge;
+      const safeUrl = isSafeExternalUrl(next.url);
+      const host =
+        next.reference.host?.trim() || (safeUrl ? parsePullRequestUrl(safeUrl)?.host : undefined);
+      if (activeBridge && safeUrl && host) {
+        void dispatchHostAction(activeBridge, {
+          action: "openPullRequest",
+          ...(next.reference.projectId.trim() ? { projectId: next.reference.projectId.trim() } : {}),
+          host,
+          repository: next.reference.repository,
+          number: next.reference.number,
+          url: safeUrl,
+        }).catch(() => {
+          // Local detail navigation already succeeded.
+        });
+      }
+    },
+    [setActiveTabSynced, setExplicitTargetSynced, setViewModeSynced],
+  );
 
   const handleRunAction = useCallback(
     async (
@@ -1322,7 +1366,7 @@ export function App() {
         labelCandidates={labelCandidates}
         labelsLoading={labelsLoading}
         onDismissNotice={() => setNotice(null)}
-        onTabChange={setActiveTab}
+        onTabChange={setActiveTabSynced}
         onBackToInbox={handleBackToInbox}
         onRefresh={() => void handleRefresh()}
         onOpenExternal={handleOpenExternal}

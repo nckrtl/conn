@@ -959,7 +959,7 @@ pub(crate) enum WebPanelEvent {
     /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
     FocusRequested,
     /// The docked debug toolbar on `api-addon` asked to run a SQL query in the Database panel.
-    #[cfg(feature = "panel-laravel-toolbar")]
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
     OpenQuery(String),
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
@@ -1055,9 +1055,11 @@ pub(crate) struct WebPanelHost {
     #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
     laravel_toolbar: Option<Entity<LaravelToolbar>>,
     #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+    toolbar_visible: bool,
+    #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
     toolbar_area: Option<Rc<Cell<Option<conn_web::Rect>>>>,
     #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
-    _toolbar_sub: Option<Subscription>,
+    _toolbar_subs: Vec<Subscription>,
     #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
     _toolbar_task: Option<gpui_kit::Task<()>>,
 }
@@ -1123,43 +1125,70 @@ impl WebPanelHost {
             None
         };
         #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
-        let (laravel_toolbar, toolbar_area, _toolbar_sub, _toolbar_task) =
-            if let Some(mut rx) = api_response_rx {
+        let (laravel_toolbar, toolbar_visible, toolbar_area, _toolbar_subs, _toolbar_task) =
+            if bridge.is_some()
+                && let Some(mut rx) = api_response_rx
+            {
                 let area = Rc::new(Cell::new(None));
                 let tab_key = api_toolbar_tab_key(&context);
                 let root = context.workspace_root.clone().map(std::path::PathBuf::from);
+                let toolbar_clip = card_clip.clone();
                 let toolbar = cx.new(|cx| {
                     let mut bar = LaravelToolbar::new(
                         tokens.clone(),
                         Rc::new(RefCell::new(None)),
                         area.clone(),
                         cx,
-                    );
+                    )
+                    .with_frame_corners(move |bounds| toolbar_clip.frame_corners(bounds));
                     bar.set_tab_key(&tab_key, cx);
                     bar.set_project_root(root, cx);
                     bar
                 });
-                let sub = cx.subscribe(
-                    &toolbar,
-                    |_, _, event: &LaravelToolbarEvent, cx| match event {
-                        LaravelToolbarEvent::OpenQuery(sql) => {
-                            cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
-                        }
-                    },
-                );
-                let bar_weak = toolbar.downgrade();
-                let task = cx.spawn(async move |_, cx| {
+                let initial_visible = toolbar.read(cx).is_visible();
+                let event_sub =
+                    cx.subscribe(
+                        &toolbar,
+                        |_, _, event: &LaravelToolbarEvent, cx| match event {
+                            LaravelToolbarEvent::OpenQuery(sql) => {
+                                cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
+                            }
+                        },
+                    );
+                let observe_sub = cx.observe(&toolbar, |host, toolbar, cx| {
+                    let visible = toolbar.read(cx).is_visible();
+                    if host.toolbar_visible != visible {
+                        host.toolbar_visible = visible;
+                        cx.notify();
+                    }
+                });
+                let task = cx.spawn(async move |this, cx| {
                     while let Some((method, url, response)) = rx.recv().await {
-                        let Ok(()) = bar_weak.update(cx, |bar, cx| {
-                            bar.receive_http_response(&method, &url, &response, cx);
+                        let Ok(()) = this.update(cx, |host, cx| {
+                            if let Some(toolbar) = &host.laravel_toolbar {
+                                toolbar.update(cx, |bar, cx| {
+                                    bar.receive_http_response(&method, &url, &response, cx);
+                                });
+                                let visible = toolbar.read(cx).is_visible();
+                                if host.toolbar_visible != visible {
+                                    host.toolbar_visible = visible;
+                                    cx.notify();
+                                }
+                            }
                         }) else {
                             break;
                         };
                     }
                 });
-                (Some(toolbar), Some(area), Some(sub), Some(task))
+                (
+                    Some(toolbar),
+                    initial_visible,
+                    Some(area),
+                    vec![event_sub, observe_sub],
+                    Some(task),
+                )
             } else {
-                (None, None, None, None)
+                (None, false, None, Vec::new(), None)
             };
         #[cfg(feature = "panel-api")]
         if let Some(bridge) = &bridge {
@@ -1285,9 +1314,11 @@ impl WebPanelHost {
             #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
             laravel_toolbar,
             #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
+            toolbar_visible,
+            #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
             toolbar_area,
             #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
-            _toolbar_sub,
+            _toolbar_subs,
             #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
             _toolbar_task,
         }
@@ -1606,6 +1637,11 @@ impl WebPanelHost {
                 bar.set_tab_key(&tab_key, cx);
                 bar.set_project_root(root, cx);
             });
+            let visible = toolbar.read(cx).is_visible();
+            if self.toolbar_visible != visible {
+                self.toolbar_visible = visible;
+                cx.notify();
+            }
         }
         self.context = context;
         if self.page_loaded {
@@ -1961,7 +1997,13 @@ impl Render for WebPanelHost {
             return v_flex()
                 .relative()
                 .size_full()
-                .child(div().flex_1().min_h_0().child(self.surface.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(self.surface.clone()),
+                )
                 .children(bar)
                 .child(
                     gpui_kit::canvas(
@@ -1970,7 +2012,7 @@ impl Render for WebPanelHost {
                                 x: f32::from(bounds.origin.x),
                                 y: f32::from(bounds.origin.y),
                                 width: f32::from(bounds.size.width),
-                                height: f32::from(bounds.size.height) - 48.0,
+                                height: (f32::from(bounds.size.height) - 48.0).max(0.0),
                             }));
                         },
                         |_, (), _, _| {},

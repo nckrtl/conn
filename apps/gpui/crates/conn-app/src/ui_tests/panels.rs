@@ -1411,7 +1411,7 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
         assert!(
-            !panel.addon_host_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
+            !panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
             "api-addon starts unmounted"
         );
         #[cfg(feature = "panel-database")]
@@ -1625,7 +1625,7 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
     // All lazy panels start unmounted.
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
-        assert!(!panel.addon_host_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID));
+        assert!(!panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID));
         assert!(panel.database_for_test().is_none());
         #[cfg(feature = "panel-mcp")]
         assert!(panel.mcp_for_test().is_none());
@@ -1659,7 +1659,7 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
         assert!(
-            !panel.addon_host_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
+            !panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
             "api-addon stays unmounted"
         );
         #[cfg(feature = "panel-mcp")]

@@ -19,8 +19,6 @@ import { apiRequestLabel } from "@/lib/utils";
 import { useApiPanelStore } from "@/store/apiStore";
 import { API_METHODS, type ApiRequestDraft } from "@/types";
 
-// Layout and behavior follow the native panel, `apps/gpui/crates/conn-panel-api/src/lib.rs`.
-
 export function ApiPanel() {
   const [editorTab, setEditorTab] = useState<EditorTab>("headers");
   useEffect(() => installSendShortcut(window, sendActiveDraft), []);

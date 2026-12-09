@@ -683,10 +683,9 @@ impl ConnApp {
         surface: PanelSurface,
         cx: &mut Context<'_, Self>,
     ) {
-        let surface = if self.shown_thread_has_project() || !self.surface_needs_project(&surface) {
-            surface
-        } else {
-            PanelSurface::Kind(RightPanelTab::Tasks)
+        let surface = match surface {
+            PanelSurface::Kind(tab) => PanelSurface::Kind(self.tab_for_shown_thread(tab)),
+            other => other,
         };
         self.right_panel_tabs.activate(surface);
         self.show_right_panel_surface(cx);
@@ -849,6 +848,7 @@ impl ConnApp {
         tab: RightPanelTab,
         cx: &mut Context<'_, Self>,
     ) {
+        let tab = self.tab_for_shown_thread(tab);
         if self.layout.right_panel_open && self.layout.right_panel_tab == tab {
             self.layout.right_panel_open = false;
             self.right_panel_maximized = false;

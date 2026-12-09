@@ -1508,7 +1508,8 @@ impl RightPanel {
             )
         });
         let visible = self.surface_visible
-            && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
+            && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
+                || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -1552,7 +1553,7 @@ impl RightPanel {
                         addon_id: addon_id.clone(),
                     });
                 }
-                #[cfg(feature = "panel-laravel-toolbar")]
+                #[cfg(all(feature = "panel-api", feature = "panel-laravel-toolbar"))]
                 web_panel::WebPanelEvent::OpenQuery(sql) => {
                     this.open_database_query(sql.clone(), window, cx);
                 }
@@ -1831,8 +1832,14 @@ impl RightPanel {
             self.parked_web_panels.insert(owner.clone(), pages);
         }
         if let Some(pages) = next.and_then(|owner| self.parked_web_panels.remove(owner)) {
+            let environment_id = self.environment_id.clone();
             for (tab, host) in pages {
-                host.update(cx, |page, cx| page.set_tokens(self.tokens.clone(), cx));
+                host.update(cx, |page, cx| {
+                    page.set_tokens(self.tokens.clone(), cx);
+                    if let Some(env_id) = environment_id.clone() {
+                        page.set_environment(env_id, cx);
+                    }
+                });
                 if let RightPanelTab::Addon(id) = tab {
                     self.addon_hosts.insert(id, host);
                 }
@@ -2285,11 +2292,6 @@ impl RightPanel {
         self.files.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn addon_host_mounted_for_test(&self, id: &str) -> bool {
-        self.addon_hosts.contains_key(id)
-    }
-
     #[cfg(all(test, feature = "panel-database"))]
     pub(crate) fn database_for_test(&self) -> Option<Entity<DatabasePanel>> {
         self.database.clone()
@@ -2688,7 +2690,8 @@ impl RightPanel {
         }
         for (id, host) in &self.addon_hosts {
             let show = self.surface_visible
-                && matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id);
+                && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
+                    || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
         // Diff, Pull request and Linked items load only while shown, as in Conn. Before, every
@@ -2709,6 +2712,11 @@ impl RightPanel {
     /// Switches the active right-panel tab (opening it if not yet open), lazily spawning the
     /// terminal PTY on first visit. Browser shows the browser tab shown last, or a new one.
     pub fn set_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
+        let tab = if tab == RightPanelTab::Api {
+            RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned())
+        } else {
+            tab
+        };
         if tab == RightPanelTab::File {
             if let Some(path) = self.file.clone() {
                 self.set_file(path, cx);

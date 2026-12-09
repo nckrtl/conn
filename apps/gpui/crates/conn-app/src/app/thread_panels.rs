@@ -308,12 +308,18 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
                     tab: api_addon.clone(),
                 };
             }
-            let target_idx = match out.iter().position(|entry| entry == &surface) {
-                Some(existing_idx) => existing_idx,
-                None => {
-                    let idx = out.len();
-                    out.push(surface);
-                    idx
+            let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
+                let idx = out.len();
+                out.push(surface);
+                idx
+            } else {
+                match out.iter().position(|entry| entry == &surface) {
+                    Some(existing_idx) => existing_idx,
+                    None => {
+                        let idx = out.len();
+                        out.push(surface);
+                        idx
+                    }
                 }
             };
             if old_active == Some(old_idx) {
@@ -408,5 +414,46 @@ mod tests {
         normalize_retired_panel_tabs(&mut saved_dup_active);
         assert_eq!(saved_dup_active.threads[0].tabs.len(), 2);
         assert_eq!(saved_dup_active.threads[0].active, Some(1));
+    }
+
+    #[test]
+    fn normalize_retired_panel_tabs_preserves_duplicate_browser_tabs() {
+        let mut saved = saved_with(
+            vec![
+                SavedSurface::Browser { url: None },
+                SavedSurface::Browser { url: None },
+                SavedSurface::Browser {
+                    url: Some("http://localhost:3000".into()),
+                },
+                SavedSurface::Browser {
+                    url: Some("http://localhost:3000".into()),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Api,
+                },
+            ],
+            Some(3),
+        );
+        normalize_retired_panel_tabs(&mut saved);
+        let thread = &saved.threads[0];
+        assert_eq!(
+            thread.tabs,
+            vec![
+                SavedSurface::Browser { url: None },
+                SavedSurface::Browser { url: None },
+                SavedSurface::Browser {
+                    url: Some("http://localhost:3000".into()),
+                },
+                SavedSurface::Browser {
+                    url: Some("http://localhost:3000".into()),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Addon(
+                        crate::panels::addons::API_CLIENT_ADDON_ID.to_owned(),
+                    ),
+                },
+            ]
+        );
+        assert_eq!(thread.active, Some(3));
     }
 }

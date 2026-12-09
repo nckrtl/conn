@@ -1,7 +1,7 @@
 {
   "id": "api-addon",
   "name": "API",
-  "icon": "plug",
+  "icon": "webhook",
   "needsProject": false,
   "entry": "dist/index.html",
   "capabilities": ["api.send"],

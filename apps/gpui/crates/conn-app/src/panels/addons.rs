@@ -14,7 +14,8 @@ use url::Host;
 pub(crate) const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
 
 /// Optional environment variable pointing directly at staged bundled panels during local dev
-/// runs outside a macOS `.app` bundle.
+/// or automation runs outside a macOS `.app` bundle.
+#[cfg(any(debug_assertions, feature = "automation"))]
 pub(crate) const BUNDLED_PANELS_DIR_ENV: &str = "CONN_BUNDLED_PANELS_DIR";
 
 /// Manifest filename expected inside each add-on folder.
@@ -682,6 +683,12 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
     if let Some(dir) = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow().clone()) {
         return dir;
     }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = bundled_panels_dir_for_exe(&exe)
+    {
+        return Some(dir);
+    }
+    #[cfg(any(debug_assertions, feature = "automation"))]
     if let Ok(raw) = std::env::var(BUNDLED_PANELS_DIR_ENV) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -691,8 +698,7 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
             }
         }
     }
-    let exe = std::env::current_exe().ok()?;
-    bundled_panels_dir_for_exe(&exe)
+    None
 }
 
 /// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.

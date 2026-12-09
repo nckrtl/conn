@@ -1142,7 +1142,8 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
                                     } else {
                                         let api_response =
                                             conn_api_client::send(&api_request).await;
-                                        if state.requests.is_some()
+                                        if let Some(access) = &state.requests
+                                            && origin_ref.is_none_or(|o| o == access.origin)
                                             && let Some(tx) = &state.api_response_tx
                                         {
                                             let _ = tx.try_send((

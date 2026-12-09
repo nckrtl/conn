@@ -845,6 +845,7 @@ dependencies = [
  "conn-provider-codex",
  "conn-provider-support",
  "conn-scheduled",
+ "conn-settings",
  "conn-source-control",
  "conn-support",
  "conn-terminal",
@@ -871,6 +872,22 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "yawc",
+]
+
+[[package]]
+name = "conn-settings"
+version = "0.7.2"
+dependencies = [
+ "conn-contract",
+ "conn-engine",
+ "conn-provider-support",
+ "conn-source-control",
+ "conn-support",
+ "rusqlite",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ conn-support = { workspace = true, features = ["tls"] }
 conn-app-db.workspace = true
 conn-app-services.workspace = true
 conn-scheduled.workspace = true
+conn-settings.workspace = true
 conn-preview.workspace = true
 conn-ws.workspace = true
 conn-contract.workspace = true

@@ -1,0 +1,81 @@
+{
+  "id": "pull-request-addon",
+  "name": "Pull request",
+  "icon": "pull-request",
+  "needsProject": false,
+  "entry": "dist/index.html",
+  "webmcp": true,
+  "capabilities": [
+    "conn.rpc.pull_requests",
+    "conn.events.pull_requests",
+    "conn.host.actions"
+  ],
+  "tools": [
+    {
+      "name": "open_pull_request",
+      "description": "Open a specific pull request in the Pull request detail view.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectId": { "type": "string" },
+          "host": { "type": "string" },
+          "repository": { "type": "string" },
+          "number": { "type": "integer", "minimum": 1 },
+          "url": { "type": "string" }
+        },
+        "required": ["repository", "number"]
+      }
+    },
+    {
+      "name": "open_inbox",
+      "description": "Switch the Pull request panel to the Pull requests inbox view with optional filters.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "state": { "type": "string", "enum": ["all", "open", "closed", "merged"] },
+          "involvement": { "type": "string", "enum": ["all", "reviewing", "authored"] },
+          "query": { "type": "string" }
+        }
+      }
+    },
+    {
+      "name": "open_detail",
+      "description": "Switch the Pull request panel back to the Pull request detail view without changing the active detail tab.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "get_pr_state",
+      "description": "Read the current Pull request panel view mode, active PR metadata, checks summary, and open review thread counts.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "switch_tab",
+      "description": "Switch the active tab inside the Pull request detail view.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tab": { "type": "string", "enum": ["description", "checks", "timeline", "code"] }
+        },
+        "required": ["tab"]
+      }
+    },
+    {
+      "name": "refresh_pr",
+      "description": "Invalidate cached pull request data on the server and refresh the active view.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

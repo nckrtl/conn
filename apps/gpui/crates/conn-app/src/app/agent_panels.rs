@@ -517,72 +517,7 @@ impl ConnApp {
         };
         let started = window_handle.update(cx, |_, window, cx| {
             this.update(cx, |app, cx| {
-                let target = app.owner_panel_target(&owner, &addon_id)?;
-                let tab = app.validate_addon_for_tool(
-                    &owner,
-                    &addon_id,
-                    &tool_name,
-                    target.has_project,
-                    cx,
-                )?;
-                let shown = app.thread_panels.owner() == Some(&owner);
-                #[cfg(feature = "panel-mcp")]
-                if !shown && addon_id == crate::panels::addons::MCP_ADDON_ID {
-                    use crate::panels::addons::{McpAddonRoute, current_mcp_addon_route};
-                    match current_mcp_addon_route(&app.panel_addons) {
-                        McpAddonRoute::Official(_) => {}
-                        McpAddonRoute::Ineligible(error) => return Err(error),
-                        McpAddonRoute::Absent => {
-                            return Err(format!(
-                                "Add-on panel '{}' is not installed.",
-                                crate::panels::addons::MCP_ADDON_ID
-                            ));
-                        }
-                    }
-                }
-                if shown {
-                    let display_tab = if addon_id == crate::panels::addons::TASKS_ADDON_ID {
-                        conn_state::RightPanelTab::Tasks
-                    } else {
-                        tab.clone()
-                    };
-                    app.select_right_panel_tab(display_tab, cx);
-                }
-                app.right_panel.update(cx, |panel, cx| {
-                    let host =
-                        panel.ensure_owner_web_panel(&owner, &tab, target.context, window, cx)?;
-                    host.update(cx, |host, cx| {
-                        host.make_page_for_agent(cx);
-                        #[cfg(feature = "panel-mcp")]
-                        if addon_id == crate::panels::addons::MCP_ADDON_ID
-                            && matches!(
-                                crate::panels::addons::current_mcp_addon_route(&app.panel_addons),
-                                crate::panels::addons::McpAddonRoute::Official(_)
-                            )
-                            && let Err(error) = conn_mcp_client::disk::verify_store_readable()
-                        {
-                            host.report_tool_error(
-                                &tool_name,
-                                crate::panels::MCP_PREPARATION_FAILURE,
-                                cx,
-                            );
-                            return Err(error);
-                        }
-                        use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
-                        let scope = if shown {
-                            ToolCallContextScope::Any
-                        } else {
-                            ToolCallContextScope::Bound
-                        };
-                        Ok::<_, String>(host.invoke_tool_with(
-                            &tool_name,
-                            tool_args,
-                            TOOL_CALL_TIMEOUT,
-                            scope,
-                            cx,
-                        ))
-                    })
-                })
+                app.start_addon_tool_call(&owner, &addon_id, &tool_name, tool_args, window, cx)
             })
         });
         let result = match started {
@@ -600,6 +535,207 @@ impl ConnApp {
             }
         }
         resp
+    }
+
+    pub(crate) fn start_addon_tool_call(
+        &mut self,
+        owner: &PanelOwner,
+        addon_id: &str,
+        tool_name: &str,
+        tool_args: serde_json::Value,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        let target = self.owner_panel_target(owner, addon_id)?;
+        let tab =
+            self.validate_addon_for_tool(owner, addon_id, tool_name, target.has_project, cx)?;
+        let canonical_id = tab.addon_id().unwrap_or(addon_id);
+        let shown = self.thread_panels.owner() == Some(owner);
+        #[cfg(feature = "panel-mcp")]
+        if !shown && canonical_id == crate::panels::addons::MCP_ADDON_ID {
+            use crate::panels::addons::{McpAddonRoute, current_mcp_addon_route};
+            match current_mcp_addon_route(&self.panel_addons) {
+                McpAddonRoute::Official(_) => {}
+                McpAddonRoute::Ineligible(error) => return Err(error),
+                McpAddonRoute::Absent => {
+                    return Err(format!(
+                        "Add-on panel '{}' is not installed.",
+                        crate::panels::addons::MCP_ADDON_ID
+                    ));
+                }
+            }
+        }
+        let mut pr_in_flight: Option<tokio::sync::watch::Receiver<bool>> = None;
+        let mut pr_prerequisite: Option<(&'static str, serde_json::Value)> = None;
+        if shown {
+            let display_tab = if canonical_id == crate::panels::addons::TASKS_ADDON_ID {
+                conn_state::RightPanelTab::Tasks
+            } else if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
+                let active_is_inbox =
+                    self.right_panel_surface().kind() == conn_state::RightPanelTab::PullRequests;
+                let (tab, in_flight, prereq) = self.right_panel.update(cx, |panel, _| {
+                    panel.plan_pr_agent_tool(tool_name, active_is_inbox)
+                });
+                pr_in_flight = in_flight;
+                pr_prerequisite = prereq;
+                tab
+            } else {
+                tab.clone()
+            };
+            self.select_right_panel_tab(display_tab, cx);
+        }
+        let is_pr_transition_tool = shown
+            && canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID
+            && matches!(
+                tool_name,
+                "open_inbox" | "open_detail" | "open_pull_request" | "switch_tab"
+            );
+        self.right_panel.update(cx, |panel, cx| {
+            let host = panel.ensure_owner_web_panel(owner, &tab, target.context, window, cx)?;
+            host.update(cx, |host, cx| host.make_page_for_agent(cx));
+            #[cfg(feature = "panel-mcp")]
+            if canonical_id == crate::panels::addons::MCP_ADDON_ID
+                && matches!(
+                    crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
+                    crate::panels::addons::McpAddonRoute::Official(_)
+                )
+                && let Err(error) = conn_mcp_client::disk::verify_store_readable()
+            {
+                host.update(cx, |host, cx| {
+                    host.report_tool_error(tool_name, crate::panels::MCP_PREPARATION_FAILURE, cx);
+                });
+                return Err(error);
+            }
+            use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
+            let scope = if shown {
+                ToolCallContextScope::Any
+            } else {
+                ToolCallContextScope::Bound
+            };
+            if pr_in_flight.is_some() || pr_prerequisite.is_some() {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let transition_done_tx = if is_pr_transition_tool || pr_prerequisite.is_some() {
+                    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                    panel.track_pr_transition(done_rx);
+                    Some(done_tx)
+                } else {
+                    None
+                };
+                let follow_host = host.downgrade();
+                let follow_tool = tool_name.to_owned();
+                let owner_for_revert = owner.clone();
+                let initial_prereq = if pr_in_flight.is_none() {
+                    pr_prerequisite.take().map(|(prereq_tool, prereq_args)| {
+                        let prereq_rx = host.update(cx, |host, cx| {
+                            host.invoke_tool_with(
+                                prereq_tool,
+                                prereq_args,
+                                TOOL_CALL_TIMEOUT,
+                                scope,
+                                cx,
+                            )
+                        });
+                        (prereq_tool, prereq_rx)
+                    })
+                } else {
+                    None
+                };
+                cx.spawn(async move |panel_weak, cx| {
+                    if let Some(mut wait_rx) = pr_in_flight {
+                        let _ = wait_rx.wait_for(|done| *done).await;
+                    }
+                    let prereq_outcome = if let Some((prereq_tool, prereq_rx)) = initial_prereq {
+                        let expected_mode = if prereq_tool == "open_inbox" {
+                            crate::panels::PrAddonMode::Inbox
+                        } else {
+                            crate::panels::PrAddonMode::Detail
+                        };
+                        let outcome = prereq_rx.await.unwrap_or_else(|_| {
+                            Err("Prerequisite PR transition cancelled.".into())
+                        });
+                        if outcome.is_err() {
+                            let _ = panel_weak.update(cx, |panel, _| {
+                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
+                            });
+                        }
+                        outcome
+                    } else if let Some((prereq_tool, prereq_args)) = pr_prerequisite {
+                        let expected_mode = if prereq_tool == "open_inbox" {
+                            crate::panels::PrAddonMode::Inbox
+                        } else {
+                            crate::panels::PrAddonMode::Detail
+                        };
+                        let prereq_rx = follow_host.update(cx, |host, cx| {
+                            host.invoke_tool_with(
+                                prereq_tool,
+                                prereq_args,
+                                TOOL_CALL_TIMEOUT,
+                                scope,
+                                cx,
+                            )
+                        });
+                        let outcome = match prereq_rx {
+                            Ok(rx) => rx.await.unwrap_or_else(|_| {
+                                Err("Prerequisite PR transition cancelled.".into())
+                            }),
+                            Err(_) => Err("Panel host closed.".into()),
+                        };
+                        if outcome.is_err() {
+                            let _ = panel_weak.update(cx, |panel, _| {
+                                panel.clear_pr_addon_last_mode_if(&owner_for_revert, expected_mode);
+                            });
+                        }
+                        outcome
+                    } else {
+                        Ok(serde_json::Value::Null)
+                    };
+                    let final_outcome = match prereq_outcome {
+                        Ok(_) => {
+                            let next_rx = follow_host.update(cx, |host, cx| {
+                                host.invoke_tool_with(
+                                    &follow_tool,
+                                    tool_args,
+                                    TOOL_CALL_TIMEOUT,
+                                    scope,
+                                    cx,
+                                )
+                            });
+                            match next_rx {
+                                Ok(rx) => rx
+                                    .await
+                                    .unwrap_or_else(|_| Err("Panel tool call cancelled.".into())),
+                                Err(_) => Err("Panel host closed.".into()),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Some(done_tx) = transition_done_tx {
+                        let _ = done_tx.send(true);
+                    }
+                    let _ = tx.send(final_outcome);
+                })
+                .detach();
+                return Ok(rx);
+            }
+            let call_rx = host.update(cx, |host, cx| {
+                host.invoke_tool_with(tool_name, tool_args, TOOL_CALL_TIMEOUT, scope, cx)
+            });
+            if is_pr_transition_tool {
+                let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                panel.track_pr_transition(done_rx);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                cx.spawn(async move |_, _| {
+                    let outcome = call_rx
+                        .await
+                        .unwrap_or_else(|_| Err("Panel tool call cancelled.".into()));
+                    let _ = done_tx.send(true);
+                    let _ = tx.send(outcome);
+                })
+                .detach();
+                return Ok(rx);
+            }
+            Ok(call_rx)
+        })
     }
 
     /// Re-scans panel add-ons once when `mcp-addon` is not yet cached so newly staged add-ons are

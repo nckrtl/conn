@@ -1031,6 +1031,8 @@ pub(crate) struct WebPanelHost {
     surface: Entity<IsolatedSurface>,
     #[cfg(test)]
     test_page: Option<Arc<dyn Cdp>>,
+    #[cfg(test)]
+    invoked_tools_for_test: Vec<String>,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1371,6 +1373,8 @@ impl WebPanelHost {
                 .is_some_and(|pages| pages.loaded),
             #[cfg(test)]
             test_page,
+            #[cfg(test)]
+            invoked_tools_for_test: Vec::new(),
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1686,6 +1690,11 @@ impl WebPanelHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn invoked_tools_for_test(&self) -> &[String] {
+        &self.invoked_tools_for_test
+    }
+
+    #[cfg(test)]
     pub(crate) fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
         self.surface
@@ -1857,6 +1866,8 @@ impl WebPanelHost {
         context_scope: ToolCallContextScope,
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Result<Value, String>> {
+        #[cfg(test)]
+        self.invoked_tools_for_test.push(tool.to_owned());
         let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
         self.calls += 1;
         let (tx, rx) = oneshot::channel();
@@ -2029,6 +2040,9 @@ impl WebPanelHost {
         }
         let pending = std::mem::take(&mut self.pending_tool_calls);
         let cdp = self.tool_cdp(cx);
+        let expected_origin = super::addons::origin_of_url(&self.target_url);
+        let invoke_key = self.webmcp_invoke_key.clone();
+        let mut ready = Vec::with_capacity(pending.len());
         for call in pending {
             let Some(cdp) = cdp.clone() else {
                 let _ = call
@@ -2040,24 +2054,30 @@ impl WebPanelHost {
                 let _ = call.reply.send(Err(error));
                 continue;
             }
-            let expected_origin = super::addons::origin_of_url(&self.target_url);
-            let eval_rx = evaluate_tool_call_on_cdp(
-                cdp,
-                &call.tool,
-                &call.args,
-                Some(&self.webmcp_invoke_key),
-                expected_origin.as_deref(),
-                call.timeout,
-            );
-            let reply = call.reply;
-            crate::live::RT.spawn(async move {
+            ready.push((cdp, call));
+        }
+        if ready.is_empty() {
+            return;
+        }
+        // Drain cold-queued tool calls strictly in FIFO order so prerequisite state transitions
+        // (such as `open_inbox` before `get_pr_state`) complete before subsequent calls dispatch.
+        crate::live::RT.spawn(async move {
+            for (cdp, call) in ready {
+                let eval_rx = evaluate_tool_call_on_cdp(
+                    cdp,
+                    &call.tool,
+                    &call.args,
+                    Some(&invoke_key),
+                    expected_origin.as_deref(),
+                    call.timeout,
+                );
                 let outcome = match eval_rx.await {
                     Ok(res) => res,
                     Err(_) => Err("Panel tool call cancelled.".to_owned()),
                 };
-                let _ = reply.send(outcome);
-            });
-        }
+                let _ = call.reply.send(outcome);
+            }
+        });
     }
 
     fn push_bridge(&self, loaded_url: &str, cx: &Context<'_, Self>) {

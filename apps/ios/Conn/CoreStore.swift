@@ -272,6 +272,7 @@ final class CoreStore {
                 serverUrl: $0.serverURL,
                 bearer: $0.bearerToken,
                 orbitServerId: $0.orbitServerId,
+                orbitInstanceId: $0.orbitInstanceId,
                 environmentId: $0.environmentId
             )
         }
@@ -338,16 +339,25 @@ final class CoreStore {
         let credentials = Dictionary(uniqueKeysWithValues: Set(savedScopes).compactMap { key in
             KeychainStore.loadSession(scope: key).map { (key, $0) }
         })
-        let saved = credentials.values.compactMap(\.orbitServerId)
+        let saved = credentials.values.filter { $0.orbitServerId != nil }.map {
+            FfiSavedSession(
+                serverUrl: $0.serverURL, bearer: $0.bearerToken, orbitServerId: $0.orbitServerId,
+                orbitInstanceId: $0.orbitInstanceId, environmentId: $0.environmentId
+            )
+        }
         let disabled = UserDefaults.standard.stringArray(forKey: "disabledOrbitLinks") ?? []
         let previousLinks = linked
         do {
-            let discovery = try await session.linkedNodes(primaryId: primary, saved: saved, disabled: disabled)
+            let discovery = try await session.linkedNodes(primaryId: primary, savedSessions: saved, disabled: disabled)
             guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")
             discoveredPrimary = primary
+            let gone = Set(discovery.goneServerIds)
+            for (key, credential) in credentials where credential.orbitServerId.map(gone.contains) == true {
+                forgetLinked(key)
+            }
             let wanted = Set(targets.map(\.serverId))
             let unresolved = Set(discovery.unresolvedServerIds)
             for (key, child) in previousLinks {
@@ -367,6 +377,9 @@ final class CoreStore {
                 child.fleetID = id
                 child.fleetLabel = target.displayTitle
                 registerLinked(child)
+                if let instanceId = target.instanceId {
+                    KeychainStore.markOrbitInstance(instanceId, serverId: id, scope: key)
+                }
                 guard target.isAwake else {
                     child.suspendFleetSession()
                     continue
@@ -383,7 +396,10 @@ final class CoreStore {
                 }
                 child.lastFleetAttempt = Date()
                 let credential = credentials[key].map {
-                    FfiSavedSession(serverUrl: $0.serverURL, bearer: $0.bearerToken, orbitServerId: $0.orbitServerId, environmentId: $0.environmentId)
+                    FfiSavedSession(
+                        serverUrl: $0.serverURL, bearer: $0.bearerToken, orbitServerId: $0.orbitServerId,
+                        orbitInstanceId: target.instanceId ?? $0.orbitInstanceId, environmentId: $0.environmentId
+                    )
                 }
                 child.session?.followEnvironment(environmentId: id, saved: credential)
             }
@@ -798,7 +814,12 @@ final class CoreStore {
     }
 
     private func forgetLinked(_ id: String) {
-        linked.removeValue(forKey: id)?.disconnect()
+        if let child = linked.removeValue(forKey: id), child.session != nil {
+            child.disconnect()
+        } else {
+            KeychainStore.clearSession(scope: id)
+            try? FileManager.default.removeItem(at: Self.cacheDirectory(id))
+        }
         linkedOrder.removeAll { $0 == id }
         UserDefaults.standard.set(linkedOrder, forKey: "linkedSessions")
         publications.invalidate()
@@ -1067,6 +1088,7 @@ private final class SessionBridge: SessionListener, @unchecked Sendable {
                 serverURL: session.serverUrl,
                 bearerToken: session.bearer,
                 orbitServerId: session.orbitServerId,
+                orbitInstanceId: session.orbitInstanceId,
                 environmentId: session.environmentId,
                 scope: scope
             )

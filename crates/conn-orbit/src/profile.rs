@@ -59,7 +59,7 @@ pub enum ProfileError {
         "Set a usable url or dev.url before switching this panel away from its only preview URL."
     )]
     PreviewOnlyRoute,
-    #[error("This Orbit Gateway does not support profile section sync yet.")]
+    #[error("This Orbit Gateway does not support this operation.")]
     Unsupported,
     #[error("{message}")]
     Gateway {
@@ -137,7 +137,7 @@ pub struct SectionMeta {
     pub updated_by: Option<String>,
 }
 
-/// Full settings response from `GET/PUT/PATCH /profiles/{id}/settings`.
+/// Full settings response from `GET/PATCH /profiles/{id}/settings`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrbitProfileSettings {
     pub profile_id: i64,
@@ -911,7 +911,7 @@ impl OrbitProfileClient {
                 .and_then(Value::as_str)
                 .unwrap_or("gateway.request_failed")
                 .to_owned();
-            if code == SETTINGS_VERSION_CONFLICT {
+            if response.status == 409 && code == SETTINGS_VERSION_CONFLICT {
                 return Err(ProfileError::VersionConflict);
             }
             let message = err_obj
@@ -976,22 +976,25 @@ impl OrbitProfileClient {
         decode_settings(&data, "/profiles/settings")
     }
 
-    /// `PUT /profiles/{id}/settings` — replaces the workspaces list with optimistic locking.
+    /// Replaces the workspaces section using its own version.
     pub async fn replace_workspaces(
         &self,
         profile_id: i64,
         version: i64,
         workspaces: &[OrbitWorkspace],
     ) -> ProfileResult<OrbitProfileSettings> {
-        let path = format!("/profiles/{profile_id}/settings");
         let wire: Vec<Value> = workspaces.iter().map(workspace_to_wire).collect();
-        let body = json!({
-            "version": version,
-            "settings": { "workspaces": wire },
-        })
-        .to_string();
-        let data: Box<RawValue> = self.call(GatewayRequest::put(path).with_body(body)).await?;
-        decode_settings(&data, "/profiles/settings")
+        self.send_section_patches(
+            profile_id,
+            BTreeMap::from([(
+                "workspaces",
+                SectionPatch {
+                    version,
+                    value: Some(wire),
+                },
+            )]),
+        )
+        .await
     }
 
     /// `PATCH /profiles/{id}/settings` — updates one or more named sections atomically.
@@ -1032,16 +1035,10 @@ impl OrbitProfileClient {
         }
         let body = serde_json::to_string(&Body { sections }).map_err(|_| invalid("sections"))?;
         let path = format!("/profiles/{profile_id}/settings");
-        match self
-            .call::<Box<RawValue>>(GatewayRequest::patch(path).with_body(body))
-            .await
-        {
-            Ok(data) => decode_settings(&data, "/profiles/settings"),
-            Err(ProfileError::Gateway {
-                status: 404 | 405, ..
-            }) => Err(ProfileError::Unsupported),
-            Err(err) => Err(err),
-        }
+        let data: Box<RawValue> = self
+            .call(GatewayRequest::patch(path).with_body(body))
+            .await?;
+        decode_settings(&data, "/profiles/settings")
     }
 
     /// Pushes local workspace edits with automatic 3-way merge & retry on version conflict.
@@ -1050,20 +1047,23 @@ impl OrbitProfileClient {
         profile_id: i64,
         base: &[OrbitWorkspace],
         local: &[OrbitWorkspace],
-        initial_version: i64,
+        _initial_version: i64,
     ) -> ProfileResult<OrbitProfileSettings> {
-        let mut version = initial_version;
-        let mut candidate = local.to_vec();
+        let mut latest = self.settings(profile_id).await?;
         for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
+            let candidate = merge_workspaces(base, local, &latest.workspaces);
+            let version = latest
+                .sections
+                .as_ref()
+                .and_then(|sections| sections.get("workspaces"))
+                .map_or(0, |meta| meta.version);
             match self
                 .replace_workspaces(profile_id, version, &candidate)
                 .await
             {
                 Ok(saved) => return Ok(saved),
                 Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => {
-                    let latest = self.settings(profile_id).await?;
-                    candidate = merge_workspaces(base, local, &latest.workspaces);
-                    version = latest.version;
+                    latest = self.settings(profile_id).await?;
                 }
                 Err(err) => return Err(err),
             }
@@ -1171,10 +1171,7 @@ fn decode_node(value: &Value, path: &str) -> ProfileResult<OrbitNode> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     Ok(OrbitNode {
-        id: obj
-            .get("id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| invalid(path))?,
+        id: obj.get("id").and_then(Value::as_i64).unwrap_or_default(),
         name: obj
             .get("name")
             .and_then(Value::as_str)
@@ -1183,7 +1180,7 @@ fn decode_node(value: &Value, path: &str) -> ProfileResult<OrbitNode> {
         wireguard_ip: obj
             .get("wireguard_ip")
             .and_then(Value::as_str)
-            .ok_or_else(|| invalid(path))?
+            .unwrap_or_default()
             .to_owned(),
         profile,
         profile_channel,
@@ -1513,6 +1510,70 @@ mod tests {
             assert_eq!(request.path, next.1);
             Box::pin(async move { Ok(next.2) })
         }
+    }
+
+    #[tokio::test]
+    async fn omega_workspaces_patch_uses_the_section_version_on_every_retry() {
+        struct WorkspaceGateway(Mutex<usize>);
+
+        impl GatewayTransport for WorkspaceGateway {
+            fn send(
+                &self,
+                request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                let mut count = self.0.lock().unwrap();
+                let remote_version = if *count < 2 { 4 } else { 5 };
+                let (status, body) = if request.method == GatewayMethod::Get {
+                    (
+                        200,
+                        json!({"data":{
+                            "profile_id":7,"version":20,"updated_at":"2026-12-09T12:00:00Z",
+                            "settings":{"workspaces":[workspace_to_wire(&ws("one","Before","blue"))]},
+                            "sections":{"workspaces":{"version":remote_version,"updated_at":"2026-12-09T12:00:00Z","updated_by":"desktop"}}
+                        }}),
+                    )
+                } else {
+                    assert_eq!(request.method, GatewayMethod::Patch);
+                    assert_eq!(request.path, "/profiles/7/settings");
+                    let sent: Value =
+                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                    assert_eq!(sent["sections"]["workspaces"]["version"], remote_version);
+                    assert_eq!(sent["sections"]["workspaces"]["value"][0]["name"], "After");
+                    if *count == 1 {
+                        (
+                            409,
+                            json!({"error":{"code":SETTINGS_VERSION_CONFLICT,"message":"conflict"}}),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({"data":{
+                                "profile_id":7,"version":21,"updated_at":"2026-12-09T12:00:00Z",
+                                "settings":{"workspaces":sent["sections"]["workspaces"]["value"]},
+                                "sections":{"workspaces":{"version":6,"updated_at":"2026-12-09T12:00:00Z","updated_by":"phone"}}
+                            }}),
+                        )
+                    }
+                };
+                *count += 1;
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status,
+                        body: body.to_string(),
+                    })
+                })
+            }
+        }
+
+        let transport = WorkspaceGateway(Mutex::new(0));
+        let profile = OrbitProfileClient::new(Arc::new(transport));
+        let base = [ws("one", "Before", "blue")];
+        let local = [ws("one", "After", "blue")];
+        let saved = profile
+            .push_workspaces_merged(7, &base, &local, 20)
+            .await
+            .unwrap();
+        assert_eq!(saved.workspaces, local);
     }
 
     #[tokio::test]

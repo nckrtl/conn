@@ -9,13 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
-    OrbitNode, OrbitPairingTicket, OrbitPanelDescriptor, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore, OrbitSyncSnapshot,
-    OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
-    ProfileAppearanceMode, ProfileError, ProfilePanelsSection, ProfileThemeAppearance,
-    ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
-    merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
-    parse_profile_panels, to_gateway_form,
+    OrbitNode, OrbitPanelDescriptor, OrbitProfile, OrbitProfileClient, OrbitProfileSettings,
+    OrbitProjectsClient, OrbitSessionStore, OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION,
+    PROFILE_SCHEMA_VERSION, ProfileAppearance, ProfileAppearanceMode, ProfileError,
+    ProfilePanelsSection, ProfileThemeAppearance, ProfileThemeSlot, SectionMeta, SectionPatch,
+    ThemeSlotSource, extract_section, merge_appearance, merge_device_section,
+    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, to_gateway_form,
 };
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
@@ -246,6 +245,27 @@ impl OrbitSyncState {
         Some((effects, app_backup, desktop_backup))
     }
 
+    pub(crate) fn apply_fleet(&mut self, mut fleet: OrbitFleet) {
+        let mut new_instance = false;
+        for target in &fleet.instances {
+            if self.sessions.sessions.contains_key(&target.server_id) {
+                new_instance |= self
+                    .sessions
+                    .instance_server_ids
+                    .insert(target.server_id.clone());
+            }
+        }
+        if new_instance {
+            self.persist_sessions();
+        }
+        for session in self.sessions.sessions.values().filter(|session| {
+            !session.bearer.is_empty() && !self.sessions.is_instance(&session.server_id)
+        }) {
+            fleet.include_saved_node(&session.server_id, &session.label, &session.url);
+        }
+        self.fleet = fleet;
+    }
+
     /// Applies a completed fetch from the Orbit Gateway and returns optional UI adopt effects.
     pub(crate) fn apply_fetch(
         &mut self,
@@ -258,7 +278,7 @@ impl OrbitSyncState {
         }
         self.node = Some(result.node.clone());
         self.profiles = result.profiles;
-        self.fleet = result.fleet;
+        self.apply_fleet(result.fleet);
 
         let Some(profile) = result.node.profile else {
             self.status = OrbitSyncStatus::Unbound {
@@ -859,13 +879,13 @@ pub(crate) async fn force_push_profile_sections(
     client.patch_sections(profile_id, &patches).await
 }
 
-/// Mints a one-time pairing URL for an Orbit Node or Instance.
-pub(crate) async fn mint_orbit_pairing(
+/// Retrieves the held bearer session for an Orbit Instance.
+pub(crate) async fn orbit_held_session(
     server_id: String,
-) -> Result<OrbitPairingTicket, ProfileError> {
+) -> Result<conn_desktop::orbit::OrbitHeldSession, ProfileError> {
     let client =
         OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.mint_pairing(&server_id).await
+    client.held_session(&server_id).await
 }
 
 /// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Orbit NATS
@@ -879,10 +899,10 @@ pub(crate) async fn fetch_orbit_fleet(
 }
 
 /// Requests Orbit to wake a stopped Instance (`POST /api/v1/instances/{id}/wake`).
-pub(crate) async fn wake_orbit_instance(instance_id: i64) -> Result<Option<i64>, ProfileError> {
+pub(crate) async fn wake_orbit_instance(instance_id: i64) -> Result<(), ProfileError> {
     let client =
         OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.wake_instance(instance_id).await
+    client.wake_and_wait_instance(instance_id).await
 }
 
 /// Persists a panel's active `previewUrl` route override (or clears it with `None`) in the bound

@@ -91,7 +91,7 @@ impl GatewayRequest {
         Self::with_method(GatewayMethod::Patch, path)
     }
 
-    /// A `DELETE` below `/api/v1/conn` (allowed only on `/reservations/{id}`).
+    /// Constructs a DELETE request. Omega currently exposes no allowed DELETE calls.
     pub fn delete(path: impl Into<String>) -> Self {
         Self::with_method(GatewayMethod::Delete, path)
     }
@@ -214,7 +214,7 @@ pub fn platform_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
         .with_no_client_auth())
 }
 
-fn http_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+pub(crate) fn http_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     let mut config = platform_tls_config()?;
     // Workspace `reqwest` enables HTTP/1.1 (`default-features = false`); advertise ALPN `http/1.1`
     // explicitly because `use_preconfigured_tls` bypasses reqwest's automatic ALPN setup.
@@ -361,38 +361,34 @@ pub fn checked_url_with_base(base: &Url, request: &GatewayRequest) -> Result<Url
             "The Gateway idempotency key is not valid.".to_owned(),
         ));
     }
+    if !is_allowed_conn_query(request) {
+        return Err(GatewayError::QueryNotAllowed);
+    }
     let url = if request.root {
         resolve_root_url_with_base(base, request)
     } else {
         resolve_conn_url_with_base(base, &request.path)
     };
-    let url = url.ok_or(GatewayError::PathNotAllowed)?;
-    if !request.root && !is_allowed_conn_query(request) {
-        return Err(GatewayError::QueryNotAllowed);
-    }
-    Ok(url)
+    url.ok_or(GatewayError::PathNotAllowed)
 }
 
-/// `DELETE` is only permitted on non-root `/reservations/{id}` (matching `orbitGateway.ts`).
+/// Checks the method and path against the appropriate Omega API namespace.
 #[must_use]
 pub fn is_allowed_conn_method(request: &GatewayRequest) -> bool {
-    if request.method != GatewayMethod::Delete {
-        return true;
-    }
     if request.root {
-        return false;
+        return is_root_call(request.method, &request.path);
     }
-    let Some(parts) = segments(&request.path) else {
-        return false;
-    };
+    use GatewayMethod::*;
     matches!(
-        parts.as_slice(),
-        ["reservations", id]
-            if (1..=64).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    )
+        (request.method, segments(&request.path).as_deref()),
+        (Get, Some(["me" | "profiles"]))
+            | (Put, Some(["me", "profile"]))
+            | (Post, Some(["profiles"]))
+    ) || match (request.method, segments(&request.path).as_deref()) {
+        (Get | Patch, Some(["profiles", id, "settings"])) => is_orbit_id(id),
+        (Get, Some(["environments", id, "session"])) => is_key(id),
+        _ => false,
+    }
 }
 
 /// `^\/[A-Za-z0-9/_.%-]{0,512}$`
@@ -455,7 +451,17 @@ pub fn resolve_conn_url(path: &str) -> Option<Url> {
 
 /// The Gateway URL for a Conn path under `base`, or `None` when the path would leave `/api/v1/conn`.
 pub fn resolve_conn_url_with_base(base: &Url, path: &str) -> Option<Url> {
-    if has_unsafe_segment(path) {
+    if !is_request_path(path)
+        || has_unsafe_segment(path)
+        || ![
+            GatewayMethod::Get,
+            GatewayMethod::Post,
+            GatewayMethod::Put,
+            GatewayMethod::Patch,
+        ]
+        .into_iter()
+        .any(|method| is_allowed_conn_method(&GatewayRequest::with_method(method, path)))
+    {
         return None;
     }
     let origin = base.origin().ascii_serialization();
@@ -464,10 +470,13 @@ pub fn resolve_conn_url_with_base(base: &Url, path: &str) -> Option<Url> {
     (inside && url.origin() == base.origin()).then_some(url)
 }
 
-/// `^[1-9][0-9]{0,15}$`
+/// Positive numeric Orbit resource ID.
 pub(crate) fn is_orbit_id(value: &str) -> bool {
     let bytes = value.as_bytes();
-    (1..=16).contains(&bytes.len()) && bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit)
+    !bytes.is_empty()
+        && bytes[0] != b'0'
+        && bytes.iter().all(u8::is_ascii_digit)
+        && value.parse::<i64>().is_ok()
 }
 
 /// Splits `path` into segments after the leading slash.
@@ -486,519 +495,184 @@ fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// The exact calls below `/api/v1`: projects, lifecycle reads and wake, realtime discovery,
-/// and insights.
+fn is_key(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_operation_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, b)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// The exact calls below `/api/v1`.
 fn is_root_call(method: GatewayMethod, path: &str) -> bool {
-    let Some(parts) = segments(path) else {
-        return false;
-    };
-    match (method, parts.as_slice()) {
-        (GatewayMethod::Get, ["projects"]) => true,
-        (GatewayMethod::Post, ["instances", id, "wake"]) => is_orbit_id(id),
-        (GatewayMethod::Get, ["operations", id]) => is_orbit_id(id),
-        (GatewayMethod::Get, ["realtime"]) => true,
+    use GatewayMethod::*;
+    match (method, segments(path).as_deref()) {
+        (
+            Get,
+            Some(["projects" | "nodes" | "instances" | "tasks" | "task-insights" | "realtime"]),
+        )
+        | (Post, Some(["instances"]))
+        | (Post, Some(["realtime", "auth"])) => true,
+        (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        (Get, Some(["operations", id])) => is_operation_id(id),
         _ => false,
     }
 }
 
-/// The Gateway URL of an allowed call below `/api/v1`, or `None` for anything else.
+/// The Gateway URL of an allowed call below `/api/v1`.
 pub fn resolve_root_url(request: &GatewayRequest) -> Option<Url> {
     resolve_root_url_with_base(&gateway_base()?, request)
 }
 
-/// The Gateway URL of an allowed call below `/api/v1` under `base`, or `None` for anything else.
+/// The Gateway URL of an allowed call below `/api/v1` under `base`.
 pub fn resolve_root_url_with_base(base: &Url, request: &GatewayRequest) -> Option<Url> {
+    if !is_root_call(request.method, &request.path) || !is_allowed_conn_query(request) {
+        return None;
+    }
     let origin = base.origin().ascii_serialization();
-    if request.method == GatewayMethod::Get && request.path == "/task-insights" {
-        return if is_task_insights_query(&request.query) {
-            Url::parse(&format!("{origin}/api/v1/task-insights")).ok()
-        } else {
-            None
-        };
-    }
-    if !request.query.is_empty() {
-        return None;
-    }
-    if !is_root_call(request.method, &request.path) {
-        return None;
-    }
     Url::parse(&format!("{origin}/api/v1{}", request.path)).ok()
 }
 
-/// `^[a-z0-9-]{1,63}$`: Orbit's Instance name rule.
-fn is_name_check_value(value: &str) -> bool {
-    (1..=63).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-const ORBIT_BRANCH_QUERY_MAX_LENGTH: usize = 200;
-
-/// A bounded, printable branch search. Length counts UTF-16 units, as JavaScript does.
-fn is_branch_query_value(value: &str) -> bool {
-    let length = value.encode_utf16().count();
-    (1..=ORBIT_BRANCH_QUERY_MAX_LENGTH).contains(&length)
-        && !value.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
-}
-
-/// `^[a-z_]{1,32}$`
-fn is_status_value(value: &str) -> bool {
-    (1..=32).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-}
-
-/// `^[1-9][0-9]?$|^100$`
-fn is_limit_value(value: &str) -> bool {
-    value == "100"
-        || (matches!(value.len(), 1 | 2)
-            && !value.starts_with('0')
-            && value.bytes().all(|b| b.is_ascii_digit()))
-}
-
-type ValueRule = fn(&str) -> bool;
-
-/// The query rules of one Conn path: each key with its value rule, and whether keys are optional.
-fn conn_query_spec(
-    method: GatewayMethod,
-    path: &str,
-) -> Option<(&'static [(&'static str, ValueRule)], bool)> {
-    if method != GatewayMethod::Get {
-        return None;
-    }
-    let parts = segments(path)?;
-    match parts.as_slice() {
-        ["projects"] => Some((&[("include_unavailable", |v| v == "1")], false)),
-        ["projects", id, "instances", "check"] if is_orbit_id(id) => {
-            Some((&[("name", is_name_check_value)], false))
-        }
-        ["projects", id, "branches"] if is_orbit_id(id) => {
-            Some((&[("query", is_branch_query_value)], false))
-        }
-        ["tasks"] => Some((
-            &[
-                ("project", is_orbit_id),
-                ("instance", is_orbit_id),
-                ("status", is_status_value),
-                ("limit", is_limit_value),
-                ("cursor", is_orbit_id),
-            ],
-            true,
-        )),
-        _ => None,
-    }
-}
-
-/// Whether the request's query may go to the Gateway; no query always may.
+/// Checks the query for this Omega endpoint.
 pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
     if request.query.is_empty() {
         return true;
     }
-    let Some((rules, optional)) = conn_query_spec(request.method, &request.path) else {
-        return false;
-    };
-    if !optional && request.query.len() != rules.len() {
+    if !request.root || request.method != GatewayMethod::Get {
         return false;
     }
-    request.query.iter().all(|(key, value)| {
-        rules
-            .iter()
-            .find(|(name, _)| name == key)
-            .is_some_and(|(_, rule)| rule(value))
-    })
+    if request.path == "/task-insights" {
+        return is_task_insights_query(&request.query);
+    }
+    request
+        .query
+        .iter()
+        .all(|(key, value)| match (request.path.as_str(), key.as_str()) {
+            ("/tasks", "project_id") => is_orbit_id(value),
+            ("/tasks", "needs_attention") => matches!(value.as_str(), "true" | "false"),
+            ("/tasks", "status") => matches!(
+                value.as_str(),
+                "backlog"
+                    | "todo"
+                    | "running"
+                    | "reviewing"
+                    | "waiting_for_review"
+                    | "completed"
+                    | "failed"
+                    | "cancelled"
+            ),
+            ("/tasks" | "/nodes" | "/instances" | "/projects", "limit") => {
+                value.parse::<u16>().is_ok_and(|n| (1..=200).contains(&n))
+            }
+            ("/tasks" | "/nodes" | "/instances" | "/projects", "cursor") => {
+                (1..=1024).contains(&value.len()) && !value.chars().any(char::is_control)
+            }
+            ("/instances" | "/projects", "node") | ("/instances", "project") => is_key(value),
+            _ => false,
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn get(path: &str, query: &[(&str, &str)]) -> GatewayRequest {
-        let mut request = GatewayRequest::get(path);
-        for (key, value) in query {
-            request = request.with_query(*key, *value);
-        }
-        request
-    }
-
-    fn root(method: GatewayMethod, path: &str, body: Option<serde_json::Value>) -> GatewayRequest {
-        GatewayRequest {
-            method,
-            body: body.map(|value| value.to_string()),
-            ..GatewayRequest::get(path).at_root()
-        }
-    }
-
-    fn conn_path(path: &str) -> Option<String> {
-        resolve_conn_url(path).map(|url| url.path().to_owned())
-    }
-
     #[test]
-    fn keeps_ordinary_conn_paths_below_the_prefix() {
-        assert_eq!(conn_path("/me").as_deref(), Some("/api/v1/conn/me"));
-        assert_eq!(
-            conn_path("/instances/41/destroy").as_deref(),
-            Some("/api/v1/conn/instances/41/destroy")
-        );
-        assert_eq!(
-            conn_path("/profiles/1/settings").as_deref(),
-            Some("/api/v1/conn/profiles/1/settings")
-        );
-        assert_eq!(conn_path("/").as_deref(), Some("/api/v1/conn/"));
-    }
-
-    #[test]
-    fn rejects_traversal() {
-        for path in [
-            "/../nodes",
-            "/../../../v1/nodes",
-            "/./me",
-            "/..",
-            "/%2e%2e/nodes",
-            "/%2E%2E/nodes",
-            "/.%2e/nodes",
-            "/%2e/me",
-            "/profiles/%2e%2e/%2e%2e/nodes",
-            "/..%2fnodes",
-            "/%2e%2e%2fnodes",
-            "/%",
-            "/%zz",
-        ] {
-            assert_eq!(resolve_conn_url(path), None, "{path}");
-        }
-    }
-
-    #[test]
-    fn allows_dots_inside_a_segment_name() {
-        assert_eq!(
-            conn_path("/profiles/a..b").as_deref(),
-            Some("/api/v1/conn/profiles/a..b")
-        );
-    }
-
-    #[test]
-    fn lets_a_request_without_a_query_through() {
-        assert!(is_allowed_conn_query(&get("/me", &[])));
-        assert!(is_allowed_conn_query(&get("/projects", &[])));
-    }
-
-    #[test]
-    fn allows_the_listed_queries() {
-        let long = "a".repeat(200);
+    fn permits_only_the_omega_methods_and_namespaces() {
+        let operation = "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec";
         for request in [
-            get("/projects/66/instances/check", &[("name", "pricing-page")]),
-            get("/projects/66/instances/check", &[("name", "default")]),
-            get("/projects", &[("include_unavailable", "1")]),
-            get("/projects/66/branches", &[("query", "feature/Login")]),
-            get("/projects/66/branches", &[("query", &long)]),
-            get("/projects/66/branches", &[]),
-            get("/tasks", &[("project", "78"), ("limit", "100")]),
-            get(
-                "/tasks",
-                &[
-                    ("project", "78"),
-                    ("instance", "3599"),
-                    ("status", "waiting_for_review"),
-                    ("cursor", "5700"),
-                ],
-            ),
+            GatewayRequest::get("/tasks")
+                .at_root()
+                .with_query("project_id", "7")
+                .with_query("cursor", "4-_opaque"),
+            GatewayRequest::get("/tasks/42").at_root(),
+            GatewayRequest::get("/task-insights")
+                .at_root()
+                .with_query("period", "24h"),
+            GatewayRequest::get("/nodes")
+                .at_root()
+                .with_query("limit", "200"),
+            GatewayRequest::get("/instances")
+                .at_root()
+                .with_query("project", "conn"),
+            GatewayRequest::post("/instances").at_root(),
+            GatewayRequest::post("/instances/42/wake").at_root(),
+            GatewayRequest::get("/projects").at_root(),
+            GatewayRequest::get(operation).at_root(),
+            GatewayRequest::get("/realtime").at_root(),
+            GatewayRequest::post("/realtime/auth").at_root(),
+            GatewayRequest::get("/me"),
+            GatewayRequest::put("/me/profile"),
+            GatewayRequest::get("/profiles"),
+            GatewayRequest::post("/profiles"),
+            GatewayRequest::get("/profiles/1/settings"),
+            GatewayRequest::patch("/profiles/1/settings"),
+            GatewayRequest::get("/environments/d0b0-1/session"),
         ] {
-            assert!(is_allowed_conn_query(&request), "{request:?}");
+            let url = checked_url(&request).expect("allowed");
+            let namespace = if request.root {
+                "/api/v1"
+            } else {
+                "/api/v1/conn"
+            };
+            assert_eq!(url.path(), format!("{namespace}{}", request.path));
         }
-    }
-
-    #[test]
-    fn refuses_other_queries() {
-        let long_name = "a".repeat(64);
-        let long_branch = "a".repeat(201);
-        let cases = [
-            (
-                "another key",
-                get("/projects/66/instances/check", &[("query", "x")]),
-            ),
-            (
-                "an extra key",
-                get(
-                    "/projects/66/instances/check",
-                    &[("name", "a"), ("limit", "5")],
-                ),
-            ),
-            (
-                "a bad name",
-                get("/projects/66/instances/check", &[("name", "Bad Name")]),
-            ),
-            (
-                "a long name",
-                get("/projects/66/instances/check", &[("name", &long_name)]),
-            ),
-            (
-                "an empty name",
-                get("/projects/66/instances/check", &[("name", "")]),
-            ),
-            (
-                "a non-numeric project",
-                get("/projects/x/instances/check", &[("name", "a")]),
-            ),
-            (
-                "include_unavailable=true",
-                get("/projects", &[("include_unavailable", "true")]),
-            ),
-            (
-                "include_unavailable=0",
-                get("/projects", &[("include_unavailable", "0")]),
-            ),
-            (
-                "include_unavailable with another key",
-                get("/projects", &[("include_unavailable", "1"), ("a", "b")]),
-            ),
-            (
-                "a query on another path",
-                get("/environments", &[("include_unavailable", "1")]),
-            ),
-            (
-                "a long branch search",
-                get("/projects/66/branches", &[("query", &long_branch)]),
-            ),
-            (
-                "an empty branch search",
-                get("/projects/66/branches", &[("query", "")]),
-            ),
-            (
-                "a control character",
-                get("/projects/66/branches", &[("query", "a\nb")]),
-            ),
-            (
-                "another key on branches",
-                get("/projects/66/branches", &[("name", "main")]),
-            ),
-            (
-                "an extra key on branches",
-                get("/projects/66/branches", &[("query", "a"), ("limit", "5")]),
-            ),
-            (
-                "branches of a non-numeric project",
-                get("/projects/x/branches", &[("query", "a")]),
-            ),
-            (
-                "another key on tasks",
-                get("/tasks", &[("project", "78"), ("search", "a")]),
-            ),
-            (
-                "a task list limit over 100",
-                get("/tasks", &[("limit", "101")]),
-            ),
-            (
-                "a non-numeric task cursor",
-                get("/tasks", &[("cursor", "abc")]),
-            ),
-            (
-                "a query on one task",
-                get("/tasks/5753", &[("project", "78")]),
-            ),
-            (
-                "a POST",
-                GatewayRequest {
-                    method: GatewayMethod::Post,
-                    ..get("/projects", &[("include_unavailable", "1")])
-                },
-            ),
-        ];
-        for (label, request) in cases {
-            assert!(!is_allowed_conn_query(&request), "{label}");
-        }
-    }
-
-    #[test]
-    fn allows_the_exact_root_routes() {
-        assert_eq!(
-            resolve_root_url(&root(GatewayMethod::Get, "/projects", None))
-                .map(|url| url.to_string())
-                .as_deref(),
-            Some("https://gateway.orbit/api/v1/projects")
-        );
-        assert_eq!(
-            resolve_root_url(&root(GatewayMethod::Post, "/instances/41/wake", None))
-                .map(|url| url.to_string())
-                .as_deref(),
-            Some("https://gateway.orbit/api/v1/instances/41/wake")
-        );
-        assert_eq!(
-            resolve_root_url(&root(GatewayMethod::Get, "/operations/501", None))
-                .map(|url| url.to_string())
-                .as_deref(),
-            Some("https://gateway.orbit/api/v1/operations/501")
-        );
-        assert_eq!(
-            resolve_root_url(&root(GatewayMethod::Get, "/realtime", None))
-                .map(|url| url.path().to_owned())
-                .as_deref(),
-            Some("/api/v1/realtime")
-        );
-    }
-
-    #[test]
-    fn refuses_other_root_routes() {
-        use GatewayMethod::{Get, Post};
-        let body = |value: serde_json::Value| Some(value);
-        let cases = [
-            root(Post, "/projects", None),
-            root(Get, "/instances/41/wake", None),
-            root(Post, "/realtime", None),
-            root(Get, "/broadcasting/auth", None),
-            root(Post, "/broadcasting/auth", None),
-            root(
-                Post,
-                "/broadcasting/auth",
-                body(serde_json::json!({ "socket_id": "1.2", "channel_name": "private-orbit" })),
-            ),
-            root(Post, "/instances/41/sleep", None),
-            root(Post, "/instances/41/destroy", None),
-            root(Post, "/operations/501", None),
-            root(Post, "/operations/501/cancel", None),
-            root(Get, "/instances/0/wake", None),
-            root(Post, "/instances/41/wake/../../nodes", None),
-            root(Post, "/conn/instances/41/destroy", None),
-        ];
-        for request in cases {
-            assert_eq!(resolve_root_url(&request), None, "{request:?}");
-        }
-    }
-
-    #[test]
-    fn refuses_a_query_on_an_allowed_root_call() {
-        let request =
-            root(GatewayMethod::Get, "/operations/501", None).with_query("include", "steps");
-        assert_eq!(resolve_root_url(&request), None);
-    }
-
-    #[test]
-    fn allows_the_board_insights_with_a_period_and_one_project_only() {
-        let insights = |query: &[(&str, &str)], method: GatewayMethod| {
-            let mut request = root(method, "/task-insights", None);
-            for (key, value) in query {
-                request = request.with_query(*key, *value);
-            }
-            resolve_root_url(&request).map(|url| url.path().to_owned())
-        };
-        let ok = Some("/api/v1/task-insights".to_owned());
-        assert_eq!(insights(&[], GatewayMethod::Get), ok);
-        assert_eq!(
-            insights(
-                &[("period", "7d"), ("project_id", "78")],
-                GatewayMethod::Get
-            ),
-            ok
-        );
-        for period in super::super::tasks::InsightsPeriod::ALL {
+        for request in [
+            GatewayRequest::get("/tasks"),
+            GatewayRequest::post("/tasks").at_root(),
+            GatewayRequest::get("/environments"),
+            GatewayRequest::get("/projects/42/branches"),
+            GatewayRequest::post("/environments/example/pairings"),
+            GatewayRequest::get("/environments/%2f/session"),
+            GatewayRequest::get("/environments/%2e%2e/session"),
+            GatewayRequest::get("/environments/../session"),
+            GatewayRequest::get("/environments//session"),
+            GatewayRequest::get("/environments/example/session?x=1"),
+            GatewayRequest::get("/%2e%2e/tasks").at_root(),
+            GatewayRequest::get("//other-host/nodes").at_root(),
+            GatewayRequest::get("/operations/42").at_root(),
+            GatewayRequest::put("/profiles/1/settings"),
+        ] {
             assert_eq!(
-                insights(&[("period", period.as_str())], GatewayMethod::Get),
-                ok
-            );
-            assert_eq!(
-                insights(
-                    &[("period", period.as_str()), ("project_id", "78")],
-                    GatewayMethod::Get
-                ),
-                ok
+                checked_url(&request),
+                Err(GatewayError::PathNotAllowed),
+                "{request:?}"
             );
         }
-        assert_eq!(insights(&[("period", "24h")], GatewayMethod::Get), ok);
-        assert_eq!(insights(&[("period", "90d")], GatewayMethod::Get), None);
-        assert_eq!(insights(&[("project_id", "0")], GatewayMethod::Get), None);
-        assert_eq!(
-            insights(&[("period", "30d"), ("search", "x")], GatewayMethod::Get),
-            None
-        );
-        assert_eq!(insights(&[("period", "30d")], GatewayMethod::Post), None);
+        for request in [
+            GatewayRequest::get("/tasks")
+                .at_root()
+                .with_query("instance", "1"),
+            GatewayRequest::get("/tasks")
+                .at_root()
+                .with_query("limit", "201"),
+            GatewayRequest::get("/task-insights")
+                .at_root()
+                .with_query("period", "all"),
+            GatewayRequest::get("/profiles").with_query("token", "value"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
     }
 
     #[test]
-    fn checks_the_whole_request_with_conn_error_strings() {
-        let error = |request: GatewayRequest| checked_url(&request).err().map(|e| e.to_string());
-        assert_eq!(
-            error(get("/../nodes", &[])).as_deref(),
-            Some(PATH_NOT_ALLOWED)
-        );
-        assert_eq!(
-            error(get("/me?x=1", &[])).as_deref(),
-            Some(PATH_NOT_ALLOWED)
-        );
-        assert_eq!(
-            error(get("/tasks", &[("search", "a")])).as_deref(),
-            Some(QUERY_NOT_ALLOWED)
-        );
-        assert_eq!(error(get("/tasks", &[("limit", "5")])), None);
-        assert_eq!(
-            checked_url(&get("/tasks", &[("limit", "5"), ("project", "78")]))
-                .map(|url| url.to_string())
-                .ok()
-                .as_deref(),
-            Some("https://gateway.orbit/api/v1/conn/tasks")
-        );
-        assert_eq!(GatewayError::Timeout.to_string(), TIMED_OUT);
-    }
-
-    #[test]
-    fn builds_platform_verified_tls_config_and_gateway_client() {
-        let ws_tls = platform_tls_config().expect("platform TLS config builds without default");
-        assert!(
-            ws_tls.alpn_protocols.is_empty(),
-            "WebSocket TLS config leaves ALPN unset for HTTP/1.1 Upgrade"
-        );
-
-        let http_tls = http_tls_config().expect("HTTP platform TLS config builds");
-        assert_eq!(
-            http_tls.alpn_protocols,
-            vec![b"http/1.1".to_vec()],
-            "HTTP TLS config advertises http/1.1 ALPN"
-        );
-
-        OrbitGateway::new().expect("OrbitGateway builds with platform TLS verifier");
-    }
-
-    #[test]
-    fn supports_custom_gateway_base_url_and_reservation_delete_allowlist() {
-        let custom = OrbitGateway::with_base_url("https://gateway.staging.orbit:8443/ignored/")
-            .expect("custom gateway URL builds");
-        assert_eq!(
-            custom.base_url().as_str(),
-            "https://gateway.staging.orbit:8443/",
-            "base URL normalizes to origin"
-        );
-        assert_eq!(
-            checked_url_with_base(custom.base_url(), &GatewayRequest::get("/me"))
-                .expect("conn route resolves under custom origin")
-                .as_str(),
-            "https://gateway.staging.orbit:8443/api/v1/conn/me"
-        );
-        assert_eq!(
-            checked_url_with_base(
-                custom.base_url(),
-                &GatewayRequest::get("/projects").at_root()
-            )
-            .expect("root route resolves under custom origin")
-            .as_str(),
-            "https://gateway.staging.orbit:8443/api/v1/projects"
-        );
-        assert!(
-            OrbitGateway::with_base_url("ftp://gateway.orbit").is_err(),
-            "non-http(s) gateway URL must be rejected"
-        );
-
-        let allowed_delete = GatewayRequest::delete("/reservations/res-123-abc");
-        assert_eq!(
-            checked_url(&allowed_delete)
-                .expect("DELETE /reservations/{id} is allowed")
-                .as_str(),
-            "https://gateway.orbit/api/v1/conn/reservations/res-123-abc"
-        );
-        assert_eq!(
-            checked_url(&GatewayRequest::delete("/profiles/1")),
-            Err(GatewayError::PathNotAllowed),
-            "DELETE outside /reservations/{{id}} must be rejected"
-        );
-        assert_eq!(
-            checked_url(&GatewayRequest::delete("/reservations/res-1").at_root()),
-            Err(GatewayError::PathNotAllowed),
-            "root DELETE must be rejected"
-        );
+    fn initializes_platform_tls_and_keeps_a_custom_gateway_origin() {
+        assert!(platform_tls_config().is_ok());
+        let client = OrbitGateway::with_base_url("http://127.0.0.1:8080/path").unwrap();
+        let url = checked_url_with_base(client.base_url(), &GatewayRequest::get("/me")).unwrap();
+        assert_eq!(url.as_str(), "http://127.0.0.1:8080/api/v1/conn/me");
     }
 }

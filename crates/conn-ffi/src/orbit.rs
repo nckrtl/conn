@@ -31,14 +31,13 @@ use conn_orbit::{
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
     OrbitBranchSelection, OrbitBranches, OrbitConnProject, OrbitConnProjectCheck,
     OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway, OrbitInstanceNameCheck,
-    OrbitInstanceNameReason, OrbitNode, OrbitPairingTicket, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitRealtimeEvent, OrbitReservation, OrbitReservationState,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
-    OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
-    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, TasksFollower, TasksInvalidation,
-    TasksLiveStatus, ThemeSlotSource, check_bearer_session, extract_section, follow_orbit_tasks,
-    orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
-    workspace_matches_project,
+    OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient, OrbitProfileSettings,
+    OrbitRealtimeEvent, OrbitReservation, OrbitReservationState, OrbitServerTarget,
+    OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient, OrbitThreadStartClient, OrbitWorkspace,
+    ProfileAppearance, ProfileAppearanceMode, ProfileCustomTheme, ProfileThemeAppearance,
+    ProfileThemeSlot, TasksFollower, TasksInvalidation, TasksLiveStatus, ThemeSlotSource,
+    check_bearer_session, extract_section, follow_orbit_tasks, orbit_thread_instance_name,
+    parse_profile_appearance, select_primary_agent_node, workspace_matches_project,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -1175,7 +1174,7 @@ impl From<&TaskAttention> for FfiTaskAttention {
         Self {
             kind: value.kind.into(),
             question: value.question.clone(),
-            reason: value.reason.clone(),
+            reason: value.message.clone().or_else(|| value.reason.clone()),
         }
     }
 }
@@ -1644,7 +1643,7 @@ struct RealtimeHandle {
     /// Keeps the follower alive; the feed and the renewal task hold it weakly.
     _follower: Arc<TasksFollower>,
     forward_task: JoinHandle<()>,
-    /// Binds and renews the private profile channel; holds the follower only weakly.
+    /// Checks the current profile binding; holds the follower only weakly.
     profile_channel_task: JoinHandle<()>,
 }
 
@@ -1655,9 +1654,7 @@ impl Drop for RealtimeHandle {
     }
 }
 
-/// How often `start_realtime` reads `GET /api/v1/conn/me` again for a fresh profile channel
-/// key: the Gateway's key lasts 15 minutes (`ConnProfileEvents::LifetimeMinutes`) and Orbit
-/// renews it every 5 (`ConnProfileEvents::RenewalMinutes`), as the desktop app does.
+/// How often the app rereads the current profile binding.
 const PROFILE_CHANNEL_RENEWAL: Duration = Duration::from_secs(5 * 60);
 /// The wait before trying `/conn/me` again after it failed.
 const PROFILE_CHANNEL_RETRY: Duration = Duration::from_secs(30);
@@ -1695,6 +1692,7 @@ impl ProfileChannelFeed {
             let follower = feed.follower.lock().ok().and_then(|weak| weak.upgrade());
             if let Some(follower) = follower {
                 follower.set_profile_channel(node.profile_channel.clone());
+                follower.set_profile_id(node.profile.as_ref().map(|profile| profile.id));
             }
             Ok(node)
         });
@@ -1720,7 +1718,6 @@ pub struct OrbitCore {
     runtime: Option<tokio::runtime::Runtime>,
     runtime_handle: tokio::runtime::Handle,
     transport: Arc<dyn GatewayTransport>,
-    reservation_pairings: Arc<Mutex<HashMap<String, OrbitPairingTicket>>>,
     realtime: Mutex<Option<RealtimeHandle>>,
     profile_channels: Arc<ProfileChannelFeed>,
 }
@@ -1786,7 +1783,6 @@ impl OrbitCore {
             runtime: Some(runtime),
             runtime_handle,
             transport,
-            reservation_pairings: Arc::new(Mutex::new(HashMap::new())),
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
         }))
@@ -1811,11 +1807,8 @@ impl OrbitCore {
         let mut status_rx = follower.status();
         let mut events_rx = follower.subscribe_events();
 
-        // `conn.profile.updated` arrives on the caller's private `private-conn-profile.<key>`
-        // channel, which `GET /api/v1/conn/me` names. Bind it, and renew it before its key
-        // expires, as the desktop app does. A failed read keeps the channel already bound.
-        // Every `/conn/me` read, this one's and any other's, reaches the follower through
-        // the same ordered feed.
+        // A binding changed elsewhere needs a fresh grant. All /me reads reach the follower
+        // through the same ordered feed.
         let profile_client = self.profile_client();
         let feed = Arc::clone(&self.profile_channels);
         // Attached before the renewal task starts, so its first read reaches this follower.
@@ -2004,6 +1997,38 @@ impl OrbitCore {
             }
         };
         let Some(target) = target else {
+            // Omega lists Instances with Conn endpoints. A previously saved primary Node
+            // still connects directly using its own URL and credential.
+            if let Some(saved) = saved {
+                let (url, bearer) = (saved.server_url.clone(), saved.bearer.clone());
+                let verified = self
+                    .spawn_on_rt(async move { Ok(verify_bearer(url, bearer).await) })
+                    .await;
+                if matches!(verified, Ok(BearerCheckOutcome::Rejected)) {
+                    return FfiOrbitConnectOutcome::failed(
+                        FfiOrbitConnectFailure::PairingRefused,
+                        None,
+                    );
+                }
+                return match ConnCore::start(
+                    saved.server_url.clone(),
+                    FfiCredential::Bearer {
+                        token: saved.bearer,
+                    },
+                    listener,
+                    Some(saved.server_id.clone()),
+                ) {
+                    Ok(core) => FfiOrbitConnectOutcome::Connected {
+                        core,
+                        label: saved.server_url.clone(),
+                        server_id: saved.server_id,
+                        server_url: saved.server_url,
+                    },
+                    Err(error) => {
+                        orbit_connect_failure(&error, FfiOrbitConnectFailure::PairingRefused)
+                    }
+                };
+            }
             return FfiOrbitConnectOutcome::failed(FfiOrbitConnectFailure::NoAgentNode, None);
         };
 
@@ -2084,7 +2109,6 @@ impl OrbitCore {
             runtime: Some(runtime),
             runtime_handle,
             transport: Arc::new(gateway),
-            reservation_pairings: Arc::new(Mutex::new(HashMap::new())),
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
         }))
@@ -2108,7 +2132,7 @@ impl OrbitCore {
         Ok(node.into())
     }
 
-    /// Lists all Orbit Nodes and Instances registered on the Gateway (`GET /api/v1/conn/environments`).
+    /// Lists Conn Servers reported by the Orbit fleet.
     ///
     /// # Errors
     ///
@@ -2144,18 +2168,7 @@ impl OrbitCore {
         .await
     }
 
-    /// Connects a [`ConnCore`] to Orbit environment `server_id` (steps 2–5 of the documented
-    /// Orbit connect flow):
-    /// - Reuses `cached_bearer` when supplied and accepted by `GET /api/auth/session`.
-    /// - Otherwise (no cached bearer, or auth failure on the cached bearer) mints a fresh pairing
-    ///   link once (`mint_pairing`), extracts the base URL + `#token=` pairing code, and starts
-    ///   [`ConnCore`] with [`FfiCredential::PairingCode`]; [`CoreListener::on_bearer_issued`]
-    ///   delivers the resulting bearer token to store per `server_id` in Keychain.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FfiError::Orbit`] if the environment is not found or pairing fails, or any
-    /// [`FfiError`] returned by [`ConnCore::connect`].
+    /// Connects with a valid saved bearer or retrieves the environment's held session.
     pub async fn connect_environment(
         &self,
         server_id: String,
@@ -2199,10 +2212,12 @@ impl OrbitCore {
     pub async fn wake_instance(&self, instance_id: i64) -> Result<Option<i64>, FfiError> {
         let client = self.fleet_client();
         self.spawn_on_rt(async move {
+            // The installed Swift ABI has a nullable numeric Operation ID. Omega uses UUIDs.
             client
-                .wake_instance(instance_id)
+                .wake_and_wait_instance(instance_id)
                 .await
-                .map_err(FfiError::from)
+                .map_err(FfiError::from)?;
+            Ok(None)
         })
         .await
     }
@@ -2341,8 +2356,7 @@ impl OrbitCore {
         .await
     }
 
-    /// Pre-warms a clone reservation while the New Orbit Thread screen is open
-    /// (`POST /api/v1/conn/projects/{project_id}/reservations`).
+    /// Compatibility entry point for older clients that asked Orbit to pre-warm an Instance.
     ///
     /// # Errors
     ///
@@ -2360,8 +2374,7 @@ impl OrbitCore {
         .await
     }
 
-    /// Polls a reservation (`GET /api/v1/conn/reservations/{reservation_id}`) and caches any
-    /// one-time pairing ticket returned once `state == Ready` for use by [`Self::start_project_thread`].
+    /// Compatibility entry point for older clients that hold an Instance reservation ID.
     ///
     /// # Errors
     ///
@@ -2371,23 +2384,17 @@ impl OrbitCore {
         reservation_id: String,
     ) -> Result<FfiOrbitReservation, FfiError> {
         let client = self.thread_start_client();
-        let pairings = Arc::clone(&self.reservation_pairings);
         self.spawn_on_rt(async move {
             let res = client
                 .reservation(&reservation_id)
                 .await
                 .map_err(FfiError::from)?;
-            if let Some(ticket) = res.pairing.clone()
-                && let Ok(mut guard) = pairings.lock()
-            {
-                guard.insert(res.id.clone(), ticket);
-            }
             Ok(FfiOrbitReservation::from(&res))
         })
         .await
     }
 
-    /// Releases an unused pre-warmed reservation (`DELETE /api/v1/conn/reservations/{reservation_id}`).
+    /// Clears a pre-cutover reservation reference.
     ///
     /// # Errors
     ///
@@ -2396,9 +2403,6 @@ impl OrbitCore {
         &self,
         reservation_id: String,
     ) -> Result<Option<i64>, FfiError> {
-        if let Ok(mut guard) = self.reservation_pairings.lock() {
-            guard.remove(&reservation_id);
-        }
         let client = self.thread_start_client();
         self.spawn_on_rt(async move {
             client
@@ -2454,13 +2458,7 @@ impl OrbitCore {
         })
     }
 
-    /// Starts a thread inside an Orbit Project (mirroring `OrbitThreadStartScreen`,
-    /// `orbitThreadStarts.ts`, and `orbitReservations.ts`):
-    /// - `NewInstance`: finalizes a ready `reservation_id` (falling back to creating a new clone
-    ///   Instance if the reservation expired/disappeared), pairs with the clone's `conn-server`,
-    ///   waits for its `/srv/workspace` project, and launches the thread.
-    /// - `ExistingInstance`: wakes the instance if stopped, connects (reusing `cached_bearer` or
-    ///   minting a pairing once), waits for its `/srv/workspace` project, and launches the thread.
+    /// Starts a thread in an existing or newly created Orbit Instance through a held session.
     ///
     /// # Errors
     ///
@@ -2486,12 +2484,6 @@ impl OrbitCore {
                 reservation_id,
                 branch,
             } => {
-                let cached_pairing = reservation_id.as_deref().and_then(|res_id| {
-                    self.reservation_pairings
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.remove(res_id))
-                });
                 let ts_client = self.thread_start_client();
                 let fleet_client = self.fleet_client();
                 let msg_for_name = trimmed.clone();
@@ -2508,7 +2500,7 @@ impl OrbitCore {
                                 instance_name.as_deref(),
                                 &msg_for_name,
                                 reservation_id.as_deref(),
-                                cached_pairing,
+                                None,
                                 wire_branch.as_ref(),
                                 &suffix,
                                 &key_prefix,
@@ -2518,26 +2510,9 @@ impl OrbitCore {
                     })
                     .await?;
 
-                let core = if let Some(ticket) = prepared.pairing {
-                    if let Some(code) = ticket.pairing_code() {
-                        let url = ticket
-                            .http_base_url()
-                            .map(|u| u.to_string())
-                            .unwrap_or_else(|| prepared.server_url.clone());
-                        ConnCore::start(
-                            url,
-                            FfiCredential::PairingCode { code },
-                            listener,
-                            Some(prepared.environment_id.clone()),
-                        )?
-                    } else {
-                        self.connect_environment(prepared.environment_id.clone(), None, listener)
-                            .await?
-                    }
-                } else {
-                    self.connect_environment(prepared.environment_id.clone(), None, listener)
-                        .await?
-                };
+                let core = self
+                    .connect_environment(prepared.environment_id.clone(), None, listener)
+                    .await?;
 
                 let clone_project_id = core
                     .wait_for_project(ORBIT_CLONE_WORKSPACE, CLONE_READY_TIMEOUT)
@@ -2700,9 +2675,6 @@ pub(crate) mod tests {
     use conn_orbit::fixtures::{FixtureScenario, FixtureTransport};
     use conn_orbit::gateway::{
         BoxFuture, GatewayError, GatewayMethod, GatewayRequest, GatewayResponse,
-    };
-    use conn_orbit::realtime::{
-        NatsEvents, NatsOpener, NatsProfileNotices, ProfileNatsOpener, ProfileNoticeDelivery,
     };
     use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
     use futures::{SinkExt, StreamExt};
@@ -3003,14 +2975,13 @@ pub(crate) mod tests {
 
     #[test]
     fn maps_me_fleet_primary_agent_profiles_and_bound_profile() {
-        let transport = MockGateway::new(|req| match (req.method, req.path.as_str()) {
+        let transport = MockGateway::new(|req| {
+            match (req.method, req.path.as_str()) {
             (GatewayMethod::Get, "/me") => Ok(GatewayResponse {
                 status: 200,
                 body: json!({
                     "data": {
-                        "id": 12,
                         "name": "nick-iphone",
-                        "wireguard_ip": "10.44.0.21",
                         "profile": {
                             "id": 7,
                             "name": "Nick",
@@ -3070,48 +3041,27 @@ pub(crate) mod tests {
                 })
                 .to_string(),
             }),
-            (GatewayMethod::Get, "/environments") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": [
-                        {
-                            "environment_id": "node-mini",
-                            "label": "mini",
-                            "url": "http://10.44.0.8:3773",
-                            "server_version": "0.1.9",
-                            "registered_by": "mini",
-                            "status": "registered",
-                            "cleanup_pending": false,
-                            "instance_id": null,
-                            "roles": ["agent"]
-                        },
-                        {
-                            "environment_id": "inst-42",
-                            "label": "orbit / task-42",
-                            "url": "http://10.44.0.7:3900",
-                            "registered_by": "beast",
-                            "status": "registered",
-                            "cleanup_pending": false,
-                            "instance_id": 42,
-                            "instance_name": "task-42",
-                            "project_id": 78,
-                            "project_name": "Orbit",
-                            "project_slug": "orbit",
-                            "node_name": "beast",
-                            "power_state": "running"
-                        }
-                    ]
-                })
-                .to_string(),
+            (GatewayMethod::Get, "/nodes") => Ok(GatewayResponse {
+                status: 200, body: json!({"data":[{"name":"beast","roles":["app-dev"]}]}).to_string(),
+            }),
+            (GatewayMethod::Get, "/projects") => Ok(GatewayResponse {
+                status: 200, body: json!({"data":[{"id":78,"slug":"orbit","name":"Orbit"}]}).to_string(),
+            }),
+            (GatewayMethod::Get, "/instances") => Ok(GatewayResponse {
+                status: 200, body: json!({"data":[{
+                    "id":42,"name":"task-42","project":"orbit","project_id":78,"node":"beast",
+                    "status":"active","power":"awake","conn":{"environment_id":"inst-42","url":"http://10.44.0.7:3900"},
+                }]}).to_string(),
             }),
             other => panic!("unexpected gateway call: {other:?}"),
+        }
         });
 
         let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
 
         let me = futures::executor::block_on(orbit.me()).expect("me");
         assert_eq!(me.name, "nick-iphone", "node name mapped");
-        assert_eq!(me.wireguard_ip, "10.44.0.21", "wireguard_ip mapped");
+        assert!(me.wireguard_ip.is_empty());
         assert_eq!(
             me.profile.as_ref().map(|p| p.id),
             Some(7),
@@ -3119,22 +3069,13 @@ pub(crate) mod tests {
         );
 
         let fleet = futures::executor::block_on(orbit.fleet()).expect("fleet");
-        assert_eq!(fleet.len(), 2, "fleet includes node + instance");
-        assert!(fleet[0].is_node, "node sorted first");
-        assert!(fleet[0].has_agent_role, "agent role mapped");
-        assert!(!fleet[0].is_local, "iOS has no local host node");
-        assert_eq!(fleet[1].instance_id, Some(42), "instance id mapped");
-        assert_eq!(
-            fleet[1].power_state,
-            Some(FfiOrbitPowerState::Running),
-            "power state mapped"
-        );
-
-        let primary = futures::executor::block_on(orbit.primary_agent()).expect("primary_agent");
-        assert_eq!(
-            primary.as_ref().map(|e| e.server_id.as_str()),
-            Some("node-mini"),
-            "primary_agent uses select_primary_agent_node"
+        assert_eq!(fleet.len(), 1);
+        assert_eq!(fleet[0].instance_id, Some(42));
+        assert_eq!(fleet[0].power_state, Some(FfiOrbitPowerState::Running));
+        assert!(
+            futures::executor::block_on(orbit.primary_agent())
+                .expect("primary_agent")
+                .is_none()
         );
 
         let profiles = futures::executor::block_on(orbit.profiles()).expect("profiles");
@@ -3266,127 +3207,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn connect_environment_reuses_valid_bearer_and_falls_back_to_mint_on_auth_failure() {
+    fn connects_to_an_omega_instance_with_its_held_bearer() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("test tokio rt");
-        let (server_url, server_task) = rt.block_on(spawn_mock_conn_server(
-            "node-mini",
-            "good-bearer",
-            "minted-pair-code",
-            "fresh-bearer",
-            "/srv/workspace",
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "env-feature",
+            "held-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
         ));
-
-        let mint_count = Arc::new(AtomicUsize::new(0));
-        let mint_count_ref = Arc::clone(&mint_count);
-        let url_for_gw = server_url;
-        let transport = MockGateway::new(move |req| match req.path.as_str() {
-            "/environments" => Ok(GatewayResponse {
+        let transport = MockGateway::new(move |req| {
+            assert_eq!(req.path, "/environments/env-feature/session");
+            assert_eq!(req.method, GatewayMethod::Get);
+            assert!(!req.root);
+            Ok(GatewayResponse {
                 status: 200,
-                body: json!({
-                    "data": [{
-                        "environment_id": "node-mini",
-                        "label": "mini",
-                        "url": url_for_gw,
-                        "status": "registered",
-                        "cleanup_pending": false,
-                        "instance_id": null,
-                        "roles": ["agent"]
-                    }]
-                })
+                body: json!({"data": {
+                    "environment_id": "env-feature", "url": url, "token_type": "Bearer",
+                    "access_token": "held-bearer", "expires_at": null,
+                }})
                 .to_string(),
-            }),
-            "/environments/node-mini/pairings" => {
-                mint_count_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: json!({
-                        "data": {
-                            "pairing_url": format!("{url_for_gw}/pair#token=minted-pair-code"),
-                            "pairing": {
-                                "environment_id": "node-mini",
-                                "expires_at": "2026-11-22T20:00:00Z"
-                            }
-                        }
-                    })
-                    .to_string(),
-                })
-            }
-            other => panic!("unexpected path: {other}"),
+            })
         });
-
         let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
-
-        // 1. Valid cached bearer -> reused, zero pairing minted.
-        let listener_valid = Arc::new(TestCoreListener::default());
-        let core_valid = futures::executor::block_on(orbit.connect_environment(
-            "node-mini".to_owned(),
-            Some("good-bearer".to_owned()),
-            listener_valid.clone(),
+        let listener = Arc::new(TestCoreListener::default());
+        let core = futures::executor::block_on(orbit.connect_environment(
+            "env-feature".to_owned(),
+            None,
+            listener.clone(),
         ))
-        .expect("connect with valid bearer");
-        assert!(
-            listener_valid.wait_for(Duration::from_secs(5), |s| s.connected),
-            "ConnCore reached Connected with reused bearer"
-        );
-        assert_eq!(
-            mint_count.load(Ordering::SeqCst),
-            0,
-            "valid cached bearer must not mint a pairing"
-        );
-        core_valid.disconnect();
-
-        // 2. Stale/rejected cached bearer -> falls back to minting once, exchanges code, emits fresh bearer.
-        let listener_fallback = Arc::new(TestCoreListener::default());
-        let core_fallback = futures::executor::block_on(orbit.connect_environment(
-            "node-mini".to_owned(),
-            Some("stale-bearer".to_owned()),
-            listener_fallback.clone(),
-        ))
-        .expect("connect fallback after rejected bearer");
-        assert!(
-            listener_fallback.wait_for(Duration::from_secs(5), |s| {
-                s.connected && s.bearer.as_deref() == Some("fresh-bearer")
-            }),
-            "fallback pairing must issue fresh bearer and connect"
-        );
-        assert_eq!(
-            mint_count.load(Ordering::SeqCst),
-            1,
-            "rejected cached bearer must trigger exactly one pairing mint"
-        );
-        core_fallback.disconnect();
-
-        // 3. start_general_thread on the agent-role node -> calls projects.ensureScratch + launchThread.
-        let listener_general = Arc::new(TestCoreListener::default());
-        let started = futures::executor::block_on(orbit.start_general_thread(
-            "Check cluster health".to_owned(),
-            Some("good-bearer".to_owned()),
-            listener_general,
-        ))
-        .expect("start_general_thread");
-        assert_eq!(
-            started.environment_id, "node-mini",
-            "General thread lives on the agent-role node"
-        );
-        assert_eq!(
-            started.project_id, "proj-scratch",
-            "General thread targets projects.ensureScratch projectId"
-        );
-        assert!(
-            !started.thread_id.is_empty(),
-            "General thread returned non-empty thread id"
-        );
-        assert_eq!(
-            started.instance_id, None,
-            "General thread has no instance_id"
-        );
-        started.core.disconnect();
-
-        server_task.abort();
+        .expect("connect with held session");
+        assert!(listener.wait_for(Duration::from_secs(5), |state| {
+            state.connected && state.bearer.as_deref() == Some("held-bearer")
+        }));
+        core.disconnect();
+        task.abort();
     }
 
     pub(crate) fn gateway_error(status: u16, code: &str) -> Result<GatewayResponse, GatewayError> {
@@ -3424,54 +3283,23 @@ pub(crate) mod tests {
                 FfiOrbitConnectFailure::GatewayUnreachable,
             ),
             (
-                "no agent role",
+                "no Conn Server on the node registry",
                 Box::new(|req| match req.path.as_str() {
                     "/me" => Ok(GatewayResponse {
                         status: 200,
-                        body: json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}})
-                            .to_string(),
+                        body: json!({"data":{"name":"phone","profile":null}}).to_string(),
                     }),
-                    "/environments" => Ok(GatewayResponse {
+                    "/nodes" => Ok(GatewayResponse {
                         status: 200,
-                        body: json!({ "data": [{
-                            "environment_id": "node-mini",
-                            "label": "mini",
-                            "url": "http://127.0.0.1:9",
-                            "status": "registered",
-                            "cleanup_pending": false,
-                            "instance_id": null,
-                            "roles": []
-                        }]})
-                        .to_string(),
+                        body: json!({"data":[{"name":"agent","roles":["agent"]}]}).to_string(),
+                    }),
+                    "/instances" | "/projects" => Ok(GatewayResponse {
+                        status: 200,
+                        body: json!({"data":[]}).to_string(),
                     }),
                     other => panic!("unexpected path: {other}"),
                 }),
                 FfiOrbitConnectFailure::NoAgentNode,
-            ),
-            (
-                "pairing refused",
-                Box::new(|req| match req.path.as_str() {
-                    "/me" => Ok(GatewayResponse {
-                        status: 200,
-                        body: json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}})
-                            .to_string(),
-                    }),
-                    "/environments" => Ok(GatewayResponse {
-                        status: 200,
-                        body: json!({ "data": [{
-                            "environment_id": "node-agent",
-                            "label": "agent",
-                            "url": "http://127.0.0.1:9",
-                            "status": "registered",
-                            "cleanup_pending": false,
-                            "instance_id": null,
-                            "roles": ["agent"]
-                        }]})
-                        .to_string(),
-                    }),
-                    _ => gateway_error(422, "conn.pairing_unavailable"),
-                }),
-                FfiOrbitConnectFailure::PairingRefused,
             ),
         ];
         for (name, handler, expected) in cases {
@@ -3596,948 +3424,149 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn connect_primary_agent_reuses_saved_bearer_and_survives_a_down_gateway() {
+    fn saved_primary_node_connects_when_omega_has_no_node_conn_endpoint() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("test tokio rt");
-        let (server_url, server_task) = rt.block_on(spawn_mock_conn_server(
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
             "node-agent",
-            "good-bearer",
-            "minted-pair-code",
-            "fresh-bearer",
-            "/srv/workspace",
+            "saved-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
         ));
-        let gateway_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mint_count = Arc::new(AtomicUsize::new(0));
-        let (up, mints, url) = (
-            Arc::clone(&gateway_up),
-            Arc::clone(&mint_count),
-            server_url.clone(),
-        );
         let transport = MockGateway::new(move |req| {
-            if !up.load(Ordering::SeqCst) {
-                return Err(GatewayError::Network("connection refused".to_owned()));
-            }
-            match req.path.as_str() {
-                "/me" => Ok(GatewayResponse {
-                    status: 200,
-                    body: json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}})
-                        .to_string(),
-                }),
-                "/environments" => Ok(GatewayResponse {
-                    status: 200,
-                    body: json!({ "data": [{
-                        "environment_id": "node-agent",
-                        "label": "agent",
-                        "url": url,
-                        "status": "registered",
-                        "cleanup_pending": false,
-                        "instance_id": null,
-                        "roles": ["agent"]
-                    }]})
-                    .to_string(),
-                }),
-                "/environments/node-agent/pairings" => {
-                    mints.fetch_add(1, Ordering::SeqCst);
-                    Ok(GatewayResponse {
-                        status: 200,
-                        body: json!({ "data": {
-                            "pairing_url": format!("{url}/pair#token=minted-pair-code"),
-                            "pairing": { "environment_id": "node-agent" }
-                        }})
-                        .to_string(),
-                    })
-                }
+            let data = match req.path.as_str() {
+                "/me" => json!({"name":"phone","profile":null}),
+                "/nodes" => json!([{"name":"agent","roles":["agent"]}]),
+                "/instances" | "/projects" => json!([]),
                 other => panic!("unexpected path: {other}"),
-            }
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": data}).to_string(),
+            })
         });
         let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
-        let saved = |server_id: &str, bearer: &str| FfiOrbitSession {
-            server_id: server_id.to_owned(),
-            server_url: server_url.clone(),
-            bearer: bearer.to_owned(),
-        };
-        let session_of = |listener: &TestCoreListener| {
-            listener
-                .inner
-                .lock()
-                .expect("state")
-                .session
-                .clone()
-                .expect("a session to store")
-        };
-        let connect = |saved: Option<FfiOrbitSession>| {
-            let listener = Arc::new(TestCoreListener::default());
-            let outcome =
-                futures::executor::block_on(orbit.connect_primary_agent(saved, listener.clone()));
-            let FfiOrbitConnectOutcome::Connected {
-                core, server_id, ..
-            } = outcome
-            else {
-                panic!("expected a connection, got {outcome:?}");
-            };
-            assert_eq!(server_id, "node-agent", "connects to the agent-role Node");
-            assert!(
-                listener.wait_for(Duration::from_secs(5), |s| s.connected),
-                "the connection comes up"
-            );
-            core.disconnect();
-            listener
-        };
-
-        let agent_session = |bearer: &str| FfiSavedSession {
-            server_url: format!("{server_url}/"),
-            bearer: bearer.to_owned(),
-            orbit_server_id: Some("node-agent".to_owned()),
-            environment_id: Some("node-agent".to_owned()),
-        };
-
-        // No saved session (first launch): mints a pairing; the bearer comes with its Node.
-        let first = connect(None);
-        assert!(
-            first.wait_for(Duration::from_secs(5), |s| s.session.is_some()),
-            "the pairing issues a bearer to save"
-        );
-        assert_eq!(
-            session_of(&first),
-            agent_session("fresh-bearer"),
-            "a first launch keeps the bearer, saved under the agent Node"
-        );
-        assert_eq!(mint_count.load(Ordering::SeqCst), 1, "one pairing minted");
-
-        // A valid saved bearer for the agent Node is reused and reported as-is.
-        let reused = connect(Some(saved("node-agent", "good-bearer")));
-        assert_eq!(
-            session_of(&reused),
-            agent_session("good-bearer"),
-            "a reused bearer is reported with its Node"
-        );
-        assert_eq!(
-            mint_count.load(Ordering::SeqCst),
-            1,
-            "valid bearer mints nothing"
-        );
-
-        // A rejected bearer, or one for another Node, mints a new pairing instead.
-        connect(Some(saved("node-agent", "stale-bearer")));
-        let switched = connect(Some(saved("node-old", "good-bearer")));
-        assert!(
-            switched.wait_for(Duration::from_secs(5), |s| {
-                s.session
-                    .as_ref()
-                    .is_some_and(|x| x.bearer == "fresh-bearer")
+        let listener = Arc::new(TestCoreListener::default());
+        let outcome = futures::executor::block_on(orbit.connect_primary_agent(
+            Some(FfiOrbitSession {
+                server_id: "node-agent".to_owned(),
+                server_url: url,
+                bearer: "saved-bearer".to_owned(),
             }),
-            "the switch pairs with the agent Node"
-        );
-        assert_eq!(
-            session_of(&switched),
-            agent_session("fresh-bearer"),
-            "a Node switch saves the new Node's bearer under the new Node"
-        );
-        assert_eq!(
-            mint_count.load(Ordering::SeqCst),
-            3,
-            "each needed a new pairing"
-        );
-
-        // Gateway down: the saved bearer still connects directly.
-        gateway_up.store(false, Ordering::SeqCst);
-        connect(Some(saved("node-agent", "good-bearer")));
-
-        server_task.abort();
+            listener.clone(),
+        ));
+        let FfiOrbitConnectOutcome::Connected {
+            core, server_id, ..
+        } = outcome
+        else {
+            panic!("expected saved node to connect: {outcome:?}");
+        };
+        assert_eq!(server_id, "node-agent");
+        assert!(listener.wait_for(Duration::from_secs(5), |state| state.connected));
+        core.disconnect();
+        task.abort();
     }
 
     #[test]
-    fn start_project_thread_finalizes_reservation_and_launches_in_clone_workspace() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
+    fn creates_an_omega_instance_and_starts_a_thread_with_its_held_session() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("test tokio rt");
-        let (server_url, server_task) = rt.block_on(spawn_mock_conn_server(
-            "env-clone-900",
+            .expect("test runtime");
+        let (url, task) = runtime.block_on(spawn_mock_conn_server(
+            "env-feature",
+            "held-bearer",
             "unused",
-            "res-inline-code",
-            "clone-bearer",
+            "unused",
             ORBIT_CLONE_WORKSPACE,
         ));
-        let url_for_gw = server_url;
-
-        let transport = MockGateway::new(move |req| match (req.method, req.path.as_str()) {
-            (GatewayMethod::Get, "/reservations/res-42") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "id": "res-42",
-                        "project_id": 78,
-                        "instance_id": 900,
-                        "state": "ready",
-                        "environment_id": "env-clone-900",
-                        "pairing": {
-                            "pairing_url": format!("{url_for_gw}/pair#token=res-inline-code"),
-                            "pairing": {
-                                "environment_id": "env-clone-900",
-                                "expires_at": "2026-11-22T20:00:00Z"
-                            }
-                        }
-                    }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Post, "/reservations/res-42/finalize") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "id": 77,
-                        "kind": "instance.finalize",
-                        "status": "succeeded",
-                        "target_id": 900,
-                        "result": { "branch": "fix-auth-a1b2c3" }
-                    }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Get, "/environments") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": [{
-                        "environment_id": "env-clone-900",
-                        "label": "orbit / fix-auth-a1b2c3",
-                        "url": url_for_gw,
-                        "status": "registered",
-                        "cleanup_pending": false,
-                        "instance_id": 900,
-                        "project_id": 78,
-                        "power_state": "running"
-                    }]
-                })
-                .to_string(),
-            }),
-            other => panic!("unexpected path: {other:?}"),
+        let gateway = MockGateway::new(move |request| {
+            assert!(conn_orbit::gateway::checked_url(&request).is_ok());
+            let (status, data) = match (request.method, request.path.as_str()) {
+                (GatewayMethod::Get, "/projects") => (
+                    200,
+                    json!([{
+                        "id":78,"slug":"example","name":"Example","type":"package","default_branch":"main",
+                    }]),
+                ),
+                (GatewayMethod::Get, "/nodes") => {
+                    (200, json!([{"name":"beast","roles":["app-dev"]}]))
+                }
+                (GatewayMethod::Get, "/instances") => (
+                    200,
+                    json!([
+                        {"id":41,"project_id":78,"project":"example","name":"default","node":"beast",
+                         "kind":"development","status":"active","branch":"main"},
+                        {"id":42,"project_id":78,"project":"example","name":"checkout","node":"beast",
+                         "kind":"development","status":"active","branch":"feature/checkout","power":"awake",
+                         "conn":{"environment_id":"env-feature","url":url}}
+                    ]),
+                ),
+                (GatewayMethod::Post, "/instances") => {
+                    let body: Value =
+                        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                    assert_eq!(
+                        body,
+                        json!({"project":"example","node":"beast","name":"checkout","branch":"feature/checkout"})
+                    );
+                    assert!(
+                        request
+                            .idempotency_key
+                            .as_deref()
+                            .unwrap()
+                            .ends_with(":create")
+                    );
+                    (
+                        202,
+                        json!({"id":"9e0ca5d8-da15-4f2c-a30a-5e11629c94ec","kind":"instance.create",
+                                 "status":"running","input":{"instance_id":42},"poll_after_seconds":1}),
+                    )
+                }
+                (GatewayMethod::Get, "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec") => (
+                    200,
+                    json!({"id":"9e0ca5d8-da15-4f2c-a30a-5e11629c94ec","kind":"instance.create",
+                                 "status":"succeeded","result":{"instance_id":42,"branch":"feature/checkout"}}),
+                ),
+                (GatewayMethod::Get, "/environments/env-feature/session") => (
+                    200,
+                    json!({
+                        "environment_id":"env-feature","url":url,"token_type":"Bearer",
+                        "access_token":"held-bearer","expires_at":null,
+                    }),
+                ),
+                other => panic!("unexpected route: {other:?}"),
+            };
+            Ok(GatewayResponse {
+                status,
+                body: json!({"data":data}).to_string(),
+            })
         });
-
-        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+        let orbit = OrbitCore::with_transport(gateway).expect("OrbitCore");
         let listener = Arc::new(TestCoreListener::default());
         let started = futures::executor::block_on(orbit.start_project_thread(
             FfiOrbitProjectTarget::NewInstance {
                 project_id: 78,
-                instance_name: Some("fix-auth-a1b2c3".to_owned()),
-                reservation_id: Some("res-42".to_owned()),
-                branch: None,
+                instance_name: Some("checkout".to_owned()),
+                reservation_id: Some("stale-reservation".to_owned()),
+                branch: Some(FfiOrbitBranchSelection::Existing {
+                    name: "feature/checkout".to_owned(),
+                }),
             },
-            "Fix auth bug".to_owned(),
-            listener.clone(),
-        ))
-        .expect("start_project_thread");
-
-        assert_eq!(
-            started.environment_id, "env-clone-900",
-            "project thread lives on finalized clone environment"
-        );
-        assert_eq!(
-            started.project_id, "proj-1",
-            "resolved /srv/workspace project"
-        );
-        assert_eq!(started.instance_id, Some(900), "instance_id returned");
-        assert_eq!(
-            started.instance_name.as_deref(),
-            Some("fix-auth-a1b2c3"),
-            "instance_name returned"
-        );
-        assert!(
-            listener.wait_for(Duration::from_secs(5), |s| {
-                s.bearer.as_deref() == Some("clone-bearer")
-            }),
-            "clone pairing issued bearer to listener"
-        );
-        started.core.disconnect();
-        server_task.abort();
-    }
-
-    #[test]
-    fn maps_projects_branches_reservations_and_wakes_stopped_existing_instance() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test tokio rt");
-        let (server_url, server_task) = rt.block_on(spawn_mock_conn_server(
-            "env-existing-901",
-            "existing-bearer",
-            "unused-code",
-            "unused-fresh",
-            ORBIT_CLONE_WORKSPACE,
-        ));
-        let url_for_gw = server_url;
-        let wake_calls = Arc::new(AtomicUsize::new(0));
-        let wake_calls_ref = Arc::clone(&wake_calls);
-        let env_polls = Arc::new(AtomicUsize::new(0));
-        let env_polls_ref = Arc::clone(&env_polls);
-
-        let transport = MockGateway::new(move |req| {
-            match (req.method, req.path.as_str()) {
-            (GatewayMethod::Get, "/projects") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": [{
-                        "id": 78,
-                        "slug": "conn",
-                        "name": "Conn",
-                        "node_id": 2,
-                        "node_name": "mini",
-                        "instance_domain_suffix": ".conn.orbit",
-                        "cloneable": true,
-                        "cloneable_reason": null,
-                        "checks": [
-                            { "key": "git", "label": "Git repo", "status": "pass", "code": null, "message": null }
-                        ]
-                    }]
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Get, "/projects/78/branches") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": [
-                        { "name": "main", "default": true, "pull_request": null, "instance": null },
-                        {
-                            "name": "feat/ios",
-                            "default": false,
-                            "pull_request": { "number": 42, "title": "iOS bridge", "url": "https://github.com/nckrtl/conn/pull/42" },
-                            "instance": { "id": 901, "name": "existing-clone" }
-                        }
-                    ],
-                    "meta": { "pull_requests_unavailable": false }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Get, "/projects/78/instances/check") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "name": "fix-auth-a1b2c3",
-                        "available": true,
-                        "reason": null,
-                        "domain": "fix-auth-a1b2c3.conn.orbit"
-                    }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Post, "/projects/78/reservations") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "id": "res-77",
-                        "project_id": 78,
-                        "instance_id": 902,
-                        "state": "preparing",
-                        "environment_id": null,
-                        "expires_at": "2026-11-22T20:10:00Z"
-                    }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Get, "/reservations/res-77") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "id": "res-77",
-                        "project_id": 78,
-                        "instance_id": 902,
-                        "state": "ready",
-                        "environment_id": "env-902",
-                        "expires_at": "2026-11-22T20:10:00Z",
-                        "pairing": {
-                            "pairing_url": format!("{url_for_gw}/pair#token=res-77-code"),
-                            "pairing": {
-                                "environment_id": "env-902",
-                                "expires_at": "2026-11-22T20:10:00Z"
-                            }
-                        }
-                    }
-                })
-                .to_string(),
-            }),
-            (GatewayMethod::Delete, "/reservations/res-77") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({ "data": { "operation_id": 55 } }).to_string(),
-            }),
-            (GatewayMethod::Get, "/environments") => {
-                let n = env_polls_ref.fetch_add(1, Ordering::SeqCst);
-                let power = if n == 0 { "stopped" } else { "running" };
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: json!({
-                        "data": [{
-                            "environment_id": "env-existing-901",
-                            "label": "conn / existing-clone",
-                            "url": url_for_gw,
-                            "status": "registered",
-                            "cleanup_pending": false,
-                            "instance_id": 901,
-                            "project_id": 78,
-                            "power_state": power
-                        }]
-                    })
-                    .to_string(),
-                })
-            }
-            (GatewayMethod::Post, "/instances/901/wake") => {
-                wake_calls_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: json!({ "data": { "operation_id": 88 } }).to_string(),
-                })
-            }
-            (GatewayMethod::Get, "/operations/88") => Ok(GatewayResponse {
-                status: 200,
-                body: json!({
-                    "data": {
-                        "id": 88,
-                        "kind": "instance.wake",
-                        "status": "succeeded"
-                    }
-                })
-                .to_string(),
-            }),
-            other => panic!("unexpected path: {other:?}"),
-        }
-        });
-
-        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
-
-        let projects = futures::executor::block_on(orbit.projects()).expect("projects");
-        assert_eq!(projects.len(), 1, "projects mapped");
-        assert_eq!(projects[0].slug, "conn");
-        assert!(projects[0].startable, "startable flag mapped");
-        assert_eq!(projects[0].checks.len(), 1, "readiness checks mapped");
-
-        let branches =
-            futures::executor::block_on(orbit.project_branches(78, None)).expect("branches");
-        assert_eq!(branches.branches.len(), 2);
-        assert!(branches.branches[0].is_default);
-        assert_eq!(
-            branches.branches[1]
-                .pull_request
-                .as_ref()
-                .map(|pr| pr.number),
-            Some(42)
-        );
-        assert_eq!(
-            branches.branches[1].instance.as_ref().map(|i| i.id),
-            Some(901)
-        );
-
-        let check = futures::executor::block_on(
-            orbit.check_instance_name(78, "fix-auth-a1b2c3".to_owned()),
-        )
-        .expect("check_instance_name");
-        assert!(check.available);
-        assert_eq!(check.name, "fix-auth-a1b2c3");
-        assert_eq!(check.domain.as_deref(), Some("fix-auth-a1b2c3.conn.orbit"));
-
-        assert_eq!(
-            orbit_derive_instance_name("Fix auth bug".to_owned(), "a1b2c3".to_owned()),
-            "fix-auth-bug-a1b2c3"
-        );
-
-        let res = futures::executor::block_on(orbit.reserve_project(78)).expect("reserve");
-        assert_eq!(res.state, FfiOrbitReservationState::Preparing);
-        let ready =
-            futures::executor::block_on(orbit.get_reservation("res-77".to_owned())).expect("poll");
-        assert_eq!(ready.state, FfiOrbitReservationState::Ready);
-        assert!(ready.has_pairing, "inline pairing cached");
-        let rel_op = futures::executor::block_on(orbit.release_reservation("res-77".to_owned()))
-            .expect("release");
-        assert_eq!(rel_op, Some(55));
-
-        let listener = Arc::new(TestCoreListener::default());
-        let started = futures::executor::block_on(orbit.start_project_thread(
-            FfiOrbitProjectTarget::ExistingInstance {
-                environment_id: "env-existing-901".to_owned(),
-                cached_bearer: Some("existing-bearer".to_owned()),
-            },
-            "Continue work".to_owned(),
+            "Continue the branch".to_owned(),
             listener,
         ))
-        .expect("start_project_thread existing instance");
-        assert_eq!(
-            wake_calls.load(Ordering::SeqCst),
-            1,
-            "stopped existing instance was woken before connect"
-        );
-        assert_eq!(started.environment_id, "env-existing-901");
+        .expect("start thread");
+        assert_eq!(started.environment_id, "env-feature");
+        assert_eq!(started.instance_id, Some(42));
         assert_eq!(started.project_id, "proj-1");
-        assert_eq!(started.instance_id, Some(901));
+        assert!(!started.thread_id.is_empty());
         started.core.disconnect();
-
-        server_task.abort();
-    }
-
-    const PROFILE_KEY_A: &str = "private-conn-profile.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const PROFILE_KEY_B: &str = "private-conn-profile.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const NATS_URL: &str = "wss://nats.example.test:4223/";
-
-    type EventSender = tokio::sync::mpsc::UnboundedSender<orbit_nats::events::EventEnvelope>;
-    type NoticeSender = tokio::sync::mpsc::UnboundedSender<ProfileNoticeDelivery>;
-
-    struct ScriptedEvents(tokio::sync::mpsc::UnboundedReceiver<orbit_nats::events::EventEnvelope>);
-    impl NatsEvents for ScriptedEvents {
-        fn next_event(
-            &mut self,
-        ) -> BoxFuture<'_, Result<Option<orbit_nats::events::EventEnvelope>, String>> {
-            Box::pin(async move { Ok(self.0.recv().await) })
-        }
-    }
-
-    struct ScriptedNotices(tokio::sync::mpsc::UnboundedReceiver<ProfileNoticeDelivery>);
-    impl NatsProfileNotices for ScriptedNotices {
-        fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<ProfileNoticeDelivery>, String>> {
-            Box::pin(async move { Ok(self.0.recv().await) })
-        }
-    }
-
-    /// Only the NATS subscriptions are scripted. Discovery, key parsing, batching, the
-    /// follower and the FFI lifecycle/callback forwarding all run their production paths.
-    struct BridgeNats {
-        events: std::sync::mpsc::Receiver<EventSender>,
-        profiles: std::sync::mpsc::Receiver<(String, NoticeSender)>,
-    }
-
-    impl BridgeNats {
-        fn start(orbit: &OrbitCore, listener: Arc<dyn OrbitListener>) -> Self {
-            let (events_tx, events) = std::sync::mpsc::channel();
-            let (profiles_tx, profiles) = std::sync::mpsc::channel();
-            let events_opener: NatsOpener = Arc::new(move |url| {
-                assert_eq!(url.as_str(), NATS_URL);
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                events_tx.send(tx).expect("record subscription opened");
-                Box::pin(async move { Ok(Box::new(ScriptedEvents(rx)) as Box<dyn NatsEvents>) })
-            });
-            let profile_opener: ProfileNatsOpener = Arc::new(move |url, key| {
-                assert_eq!(url.as_str(), NATS_URL);
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                profiles_tx
-                    .send((format!("private-conn-profile.{key}"), tx))
-                    .expect("profile subscription opened");
-                Box::pin(
-                    async move { Ok(Box::new(ScriptedNotices(rx)) as Box<dyn NatsProfileNotices>) },
-                )
-            });
-            orbit.start_realtime_with(listener, |runtime, client| {
-                conn_orbit::realtime::follow_orbit_tasks_with_openers(
-                    runtime,
-                    client,
-                    events_opener,
-                    profile_opener,
-                )
-            });
-            Self { events, profiles }
-        }
-
-        fn profile(&self, channel: &str) -> NoticeSender {
-            let (actual, sender) = self
-                .profiles
-                .recv_timeout(Duration::from_secs(5))
-                .expect("profile NATS subscription");
-            assert_eq!(
-                actual, channel,
-                "follower subscribed with the latest /me key"
-            );
-            sender
-        }
-    }
-
-    fn profile_notice() -> ProfileNoticeDelivery {
-        ProfileNoticeDelivery::Updated(orbit_nats::events::ProfileUpdatedNotice {
-            profile_id: 7,
-            version: 9,
-        })
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum BridgeCallback {
-        Tasks(Option<i64>),
-        Status(FfiTasksLiveStatus),
-        Fleet,
-        Profile,
-    }
-
-    struct CallbackListener(std::sync::mpsc::Sender<BridgeCallback>);
-    impl OrbitListener for CallbackListener {
-        fn on_tasks_changed(&self, id: Option<i64>) {
-            let _ = self.0.send(BridgeCallback::Tasks(id));
-        }
-        fn on_realtime_status(&self, status: FfiTasksLiveStatus) {
-            let _ = self.0.send(BridgeCallback::Status(status));
-        }
-        fn on_fleet_changed(&self) {
-            let _ = self.0.send(BridgeCallback::Fleet);
-        }
-        fn on_profile_changed(&self) {
-            let _ = self.0.send(BridgeCallback::Profile);
-        }
-    }
-
-    fn wait_callbacks(
-        rx: &std::sync::mpsc::Receiver<BridgeCallback>,
-        mut wanted: Vec<BridgeCallback>,
-    ) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !wanted.is_empty() {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .unwrap_or_else(|| panic!("missing callbacks: {wanted:?}"));
-            let received = rx
-                .recv_timeout(remaining)
-                .unwrap_or_else(|error| panic!("missing callbacks {wanted:?}: {error}"));
-            wanted.retain(|callback| *callback != received);
-        }
-    }
-
-    fn rotating_profile_gateway(key: Arc<Mutex<&'static str>>) -> Arc<MockGateway> {
-        MockGateway::new(move |req| {
-            let body = match req.path.as_str() {
-                "/realtime" => json!({ "data": { "nats_url": NATS_URL } }),
-                "/me" => json!({ "data": {
-                    "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                    "profile": null, "profile_channel": *key.lock().expect("key"),
-                } }),
-                other => panic!("unexpected Gateway request: {other}"),
-            };
-            Ok(GatewayResponse {
-                status: 200,
-                body: body.to_string(),
-            })
-        })
-    }
-
-    #[test]
-    fn realtime_subscription_delivers_tasks_status_fleet_and_profile_callbacks() {
-        let orbit = OrbitCore::with_transport(rotating_profile_gateway(Arc::new(Mutex::new(
-            PROFILE_KEY_A,
-        ))))
-        .expect("OrbitCore");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let nats = BridgeNats::start(&orbit, Arc::new(CallbackListener(tx)));
-        let events = nats
-            .events
-            .recv_timeout(Duration::from_secs(5))
-            .expect("EVENTS opened");
-        let profile = nats.profile(PROFILE_KEY_A);
-        // Drain the initial list refresh so it cannot hide a missing task-specific callback.
-        wait_callbacks(
-            &rx,
-            vec![
-                BridgeCallback::Status(FfiTasksLiveStatus::Live),
-                BridgeCallback::Tasks(None),
-            ],
-        );
-        for (kind, id) in [("task_group.updated", 42), ("node.updated", 1)] {
-            events
-                .send(
-                    serde_json::from_value(json!({
-                        "type": kind, "id": id, "at": "2026-12-02T10:00:00Z", "data": { "id": id },
-                    }))
-                    .expect("NATS event"),
-                )
-                .expect("send event");
-        }
-        profile.send(profile_notice()).expect("profile notice");
-        wait_callbacks(
-            &rx,
-            vec![
-                BridgeCallback::Tasks(Some(42)),
-                BridgeCallback::Fleet,
-                BridgeCallback::Profile,
-            ],
-        );
-        orbit.stop_realtime();
-        orbit.runtime_handle.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                events.closed().await;
-                profile.closed().await;
-            })
-            .await
-            .expect("stop closes both NATS subscriptions");
-        });
-        orbit.stop_realtime();
-    }
-
-    #[test]
-    fn a_profile_key_rotated_by_me_moves_the_live_follower() {
-        let key = Arc::new(Mutex::new(PROFILE_KEY_A));
-        let orbit =
-            OrbitCore::with_transport(rotating_profile_gateway(key.clone())).expect("OrbitCore");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let nats = BridgeNats::start(&orbit, Arc::new(CallbackListener(tx)));
-        let old = nats.profile(PROFILE_KEY_A);
-        *key.lock().expect("key") = PROFILE_KEY_B;
-        let me = futures::executor::block_on(orbit.me()).expect("me");
-        assert_eq!(me.id, 1);
-        let new = nats.profile(PROFILE_KEY_B);
-        orbit.runtime_handle.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), old.closed())
-                .await
-                .expect("rotation closes the old NATS subscription");
-        });
-        assert!(
-            old.send(profile_notice()).is_err(),
-            "old key cannot deliver notices"
-        );
-        new.send(profile_notice()).expect("notice on rotated key");
-        wait_callbacks(&rx, vec![BridgeCallback::Profile]);
-        orbit.stop_realtime();
-    }
-
-    /// A `GatewayTransport` for the race test: `/me` names `key`, and the bound profile's
-    /// settings read waits until `release` fires, then fails.
-    struct HeldSettings {
-        key: Mutex<&'static str>,
-        settings_asked: tokio::sync::Notify,
-        release: tokio::sync::Notify,
-    }
-
-    impl GatewayTransport for HeldSettings {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            Box::pin(async move {
-                let body = match request.path.as_str() {
-                    "/realtime" => json!({ "data": { "nats_url": NATS_URL } }),
-                    "/me" => {
-                        let channel = self.key.lock().map(|k| *k).unwrap_or_default();
-                        json!({ "data": {
-                            "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                            "profile": { "id": 7, "name": "Nick", "settings_version": 5,
-                                         "updated_at": "2026-11-22T10:00:00Z" },
-                            "profile_channel": channel,
-                        } })
-                    }
-                    "/profiles/7/settings" => {
-                        self.settings_asked.notify_one();
-                        self.release.notified().await;
-                        return Ok(GatewayResponse {
-                            status: 503,
-                            body: "{}".to_owned(),
-                        });
-                    }
-                    other => panic!("unexpected Gateway request: {other}"),
-                };
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: body.to_string(),
-                })
-            })
-        }
-    }
-
-    /// `bound_profile()` reads key A, and its settings read is held while a concurrent
-    /// `me()` rotates the follower to key B. When the settings answer comes, the follower
-    /// stays on key B: it never goes back to the stale key A.
-    #[test]
-    fn a_slow_bound_profile_never_moves_the_follower_back_to_an_older_key() {
-        const KEY_A: &str = PROFILE_KEY_A;
-        const KEY_B: &str = PROFILE_KEY_B;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("race test rt");
-        let transport = Arc::new(HeldSettings {
-            key: Mutex::new(KEY_A),
-            settings_asked: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-        });
-        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
-
-        struct Quiet;
-        impl OrbitListener for Quiet {
-            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
-            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
-            fn on_fleet_changed(&self) {}
-            fn on_profile_changed(&self) {}
-        }
-        let nats = BridgeNats::start(&orbit, Arc::new(Quiet));
-        let old = nats.profile(KEY_A);
-
-        // bound_profile reads key A, then waits on its settings read.
-        let reading = Arc::clone(&orbit);
-        let bound = rt.spawn(async move { reading.bound_profile().await });
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), transport.settings_asked.notified())
-                .await
-                .expect("the settings read started");
-        });
-
-        // Meanwhile another read rotates the key to B.
-        *transport.key.lock().expect("lock") = KEY_B;
-        rt.block_on(orbit.me()).expect("me");
-        let _new = nats.profile(KEY_B);
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), old.closed())
-                .await
-                .expect("old profile subscription closed");
-        });
-
-        // The settings answer arrives late; nothing moves the follower back to A.
-        transport.release.notify_one();
-        let result = rt.block_on(bound).expect("bound_profile task");
-        assert!(result.is_err(), "the held settings read answered 503");
-        let installed = orbit.realtime.lock().expect("realtime lock");
-        assert_eq!(
-            installed
-                .as_ref()
-                .expect("installed follower")
-                ._follower
-                .current_profile_channel()
-                .as_deref(),
-            Some(KEY_B),
-            "late settings failure must not restore the stale key"
-        );
-        drop(installed);
-
-        orbit.stop_realtime();
-    }
-
-    /// Mirrors `TasksListener.onProfileChanged()` in `apps/ios/Conn/TasksTab.swift`: when
-    /// `on_profile_changed` fires, calling `OrbitCore::bound_profile` reads `/me` through the
-    /// ordered `ProfileChannelFeed` (applying any rotated `profile_channel` back to the follower)
-    /// and pulls the bound profile's latest settings.
-    #[test]
-    fn on_profile_changed_refreshes_me_and_bound_profile_settings() {
-        const KEY_1: &str = "private-conn-profile.0123456789abcdef0123456789abcdef";
-        const KEY_2: &str = "private-conn-profile.fedcba9876543210fedcba9876543210";
-
-        struct ProfileRefreshTransport {
-            me_calls: AtomicUsize,
-            settings_calls: AtomicUsize,
-        }
-
-        impl GatewayTransport for ProfileRefreshTransport {
-            fn send(
-                &self,
-                request: GatewayRequest,
-            ) -> std::pin::Pin<
-                Box<dyn Future<Output = Result<GatewayResponse, GatewayError>> + Send + '_>,
-            > {
-                let response = if request.path == "/realtime" {
-                    json!({ "data": { "nats_url": NATS_URL } })
-                } else if request.path == "/me" {
-                    let call = self.me_calls.fetch_add(1, Ordering::SeqCst);
-                    let channel = if call == 0 { KEY_1 } else { KEY_2 };
-                    json!({
-                        "data": {
-                            "id": 1,
-                            "name": "iphone",
-                            "wireguard_ip": "10.44.0.9",
-                            "profile": {
-                                "id": 42,
-                                "name": "Nick",
-                                "settings_version": 7,
-                                "updated_at": "2026-12-02T10:00:00Z"
-                            },
-                            "profile_channel": channel
-                        }
-                    })
-                } else if request.path == "/profiles/42/settings" {
-                    self.settings_calls.fetch_add(1, Ordering::SeqCst);
-                    json!({
-                        "data": {
-                            "profile_id": 42,
-                            "version": 7,
-                            "updated_at": "2026-12-02T10:00:00Z",
-                            "settings": { "workspaces": [] }
-                        }
-                    })
-                } else {
-                    json!({ "data": [] })
-                };
-                Box::pin(async move {
-                    Ok(GatewayResponse {
-                        status: 200,
-                        body: response.to_string(),
-                    })
-                })
-            }
-        }
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("profile refresh test rt");
-        let transport = Arc::new(ProfileRefreshTransport {
-            me_calls: AtomicUsize::new(0),
-            settings_calls: AtomicUsize::new(0),
-        });
-        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
-        let (tx, rx) = std::sync::mpsc::channel();
-        struct RefreshListener {
-            orbit: Arc<OrbitCore>,
-            rt: tokio::runtime::Handle,
-            tx: Mutex<
-                Option<std::sync::mpsc::Sender<Result<Option<FfiOrbitBoundProfile>, FfiError>>>,
-            >,
-        }
-        impl OrbitListener for RefreshListener {
-            fn on_tasks_changed(&self, _task_id: Option<i64>) {}
-            fn on_realtime_status(&self, _status: FfiTasksLiveStatus) {}
-            fn on_fleet_changed(&self) {}
-            fn on_profile_changed(&self) {
-                let orbit = Arc::clone(&self.orbit);
-                let tx = self.tx.lock().ok().and_then(|mut slot| slot.take());
-                if let Some(tx) = tx {
-                    self.rt.spawn(async move {
-                        let _ = tx.send(orbit.bound_profile().await);
-                    });
-                }
-            }
-        }
-
-        let nats = BridgeNats::start(
-            &orbit,
-            Arc::new(RefreshListener {
-                orbit: Arc::clone(&orbit),
-                rt: rt.handle().clone(),
-                tx: Mutex::new(Some(tx)),
-            }),
-        );
-
-        let old = nats.profile(KEY_1);
-        old.send(ProfileNoticeDelivery::Updated(
-            orbit_nats::events::ProfileUpdatedNotice {
-                profile_id: 42,
-                version: 7,
-            },
-        ))
-        .expect("profile notice");
-
-        let bound = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("on_profile_changed should trigger bound_profile refresh")
-            .expect("bound_profile succeeded")
-            .expect("bound profile returned");
-        assert_eq!(bound.profile.id, 42);
-        assert_eq!(bound.settings.version, 7);
-        assert!(
-            transport.me_calls.load(Ordering::SeqCst) >= 2,
-            "initial /me + on_profile_changed /me"
-        );
-        assert_eq!(transport.settings_calls.load(Ordering::SeqCst), 1);
-
-        // The renewed key from bound_profile()'s /me was applied to the active follower.
-        let _new = nats.profile(KEY_2);
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), old.closed())
-                .await
-                .expect("refresh closes the old profile subscription");
-        });
-
-        orbit.stop_realtime();
+        task.abort();
     }
 
     #[test]
@@ -4770,130 +3799,6 @@ pub(crate) mod tests {
 
     /// Replacing the follower aborts its renewal caller, but the in-flight /me must
     /// finish and apply its key to the installed follower before its next renewal.
-    #[test]
-    fn an_aborted_renewal_read_finishes_before_the_next_read() {
-        struct HeldRenewal {
-            calls: AtomicUsize,
-            started: tokio::sync::Notify,
-            release: tokio::sync::Notify,
-            served: std::sync::atomic::AtomicBool,
-        }
-        impl GatewayTransport for HeldRenewal {
-            fn send(
-                &self,
-                req: GatewayRequest,
-            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-                Box::pin(async move {
-                    let body = match req.path.as_str() {
-                        "/realtime" => json!({ "data": { "nats_url": NATS_URL } }),
-                        "/me" => {
-                            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                            let key = if call == 0 {
-                                self.started.notify_one();
-                                self.release.notified().await;
-                                self.served.store(true, Ordering::SeqCst);
-                                PROFILE_KEY_A
-                            } else {
-                                assert!(
-                                    self.served.load(Ordering::SeqCst),
-                                    "new follower's renewal overtook the cancelled caller's read"
-                                );
-                                PROFILE_KEY_B
-                            };
-                            json!({ "data": {
-                                "id": 1, "name": "iphone", "wireguard_ip": "10.44.0.9",
-                                "profile": null, "profile_channel": key,
-                            } })
-                        }
-                        other => panic!("unexpected request: {other}"),
-                    };
-                    Ok(GatewayResponse {
-                        status: 200,
-                        body: body.to_string(),
-                    })
-                })
-            }
-        }
-        let transport = Arc::new(HeldRenewal {
-            calls: AtomicUsize::new(0),
-            started: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            served: std::sync::atomic::AtomicBool::new(false),
-        });
-        let orbit = OrbitCore::with_transport(transport.clone()).expect("OrbitCore");
-        let (old_tx, _old_rx) = std::sync::mpsc::channel();
-        let old_nats = BridgeNats::start(&orbit, Arc::new(CallbackListener(old_tx)));
-        let old_events = old_nats
-            .events
-            .recv_timeout(Duration::from_secs(5))
-            .expect("old EVENTS");
-        orbit.runtime_handle.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), transport.started.notified())
-                .await
-                .expect("first renewal is in flight");
-        });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let nats = BridgeNats::start(&orbit, Arc::new(CallbackListener(tx)));
-        orbit.runtime_handle.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), old_events.closed())
-                .await
-                .expect("replacement drops the old follower");
-        });
-        assert_eq!(
-            transport.calls.load(Ordering::SeqCst),
-            1,
-            "replacement's renewal waits for the in-flight read"
-        );
-        transport.release.notify_one();
-
-        // The intermediate A can be coalesced by the watch channel; B must be the final
-        // NATS subscription, on the replacement follower, and must deliver callbacks.
-        let mut superseded = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let profile = loop {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .expect("replacement never subscribed to key B");
-            let (key, sender) = nats
-                .profiles
-                .recv_timeout(remaining)
-                .expect("profile subscription");
-            if key == PROFILE_KEY_B {
-                break sender;
-            }
-            assert_eq!(key, PROFILE_KEY_A, "only the held key may precede B");
-            // Keep A quiet until the follower closes it; closing the script ourselves
-            // would create a recovery callback that could mask a missing B notice.
-            superseded.push(sender);
-        };
-        orbit.runtime_handle.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                for sender in superseded {
-                    sender.closed().await;
-                }
-            })
-            .await
-            .expect("rotation closes intermediate subscriptions");
-        });
-        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
-        profile
-            .send(profile_notice())
-            .expect("notice on replacement follower");
-        wait_callbacks(&rx, vec![BridgeCallback::Profile]);
-        let installed = orbit.realtime.lock().expect("realtime lock");
-        assert_eq!(
-            installed
-                .as_ref()
-                .expect("installed follower")
-                ._follower
-                .current_profile_channel()
-                .as_deref(),
-            Some(PROFILE_KEY_B)
-        );
-        drop(installed);
-        orbit.stop_realtime();
-    }
-
     #[test]
     fn an_aborted_feed_read_finishes_before_the_next_read() {
         const KEY_OLD: &str = "private-conn-profile.22222222222222222222222222222222";

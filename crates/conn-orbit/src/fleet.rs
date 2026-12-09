@@ -1,15 +1,4 @@
-//! Orbit Nodes & Instances discovery, auto-pairing, waking, and local session persistence.
-//!
-//! Orbit manages two distinct kinds of `conn-server` targets returned by the Gateway's
-//! `/api/v1/conn/environments` registry:
-//! - **Nodes** (`instance_id == None`): long-lived Orbit Nodes (`beast`, `mini`, `nick`, `shark`, …)
-//!   running a host `conn-server`.
-//! - **Instances** (`instance_id == Some(id)`): isolated per-project / per-branch Orbit Instances
-//!   (e.g. `beast / dlf-leden / task-6169`) with `power_state` (`running` | `stopped`) that can be
-//!   woken on demand via `POST /api/v1/instances/{id}/wake`.
-//!
-//! This module harmonizes the client domain model around **Nodes** and **Instances** while speaking
-//! the Gateway's wire paths transparently. All code here is GPUI-free and `#![forbid(unsafe_code)]`.
+//! Omega Fleet discovery, Instance lifecycle and held Conn Server sessions.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -20,7 +9,9 @@ use serde_json::Value;
 
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
 use super::profile::{ProfileError, ProfileResult};
+use super::projects::list_rows;
 use super::tasks::PowerState;
+use super::thread_start::{call_data, decode_operation, poll_operation};
 
 /// Registration status of an Orbit Node or Instance on the Gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -221,9 +212,41 @@ impl OrbitServerTarget {
     }
 }
 
+/// A core Orbit Node record. Its addresses identify the Node itself.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrbitFleetNode {
+    pub name: String,
+    pub host: String,
+    pub wireguard_ip: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    roles: Vec<NodeRole>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct NodeRole {
+    role: String,
+    status: String,
+}
+
+/// Recognizes an untagged Instance session saved on Orbit's default Conn proxy port range.
+#[must_use]
+pub fn is_legacy_instance_url(raw: &str) -> bool {
+    server_url(raw)
+        .and_then(|url| url.port())
+        .is_some_and(|port| (3800..=3999).contains(&port))
+}
+
 /// Harmonized view of Orbit Nodes and Orbit Instances available to this caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrbitFleet {
+    /// Conn environment IDs from a complete core Instance inventory, including inactive records.
+    pub instance_environment_ids: Option<std::collections::HashSet<String>>,
+    /// Orbit Nodes visible in the registry, including those without a Conn Server.
+    pub registry_nodes: Vec<OrbitFleetNode>,
     pub nodes: Vec<OrbitServerTarget>,
     pub instances: Vec<OrbitServerTarget>,
     /// The local Node's name given to [`Self::from_targets`], for [`Self::primary_agent_node`].
@@ -269,10 +292,55 @@ impl OrbitFleet {
         });
 
         Self {
+            instance_environment_ids: None,
+            registry_nodes: Vec::new(),
             nodes,
             instances,
             local_node_name: local_node_name.map(str::to_owned),
         }
+    }
+
+    /// Re-associates a saved standalone Conn Server with a core Node by name and address.
+    /// The saved URL and environment ID remain authoritative for that connection.
+    pub fn include_saved_node(&mut self, id: &str, label: &str, url: &str) {
+        if self.find_by_server_id(id).is_some() {
+            return;
+        }
+        let Some(url) = server_url(url) else {
+            return;
+        };
+        let Some(node) = self.registry_nodes.iter().find(|node| {
+            (node.name == label || node.name == id)
+                && url.host_str().is_some_and(|host| {
+                    host.eq_ignore_ascii_case(&node.host)
+                        || node.wireguard_ip.as_deref() == Some(host)
+                })
+        }) else {
+            return;
+        };
+        self.nodes.push(OrbitServerTarget {
+            server_id: id.to_owned(),
+            label: node.name.clone(),
+            url: url.to_string(),
+            server_version: None,
+            registered_by: Some(node.name.clone()),
+            status: OrbitTargetStatus::Registered,
+            cleanup_pending: false,
+            kind: OrbitTargetKind::Node {
+                node_name: node.name.clone(),
+                roles: node
+                    .roles
+                    .iter()
+                    .filter(|role| role.status == "active")
+                    .map(|role| role.role.clone())
+                    .collect(),
+                is_primary_agent: false,
+            },
+        });
+        let local = self.local_node_name.as_deref();
+        self.nodes.sort_by(|a, b| {
+            deterministic_node_order(a, local).cmp(&deterministic_node_order(b, local))
+        });
     }
 
     /// Looks up any Node or Instance by its Gateway `server_id`.
@@ -354,61 +422,7 @@ fn deterministic_node_order<'a>(
     )
 }
 
-/// Selects the primary agent Node from the Gateway's target list (`docs/scope.md` §5.4). The
-/// Gateway reports each Node's `roles` and `is_primary_agent` on `GET /api/v1/conn/environments`.
-///
-/// Mirrors how desktop (`conn-app`) and Expo mobile (`apps/mobile/src/features/orbit/orbitGatewayStore.ts`,
-/// `OrbitEnvironmentSections.tsx`) interpret `GET /api/v1/conn/environments`:
-/// - Only host Nodes (`instance_id == None`, i.e. [`OrbitServerTarget::is_node`]) that are
-///   `Registered` and not `cleanup_pending` are eligible; per-project Instance clones and
-///   `SessionExpired` registrations are skipped.
-/// - Selection priority:
-///   1. The agent entry, `agent_entry_node`: the Node the Gateway marks `is_primary_agent`,
-///      else the only Node with the `"agent"` role.
-///   2. Else, when `local_node_name` is `Some(name)`, the registered host Node matching `name` by
-///      `node_name` or `label` (desktop day-1 local fallback).
-///   3. `None` when neither applies (e.g. on iOS, where the phone does not host `conn-server`,
-///      or when `local_node_name` is `None`).
-///
-/// # Connecting to the selected node (URL + credential)
-///
-/// Selecting a node only identifies the target; callers obtain a `conn-server` URL and bearer
-/// credential via the following flow (not executed here):
-///
-/// 1. **Discover the node & fleet:** Call `GET /api/v1/conn/me`
-///    ([`OrbitProfileClient::me`](super::profile::OrbitProfileClient::me)) for this device's node
-///    name and `GET /api/v1/conn/environments` ([`OrbitFleetClient::list_fleet`]), mirroring
-///    `packages/client-runtime/src/orbitGateway/client.ts` (`me`, `environments`),
-///    `apps/mobile/src/features/orbit/orbitGatewayStore.ts` (`refreshOrbitGateway`), and
-///    `apps/gpui/crates/conn-app/src/orbit_sync.rs` (`fetch_orbit_profile`).
-/// 2. **Reuse a cached bearer token when already paired:** If the client already persisted a
-///    bearer token for `target.server_id` (macOS: `conn_desktop::orbit::OrbitSessionStore`; iOS:
-///    Keychain / SecureStore), connect directly to `target.url` with that bearer token (see
-///    `apps/gpui/crates/conn-app/src/app.rs` `connect_orbit_target` and
-///    `apps/mobile/src/features/orbit/orbitGatewayStore.ts` `reconcileEnvironments`).
-/// 3. **Mint a one-time pairing URL from Orbit Gateway:** Call
-///    [`OrbitFleetClient::mint_pairing`] with `target.server_id`, which sends
-///    `POST /api/v1/conn/environments/{server_id}/pairings` (passing `{ "renew": true }` when
-///    renewing an expired/expiring session). If the Gateway responds `202 Accepted` with an async
-///    `conn.pairing_create` Operation, `mint_pairing` polls `GET /api/v1/operations/{id}` until
-///    `status == "succeeded"` and reads `GET /api/v1/conn/environments/{server_id}/pairings/{pairing_id}`
-///    once to return an [`OrbitPairingTicket`] (see
-///    `packages/client-runtime/src/orbitGateway/client.ts` `pair` and
-///    `apps/mobile/src/features/orbit/orbitGatewayStore.ts` `attemptPairing`).
-/// 4. **Extract the `conn-server` URL and pairing code:** Read
-///    [`OrbitPairingTicket::http_base_url`] (falling back to `target.url`) and
-///    [`OrbitPairingTicket::pairing_code`] (the `#token=<code>` fragment).
-/// 5. **Exchange the pairing code for a `conn-server` bearer token:** `POST {http_base_url}/oauth/token`
-///    (`application/x-www-form-urlencoded`, `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
-///    `subject_token=<code>`, `subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap`,
-///    `requested_token_type=urn:t3:params:oauth:token-type:access_token`). In Rust, passing
-///    `conn_client::Credential::PairingCode(code)` does this exchange automatically (see
-///    `crates/conn-client/src/auth.rs` `exchange_pairing_code` and
-///    `crates/conn-client/src/driver.rs`); in TypeScript/Expo, see
-///    `packages/client-runtime/src/connection/onboarding.ts` (`registerPairingConnection`) and
-///    `apps/mobile/src/connection/onboarding.ts` (`connectPairingUrl`). Persist the returned
-///    `access_token` per `server_id` and open `/ws?orchestrationProtocol=2` with
-///    `Authorization: Bearer <access_token>`.
+/// Selects the primary agent among connectable Nodes, falling back to the local Node.
 #[must_use]
 pub fn select_primary_agent_node<'a>(
     targets: &'a [OrbitServerTarget],
@@ -595,165 +609,114 @@ impl OrbitFleetClient {
         Self { transport }
     }
 
-    /// Lists all Orbit Nodes and Instances registered on the Gateway.
+    /// Lists connectable targets from the core fleet registries. A Node without a Conn
+    /// endpoint is represented in the node registry only.
     pub async fn list_fleet(&self, local_node_name: Option<&str>) -> ProfileResult<OrbitFleet> {
-        let data = self.call(GatewayRequest::get("/environments")).await?;
-        let arr = data.as_array().ok_or_else(|| invalid("/environments"))?;
-        let mut targets = Vec::with_capacity(arr.len());
-        for row in arr {
-            if let Some(target) = decode_target(row) {
-                targets.push(target);
-            }
-        }
-        Ok(OrbitFleet::from_targets(targets, local_node_name))
+        let (nodes, instances, projects) = tokio::try_join!(
+            list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()),
+            list_rows(
+                &*self.transport,
+                GatewayRequest::get("/instances").at_root()
+            ),
+            list_rows(&*self.transport, GatewayRequest::get("/projects").at_root()),
+        )?;
+        let project_names: std::collections::HashMap<_, _> = projects
+            .iter()
+            .filter_map(|row| Some((row["id"].as_i64()?, row["name"].as_str()?)))
+            .collect();
+        let targets = instances
+            .iter()
+            .filter_map(|row| {
+                let project_name = row["project_id"]
+                    .as_i64()
+                    .and_then(|id| project_names.get(&id).copied());
+                decode_instance_target(row, project_name)
+            })
+            .collect();
+        let mut fleet = OrbitFleet::from_targets(targets, local_node_name);
+        fleet.instance_environment_ids = Some(
+            instances
+                .iter()
+                .filter_map(|row| row["conn"]["environment_id"].as_str().map(str::to_owned))
+                .collect(),
+        );
+        fleet.registry_nodes = nodes
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect();
+        Ok(fleet)
     }
 
-    /// Mints a single-use pairing URL (`POST /api/v1/conn/environments/{server_id}/pairings`)
-    /// for connecting to a Node or Instance without manual tokens.
-    ///
-    /// Supports both synchronous pairing responses (`{ pairing, pairing_url }`) and Orbit
-    /// Gateway's async operation responses (`202 Accepted` with `{ id, status, target_id }`,
-    /// polled via `GET /api/v1/operations/{id}` followed by
-    /// `GET /api/v1/conn/environments/{server_id}/pairings/{pairing_id}`).
-    pub async fn mint_pairing(&self, server_id: &str) -> ProfileResult<OrbitPairingTicket> {
-        let path = format!("/environments/{server_id}/pairings");
-        let data = self.call(GatewayRequest::post(&path)).await?;
-        if let Some(ticket) = decode_pairing_ticket(&data, server_id) {
-            return Ok(ticket);
-        }
+    /// Retained for callers with pre-cutover pairing state.
+    pub async fn mint_pairing(&self, _server_id: &str) -> ProfileResult<OrbitPairingTicket> {
+        Err(ProfileError::Unsupported)
+    }
 
-        // Async Gateway operation (`conn.pairing_create`): poll `/api/v1/operations/{id}` until
-        // it succeeds, then fetch the issued pairing URL.
-        let op_id = data
-            .get("id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| invalid(&path))?;
-        let mut op = data;
-        let op_path = format!("/operations/{op_id}");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-
-        loop {
-            let status = op.get("status").and_then(Value::as_str).unwrap_or_default();
-            match status {
-                "succeeded" => break,
-                "failed" | "cancelled" | "timed_out" => {
-                    let message = op
-                        .get("error")
-                        .and_then(|e| {
-                            e.as_str()
-                                .or_else(|| e.get("message").and_then(Value::as_str))
-                        })
-                        .or_else(|| op.get("error_code").and_then(Value::as_str))
-                        .unwrap_or("Orbit pairing operation failed.")
-                        .to_owned();
-                    return Err(ProfileError::Gateway {
-                        code: format!("orbit.pairing_{status}"),
-                        message,
-                        status: 500,
-                    });
+    /// Reads the current held session, polling the hold Operation before reading it again.
+    pub async fn held_session(&self, server_id: &str) -> ProfileResult<OrbitHeldSession> {
+        let path = format!("/environments/{server_id}/session");
+        let read = || self.transport.send(GatewayRequest::get(&path));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let response = read()
+                    .await
+                    .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+                let status = response.status;
+                let data = match super::thread_start::parse_response_envelope(&path, response) {
+                    Ok(envelope) => envelope
+                        .get("data")
+                        .cloned()
+                        .ok_or_else(|| invalid(&path))?,
+                    Err(ProfileError::Gateway {
+                        code, status: 409, ..
+                    }) if code == "conn.session_pending" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                match status {
+                    200 => {
+                        return decode_held_session(&data, server_id).ok_or_else(|| invalid(&path));
+                    }
+                    202 => {
+                        let op = decode_operation(&data, &path)?;
+                        poll_operation(&*self.transport, op, Duration::from_secs(60)).await?;
+                    }
+                    _ => return Err(invalid(&path)),
                 }
-                _ => {}
             }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ProfileError::Gateway {
-                    code: "orbit.pairing_timeout".to_owned(),
-                    message: "Timed out waiting for Orbit Gateway to mint a pairing link."
-                        .to_owned(),
-                    status: 504,
-                });
-            }
-
-            let wait_secs = op
-                .get("poll_after_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .clamp(1, 2);
-            tokio::time::sleep(std::time::Duration::from_millis(wait_secs * 500)).await;
-            op = self.call(GatewayRequest::get(&op_path).at_root()).await?;
-        }
-
-        let pairing_id = op
-            .get("result")
-            .and_then(|r| r.get("pairing_id"))
-            .and_then(Value::as_i64)
-            .or_else(|| op.get("target_id").and_then(Value::as_i64))
-            .ok_or_else(|| invalid(&op_path))?;
-
-        let fetch_path = format!("/environments/{server_id}/pairings/{pairing_id}");
-        let fetched = self.call(GatewayRequest::get(&fetch_path)).await?;
-        decode_pairing_ticket(&fetched, server_id).ok_or_else(|| invalid(&fetch_path))
+        })
+        .await
+        .map_err(|_| ProfileError::Gateway {
+            code: "conn.session_timeout".to_owned(),
+            message: "Timed out waiting for an Orbit held session.".to_owned(),
+            status: 504,
+        })?
     }
 
-    /// Requests Orbit to wake a stopped Instance (`POST /api/v1/instances/{id}/wake`).
-    /// Returns the Gateway operation id when provided.
-    pub async fn wake_instance(&self, instance_id: i64) -> ProfileResult<Option<i64>> {
+    async fn start_wake(
+        &self,
+        instance_id: i64,
+    ) -> ProfileResult<super::thread_start::OrbitOperation> {
         let path = format!("/instances/{instance_id}/wake");
-        let data = self.call(GatewayRequest::post(&path).at_root()).await?;
-        let op_id = data
-            .get("operation_id")
-            .or_else(|| data.get("id"))
-            .and_then(Value::as_i64);
-        Ok(op_id)
+        let data = call_data(&*self.transport, GatewayRequest::post(&path).at_root()).await?;
+        decode_operation(&data, &path)
     }
 
-    /// Requests Orbit to wake a stopped Instance and polls `GET /api/v1/operations/{id}` until
-    /// the wake operation finishes (mirroring `packages/client-runtime/src/orbitGateway/instanceWake.ts`).
+    /// Requests Orbit to wake a stopped Instance and returns the Operation UUID.
+    pub async fn wake_instance(&self, instance_id: i64) -> ProfileResult<Option<String>> {
+        Ok(Some(self.start_wake(instance_id).await?.id))
+    }
+
+    /// Requests Orbit to wake a stopped Instance and waits for the Operation to finish.
     pub async fn wake_and_wait_instance(&self, instance_id: i64) -> ProfileResult<()> {
-        let Some(op_id) = self.wake_instance(instance_id).await? else {
-            return Ok(());
-        };
-        let op_path = format!("/operations/{op_id}");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let op = self.call(GatewayRequest::get(&op_path).at_root()).await?;
-            let status = op.get("status").and_then(Value::as_str).unwrap_or_default();
-            match status {
-                "succeeded" => return Ok(()),
-                "failed" | "cancelled" | "interrupted" | "timed_out" => {
-                    let code = op
-                        .get("error_code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("instance.wake_failed")
-                        .to_owned();
-                    let message = op
-                        .get("error")
-                        .and_then(|e| {
-                            e.as_str()
-                                .or_else(|| e.get("message").and_then(Value::as_str))
-                        })
-                        .unwrap_or("Orbit could not wake the instance.")
-                        .to_owned();
-                    return Err(ProfileError::Gateway {
-                        code,
-                        message,
-                        status: 500,
-                    });
-                }
-                _ => {}
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ProfileError::Gateway {
-                    code: "operation.timeout".to_owned(),
-                    message: "Timed out waiting for Orbit instance to wake.".to_owned(),
-                    status: 504,
-                });
-            }
-            let wait_secs = op
-                .get("poll_after_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .clamp(1, 2);
-            tokio::time::sleep(Duration::from_millis(wait_secs * 500)).await;
-        }
+        let op = self.start_wake(instance_id).await?;
+        poll_operation(&*self.transport, op, Duration::from_secs(60)).await?;
+        Ok(())
     }
 
-    /// Resolves how to connect to `server_id` (steps 2–4 of the Orbit connect flow):
-    /// - Looks up `server_id` in the Gateway's fleet.
-    /// - When a non-empty `cached_bearer` is supplied, invokes `verify_bearer(url, bearer)`:
-    ///   reuses it on [`BearerCheckOutcome::Valid`] or [`BearerCheckOutcome::Unreachable`], and
-    ///   falls back to minting a fresh pairing **once** on [`BearerCheckOutcome::Rejected`].
-    /// - When no cached bearer is supplied, mints a pairing directly via [`Self::mint_pairing`].
+    /// Reuses a saved bearer when the Conn Server accepts it, or reads its held session.
     pub async fn resolve_environment_connect<F, Fut>(
         &self,
         server_id: &str,
@@ -764,241 +727,158 @@ impl OrbitFleetClient {
         F: FnOnce(String, String) -> Fut,
         Fut: Future<Output = BearerCheckOutcome>,
     {
-        let fleet = self.list_fleet(None).await?;
-        let target = fleet
-            .find_by_server_id(server_id)
-            .ok_or_else(|| ProfileError::Gateway {
-                code: "http.404".to_owned(),
-                message: format!("Orbit environment `{server_id}` was not found."),
-                status: 404,
-            })?;
-        let target_url = target.url.clone();
-
         if let Some(bearer) = cached_bearer.map(str::trim).filter(|s| !s.is_empty()) {
-            match verify_bearer(target_url.clone(), bearer.to_owned()).await {
-                BearerCheckOutcome::Valid | BearerCheckOutcome::Unreachable => {
-                    return Ok(EnvironmentConnectPlan::ReuseBearer {
-                        server_url: target_url,
-                        bearer: bearer.to_owned(),
-                    });
-                }
-                BearerCheckOutcome::Rejected => {}
+            let fleet = self.list_fleet(None).await?;
+            if let Some(target) = fleet.find_by_server_id(server_id)
+                && verify_bearer(target.url.clone(), bearer.to_owned()).await
+                    != BearerCheckOutcome::Rejected
+            {
+                return Ok(EnvironmentConnectPlan::ReuseBearer {
+                    server_url: target.url.clone(),
+                    bearer: bearer.to_owned(),
+                });
             }
         }
-
-        let ticket = self.mint_pairing(server_id).await?;
-        let pairing_code = ticket
-            .pairing_code()
-            .ok_or_else(|| invalid(&format!("/environments/{server_id}/pairings")))?;
-        let server_url = ticket
-            .http_base_url()
-            .map(|u| u.to_string())
-            .unwrap_or(target_url);
-        Ok(EnvironmentConnectPlan::PairWithCode {
-            server_url,
-            pairing_code,
-            expires_at: ticket.expires_at,
+        let session = self.held_session(server_id).await?;
+        Ok(EnvironmentConnectPlan::ReuseBearer {
+            server_url: session.url.to_string(),
+            bearer: session.access_token,
         })
     }
 
-    async fn call(&self, request: GatewayRequest) -> ProfileResult<Value> {
-        let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
-            .await
-            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-
-        let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
-        if !(200..300).contains(&response.status) {
-            let err_obj = parsed
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("error"))
-                .and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway.request_failed")
-                .to_owned();
-            let message = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("The Orbit Gateway answered {}.", response.status));
-            return Err(ProfileError::Gateway {
-                code,
-                message,
-                status: response.status,
-            });
+    /// Reads unpushed git work directly from the Instance's Conn Server using the held session.
+    pub async fn instance_work(&self, environment_id: &str) -> ProfileResult<Value> {
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(
+                super::gateway::http_tls_config()
+                    .map_err(|error| ProfileError::Unreachable(error.to_string()))?,
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        for retry in [false, true] {
+            let session = self.held_session(environment_id).await?;
+            let url = session
+                .url
+                .join("/api/orbit/work")
+                .map_err(|_| invalid("/api/orbit/work"))?;
+            let response = client
+                .get(url)
+                .bearer_auth(session.access_token)
+                .send()
+                .await
+                .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+            if response.status().as_u16() == 401 && !retry {
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(ProfileError::Gateway {
+                    code: "conn.work_read_failed".to_owned(),
+                    message: format!(
+                        "Conn Server answered {} while reading unpushed work.",
+                        response.status()
+                    ),
+                    status: response.status().as_u16(),
+                });
+            }
+            return response
+                .json()
+                .await
+                .map_err(|_| invalid("/api/orbit/work"));
         }
-        let envelope = parsed
-            .as_ref()
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid(&path))?;
-        envelope.get("data").cloned().ok_or_else(|| invalid(&path))
+        Err(invalid("/api/orbit/work"))
     }
+}
+
+/// A bearer session held by Omega for a single Conn environment.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OrbitHeldSession {
+    pub environment_id: String,
+    pub url: url::Url,
+    pub access_token: String,
+    pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for OrbitHeldSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrbitHeldSession")
+            .field("environment_id", &self.environment_id)
+            .field("url", &self.url)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+fn server_url(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
+fn decode_held_session(data: &Value, id: &str) -> Option<OrbitHeldSession> {
+    if data["environment_id"] != id || data["token_type"] != "Bearer" {
+        return None;
+    }
+    let access_token = data["access_token"].as_str()?.trim();
+    if access_token.is_empty() {
+        return None;
+    }
+    Some(OrbitHeldSession {
+        environment_id: id.to_owned(),
+        url: server_url(data["url"].as_str()?)?,
+        access_token: access_token.to_owned(),
+        expires_at: data["expires_at"].as_str().map(str::to_owned),
+    })
+}
+
+pub(crate) fn decode_instance_target(
+    row: &Value,
+    project_name: Option<&str>,
+) -> Option<OrbitServerTarget> {
+    if row["status"] != "active" {
+        return None;
+    }
+    let id = row["id"].as_i64()?;
+    let name = row["name"].as_str()?.to_owned();
+    let node = row["node"].as_str().map(str::to_owned);
+    let server_id = row["conn"]["environment_id"].as_str()?.to_owned();
+    let url = server_url(row["conn"]["url"].as_str()?)?.to_string();
+    let power_state = match row["power"].as_str() {
+        Some("awake") => Some(PowerState::Running),
+        Some("asleep") => Some(PowerState::Stopped),
+        _ => None,
+    };
+    Some(OrbitServerTarget {
+        server_id,
+        label: name.clone(),
+        url,
+        server_version: None,
+        registered_by: node.clone(),
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Instance {
+            instance_id: id,
+            instance_name: name,
+            project_id: row["project_id"].as_i64(),
+            project_name: project_name.map(str::to_owned),
+            project_slug: row["project"].as_str().map(str::to_owned),
+            node_name: node,
+            instance_url: row["url"].as_str().map(str::to_owned),
+            power_state,
+        },
+    })
 }
 
 fn invalid(path: &str) -> ProfileError {
     ProfileError::InvalidResponse {
         path: path.to_owned(),
     }
-}
-
-fn decode_pairing_ticket(data: &Value, fallback_server_id: &str) -> Option<OrbitPairingTicket> {
-    let obj = data.as_object()?;
-    let pairing_url = obj.get("pairing_url").and_then(Value::as_str)?.to_owned();
-    let pairing = obj.get("pairing").and_then(Value::as_object)?;
-    let resolved_id = pairing
-        .get("environment_id")
-        .and_then(Value::as_str)
-        .unwrap_or(fallback_server_id)
-        .to_owned();
-    let expires_at = pairing
-        .get("expires_at")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    Some(OrbitPairingTicket {
-        server_id: resolved_id,
-        pairing_url,
-        expires_at,
-    })
-}
-
-fn decode_target(value: &Value) -> Option<OrbitServerTarget> {
-    let obj = value.as_object()?;
-    let server_id = obj.get("environment_id")?.as_str()?.trim().to_owned();
-    let label = obj.get("label")?.as_str()?.trim().to_owned();
-    let url = obj.get("url")?.as_str()?.trim().to_owned();
-    if server_id.is_empty() || url.is_empty() {
-        return None;
-    }
-    let server_version = obj
-        .get("server_version")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let registered_by = obj
-        .get("registered_by")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let status = match obj.get("status").and_then(Value::as_str) {
-        Some("session_expired") => OrbitTargetStatus::SessionExpired,
-        _ => OrbitTargetStatus::Registered,
-    };
-    let cleanup_pending = obj
-        .get("cleanup_pending")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let kind = match obj.get("instance_id").and_then(Value::as_i64) {
-        Some(instance_id) => {
-            let instance_name = obj
-                .get("instance_name")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| label.clone());
-            let power_state = match obj.get("power_state").and_then(Value::as_str) {
-                Some("running") => Some(PowerState::Running),
-                Some("stopped") => Some(PowerState::Stopped),
-                _ => None,
-            };
-            OrbitTargetKind::Instance {
-                instance_id,
-                instance_name,
-                project_id: obj.get("project_id").and_then(Value::as_i64),
-                project_name: obj
-                    .get("project_name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                project_slug: obj
-                    .get("project_slug")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                node_name: obj
-                    .get("node_name")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                instance_url: obj
-                    .get("instance_url")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                power_state,
-            }
-        }
-        None => OrbitTargetKind::Node {
-            node_name: obj
-                .get("node_name")
-                .and_then(Value::as_str)
-                .or(registered_by.as_deref())
-                .unwrap_or(&label)
-                .to_owned(),
-            roles: decode_roles(obj),
-            is_primary_agent: obj
-                .get("is_primary_agent")
-                .or_else(|| obj.get("node").and_then(|n| n.get("primary_agent")))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        },
-    };
-
-    Some(OrbitServerTarget {
-        server_id,
-        label,
-        url,
-        server_version,
-        registered_by,
-        status,
-        cleanup_pending,
-        kind,
-    })
-}
-
-fn decode_roles(obj: &serde_json::Map<String, Value>) -> Vec<String> {
-    let raw = obj
-        .get("roles")
-        .or_else(|| obj.get("node_roles"))
-        .or_else(|| obj.get("node").and_then(|n| n.get("roles")));
-    let Some(value) = raw else {
-        return Vec::new();
-    };
-    let mut roles = Vec::new();
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                let role = item.as_str().or_else(|| {
-                    item.as_object().and_then(|map| {
-                        map.get("name")
-                            .or_else(|| map.get("slug"))
-                            .or_else(|| map.get("role"))
-                            .and_then(Value::as_str)
-                    })
-                });
-                if let Some(trimmed) = role.map(str::trim).filter(|s| !s.is_empty())
-                    && !roles
-                        .iter()
-                        .any(|r: &String| r.eq_ignore_ascii_case(trimmed))
-                {
-                    roles.push(trimmed.to_owned());
-                }
-            }
-        }
-        Value::String(s) => {
-            for part in s.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty()
-                    && !roles
-                        .iter()
-                        .any(|r: &String| r.eq_ignore_ascii_case(trimmed))
-                {
-                    roles.push(trimmed.to_owned());
-                }
-            }
-        }
-        _ => {}
-    }
-    roles
 }
 
 #[cfg(test)]
@@ -1033,327 +913,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn lists_and_splits_nodes_and_instances_with_deterministic_sorting() {
-        let payload = serde_json::json!({
-            "data": [
-                {
-                    "environment_id": "node-beast",
-                    "label": "beast",
-                    "url": "http://10.44.0.7:3773",
-                    "server_version": "0.1.7",
-                    "registered_by": "beast",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null
-                },
-                {
-                    "environment_id": "node-nick",
-                    "label": "nick",
-                    "url": "http://10.44.0.6:3773",
-                    "server_version": "0.1.7",
-                    "registered_by": "nick",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null
-                },
-                {
-                    "environment_id": "inst-stopped",
-                    "label": "dlf / bookmark",
-                    "url": "http://10.44.0.7:3967",
-                    "registered_by": "beast",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": 100,
-                    "project_id": 10,
-                    "project_name": "DLF",
-                    "project_slug": "dlf",
-                    "instance_name": "bookmark",
-                    "node_name": "beast",
-                    "instance_url": "https://bookmark.dlf.test",
-                    "power_state": "stopped"
-                },
-                {
-                    "environment_id": "inst-running",
-                    "label": "hauzer / ps-server",
-                    "url": "http://10.44.0.7:3817",
-                    "registered_by": "beast",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": 200,
-                    "project_id": 20,
-                    "project_name": "Hauzer",
-                    "project_slug": "hauzer",
-                    "instance_name": "ps-server",
-                    "node_name": "beast",
-                    "instance_url": "https://ps-server.hauzer.test",
-                    "power_state": "running"
-                },
-                {
-                    "environment_id": "inst-cleaning",
-                    "label": "old / cleanup",
-                    "url": "http://10.44.0.7:3999",
-                    "status": "registered",
-                    "cleanup_pending": true,
-                    "instance_id": 300
+    #[tokio::test(start_paused = true)]
+    async fn held_session_polls_uuid_then_rereads_session() {
+        let session_path = "/environments/env-demo/session";
+        let id = "9e0ca5d8-da15-4f2c-a30a-5e11629c94ec";
+        let mut calls = 0;
+        let transport = MockGateway::new(move |request| {
+            assert!(super::super::gateway::checked_url(&request).is_ok());
+            let (path, status, data) = match calls {
+                0 => (
+                    session_path,
+                    202,
+                    serde_json::json!({
+                        "id": id, "kind":"conn.session_hold", "status":"running", "poll_after_seconds":2,
+                        "input":{"held_id":7,"instance_id":42,"consumer":"phone"}
+                    }),
+                ),
+                1 => {
+                    assert!(request.root);
+                    assert_eq!(request.path, format!("/operations/{id}"));
+                    (
+                        "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec",
+                        200,
+                        serde_json::json!({
+                            "id":id,"kind":"conn.session_hold","status":"succeeded","result":{"instance_id":42}
+                        }),
+                    )
                 }
-            ]
-        })
-        .to_string();
-
-        let transport = MockGateway::new(move |req| {
-            assert_eq!(req.path, "/environments");
+                2 => (
+                    session_path,
+                    200,
+                    serde_json::json!({
+                        "environment_id":"env-demo","url":"http://10.44.0.5:3800","token_type":"Bearer",
+                        "access_token":"fixture-secret","expires_at":null
+                    }),
+                ),
+                _ => panic!("unexpected call"),
+            };
+            calls += 1;
+            assert_eq!(request.path, path);
             Ok(GatewayResponse {
-                status: 200,
-                body: payload.clone(),
+                status,
+                body: serde_json::json!({"data":data}).to_string(),
             })
         });
-        let client = OrbitFleetClient::new(transport);
-        let fleet = client.list_fleet(Some("nick")).await.expect("list_fleet");
-
-        assert_eq!(fleet.nodes.len(), 2);
-        // Local node ("nick") sorts first.
-        assert_eq!(fleet.nodes[0].label, "nick");
-        assert!(fleet.nodes[0].is_node());
-        assert_eq!(fleet.nodes[1].label, "beast");
-
-        // Cleanup-pending instance is filtered out; running sorts before stopped.
-        assert_eq!(fleet.instances.len(), 2);
-        assert_eq!(fleet.instances[0].server_id, "inst-running");
-        assert!(fleet.instances[0].is_instance());
-        assert!(fleet.instances[0].is_awake());
-        assert_eq!(fleet.instances[0].display_title(), "Hauzer / ps-server");
-        assert_eq!(fleet.instances[1].server_id, "inst-stopped");
-        assert!(!fleet.instances[1].is_awake());
-        assert_eq!(fleet.running_instance_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn mints_pairing_ticket_and_extracts_code_and_base_url() {
-        let transport = MockGateway::new(|req| {
-            assert_eq!(req.path, "/environments/node-beast/pairings");
-            Ok(GatewayResponse {
-                status: 200,
-                body: serde_json::json!({
-                    "data": {
-                        "pairing_url": "http://10.44.0.7:3773/pair#token=abc123xyz",
-                        "pairing": {
-                            "environment_id": "node-beast",
-                            "expires_at": "2026-11-21T20:00:00Z"
-                        }
-                    }
-                })
-                .to_string(),
-            })
-        });
-        let client = OrbitFleetClient::new(transport);
-        let ticket = client.mint_pairing("node-beast").await.expect("pairing");
-        assert_eq!(ticket.pairing_code().as_deref(), Some("abc123xyz"));
-        assert_eq!(
-            ticket.http_base_url().map(|u| u.to_string()).as_deref(),
-            Some("http://10.44.0.7:3773/")
-        );
-    }
-
-    #[tokio::test]
-    async fn mints_pairing_ticket_via_async_operation_poll() {
-        let poll_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let poll_count_ref = std::sync::Arc::clone(&poll_count);
-        let transport = MockGateway::new(move |req| match (req.root, req.path.as_str()) {
-            (false, "/environments/node-nick/pairings") => Ok(GatewayResponse {
-                status: 202,
-                body: serde_json::json!({
-                    "data": {
-                        "id": 32452,
-                        "kind": "conn.pairing_create",
-                        "target_id": 3508,
-                        "status": "queued",
-                        "poll_after_seconds": 1
-                    }
-                })
-                .to_string(),
-            }),
-            (true, "/operations/32452") => {
-                poll_count_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: serde_json::json!({
-                        "data": {
-                            "id": 32452,
-                            "status": "succeeded",
-                            "target_id": 3508,
-                            "result": { "pairing_id": 3508 }
-                        }
-                    })
-                    .to_string(),
-                })
-            }
-            (false, "/environments/node-nick/pairings/3508") => Ok(GatewayResponse {
-                status: 200,
-                body: serde_json::json!({
-                    "data": {
-                        "pairing_url": "http://10.44.0.6:3773/pair#token=ASYNC999",
-                        "pairing": {
-                            "id": 3508,
-                            "environment_id": "node-nick",
-                            "expires_at": "2026-11-22T08:25:18+00:00"
-                        }
-                    }
-                })
-                .to_string(),
-            }),
-            other => panic!("unexpected request: {other:?}"),
-        });
-        let client = OrbitFleetClient::new(transport);
-        let ticket = client
-            .mint_pairing("node-nick")
+        let start = tokio::time::Instant::now();
+        let held = OrbitFleetClient::new(transport)
+            .held_session("env-demo")
             .await
-            .expect("async pairing");
-        assert_eq!(poll_count.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ticket.pairing_code().as_deref(), Some("ASYNC999"));
-        assert_eq!(
-            ticket.http_base_url().map(|u| u.to_string()).as_deref(),
-            Some("http://10.44.0.6:3773/")
-        );
-    }
-
-    #[tokio::test]
-    async fn wakes_instance_via_root_api_route() {
-        let transport = MockGateway::new(|req| {
-            assert!(req.root);
-            assert_eq!(req.path, "/instances/2639/wake");
-            Ok(GatewayResponse {
-                status: 200,
-                body: serde_json::json!({ "data": { "operation_id": 991 } }).to_string(),
-            })
-        });
-        let client = OrbitFleetClient::new(transport);
-        let op = client.wake_instance(2639).await.expect("wake");
-        assert_eq!(op, Some(991));
-    }
-
-    #[tokio::test]
-    async fn decodes_agent_roles_and_resolves_primary_agent_node() {
-        let payload = serde_json::json!({
-            "data": [
-                {
-                    "environment_id": "node-nick",
-                    "label": "nick",
-                    "url": "http://10.44.0.6:3773",
-                    "registered_by": "nick",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null
-                },
-                {
-                    "environment_id": "node-beast",
-                    "label": "beast",
-                    "url": "http://10.44.0.7:3773",
-                    "registered_by": "beast",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "node": { "roles": ["router", "agent"] }
-                },
-                {
-                    "environment_id": "node-mini",
-                    "label": "mini",
-                    "url": "http://10.44.0.8:3773",
-                    "registered_by": "mini",
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "roles": ["agent", "Agent", "  "],
-                    "is_primary_agent": true
-                }
-            ]
-        })
-        .to_string();
-
-        let transport = MockGateway::new(move |_| {
-            Ok(GatewayResponse {
-                status: 200,
-                body: payload.clone(),
-            })
-        });
-        let client = OrbitFleetClient::new(transport);
-        let fleet = client.list_fleet(Some("nick")).await.expect("list_fleet");
-
-        assert_eq!(fleet.nodes.len(), 3);
-        let nick = fleet.find_by_server_id("node-nick").expect("nick");
-        let beast = fleet.find_by_server_id("node-beast").expect("beast");
-        let mini = fleet.find_by_server_id("node-mini").expect("mini");
-
-        assert!(!nick.has_agent_role());
-        assert!(nick.roles().is_empty());
-        assert!(!nick.is_primary_agent());
-        assert!(!beast.is_primary_agent());
-        assert!(mini.is_primary_agent());
-
-        assert!(beast.has_agent_role());
-        assert_eq!(beast.roles(), ["router", "agent"]);
-
-        assert!(mini.has_agent_role());
-        assert_eq!(mini.roles(), ["agent"]);
-
-        let agent_ids: Vec<&str> = fleet
-            .agent_nodes()
-            .into_iter()
-            .map(|n| n.server_id.as_str())
-            .collect();
-        assert_eq!(agent_ids, vec!["node-beast", "node-mini"]);
-
-        // 1. The Gateway's `is_primary_agent` wins over the alphabetical agent order.
-        assert_eq!(
-            fleet.primary_agent_node().map(|n| n.server_id.as_str()),
-            Some("node-mini")
-        );
-
-        // 2. Several agent nodes and none primary: no guess, the local node.
-        let mut plain_mini = mini.clone();
-        plain_mini.kind = OrbitTargetKind::Node {
-            node_name: "mini".to_owned(),
-            roles: vec!["agent".to_owned()],
-            is_primary_agent: false,
-        };
-        let no_primary =
-            OrbitFleet::from_targets(vec![nick.clone(), beast.clone(), plain_mini], Some("nick"));
-        assert_eq!(
-            no_primary
-                .primary_agent_node()
-                .map(|n| n.server_id.as_str()),
-            Some("node-nick")
-        );
-
-        // 3. Exactly one agent node and none primary: that node.
-        let without_primary =
-            OrbitFleet::from_targets(vec![nick.clone(), beast.clone()], Some("nick"));
-        assert_eq!(
-            without_primary
-                .primary_agent_node()
-                .map(|n| n.server_id.as_str()),
-            Some("node-beast")
-        );
-
-        // 4. Without any agent-role node, falls back to the local node (sorted first).
-        let mut plain_beast = beast.clone();
-        plain_beast.kind = OrbitTargetKind::Node {
-            node_name: "beast".to_owned(),
-            roles: Vec::new(),
-            is_primary_agent: false,
-        };
-        let without_agents =
-            OrbitFleet::from_targets(vec![plain_beast, nick.clone()], Some("nick"));
-        assert!(without_agents.agent_nodes().is_empty());
-        assert_eq!(
-            without_agents
-                .primary_agent_node()
-                .map(|n| n.server_id.as_str()),
-            Some("node-nick")
-        );
-
-        // 5. Empty fleet returns None.
-        assert_eq!(OrbitFleet::default().primary_agent_node(), None);
+            .expect("held");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(held.access_token, "fixture-secret");
+        assert!(!format!("{held:?}").contains("fixture-secret"));
     }
 
     #[test]
@@ -1617,140 +1228,6 @@ mod tests {
                 .map(|n| n.server_id.as_str()),
             Some("node-beast"),
             "OrbitFleet::select_primary_agent_node delegates consistently"
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_environment_connect_reuses_valid_bearer_and_mints_on_none_or_rejection() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let mint_calls = Arc::new(AtomicUsize::new(0));
-        let mint_calls_ref = Arc::clone(&mint_calls);
-        let transport = MockGateway::new(move |req| match req.path.as_str() {
-            "/environments" => Ok(GatewayResponse {
-                status: 200,
-                body: serde_json::json!({
-                    "data": [{
-                        "environment_id": "node-mini",
-                        "label": "mini",
-                        "url": "http://10.44.0.8:3773",
-                        "status": "registered",
-                        "cleanup_pending": false,
-                        "instance_id": null,
-                        "roles": ["agent"]
-                    }]
-                })
-                .to_string(),
-            }),
-            "/environments/node-mini/pairings" => {
-                mint_calls_ref.fetch_add(1, Ordering::SeqCst);
-                Ok(GatewayResponse {
-                    status: 200,
-                    body: serde_json::json!({
-                        "data": {
-                            "pairing_url": "http://10.44.0.8:3773/pair#token=fresh-code",
-                            "pairing": {
-                                "environment_id": "node-mini",
-                                "expires_at": "2026-11-22T20:00:00Z"
-                            }
-                        }
-                    })
-                    .to_string(),
-                })
-            }
-            other => panic!("unexpected path: {other}"),
-        });
-
-        let client = OrbitFleetClient::new(transport);
-
-        // 1. Valid cached bearer -> reused, zero mints.
-        let plan = client
-            .resolve_environment_connect("node-mini", Some("cached-tok"), |_, _| async {
-                BearerCheckOutcome::Valid
-            })
-            .await
-            .expect("reuse plan");
-        assert_eq!(
-            plan,
-            EnvironmentConnectPlan::ReuseBearer {
-                server_url: "http://10.44.0.8:3773".to_owned(),
-                bearer: "cached-tok".to_owned(),
-            },
-            "valid cached bearer must be reused"
-        );
-        assert_eq!(
-            mint_calls.load(Ordering::SeqCst),
-            0,
-            "valid cached bearer must not mint a pairing"
-        );
-
-        // 2. Unreachable probe -> keep cached bearer for ConnCore reconnect, zero mints.
-        let plan = client
-            .resolve_environment_connect("node-mini", Some("cached-tok"), |_, _| async {
-                BearerCheckOutcome::Unreachable
-            })
-            .await
-            .expect("unreachable plan");
-        assert!(
-            matches!(plan, EnvironmentConnectPlan::ReuseBearer { .. }),
-            "unreachable probe should preserve cached bearer"
-        );
-        assert_eq!(mint_calls.load(Ordering::SeqCst), 0);
-
-        // 3. Rejected cached bearer -> falls back to minting a pairing once.
-        let plan = client
-            .resolve_environment_connect("node-mini", Some("stale-tok"), |_, _| async {
-                BearerCheckOutcome::Rejected
-            })
-            .await
-            .expect("fallback mint plan");
-        assert_eq!(
-            plan,
-            EnvironmentConnectPlan::PairWithCode {
-                server_url: "http://10.44.0.8:3773/".to_owned(),
-                pairing_code: "fresh-code".to_owned(),
-                expires_at: "2026-11-22T20:00:00Z".to_owned(),
-            },
-            "rejected cached bearer must fall back to minting a pairing"
-        );
-        assert_eq!(
-            mint_calls.load(Ordering::SeqCst),
-            1,
-            "rejected cached bearer must mint exactly once"
-        );
-
-        // 4. No cached bearer -> mints directly without probing.
-        let probed = Arc::new(AtomicUsize::new(0));
-        let probed_ref = Arc::clone(&probed);
-        let plan = client
-            .resolve_environment_connect("node-mini", None, move |_, _| async move {
-                probed_ref.fetch_add(1, Ordering::SeqCst);
-                BearerCheckOutcome::Valid
-            })
-            .await
-            .expect("direct mint plan");
-        assert!(
-            matches!(plan, EnvironmentConnectPlan::PairWithCode { .. }),
-            "missing bearer must mint directly"
-        );
-        assert_eq!(
-            probed.load(Ordering::SeqCst),
-            0,
-            "verify_bearer must not run when cached_bearer is None"
-        );
-        assert_eq!(mint_calls.load(Ordering::SeqCst), 2);
-
-        // 5. Unknown server_id -> 404 NotFound.
-        let err = client
-            .resolve_environment_connect("missing-env", None, |_, _| async {
-                BearerCheckOutcome::Valid
-            })
-            .await
-            .expect_err("unknown server_id must fail");
-        assert_eq!(
-            err.reason(),
-            crate::OrbitErrorReason::NotFound,
-            "unknown server_id should classify as NotFound"
         );
     }
 }

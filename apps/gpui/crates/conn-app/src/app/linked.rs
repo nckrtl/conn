@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use conn_client::environments::{EnvironmentEvent, EnvironmentSet, EnvironmentTarget};
 use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
 use conn_desktop::orbit::linked::{
-    LINKED_PAIRING_RETRY_MS, LinkedPlanInput, confirm_gone_environments, plan_linked_environments,
+    LINKED_PAIRING_RETRY_MS, LinkedPlanInput, plan_linked_environments,
 };
 use conn_desktop::orbit::{LinkedEnvironmentSettings, LinkedStore};
 use conn_state::ShellChange;
@@ -2187,18 +2187,19 @@ impl ConnApp {
         if self.apply_unlisted_environments() {
             cx.notify();
         }
-        if !self.linking_enabled() {
-            return;
-        }
+        let linking_enabled = self.linking_enabled();
         let primary_id = self.primary_environment_id();
         let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
         let targets = self.linked_targets();
         let now = now_ms();
-        let plan = self.linked_plan(&targets, &primary_id, &saved, now);
+        let plan = if linking_enabled {
+            self.linked_plan(&targets, &primary_id, &saved, now)
+        } else {
+            Default::default()
+        };
 
-        let mut changed = false;
-        // The primary environment is listed by its own connection, so a saved copy of it goes.
-        changed |= self.linked.shells.remove(&primary_id);
+        // The primary environment is listed by its own connection.
+        let mut changed = linking_enabled && self.linked.shells.remove(&primary_id);
         for environment_id in &plan.disconnect {
             if self.linked.pairing.remove(environment_id) {
                 continue;
@@ -2215,20 +2216,18 @@ impl ConnApp {
                 changed |= self.linked.shells.remove(environment_id);
             }
         }
-        // A server the Gateway no longer lists, for long enough, is gone: its pairing, saved
-        // threads and choices go with it.
-        let known: Vec<String> = self
-            .linked
-            .shells
-            .environments()
-            .into_iter()
-            .map(|environment| environment.id)
-            .chain(saved.iter().filter(|id| **id != primary_id).cloned())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let verdict =
-            confirm_gone_environments(&known, &targets, &self.linked.missing_since_ms, now);
+        let verdict = self.orbit.sessions.reconcile_gone(
+            self.linked
+                .shells
+                .environments()
+                .into_iter()
+                .map(|environment| environment.id),
+            &self.linked.settings.instances,
+            &targets,
+            self.orbit.fleet.instance_environment_ids.as_ref(),
+            &self.linked.missing_since_ms,
+            now,
+        );
         self.linked.missing_since_ms = verdict.missing_since_ms;
         for environment_id in &verdict.gone {
             if let Some(set) = self.linked.set.as_mut() {
@@ -2243,7 +2242,6 @@ impl ConnApp {
             self.linked.settings.disabled.remove(environment_id);
             self.linked.settings.instances.remove(environment_id);
             self.linked.pair_failures.remove(environment_id);
-            self.orbit.sessions.remove_bearer(environment_id);
             if let Some(store) = &self.linked.store {
                 store.remove_shell(environment_id);
             }
@@ -2282,12 +2280,7 @@ impl ConnApp {
             let Some(target) = targets.iter().find(|t| &t.server_id == environment_id) else {
                 continue;
             };
-            self.pair_linked(
-                environment_id.clone(),
-                target.label.clone(),
-                target.url.clone(),
-                cx,
-            );
+            self.pair_linked(environment_id.clone(), target.label.clone(), cx);
         }
         if changed {
             self.remerge_linked_shells();
@@ -2383,21 +2376,15 @@ impl ConnApp {
         }
     }
 
-    /// Mints a pairing link for `environment_id`, then connects with it.
-    fn pair_linked(
-        &mut self,
-        environment_id: String,
-        label: String,
-        fallback_url: String,
-        cx: &mut Context<'_, Self>,
-    ) {
+    /// Retrieves the held session for `environment_id`, then connects with it.
+    fn pair_linked(&mut self, environment_id: String, label: String, cx: &mut Context<'_, Self>) {
         self.linked.pairing.insert(environment_id.clone());
         self.linked
             .pair_attempted_at_ms
             .insert(environment_id.clone(), now_ms());
         let generation = self.connection_gen;
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::mint_orbit_pairing(
+            let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(
                 environment_id.clone(),
             ));
             let outcome = task.await;
@@ -2406,8 +2393,8 @@ impl ConnApp {
                 if app.connection_gen != generation {
                     return;
                 }
-                let ticket = match outcome {
-                    Ok(Ok(ticket)) => ticket,
+                let session = match outcome {
+                    Ok(Ok(session)) => session,
                     Ok(Err(err)) => {
                         app.pairing_failed(&environment_id, &label, &err.to_string(), cx);
                         return;
@@ -2419,22 +2406,23 @@ impl ConnApp {
                     }
                 };
                 app.linked.pair_failures.remove(&environment_id);
-                let Some(code) = ticket.pairing_code() else {
-                    eprintln!("linked environment {label}: the pairing link has no code");
-                    return;
-                };
-                let Some(http_base_url) = ticket
-                    .http_base_url()
-                    .or_else(|| url::Url::parse(&fallback_url).ok())
-                else {
-                    return;
-                };
+                app.orbit.sessions.record_linked_bearer(
+                    environment_id.clone(),
+                    session.url.to_string(),
+                    label.clone(),
+                    session.access_token.clone(),
+                );
+                app.orbit
+                    .sessions
+                    .instance_server_ids
+                    .insert(environment_id.clone());
+                app.orbit.persist_sessions();
                 app.connect_linked(
                     environment_id,
                     label,
                     ServerConfig {
-                        http_base_url,
-                        credential: Credential::PairingCode(code),
+                        http_base_url: session.url,
+                        credential: Credential::Bearer(session.access_token),
                     },
                     cx,
                 );

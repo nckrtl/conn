@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
 use super::tasks::{
     OrbitEnvironment, TaskDetail, TaskInsights, TaskInsightsQuery, TasksListQuery, TasksPage,
-    decode_environments, decode_error_envelope, decode_task_insights, decode_tasks_page,
+    decode_error_envelope, decode_omega_insights, decode_task_insights, decode_tasks_page,
     try_decode_task_detail,
 };
 
@@ -96,7 +96,7 @@ impl TasksInvalidation {
     }
 }
 
-const ERROR_REASONS: [(u16, &str, TasksErrorReason); 4] = [
+const ERROR_REASONS: [(u16, &str, TasksErrorReason); 5] = [
     (403, "peer.identity_unknown", TasksErrorReason::NotANode),
     (
         403,
@@ -109,6 +109,7 @@ const ERROR_REASONS: [(u16, &str, TasksErrorReason); 4] = [
         TasksErrorReason::ExtensionDisabled,
     ),
     (404, "http.404", TasksErrorReason::NotFound),
+    (404, "not_found", TasksErrorReason::NotFound),
 ];
 
 /// The Tasks client. Cheap to clone; clones share the transport and the invalidation channel.
@@ -186,16 +187,24 @@ impl OrbitTasksClient {
         })
     }
 
-    /// `GET /conn/tasks`: one page of the board, newest first.
+    /// One page of the board from `GET /api/v1/tasks`, newest first.
     pub async fn list_tasks(&self, query: &TasksListQuery) -> TasksResult<TasksPage> {
-        let mut request = GatewayRequest::get("/tasks");
+        let mut page = self.list_page(query).await?;
+        self.hydrate_workspaces(&mut page.tasks).await;
+        Ok(page)
+    }
+
+    async fn list_page(&self, query: &TasksListQuery) -> TasksResult<TasksPage> {
+        let mut request = GatewayRequest::get("/tasks").at_root();
         if let Some(project) = query.project {
-            request = request.with_query("project", project.to_string());
+            request = request.with_query("project_id", project.to_string());
         }
-        if let Some(instance) = query.instance {
-            request = request.with_query("instance", instance.to_string());
-        }
-        if let Some(status) = query.status {
+        if let Some(status) = query.status
+            && !matches!(
+                status,
+                super::tasks::TaskStatus::Reserved | super::tasks::TaskStatus::Settling
+            )
+        {
             request = request.with_query("status", status.as_str());
         }
         if let Some(limit) = query.limit {
@@ -205,7 +214,16 @@ impl OrbitTasksClient {
             request = request.with_query("cursor", cursor.clone());
         }
         self.read(request, |json| {
-            decode_tasks_page(json).ok_or_else(String::new)
+            let mut page = decode_tasks_page(json).ok_or_else(String::new)?;
+            page.tasks.retain(|task| {
+                query.status.is_none_or(|status| task.status == status)
+                    && query.instance.is_none_or(|id| {
+                        task.instance_id
+                            .or_else(|| task.workspace.as_ref().map(|w| w.instance_id))
+                            == Some(id)
+                    })
+            });
+            Ok(page)
         })
         .await
     }
@@ -216,31 +234,83 @@ impl OrbitTasksClient {
         query: &TasksListQuery,
         max_pages: usize,
     ) -> TasksResult<TasksPage> {
-        let mut all = self.list_tasks(query).await?;
-        let mut pages = 1;
-        while let Some(cursor) = all.next_cursor.take()
-            && pages < max_pages
-        {
-            let next = TasksListQuery {
-                cursor: Some(cursor),
-                ..query.clone()
+        let mut next = query.clone();
+        let mut all = self.list_page(&next).await?;
+        for _ in 1..max_pages {
+            let Some(cursor) = &all.next_cursor else {
+                break;
             };
-            let page = self.list_tasks(&next).await?;
+            next.cursor = Some(cursor.clone());
+            let page = self.list_page(&next).await?;
             all.tasks.extend(page.tasks);
             all.skipped += page.skipped;
             all.next_cursor = page.next_cursor;
-            pages += 1;
         }
+        self.hydrate_workspaces(&mut all.tasks).await;
         Ok(all)
     }
 
-    /// `GET /conn/tasks/{task}`.
+    /// Reads one task from `GET /api/v1/tasks/{task}`.
     pub async fn get_task(&self, task_id: i64) -> TasksResult<TaskDetail> {
-        self.read(
-            GatewayRequest::get(format!("/tasks/{task_id}")),
-            try_decode_task_detail,
-        )
-        .await
+        let mut detail = self
+            .read(
+                GatewayRequest::get(format!("/tasks/{task_id}")).at_root(),
+                try_decode_task_detail,
+            )
+            .await?;
+        self.hydrate_workspaces(std::slice::from_mut(&mut detail.summary))
+            .await;
+        Ok(detail)
+    }
+
+    /// The tasks view links an Instance by ID. Its machine and Conn endpoint live in the
+    /// core inventory, and tasks remain readable when the caller cannot see an Instance.
+    async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
+        use super::tasks::{PowerState, TaskNode, TaskWorkspace};
+        let needs_instance = |task: &super::tasks::TaskSummary| {
+            task.workspace.is_none() && task.instance_id.is_some()
+        };
+        let Some(first) = tasks.iter().find(|task| needs_instance(task)) else {
+            return;
+        };
+        let mut request = GatewayRequest::get("/instances").at_root();
+        if tasks.len() == 1 && !first.project.slug.is_empty() {
+            request = request.with_query("project", &first.project.slug);
+        }
+        let Ok(rows) = super::projects::list_rows(&*self.transport, request).await else {
+            return;
+        };
+        let instances: std::collections::HashMap<_, _> = rows
+            .iter()
+            .filter_map(|row| row["id"].as_i64().map(|id| (id, row)))
+            .collect();
+        for task in tasks.iter_mut().filter(|task| needs_instance(task)) {
+            if let Some(id) = task.instance_id
+                && let Some(row) = instances.get(&id)
+            {
+                task.workspace = Some(TaskWorkspace {
+                    instance_id: id,
+                    name: row["name"].as_str().unwrap_or_default().to_owned(),
+                    status: match row["status"].as_str() {
+                        Some("destroying") => "removing",
+                        Some(status) => status,
+                        None => "",
+                    }
+                    .to_owned(),
+                    power_state: match row["power"].as_str() {
+                        Some("awake") => Some(PowerState::Running),
+                        Some("asleep") => Some(PowerState::Stopped),
+                        _ => None,
+                    },
+                    node: row["node"].as_str().map(|name| TaskNode {
+                        id: 0,
+                        name: name.to_owned(),
+                    }),
+                    branch: row["branch"].as_str().map(str::to_owned),
+                    conn_environment_id: row["conn"]["environment_id"].as_str().map(str::to_owned),
+                });
+            }
+        }
     }
 
     /// `GET /api/v1/task-insights`: outside the Conn routes.
@@ -252,17 +322,39 @@ impl OrbitTasksClient {
             request = request.with_query("project_id", project.to_string());
         }
         self.read(request, |json| {
-            decode_task_insights(json).ok_or_else(String::new)
+            decode_omega_insights(json, query.period)
+                .or_else(|| decode_task_insights(json))
+                .ok_or_else(String::new)
         })
         .await
     }
 
-    /// `GET /conn/environments`: the Conn servers this Node may pair with.
+    /// Lists Instance Conn environments from Omega's core fleet.
     pub async fn environments(&self) -> TasksResult<Vec<OrbitEnvironment>> {
-        self.read(GatewayRequest::get("/environments"), |json| {
-            decode_environments(json).ok_or_else(String::new)
-        })
-        .await
+        let fleet = super::fleet::OrbitFleetClient::new(self.transport())
+            .list_fleet(None)
+            .await
+            .map_err(|error| {
+                use super::profile::ProfileError;
+                let reason = match &error {
+                    ProfileError::InvalidResponse { .. } => TasksErrorReason::InvalidResponse,
+                    ProfileError::Gateway { code, status, .. } => ERROR_REASONS
+                        .iter()
+                        .find(|(expected, key, _)| status == expected && code == key)
+                        .map_or(TasksErrorReason::Unreachable, |(_, _, reason)| *reason),
+                    _ => TasksErrorReason::Unreachable,
+                };
+                TasksError {
+                    reason,
+                    message: error.to_string(),
+                }
+            })?;
+        Ok(fleet
+            .nodes
+            .into_iter()
+            .chain(fleet.instances)
+            .map(OrbitEnvironment::from)
+            .collect())
     }
 
     /// Tells subscribers to read again: a NATS notice, a reconnect, or a poll tick.
@@ -467,7 +559,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect::<Vec<_>>(),
-            vec![("limit", "50"), ("project", "78")]
+            vec![("limit", "50"), ("project_id", "78")]
         );
         assert_eq!(page.next_cursor.as_deref(), Some("5458"));
         assert_eq!(page.skipped, 0);
@@ -544,6 +636,7 @@ mod tests {
                 TasksErrorReason::ExtensionDisabled,
             ),
             (404, "http.404", TasksErrorReason::NotFound),
+            (404, "not_found", TasksErrorReason::NotFound),
             (500, "server.error", TasksErrorReason::Unreachable),
         ] {
             let body = json!({ "status": status, "error": { "code": code, "message": "Refused.", "details": {} } });
@@ -770,24 +863,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_environments() {
-        let body = json!({ "data": [{
-            "environment_id": "env-1", "label": "beast", "url": "https://x", "status": "registered",
-            "power_state": "stopped", "instance_id": 3, "project_name": "  "
-        }]});
-        let environments = client(Canned::new(200, body))
-            .environments()
+    async fn reads_omega_board_and_detail_with_attention_deliverables_and_pr() {
+        let task = json!({
+            "id":42, "instance_id":null, "parent_id":null,
+            "project":{"id":7,"slug":"demo","name":"Demo","code":"DMO"},
+            "title":"Fix the demo", "brief":"Deliver it", "status":"waiting_for_review",
+            "pull_request":{"number":19,"url":"https://example.test/pull/19","commit":"0123456789"},
+            "needs_attention":true, "attention":{"reason":"agent_question","message":"Which report?","since":"2026-12-09T12:00:00Z"},
+            "deliverables":[{"id":"check","type":"command","description":"Run checks","command":"cargo test","directory":"."}],
+            "subtasks":[{"id":43,"parent_id":42,"position":1,"title":"Read the report","brief":"Read it",
+                         "status":"reviewing","deliverables":[{"id":"report","type":"review","description":"Check the report"}]}]
+        });
+        let page_transport = Canned::new(200, json!({"data":[task],"meta":{"next_cursor":"3432"}}));
+        let page = client(page_transport.clone())
+            .list_tasks(&TasksListQuery {
+                project: Some(7),
+                cursor: Some("3432".to_owned()),
+                ..TasksListQuery::default()
+            })
             .await
-            .expect("list");
+            .unwrap();
+        assert_eq!(page.tasks.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("3432"));
+        assert_eq!(page.tasks[0].subtask_counts.running, 1);
+        assert_eq!(
+            page.tasks[0]
+                .attention
+                .as_ref()
+                .and_then(|a| a.question.as_deref()),
+            Some("Which report?")
+        );
+        assert!(page_transport.seen()[0].root);
+        let detail_transport = Canned::new(200, json!({"data":task}));
+        let detail = client(detail_transport.clone()).get_task(42).await.unwrap();
+        assert_eq!(
+            detail.summary.pull_request.as_ref().map(|pr| pr.number),
+            Some(19)
+        );
+        assert_eq!(detail.subtasks[0].deliverables[0].id, "report");
+        assert_eq!(detail.deliverables[0].details["command"], "cargo test");
+        assert!(detail_transport.seen()[0].root);
+    }
+
+    #[tokio::test]
+    async fn reads_omega_project_insights() {
+        let transport = Canned::new(
+            200,
+            json!({"data":[{
+                "project_id":7,"throughput":{"completed":3,"failed":1,"merged":2},
+                "cycle_time_seconds":{"samples":3,"p50":60,"p90":100,"p95":100},
+                "review_rounds":4,"failure_causes":{"check_failed":1}
+            }]}),
+        );
+        let result = client(transport)
+            .get_task_insights(TaskInsightsQuery {
+                period: InsightsPeriod::Week,
+                project: Some(7),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.period, InsightsPeriod::Week);
+        assert_eq!(result.current.merged, Some(2.0));
+        assert!(result.current.tokens.is_none());
+        assert_eq!(result.projects[0].cycle_time_seconds.p50, Some(60.0));
+        assert_eq!(result.projects[0].failure_causes["check_failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn reads_environments_from_core_registries() {
+        let mock = Canned::new(
+            200,
+            json!({"data":[{
+                "id":3, "name":"demo", "status":"active","power":"asleep","node":"beast",
+                "conn":{"environment_id":"env-1","url":"https://demo.orbit"},
+            }]}),
+        );
+        let environments = client(mock.clone()).environments().await.expect("list");
         assert_eq!(
             environments[0].power_state,
             Some(super::super::tasks::PowerState::Stopped)
         );
-        assert_eq!(environments[0].project_name, None);
-        let bad = client(Canned::new(200, json!({ "data": [{ "label": "x" }] })));
-        assert_eq!(
-            bad.environments().await.err().map(|e| e.reason),
-            Some(TasksErrorReason::InvalidResponse)
-        );
+        assert_eq!(environments[0].instance_id, Some(3));
+        let calls = mock.seen();
+        assert!(calls.iter().all(|request| request.root));
+        for path in ["/nodes", "/instances", "/projects"] {
+            assert!(calls.iter().any(|request| request.path == path));
+        }
     }
 }

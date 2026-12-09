@@ -4,11 +4,14 @@
 //! XDG config dirs (`~/Library/Application Support/conn-gpui/`) and `CONN_GPUI_CONFIG_DIR`.
 //! On iOS, bearer tokens and snapshots belong in Keychain / the app sandbox container instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use conn_orbit::{OrbitPanelDescriptor, OrbitSyncPrefs, OrbitWorkspace, SectionMeta};
+use conn_orbit::linked::{GoneVerdict, confirm_gone_environments};
+use conn_orbit::{
+    OrbitPanelDescriptor, OrbitServerTarget, OrbitSyncPrefs, OrbitWorkspace, SectionMeta,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -29,6 +32,9 @@ pub struct OrbitSessionStore {
     pub active_server_id: Option<String>,
     #[serde(default)]
     pub sessions: BTreeMap<String, CachedOrbitSession>,
+    /// Instance identities stay known after their Conn endpoint leaves the fleet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub instance_server_ids: BTreeSet<String>,
 }
 
 impl OrbitSessionStore {
@@ -152,6 +158,60 @@ impl OrbitSessionStore {
         self.active_server_id = active;
     }
 
+    #[must_use]
+    pub fn is_instance(&self, server_id: &str) -> bool {
+        self.instance_server_ids.contains(server_id)
+            || self
+                .sessions
+                .get(server_id)
+                .is_some_and(|session| conn_orbit::fleet::is_legacy_instance_url(&session.url))
+    }
+
+    /// Reconciles saved sessions with the fleet and returns IDs whose linked data can be removed.
+    pub fn reconcile_gone(
+        &mut self,
+        cached_ids: impl IntoIterator<Item = String>,
+        linked_instance_ids: &BTreeSet<String>,
+        targets: &[OrbitServerTarget],
+        inventory_ids: Option<&HashSet<String>>,
+        missing_since_ms: &HashMap<String, i64>,
+        now_ms: i64,
+    ) -> GoneVerdict {
+        let known: HashSet<_> = cached_ids
+            .into_iter()
+            .filter(|id| {
+                !self.sessions.contains_key(id)
+                    || self.is_instance(id)
+                    || linked_instance_ids.contains(id)
+            })
+            .chain(
+                self.sessions
+                    .keys()
+                    .filter(|id| self.is_instance(id))
+                    .cloned(),
+            )
+            .chain(self.instance_server_ids.iter().cloned())
+            .chain(linked_instance_ids.iter().cloned())
+            .filter(|id| inventory_ids.is_none_or(|listed| !listed.contains(id)))
+            .collect();
+        let known: Vec<_> = known.into_iter().collect();
+        let verdict = confirm_gone_environments(
+            &known,
+            targets,
+            missing_since_ms,
+            now_ms,
+            inventory_ids.is_some(),
+        );
+        for id in &verdict.gone {
+            self.remove_bearer(id);
+            self.instance_server_ids.remove(id);
+            if self.active_server_id.as_deref() == Some(id) {
+                self.active_server_id = None;
+            }
+        }
+        verdict
+    }
+
     /// Clears a cached bearer token (e.g. after a 401/Auth failure so next attempt re-pairs).
     pub fn remove_bearer(&mut self, server_id: &str) {
         self.sessions.remove(server_id);
@@ -235,6 +295,53 @@ impl OrbitSyncSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complete_empty_inventory_prunes_destroyed_instances_and_preserves_a_saved_node() {
+        use conn_orbit::linked::LINKED_GONE_CONFIRM_MS;
+        let mut store = OrbitSessionStore::default();
+        store.record_bearer("node", "http://10.44.0.5:3773", "beast", "node-bearer");
+        store.record_linked_bearer("legacy", "http://10.44.0.5:3801", "task-1", "legacy-bearer");
+        store.record_bearer("tagged", "http://10.44.0.5:4900", "task-2", "tagged-bearer");
+        store.instance_server_ids.insert("tagged".to_owned());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        store.save_to(&path).unwrap();
+        let mut store = OrbitSessionStore::load_from(&path);
+        let empty = HashSet::new();
+        let linked = BTreeSet::new();
+        let cached = || ["node".to_string(), "legacy".to_string()];
+        let first = store.reconcile_gone(cached(), &linked, &[], Some(&empty), &HashMap::new(), 1);
+        assert!(first.gone.is_empty());
+        assert_eq!(first.missing_since_ms.len(), 2);
+        let incomplete = store.reconcile_gone(
+            cached(),
+            &linked,
+            &[],
+            None,
+            &first.missing_since_ms,
+            1 + LINKED_GONE_CONFIRM_MS,
+        );
+        assert!(incomplete.gone.is_empty());
+        let gone = store.reconcile_gone(
+            cached(),
+            &linked,
+            &[],
+            Some(&empty),
+            &first.missing_since_ms,
+            1 + LINKED_GONE_CONFIRM_MS,
+        );
+        assert_eq!(
+            gone.gone.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["legacy".to_string(), "tagged".to_string()])
+        );
+        assert_eq!(store.bearer_for("node"), Some("node-bearer"));
+        assert_eq!(store.bearer_for("legacy"), None);
+        assert_eq!(store.bearer_for("tagged"), None);
+        assert!(store.instance_server_ids.is_empty());
+        assert!(store.active_server_id.is_none());
+    }
 
     #[test]
     fn session_store_roundtrips_bearer_tokens() {

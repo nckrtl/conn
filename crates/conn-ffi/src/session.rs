@@ -1029,6 +1029,8 @@ pub struct FfiLinkedDiscovery {
     pub targets: Vec<crate::orbit::FfiOrbitEnvironment>,
     pub unresolved_endpoints: Vec<String>,
     pub unresolved_server_ids: Vec<String>,
+    /// Saved Instance sessions absent from the complete inventory.
+    pub gone_server_ids: Vec<String>,
 }
 
 /// UniFFI handle to the app's connection: one state machine plus the Orbit client it uses.
@@ -1229,10 +1231,11 @@ impl ConnSession {
         }
     }
 
-    fn listener_for(&self, id: u64) -> Arc<dyn CoreListener> {
+    fn listener_for(&self, id: u64, instance_id: Option<i64>) -> Arc<dyn CoreListener> {
         Arc::new(AttemptListener {
             session: self.this.clone(),
             id,
+            instance_id,
         })
     }
 
@@ -1243,17 +1246,26 @@ impl ConnSession {
         saved: Option<FfiSavedSession>,
         credential: Option<FfiCredential>,
     ) {
-        let listener = self.listener_for(id);
+        let instance_id = match &target {
+            FfiSessionTarget::Environment { environment_id, .. } => saved
+                .as_ref()
+                .filter(|saved| saved.orbit_server_id.as_ref() == Some(environment_id))
+                .and_then(|saved| saved.orbit_instance_id),
+            _ => None,
+        };
+        let listener = self.listener_for(id, instance_id);
         match target {
             FfiSessionTarget::PrimaryAgent => {
                 // Only a session saved for an Orbit environment can be reused here.
-                let saved = saved.and_then(|s| {
-                    s.orbit_server_id.map(|server_id| FfiOrbitSession {
-                        server_id,
-                        server_url: s.server_url,
-                        bearer: s.bearer,
-                    })
-                });
+                let saved = saved
+                    .filter(|session| !session.is_orbit_instance())
+                    .and_then(|s| {
+                        s.orbit_server_id.map(|server_id| FfiOrbitSession {
+                            server_id,
+                            server_url: s.server_url,
+                            bearer: s.bearer,
+                        })
+                    });
                 match self.orbit.connect_primary_agent(saved, listener).await {
                     FfiOrbitConnectOutcome::Connected {
                         core,
@@ -1277,18 +1289,34 @@ impl ConnSession {
                 environment_id,
                 wake,
             } => {
-                // A bearer saved for this environment is reused (and re-paired if refused).
-                let cached = saved
-                    .filter(|s| s.orbit_server_id.as_deref() == Some(environment_id.as_str()))
-                    .map(|s| s.bearer);
+                let saved =
+                    saved.filter(|s| s.orbit_server_id.as_deref() == Some(environment_id.as_str()));
                 if wake {
-                    self.run_link(id, environment_id, cached, listener).await;
+                    self.run_link(id, environment_id, saved, listener).await;
                 } else {
-                    match self
+                    let cached = saved.as_ref().map(|session| session.bearer.clone());
+                    let result = self
                         .orbit
-                        .connect_environment(environment_id.clone(), cached, listener)
-                        .await
-                    {
+                        .connect_environment(environment_id.clone(), cached, listener.clone())
+                        .await;
+                    let result = match (result, saved) {
+                        (
+                            Err(FfiError::Orbit {
+                                reason: crate::types::FfiOrbitErrorReason::NotFound,
+                                ..
+                            }),
+                            Some(saved),
+                        ) if !saved.is_orbit_instance() => ConnCore::start(
+                            saved.server_url,
+                            FfiCredential::Bearer {
+                                token: saved.bearer,
+                            },
+                            listener,
+                            Some(environment_id.clone()),
+                        ),
+                        (result, _) => result,
+                    };
+                    match result {
                         Ok(core) => {
                             let url = core.server_url();
                             self.attach_core(id, core, url, Some(environment_id));
@@ -1336,7 +1364,7 @@ impl ConnSession {
         &self,
         id: u64,
         environment_id: String,
-        mut cached: Option<String>,
+        saved: Option<FfiSavedSession>,
         listener: Arc<dyn CoreListener>,
     ) {
         let fail = |err: &FfiError| match orbit_connect_failure(
@@ -1366,6 +1394,22 @@ impl ConnSession {
             }
         };
         let Some(target) = fleet.into_iter().find(|t| t.server_id == environment_id) else {
+            if let Some(saved) = saved.filter(|saved| !saved.is_orbit_instance()) {
+                match ConnCore::start(
+                    saved.server_url,
+                    FfiCredential::Bearer {
+                        token: saved.bearer,
+                    },
+                    listener,
+                    Some(environment_id.clone()),
+                ) {
+                    Ok(core) => {
+                        self.attach_core(id, core.clone(), core.server_url(), Some(environment_id))
+                    }
+                    Err(err) => self.step(|m| m.start_failed(id, err.to_string(), None)),
+                }
+                return;
+            }
             self.step(|m| {
                 m.start_failed(
                     id,
@@ -1389,6 +1433,8 @@ impl ConnSession {
             });
             return;
         }
+        let listener = self.listener_for(id, target.instance_id);
+        let mut cached = saved.map(|session| session.bearer);
         let mut last = None;
         for _ in 0..LINK_TRIES {
             if !self.is_current(id) {
@@ -1406,7 +1452,11 @@ impl ConnSession {
                     return;
                 }
                 Err(err) => {
+                    let retry = is_transient(&err);
                     last = Some(err);
+                    if !retry {
+                        break;
+                    }
                     // A woken Instance takes a little while to serve.
                     tokio::time::sleep(LINK_RETRY_DELAY).await;
                 }
@@ -1521,24 +1571,35 @@ impl ConnSession {
     pub async fn linked_nodes(
         &self,
         primary_id: String,
-        saved: Vec<String>,
+        saved_sessions: Vec<FfiSavedSession>,
         disabled: Vec<String>,
     ) -> Result<FfiLinkedDiscovery, FfiError> {
         use conn_orbit::linked::{LinkedPlanInput, plan_linked_environments};
         use std::collections::HashSet;
+        let state = self.state();
+        let is_connected_primary = state.environment_id.as_deref() == Some(&primary_id)
+            && matches!(
+                state.phase,
+                FfiSessionPhase::Live {
+                    status: FfiConnectionStatus::Connected
+                }
+            );
         self.orbit.me().await?;
         let client = self.orbit.fleet_client();
         self.orbit
             .spawn_on_rt(async move {
                 let fleet = client.list_fleet(None).await.map_err(FfiError::from)?;
-                if fleet.find_by_server_id(&primary_id).is_none() {
+                if !is_connected_primary && fleet.find_by_server_id(&primary_id).is_none() {
                     return Err(FfiError::Connection {
                         message: "The connected server is not registered in this Orbit fleet."
                             .into(),
                     });
                 }
                 let targets: Vec<_> = fleet.nodes.into_iter().chain(fleet.instances).collect();
-                let saved = saved.into_iter().collect();
+                let saved = saved_sessions
+                    .iter()
+                    .filter_map(|saved| saved.orbit_server_id.clone())
+                    .collect();
                 let disabled = disabled.into_iter().collect();
                 let plan = plan_linked_environments(&LinkedPlanInput {
                     targets: &targets,
@@ -1576,6 +1637,28 @@ impl ConnSession {
                     .collect();
                 let mut unresolved_endpoints = Vec::new();
                 let mut unresolved_server_ids = Vec::new();
+                let mut gone_server_ids = Vec::new();
+                for session in &saved_sessions {
+                    let Some(id) = &session.orbit_server_id else {
+                        continue;
+                    };
+                    if id == &primary_id || targets.iter().any(|target| &target.server_id == id) {
+                        continue;
+                    }
+                    if session.is_orbit_instance()
+                        && fleet
+                            .instance_environment_ids
+                            .as_ref()
+                            .is_some_and(|listed| !listed.contains(id))
+                    {
+                        gone_server_ids.push(id.clone());
+                    } else if !disabled.contains(id) {
+                        unresolved_server_ids.push(id.clone());
+                    }
+                }
+                unresolved_server_ids.sort();
+                gone_server_ids.sort();
+                gone_server_ids.dedup();
                 let mut included = HashSet::new();
                 for (url, registrations) in endpoints {
                     if !registrations.iter().any(|t| wanted.contains(&t.server_id)) {
@@ -1614,6 +1697,7 @@ impl ConnSession {
                     targets: linked,
                     unresolved_endpoints,
                     unresolved_server_ids,
+                    gone_server_ids,
                 })
             })
             .await
@@ -1723,6 +1807,7 @@ impl ConnSession {
 struct AttemptListener {
     session: Weak<ConnSession>,
     id: u64,
+    instance_id: Option<i64>,
 }
 
 impl AttemptListener {
@@ -1738,7 +1823,8 @@ impl CoreListener for AttemptListener {
         }
     }
 
-    fn on_bearer_issued(&self, session: FfiSavedSession) {
+    fn on_bearer_issued(&self, mut session: FfiSavedSession) {
+        session.orbit_instance_id = self.instance_id;
         if let Some(s) = self.session.upgrade() {
             s.step(|m| m.bearer(self.id, session));
         }
@@ -1850,7 +1936,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::orbit::tests::{MockGateway, spawn_mock_conn_server, spawn_rejecting_server};
+    use crate::orbit::tests::{MockGateway, spawn_mock_conn_server};
 
     const AUTH: &str = "The server rejected this device's sign-in.";
 
@@ -1967,6 +2053,7 @@ mod tests {
             server_url: url.to_owned(),
             bearer: "bearer".to_owned(),
             orbit_server_id: orbit.map(str::to_owned),
+            orbit_instance_id: None,
             environment_id: env.map(str::to_owned),
         }
     }
@@ -2629,21 +2716,15 @@ mod tests {
         let gateway = MockGateway::new(|req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
-                "/environments" => {
-                    let ids = [
-                        "primary", "desktop", "sleeping", "unsaved", "disabled", "expired",
-                        "cleanup",
-                    ];
-                    json!(ids.map(|id| {
-                        let sleeping = !matches!(id, "primary" | "desktop");
-                        json!({
-                            "environment_id": id, "label": id, "url": format!("http://{id}/"),
-                            "status": if id == "expired" { "session_expired" } else { "registered" },
-                            "instance_id": sleeping.then_some(19), "power_state": "stopped",
-                            "cleanup_pending": id == "cleanup",
-                        })
-                    }))
-                }
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([
+                    ["primary", "awake"], ["desktop", "awake"], ["sleeping", "asleep"],
+                    ["unsaved", "awake"], ["disabled", "awake"], ["expired", "failed"],
+                    ["cleanup", "destroying"]
+                ].into_iter().enumerate().map(|(index, [id, power])| json!({
+                    "id": index + 1, "name": id, "status": if matches!(power, "failed" | "destroying") { power } else { "active" },
+                    "power": power, "conn": {"environment_id":id,"url":format!("http://{id}/")},
+                })).collect::<Vec<_>>()),
                 other => panic!("Unexpected discovery request: {other}"),
             };
             Ok(GatewayResponse {
@@ -2663,7 +2744,7 @@ mod tests {
                     [
                         "desktop", "sleeping", "disabled", "expired", "cleanup", "removed",
                     ]
-                    .map(String::from)
+                    .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
                     .to_vec(),
                     vec!["disabled".into()],
                 ),
@@ -2681,6 +2762,69 @@ mod tests {
     }
 
     #[test]
+    fn discovery_forgets_destroyed_instance_sessions_and_preserves_a_saved_node() {
+        use conn_orbit::gateway::GatewayResponse;
+        let gateway = MockGateway::new(|request| {
+            let data = match request.path.as_str() {
+                "/me" => json!({"name":"phone","profile":null}),
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([
+                    {"id": 6, "name":"current", "status":"active","power":"awake",
+                     "conn":{"environment_id":"primary","url":"http://10.44.0.5:3800"}},
+                    {"id": 8, "name":"retiring", "status":"destroying","power":"awake",
+                     "conn":{"environment_id":"retiring","url":"http://10.44.0.5:3808"}}
+                ]),
+                other => panic!("unexpected discovery path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":data}).to_string(),
+            })
+        });
+        let orbit = OrbitCore::with_transport(gateway).unwrap();
+        let primary = ConnSession::with_orbit(orbit.clone(), None, Arc::new(Recorder::default()));
+        let mut tagged = saved(
+            "http://10.44.0.5:4900",
+            Some("gone-tagged"),
+            Some("gone-tagged"),
+        );
+        tagged.orbit_instance_id = Some(7);
+        let old = saved(
+            "http://10.44.0.5:3801",
+            Some("gone-legacy"),
+            Some("gone-legacy"),
+        );
+        let node = saved("http://10.44.0.5:3773", Some("node"), Some("node"));
+        let retiring = saved("http://10.44.0.5:3808", Some("retiring"), Some("retiring"));
+        let discovery = futures::executor::block_on(primary.linked_nodes(
+            "primary".to_owned(),
+            vec![tagged.clone(), old.clone(), node.clone(), retiring],
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(discovery.gone_server_ids, ["gone-legacy", "gone-tagged"]);
+        assert_eq!(discovery.unresolved_server_ids, ["node", "retiring"]);
+
+        // Swift forgets only the gone scopes and signs their ConnSessions out, which clears
+        // their persisted bearer through SessionListener::on_save.
+        for saved in [tagged, old, node] {
+            let listener = Arc::new(Recorder::default());
+            let session = ConnSession::with_orbit(orbit.clone(), None, listener.clone());
+            let id = saved.orbit_server_id.clone().unwrap();
+            session.step(|machine| {
+                machine.saved = Some(saved);
+                Vec::new()
+            });
+            let gone = discovery.gone_server_ids.contains(&id);
+            if gone {
+                session.sign_out();
+            }
+            assert_eq!(session.machine.lock().unwrap().saved.is_none(), gone);
+            assert_eq!(listener.saves.lock().unwrap().last(), gone.then_some(&None));
+        }
+    }
+
+    #[test]
     fn duplicate_registrations_create_only_the_scope_named_by_the_descriptor() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -2691,16 +2835,24 @@ mod tests {
         let gateway = MockGateway::new(move |req| {
             let data = match req.path.as_str() {
                 "/me" => json!({"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}),
-                "/environments" => {
-                    json!(["primary", "stale", "current", "ambiguous-a", "ambiguous-b"].map(|id| {
-                    let endpoint = match id {
-                        "primary" => "http://primary/",
-                        "current" => &url,
-                        "stale" => url.trim_end_matches('/'),
-                        _ => "http://127.0.0.1:0/",
-                    };
-                    json!({"environment_id":id,"label":id,"url":endpoint,"status":"registered"})
-                }))
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => {
+                    json!(
+                        ["primary", "stale", "current", "ambiguous-a", "ambiguous-b"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, id)| {
+                                let endpoint = match id {
+                                    "primary" => "http://primary/",
+                                    "current" => &url,
+                                    "stale" => url.trim_end_matches('/'),
+                                    _ => "http://127.0.0.1:0/",
+                                };
+                                json!({"id":index + 1,"name":id,"status":"active","power":"awake",
+                            "conn":{"environment_id":id,"url":endpoint}})
+                            })
+                            .collect::<Vec<_>>()
+                    )
                 }
                 other => panic!("Discovery must not mint pairings: {other}"),
             };
@@ -2714,11 +2866,15 @@ mod tests {
             None,
             Arc::new(Recorder::default()),
         );
-        let plan = futures::executor::block_on(session.linked_nodes(
-            "primary".into(),
-            vec!["stale".into(), "removed".into(), "ambiguous-a".into()],
-            vec![],
-        ))
+        let plan = futures::executor::block_on(
+            session.linked_nodes(
+                "primary".into(),
+                ["stale", "current", "removed", "ambiguous-a", "ambiguous-b"]
+                    .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
+                    .to_vec(),
+                vec![],
+            ),
+        )
         .unwrap();
         assert_eq!(
             plan.targets
@@ -2728,7 +2884,10 @@ mod tests {
             ["current"]
         );
         assert_eq!(plan.unresolved_endpoints, ["http://127.0.0.1:0"]);
-        assert_eq!(plan.unresolved_server_ids, ["ambiguous-a", "ambiguous-b"]);
+        assert_eq!(
+            plan.unresolved_server_ids,
+            ["removed", "ambiguous-a", "ambiguous-b"]
+        );
         assert!(!saw_bearer.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -3218,6 +3377,7 @@ mod tests {
         assert_ne!(old, new, "the second pair is a new attempt");
 
         let listener_of = |id| AttemptListener {
+            instance_id: None,
             session: Arc::downgrade(&session),
             id,
         };
@@ -3236,33 +3396,23 @@ mod tests {
 
     #[test]
     fn a_session_whose_server_refuses_ends_failed_not_connecting() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test tokio rt");
-        let gw_url = rt.block_on(spawn_rejecting_server());
-        let gateway = MockGateway::new(move |req| {
-            let body = match req.path.as_str() {
-                "/me" => json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}}),
-                "/environments" => json!({ "data": [{
-                    "environment_id": "node-agent",
-                    "label": "agent",
-                    "url": gw_url,
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "roles": ["agent"]
-                }]}),
-                _ => json!({ "data": {
-                    "pairing_url": format!("{gw_url}/pair#token=code"),
-                    "pairing": { "environment_id": "node-agent" }
-                }}),
-            };
-            Ok(GatewayResponse {
+        let gateway = MockGateway::new(move |req| match req.path.as_str() {
+            "/nodes" | "/projects" => Ok(conn_orbit::gateway::GatewayResponse {
                 status: 200,
-                body: body.to_string(),
-            })
+                body: json!({"data":[]}).to_string(),
+            }),
+            "/instances" => Ok(conn_orbit::gateway::GatewayResponse {
+                status: 200,
+                body: json!({"data":[{
+                    "id":42,"name":"refused","status":"active","power":"awake",
+                    "conn":{"environment_id":"env-refused","url":"http://127.0.0.1:9"},
+                }]})
+                .to_string(),
+            }),
+            "/environments/env-refused/session" => {
+                crate::orbit::tests::gateway_error(403, "node_access.required")
+            }
+            other => panic!("unexpected route: {other}"),
         });
         let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
@@ -3271,17 +3421,17 @@ mod tests {
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
-        session.connect_primary_agent();
+        session.connect_environment("env-refused".to_owned());
         assert!(
             recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })),
-            "a refused pairing ends as failed"
+            "a refused held session ends as failed"
         );
         let last = session.state();
         assert!(
             matches!(
                 last.phase,
                 FfiSessionPhase::Failed {
-                    retry: FfiSessionTarget::PrimaryAgent,
+                    retry: FfiSessionTarget::Environment { .. },
                     ..
                 }
             ),
@@ -3328,25 +3478,20 @@ mod tests {
             "/srv/workspace",
         ));
         let gateway = MockGateway::new(move |req| {
-            let body = match req.path.as_str() {
-                "/me" => json!({"data":{"id":1,"name":"phone","wireguard_ip":"10.0.0.2"}}),
-                "/environments" => json!({ "data": [{
-                    "environment_id": "node-new",
-                    "label": "agent",
-                    "url": gw_url,
-                    "status": "registered",
-                    "cleanup_pending": false,
-                    "instance_id": null,
-                    "roles": ["agent"]
-                }]}),
-                _ => json!({ "data": {
-                    "pairing_url": format!("{gw_url}/pair#token=code"),
-                    "pairing": { "environment_id": "node-new" }
-                }}),
+            let data = match req.path.as_str() {
+                "/nodes" | "/projects" => json!([]),
+                "/instances" => json!([{
+                    "id":42,"name":"new","status":"active","power":"awake",
+                    "conn":{"environment_id":"node-new","url":gw_url},
+                }]),
+                "/environments/node-new/session" => json!({
+                    "environment_id":"node-new","url":gw_url,"token_type":"Bearer","access_token":"good","expires_at":null
+                }),
+                other => panic!("unexpected route: {other}"),
             };
             Ok(GatewayResponse {
                 status: 200,
-                body: body.to_string(),
+                body: json!({"data":data}).to_string(),
             })
         });
         // The old Node at this URL left its cache behind.
@@ -3362,7 +3507,7 @@ mod tests {
             Some(dir.clone()),
             recorder.clone(),
         );
-        session.connect_primary_agent();
+        session.connect_environment("node-new".to_owned());
         assert!(
             recorder.wait_for(|s| s.offline_ready),
             "the new Node's cache opens"

@@ -681,15 +681,19 @@ impl FixtureTransport {
                 &json!({ "data": rows, "meta": { "next_cursor": null } }),
             ));
         }
-        if request.path == "/environments" {
+        if matches!(request.path.as_str(), "/nodes" | "/projects" | "/instances") {
+            let rows = match request.path.as_str() {
+                "/instances" => json!([{
+                    "id": 3482, "name": "task-482", "status": "active", "power": "awake",
+                    "node": "beast", "project": "conn", "project_id": 78,
+                    "conn": {"environment_id": ENV, "url": "https://task-482.beast.orbit"}
+                }]),
+                "/projects" => json!([{"id":78,"slug":"conn","name":"Conn"}]),
+                _ => json!([{"name":"beast","roles":["app-dev"]}]),
+            };
             return Ok(respond(
                 200,
-                &json!({ "data": [{
-                    "environment_id": ENV, "label": "task-482", "url": "https://task-482.beast.orbit",
-                    "status": "registered", "power_state": "running", "instance_id": 3482,
-                    "node_name": "beast", "project_name": "Conn", "project_slug": "conn",
-                    "registered_at": AT
-                }]}),
+                &json!({"data":rows,"meta":{"next_cursor":null}}),
             ));
         }
         let id = request

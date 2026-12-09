@@ -74,7 +74,7 @@ async fn hook(
         return StatusCode::NOT_FOUND.into_response();
     };
     // A rehearsal copy holds the original's hooks: a delivery there must start nothing.
-    if crate::serve::inert() {
+    if crate::environment::inert() {
         return StatusCode::NOT_FOUND.into_response();
     }
     // The router answers HEAD with the GET route; link checkers probe with HEAD.

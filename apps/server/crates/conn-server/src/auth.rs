@@ -3,10 +3,11 @@
 //! `PairingGrantStore.ts`, `SessionStore.ts`.
 //!
 //! Every credential is a random secret the client holds; the store keeps only its SHA-256
-//! hash. Sessions and pairing links persist in one 0600 JSON file (`auth.json`), which the
-//! `auth` and `pair` subcommands change while the server runs: every write takes a lock file,
-//! and the server reloads the file whenever its stamp changes. Tickets and live connection
-//! counts stay in memory.
+//! hash. Sessions and pairing links persist in `<state-dir>/app.sqlite` (migrating any legacy
+//! `auth.json` file once), which the `auth` and `pair` subcommands change while the server runs:
+//! every write runs in a SQLite `IMMEDIATE` transaction and bumps `auth_meta.revision`, and
+//! readers reload whenever the revision changes. WebSocket tickets (bounded per session and
+//! globally) and live connection counts stay in memory.
 //!
 //! Sessions carried over from a T3 server (`t3_carry.rs`) keep the token the client already
 //! holds: T3 signs its session claims with the `server-signing-key` secret in the shared secret
@@ -16,7 +17,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -31,6 +32,7 @@ use conn_support::{
     time::iso_from_ms,
     uuid_v4,
 };
+use rusqlite::{OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -99,6 +101,9 @@ pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
+/// The label of the admin session `t3-orbit-register` issues for the Orbit Gateway.
+pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
+
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
 /// still gets a real `expiresAt`.
 pub const UNTIL_REVOKED: &str = "until-revoked";
@@ -659,12 +664,181 @@ struct DbAuthState {
     revision: i64,
 }
 
+/// Bounded in-memory WebSocket ticket store enforcing active expiry pruning, per-session fairness
+/// caps, and a global ticket cap.
+#[derive(Default)]
+struct TicketStore {
+    entries: HashMap<Hash, Ticket>,
+    /// Insertion-ordered ring `(ticket_hash, session_key, expires_at_ms)`.
+    order: VecDeque<(Hash, Hash, u64)>,
+}
+
+impl TicketStore {
+    fn issue(&mut self, ticket_hash: Hash, ticket: Ticket, now: u64) -> Result<(), AuthError> {
+        // 1. Evict expired tickets first.
+        self.order.retain(|(key, _, exp)| {
+            if *exp <= now {
+                self.entries.remove(key);
+                false
+            } else {
+                true
+            }
+        });
+        let session = ticket.session;
+        // 2. Enforce per-session cap so one bearer cannot evict other sessions' tickets.
+        let mut session_count = self
+            .order
+            .iter()
+            .filter(|(_, sid, _)| *sid == session)
+            .count();
+        while session_count >= MAX_TRACKED_TICKETS_PER_SESSION {
+            if let Some(pos) = self.order.iter().position(|(_, sid, _)| *sid == session)
+                && let Some((old_key, _, _)) = self.order.remove(pos)
+            {
+                self.entries.remove(&old_key);
+                session_count -= 1;
+            } else {
+                break;
+            }
+        }
+        // 3. Enforce global cap fairly: when full of live tickets, evict the issuer's own oldest
+        // ticket first; if the issuer holds zero live tickets and all slots hold other sessions'
+        // live tickets, decline issuance cleanly instead of evicting another client's live ticket.
+        while self.order.len() >= MAX_TRACKED_TICKET_KEYS {
+            if let Some(pos) = self.order.iter().position(|(_, sid, _)| *sid == session)
+                && let Some((old_key, _, _)) = self.order.remove(pos)
+            {
+                self.entries.remove(&old_key);
+            } else {
+                return Err(AuthError::TicketCapacityReached(MAX_TRACKED_TICKET_KEYS));
+            }
+        }
+        let expires_at_ms = ticket.expires_at_ms;
+        self.entries.insert(ticket_hash, ticket);
+        self.order.push_back((ticket_hash, session, expires_at_ms));
+        Ok(())
+    }
+
+    fn get(&mut self, ticket_hash: &Hash, now: u64) -> Option<Ticket> {
+        match self.entries.get(ticket_hash) {
+            Some(ticket) if ticket.expires_at_ms > now => Some(ticket.clone()),
+            Some(_) => {
+                self.entries.remove(ticket_hash);
+                self.order.retain(|(key, _, _)| key != ticket_hash);
+                None
+            }
+            None => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_raw(&mut self, ticket_hash: Hash, ticket: Ticket) {
+        let session = ticket.session;
+        let expires_at_ms = ticket.expires_at_ms;
+        self.entries.insert(ticket_hash, ticket);
+        self.order.push_back((ticket_hash, session, expires_at_ms));
+    }
+}
+
+/// Direct synchronous SQLite handle for `<state-dir>/app.sqlite` auth tables.
+struct AuthDb {
+    path: PathBuf,
+    conn: Mutex<Option<rusqlite::Connection>>,
+}
+
+impl AuthDb {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let conn = open_sqlite_conn(&path)?;
+        Ok(Self {
+            path,
+            conn: Mutex::new(Some(conn)),
+        })
+    }
+
+    fn with_conn<R>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let mut guard = crate::lock(&self.conn);
+        let Some(conn) = guard.as_mut() else {
+            return Err(io::Error::other("auth database is shut down"));
+        };
+        f(conn)
+    }
+
+    fn shutdown(&self) {
+        let _ = crate::lock(&self.conn).take();
+    }
+
+    fn open_or_bootstrap(state_dir: &Path) -> io::Result<Self> {
+        let db_path = state_dir.join(crate::laravel_app::APP_DB_FILE);
+        if db_path.try_exists()? && fs::metadata(&db_path)?.len() > 0 {
+            let db = Self::open(db_path.clone())?;
+            let ready = db.with_conn(|conn| {
+                has_auth_schema(conn).map_err(|error| {
+                    io::Error::other(format!(
+                        "cannot inspect auth schema in {}: {error}",
+                        db_path.display()
+                    ))
+                })
+            })?;
+            if ready {
+                crate::laravel_app::tighten_sqlite_sidecar_permissions(&db_path)?;
+                return Ok(db);
+            }
+        }
+        bootstrap_app_db(state_dir)?;
+        Self::open(db_path)
+    }
+
+    fn read_revision(&self) -> io::Result<i64> {
+        self.with_conn(|conn| {
+            let row: Option<Option<i64>> = conn
+                .query_row(
+                    "SELECT int_value FROM auth_meta WHERE key = 'revision'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| io::Error::other(format!("cannot read auth revision: {error}")))?;
+            Ok(row.flatten().unwrap_or(0))
+        })
+    }
+
+    /// Reads all auth tables and `auth_meta.revision` inside ONE single SQLite read transaction so
+    /// a concurrent write can never pair stale rows with a newer revision.
+    fn load_state(&self) -> io::Result<DbAuthState> {
+        self.with_conn(|conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|error| io::Error::other(format!("cannot start auth read tx: {error}")))?;
+            load_db_state_tx(&tx)
+                .map_err(|error| io::Error::other(format!("cannot load auth tables: {error}")))
+        })
+    }
+
+    /// Runs a non-blocking SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`) and verifies
+    /// that all WAL frames were flushed into `<state-dir>/app.sqlite` before calling `sync_all()`.
+    fn durable_checkpoint(&self) -> io::Result<bool> {
+        let checkpointed = self.with_conn(|conn| {
+            let (busy, log, checkpointed): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| io::Error::other(format!("wal checkpoint failed: {error}")))?;
+            Ok(busy == 0 && log >= 0 && checkpointed == log)
+        })?;
+        if checkpointed {
+            fs::File::open(&self.path)?.sync_all()?;
+        }
+        Ok(checkpointed)
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
     pairing: HashMap<Hash, StoredPairing>,
     sessions: HashMap<Hash, StoredSession>,
-    /// In-memory WS ticket fallback when `AuthStore::in_memory()` is used without `AppHandle`.
-    tickets: HashMap<Hash, Ticket>,
     /// Open sockets per session id.
     connections: HashMap<String, usize>,
     /// When each session last opened a socket, kept in memory so a socket open writes no
@@ -699,7 +873,6 @@ impl State {
             }
             keep
         });
-        self.tickets.retain(|_, ticket| ticket.expires_at_ms > now);
         self.spent_t3
             .retain(|_, expires_at_ms| *expires_at_ms > now);
         self.revoked_t3_sessions
@@ -721,14 +894,12 @@ pub struct AuthStore {
     desktop: Mutex<Option<DesktopBootstrap>>,
     /// T3's `server-signing-key`, read once when a T3-signed token first arrives.
     t3_key: Mutex<Option<Option<Vec<u8>>>>,
-    /// Bounded ring of issued WS ticket cache keys, owning session id, and expiry so expired
-    /// entries are explicitly forgotten from `laravel::cache`'s `MemoryStore` and per-session
-    /// caps prevent cross-session eviction.
-    ticket_keys: Mutex<VecDeque<(String, String, u64)>>,
+    /// Bounded in-memory WebSocket ticket ring enforcing per-session and global caps.
+    tickets: Mutex<TicketStore>,
     /// State directory (`<state-dir>`); `None` keeps everything in memory (tests).
     state_dir: Option<PathBuf>,
-    /// Embedded Laravel application backing `app.sqlite` and `laravel::cache`.
-    app: Option<AppHandle>,
+    /// Direct synchronous SQLite handle for `<state-dir>/app.sqlite`; `None` for `in_memory()`.
+    db: Option<AuthDb>,
     changes: broadcast::Sender<AccessChange>,
 }
 
@@ -746,36 +917,45 @@ impl AuthStore {
         Arc::new(Self::new(None, None))
     }
 
-    fn new(state_dir: Option<PathBuf>, app: Option<AppHandle>) -> Self {
+    fn new(state_dir: Option<PathBuf>, db: Option<AuthDb>) -> Self {
         Self {
             state: Mutex::default(),
             write_lock: Mutex::default(),
             desktop: Mutex::default(),
             t3_key: Mutex::default(),
-            ticket_keys: Mutex::default(),
+            tickets: Mutex::default(),
             state_dir,
-            app,
+            db,
             changes: broadcast::channel(64).0,
+        }
+    }
+
+    /// Closes the SQLite connection backing this store so subsequent reads and writes fail
+    /// closed and SQLite can release `-wal` / `-shm` sidecars during server shutdown.
+    pub fn shutdown(&self) {
+        if let Some(db) = &self.db {
+            db.shutdown();
         }
     }
 
     /// Finalizes the legacy `auth.json` import marker once `t3-carry.pending` has been removed,
     /// reconciling any final carry-digest changes without resurrecting revoked sessions.
     pub fn finalize_legacy_import(&self) -> io::Result<()> {
-        let (Some(state_dir), Some(app)) = (&self.state_dir, &self.app) else {
+        let (Some(state_dir), Some(db)) = (&self.state_dir, &self.db) else {
             return Ok(());
         };
-        ensure_imported(state_dir, app)?;
+        ensure_imported(state_dir, db)?;
         let mut state = self.lock();
         self.reload(&mut state)
     }
 
-    /// Opens the auth store backed by `app.sqlite` and `laravel::cache` using an already-booted
+    /// Opens the auth store backed by `<state-dir>/app.sqlite` using an already-booted
     /// [`AppHandle`]. Runs the safe one-shot legacy import from `<state-dir>/auth.json` if needed
     /// and registers the store in the Laravel container.
     pub fn open_with_app(state_dir: PathBuf, app: AppHandle) -> io::Result<Arc<Self>> {
-        ensure_imported(&state_dir, &app)?;
-        let store = Arc::new(Self::new(Some(state_dir), Some(app.clone())));
+        let db = AuthDb::open(app.db_path().to_path_buf())?;
+        ensure_imported(&state_dir, &db)?;
+        let store = Arc::new(Self::new(Some(state_dir), Some(db)));
         {
             let mut state = store.lock();
             store.reload(&mut state)?;
@@ -785,7 +965,8 @@ impl AuthStore {
     }
 
     /// Loads the sessions and pairing links for `path` (either `<state-dir>/auth.json` or
-    /// `<state-dir>`), booting an embedded [`AppHandle`] for `<state-dir>/app.sqlite`.
+    /// `<state-dir>`), opening `<state-dir>/app.sqlite` directly when its schema is already
+    /// migrated or bootstrapping migrations once on a fresh state directory.
     pub fn open(path: PathBuf) -> io::Result<Arc<Self>> {
         let state_dir = if path.file_name().and_then(|n| n.to_str()) == Some("auth.json") {
             path.parent()
@@ -794,10 +975,14 @@ impl AuthStore {
         } else {
             path
         };
-        let dir = state_dir.clone();
-        let app = run_async(async move { AppHandle::boot(&dir).await })
-            .map_err(|error| io::Error::other(format!("cannot boot auth app.sqlite: {error}")))?;
-        Self::open_with_app(state_dir, app)
+        let db = AuthDb::open_or_bootstrap(&state_dir)?;
+        ensure_imported(&state_dir, &db)?;
+        let store = Arc::new(Self::new(Some(state_dir), Some(db)));
+        {
+            let mut state = store.lock();
+            store.reload(&mut state)?;
+        }
+        Ok(store)
     }
 
     /// Accept Conn desktop's bootstrap credential from now on.
@@ -1232,13 +1417,23 @@ impl AuthStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn app_handle_for_test(&self) -> Option<&AppHandle> {
-        self.app.as_ref()
+    pub(crate) fn exec_sql_for_test(&self, sql: &str) -> rusqlite::Result<()> {
+        let db = self.db.as_ref().expect("disk-backed AuthStore");
+        let guard = crate::lock(&db.conn);
+        let conn = guard.as_ref().expect("open auth SQLite connection");
+        conn.execute_batch(sql)
     }
 
     #[cfg(test)]
     pub(crate) fn tracked_ticket_count(&self) -> usize {
-        crate::lock(&self.ticket_keys).len()
+        let tickets = crate::lock(&self.tickets);
+        debug_assert_eq!(tickets.entries.len(), tickets.order.len());
+        tickets.entries.len()
+    }
+
+    #[cfg(test)]
+    fn has_ticket_entry(&self, ticket_hash: &Hash) -> bool {
+        crate::lock(&self.tickets).entries.contains_key(ticket_hash)
     }
 
     /// Runs a blocking auth store operation on Tokio's blocking pool so disk I/O
@@ -1317,14 +1512,14 @@ impl AuthStore {
         ttl_ms: u64,
     ) -> Result<Option<(String, u64)>, AuthError> {
         let now = now_ms();
-        let mut state = self.try_refresh_read()?;
-        state.tickets.retain(|_, t| t.expires_at_ms > now);
+        let state = self.try_refresh_read()?;
         let Some((session, _)) = self
             .resolve(&state, bearer_token, now)
             .filter(|(_, s)| native_audience(s))
         else {
             return Ok(None);
         };
+        drop(state);
         let ticket_str = random_hex(32);
         let expires_at_ms = expires_at(now, ttl_ms);
         let ticket_hash = hash(&ticket_str);
@@ -1333,78 +1528,14 @@ impl AuthStore {
             audience: audience.map(str::to_owned),
             expires_at_ms,
         };
-        if let Some(app) = self.app.clone() {
-            let session_id = hex(&ticket.session);
-            drop(state);
-            let cache_key = ticket_cache_key(&ticket_hash);
-            let mut keys = crate::lock(&self.ticket_keys);
-            let mut to_forget = Vec::new();
-            // 1. Evict expired tickets first.
-            keys.retain(|(key, _, exp)| {
-                if *exp <= now {
-                    to_forget.push(key.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            // 2. Enforce per-session cap so one bearer cannot evict other sessions' tickets.
-            let mut session_count = keys.iter().filter(|(_, sid, _)| sid == &session_id).count();
-            while session_count >= MAX_TRACKED_TICKETS_PER_SESSION {
-                if let Some(pos) = keys.iter().position(|(_, sid, _)| sid == &session_id)
-                    && let Some((old_key, _, _)) = keys.remove(pos)
-                {
-                    to_forget.push(old_key);
-                    session_count -= 1;
-                } else {
-                    break;
-                }
-            }
-            // 3. Enforce global cap fairly: when full of live tickets, evict the issuer's own
-            // oldest ticket first; if the issuer holds zero live tickets and all slots hold other
-            // sessions' live tickets, decline issuance cleanly instead of evicting another
-            // client's live ticket.
-            while keys.len() >= MAX_TRACKED_TICKET_KEYS {
-                if let Some(pos) = keys.iter().position(|(_, sid, _)| sid == &session_id)
-                    && let Some((old_key, _, _)) = keys.remove(pos)
-                {
-                    to_forget.push(old_key);
-                } else {
-                    return Err(AuthError::TicketCapacityReached(MAX_TRACKED_TICKET_KEYS));
-                }
-            }
-            let cache_key_put = cache_key.clone();
-            let put_result = run_async(async move {
-                app.scope(async || -> laravel::Result<()> {
-                    for old_key in to_forget {
-                        let _ = laravel::cache::forget(&old_key).await;
-                    }
-                    laravel::cache::put(
-                        &cache_key_put,
-                        &ticket,
-                        Duration::from_millis(ttl_ms.max(1)),
-                    )
-                    .await
-                })
-                .await
-            });
-            if let Err(error) = put_result {
-                eprintln!("conn-server: could not cache ws ticket: {error}");
-                return Err(AuthError::StoreUnavailable(format!(
-                    "could not cache ws ticket: {error}"
-                )));
-            }
-            keys.push_back((cache_key, session_id, expires_at_ms));
-        } else {
-            state.tickets.insert(ticket_hash, ticket);
-        }
+        crate::lock(&self.tickets).issue(ticket_hash, ticket, now)?;
         Ok(Some((ticket_str, expires_at_ms)))
     }
 
     /// The session behind a ticket. A ticket minted for one route (`rpc`, `media`) is
     /// refused on another; an unbound ticket from the bare path works on both.
-    /// Tickets are multi-use within their 5-minute TTL (`cache::get`, never `cache::pull`).
-    /// Fails closed with [`AuthError`] when the backing store or ticket cache fails.
+    /// Tickets are multi-use within their 5-minute TTL.
+    /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn authenticate_ticket(
         &self,
         ticket: &str,
@@ -1412,40 +1543,8 @@ impl AuthStore {
     ) -> Result<Option<Principal>, AuthError> {
         let now = now_ms();
         let ticket_hash = hash(ticket);
-        let ticket = if let Some(app) = self.app.clone() {
-            let cache_key = ticket_cache_key(&ticket_hash);
-            let cached = run_async(async move {
-                app.scope(async || -> laravel::Result<Option<Ticket>> {
-                    let ticket = laravel::cache::get::<Ticket>(&cache_key).await?;
-                    if let Some(ref found) = ticket
-                        && found.expires_at_ms <= now
-                    {
-                        let _ = laravel::cache::forget(&cache_key).await;
-                        return Ok(None);
-                    }
-                    Ok(ticket)
-                })
-                .await
-            })
-            .map_err(|error| {
-                eprintln!("conn-server: could not read ws ticket cache: {error}");
-                AuthError::StoreUnavailable(format!("could not read ws ticket cache: {error}"))
-            })?;
-            let Some(ticket) = cached else {
-                return Ok(None);
-            };
-            ticket
-        } else {
-            let state = self.try_refresh_read()?;
-            let Some(ticket) = state
-                .tickets
-                .get(&ticket_hash)
-                .filter(|t| t.expires_at_ms > now)
-                .cloned()
-            else {
-                return Ok(None);
-            };
-            ticket
+        let Some(ticket) = crate::lock(&self.tickets).get(&ticket_hash, now) else {
+            return Ok(None);
         };
         if ticket.audience.as_deref().is_some_and(|aud| aud != route) {
             return Ok(None);
@@ -1490,7 +1589,7 @@ impl AuthStore {
         Ok(state.session_by_id(session_id).is_some_and(|(_, s)| {
             s.expires_at_ms > now
                 && s.subject == SUBJECT_CLI_SESSION
-                && s.client.label.as_deref() == Some(crate::thread_push::REGISTRATION_LABEL)
+                && s.client.label.as_deref() == Some(ORBIT_GATEWAY_REGISTRATION_LABEL)
         }))
     }
 
@@ -1775,13 +1874,13 @@ impl AuthStore {
     /// operations like `connect`/`disconnect`. Fails closed with [`AuthError`] on DB read error.
     fn try_refresh_read(&self) -> Result<std::sync::MutexGuard<'_, State>, AuthError> {
         let now = now_ms();
-        let Some(app) = self.app.clone() else {
+        let Some(db) = &self.db else {
             let mut state = self.lock();
             let changes = state.purge(now);
             self.announce(changes);
             return Ok(state);
         };
-        let db_revision = read_db_revision(&app).map_err(|error| {
+        let db_revision = db.read_revision().map_err(|error| {
             eprintln!("conn-server: could not read auth revision: {error}");
             AuthError::StoreUnavailable(error.to_string())
         })?;
@@ -1795,7 +1894,7 @@ impl AuthStore {
             state.revision
         };
         // Revision changed in SQLite: reload atomically without holding `self.state`.
-        let loaded = load_db_state(&app).map_err(|error| {
+        let loaded = db.load_state().map_err(|error| {
             eprintln!("conn-server: could not read auth tables: {error}");
             AuthError::StoreUnavailable(error.to_string())
         })?;
@@ -1827,25 +1926,22 @@ impl AuthStore {
 
     /// Replaces the persistent part of `state` with `app.sqlite`'s content.
     fn reload(&self, state: &mut State) -> io::Result<()> {
-        let Some(app) = self.app.clone() else {
+        let Some(db) = &self.db else {
             return Ok(());
         };
-        let loaded = load_db_state(&app)?;
+        let loaded = db.load_state()?;
         replace_persistent_at(state, loaded, now_ms());
         Ok(())
     }
 
-    /// Runs `change` against fresh SQLite state inside ONE atomic write transaction:
+    /// Runs `change` against fresh SQLite state inside ONE atomic `IMMEDIATE` write transaction:
     /// acquires SQLite's write lock BEFORE reading auth tables, applies `change`, writes updated
     /// rows + bumped `auth_meta.revision`, commits, and only then updates in-memory state and
     /// broadcasts [`AccessChange`] events. When the save fails, memory stays as it was.
-    fn write<R: Send>(
-        &self,
-        change: impl FnOnce(&mut State) -> (R, Vec<AccessChange>) + Send,
-    ) -> io::Result<R> {
+    fn write<R>(&self, change: impl FnOnce(&mut State) -> (R, Vec<AccessChange>)) -> io::Result<R> {
         let _write_guard = crate::lock(&self.write_lock);
         let now = now_ms();
-        let Some(app) = self.app.clone() else {
+        let Some(db) = &self.db else {
             let mut state = self.lock();
             let purge_changes = state.purge(now);
             let (result, mutation_changes) = change(&mut state);
@@ -1855,100 +1951,60 @@ impl AuthStore {
             return Ok(result);
         };
 
-        const NO_AUTH_CHANGE_SENTINEL: &str = "__conn_auth_no_change__";
-        // Run the synchronous `change` closure on the caller's stack while the worker thread
-        // holds the SQLite write transaction open, so callers never need `'static` borrows.
-        let (loaded_tx, loaded_rx) = std::sync::mpsc::sync_channel::<DbAuthState>(1);
-        let (after_tx, after_rx) = tokio::sync::oneshot::channel::<Option<DbAuthState>>();
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<laravel::Result<i64>>(1);
-        auth_worker_tx()
-            .send(Box::pin(async move {
-                let res = app
-                    .scope(async move || {
-                        laravel::db::transaction(async move |tx| {
-                            // Acquire SQLite's RESERVED write lock BEFORE any SELECT so concurrent
-                            // processes serialize cleanly and never overwrite each other's writes.
-                            acquire_write_lock_tx(tx).await?;
-                            let loaded = load_db_state_tx(tx).await?;
-                            if loaded_tx.send(loaded).is_err() {
-                                return Err(laravel::Error::msg(NO_AUTH_CHANGE_SENTINEL));
-                            }
-                            let Ok(Some(after_snapshot)) = after_rx.await else {
-                                return Err(laravel::Error::msg(NO_AUTH_CHANGE_SENTINEL));
-                            };
-                            persist_db_state_tx(tx, after_snapshot).await
-                        })
-                        .await
-                    })
-                    .await;
-                let _ = done_tx.send(res);
-            }))
-            .expect("auth DB worker channel closed");
+        let (loaded, result, mutation_changes, committed) = db.with_conn(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    io::Error::other(format!("cannot start auth write tx: {error}"))
+                })?;
+            let loaded = load_db_state_tx(&tx).map_err(|error| {
+                io::Error::other(format!("cannot load auth tables for write: {error}"))
+            })?;
 
-        let loaded = match loaded_rx.recv() {
-            Ok(loaded) => loaded,
-            Err(_) => {
-                let err = done_rx
-                    .recv()
-                    .expect("auth DB worker exited")
-                    .expect_err("worker exited without sending loaded state");
-                return Err(io::Error::other(format!(
-                    "cannot persist auth tables: {err}"
-                )));
-            }
-        };
+            let mut before_state = State::default();
+            replace_persistent_at(&mut before_state, loaded.clone(), now);
+            let mut next = before_state.clone();
+            let (result, mutation_changes) = change(&mut next);
+            // Saved whenever the stored records changed, announced or not: a spent
+            // approval or peer-link code announces nothing but must not come back in
+            // another process.
+            let persisted_changed = !mutation_changes.is_empty()
+                || next.pairing != before_state.pairing
+                || next.sessions != before_state.sessions
+                || next.spent_t3 != before_state.spent_t3
+                || next.revoked_t3_sessions != before_state.revoked_t3_sessions
+                || next.t3_carried_at != before_state.t3_carried_at;
 
-        let mut before_state = State::default();
-        replace_persistent_at(&mut before_state, loaded.clone(), now);
-        let mut next = before_state.clone();
-        let (result, mutation_changes) = change(&mut next);
-        // Saved whenever the stored records changed, announced or not: a spent
-        // approval or peer-link code announces nothing but must not come back in
-        // another process.
-        let persisted_changed = !mutation_changes.is_empty()
-            || next.pairing != before_state.pairing
-            || next.sessions != before_state.sessions
-            || next.spent_t3 != before_state.spent_t3
-            || next.revoked_t3_sessions != before_state.revoked_t3_sessions
-            || next.t3_carried_at != before_state.t3_carried_at;
-
-        if !persisted_changed {
-            let _ = after_tx.send(None);
-            let _ = done_rx.recv();
-            let mut state = self.lock();
-            let reload_changes = if loaded.revision != state.revision {
-                apply_reloaded_at(&mut state, loaded, now)
+            if !persisted_changed {
+                drop(tx);
+                Ok((loaded, result, Vec::new(), None))
             } else {
-                state.purge(now)
-            };
-            drop(state);
-            self.announce(reload_changes);
-            return Ok(result);
-        }
-
-        let after_snapshot = snapshot_from_state(&next);
-        let _ = after_tx.send(Some(after_snapshot.clone()));
-        match done_rx.recv().expect("auth DB worker exited") {
-            Ok(new_rev) => {
-                // Update in-memory cache and broadcast strictly AFTER SQLite commit.
-                let mut state = self.lock();
-                let reload_changes = if loaded.revision != state.revision {
-                    apply_reloaded_at(&mut state, loaded, now)
-                } else {
-                    state.purge(now)
-                };
-                let mut committed = after_snapshot;
-                committed.revision = new_rev;
-                replace_persistent_at(&mut state, committed, now);
-                drop(state);
-                self.announce(reload_changes);
-                self.announce(mutation_changes);
-                Ok(result)
+                let mut after_snapshot = snapshot_from_state(&next);
+                let new_rev = persist_db_state_tx(&tx, &after_snapshot).map_err(|error| {
+                    io::Error::other(format!("cannot persist auth tables: {error}"))
+                })?;
+                tx.commit().map_err(|error| {
+                    io::Error::other(format!("cannot commit auth tables: {error}"))
+                })?;
+                after_snapshot.revision = new_rev;
+                Ok((loaded, result, mutation_changes, Some(after_snapshot)))
             }
-            Err(error) => Err(io::Error::other(format!(
-                "cannot persist auth tables: {error}"
-            ))),
+        })?;
+
+        // Update in-memory cache and broadcast strictly AFTER SQLite commit (and outside `db.conn`).
+        let mut state = self.lock();
+        let reload_changes = if loaded.revision != state.revision {
+            apply_reloaded_at(&mut state, loaded, now)
+        } else {
+            state.purge(now)
+        };
+        if let Some(committed) = committed {
+            replace_persistent_at(&mut state, committed, now);
         }
+        drop(state);
+        self.announce(reload_changes);
+        self.announce(mutation_changes);
+        Ok(result)
     }
 
     fn announce(&self, changes: Vec<AccessChange>) {
@@ -2258,46 +2314,78 @@ fn session_to_contract(
     }
 }
 
-type BoxedAuthFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
-fn auth_worker_tx() -> &'static tokio::sync::mpsc::UnboundedSender<BoxedAuthFuture> {
-    static WORKER_TX: LazyLock<tokio::sync::mpsc::UnboundedSender<BoxedAuthFuture>> =
-        LazyLock::new(|| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BoxedAuthFuture>();
-            std::thread::Builder::new()
-                .name("conn-auth-db".to_owned())
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("build auth DB current_thread runtime");
-                    rt.block_on(async move {
-                        while let Some(fut) = rx.recv().await {
-                            tokio::spawn(fut);
-                        }
-                    });
-                })
-                .expect("spawn auth DB worker thread");
-            tx
-        });
-    &WORKER_TX
+fn open_sqlite_conn(db_path: &Path) -> io::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open(db_path)
+        .map_err(|error| io::Error::other(format!("cannot open {}: {error}", db_path.display())))?;
+    conn.busy_timeout(Duration::from_secs(5)).map_err(|error| {
+        io::Error::other(format!(
+            "cannot set busy_timeout on {}: {error}",
+            db_path.display()
+        ))
+    })?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -256;
+         PRAGMA mmap_size = 0;",
+    )
+    .map_err(|error| {
+        io::Error::other(format!(
+            "cannot configure SQLite pragmas on {}: {error}",
+            db_path.display()
+        ))
+    })?;
+    Ok(conn)
 }
 
-fn run_async<T: Send + 'static>(
-    future: impl std::future::Future<Output = T> + Send + 'static,
-) -> T {
-    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-    auth_worker_tx()
-        .send(Box::pin(async move {
-            let result = future.await;
-            let _ = reply_tx.send(result);
-        }))
-        .expect("auth DB worker channel closed");
-    reply_rx.recv().expect("auth DB worker exited")
+fn has_auth_schema(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'table'
+           AND name IN (
+               'auth_sessions',
+               'pairing_links',
+               'auth_spent_t3_pairings',
+               'auth_meta',
+               'legacy_imports'
+           )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count == 5)
 }
 
-fn ticket_cache_key(ticket_hash: &Hash) -> String {
-    format!("ws_ticket:{}", hex(ticket_hash))
+/// Runs `AppHandle::boot` + `shutdown` once on a fresh state directory to initialize
+/// `laravel-app.key`, `app.sqlite` permissions, and Laravel migrations, leaving no background
+/// runtime or worker thread behind.
+fn bootstrap_app_db(state_dir: &Path) -> io::Result<()> {
+    let boot = |dir: PathBuf| -> io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                io::Error::other(format!("cannot build auth bootstrap runtime: {error}"))
+            })?;
+        rt.block_on(async move {
+            let app = AppHandle::boot(&dir).await.map_err(|error| {
+                io::Error::other(format!("cannot boot auth app.sqlite: {error}"))
+            })?;
+            app.shutdown().await;
+            Ok(())
+        })
+    };
+    let dir = state_dir.to_path_buf();
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || boot(dir))
+                .join()
+                .map_err(|_| io::Error::other("auth bootstrap thread panicked"))?
+        })
+    } else {
+        boot(dir)
+    }
 }
 
 fn t3_carry_pending_lists_auth(state_dir: &Path) -> io::Result<bool> {
@@ -2324,13 +2412,12 @@ fn retire_legacy_auth_file(state_dir: &Path) {
     }
 }
 
-fn retire_legacy_auth_file_after_checkpoint(state_dir: &Path, app: &AppHandle) {
+fn retire_legacy_auth_file_after_checkpoint(state_dir: &Path, db: &AuthDb) {
     let auth_path = state_dir.join("auth.json");
     if !auth_path.try_exists().unwrap_or(false) {
         return;
     }
-    let app_cp = app.clone();
-    match run_async(async move { app_cp.durable_checkpoint().await }) {
+    match db.durable_checkpoint() {
         Ok(true) => retire_legacy_auth_file(state_dir),
         Ok(false) => {
             eprintln!(
@@ -2381,24 +2468,18 @@ fn i64_to_ms(ms: i64) -> u64 {
 /// - Writes `legacy_imports("auth_json_v2")` (and `"auth_json"`) and retires `auth.json` on disk
 ///   ONLY when `t3-carry.pending` does not list `auth.json` AND T3 cutover is not unstarted
 ///   (`!(statev2.sqlite && !engine.sqlite)`).
-fn ensure_imported(state_dir: &Path, app: &AppHandle) -> io::Result<()> {
-    let app_check = app.clone();
-    let already_imported_v2 = run_async(async move {
-        app_check
-            .scope(async || -> laravel::Result<bool> {
-                let source = LEGACY_IMPORT_SOURCE_V2;
-                let row = laravel::db::query!(
-                    "SELECT source FROM legacy_imports WHERE source = {source}"
-                )
-                .select()
-                .await?
-                .into_iter()
-                .next();
-                Ok(row.is_some())
-            })
-            .await
-    })
-    .map_err(|error| io::Error::other(format!("cannot check legacy_imports: {error}")))?;
+fn ensure_imported(state_dir: &Path, db: &AuthDb) -> io::Result<()> {
+    let already_imported_v2 = db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                [LEGACY_IMPORT_SOURCE_V2],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|error| io::Error::other(format!("cannot check legacy_imports: {error}")))?
+            .is_some())
+    })?;
     let auth_path = state_dir.join("auth.json");
     if already_imported_v2 {
         if auth_path.try_exists().unwrap_or(false) {
@@ -2406,7 +2487,7 @@ fn ensure_imported(state_dir: &Path, app: &AppHandle) -> io::Result<()> {
             if !t3_carry_pending_lists_auth(state_dir).unwrap_or(true)
                 && !t3_cutover_unstarted(state_dir).unwrap_or(true)
             {
-                retire_legacy_auth_file_after_checkpoint(state_dir, app);
+                retire_legacy_auth_file_after_checkpoint(state_dir, db);
             }
         }
         return Ok(());
@@ -2434,369 +2515,322 @@ fn ensure_imported(state_dir: &Path, app: &AppHandle) -> io::Result<()> {
 
     let mark_imported = !pending && !unstarted_t3;
     let imported_at_ms = ms_to_i64(now_ms());
-    let app_tx = app.clone();
-    run_async(async move {
-        app_tx
-            .scope(async move || -> laravel::Result<()> {
-                laravel::db::transaction(async move |tx| {
-                    // Acquire SQLite's write lock BEFORE rechecking `legacy_imports` and carry
-                    // state so concurrent opens serialize cleanly.
-                    acquire_write_lock_tx(tx).await?;
-                    let source_v2 = LEGACY_IMPORT_SOURCE_V2;
-                    let already_v2 = laravel::db::query!(
-                        tx,
-                        "SELECT source FROM legacy_imports WHERE source = {source_v2}"
-                    )
-                    .select()
-                    .await?
-                    .into_iter()
-                    .next();
-                    if already_v2.is_some() {
-                        return Ok(());
-                    }
-
-                    let source_v1 = LEGACY_IMPORT_SOURCE;
-                    let legacy_v1_present = laravel::db::query!(
-                        tx,
-                        "SELECT source FROM legacy_imports WHERE source = {source_v1}"
-                    )
-                    .select()
-                    .await?
-                    .into_iter()
-                    .next()
-                    .is_some();
-
-                    let native_source = LEGACY_IMPORT_NATIVE_SOURCE;
-                    let native_marker_present = laravel::db::query!(
-                        tx,
-                        "SELECT source FROM legacy_imports WHERE source = {native_source}"
-                    )
-                    .select()
-                    .await?
-                    .into_iter()
-                    .next()
-                    .is_some();
-
-                    let applied_digest_key: Option<String> = laravel::db::query!(
-                        tx,
-                        "SELECT key FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%' LIMIT 1"
-                    )
-                    .select()
-                    .await?
-                    .into_iter()
-                    .next()
-                    .and_then(|row| row.try_get::<String>("key").ok());
-
-                    // Upgrading from PR #596:
-                    // 1) Legacy `auth_json` exists without `auth_json_v2` (may have skipped T3
-                    //    deletion on finalize), OR
-                    // 2) An interrupted #596 carry wrote `auth_json_carry_digest:*` without
-                    //    `auth_json_native`.
-                    // In both cases, native credentials were already imported by #596 and MUST NOT
-                    // be re-inserted, while T3-origin rows must be reconciled against `auth.json`.
-                    let upgrading_from_596 =
-                        legacy_v1_present || (!native_marker_present && applied_digest_key.is_some());
-                    let native_already_imported =
-                        native_marker_present || legacy_v1_present || applied_digest_key.is_some();
-
-                    if let Some((file, digest)) = legacy_file {
-                        let digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}{digest}");
-                        let should_reconcile = upgrading_from_596
-                            || applied_digest_key.as_deref() != Some(digest_key.as_str());
-                        if should_reconcile {
-                            // Whenever the carry digest changed (including during finalization
-                            // when `mark_imported` is true) or when upgrading from #596, reconcile
-                            // all T3-origin rows from the latest `auth.json` so sessions/links
-                            // revoked upstream in T3 are deleted, while Conn-native credentials
-                            // stay untouched.
-                            laravel::db::query!(
-                                tx,
-                                "DELETE FROM auth_sessions WHERE t3_signed = 1"
-                            )
-                            .statement()
-                            .await?;
-                            laravel::db::query!(tx, "DELETE FROM pairing_links WHERE t3 = 1")
-                                .statement()
-                                .await?;
-                            for s in file.sessions {
-                                if native_already_imported && !s.t3_signed {
-                                    continue;
-                                }
-                                let scopes_json =
-                                    serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
-                                let issued_at_ms = ms_to_i64(s.issued_at_ms);
-                                let expires_at_ms = ms_to_i64(s.expires_at_ms);
-                                let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
-                                let revoked_key =
-                                    format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{}", s.id);
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT OR IGNORE INTO auth_sessions (
-                                        session_id, token_hash, subject, scopes_json, method,
-                                        client_label, client_ip_address, client_user_agent,
-                                        client_device_type, client_os, client_browser,
-                                        issued_at_ms, expires_at_ms, last_connected_at_ms,
-                                        runtime_mode_ceiling, peer_link, t3_signed
-                                    ) SELECT
-                                        {s.id}, {s.token_hash}, {s.subject}, {scopes_json}, {s.method},
-                                        {s.client.label}, {s.client.ip_address}, {s.client.user_agent},
-                                        {s.client.device_type}, {s.client.os}, {s.client.browser},
-                                        {issued_at_ms}, {expires_at_ms}, {last_connected_at_ms},
-                                        {s.runtime_mode_ceiling}, {s.peer_link}, {s.t3_signed}
-                                      WHERE NOT ({s.t3_signed} AND EXISTS (
-                                          SELECT 1 FROM auth_meta WHERE key = {revoked_key}
-                                      ))"
-                                )
-                                .statement()
-                                .await?;
-                            }
-                            for spent in file.spent_t3_pairing {
-                                let expires_at_ms = ms_to_i64(spent.expires_at_ms);
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT OR IGNORE INTO auth_spent_t3_pairings (id, expires_at_ms)
-                                     VALUES ({spent.id}, {expires_at_ms})"
-                                )
-                                .statement()
-                                .await?;
-                            }
-                            for l in file.pairing_links {
-                                if native_already_imported && !l.t3 {
-                                    continue;
-                                }
-                                let scopes_json =
-                                    serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
-                                let created_at_ms = ms_to_i64(l.created_at_ms);
-                                let expires_at_ms = ms_to_i64(l.expires_at_ms);
-                                let session_ttl_ms = l.session_ttl_ms.map(ms_to_i64);
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT OR IGNORE INTO pairing_links (
-                                        id, code_hash, scopes_json, subject, label,
-                                        created_at_ms, expires_at_ms, t3, session_ttl_ms
-                                    ) SELECT
-                                        {l.id}, {l.code_hash}, {scopes_json}, {l.subject}, {l.label},
-                                        {created_at_ms}, {expires_at_ms}, {l.t3}, {session_ttl_ms}
-                                      WHERE NOT EXISTS (
-                                          SELECT 1 FROM auth_spent_t3_pairings WHERE id = {l.id}
-                                      )"
-                                )
-                                .statement()
-                                .await?;
-                            }
-                            if let Some(carried_at) = file.t3_carried_at_ms {
-                                let carried_i64 = ms_to_i64(carried_at);
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT INTO auth_meta (key, int_value)
-                                     VALUES ('t3_carried_at_ms', {carried_i64})
-                                     ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value"
-                                )
-                                .statement()
-                                .await?;
-                            } else {
-                                laravel::db::query!(
-                                    tx,
-                                    "DELETE FROM auth_meta WHERE key = 't3_carried_at_ms'"
-                                )
-                                .statement()
-                                .await?;
-                            }
-                            if !native_marker_present {
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-                                     VALUES ({native_source}, {imported_at_ms})"
-                                )
-                                .statement()
-                                .await?;
-                            }
-                            laravel::db::query!(
-                                tx,
-                                "DELETE FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%'"
-                            )
-                            .statement()
-                            .await?;
-                            laravel::db::query!(
-                                tx,
-                                "INSERT INTO auth_meta (key, int_value) VALUES ({digest_key}, 1)"
-                            )
-                            .statement()
-                            .await?;
-                            laravel::db::query!(
-                                tx,
-                                "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
-                                 ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1"
-                            )
-                            .statement()
-                            .await?;
-                        }
-                    } else if !native_marker_present && native_already_imported {
-                        laravel::db::query!(
-                            tx,
-                            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-                             VALUES ({native_source}, {imported_at_ms})"
-                        )
-                        .statement()
-                        .await?;
-                    }
-                    if mark_imported {
-                        laravel::db::query!(
-                            tx,
-                            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-                             VALUES ({source_v1}, {imported_at_ms})"
-                        )
-                        .statement()
-                        .await?;
-                        laravel::db::query!(
-                            tx,
-                            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
-                             VALUES ({source_v2}, {imported_at_ms})"
-                        )
-                        .statement()
-                        .await?;
-                    }
-                    Ok(())
-                })
-                .await
-            })
-            .await
-    })
-    .map_err(|error| io::Error::other(format!("cannot import legacy auth.json: {error}")))?;
+    db.with_conn(|conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| {
+                io::Error::other(format!("cannot import legacy auth.json: {error}"))
+            })?;
+        apply_legacy_import_tx(&tx, legacy_file, mark_imported, imported_at_ms)
+            .and_then(|()| tx.commit())
+            .map_err(|error| io::Error::other(format!("cannot import legacy auth.json: {error}")))
+    })?;
 
     if mark_imported {
-        retire_legacy_auth_file_after_checkpoint(state_dir, app);
+        retire_legacy_auth_file_after_checkpoint(state_dir, db);
     }
     Ok(())
 }
 
-async fn acquire_write_lock_tx(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
-    laravel::db::query!(
-        tx,
-        "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 0)
-         ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0)"
-    )
-    .statement()
-    .await?;
-    Ok(())
-}
+fn apply_legacy_import_tx(
+    tx: &rusqlite::Transaction<'_>,
+    legacy_file: Option<(AuthFile, String)>,
+    mark_imported: bool,
+    imported_at_ms: i64,
+) -> rusqlite::Result<()> {
+    let already_v2 = tx
+        .query_row(
+            "SELECT 1 FROM legacy_imports WHERE source = ?1",
+            [LEGACY_IMPORT_SOURCE_V2],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if already_v2 {
+        return Ok(());
+    }
 
-fn read_db_revision(app: &AppHandle) -> io::Result<i64> {
-    let app = app.clone();
-    run_async(async move {
-        app.scope(async || -> laravel::Result<i64> {
-            let row = laravel::db::query!("SELECT int_value FROM auth_meta WHERE key = 'revision'")
-                .select()
-                .await?
-                .into_iter()
-                .next();
-            match row {
-                Some(row) => Ok(row.try_get::<Option<i64>>("int_value")?.unwrap_or(0)),
-                None => Ok(0),
+    let legacy_v1_present = tx
+        .query_row(
+            "SELECT 1 FROM legacy_imports WHERE source = ?1",
+            [LEGACY_IMPORT_SOURCE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    let native_marker_present = tx
+        .query_row(
+            "SELECT 1 FROM legacy_imports WHERE source = ?1",
+            [LEGACY_IMPORT_NATIVE_SOURCE],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+
+    let applied_digest_key: Option<String> = tx
+        .query_row(
+            "SELECT key FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    // Upgrading from PR #596:
+    // 1) Legacy `auth_json` exists without `auth_json_v2` (may have skipped T3
+    //    deletion on finalize), OR
+    // 2) An interrupted #596 carry wrote `auth_json_carry_digest:*` without
+    //    `auth_json_native`.
+    // In both cases, native credentials were already imported by #596 and MUST NOT
+    // be re-inserted, while T3-origin rows must be reconciled against `auth.json`.
+    let upgrading_from_596 =
+        legacy_v1_present || (!native_marker_present && applied_digest_key.is_some());
+    let native_already_imported =
+        native_marker_present || legacy_v1_present || applied_digest_key.is_some();
+
+    if let Some((file, digest)) = legacy_file {
+        let digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}{digest}");
+        let should_reconcile =
+            upgrading_from_596 || applied_digest_key.as_deref() != Some(digest_key.as_str());
+        if should_reconcile {
+            // Whenever the carry digest changed (including during finalization when `mark_imported`
+            // is true) or when upgrading from #596, reconcile all T3-origin rows from the latest
+            // `auth.json` so sessions/links revoked upstream in T3 are deleted, while Conn-native
+            // credentials stay untouched.
+            tx.execute("DELETE FROM auth_sessions WHERE t3_signed = 1", [])?;
+            tx.execute("DELETE FROM pairing_links WHERE t3 = 1", [])?;
+            {
+                let mut insert_session = tx.prepare(
+                    "INSERT OR IGNORE INTO auth_sessions (
+                        session_id, token_hash, subject, scopes_json, method,
+                        client_label, client_ip_address, client_user_agent,
+                        client_device_type, client_os, client_browser,
+                        issued_at_ms, expires_at_ms, last_connected_at_ms,
+                        runtime_mode_ceiling, peer_link, t3_signed
+                    ) SELECT
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8,
+                        ?9, ?10, ?11,
+                        ?12, ?13, ?14,
+                        ?15, ?16, ?17
+                      WHERE NOT (?17 AND EXISTS (
+                          SELECT 1 FROM auth_meta WHERE key = ?18
+                      ))",
+                )?;
+                for s in file.sessions {
+                    if native_already_imported && !s.t3_signed {
+                        continue;
+                    }
+                    let scopes_json =
+                        serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
+                    let issued_at_ms = ms_to_i64(s.issued_at_ms);
+                    let expires_at_ms = ms_to_i64(s.expires_at_ms);
+                    let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
+                    let revoked_key = format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{}", s.id);
+                    insert_session.execute(params![
+                        s.id,
+                        s.token_hash,
+                        s.subject,
+                        scopes_json,
+                        s.method,
+                        s.client.label,
+                        s.client.ip_address,
+                        s.client.user_agent,
+                        s.client.device_type,
+                        s.client.os,
+                        s.client.browser,
+                        issued_at_ms,
+                        expires_at_ms,
+                        last_connected_at_ms,
+                        s.runtime_mode_ceiling,
+                        s.peer_link,
+                        s.t3_signed,
+                        revoked_key,
+                    ])?;
+                }
             }
-        })
-        .await
-    })
-    .map_err(|error| io::Error::other(format!("cannot read auth revision: {error}")))
+            {
+                let mut insert_spent = tx.prepare(
+                    "INSERT OR IGNORE INTO auth_spent_t3_pairings (id, expires_at_ms)
+                     VALUES (?1, ?2)",
+                )?;
+                for spent in file.spent_t3_pairing {
+                    insert_spent.execute(params![spent.id, ms_to_i64(spent.expires_at_ms)])?;
+                }
+            }
+            {
+                let mut insert_link = tx.prepare(
+                    "INSERT OR IGNORE INTO pairing_links (
+                        id, code_hash, scopes_json, subject, label,
+                        created_at_ms, expires_at_ms, t3, session_ttl_ms
+                    ) SELECT
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9
+                      WHERE NOT EXISTS (
+                          SELECT 1 FROM auth_spent_t3_pairings WHERE id = ?1
+                      )",
+                )?;
+                for l in file.pairing_links {
+                    if native_already_imported && !l.t3 {
+                        continue;
+                    }
+                    let scopes_json =
+                        serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
+                    insert_link.execute(params![
+                        l.id,
+                        l.code_hash,
+                        scopes_json,
+                        l.subject,
+                        l.label,
+                        ms_to_i64(l.created_at_ms),
+                        ms_to_i64(l.expires_at_ms),
+                        l.t3,
+                        l.session_ttl_ms.map(ms_to_i64),
+                    ])?;
+                }
+            }
+            if let Some(carried_at) = file.t3_carried_at_ms {
+                tx.execute(
+                    "INSERT INTO auth_meta (key, int_value)
+                     VALUES ('t3_carried_at_ms', ?1)
+                     ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
+                    [ms_to_i64(carried_at)],
+                )?;
+            } else {
+                tx.execute("DELETE FROM auth_meta WHERE key = 't3_carried_at_ms'", [])?;
+            }
+            if !native_marker_present {
+                tx.execute(
+                    "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+                     VALUES (?1, ?2)",
+                    params![LEGACY_IMPORT_NATIVE_SOURCE, imported_at_ms],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM auth_meta WHERE key LIKE 'auth_json_carry_digest:%'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
+                [digest_key],
+            )?;
+            tx.execute(
+                "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
+                 ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1",
+                [],
+            )?;
+        }
+    } else if !native_marker_present && native_already_imported {
+        tx.execute(
+            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+             VALUES (?1, ?2)",
+            params![LEGACY_IMPORT_NATIVE_SOURCE, imported_at_ms],
+        )?;
+    }
+    if mark_imported {
+        tx.execute(
+            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+             VALUES (?1, ?2)",
+            params![LEGACY_IMPORT_SOURCE, imported_at_ms],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO legacy_imports (source, imported_at_ms)
+             VALUES (?1, ?2)",
+            params![LEGACY_IMPORT_SOURCE_V2, imported_at_ms],
+        )?;
+    }
+    Ok(())
 }
 
-async fn load_db_state_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-) -> laravel::Result<DbAuthState> {
-    let session_rows = laravel::db::query!(
-        tx,
-        "SELECT session_id, token_hash, subject, scopes_json, method,
-                client_label, client_ip_address, client_user_agent,
-                client_device_type, client_os, client_browser,
-                issued_at_ms, expires_at_ms, last_connected_at_ms,
-                runtime_mode_ceiling, peer_link, t3_signed
-         FROM auth_sessions"
-    )
-    .select()
-    .await?;
+fn load_db_state_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<DbAuthState> {
+    let sessions = {
+        let mut stmt = tx.prepare(
+            "SELECT session_id, token_hash, subject, scopes_json, method,
+                    client_label, client_ip_address, client_user_agent,
+                    client_device_type, client_os, client_browser,
+                    issued_at_ms, expires_at_ms, last_connected_at_ms,
+                    runtime_mode_ceiling, peer_link, t3_signed
+             FROM auth_sessions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scopes_json: String = row.get(3)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+            Ok(StoredSession {
+                id: row.get(0)?,
+                token_hash: row.get(1)?,
+                subject: row.get(2)?,
+                scopes,
+                method: row.get(4)?,
+                client: ClientInfo {
+                    label: row.get(5)?,
+                    ip_address: row.get(6)?,
+                    user_agent: row.get(7)?,
+                    device_type: row.get(8)?,
+                    os: row.get(9)?,
+                    browser: row.get(10)?,
+                },
+                issued_at_ms: i64_to_ms(row.get::<_, i64>(11)?),
+                expires_at_ms: i64_to_ms(row.get::<_, i64>(12)?),
+                last_connected_at_ms: row.get::<_, Option<i64>>(13)?.map(i64_to_ms),
+                runtime_mode_ceiling: row.get(14)?,
+                peer_link: row.get(15)?,
+                t3_signed: row.get(16)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
-    let mut sessions = Vec::with_capacity(session_rows.len());
-    for row in session_rows {
-        let scopes_json: String = row.try_get("scopes_json")?;
-        let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
-        sessions.push(StoredSession {
-            id: row.try_get("session_id")?,
-            token_hash: row.try_get("token_hash")?,
-            subject: row.try_get("subject")?,
-            scopes,
-            method: row.try_get("method")?,
-            client: ClientInfo {
-                label: row.try_get("client_label")?,
-                ip_address: row.try_get("client_ip_address")?,
-                user_agent: row.try_get("client_user_agent")?,
-                device_type: row.try_get("client_device_type")?,
-                os: row.try_get("client_os")?,
-                browser: row.try_get("client_browser")?,
-            },
-            issued_at_ms: i64_to_ms(row.try_get::<i64>("issued_at_ms")?),
-            expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
-            last_connected_at_ms: row
-                .try_get::<Option<i64>>("last_connected_at_ms")?
-                .map(i64_to_ms),
-            runtime_mode_ceiling: row.try_get("runtime_mode_ceiling")?,
-            peer_link: row.try_get::<bool>("peer_link")?,
-            t3_signed: row.try_get::<bool>("t3_signed")?,
-        });
-    }
+    let pairing_links = {
+        let mut stmt = tx.prepare(
+            "SELECT id, code_hash, scopes_json, subject, label,
+                    created_at_ms, expires_at_ms, t3, session_ttl_ms
+             FROM pairing_links",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let scopes_json: String = row.get(2)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
+            Ok(StoredPairing {
+                id: row.get(0)?,
+                code_hash: row.get(1)?,
+                scopes,
+                subject: row.get(3)?,
+                label: row.get(4)?,
+                created_at_ms: i64_to_ms(row.get::<_, i64>(5)?),
+                expires_at_ms: i64_to_ms(row.get::<_, i64>(6)?),
+                t3: row.get(7)?,
+                session_ttl_ms: row.get::<_, Option<i64>>(8)?.map(i64_to_ms),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
-    let link_rows = laravel::db::query!(
-        tx,
-        "SELECT id, code_hash, scopes_json, subject, label,
-                created_at_ms, expires_at_ms, t3, session_ttl_ms
-         FROM pairing_links"
-    )
-    .select()
-    .await?;
+    let spent_t3_pairing = {
+        let mut stmt = tx.prepare("SELECT id, expires_at_ms FROM auth_spent_t3_pairings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SpentT3Pairing {
+                id: row.get(0)?,
+                expires_at_ms: i64_to_ms(row.get::<_, i64>(1)?),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
 
-    let mut pairing_links = Vec::with_capacity(link_rows.len());
-    for row in link_rows {
-        let scopes_json: String = row.try_get("scopes_json")?;
-        let scopes: Vec<String> = serde_json::from_str(&scopes_json).unwrap_or_default();
-        pairing_links.push(StoredPairing {
-            id: row.try_get("id")?,
-            code_hash: row.try_get("code_hash")?,
-            scopes,
-            subject: row.try_get("subject")?,
-            label: row.try_get("label")?,
-            created_at_ms: i64_to_ms(row.try_get::<i64>("created_at_ms")?),
-            expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
-            t3: row.try_get::<bool>("t3")?,
-            session_ttl_ms: row.try_get::<Option<i64>>("session_ttl_ms")?.map(i64_to_ms),
-        });
-    }
-
-    let spent_rows =
-        laravel::db::query!(tx, "SELECT id, expires_at_ms FROM auth_spent_t3_pairings")
-            .select()
-            .await?;
-    let mut spent_t3_pairing = Vec::with_capacity(spent_rows.len());
-    for row in spent_rows {
-        spent_t3_pairing.push(SpentT3Pairing {
-            id: row.try_get("id")?,
-            expires_at_ms: i64_to_ms(row.try_get::<i64>("expires_at_ms")?),
-        });
-    }
-
-    let meta_rows = laravel::db::query!(tx, "SELECT key, int_value FROM auth_meta")
-        .select()
-        .await?;
     let mut revision = 0i64;
     let mut t3_carried_at_ms = None;
     let mut revoked_t3_sessions = HashMap::new();
-    for row in meta_rows {
-        let key: String = row.try_get("key")?;
-        let val: Option<i64> = row.try_get("int_value")?;
-        if key == "revision" {
-            revision = val.unwrap_or(0);
-        } else if key == "t3_carried_at_ms" {
-            t3_carried_at_ms = val.map(i64_to_ms);
-        } else if let Some(session_id) = key.strip_prefix(AUTH_META_REVOKED_T3_SESSION_PREFIX) {
-            revoked_t3_sessions.insert(session_id.to_owned(), val.map_or(0, i64_to_ms));
+    {
+        let mut stmt = tx.prepare("SELECT key, int_value FROM auth_meta")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let val: Option<i64> = row.get(1)?;
+            if key == "revision" {
+                revision = val.unwrap_or(0);
+            } else if key == "t3_carried_at_ms" {
+                t3_carried_at_ms = val.map(i64_to_ms);
+            } else if let Some(session_id) = key.strip_prefix(AUTH_META_REVOKED_T3_SESSION_PREFIX) {
+                revoked_t3_sessions.insert(session_id.to_owned(), val.map_or(0, i64_to_ms));
+            }
         }
     }
 
@@ -2811,19 +2845,6 @@ async fn load_db_state_tx(
         revoked_t3_sessions,
         revision,
     })
-}
-
-/// Reads all auth tables and `auth_meta.revision` inside ONE single SQLite read transaction so a
-/// concurrent write can never pair stale rows with a newer revision.
-fn load_db_state(app: &AppHandle) -> io::Result<DbAuthState> {
-    let app = app.clone();
-    run_async(async move {
-        app.scope(async || -> laravel::Result<DbAuthState> {
-            laravel::db::transaction(async |tx| load_db_state_tx(tx).await).await
-        })
-        .await
-    })
-    .map_err(|error| io::Error::other(format!("cannot load auth tables: {error}")))
 }
 
 fn snapshot_from_state(state: &State) -> DbAuthState {
@@ -2847,26 +2868,13 @@ fn snapshot_from_state(state: &State) -> DbAuthState {
     }
 }
 
-async fn persist_db_state_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
-    snapshot: DbAuthState,
-) -> laravel::Result<i64> {
-    let DbAuthState {
-        file,
-        revoked_t3_sessions,
-        revision: _,
-    } = snapshot;
-
-    laravel::db::query!(tx, "DELETE FROM auth_sessions")
-        .statement()
-        .await?;
-    for s in file.sessions {
-        let scopes_json = serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
-        let issued_at_ms = ms_to_i64(s.issued_at_ms);
-        let expires_at_ms = ms_to_i64(s.expires_at_ms);
-        let last_connected_at_ms = s.last_connected_at_ms.map(ms_to_i64);
-        laravel::db::query!(
-            tx,
+fn persist_db_state_tx(
+    tx: &rusqlite::Transaction<'_>,
+    snapshot: &DbAuthState,
+) -> rusqlite::Result<i64> {
+    tx.execute("DELETE FROM auth_sessions", [])?;
+    {
+        let mut insert_session = tx.prepare(
             "INSERT INTO auth_sessions (
                 session_id, token_hash, subject, scopes_json, method,
                 client_label, client_ip_address, client_user_agent,
@@ -2874,98 +2882,105 @@ async fn persist_db_state_tx(
                 issued_at_ms, expires_at_ms, last_connected_at_ms,
                 runtime_mode_ceiling, peer_link, t3_signed
             ) VALUES (
-                {s.id}, {s.token_hash}, {s.subject}, {scopes_json}, {s.method},
-                {s.client.label}, {s.client.ip_address}, {s.client.user_agent},
-                {s.client.device_type}, {s.client.os}, {s.client.browser},
-                {issued_at_ms}, {expires_at_ms}, {last_connected_at_ms},
-                {s.runtime_mode_ceiling}, {s.peer_link}, {s.t3_signed}
-            )"
-        )
-        .statement()
-        .await?;
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8,
+                ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17
+            )",
+        )?;
+        for s in &snapshot.file.sessions {
+            let scopes_json = serde_json::to_string(&s.scopes).unwrap_or_else(|_| "[]".into());
+            insert_session.execute(params![
+                s.id,
+                s.token_hash,
+                s.subject,
+                scopes_json,
+                s.method,
+                s.client.label,
+                s.client.ip_address,
+                s.client.user_agent,
+                s.client.device_type,
+                s.client.os,
+                s.client.browser,
+                ms_to_i64(s.issued_at_ms),
+                ms_to_i64(s.expires_at_ms),
+                s.last_connected_at_ms.map(ms_to_i64),
+                s.runtime_mode_ceiling,
+                s.peer_link,
+                s.t3_signed,
+            ])?;
+        }
     }
 
-    laravel::db::query!(tx, "DELETE FROM pairing_links")
-        .statement()
-        .await?;
-    for l in file.pairing_links {
-        let scopes_json = serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
-        let created_at_ms = ms_to_i64(l.created_at_ms);
-        let expires_at_ms = ms_to_i64(l.expires_at_ms);
-        let session_ttl_ms = l.session_ttl_ms.map(ms_to_i64);
-        laravel::db::query!(
-            tx,
+    tx.execute("DELETE FROM pairing_links", [])?;
+    {
+        let mut insert_link = tx.prepare(
             "INSERT INTO pairing_links (
                 id, code_hash, scopes_json, subject, label,
                 created_at_ms, expires_at_ms, t3, session_ttl_ms
-            ) VALUES (
-                {l.id}, {l.code_hash}, {scopes_json}, {l.subject}, {l.label},
-                {created_at_ms}, {expires_at_ms}, {l.t3}, {session_ttl_ms}
-            )"
-        )
-        .statement()
-        .await?;
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for l in &snapshot.file.pairing_links {
+            let scopes_json = serde_json::to_string(&l.scopes).unwrap_or_else(|_| "[]".into());
+            insert_link.execute(params![
+                l.id,
+                l.code_hash,
+                scopes_json,
+                l.subject,
+                l.label,
+                ms_to_i64(l.created_at_ms),
+                ms_to_i64(l.expires_at_ms),
+                l.t3,
+                l.session_ttl_ms.map(ms_to_i64),
+            ])?;
+        }
     }
 
-    laravel::db::query!(tx, "DELETE FROM auth_spent_t3_pairings")
-        .statement()
-        .await?;
-    for spent in file.spent_t3_pairing {
-        let expires_at_ms = ms_to_i64(spent.expires_at_ms);
-        laravel::db::query!(
-            tx,
-            "INSERT INTO auth_spent_t3_pairings (id, expires_at_ms)
-             VALUES ({spent.id}, {expires_at_ms})"
-        )
-        .statement()
-        .await?;
+    tx.execute("DELETE FROM auth_spent_t3_pairings", [])?;
+    {
+        let mut insert_spent =
+            tx.prepare("INSERT INTO auth_spent_t3_pairings (id, expires_at_ms) VALUES (?1, ?2)")?;
+        for spent in &snapshot.file.spent_t3_pairing {
+            insert_spent.execute(params![spent.id, ms_to_i64(spent.expires_at_ms)])?;
+        }
     }
 
-    laravel::db::query!(
-        tx,
-        "DELETE FROM auth_meta WHERE key LIKE 't3_revoked_session:%'"
-    )
-    .statement()
-    .await?;
-    for (session_id, expires_at_ms) in revoked_t3_sessions {
-        let key = format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{session_id}");
-        let exp = ms_to_i64(expires_at_ms);
-        laravel::db::query!(
-            tx,
-            "INSERT INTO auth_meta (key, int_value) VALUES ({key}, {exp})"
-        )
-        .statement()
-        .await?;
+    tx.execute(
+        "DELETE FROM auth_meta WHERE key LIKE 't3_revoked_session:%'",
+        [],
+    )?;
+    {
+        let mut insert_revoked =
+            tx.prepare("INSERT INTO auth_meta (key, int_value) VALUES (?1, ?2)")?;
+        for (session_id, expires_at_ms) in &snapshot.revoked_t3_sessions {
+            let key = format!("{AUTH_META_REVOKED_T3_SESSION_PREFIX}{session_id}");
+            insert_revoked.execute(params![key, ms_to_i64(*expires_at_ms)])?;
+        }
     }
 
-    if let Some(carried_at) = file.t3_carried_at_ms {
-        let carried_i64 = ms_to_i64(carried_at);
-        laravel::db::query!(
-            tx,
+    if let Some(carried_at) = snapshot.file.t3_carried_at_ms {
+        tx.execute(
             "INSERT INTO auth_meta (key, int_value)
-             VALUES ('t3_carried_at_ms', {carried_i64})
-             ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value"
-        )
-        .statement()
-        .await?;
+             VALUES ('t3_carried_at_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
+            [ms_to_i64(carried_at)],
+        )?;
     }
 
-    laravel::db::query!(
-        tx,
+    tx.execute(
         "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
-         ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1"
-    )
-    .statement()
-    .await?;
-    let row = laravel::db::query!(tx, "SELECT int_value FROM auth_meta WHERE key = 'revision'")
-        .select()
-        .await?
-        .into_iter()
-        .next();
-    let new_rev = row
-        .and_then(|r| r.try_get::<Option<i64>>("int_value").ok().flatten())
-        .unwrap_or(1);
-    Ok(new_rev)
+         ON CONFLICT(key) DO UPDATE SET int_value = COALESCE(int_value, 0) + 1",
+        [],
+    )?;
+    let new_rev: Option<Option<i64>> = tx
+        .query_row(
+            "SELECT int_value FROM auth_meta WHERE key = 'revision'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(new_rev.flatten().unwrap_or(1))
 }
 
 fn replace_persistent_at(state: &mut State, loaded: DbAuthState, now: u64) {
@@ -3060,12 +3075,7 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 
 /// `bytes` random bytes as lowercase hex.
 pub fn random_hex(bytes: usize) -> String {
-    let mut out = Vec::with_capacity(bytes);
-    while out.len() < bytes {
-        out.extend_from_slice(&random_bytes::<32>());
-    }
-    out.truncate(bytes);
-    hex(&out)
+    conn_support::hex::random_hex(bytes)
 }
 
 /// A pairing code as `PairingGrantStore` makes them: rejection-sampled, no modulo bias.
@@ -3187,17 +3197,14 @@ mod tests {
         );
         // A ticket that names the session (as one minted before this check) is refused too.
         let ticket = "fixture-ticket";
-        {
-            let mut state = store.lock();
-            state.tickets.insert(
-                hash(ticket),
-                Ticket {
-                    session: hash(&issued.token),
-                    audience: None,
-                    expires_at_ms: now_ms() + 60_000,
-                },
-            );
-        }
+        crate::lock(&store.tickets).insert_raw(
+            hash(ticket),
+            Ticket {
+                session: hash(&issued.token),
+                audience: None,
+                expires_at_ms: now_ms() + 60_000,
+            },
+        );
         assert!(store.authenticate_ticket(ticket, "rpc").unwrap().is_none());
     }
 
@@ -3704,15 +3711,13 @@ mod tests {
             )
             .unwrap();
         let db_path = dir.join(crate::laravel_app::APP_DB_FILE);
-        let rev_before = read_db_revision(store.app.as_ref().unwrap()).unwrap();
+        let db = store.db.as_ref().unwrap();
+        let rev_before = db.read_revision().unwrap();
         let mtime_before = fs::metadata(&db_path).unwrap().modified().unwrap();
         let id = session.principal.session_id;
         let mut changes = store.subscribe();
         let guard = store.connect(&id);
-        assert_eq!(
-            read_db_revision(store.app.as_ref().unwrap()).unwrap(),
-            rev_before
-        );
+        assert_eq!(db.read_revision().unwrap(), rev_before);
         assert_eq!(
             fs::metadata(&db_path).unwrap().modified().unwrap(),
             mtime_before
@@ -3792,40 +3797,24 @@ mod tests {
             .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
             .unwrap()
             .code;
-        let app = store.app.as_ref().unwrap().clone();
-        let rev_before = read_db_revision(&app).unwrap();
+        let db = store.db.as_ref().unwrap();
+        let rev_before = db.read_revision().unwrap();
         // Force a SQLite write failure inside the transaction.
-        let app_fail = app.clone();
-        run_async(async move {
-            app_fail
-                .scope(async || {
-                    laravel::db::query!(
-                        "CREATE TRIGGER fail_auth_insert BEFORE INSERT ON auth_sessions
-                         BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END"
-                    )
-                    .statement()
-                    .await
-                })
-                .await
-        })
-        .unwrap();
+        store
+            .exec_sql_for_test(
+                "CREATE TRIGGER fail_auth_insert BEFORE INSERT ON auth_sessions
+                 BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END",
+            )
+            .unwrap();
         let failed = store.exchange(&code, None, ClientInfo::default());
         let sessions_while_failed = store.client_sessions(None).len();
         let links_while_failed = store.pairing_links().len();
-        let app_clear = app.clone();
-        run_async(async move {
-            app_clear
-                .scope(async || {
-                    laravel::db::query!("DROP TRIGGER fail_auth_insert")
-                        .statement()
-                        .await
-                })
-                .await
-        })
-        .unwrap();
+        store
+            .exec_sql_for_test("DROP TRIGGER fail_auth_insert")
+            .unwrap();
         assert_eq!(failed.unwrap_err(), ExchangeError::Storage);
         assert_eq!((sessions_while_failed, links_while_failed), (0, 1));
-        assert_eq!(read_db_revision(&app).unwrap(), rev_before);
+        assert_eq!(db.read_revision().unwrap(), rev_before);
         // The next write saves only what it made; the code still works once.
         let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
         let reopened = AuthStore::open(file).unwrap();
@@ -4437,91 +4426,74 @@ mod tests {
         let dir = temp_dir("auth-consistent-snapshot");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file).expect("open auth store");
-        let app = store.app.as_ref().expect("app handle").clone();
+        let db = store.db.as_ref().expect("auth db");
+        let db_path = dir.join(crate::laravel_app::APP_DB_FILE);
 
         // Seed revision = 1 with matching session `rev-1`.
-        let seed_app = app.clone();
         let later = ms_to_i64(now_ms() + 60 * MINUTE_MS);
         let issued = ms_to_i64(now_ms());
-        run_async(async move {
-            seed_app
-                .scope(async || -> laravel::Result<()> {
-                    laravel::db::transaction(async |tx| {
-                        let hash_hex = hex(&hash("token-1"));
-                        laravel::db::query!(
-                            tx,
-                            "INSERT INTO auth_sessions (
-                                session_id, token_hash, subject, scopes_json, method,
-                                client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                            ) VALUES (
-                                'rev-1', {hash_hex}, 'cli-issued-session', '[]', 'bearer-access-token',
-                                'bot', {issued}, {later}, 0, 0
-                            )"
-                        )
-                        .statement()
-                        .await?;
-                        laravel::db::query!(
-                            tx,
-                            "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
-                             ON CONFLICT(key) DO UPDATE SET int_value = 1"
-                        )
-                        .statement()
-                        .await?;
-                        Ok(())
-                    })
-                    .await
-                })
-                .await
-        })
-        .expect("seed rev-1");
+        {
+            let mut conn = open_sqlite_conn(&db_path).expect("open seed conn");
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .expect("seed tx");
+            let hash_hex = hex(&hash("token-1"));
+            tx.execute(
+                "INSERT INTO auth_sessions (
+                    session_id, token_hash, subject, scopes_json, method,
+                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                ) VALUES (
+                    'rev-1', ?1, 'cli-issued-session', '[]', 'bearer-access-token',
+                    'bot', ?2, ?3, 0, 0
+                )",
+                params![hash_hex, issued, later],
+            )
+            .expect("insert rev-1");
+            tx.execute(
+                "INSERT INTO auth_meta (key, int_value) VALUES ('revision', 1)
+                 ON CONFLICT(key) DO UPDATE SET int_value = 1",
+                [],
+            )
+            .expect("set rev-1");
+            tx.commit().expect("commit seed rev-1");
+        }
 
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_writer = Arc::clone(&done);
-        let writer_app = app.clone();
         let writer = std::thread::spawn(move || {
+            let mut conn = open_sqlite_conn(&db_path).expect("open writer conn");
             for rev in 2i64..=60 {
                 let sid = format!("rev-{rev}");
                 let tok = hex(&hash(&format!("token-{rev}")));
-                let step_app = writer_app.clone();
-                run_async(async move {
-                    step_app
-                        .scope(async || -> laravel::Result<()> {
-                            laravel::db::transaction(async |tx| {
-                                laravel::db::query!(tx, "DELETE FROM auth_sessions")
-                                    .statement()
-                                    .await?;
-                                laravel::db::query!(
-                                    tx,
-                                    "INSERT INTO auth_sessions (
-                                        session_id, token_hash, subject, scopes_json, method,
-                                        client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                                    ) VALUES (
-                                        {sid}, {tok}, 'cli-issued-session', '[]', 'bearer-access-token',
-                                        'bot', {issued}, {later}, 0, 0
-                                    )"
-                                )
-                                .statement()
-                                .await?;
-                                laravel::db::query!(
-                                    tx,
-                                    "UPDATE auth_meta SET int_value = {rev} WHERE key = 'revision'"
-                                )
-                                .statement()
-                                .await?;
-                                Ok(())
-                            })
-                            .await
-                        })
-                        .await
-                })
-                .expect("atomic revision update");
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .expect("writer tx");
+                tx.execute("DELETE FROM auth_sessions", [])
+                    .expect("clear sessions");
+                tx.execute(
+                    "INSERT INTO auth_sessions (
+                        session_id, token_hash, subject, scopes_json, method,
+                        client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                    ) VALUES (
+                        ?1, ?2, 'cli-issued-session', '[]', 'bearer-access-token',
+                        'bot', ?3, ?4, 0, 0
+                    )",
+                    params![sid, tok, issued, later],
+                )
+                .expect("insert rev session");
+                tx.execute(
+                    "UPDATE auth_meta SET int_value = ?1 WHERE key = 'revision'",
+                    [rev],
+                )
+                .expect("update revision");
+                tx.commit().expect("atomic revision update");
             }
             done_writer.store(true, std::sync::atomic::Ordering::Release);
         });
 
         let mut reads = 0usize;
         while !done.load(std::sync::atomic::Ordering::Acquire) || reads < 10 {
-            let loaded = load_db_state(&app).expect("atomic load_db_state");
+            let loaded = db.load_state().expect("atomic load_state");
             assert_eq!(
                 loaded.file.sessions.len(),
                 1,
@@ -4646,22 +4618,22 @@ mod tests {
                 .is_some(),
             "s-keep must remain valid after finish_carry"
         );
-        let app = after.app.as_ref().expect("app handle").clone();
-        let finalized = run_async(async move {
-            app.scope(async || -> laravel::Result<bool> {
-                let source = LEGACY_IMPORT_SOURCE;
-                let row = laravel::db::query!(
-                    "SELECT source FROM legacy_imports WHERE source = {source}"
-                )
-                .select()
-                .await?
-                .into_iter()
-                .next();
-                Ok(row.is_some())
+        let finalized = after
+            .db
+            .as_ref()
+            .expect("auth db")
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                        [LEGACY_IMPORT_SOURCE],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .expect("query legacy_imports")
+                    .is_some())
             })
-            .await
-        })
-        .expect("query legacy_imports");
+            .expect("query legacy_imports");
         assert!(
             finalized,
             "legacy_imports('auth_json') must be finalized after carry finishes"
@@ -4762,16 +4734,9 @@ mod tests {
         );
 
         // Break `auth_meta` so revision checks fail.
-        let app = store.app.as_ref().expect("app handle").clone();
-        run_async(async move {
-            app.scope(async || {
-                laravel::db::query!("DROP TABLE auth_meta")
-                    .statement()
-                    .await
-            })
-            .await
-        })
-        .expect("drop auth_meta");
+        store
+            .exec_sql_for_test("DROP TABLE auth_meta")
+            .expect("drop auth_meta");
 
         assert!(
             matches!(
@@ -4902,10 +4867,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Finding 7: Expired WS tickets are actively forgotten from `laravel::cache`'s `MemoryStore`
-    /// via `AuthStore`'s bounded ticket ring so memory cannot grow without bound.
+    /// Finding 7: Expired WS tickets are actively evicted from `AuthStore`'s bounded ticket ring
+    /// so memory cannot grow without bound.
     #[test]
-    fn expired_ws_tickets_are_pruned_from_laravel_cache() {
+    fn expired_ws_tickets_are_pruned_from_ticket_store() {
         let dir = temp_dir("auth-ws-ticket-prune");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file).expect("open auth store");
@@ -4918,13 +4883,13 @@ mod tests {
             })
             .expect("issue session");
 
-        let mut old_keys = Vec::new();
+        let mut old_hashes = Vec::new();
         for _ in 0..MAX_TRACKED_TICKETS_PER_SESSION {
             let (ticket, _) = store
                 .issue_ticket_with_ttl(&session.token, Some("rpc"), TICKET_TTL_MS)
                 .expect("issue ticket ok")
                 .expect("ticket minted");
-            old_keys.push(ticket_cache_key(&hash(&ticket)));
+            old_hashes.push(hash(&ticket));
         }
         assert_eq!(
             store.tracked_ticket_count(),
@@ -4932,8 +4897,8 @@ mod tests {
             "all live tickets up to the per-session cap should be tracked"
         );
 
-        // Advance test wall clock past `TICKET_TTL_MS` while `MemoryStore`'s own wall clock has
-        // NOT expired the entries yet, then issue one fresh ticket to trigger active pruning.
+        // Advance test wall clock past `TICKET_TTL_MS`, then issue one fresh ticket to trigger
+        // active pruning.
         jump_wall(TICKET_TTL_MS + 1);
         let (fresh_ticket, _) = store
             .issue_ticket_with_ttl(&session.token, Some("rpc"), TICKET_TTL_MS)
@@ -4945,27 +4910,15 @@ mod tests {
             "expired tickets must be pruned from the bounded ring on issue"
         );
 
-        // Verify every expired key was actively removed from `laravel::cache` (`cache::forget`),
-        // not merely filtered out on read.
-        let app = store.app.as_ref().expect("app handle").clone();
-        let fresh_key = ticket_cache_key(&hash(&fresh_ticket));
-        let (remaining_old, fresh_present) = run_async(async move {
-            app.scope(async || -> laravel::Result<(usize, bool)> {
-                let mut count = 0usize;
-                for key in &old_keys {
-                    if laravel::cache::get::<Ticket>(key).await?.is_some() {
-                        count += 1;
-                    }
-                }
-                let fresh = laravel::cache::get::<Ticket>(&fresh_key).await?.is_some();
-                Ok((count, fresh))
-            })
-            .await
-        })
-        .expect("inspect laravel cache");
+        // Verify every expired key was actively removed from storage, not merely filtered on read.
+        let remaining_old = old_hashes
+            .iter()
+            .filter(|h| store.has_ticket_entry(h))
+            .count();
+        let fresh_present = store.has_ticket_entry(&hash(&fresh_ticket));
         assert_eq!(
             remaining_old, 0,
-            "all expired WS ticket keys must be actively forgotten from MemoryStore"
+            "all expired WS ticket keys must be actively evicted from TicketStore"
         );
         assert!(fresh_present, "newly issued WS ticket must remain cached");
 
@@ -5696,58 +5649,48 @@ mod tests {
         // `auth_json_native`, matching carry digest, stale upstream-revoked T3 rows left behind
         // by #596, plus an existing native session (and `s-native-revoked` / `p-native-spent`
         // already deleted).
-        let dir_boot = dir.clone();
-        let app =
-            run_async(async move { AppHandle::boot_with_options(&dir_boot, None, None).await })
-                .expect("boot app");
-        let app_seed = app.clone();
+        bootstrap_app_db(&dir).expect("bootstrap app.sqlite");
         let digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}{digest}");
         let native_keep_hash = hex(&hash(native_keep_token));
         let t3_link_revoked_hash = hex(&hash("T3REVOKED123"));
         let now_i64 = ms_to_i64(now);
         let later_i64 = ms_to_i64(later);
-        run_async(async move {
-            app_seed
-                .scope(async || -> laravel::Result<()> {
-                    let v1 = LEGACY_IMPORT_SOURCE;
-                    laravel::db::query!(
-                        "INSERT INTO legacy_imports (source, imported_at_ms) VALUES ({v1}, {now_i64})"
-                    )
-                    .statement()
-                    .await?;
-                    laravel::db::query!(
-                        "INSERT INTO auth_meta (key, int_value) VALUES ({digest_key}, 1)"
-                    )
-                    .statement()
-                    .await?;
-                    laravel::db::query!(
-                        "INSERT INTO auth_sessions (
-                            session_id, token_hash, subject, scopes_json, method,
-                            client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                        ) VALUES
-                            ('s-t3-revoked', {t3_revoked_hash}, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', {now_i64}, {later_i64}, 0, 1),
-                            ('s-t3-keep', {t3_keep_hash}, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', {now_i64}, {later_i64}, 0, 1),
-                            ('s-native-keep', {native_keep_hash}, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', {now_i64}, {later_i64}, 0, 0)"
-                    )
-                    .statement()
-                    .await?;
-                    laravel::db::query!(
-                        "INSERT INTO pairing_links (
-                            id, code_hash, scopes_json, subject, label,
-                            created_at_ms, expires_at_ms, t3, session_ttl_ms
-                        ) VALUES (
-                            'p-t3-revoked', {t3_link_revoked_hash}, '[\"orchestration:read\"]',
-                            'one-time-token', 'Revoked T3', {now_i64}, {later_i64}, 1, NULL
-                        )"
-                    )
-                    .statement()
-                    .await?;
-                    Ok(())
-                })
-                .await
-        })
-        .expect("seed #596 state");
-        run_async(async move { app.shutdown().await });
+        {
+            let conn =
+                open_sqlite_conn(&dir.join(crate::laravel_app::APP_DB_FILE)).expect("open db");
+            conn.execute(
+                "INSERT INTO legacy_imports (source, imported_at_ms) VALUES (?1, ?2)",
+                params![LEGACY_IMPORT_SOURCE, now_i64],
+            )
+            .expect("seed v1 marker");
+            conn.execute(
+                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
+                [&digest_key],
+            )
+            .expect("seed digest");
+            conn.execute(
+                "INSERT INTO auth_sessions (
+                    session_id, token_hash, subject, scopes_json, method,
+                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                ) VALUES
+                    ('s-t3-revoked', ?1, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
+                    ('s-t3-keep', ?2, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
+                    ('s-native-keep', ?3, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 0)",
+                params![t3_revoked_hash, t3_keep_hash, native_keep_hash, now_i64, later_i64],
+            )
+            .expect("seed sessions");
+            conn.execute(
+                "INSERT INTO pairing_links (
+                    id, code_hash, scopes_json, subject, label,
+                    created_at_ms, expires_at_ms, t3, session_ttl_ms
+                ) VALUES (
+                    'p-t3-revoked', ?1, '[\"orchestration:read\"]',
+                    'one-time-token', 'Revoked T3', ?2, ?3, 1, NULL
+                )",
+                params![t3_link_revoked_hash, now_i64, later_i64],
+            )
+            .expect("seed pairing");
+        }
 
         let claims = |sid: &str| {
             serde_json::json!({
@@ -5802,29 +5745,32 @@ mod tests {
             "upstream-revoked T3 link must be removed and spent native link must NOT resurrect"
         );
 
-        let app_check = store.app.as_ref().expect("app handle").clone();
-        let (has_v2, has_native) = run_async(async move {
-            app_check
-                .scope(async || -> laravel::Result<(bool, bool)> {
-                    let v2 = LEGACY_IMPORT_SOURCE_V2;
-                    let native = LEGACY_IMPORT_NATIVE_SOURCE;
-                    let has_v2 = !laravel::db::query!(
-                        "SELECT source FROM legacy_imports WHERE source = {v2}"
+        let (has_v2, has_native) = store
+            .db
+            .as_ref()
+            .expect("auth db")
+            .with_conn(|conn| {
+                let has_v2 = conn
+                    .query_row(
+                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                        [LEGACY_IMPORT_SOURCE_V2],
+                        |_| Ok(()),
                     )
-                    .select()
-                    .await?
-                    .is_empty();
-                    let has_native = !laravel::db::query!(
-                        "SELECT source FROM legacy_imports WHERE source = {native}"
+                    .optional()
+                    .expect("query v2 marker")
+                    .is_some();
+                let has_native = conn
+                    .query_row(
+                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                        [LEGACY_IMPORT_NATIVE_SOURCE],
+                        |_| Ok(()),
                     )
-                    .select()
-                    .await?
-                    .is_empty();
-                    Ok((has_v2, has_native))
-                })
-                .await
-        })
-        .expect("query markers");
+                    .optional()
+                    .expect("query native marker")
+                    .is_some();
+                Ok((has_v2, has_native))
+            })
+            .expect("query markers");
         assert!(has_v2, "auth_json_v2 marker must be recorded");
         assert!(has_native, "auth_json_native marker must be recorded");
 
@@ -5904,40 +5850,31 @@ mod tests {
 
         // Seed interrupted #596 carry state: `auth_json_carry_digest:<old>` exists, NO
         // `auth_json`, NO `auth_json_v2`, NO `auth_json_native`, and stale T3 row `s-t3-old`.
-        let dir_boot = dir.clone();
-        let app =
-            run_async(async move { AppHandle::boot_with_options(&dir_boot, None, None).await })
-                .expect("boot app");
-        let app_seed = app.clone();
+        bootstrap_app_db(&dir).expect("bootstrap app.sqlite");
         let old_digest_key = format!("{AUTH_META_CARRY_DIGEST_PREFIX}deadbeef");
         let old_t3_hash = hex(&t3_session_key("s-t3-old"));
         let now_i64 = ms_to_i64(now);
         let later_i64 = ms_to_i64(later);
-        run_async(async move {
-            app_seed
-                .scope(async || -> laravel::Result<()> {
-                    laravel::db::query!(
-                        "INSERT INTO auth_meta (key, int_value) VALUES ({old_digest_key}, 1)"
-                    )
-                    .statement()
-                    .await?;
-                    laravel::db::query!(
-                        "INSERT INTO auth_sessions (
-                            session_id, token_hash, subject, scopes_json, method,
-                            client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
-                        ) VALUES (
-                            's-t3-old', {old_t3_hash}, 'one-time-token', '[\"orchestration:read\"]',
-                            'bearer-access-token', 'bot', {now_i64}, {later_i64}, 0, 1
-                        )"
-                    )
-                    .statement()
-                    .await?;
-                    Ok(())
-                })
-                .await
-        })
-        .expect("seed interrupted #596 carry state");
-        run_async(async move { app.shutdown().await });
+        {
+            let conn =
+                open_sqlite_conn(&dir.join(crate::laravel_app::APP_DB_FILE)).expect("open db");
+            conn.execute(
+                "INSERT INTO auth_meta (key, int_value) VALUES (?1, 1)",
+                [&old_digest_key],
+            )
+            .expect("seed old digest");
+            conn.execute(
+                "INSERT INTO auth_sessions (
+                    session_id, token_hash, subject, scopes_json, method,
+                    client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
+                ) VALUES (
+                    's-t3-old', ?1, 'one-time-token', '[\"orchestration:read\"]',
+                    'bearer-access-token', 'bot', ?2, ?3, 0, 1
+                )",
+                params![old_t3_hash, now_i64, later_i64],
+            )
+            .expect("seed old t3 session");
+        }
 
         let claims = |sid: &str| {
             serde_json::json!({
@@ -5980,29 +5917,32 @@ mod tests {
             "spent native pairing link must NOT resurrect when upgrading from interrupted #596 carry"
         );
 
-        let app_check = store.app.as_ref().expect("app handle").clone();
-        let (has_v2, has_native) = run_async(async move {
-            app_check
-                .scope(async || -> laravel::Result<(bool, bool)> {
-                    let v2 = LEGACY_IMPORT_SOURCE_V2;
-                    let native = LEGACY_IMPORT_NATIVE_SOURCE;
-                    let has_v2 = !laravel::db::query!(
-                        "SELECT source FROM legacy_imports WHERE source = {v2}"
+        let (has_v2, has_native) = store
+            .db
+            .as_ref()
+            .expect("auth db")
+            .with_conn(|conn| {
+                let has_v2 = conn
+                    .query_row(
+                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                        [LEGACY_IMPORT_SOURCE_V2],
+                        |_| Ok(()),
                     )
-                    .select()
-                    .await?
-                    .is_empty();
-                    let has_native = !laravel::db::query!(
-                        "SELECT source FROM legacy_imports WHERE source = {native}"
+                    .optional()
+                    .expect("query v2 marker")
+                    .is_some();
+                let has_native = conn
+                    .query_row(
+                        "SELECT 1 FROM legacy_imports WHERE source = ?1",
+                        [LEGACY_IMPORT_NATIVE_SOURCE],
+                        |_| Ok(()),
                     )
-                    .select()
-                    .await?
-                    .is_empty();
-                    Ok((has_v2, has_native))
-                })
-                .await
-        })
-        .expect("query markers");
+                    .optional()
+                    .expect("query native marker")
+                    .is_some();
+                Ok((has_v2, has_native))
+            })
+            .expect("query markers");
         assert!(
             !has_v2,
             "auth_json_v2 must NOT be written while t3-carry.pending is still present"

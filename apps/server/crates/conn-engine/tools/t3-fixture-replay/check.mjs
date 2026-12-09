@@ -54,7 +54,7 @@ const keep = args.includes("--keep");
 const onlyAt = args.indexOf("--only");
 const only = onlyAt === -1 ? null : args[onlyAt + 1];
 
-const binary = exampleBinary("conn-engine", "t3_fixture_replay");
+const binary = exampleBinary("conn-server", "t3_fixture_replay");
 
 const work = NodeFS.realpathSync(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-t3-fixture-replay-")),

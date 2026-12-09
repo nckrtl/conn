@@ -669,7 +669,7 @@ async fn retire_legacy_file_after_checkpoint(app: &AppHandle, legacy_path: PathB
     .await;
 }
 
-async fn acquire_write_lock_tx(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+async fn acquire_write_lock_tx(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel::db::query!(
         tx,
         "DELETE FROM legacy_imports WHERE source = '__test_logins_write_lock__'"

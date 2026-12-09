@@ -623,7 +623,7 @@ fn cleanup_orphaned_screenshots(dir: &Path, ctx: &OrphanSweepContext) {
 }
 
 async fn acquire_write_lock_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     project_id: &str,
 ) -> laravel::Result<()> {
     let project = project_id.to_owned();
@@ -2954,7 +2954,7 @@ impl AnnotationsPort for Annotations {
 }
 
 async fn load_sequence_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     project_id: &str,
 ) -> Result<(i64, i64), laravel::Error> {
     let rows = laravel::db::query!(
@@ -2972,7 +2972,7 @@ async fn load_sequence_tx(
 }
 
 async fn save_sequence_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     project_id: &str,
     last_number: i64,
     revision: i64,

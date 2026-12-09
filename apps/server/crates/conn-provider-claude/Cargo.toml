@@ -24,8 +24,6 @@ tokio = { workspace = true, features = ["sync", "process", "io-util", "time", "r
 [dev-dependencies]
 # The live MCP test serves a tiny HTTP MCP server.
 tokio = { workspace = true, features = ["net"] }
-# The conformance example sends the server's own MCP instructions text.
-conn-mcp.workspace = true
 
 [lints]
 workspace = true

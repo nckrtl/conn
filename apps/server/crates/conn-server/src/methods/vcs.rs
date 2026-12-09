@@ -83,12 +83,19 @@ struct Workspaces {
 
 impl Workspaces {
     async fn check(&self, cwd: &str, what: &str, operation: &str) -> Result<(), Failure> {
-        let real = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
-        let within = |root: &Path| {
-            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
-            real.starts_with(root)
-        };
-        if self.roots.iter().any(|r| within(r)) {
+        let cwd_owned = PathBuf::from(cwd);
+        let roots = self.roots.clone();
+        let (real, within_root) = tokio::task::spawn_blocking(move || {
+            let real = std::fs::canonicalize(&cwd_owned).unwrap_or(cwd_owned);
+            let within = roots.iter().any(|root| {
+                let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+                real.starts_with(root)
+            });
+            (real, within)
+        })
+        .await
+        .unwrap_or_else(|_| (PathBuf::from(cwd), false));
+        if within_root {
             return Ok(());
         }
         if let Some(engine) = &self.deps.engine

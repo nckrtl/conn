@@ -11,7 +11,7 @@ const examples = [
   ["debug", "conn-provider-codex", "conformance", "codex_probe"],
   ["debug", "conn-provider-claude", "conformance", "claude_probe", "t3_replay"],
   ["debug", "conn-provider-acp", "conformance", "grok_probe", "antigravity_conformance"],
-  ["debug", "conn-engine", "t3_fixture_replay"],
+  ["debug", "conn-server", "t3_fixture_replay"],
 ];
 
 export function exampleBinary(pkg, name) {

@@ -164,27 +164,7 @@ impl Gateway for HttpsGateway {
 }
 
 /// A rustls client that trusts only the certificates in `ca_pem`, the lab Orbit CA.
-pub fn lab_tls(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, String> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca_pem) {
-        let cert = cert.map_err(|e| format!("the CA file: {e}"))?;
-        roots
-            .add(cert)
-            .map_err(|e| format!("the CA certificate: {e}"))?;
-    }
-    if roots.is_empty() {
-        return Err("the CA file holds no certificate".into());
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
+pub use conn_support::tls::client_config_from_pem as lab_tls;
 
 async fn post_json(
     client: &Client,

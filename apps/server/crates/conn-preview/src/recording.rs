@@ -181,7 +181,7 @@ impl Recording {
         } else {
             "webm"
         };
-        let segment = conn_files::attachments::thread_segment(thread).ok_or_else(|| {
+        let segment = conn_support::ids::thread_segment(thread).ok_or_else(|| {
             Error("Preview recording could not be saved to the agent environment.".into())
         })?;
         let id = format!("{segment}-{}-{extension}", conn_support::uuid_v4());

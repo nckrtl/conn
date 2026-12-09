@@ -344,7 +344,9 @@ impl StoreRead<'_> {
             let Some(first) = rows.next().map_err(err)? else {
                 return Ok(None);
             };
-            window = crate::outline::JumpWindow::new(target, first.get(1).map_err(err)?);
+            let start =
+                usize::try_from(first.get::<_, i64>(1).map_err(err)?.max(0)).unwrap_or(usize::MAX);
+            window = crate::outline::JumpWindow::new(target, start);
             let mut row = Some(first);
             while let Some(current) = row {
                 let item = parse(current.get(0).map_err(err)?)?;

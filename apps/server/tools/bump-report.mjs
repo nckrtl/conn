@@ -373,8 +373,8 @@ if (oldTools === undefined || newTools === undefined) {
   if (changed.length === 0 && oldTools.size === newTools.size) line("  no tool changed");
 }
 for (const [rel, what] of [
-  ["crates/conn-mcp/src/instructions.txt", "agent instructions text"],
-  ["crates/conn-mcp/src/claude-instructions.txt", "Claude system prompt texts (the Claude conformance check must still show no differences)"],
+  ["crates/conn-provider/src/instructions.txt", "agent instructions text"],
+  ["crates/conn-provider/src/claude-instructions.txt", "Claude system prompt texts (the Claude conformance check must still show no differences)"],
 ]) {
   const a = readText(before, rel);
   const b = readText(repoRoot, rel);

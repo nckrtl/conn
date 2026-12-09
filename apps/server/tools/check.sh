@@ -41,8 +41,12 @@ run rust 120 "cargo fmt --check" cargo fmt --check
 run rust 600 "cargo clippy" cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 run rust 900 "cargo test" cargo test --locked --workspace --no-fail-fast
 run rust 300 "decode check" decode_check
+gateway_api_check() {
+  CARGO_TARGET_DIR="$repo/target" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
+}
+
 # The Gateway client types and ops match the pinned openapi.json (crates/conn-gateway-api).
-run rust 300 "gateway-api --check" cargo run --locked -q -p conn-gateway-api --features gen -- --check
+run rust 300 "gateway-api --check" gateway_api_check
 # Advisories, licences, bans and sources (deny.toml). Advisories need network access for the
 # RustSec database; DENY_OFFLINE=1 (`cargo deny --offline`) uses the cached copy.
 if [ "$group" = all ] || [ "$group" = rust ]; then

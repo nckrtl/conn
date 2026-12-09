@@ -77,8 +77,8 @@ pub(crate) fn local_message_page(
     while let Some(candidate) = candidates.next()? {
         let id: String = candidate.get(0)?;
         let row = json!({"visibility":"local","sourceThreadId":thread,"sourceItemId":id,"position":0,"item":null});
-        let size = candidate
-            .get::<_, usize>(2)?
+        let size = usize::try_from(candidate.get::<_, i64>(2)?.max(0))
+            .unwrap_or(usize::MAX)
             .saturating_add(row.to_string().len());
         if rows.len() == 100
             || (!rows.is_empty()
@@ -94,7 +94,7 @@ pub(crate) fn local_message_page(
     let mut next_cursor = None;
     if has_more_history && let Some(first) = rows.front_mut() {
         // Retain the absolute position for the normal cursor fallback if this item is deleted.
-        let rank: u64 = conn
+        let rank: i64 = conn
             .prepare_cached(
                 "SELECT count(*) FROM entities WHERE thread_id=? AND kind='turnItems' AND (ordinal,id) < (?,?)",
             )?
@@ -102,7 +102,7 @@ pub(crate) fn local_message_page(
                 params![thread, oldest_ordinal, first["sourceItemId"].as_str()],
                 |r| r.get(0),
             )?;
-        first["position"] = json!(rank);
+        first["position"] = json!(u64::try_from(rank).unwrap_or(0));
         next_cursor = Some(history::encode_cursor(sequence, first));
     }
     Ok(Some(history::Page {

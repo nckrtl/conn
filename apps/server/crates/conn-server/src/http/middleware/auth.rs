@@ -19,7 +19,7 @@ use crate::{
 const PROVIDERS_MANAGE: &str = "providers:manage";
 
 fn trace_id() -> String {
-    auth::random_hex(16)
+    conn_support::hex::random_hex(16)
 }
 
 fn auth_invalid_response(reason: &str) -> Response {

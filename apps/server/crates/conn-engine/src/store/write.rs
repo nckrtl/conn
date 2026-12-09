@@ -445,6 +445,7 @@ impl Tx<'_> {
         source: &str,
         through: u64,
     ) -> StoreResult<()> {
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
         self.tx
             .execute(
                 "INSERT OR REPLACE INTO fork_history(fork_id, run_ids)
@@ -463,6 +464,7 @@ impl Tx<'_> {
         source: &str,
         through: u64,
     ) -> StoreResult<std::collections::HashSet<String>> {
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
         let encoded: String = self
             .tx
             .query_row(

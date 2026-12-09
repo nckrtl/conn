@@ -104,10 +104,11 @@ fn read_legacy(
     if !table {
         return Ok(None);
     }
+    let max_guide_bytes = i64::try_from(MAX_GUIDE_BYTES).unwrap_or(i64::MAX);
     let row: Option<Option<String>> = connection
         .query_row(
             "SELECT CASE WHEN length(CAST(guide_json AS BLOB)) <= ?4 THEN guide_json ELSE NULL END FROM pull_request_review_guides WHERE host=?1 AND repository=?2 AND number=?3",
-            rusqlite::params![host, repository, number, MAX_GUIDE_BYTES],
+            rusqlite::params![host, repository, number, max_guide_bytes],
             |row| row.get(0),
         )
         .optional()

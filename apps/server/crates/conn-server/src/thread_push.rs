@@ -39,7 +39,7 @@ pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
 /// The state file that holds the Gateway address `environment link-orbit` last used.
 pub const GATEWAY_FILE: &str = "orbit-gateway-url";
 /// The label of the admin session `t3-orbit-register` issues for the Gateway.
-pub const REGISTRATION_LABEL: &str = "Orbit Gateway";
+pub const REGISTRATION_LABEL: &str = crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL;
 /// How long one push request may take. The Gateway answers in milliseconds.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Threads read from the outbox per pass.

@@ -88,7 +88,7 @@ pub fn bucket(outcome: &str, error: Option<&str>) -> &'static str {
 }
 
 async fn prune(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     task_id: &str,
     bucket: &str,
 ) -> laravel::Result<()> {
@@ -126,7 +126,7 @@ async fn prune(
 }
 
 async fn insert_delivery_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     row: &DeliveryRow,
 ) -> laravel::Result<()> {
     let delivery_id = row.delivery_id.clone();
@@ -440,7 +440,7 @@ pub async fn settle_all_unstarted_deliveries(app: &AppHandle, message: &str) -> 
     .map_err(|e| format!("{e:#}"))
 }
 
-fn read_any_row(row: &laravel::db::AnyRow) -> laravel::Result<DeliveryRow> {
+fn read_any_row(row: &laravel::db::Row) -> laravel::Result<DeliveryRow> {
     Ok(DeliveryRow {
         delivery_id: row.try_get("delivery_id")?,
         task_id: row.try_get("task_id")?,
@@ -515,7 +515,7 @@ pub async fn has_replay_key(app: &AppHandle, task_id: &str, key: &str, now: i64)
 }
 
 async fn claim_replay_key_tx(
-    tx: &mut laravel::db::AnyTransaction<'_>,
+    tx: &mut laravel::db::Transaction<'_>,
     task_id: &str,
     key: &str,
     delivery_id: &str,

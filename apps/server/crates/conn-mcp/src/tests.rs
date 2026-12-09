@@ -2570,11 +2570,54 @@ async fn annotation_tools_report_a_conflict_and_refuse_callers_outside_a_thread(
     idle_agent.ok("annotations_list", json!({})).await;
 }
 
+/// Issues and revokes real `/mcp` credentials, as the server's host does.
+#[derive(Default)]
+struct CredentialHost(std::sync::OnceLock<Arc<McpService>>);
+
+fn credential_request(session: &conn_engine::AgentSession) -> ThreadCredentialRequest {
+    ThreadCredentialRequest {
+        thread_id: session.thread_id.clone(),
+        provider_instance_id: session.provider_instance_id.clone(),
+        subagent: session.subagent,
+        preview: true,
+        device: !session.subagent,
+    }
+}
+
+impl conn_engine::EngineHost for CredentialHost {
+    fn agent_tools(&self, session: conn_engine::AgentSession) -> Option<conn_engine::AgentTools> {
+        let entry = self
+            .0
+            .get()?
+            .issue_thread_credential(credential_request(&session));
+        Some(conn_engine::AgentTools {
+            servers: vec![conn_provider::McpServer {
+                device_tools: !session.subagent,
+                name: crate::SERVER_NAME.to_owned(),
+                url: entry.url,
+                headers: vec![("Authorization".to_owned(), entry.authorization)],
+            }],
+            key: entry.provider_session_id,
+        })
+    }
+
+    fn agent_tools_fit(&self, session: &conn_engine::AgentSession, key: &str) -> bool {
+        self.0
+            .get()
+            .is_some_and(|mcp| mcp.thread_credential_fits(key, &credential_request(session)))
+    }
+
+    fn session_closed(&self, key: &str) {
+        if let Some(mcp) = self.0.get() {
+            mcp.revoke_provider_session(key);
+        }
+    }
+}
+
 mod delegate_worktree;
 mod feature_ports;
 mod membership;
 mod peers;
-mod shared_runtime;
 mod thread_send;
 mod threads_handoff;
 

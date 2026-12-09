@@ -2,7 +2,7 @@
 //! scenario steps through this engine and a real provider, and writes what T3's
 //! `runOrchestratorV2Scenario` returns, so T3's own assertions can run on it.
 //!
-//! `cargo run -p conn-engine --example t3_fixture_replay -- <plan.json>`
+//! `cargo run -p conn-server --example t3_fixture_replay -- <plan.json>`
 //!
 //! The plan holds the steps T3's `materializeFixtureInput` made (run ids already in this
 //! engine's form), the replay workspace, the runtime policy override and the provider's stub

@@ -451,7 +451,7 @@ async fn a_peer_links_work_stays_within_its_link() {
 /// Use the credentials the engine actually handed each provider session on this server.
 #[tokio::test(flavor = "current_thread")]
 async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full(
@@ -571,7 +571,7 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn attach_subagent_on_target_restricts_the_live_token_and_future_runs() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full("attach-live-token", Some(host.clone()), fake, None);
@@ -1207,15 +1207,17 @@ fn stored_task(f: &Fixture, parent: &str, task: &str) -> (Value, usize, usize) {
         .windows(2)
         .filter(|pair| pair[0]["result"].is_null() && pair[1]["result"].is_string())
         .count();
-    let wakes: usize = db
-        .query_row(
+    let wakes: usize = usize::try_from(
+        db.query_row(
             "SELECT count(DISTINCT json_extract(event, '$.payload.id')) FROM events
              WHERE thread_id = ?1 AND type = 'message.updated'
                AND instr(json_extract(event, '$.payload.text'), ?2) > 0",
             [parent, &format!("Delegated task {task} ")],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )
-        .unwrap();
+        .unwrap(),
+    )
+    .unwrap();
     (rows.last().cloned().unwrap_or(Value::Null), results, wakes)
 }
 

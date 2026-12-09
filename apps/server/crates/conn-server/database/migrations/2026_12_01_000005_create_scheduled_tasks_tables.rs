@@ -1,10 +1,10 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 #[expect(
     unreachable_pub,
     reason = "laravel::db::migrations! requires pub fn migrate inside its generated private module"
 )]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("scheduled_tasks", |table| {
             table.string("task_id").primary();

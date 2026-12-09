@@ -1,10 +1,10 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 #[expect(
     unreachable_pub,
     reason = "laravel::db::migrations! requires pub fn migrate inside its generated private module"
 )]
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // Track whether an `'accepted'` webhook delivery is still awaiting runner dispatch
     // (`'pending'`) versus already handed to the runner (`'started'`) or settled (`'failed'` /
     // `'settled'`). Existing rows default to `'started'` so upgrading or importing legacy rows

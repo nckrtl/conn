@@ -38,11 +38,7 @@ mod mcp_apps;
 mod merge_back;
 mod thread_locks;
 
-/// Locks a std mutex. A poisoned lock means a thread panicked while it held the lock: a bug.
-/// With `panic = "abort"` a release build stops at the panic itself.
-pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("conn-engine lock poisoned")
-}
+pub(crate) use conn_support::lock;
 
 #[cfg(test)]
 mod engine_tests;

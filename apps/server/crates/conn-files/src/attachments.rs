@@ -35,11 +35,10 @@ pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// `PROVIDER_SEND_TURN_MAX_IMAGE_DATA_URL_CHARS`.
 pub const MAX_IMAGE_DATA_URL_CHARS: usize = 14_000_000;
-pub const PENDING_SEGMENT: &str = "pending";
+pub use conn_support::ids::{PENDING_SEGMENT, thread_segment};
 const PENDING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const SWEEP_INTERVAL_MS: u64 = 15 * 60_000;
-const THREAD_SEGMENT_MAX_CHARS: usize = 80;
 /// Tried in this order for an id without an extension (`ATTACHMENT_FILENAME_EXTENSIONS`).
 const IMAGE_EXTENSIONS: &[&str] = &[
     ".avif", ".bmp", ".gif", ".heic", ".heif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".tiff",
@@ -161,28 +160,6 @@ pub fn parse_id(id: &str) -> Option<AttachmentId<'_>> {
 }
 
 /// `toSafeThreadAttachmentSegment`.
-pub fn thread_segment(thread_id: &str) -> Option<String> {
-    let mut segment = String::new();
-    for c in thread_id.trim().to_lowercase().chars() {
-        let c = if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if !(c == '-' && segment.ends_with('-')) {
-            segment.push(c);
-        }
-    }
-    let segment = segment.trim_matches(['-', '_']);
-    let segment: String = segment.chars().take(THREAD_SEGMENT_MAX_CHARS).collect();
-    let segment = segment.trim_end_matches(['-', '_']);
-    match segment {
-        "" => None,
-        PENDING_SEGMENT => Some("_pending".into()),
-        other => Some(other.to_owned()),
-    }
-}
-
 /// `attachmentFileExtension`: `.ext` for a generic file, `.bin` when unusable.
 pub fn file_extension(name: &str) -> String {
     let extension = paths::extension(name);

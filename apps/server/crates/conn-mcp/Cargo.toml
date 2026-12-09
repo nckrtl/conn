@@ -31,14 +31,12 @@ http = "1"
 getrandom.workspace = true
 sha2.workspace = true
 # Already in the binary through source control: the same URL parser as browser inputs.
-url = "2"
+url.workspace = true
 # Already in the binary (conn-server): `write_pull_request_guides` starts four guides at a time.
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { workspace = true, features = ["alloc"] }
 [dev-dependencies]
 conn-support = { workspace = true, features = ["test-util"] }
 conn-engine = { workspace = true, features = ["fake-provider"] }
-# A handoff on Codex's shared app-server (`src/tests/shared_runtime.rs`); already in the tree.
-conn-provider-codex.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # Already in the tree (conn-engine): a test breaks a stored thread row to fail a read.
 rusqlite.workspace = true

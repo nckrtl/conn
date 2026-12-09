@@ -1,6 +1,8 @@
 //! Shared GPUI UI helpers for Conn: accessibility, panel chrome controls, color conversions,
 //! empty states, icons, theme helpers, and the shared Tokio runtime.
 
+#![forbid(unsafe_code)]
+
 use std::sync::LazyLock;
 
 pub mod a11y;

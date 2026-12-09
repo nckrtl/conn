@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+GPUI_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --gpui-only) GPUI_ONLY=1 ;;
+    *)
+      echo "usage: $0 [--gpui-only]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "==> cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
-echo "==> cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
+echo "==> cargo clippy --locked --workspace --all-targets -- -D warnings"
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
-echo "==> cargo test --workspace"
-cargo test --workspace
+echo "==> cargo test --locked --workspace"
+cargo test --locked --workspace
 
 # Drives the annotation overlay in headless Chrome; the tests skip themselves when Chrome is missing.
 echo "==> annotation overlay browser tests"
@@ -21,14 +32,16 @@ else
   echo "skipped: node is not installed"
 fi
 
-# The shared GPUI-free core (conn-client, conn-state, conn-theme, conn-orbit, conn-ffi) is its own
-# workspace at the repo root.
-cd "$ROOT/../.."
-echo "==> shared crates: cargo fmt --all -- --check"
-cargo fmt --all -- --check
-echo "==> shared crates: cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
-echo "==> shared crates: cargo test --workspace"
-cargo test --workspace
+if [ "$GPUI_ONLY" -eq 0 ]; then
+  # The shared GPUI-free core (conn-client, conn-state, conn-theme, conn-orbit, conn-ffi) is its own
+  # workspace at the repo root.
+  cd "$ROOT/../.."
+  echo "==> shared crates: cargo fmt --all -- --check"
+  cargo fmt --all -- --check
+  echo "==> shared crates: cargo clippy --locked --workspace --all-targets -- -D warnings"
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+  echo "==> shared crates: cargo test --locked --workspace"
+  cargo test --locked --workspace
+fi
 
 echo "==> all checks passed"

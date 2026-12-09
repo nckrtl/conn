@@ -19,7 +19,7 @@ tree-sitter-php = { version = "0.24", optional = true }
 lsp-types = "0.97"
 conn-client.workspace = true
 conn-contract.workspace = true
-conn-image-cache = { path = "../../../../crates/conn-image-cache" }
+conn-image-cache.workspace = true
 conn-theme.workspace = true
 conn-ui.workspace = true
 gpui-kit.workspace = true

@@ -1385,7 +1385,7 @@ impl DeclarativeBrowserPanel {
                 return;
             }
             self.child_error = Some(
-                "Could not find `conn-browser-panel`. Build it with `cargo build -p conn-browser-panel-spike` or set `CONN_DECLARATIVE_BROWSER_BIN`.".to_owned(),
+                "Could not find `conn-browser-panel`. Build it with `cargo build -p conn-browser-panel` or set `CONN_DECLARATIVE_BROWSER_BIN`.".to_owned(),
             );
             return;
         };

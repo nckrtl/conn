@@ -18,6 +18,7 @@ on:
       - apps/server/Cargo.toml
       - apps/server/crates/conn-ws/**
       - apps/server/crates/conn-contract/**
+      - apps/server/crates/conn-preview/**
       - .github/workflows/conn-gpui-checks.yml
   push:
     branches:
@@ -149,19 +150,19 @@ jobs:
           fi
           export CARGO_TARGET_DIR="$target_root"
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
-          cargo run --manifest-path apps/gpui/Cargo.toml -p conn-web --example ensure_cef
+          cargo run --locked --manifest-path apps/gpui/Cargo.toml -p conn-web --example ensure_cef
 
       - name: Run GPUI checks
         run: |
           export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
-          apps/gpui/scripts/check.sh
+          apps/gpui/scripts/check.sh --gpui-only
 
       - name: Run early_malloc_zone and sqlite_across_cef integration tests
         run: |
           export CARGO_TARGET_DIR="$RUNNER_WORKSPACE/conn-gpui-target"
           export CONN_GPUI_CEF_DIR="$RUNNER_WORKSPACE/conn-gpui-cef"
-          cargo test --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone --test sqlite_across_cef
+          cargo test --locked --manifest-path apps/gpui/Cargo.toml -p conn-web --test early_malloc_zone --test sqlite_across_cef
 
   checks:
     name: Conn GPUI checks

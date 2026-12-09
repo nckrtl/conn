@@ -2,6 +2,8 @@
 //! `ApiResponseView.tsx`): build a request, send it natively (`conn_api_client`),
 //! read the response. Requests persist per project, as Conn's `t3code:api-requests:v1`.
 
+#![forbid(unsafe_code)]
+
 use conn_ui::a11y::ConnA11yExt as _;
 #[cfg(feature = "panel-laravel-toolbar")]
 use std::cell::{Cell, RefCell};

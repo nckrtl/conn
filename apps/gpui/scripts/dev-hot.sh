@@ -99,7 +99,7 @@ SIGN_IDENTITY="$(pick_signing_identity)"
 # Build every prerequisite before the live bundle is relinked or touched, so a failed build
 # leaves the installed app and its link as they were.
 # Keep the out-of-process declarative browser panel binary current alongside conn-app.
-(cd "$ROOT/../.." && cargo build -p conn-browser-panel-spike)
+(cd "$ROOT/../.." && cargo build -p conn-browser-panel)
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   # Bundled web panels build once per run with bundle-app.sh's routine; the codesign wrapper
   # publishes them into each rebuilt bundle before signing, without running Bun.

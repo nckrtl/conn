@@ -4,6 +4,8 @@
 //!
 //! Hover opens a panel, click pins it, and a pinned panel stays until it is clicked again.
 
+#![forbid(unsafe_code)]
+
 mod orbit;
 mod panels;
 mod parts;

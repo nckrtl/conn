@@ -52,7 +52,7 @@ target="${CARGO_TARGET_DIR:-$PWD/target}"
 [[ "$target" == /* ]] || target="$PWD/$target"
 case " $* " in
   *" -p conn-app "*) package=conn-app; outs=(conn-app) ;;
-  *" -p conn-browser-panel-spike -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
+  *" -p conn-browser-panel -p conn-database "*) package=helpers; outs=(conn-browser-panel conn-database-helper) ;;
   *) exit 2 ;;
 esac
 [[ "${STUB_CARGO_FAIL:-}" != "$package" ]] || exit 101
@@ -168,7 +168,7 @@ else
   [[ -z "$(leftovers "$repo/out")" ]] || fail "install: staging folder left behind"
   # The scratch tree is no git checkout, so there is no commit to pass to the build.
   want="$repo/apps/gpui|unset|unset|build --profile dev-daily -p conn-app
-$repo|unset|unset|build --profile dev-daily -p conn-browser-panel-spike -p conn-database --bin conn-browser-panel --bin conn-database-helper"
+$repo|unset|unset|build --profile dev-daily -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper"
   [[ "$(cat "$repo/cargo.log")" == "$want" ]] || fail "install: unexpected cargo calls: $(cat "$repo/cargo.log")"
 
   # A second install replaces the bundle whole: nothing of the old one stays.

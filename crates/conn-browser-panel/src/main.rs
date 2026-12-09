@@ -6,7 +6,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    match conn_browser_panel_spike::run_stdio(stdin.lock(), stdout.lock()) {
+    match conn_browser_panel::run_stdio(stdin.lock(), stdout.lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = io::Write::write_fmt(

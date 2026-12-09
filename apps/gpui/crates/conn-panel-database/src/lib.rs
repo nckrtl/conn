@@ -2,6 +2,8 @@
 //! database from `.env` and saved manual connections, their tables, a table's columns, and
 //! read-only SQL executed natively via [`conn_database::DatabaseRunner`].
 
+#![forbid(unsafe_code)]
+
 mod empty;
 mod form;
 mod pending;

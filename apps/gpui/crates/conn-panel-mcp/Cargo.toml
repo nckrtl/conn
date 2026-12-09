@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 conn-contract.workspace = true
-conn-image-cache = { path = "../../../../crates/conn-image-cache" }
+conn-image-cache.workspace = true
 conn-mcp-client.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }
 conn-ui.workspace = true

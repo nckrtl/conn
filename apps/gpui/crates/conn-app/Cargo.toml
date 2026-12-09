@@ -13,8 +13,8 @@ name = "conn-app"
 path = "src/main.rs"
 
 [dependencies]
-conn-cache = { path = "../../../../crates/conn-cache" }
-conn-image-cache = { path = "../../../../crates/conn-image-cache" }
+conn-cache.workspace = true
+conn-image-cache.workspace = true
 conn-api-client = { workspace = true, optional = true }
 conn-client.workspace = true
 conn-database = { workspace = true, optional = true }

@@ -3,6 +3,8 @@
 //! `conn_mcp_client::McpSessions`, browse and call tools, read resources/templates,
 //! get prompts, inspect JSON-RPC traffic, and edit per-project saved servers.
 
+#![forbid(unsafe_code)]
+
 mod catalog;
 mod helpers;
 mod log;

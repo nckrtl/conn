@@ -19,7 +19,7 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-conn-cache = { path = "../conn-cache" }
+conn-cache.workspace = true
 serde.workspace = true
 conn-client.workspace = true
 conn-contract.workspace = true

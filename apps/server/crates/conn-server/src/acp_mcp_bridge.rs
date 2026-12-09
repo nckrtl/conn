@@ -2,8 +2,10 @@
 //! tools, relaying each JSON-RPC line to this server's `/mcp` over HTTP, as the T3 server's
 //! `runAcpMcpStdioBridge` (`apps/server/src/mcp/AcpMcpStdioBridge.ts`) does.
 //!
-//! - The endpoint and the `Authorization` value come from `T3_ACP_MCP_ENDPOINT` and
-//!   `T3_ACP_MCP_AUTHORIZATION`; the credential is never on the command line.
+//! - The endpoint comes from `T3_ACP_MCP_ENDPOINT`. The `Authorization` value comes from
+//!   `CONN_ACP_MCP_AUTHORIZATION`, else `T3_ACP_MCP_AUTHORIZATION`; the credential is never on
+//!   the command line. Conn's name wins because the agent's process sets it for its own thread,
+//!   while an MCP entry that agy persisted for another thread can still carry T3's name.
 //! - Lines are relayed verbatim. `initialize` and `notifications/initialized` go in order;
 //!   other messages wait for a handshake in flight, then run side by side.
 //! - Each reply body (JSON, or the `data:` lines of an SSE body) is written to stdout as it
@@ -358,13 +360,26 @@ pub async fn run(endpoint: &str, authorization: String) -> Result<(), String> {
     Ok(())
 }
 
-/// The `acp-mcp-bridge` command: T3's environment variables, then [`run`] on one thread.
+/// The bridge's `Authorization` value: Conn's variable (the owning agent process's thread),
+/// else T3's (which a persisted entry of another thread can carry). Empty counts as unset.
+fn authorization(conn: Option<String>, t3: Option<String>) -> Option<String> {
+    conn.filter(|v| !v.is_empty())
+        .or_else(|| t3.filter(|v| !v.is_empty()))
+}
+
+/// The `acp-mcp-bridge` command: the environment variables, then [`run`] on one thread.
 pub fn main() -> i32 {
+    let var = |name: &str| std::env::var_os(name).and_then(|v| v.into_string().ok());
     let (Some(endpoint), Some(authorization)) = (
-        std::env::var_os("T3_ACP_MCP_ENDPOINT").and_then(|v| v.into_string().ok()),
-        std::env::var_os("T3_ACP_MCP_AUTHORIZATION").and_then(|v| v.into_string().ok()),
+        var("T3_ACP_MCP_ENDPOINT"),
+        authorization(
+            var("CONN_ACP_MCP_AUTHORIZATION"),
+            var("T3_ACP_MCP_AUTHORIZATION"),
+        ),
     ) else {
-        eprintln!("acp-mcp-bridge requires T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.");
+        eprintln!(
+            "acp-mcp-bridge requires T3_ACP_MCP_ENDPOINT and CONN_ACP_MCP_AUTHORIZATION or T3_ACP_MCP_AUTHORIZATION."
+        );
         return 2;
     };
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -389,6 +404,21 @@ pub fn main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_conns_credential_over_t3s() {
+        let some = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            authorization(some("Bearer own"), some("Bearer foreign")),
+            some("Bearer own")
+        );
+        assert_eq!(authorization(None, some("Bearer t3")), some("Bearer t3"));
+        assert_eq!(
+            authorization(some(""), some("Bearer t3")),
+            some("Bearer t3")
+        );
+        assert_eq!(authorization(None, None), None);
+    }
 
     #[test]
     fn reads_the_endpoint_and_chunked_bodies() {

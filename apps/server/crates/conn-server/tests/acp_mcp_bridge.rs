@@ -81,7 +81,10 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
             "T3_ACP_MCP_ENDPOINT",
             format!("http://127.0.0.1:{port}/mcp"),
         )
-        .env("T3_ACP_MCP_AUTHORIZATION", "Bearer secret")
+        // A persisted entry of another thread can still carry T3's name; the owning
+        // process's own credential wins.
+        .env("T3_ACP_MCP_AUTHORIZATION", "Bearer foreign")
+        .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -165,6 +168,7 @@ fn relays_lines_with_t3s_headers_and_stays_small() {
             .to_ascii_lowercase()
             .contains("authorization: bearer secret")
     );
+    assert!(seen.iter().all(|r| !r.contains("foreign")));
     assert!(!seen[0].contains("mcp-session-id"));
     // After the handshake: the session id and the negotiated protocol version.
     assert!(seen[2].contains("mcp-session-id: s-1"));

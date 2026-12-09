@@ -65,9 +65,19 @@ write is built from `ordered::J`, which keeps T3's key order.
   agent offers HTTP and the flavor sets `mcpOverHttp` (T3: Grok, Kiro and fx no;
   Antigravity yes; the registry only for Copilot). `conn-server acp-mcp-bridge` relays the
   agent's stdio MCP to `/mcp` as T3's `AcpMcpStdioBridge` does (`crates/conn-server/src/
-  acp_mcp_bridge.rs`). **One accepted difference:** `command` is this server's executable,
-  not T3's Node binary and script (`selfInvocationArgs`); the stub conformance normalizes
-  it. `ELECTRON_RUN_AS_NODE=1` is kept: T3 sets it so an Electron executable runs as Node,
+  acp_mcp_bridge.rs`). **Deliberate divergence for Antigravity:** Conn sends agy the stdio
+  bridge on every version, without `T3_ACP_MCP_AUTHORIZATION` in the entry (`env` is only
+  `ELECTRON_RUN_AS_NODE` and `T3_ACP_MCP_ENDPOINT`), and never the HTTP entry with its
+  bearer header. agy 1.5.25 persists each conversation's MCP entries, `env` included, and
+  on boot resumes other threads' unfinished conversations in the same process; MCP servers
+  are keyed by name process-wide, so another thread's persisted `conn` entry could win and
+  its bearer would act for the wrong thread (pingdotgg/t3code#43012). Instead the agent's
+  process environment carries the thread's bearer as `CONN_ACP_MCP_AUTHORIZATION` (beside
+  T3's `T3_ACP_MCP_AUTHORIZATION`, which `acp-mcp-call` reads), the bridge inherits it, and
+  the bridge prefers it over `T3_ACP_MCP_AUTHORIZATION`, which entries persisted before
+  this change still carry. Grok keeps T3's list. **One more accepted difference:**
+  `command` is this server's executable, not T3's Node binary and script
+  (`selfInvocationArgs`); the stub conformance normalizes it. `ELECTRON_RUN_AS_NODE=1` is kept: T3 sets it so an Electron executable runs as Node,
   our binary ignores it, and the agent sees T3's list. T3's `acp` entry (MCP over ACP) is not
   built; no built flavor's agent offers `acp`. The bridge is one more process per agent
   session: 3.9 MiB resident, 2.0 MiB physical footprint while idle (release, macOS arm64).

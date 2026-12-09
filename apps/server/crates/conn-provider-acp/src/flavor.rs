@@ -133,6 +133,11 @@ pub struct Flavor {
     /// it is the stdio bridge. In T3: Grok, Kiro and fx no; Antigravity yes; the registry
     /// only for Copilot.
     pub(crate) mcp_over_http: bool,
+    /// Conn's own divergence from T3's `sessionMcpServers`: the stdio bridge entry carries no
+    /// bearer, and the bridge reads `CONN_ACP_MCP_AUTHORIZATION` from the agent's process
+    /// environment instead. For an agent that persists entry `env` and resumes other threads'
+    /// conversations in one process (agy 1.5.25), so a foreign entry can win the `conn` name.
+    pub(crate) mcp_credential_from_process_env: bool,
     /// `supportsImagePrompts`: image blocks go even when `promptCapabilities.image` is
     /// false (Grok accepts them).
     pub(crate) supports_image_prompts: bool,
@@ -423,6 +428,7 @@ pub static GROK: Flavor = Flavor {
     background: Some(GROK_BACKGROUND),
     tool_outlives_prompt: None,
     mcp_over_http: false,
+    mcp_credential_from_process_env: false,
     supports_image_prompts: true,
     rpc_failure: |_| None,
     stdout_signal: None,

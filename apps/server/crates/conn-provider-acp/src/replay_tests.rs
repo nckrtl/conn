@@ -1445,8 +1445,9 @@ async fn antigravity_resume_of_an_unknown_session_fails_as_a_recoverable_resume(
 }
 
 /// agy 1.5.26 loads client MCP servers lazily unless `session/new` names them in
-/// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there, and its
-/// HTTP entry goes to the agent.
+/// `_meta.antigravity.eagerMcpServers`: the session names Conn's server there. Its entry is
+/// the stdio bridge without a bearer even though agy offers HTTP (Conn's divergence from T3:
+/// agy resumes other threads' conversations, and their persisted `conn` entries, in-process).
 #[tokio::test]
 async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
     let mut fixture = antigravity_turn_with_thinking_level();
@@ -1478,10 +1479,15 @@ async fn antigravity_1_5_26_session_loads_the_conn_mcp_server_eagerly() {
         json!(["conn"])
     );
     assert_eq!(
-        params["mcpServers"],
-        json!([{"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
-            "headers": [{"name": "Authorization", "value": "Bearer t"}]}])
+        params["mcpServers"][0]["env"],
+        json!([
+            {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
+            {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
+        ])
     );
+    assert_eq!(params["mcpServers"][0]["args"], json!(["acp-mcp-bridge"]));
+    assert!(params["mcpServers"][0].get("type").is_none());
+    assert!(!params.to_string().contains("Bearer"), "{params}");
 }
 
 #[tokio::test]

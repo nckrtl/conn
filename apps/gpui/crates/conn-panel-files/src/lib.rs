@@ -9,13 +9,10 @@ mod definition;
 pub mod editor_settings;
 mod file_kind;
 pub mod file_path;
-#[cfg(feature = "zed-files")]
 mod navigation;
 mod navigator;
 mod tree;
 mod view_prefs;
-#[cfg(feature = "zed-files")]
-pub mod zed_preview;
 
 use conn_ui::a11y::ConnA11yExt as _;
 use std::fmt;
@@ -232,15 +229,9 @@ pub struct FilesPanel {
     copied: bool,
     _copied_reset: Option<Task<()>>,
     editor: Option<Entity<EditorState>>,
-    #[cfg(feature = "zed-files")]
-    zed: Option<Entity<zed_editor::Editor>>,
-    #[cfg(feature = "zed-files")]
     definition_press: Option<Point<Pixels>>,
-    #[cfg(feature = "zed-files")]
     definition_lookup: Option<navigation::Lookup>,
-    #[cfg(feature = "zed-files")]
     php_preparation: Option<Task<()>>,
-    #[cfg(feature = "zed-files")]
     definition_file: Option<conn_contract::ProjectReadFileResult>,
     editor_subscription: Option<Subscription>,
     highlight: Option<gpui_kit::component::input::RangeDecorationCollection>,
@@ -328,15 +319,9 @@ impl FilesPanel {
             copied: false,
             _copied_reset: None,
             editor: None,
-            #[cfg(feature = "zed-files")]
-            zed: None,
-            #[cfg(feature = "zed-files")]
             definition_press: None,
-            #[cfg(feature = "zed-files")]
             definition_lookup: None,
-            #[cfg(feature = "zed-files")]
             php_preparation: None,
-            #[cfg(feature = "zed-files")]
             definition_file: None,
             highlight: None,
             editor_subscription: None,
@@ -498,14 +483,10 @@ impl FilesPanel {
         self.recent_text.clear();
         self.pending_path = None;
         self.editor = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.zed = None;
-            self.definition_file = None;
-            self.php_preparation = None;
-            self.definition_lookup = None;
-            self.definition_press = None;
-        }
+        self.definition_file = None;
+        self.php_preparation = None;
+        self.definition_lookup = None;
+        self.definition_press = None;
         self.editor_subscription = None;
         self.highlight = None;
         self.reveal = None;
@@ -515,11 +496,8 @@ impl FilesPanel {
 
     pub fn cancel_reveal(&mut self) {
         self.reveal = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-            self.definition_file = None;
-        }
+        self.definition_lookup = None;
+        self.definition_file = None;
     }
 
     /// Sets how Markdown previews are drawn.
@@ -792,10 +770,7 @@ impl FilesPanel {
     /// Draws the Files tree.
     pub fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
         self.showing_preview = false;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-        }
+        self.definition_lookup = None;
         cx.notify();
     }
 
@@ -886,59 +861,22 @@ impl FilesPanel {
             .editor
             .as_ref()
             .is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window));
-        #[cfg(feature = "zed-files")]
-        let (ready, focused) = self.zed.as_ref().map_or((ready, focused), |e| {
-            (true, e.read(cx).focus_handle(cx).is_focused(window))
-        });
-        let state = serde_json::json!({"path":path,"ready":ready,"focused":focused,"selected":self.selected_source(cx),"thread":self.thread,"pendingPath":self.pending_path,"previewPath":self.preview.path()});
-        #[cfg(feature = "zed-files")]
-        let state = {
-            let mut state = state;
-            state["hoverReady"] = self
-                .definition_lookup
-                .as_ref()
-                .is_some_and(navigation::Lookup::has_target)
-                .into();
-            state
-        };
-        state
+        let hover_ready = self
+            .definition_lookup
+            .as_ref()
+            .is_some_and(navigation::Lookup::has_target);
+        serde_json::json!({"path":path,"ready":ready,"focused":focused,"selected":self.selected_source(cx),"thread":self.thread,"pendingPath":self.pending_path,"previewPath":self.preview.path(),"hoverReady":hover_ready})
     }
     fn has_selection(&self, cx: &App) -> bool {
-        #[cfg(feature = "zed-files")]
-        if let Some(editor) = &self.zed {
-            let editor = editor.read(cx);
-            let selection = editor.selections.newest_anchor();
-            return selection.start != selection.end
-                && !crate::zed_preview::selection(editor, cx).is_empty();
-        }
         self.editor
             .as_ref()
             .is_some_and(|editor| !editor.read(cx).selected_range().is_empty())
     }
 
     pub fn selected_source(&self, cx: &App) -> Option<SourceSelection> {
-        let PreviewState::Loaded {
-            path,
-            #[cfg(feature = "zed-files")]
-            raw_contents,
-            ..
-        } = &self.preview
-        else {
+        let PreviewState::Loaded { path, .. } = &self.preview else {
             return None;
         };
-        #[cfg(feature = "zed-files")]
-        if let Some(zed) = &self.zed {
-            let range = crate::zed_preview::selection(zed.read(cx), cx);
-            if range.is_empty() {
-                return None;
-            }
-            let raw_contents = zed_text::LineEnding::normalize_cow(raw_contents.as_str().into());
-            return Some(SourceSelection {
-                path: path.clone(),
-                lines: SourceLines::from_selection(&raw_contents, range.clone())?,
-                text: raw_contents.get(range)?.into(),
-            });
-        }
         let editor = self.editor.as_ref()?.read(cx);
         let range = editor.selected_range();
         if range.is_empty() {
@@ -1016,12 +954,8 @@ impl FilesPanel {
         if !unchanged {
             self.editor = None;
             self.editor_subscription = None;
-            #[cfg(feature = "zed-files")]
-            {
-                self.zed = None;
-                self.definition_lookup = None;
-                self.definition_press = None;
-            }
+            self.definition_lookup = None;
+            self.definition_press = None;
             if let Some(highlight) = self.highlight.take() {
                 highlight.dispose(cx);
             }
@@ -1055,11 +989,8 @@ impl FilesPanel {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
         self.pending_path = None;
-        #[cfg(feature = "zed-files")]
-        {
-            self.definition_lookup = None;
-            self.definition_press = None;
-        }
+        self.definition_lookup = None;
+        self.definition_press = None;
         self.reveal = None;
         self.range_error = None;
         // A file outside the workspace (a link to `/abs/file` or `~/file`) has no row in the
@@ -1087,9 +1018,7 @@ impl FilesPanel {
             );
             return;
         };
-        #[cfg(feature = "zed-files")]
         if self.php_preparation.is_none()
-            && crate::zed_preview::enabled()
             && path.ends_with(".php")
             && !path.ends_with(".blade.php")
             && let Some(thread) = self.thread.clone()
@@ -1110,7 +1039,6 @@ impl FilesPanel {
             self.present(PreviewState::Document { path }, cx);
             return;
         }
-        #[cfg(feature = "zed-files")]
         if let Some(file) = self.definition_file.take()
             && file.relative_path == path
         {
@@ -1869,10 +1797,6 @@ impl FilesPanel {
         if let Some(editor) = &self.editor {
             editor.update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
         }
-        #[cfg(feature = "zed-files")]
-        if let Some(editor) = &self.zed {
-            editor.update(cx, |e, cx| crate::zed_preview::set_wrap(e, wrap, cx));
-        }
         cx.notify();
     }
 
@@ -1954,57 +1878,7 @@ impl FilesPanel {
                 let family = crate::editor_settings::family(cx);
                 let font_id = cx.text_system().resolve_font(&gpui_kit::font(family.clone()));
                 let size = px(prefs.font_size);
-                #[cfg(feature = "zed-files")]
-                if crate::zed_preview::enabled() && path.ends_with(".php") && !*truncated {
-                    let editor = self.zed.get_or_insert_with(|| {
-                        let editor = crate::zed_preview::open(raw_contents, self.prefs.word_wrap, window, cx);
-                        self.editor_subscription = Some(cx.subscribe(
-                            &editor,
-                            |_, _, event: &zed_editor::EditorEvent, cx| {
-                                if matches!(event, zed_editor::EditorEvent::SelectionsChanged { .. }) {
-                                    cx.notify();
-                                }
-                            },
-                        ));
-                        editor
-                    });
-                    if self.pending_path.is_none() && let Some(reveal) = self.reveal.take() {
-                        let result = editor.update(cx, |editor, cx| {
-                            crate::zed_preview::reveal(
-                                editor, raw_contents, reveal.lines, reveal.excerpt.as_deref(), cx,
-                            )
-                        });
-                        let _ = reveal.done.send(result);
-                    }
-                    let body = body.when_some(self.range_error.as_ref(), |body, error| body.child(muted_message(error, muted)));
-                    let gutter_pad = cx.text_system().ch_width(font_id, size).unwrap_or_default();
-                    return body.w_auto()
-                        .py(px(FILE_TEXT_INSET_PX))
-                        .ml(px(FILE_TEXT_INSET_PX) - gutter_pad)
-                        .child(editor.clone())
-                        .on_mouse_move(cx.listener(|panel, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                            if event.pressed_button.is_none() && (event.modifiers == gpui_kit::Modifiers::command() || event.modifiers == gpui_kit::Modifiers::default()) {
-                                panel.zed_definition_at(event.position, false, window, cx);
-                            } else {
-                                panel.cancel_hover();
-                            }
-                        }))
-                        .on_mouse_exit(cx.listener(|panel, _, _, _| panel.cancel_hover()))
-                        .capture_any_mouse_down(cx.listener(|panel, event: &MouseDownEvent, _, _| {
-                            panel.definition_press = (event.button == MouseButton::Left
-                                && event.modifiers == gpui_kit::Modifiers::command()
-                                && event.click_count == 1).then_some(event.position);
-                        }))
-                        .capture_any_mouse_up(cx.listener(|panel, event: &gpui_kit::MouseUpEvent, window, cx| {
-                            if let Some(start) = panel.definition_press.take()
-                                && event.button == MouseButton::Left
-                                && event.modifiers == gpui_kit::Modifiers::command()
-                                && (event.position - start).magnitude() <= 4.0
-                            {
-                                panel.zed_definition_at(event.position, true, window, cx);
-                            }
-                        }));
-                }
+                let is_php_navigable = path.ends_with(".php") && !*truncated;
                 let editor = self.editor.get_or_insert_with(|| {
                     let language = (raw_contents.len() <= 512 * 1024)
                         .then(|| std::path::Path::new(path).extension()?.to_str())
@@ -2017,8 +1891,7 @@ impl FilesPanel {
                             .default_value(raw_contents.clone())
                             .soft_wrap(self.prefs.word_wrap)
                             .line_number(true);
-                        if path.ends_with(".php")
-                            && !*truncated
+                        if is_php_navigable
                             && let (Some(conn), Some(thread)) = (&self.connection, &self.thread)
                         {
                             definition::configure(
@@ -2089,7 +1962,7 @@ impl FilesPanel {
                 let digits = editor.read(cx).text().lines_len().max(1).ilog10() + 1;
                 let space = cx.text_system().advance(font_id, size, ' ').map(|s| s.width).unwrap_or_default();
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
-                body.w_auto().ml(px(FILE_TEXT_INSET_PX) - gutter_pad).child(
+                let body = body.w_auto().ml(px(FILE_TEXT_INSET_PX) - gutter_pad).child(
                     Editor::new(editor)
                         .font_family(family)
                         .text_size(px(prefs.font_size))
@@ -2098,7 +1971,40 @@ impl FilesPanel {
                         .bordered(false)
                         .readonly(true)
                         .size_full(),
-                )
+                );
+                if is_php_navigable {
+                    body.on_mouse_move(cx.listener(|panel, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                        if event.pressed_button.is_none()
+                            && (event.modifiers == gpui_kit::Modifiers::command()
+                                || event.modifiers == gpui_kit::Modifiers::default())
+                        {
+                            panel.php_definition_at(event.position, false, window, cx);
+                        } else {
+                            panel.cancel_hover();
+                        }
+                    }))
+                    .on_mouse_exit(cx.listener(|panel, _, _, _| panel.cancel_hover()))
+                    .capture_any_mouse_down(cx.listener(|panel, event: &MouseDownEvent, _, cx| {
+                        let is_cmd_click = event.button == MouseButton::Left
+                            && event.modifiers == gpui_kit::Modifiers::command()
+                            && event.click_count == 1;
+                        panel.definition_press = is_cmd_click.then_some(event.position);
+                        if is_cmd_click {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_any_mouse_up(cx.listener(|panel, event: &gpui_kit::MouseUpEvent, window, cx| {
+                        if let Some(start) = panel.definition_press.take()
+                            && event.button == MouseButton::Left
+                            && event.modifiers == gpui_kit::Modifiers::command()
+                            && (event.position - start).magnitude() <= 4.0
+                        {
+                            panel.php_definition_at(event.position, true, window, cx);
+                        }
+                    }))
+                } else {
+                    body
+                }
             }
         }
     }
@@ -2787,16 +2693,11 @@ mod tests {
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt as _;
 
-    #[cfg(feature = "zed-files")]
     #[gpui_kit::test]
-    fn php_preview_opens_in_zed_and_reveals_the_requested_line(cx: &mut TestAppContext) {
-        if !crate::zed_preview::enabled() {
-            return;
-        }
+    fn php_preview_opens_in_editor_and_reveals_the_requested_line(cx: &mut TestAppContext) {
         let (done, mut reply) = tokio::sync::oneshot::channel();
         let (window, files) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::zed_preview::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
             gpui_kit::open_window(Default::default(), cx, |window, cx| {
                 cx.new(|cx| {
@@ -2822,7 +2723,8 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(files.read(cx).zed.is_some());
+            assert!(files.read(cx).editor.is_some());
+            window.render_frame(cx);
             assert!(reply.try_recv().unwrap().is_ok());
             assert!(files.read(cx).selected_source(cx).is_none());
         })

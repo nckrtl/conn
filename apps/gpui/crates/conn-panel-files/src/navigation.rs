@@ -5,6 +5,7 @@ use conn_contract::{
     rpc::projects::read_file,
     source::{DefinitionQuery, DefinitionRequest, SourceLines, SourceLocation},
 };
+use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::{Context, EntityInputHandler as _, Pixels, Point, Task, Window};
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,7 @@ impl FilesPanel {
         }
     }
 
-    pub fn zed_definition_at(
+    pub fn php_definition_at(
         &mut self,
         position: Point<Pixels>,
         click: bool,
@@ -45,7 +46,9 @@ impl FilesPanel {
     ) {
         let (
             PreviewState::Loaded {
-                path, raw_contents, ..
+                path,
+                raw_contents,
+                truncated,
             },
             Some(editor),
             Some(conn),
@@ -53,7 +56,7 @@ impl FilesPanel {
             Some(cwd),
         ) = (
             &self.preview,
-            &self.zed,
+            &self.editor,
             self.connection.clone(),
             self.thread.clone(),
             self.workspace_root.clone(),
@@ -61,24 +64,26 @@ impl FilesPanel {
         else {
             return;
         };
-        let point =
-            editor.update(cx, |editor, cx| {
-                let index = editor.character_index_for_point(position, window, cx)?;
-                let buffer = editor.buffer().read(cx).as_singleton()?;
-                let buffer = buffer.read(cx);
-                Some(buffer.offset_to_point_utf16(
-                    buffer.offset_utf16_to_offset(zed_text::OffsetUtf16(index)),
-                ))
-            });
-        let Some((point, line)) =
-            point.and_then(|p| Some((p, raw_contents.lines().nth(p.row as usize)?)))
+        if *truncated || !path.ends_with(".php") {
+            return;
+        }
+        let point = editor.update(cx, |editor, cx| {
+            let index = editor.character_index_for_point(position, window, cx)?;
+            let text = editor.text();
+            let offset = text.offset_utf16_to_offset(index);
+            let point = text.offset_to_point(offset);
+            let column = text.slice_line(point.row).byte_to_utf16_idx(point.column);
+            Some((u32::try_from(point.row).ok()?, u32::try_from(column).ok()?))
+        });
+        let Some(((row, utf16_col), line)) = point
+            .and_then(|(row, col)| Some(((row, col), raw_contents.lines().nth(row as usize)?)))
         else {
             self.cancel_hover();
             return;
         };
-        let column = match symbol_start(line, point.column) {
+        let column = match symbol_start(line, utf16_col) {
             Some(start) => start,
-            None if click => point.column,
+            None if click => utf16_col,
             None => {
                 self.cancel_hover();
                 return;
@@ -89,7 +94,7 @@ impl FilesPanel {
             self.cancel_hover();
             return;
         }
-        let symbol = (point.row, column);
+        let symbol = (row, column);
         if click {
             cx.stop_propagation();
         }
@@ -122,7 +127,7 @@ impl FilesPanel {
             thread_id: thread.clone(),
             query: DefinitionQuery {
                 path: path.clone(),
-                line: point.row + 1,
+                line: row + 1,
                 column: column + 1,
                 expected_line: Some(line.to_owned()),
             },

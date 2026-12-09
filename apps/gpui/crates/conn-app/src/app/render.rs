@@ -692,7 +692,6 @@ impl Render for ConnApp {
         }
         self.sync_thread_menu_focus(window, cx);
         self.sync_undo_notice_focus(window, cx);
-        #[cfg(feature = "zed-files")]
         if self.layout.right_panel_open
             && self.layout.right_panel_tab == RightPanelTab::File
             && window.focused(cx).is_none()
@@ -753,7 +752,6 @@ impl Render for ConnApp {
             )
             .on_modifiers_changed(cx.listener(
                 |app, event: &gpui_kit::ModifiersChangedEvent, window, cx| {
-                    #[cfg(feature = "zed-files")]
                     app.right_panel.update(cx, |panel, cx| {
                         panel.file_modifiers_changed(event.modifiers, window, cx)
                     });

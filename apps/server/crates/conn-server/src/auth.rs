@@ -99,6 +99,9 @@ pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
+/// The label of the admin session `t3-orbit-register` issues for the Orbit Gateway.
+pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
+
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
 /// still gets a real `expiresAt`.
 pub const UNTIL_REVOKED: &str = "until-revoked";
@@ -1490,7 +1493,7 @@ impl AuthStore {
         Ok(state.session_by_id(session_id).is_some_and(|(_, s)| {
             s.expires_at_ms > now
                 && s.subject == SUBJECT_CLI_SESSION
-                && s.client.label.as_deref() == Some(crate::thread_push::REGISTRATION_LABEL)
+                && s.client.label.as_deref() == Some(ORBIT_GATEWAY_REGISTRATION_LABEL)
         }))
     }
 
@@ -3060,12 +3063,7 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 
 /// `bytes` random bytes as lowercase hex.
 pub fn random_hex(bytes: usize) -> String {
-    let mut out = Vec::with_capacity(bytes);
-    while out.len() < bytes {
-        out.extend_from_slice(&random_bytes::<32>());
-    }
-    out.truncate(bytes);
-    hex(&out)
+    conn_support::hex::random_hex(bytes)
 }
 
 /// A pairing code as `PairingGrantStore` makes them: rejection-sampled, no modulo bias.

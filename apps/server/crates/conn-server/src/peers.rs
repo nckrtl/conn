@@ -905,7 +905,7 @@ impl PeerLinks {
         let now = now_ms();
         let row = Row {
             environment_id: peer_id.clone(),
-            secret_name: format!("peer-link-{}", crate::auth::random_hex(16)),
+            secret_name: format!("peer-link-{}", conn_support::hex::random_hex(16)),
             label: peer_label,
             urls: origins,
             access: input.access.clone(),

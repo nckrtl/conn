@@ -438,7 +438,7 @@ async fn an_adopted_running_child_wakes_its_new_parent_after_a_restart() {
 /// child's later turns run as a main thread.
 #[tokio::test(flavor = "current_thread")]
 async fn adoption_downgrades_the_live_credential_and_promotion_restores_it_for_the_next_turn() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full("membership-credential", Some(host.clone()), fake, None);
@@ -510,7 +510,7 @@ async fn adoption_downgrades_the_live_credential_and_promotion_restores_it_for_t
 /// next turn opens a main thread's session.
 #[tokio::test(flavor = "current_thread")]
 async fn a_promoted_delegate_runs_its_next_turn_as_a_main_thread() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full("membership-promote-session", Some(host.clone()), fake, None);
@@ -989,7 +989,7 @@ async fn archived_and_provider_native_children_change_membership_and_keep_their_
 /// nothing: once the child was promoted since, its live credential keeps main-thread access.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replayed_adoption_after_a_promote_leaves_main_thread_access() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full(

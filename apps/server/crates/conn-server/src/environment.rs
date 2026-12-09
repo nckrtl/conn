@@ -32,6 +32,15 @@ use crate::{
 /// Codex provider sends the same value in `initialize`, as the T3 server does.
 pub const CONTRACT_SERVER_VERSION: &str = conn_contract::T3_SERVER_VERSION;
 
+/// `CONN_SERVER_INERT=1`: a rehearsal copy of a state folder. The server imports, recovers and
+/// answers as usual, but no agent can run: it has no providers, the scheduled-task timer is
+/// off, it has no peer links, refuses pull request actions, and neither follows tasks in
+/// linked environments nor sweeps pull request watches.
+/// Runs it imported or recovers fail on the copy instead of doing the original's work twice.
+pub fn inert() -> bool {
+    std::env::var_os("CONN_SERVER_INERT").is_some_and(|v| v == "1")
+}
+
 /// Orbit writes this root-owned file before an Instance's first boot, and rewrites it when it
 /// renames an Instance (`crate::reload` re-reads it).
 pub const ORBIT_INSTANCE_FILE: &str = "/etc/orbit/instance";
@@ -457,7 +466,8 @@ mod tests {
 
     #[test]
     fn keeps_the_typescript_servers_environment_id() {
-        let dir = std::env::temp_dir().join(format!("conn-env-{}", crate::auth::random_hex(6)));
+        let dir =
+            std::env::temp_dir().join(format!("conn-env-{}", conn_support::hex::random_hex(6)));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("environment-id"),

@@ -22,6 +22,12 @@ pub mod time;
 pub mod tls;
 pub mod url;
 
+/// Locks a std mutex. A poisoned lock means a thread panicked while it held the lock: a bug.
+/// With `panic = "abort"` a release build stops at the panic itself.
+pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().expect("mutex poisoned")
+}
+
 /// A random version 4 UUID from the OS random source, lowercase and hyphenated, as
 /// `crypto.randomUUID` makes them.
 ///

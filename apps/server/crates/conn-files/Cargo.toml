@@ -8,7 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-url = "2"
+url.workspace = true
 notify = "8.2"
 conn-support.workspace = true
 conn-contract.workspace = true
@@ -29,7 +29,7 @@ nucleo-matcher = "0.3"
 # Brace alternatives in name globs (`*.{ts,tsx}`); already in the tree through ignore.
 globset = "0.4"
 # Escapes a literal query; already in the tree through grep-regex.
-regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
+regex-syntax.workspace = true
 
 # Already in conn-server and grep-regex, with the same features: bounded HTML pattern scans.
 regex-automata.workspace = true

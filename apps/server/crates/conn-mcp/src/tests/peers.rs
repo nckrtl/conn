@@ -451,7 +451,7 @@ async fn a_peer_links_work_stays_within_its_link() {
 /// Use the credentials the engine actually handed each provider session on this server.
 #[tokio::test(flavor = "current_thread")]
 async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full(
@@ -571,7 +571,7 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn attach_subagent_on_target_restricts_the_live_token_and_future_runs() {
-    let host = Arc::new(super::shared_runtime::CredentialHost::default());
+    let host = Arc::new(super::CredentialHost::default());
     let fake = FakeProvider::new("claudeAgent");
     let servers = fake.mcp_servers.clone();
     let f = fixture_full("attach-live-token", Some(host.clone()), fake, None);

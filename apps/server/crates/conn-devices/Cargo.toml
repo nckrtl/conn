@@ -16,9 +16,9 @@ tokio = { workspace = true, features = ["process", "fs", "sync", "time", "rt", "
 sha2.workspace = true
 # The hub and agent-device daemon answer HTTP on loopback; already in the tree, same versions
 # and features as conn-server and conn-preview.
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-http-body-util = "0.1"
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
 # Signals a recorded hub or daemon pid; already in the tree with these features.
 rustix = { workspace = true, features = ["process"] }
 # Local interface addresses: an SSH host that is this machine is not listed twice (T3's

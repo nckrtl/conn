@@ -225,10 +225,10 @@ async fn scenario(root: &std::path::Path, run: &Run, model: &str, spec: &Value) 
         idle_timeout: None,
         mcp_instructions: Some(format!(
             "{}{}",
-            conn_mcp::AGENT_INSTRUCTIONS,
-            conn_mcp::CLAUDE_INSTRUCTIONS
+            conn_provider::AGENT_INSTRUCTIONS,
+            conn_provider::CLAUDE_INSTRUCTIONS
         )),
-        device_instructions: Some(conn_mcp::DEVICE_INSTRUCTIONS.to_owned()),
+        device_instructions: Some(conn_provider::DEVICE_INSTRUCTIONS.to_owned()),
         ..ClaudeConfig::default()
     };
     let config = base.with_instance(Some(&entry));

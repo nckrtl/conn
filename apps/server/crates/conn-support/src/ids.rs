@@ -28,6 +28,34 @@ pub fn join_id(prefix: &str, parts: &[&str]) -> String {
     out
 }
 
+/// Segment reserved for unclaimed attachment uploads (`pending-<uuid>`).
+pub const PENDING_SEGMENT: &str = "pending";
+const THREAD_SEGMENT_MAX_CHARS: usize = 80;
+
+/// Normalizes a thread id into a filesystem-safe attachment filename prefix (`[a-z0-9_-]`,
+/// bounded to 80 characters, avoiding the reserved [`PENDING_SEGMENT`]).
+pub fn thread_segment(thread_id: &str) -> Option<String> {
+    let mut segment = String::new();
+    for c in thread_id.trim().to_lowercase().chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && segment.ends_with('-')) {
+            segment.push(c);
+        }
+    }
+    let segment = segment.trim_matches(['-', '_']);
+    let segment: String = segment.chars().take(THREAD_SEGMENT_MAX_CHARS).collect();
+    let segment = segment.trim_end_matches(['-', '_']);
+    match segment {
+        "" => None,
+        PENDING_SEGMENT => Some("_pending".into()),
+        other => Some(other.to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,5 +70,24 @@ mod tests {
             "checkpoint-scope:thread:thread%3Aa%20b:name:root"
         );
         assert_eq!(encode_component("é~*"), "%C3%A9~*");
+    }
+
+    #[test]
+    fn thread_segments_sanitize_and_guard_pending() {
+        assert_eq!(
+            thread_segment("  Thread/One:A  ").as_deref(),
+            Some("thread-one-a"),
+            "lowercased and punctuation collapsed"
+        );
+        assert_eq!(
+            thread_segment("pending").as_deref(),
+            Some("_pending"),
+            "reserved pending segment is prefixed"
+        );
+        assert_eq!(
+            thread_segment("---___").as_deref(),
+            None,
+            "punctuation-only thread ids return None"
+        );
     }
 }

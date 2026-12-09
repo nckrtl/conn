@@ -239,8 +239,16 @@ pub async fn list_refs(input: VcsListRefsInput) -> VcsResult<VcsListRefsResult> 
         .map_or(DEFAULT_LIST_LIMIT, |l| l.clamp(1, 200) as usize);
     let page: Vec<VcsRef> = refs.into_iter().skip(cursor).take(limit).collect();
     let end = cursor + page.len();
-    let real_cwd = std::fs::canonicalize(&cwd).ok();
-    let real_root = std::fs::canonicalize(&root).ok();
+    let cwd_owned = cwd.to_path_buf();
+    let root_owned = root.clone();
+    let (real_cwd, real_root) = tokio::task::spawn_blocking(move || {
+        (
+            std::fs::canonicalize(&cwd_owned).ok(),
+            std::fs::canonicalize(&root_owned).ok(),
+        )
+    })
+    .await
+    .unwrap_or((None, None));
     Ok(VcsListRefsResult {
         is_at_repository_root: match (real_cwd, real_root) {
             (Some(c), Some(r)) => Some(c == r),

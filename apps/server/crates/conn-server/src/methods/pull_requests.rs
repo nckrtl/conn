@@ -669,7 +669,7 @@ impl Panel {
     ) -> Result<Value, Failure> {
         let action = text(input, "action");
         // A rehearsal copy (`CONN_SERVER_INERT`) never acts on a repository host.
-        if crate::serve::inert() {
+        if crate::environment::inert() {
             return Err(action_unavailable(input));
         }
         if action == "delete-branch"

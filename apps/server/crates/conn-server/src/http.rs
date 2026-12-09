@@ -387,7 +387,7 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn trace_id() -> String {
-    auth::random_hex(16)
+    conn_support::hex::random_hex(16)
 }
 
 pub(crate) fn auth_invalid(reason: &str) -> Response {

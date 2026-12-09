@@ -42,6 +42,19 @@ use serde::{Deserialize, Serialize};
 pub use set::ProviderSet;
 use tokio::sync::mpsc;
 
+/// What T3 appends to an agent's system prompt when it has the `conn` server
+/// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS`), hand-owned.
+pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
+
+/// What T3's Claude adapter appends after [`AGENT_INSTRUCTIONS`]: its own texts, in its order
+/// (`CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS + CLAUDE_SEND_TO_USER_INSTRUCTIONS` at the pin),
+/// without the device-tool text. Hand-owned.
+pub const CLAUDE_INSTRUCTIONS: &str = include_str!("claude-instructions.txt");
+
+/// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH`: Claude's device text, after
+/// [`CLAUDE_INSTRUCTIONS`] when the main session has the device tools.
+pub const DEVICE_INSTRUCTIONS: &str = include_str!("device-instructions.txt");
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Checks for undelivered delegated work when the native Stop hook evaluates the goal.
 pub type GoalStopCheck = std::sync::Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;

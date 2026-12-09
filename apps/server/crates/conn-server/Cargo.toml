@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 # Decodes compressed text generator answers (text_generation/drivers.rs).
 flate2.workspace = true
-conn-support.workspace = true
+conn-support = { workspace = true, features = ["tls"] }
 conn-preview.workspace = true
 conn-ws.workspace = true
 conn-contract.workspace = true
@@ -63,15 +63,15 @@ rustix = { workspace = true, features = ["process", "event", "fs", "net", "syste
 # Already in the tree through axum: the Stream trait an asset response body implements.
 futures-core = "0.3"
 # Parses the Orbit Instance URL the same way the TypeScript server does. Already in the graph.
-url = "2"
+url.workspace = true
 # HTTP and WebSocket clients for local servers, device hubs and managed access.
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-http-body-util = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { workspace = true, features = ["sink"] }
 # The main `/ws` socket with permessage-deflate (RFC 7692), which tungstenite lacks. No TLS
 # features; deflate through flate2's miniz_oxide, already in the tree.
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
@@ -87,6 +87,8 @@ conn-support = { workspace = true, features = ["test-util"] }
 conn-terminal = { workspace = true, features = ["test-util"] }
 # examples/replay_server.rs: the scripted provider instead of Claude.
 conn-engine = { workspace = true, features = ["fake-provider"] }
+# examples/t3_fixture_replay.rs: T3's recorded Grok fixtures on T3's own ACP replay agent.
+conn-provider-acp = { workspace = true, features = ["fixture-replay"] }
 # Paused clock: tests wait for "all tasks idle" instead of real time.
 tokio = { workspace = true, features = ["test-util"] }
 

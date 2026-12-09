@@ -301,18 +301,7 @@ impl std::fmt::Debug for McpServerEntry {
 pub const TOOL_TIMEOUT_SECS: u64 = 65 * 60;
 pub const SERVER_NAME: &str = "conn";
 
-/// What T3 appends to an agent's system prompt when it has the `conn` server
-/// (`T3_CODE_ORCHESTRATION_INSTRUCTIONS`), hand-owned.
-pub const AGENT_INSTRUCTIONS: &str = include_str!("instructions.txt");
-
-/// What T3's Claude adapter appends after [`AGENT_INSTRUCTIONS`]: its own texts, in its order
-/// (`CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS + CLAUDE_SEND_TO_USER_INSTRUCTIONS` at the pin),
-/// without the device-tool text. Hand-owned.
-pub const CLAUDE_INSTRUCTIONS: &str = include_str!("claude-instructions.txt");
-
-/// `T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH`: Claude's device text, after
-/// [`CLAUDE_INSTRUCTIONS`] when the main session has the device tools.
-pub const DEVICE_INSTRUCTIONS: &str = include_str!("device-instructions.txt");
+pub use conn_provider::{AGENT_INSTRUCTIONS, CLAUDE_INSTRUCTIONS, DEVICE_INSTRUCTIONS};
 
 /// One tool's advertised definition, as one JSON line whose keys keep the contract's order.
 /// The `t3 thread` CLI prints results in that order, as the T3 CLI does after decoding them.

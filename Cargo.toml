@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-rust-version = "1.95"
+rust-version = "1.99"
 
 [workspace.dependencies]
 conn-api-client = { path = "crates/conn-api-client" }
@@ -31,8 +31,6 @@ conn-theme = { path = "crates/conn-theme" }
 # The wire and contract crates, still in the conn-server workspace.
 conn-ws = { path = "apps/server/crates/conn-ws" }
 conn-contract = { path = "apps/server/crates/conn-contract" }
-# Typed Orbit Gateway operations generated from OpenAPI (nckrtl/conn#227); no crate uses it yet.
-conn-gateway-api = { path = "apps/server/crates/conn-gateway-api" }
 
 # Same pins as apps/gpui, so both builds resolve the same versions.
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }

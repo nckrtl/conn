@@ -279,8 +279,8 @@ pub fn no_link_local_client() -> &'static Client {
 pub fn client_with_certs_only(ca_pem: &[u8], timeout: Duration) -> Result<Client, String> {
     ensure_crypto_provider();
     // Validate eagerly with rustls so malformed or empty bundles fail at construction time
-    // with the exact same error text as `lab_tls`.
-    let _ = crate::managed::gateway::lab_tls(ca_pem)?;
+    // with the exact same error text as `client_config_from_pem`.
+    let _ = conn_support::tls::client_config_from_pem(ca_pem)?;
     let certs =
         reqwest::Certificate::from_pem_bundle(ca_pem).map_err(|e| format!("the CA file: {e}"))?;
     if certs.is_empty() {

@@ -238,7 +238,7 @@ async fn ticket(
         .min(now + Duration::from_millis(TICKET_TTL_MS));
     let expires_ms = conn_support::time::now_ms()
         + u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(0);
-    let ticket = format!("{TICKET_PREFIX}{}", crate::auth::random_hex(32));
+    let ticket = format!("{TICKET_PREFIX}{}", conn_support::hex::random_hex(32));
     let shared = &state.managed.shared;
     let Some(token) = bearer(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "managed_token_missing");

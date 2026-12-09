@@ -14,7 +14,7 @@ conn-support.workspace = true
 serde_json.workspace = true
 # The WHATWG URL parser, as `new URL` reads the URLs the host definitions take apart
 # (registry/mod.rs). conn-source-control's README, "Dependencies", has its measured cost.
-url = { version = "2.5", default-features = false, features = ["std"] }
+url.workspace = true
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
-//! The Laravel debug bar under the browser page (`apps/web/src/laravelToolbar/ui/ToolbarBar.tsx`):
-//! a bar of counters with eight flyout panels. The data logic lives in
-//! `conn_web_toolbar` (model, store, feed, layout); this module draws it.
+//! Framework-neutral web debug toolbar docked under browser pages and the API Client panel:
+//! a bar of counters with flyout inspection panels. The data logic lives in
+//! `conn_web_toolbar` (model, store, feed, layout); this crate renders the GPUI UI.
 //!
 //! Hover opens a panel, click pins it, and a pinned panel stays until it is clicked again.
 

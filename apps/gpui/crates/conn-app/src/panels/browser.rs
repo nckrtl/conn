@@ -96,6 +96,7 @@ enum OverlayBridgeMessage {
     Mode {
         active: bool,
     },
+    #[serde(rename = "laravelToolbar", alias = "webToolbar")]
     WebToolbar {
         kind: String,
         #[serde(default)]
@@ -103,6 +104,7 @@ enum OverlayBridgeMessage {
         #[serde(default)]
         url: String,
     },
+    #[serde(rename = "laravelToolbarDetails", alias = "webToolbarDetails")]
     WebToolbarDetails {
         id: String,
         #[serde(default)]
@@ -4403,5 +4405,46 @@ mod surface_tests {
             snapshot.bgra, bgra,
             "the capture is the drawn BGRA, byte for byte"
         );
+    }
+
+    #[test]
+    fn overlay_bridge_message_deserializes_legacy_and_web_toolbar_wire_tags() {
+        for tag in ["laravelToolbar", "webToolbar"] {
+            let raw = serde_json::json!({
+                "type": tag,
+                "kind": "page",
+                "data": { "requestId": "req-1" },
+                "url": "https://app.test/"
+            })
+            .to_string();
+            let parsed: OverlayBridgeMessage =
+                serde_json::from_str(&raw).expect("toolbar bridge message must deserialize");
+            match parsed {
+                OverlayBridgeMessage::WebToolbar { kind, data, url } => {
+                    assert_eq!(kind, "page");
+                    assert_eq!(data["requestId"], "req-1");
+                    assert_eq!(url, "https://app.test/");
+                }
+                _ => panic!("expected WebToolbar variant for tag {tag}"),
+            }
+        }
+
+        for tag in ["laravelToolbarDetails", "webToolbarDetails"] {
+            let raw = serde_json::json!({
+                "type": tag,
+                "id": "req-42",
+                "raw": { "queries": [] }
+            })
+            .to_string();
+            let parsed: OverlayBridgeMessage =
+                serde_json::from_str(&raw).expect("toolbar details message must deserialize");
+            match parsed {
+                OverlayBridgeMessage::WebToolbarDetails { id, raw } => {
+                    assert_eq!(id, "req-42");
+                    assert!(raw["queries"].is_array());
+                }
+                _ => panic!("expected WebToolbarDetails variant for tag {tag}"),
+            }
+        }
     }
 }

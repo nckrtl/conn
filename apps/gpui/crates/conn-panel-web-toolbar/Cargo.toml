@@ -10,10 +10,10 @@ rust-version.workspace = true
 [dependencies]
 conn-api-client.workspace = true
 conn-desktop.workspace = true
-conn-web-toolbar.workspace = true
 conn-theme.workspace = true
 conn-ui.workspace = true
 conn-web.workspace = true
+conn-web-toolbar.workspace = true
 gpui-kit.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn the_bundled_jetbrains_mono_has_a_100_to_800_weight_axis() {
         assert_eq!(
-            family_weights(conn_ui::theme::MONO_FONT),
+            family_weights(crate::fonts::MONO_FONT),
             FamilyWeights::Variable {
                 min: 100.0,
                 max: 800.0

@@ -1,6 +1,6 @@
 import mainSource from "./main.tsx?raw";
 import fixturesSource from "./fixtures.ts?raw";
-import logo from "../../../../../apps/gpui/crates/conn-app/assets/icons/brand/antigravity.png";
+import logo from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/antigravity.png";
 
 export interface FileLocation {
   path: string;

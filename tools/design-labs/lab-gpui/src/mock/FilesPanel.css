@@ -1,7 +1,7 @@
 /* Sizes and roles from GPUI `panels/files.rs`, `files/navigator.rs` and `chrome.rs`. */
 @font-face {
   font-family: "Conn Files Mono";
-  src: url("../../../../../apps/gpui/crates/conn-app/assets/fonts/jetbrains-mono/JetBrainsMono[wght].ttf")
+  src: url("../../../../../apps/gpui/crates/conn-assets/assets/fonts/jetbrains-mono/JetBrainsMono[wght].ttf")
     format("truetype");
   font-display: swap;
   font-weight: 100 800;

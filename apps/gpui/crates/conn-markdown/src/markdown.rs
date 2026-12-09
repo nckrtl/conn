@@ -235,6 +235,10 @@ impl fmt::Debug for MarkdownOptions<'_> {
             )
             .field("has_on_open_file", &self.on_open_file.is_some())
             .field("has_on_link_menu", &self.on_link_menu.is_some())
+            .field(
+                "has_is_previewable_link",
+                &self.is_previewable_link.is_some(),
+            )
             .field("has_on_link_hover", &self.on_link_hover.is_some())
             .field("selectable", &self.selection.is_some())
             .field(
@@ -1214,7 +1218,7 @@ fn render_code_block(
                 .when(!is_wrapped, |el| el.overflow_x_scroll().whitespace_nowrap())
                 .child(code_body),
         );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let code_surface = gpui_kit::TestSupportExt::test_support(code_surface);
     // Lab `.m-code`: the card's frame around a header and the code on its own darker surface.
     let frame = card_shell(card)
@@ -1235,7 +1239,7 @@ fn render_code_block(
         )
         .child(code_surface);
     // Tests measure the frame by its label.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let frame = gpui_kit::TestSupportExt::test_support(frame);
     frame.into_any_element()
 }

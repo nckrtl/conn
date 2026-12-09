@@ -16,12 +16,12 @@ struct JetBrainsMono;
 
 pub mod axes;
 
+/// Bundled monospace font family name (matches `conn_ui::theme::MONO_FONT`).
+pub const MONO_FONT: &str = "JetBrains Mono";
+
 /// The embedded faces of `family` (JetBrains Mono only), as font files.
 pub fn bundled_faces(family: &str) -> Vec<Cow<'static, [u8]>> {
-    if !family
-        .trim()
-        .eq_ignore_ascii_case(conn_ui::theme::MONO_FONT)
-    {
+    if !family.trim().eq_ignore_ascii_case(MONO_FONT) {
         return Vec::new();
     }
     JetBrainsMono::iter()
@@ -31,7 +31,7 @@ pub fn bundled_faces(family: &str) -> Vec<Cow<'static, [u8]>> {
 }
 
 /// Registers JetBrains Mono. Returns false when it could not (the app then shows fallback
-/// glyphs for [`conn_ui::theme::MONO_FONT`]).
+/// glyphs for [`MONO_FONT`]).
 pub fn register(cx: &mut App) -> bool {
     let fonts: Vec<Cow<'static, [u8]>> = JetBrainsMono::iter()
         .filter_map(|name| JetBrainsMono::get(&name))

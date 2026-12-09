@@ -124,7 +124,7 @@ impl Render for Probe {
 /// Renders the preview offscreen to PNG in Dark Ocean and Light. It opens no window on screen and
 /// takes no focus: GPUI's headless renderer draws into a texture.
 ///
-/// `CONN_MD_SHOTS_DIR=<dir> cargo test -p conn-app render_markdown_preview_screenshots -- --ignored`
+/// `CONN_MD_SHOTS_DIR=<dir> cargo test -p conn-markdown render_markdown_preview_screenshots -- --ignored`
 #[test]
 #[ignore = "writes PNGs; set CONN_MD_SHOTS_DIR"]
 fn render_markdown_preview_screenshots() {

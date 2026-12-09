@@ -67,7 +67,7 @@ The shared [shell token implementation](../../../crates/conn-theme/src/tokens.rs
 - **Fonts:** System/Inter sans everywhere except code & terminal output (JetBrains Mono / monospace). Versions, timestamps, and metadata stay sans with `tabular-nums`.
 - **Headings:** Normal sentence case, foreground color. **No uppercase section headers.**
 - **Icons:**
-  - **Everywhere (chrome, sidebar, headers, panels, settings, timeline, work log):** superheroicons 16/solid (`~/apps/superheroicons/consumers/conn/final/16/solid`). The library's `manifest.json` maps each Lucide name Conn used to its concept; `crates/conn-app/src/superhero.rs` applies it. This replaces the earlier Lucide (chrome) + Phosphor (timeline) split.
+  - **Everywhere (chrome, sidebar, headers, panels, settings, timeline, work log):** superheroicons 16/solid (`~/apps/superheroicons/consumers/conn/final/16/solid`). The library's `manifest.json` maps each Lucide name Conn used to its concept; `crates/conn-assets/src/superhero.rs` applies it. This replaces the earlier Lucide (chrome) + Phosphor (timeline) split.
 
 ---
 

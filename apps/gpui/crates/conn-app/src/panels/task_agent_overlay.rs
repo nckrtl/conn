@@ -1,7 +1,8 @@
-//! A task agent's conversation as a page of the Tasks panel: `Tasks / #id / agent` breadcrumbs,
-//! the task's title with the agent's role and model, and the agent's thread drawn read-only in
-//! a chat the shell feeds. The task's own agent thread never takes over the main chat or the
-//! sidebar.
+//! Native read-only task agent conversation overlay rendered inside [`super::RightPanel`] over
+//! the bundled `tasks-addon` web panel when the user clicks an agent row on a task detail page.
+//!
+//! Displays `Tasks / #id / agent` breadcrumbs, the task's title and agent role/model, and the
+//! remote agent's read-only [`crate::chat::ChatView`] without disturbing the main chat or sidebar.
 
 use std::rc::Rc;
 
@@ -10,7 +11,6 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, FontWeight, Window, div, px};
 
-use super::detail::AgentOpen;
 use crate::a11y::ConnA11yExt as _;
 use crate::chat::ChatView;
 use crate::panels::chrome::{UI_LINE_HEIGHT_PX, UI_TEXT_PX};
@@ -20,21 +20,37 @@ use crate::panels::header::superhero_icon;
 const PAD_X_PX: f32 = 18.0;
 const NAV_HEIGHT_PX: f32 = 49.0;
 
-/// Where the page's breadcrumbs lead.
-pub(super) struct AgentPageCallbacks {
-    /// `Tasks`: back to the board.
+/// Active read-only task-agent conversation shown in place of the `tasks-addon` CEF view.
+#[derive(Clone)]
+pub(super) struct TaskAgentOverlayState {
+    pub(super) task_id: Option<i64>,
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) chat: Option<Entity<ChatView>>,
+}
+
+impl std::fmt::Debug for TaskAgentOverlayState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskAgentOverlayState")
+            .field("task_id", &self.task_id)
+            .field("title", &self.title)
+            .field("has_chat", &self.chat.is_some())
+            .finish()
+    }
+}
+
+/// Where the overlay's breadcrumbs navigate.
+pub(super) struct TaskAgentOverlayCallbacks {
+    /// `Tasks`: close the overlay and return to the board.
     pub(super) on_board: Rc<dyn Fn(&mut Window, &mut App)>,
-    /// `#id`: back to the task, on its Agents tab.
+    /// `#id`: close the overlay and return to the task's detail view.
     pub(super) on_task: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-pub(super) fn render_agent_page(
+pub(super) fn render_task_agent_overlay(
     tokens: &Tokens,
-    task_id: i64,
-    task_title: Option<&str>,
-    agent: &AgentOpen,
-    chat: Option<Entity<ChatView>>,
-    callbacks: AgentPageCallbacks,
+    state: &TaskAgentOverlayState,
+    callbacks: TaskAgentOverlayCallbacks,
 ) -> AnyElement {
     let fg = to_hsla(tokens.foreground);
     let muted = to_hsla(tokens.muted_foreground);
@@ -43,7 +59,7 @@ pub(super) fn render_agent_page(
 
     let on_board = Rc::clone(&callbacks.on_board);
     let on_task = Rc::clone(&callbacks.on_task);
-    let nav = h_flex()
+    let mut nav = h_flex()
         .id("tasks-agent-nav")
         .a11y_group("panel.tasks.agent.breadcrumbs", "Agent breadcrumbs")
         .w_full()
@@ -77,37 +93,41 @@ pub(super) fn render_agent_page(
                 .on_click(move |_, window, cx| on_board(window, cx))
                 .child(superhero_icon("superhero/chevron-left.svg", 16.0, muted))
                 .child("Tasks"),
-        )
-        .child(div().text_color(muted.opacity(0.60)).child("/"))
-        .child(
-            div()
-                .id("tasks-agent-crumb-task")
-                .a11y_button(
-                    "panel.tasks.agent.crumb-task",
-                    task_title.unwrap_or("Task").to_owned(),
-                )
-                .flex_shrink_0()
-                .cursor_pointer()
-                .text_color(muted)
-                .hover(move |s| s.text_color(fg))
-                .on_click(move |_, window, cx| on_task(window, cx))
-                .child(format!("#{task_id}")),
-        )
+        );
+
+    if let Some(task_id) = state.task_id {
+        nav = nav
+            .child(div().text_color(muted.opacity(0.60)).child("/"))
+            .child(
+                div()
+                    .id("tasks-agent-crumb-task")
+                    .a11y_button("panel.tasks.agent.crumb-task", state.title.clone())
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_color(muted)
+                    .hover(move |s| s.text_color(fg))
+                    .on_click(move |_, window, cx| on_task(window, cx))
+                    .child(format!("#{task_id}")),
+            );
+    }
+
+    nav = nav
         .child(div().text_color(muted.opacity(0.60)).child("/"))
         .child(
             div()
                 .min_w_0()
                 .truncate()
                 .text_color(fg.opacity(0.85))
-                .child(agent.title.clone()),
+                .child(if state.detail.is_empty() {
+                    state.title.clone()
+                } else {
+                    state.detail.clone()
+                }),
         );
 
     let title_block = v_flex()
         .id("tasks-agent-title")
-        .a11y_group(
-            "panel.tasks.agent.title",
-            task_title.unwrap_or(agent.title.as_str()).to_owned(),
-        )
+        .a11y_group("panel.tasks.agent.title", state.title.clone())
         .w_full()
         .flex_shrink_0()
         .px(px(PAD_X_PX))
@@ -121,22 +141,20 @@ pub(super) fn render_agent_page(
                 .line_height(px(24.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
-                .child(task_title.unwrap_or(agent.title.as_str()).to_owned()),
+                .child(state.title.clone()),
         )
-        .child(
-            div()
-                .truncate()
-                .text_size(px(UI_TEXT_PX))
-                .line_height(px(UI_LINE_HEIGHT_PX))
-                .text_color(muted)
-                .child(if agent.detail.is_empty() {
-                    agent.title.clone()
-                } else {
-                    format!("{} · {}", agent.title, agent.detail)
-                }),
-        );
+        .when(!state.detail.is_empty(), |el| {
+            el.child(
+                div()
+                    .truncate()
+                    .text_size(px(UI_TEXT_PX))
+                    .line_height(px(UI_LINE_HEIGHT_PX))
+                    .text_color(muted)
+                    .child(state.detail.clone()),
+            )
+        });
 
-    let body = match chat {
+    let body = match state.chat.clone() {
         Some(chat) => div()
             .id("tasks-agent-conversation")
             .a11y_group("panel.tasks.agent.conversation", "Agent conversation")
@@ -159,7 +177,7 @@ pub(super) fn render_agent_page(
 
     v_flex()
         .id("tasks-agent-page")
-        .a11y_group("panel.tasks.agent", format!("Agent {}", agent.title))
+        .a11y_group("panel.tasks.agent", format!("Agent {}", state.title))
         .size_full()
         .min_h_0()
         .child(nav)

@@ -33,7 +33,6 @@ fn build_client() -> Result<OrbitTasksClient, String> {
 /// Shared Orbit Tasks client + NATS realtime follower managed at app lifetime.
 pub(crate) struct OrbitTasksRuntime {
     client: Option<OrbitTasksClient>,
-    unavailable_reason: Option<String>,
     follower: Option<TasksFollower>,
 }
 
@@ -50,18 +49,11 @@ impl OrbitTasksRuntime {
     /// Starts the shared Orbit Tasks client and background NATS follower on [`crate::live::RT`].
     #[must_use]
     pub(crate) fn start() -> Self {
-        let (client, unavailable_reason) = match build_client() {
-            Ok(client) => (Some(client), None),
-            Err(reason) => (None, Some(reason)),
-        };
+        let client = build_client().ok();
         let follower = client
             .as_ref()
             .map(|c| follow_orbit_tasks(crate::live::RT.handle(), c.clone()));
-        Self {
-            client,
-            unavailable_reason,
-            follower,
-        }
+        Self { client, follower }
     }
 
     /// Creates a runtime backed by an explicit client (without starting a live NATS socket unless
@@ -71,21 +63,8 @@ impl OrbitTasksRuntime {
     pub(crate) fn for_test_client(client: OrbitTasksClient) -> Self {
         Self {
             client: Some(client),
-            unavailable_reason: None,
             follower: None,
         }
-    }
-
-    /// Returns a cloned handle to the shared [`OrbitTasksClient`], if available.
-    #[must_use]
-    pub(crate) fn client(&self) -> Option<OrbitTasksClient> {
-        self.client.clone()
-    }
-
-    /// Returns the human-readable reason why the live Orbit client could not be constructed.
-    #[must_use]
-    pub(crate) fn unavailable_reason(&self) -> Option<&str> {
-        self.unavailable_reason.as_deref()
     }
 
     /// Subscribes to app-wide Orbit Gateway NATS events (`FleetChanged`, `ProfileChanged`).

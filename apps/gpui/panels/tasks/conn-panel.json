@@ -1,0 +1,79 @@
+{
+  "id": "tasks-addon",
+  "name": "Tasks",
+  "icon": "checklist",
+  "needsProject": false,
+  "entry": "dist/index.html",
+  "webmcp": true,
+  "capabilities": [
+    "orbit.gateway",
+    "conn.events.orbit_tasks",
+    "conn.host.actions"
+  ],
+  "tools": [
+    {
+      "name": "list_tasks",
+      "description": "List Orbit tasks on the board, optionally filtered by search query or lane.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "lane": {
+            "type": "string",
+            "enum": ["attention", "in_progress", "review", "backlog", "done"]
+          }
+        }
+      }
+    },
+    {
+      "name": "open_task",
+      "description": "Open the detail view for a specific Orbit task by numeric ID.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "taskId": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["taskId"]
+      }
+    },
+    {
+      "name": "close_task",
+      "description": "Return from a task detail view back to the Tasks board.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "get_insights",
+      "description": "Read Orbit task delivery and token insights for a time period.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "period": { "type": "string", "enum": ["24h", "7d", "30d"] }
+        }
+      }
+    },
+    {
+      "name": "set_board_filters",
+      "description": "Update board search query, hidden lanes, hidden insights, or insight period.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "hiddenLanes": { "type": "array", "items": { "type": "string" } },
+          "hiddenInsights": { "type": "array", "items": { "type": "string" } },
+          "insightPeriod": { "type": "string", "enum": ["24h", "7d", "30d"] }
+        }
+      }
+    }
+  ]
+}

@@ -26,6 +26,8 @@ pub(crate) const API_CLIENT_ADDON_ID: &str = "api-addon";
 
 /// The Linked items add-on (`apps/gpui/panels/linked-items`) shipped in the app bundle.
 pub(crate) use super::web_host_bridge::LINKED_ITEMS_ADDON_ID;
+/// The Tasks add-on (`apps/gpui/panels/tasks`) shipped in the app bundle.
+pub(crate) use super::web_host_bridge::TASKS_ADDON_ID;
 
 /// The panel id agents used for the API Client before it shipped as `api-addon`.
 pub(crate) const LEGACY_API_PANEL_ID: &str = "api";

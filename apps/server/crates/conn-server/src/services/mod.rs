@@ -2,5 +2,4 @@
 //! in-memory brokers.
 
 pub use conn_app_services::{annotations, clock, http_client, panels, secrets, test_logins};
-
-pub mod scheduled;
+pub use conn_scheduled as scheduled;

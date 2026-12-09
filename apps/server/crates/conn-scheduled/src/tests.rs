@@ -15,14 +15,13 @@ use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 
+use conn_app_db::AppHandle;
+use conn_app_services::{clock::TestClock, secrets::SecretRequests};
+
 use super::{
     Config, Failure, LaunchRequest, RunEnd, ScheduledTasks, SendError, SendRequest, TaskRunner,
     ThreadShell, UpsertInput,
     schedule::{format_iso, parse_iso},
-};
-use crate::{
-    laravel_app::AppHandle,
-    services::{clock::TestClock, secrets::SecretRequests},
 };
 
 type Launch =
@@ -1281,7 +1280,7 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
         ..Fake::default()
     };
     let app = env.app().await;
-    let answered = crate::services::secrets::test_util::answered_reference(
+    let answered = conn_app_services::secrets::test_util::answered_reference(
         app,
         &env.dir,
         "project:test",
@@ -1423,7 +1422,7 @@ async fn signed_service(
 ) -> (
     Env,
     ScheduledTasks,
-    crate::services::secrets::test_util::Answered,
+    conn_app_services::secrets::test_util::Answered,
 ) {
     let env = Env::new(name, "2026-07-01T09:00:00.000Z");
     let fake = Fake {
@@ -1437,7 +1436,7 @@ async fn signed_service(
         ..Fake::default()
     };
     let app = env.app().await;
-    let answered = crate::services::secrets::test_util::answered_reference(
+    let answered = conn_app_services::secrets::test_util::answered_reference(
         app,
         &env.dir,
         "project:test",
@@ -1461,7 +1460,7 @@ fn signed_save(reference: &str, id: &str) -> UpsertInput {
 /// spends the reference, once.
 async fn retry_spends_it_once(
     service: &ScheduledTasks,
-    answered: &crate::services::secrets::test_util::Answered,
+    answered: &conn_app_services::secrets::test_util::Answered,
 ) {
     let unspent = async || {
         answered
@@ -2023,7 +2022,7 @@ mod clock_jumps {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::services::clock::Clock;
+    use conn_app_services::clock::Clock;
 
     const MIN: u64 = 60;
     const JUMPS: [u64; 3] = [10 * MIN, 2 * 60 * MIN, 3 * 24 * 60 * MIN];

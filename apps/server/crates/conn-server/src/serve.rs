@@ -745,7 +745,7 @@ async fn feature_services(
             app: laravel_app.clone(),
             state_dir: state_dir.to_owned(),
             clock: Arc::new(crate::services::clock::SystemClock),
-            zone: jiff::tz::TimeZone::system(),
+            zone: crate::services::scheduled::TimeZone::system(),
             runner: Arc::new(crate::services::scheduled::EngineRunner::new(
                 engine.clone(),
             )),

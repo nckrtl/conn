@@ -22,7 +22,7 @@ use conn_contract::{
 use serde_json::Value;
 
 use super::{ScheduledTasks, TaskError, Trigger, schedule::format_iso};
-use crate::services::secrets::{Claim as SecretClaim, SecretError, SecretRequests};
+use conn_app_services::secrets::{Claim as SecretClaim, SecretError, SecretRequests};
 
 pub mod filter;
 pub mod store;

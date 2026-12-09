@@ -1,0 +1,38 @@
+[package]
+name = "conn-scheduled"
+description = "Scheduled tasks, local calendar/cron scheduling, and webhook delivery engine for Conn Server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-app-db.workspace = true
+conn-app-services.workspace = true
+conn-contract.workspace = true
+conn-engine.workspace = true
+conn-mcp.workspace = true
+conn-support.workspace = true
+conn-vcs.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+laravel-rust.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+conn-app-db = { workspace = true, features = ["test-util"] }
+conn-app-services = { workspace = true, features = ["test-util"] }
+conn-engine = { workspace = true, features = ["fake-provider"] }
+conn-provider.workspace = true
+conn-support = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

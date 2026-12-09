@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{Delivery, TriggerResult};
-use crate::services::scheduled::{
+use crate::{
     Failure, LaunchRequest, ScheduledTasks,
     tests::{Env, Fake, input, ms},
 };

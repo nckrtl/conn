@@ -509,6 +509,7 @@ fn build_webmcp_bootstrap_js(
             const hasOwn = Object.hasOwn;\
             const createObj = Object.create;\
             const isArray = Array.isArray;\
+            const MapCtor = Map;\
             const mapGet = Map.prototype.get;\
             const mapSet = Map.prototype.set;\
             const mapHas = Map.prototype.has;\
@@ -543,8 +544,8 @@ fn build_webmcp_bootstrap_js(
                 }}\
                 return bytes;\
             }};\
-            const registry = new Map();\
-            const abortCleanups = new Map();\
+            const registry = new MapCtor();\
+            const abortCleanups = new MapCtor();\
             const detachAbort = (name) => {{\
                 const cleanup = mapGet.call(abortCleanups, name);\
                 if (typeof cleanup === \"function\") {{\
@@ -685,7 +686,7 @@ fn build_webmcp_bootstrap_js(
                     const list = options && typeof options === \"object\" && hasOwn(options, \"tools\") && isArray(options.tools)\
                         ? options.tools\
                         : [];\
-                    const nextRegistry = new Map();\
+                    const nextRegistry = new MapCtor();\
                     for (const item of list) {{\
                         const entry = normalizeTool(item);\
                         if (!mapHas.call(nextRegistry, entry.name) && mapSize.call(nextRegistry) >= maxTools) {{\
@@ -2291,15 +2292,16 @@ mod tests {
 
     #[test]
     fn webmcp_bootstrap_and_dispatch_js_runtime_semantics() {
-        let Some(node) = ["node", "/Users/nckrtl/.cache/conn-gpui/bin/bun"]
-            .into_iter()
-            .find(|bin| {
-                std::process::Command::new(bin)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
-        else {
+        let mut candidates: Vec<std::path::PathBuf> = vec!["node".into(), "bun".into()];
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(std::path::PathBuf::from(home).join(".cache/conn-gpui/bin/bun"));
+        }
+        let Some(node) = candidates.into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
             return;
         };
         let bootstrap = build_webmcp_bootstrap_js(
@@ -2907,7 +2909,6 @@ mc.registerTool({{
                         external_url: Some("http://127.0.0.1:5199".to_owned()),
                         static_root: None,
                         capabilities: Vec::new(),
-                        #[cfg(feature = "panel-api")]
                         requests_store: None,
                     };
                     let ctx = WebPanelContext {

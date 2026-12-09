@@ -1,0 +1,25 @@
+---
+title: "Collaborative Browser & Device Panel"
+description: "Interactive sequence diagram of driving Desktop's on-demand CEF browser over CDP, zero-leak credential fills, and multi-host iOS/Android Device panels."
+---
+
+Conn routes browser and mobile device automation into the visible panels of the user's connected Conn Desktop app so humans and coding agents inspect, click, sign in, and annotate the exact same live surface.
+
+<div className="flow-at" data-chart="browser-and-devices"></div>
+
+## Routing and security invariants
+
+- **Desktop first, headless only as fallback:** When Conn Desktop is connected, `preview_open` targets an on-demand CEF tab (`conn-web`, loaded via `dlopen`) driven by `conn-preview-driver` over CDP. Server-side headless Chrome (`conn-preview`) only starts when no Desktop app is connected or when rendering inline `html_preview` PNGs.
+- **Short-lived refs & zero-leak credentials:** `preview_snapshot` returns `aria-ref=<ref>` locators valid until navigation, re-snapshot, or handoff. `fill_credential` injects saved test logins straight into the page via CDP without ever exposing passwords or OTPs to the agent; any Personal Vault fill automatically tears down temporary `preview_cdp_endpoint` sockets first.
+- **Device host separation:** `conn-devices` discovers iOS Simulators and Android Emulators locally or across SSH Mac hosts, streams them into Desktop's Device panel via `device_open`, and binds an `agent-device` CLI invocation for launches, deep links, taps, and text entry (keeping UI interactions off raw `simctl`/`adb` wrappers).
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Browser, Devices & Web Panels" icon="globe" href="/concepts/browser-and-devices">
+    Full architecture of `conn-web`, `conn-preview-driver`, annotations, Device panel, and web-panel add-ons.
+  </Card>
+  <Card title="MCP Tools Reference" icon="wrench" href="/reference/mcp-tools">
+    Exact tool names for `preview_*`, `device_*`, `annotations_*`, and `panel_*`.
+  </Card>
+</CardGroup>

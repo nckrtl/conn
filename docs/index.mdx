@@ -1,0 +1,36 @@
+---
+title: "Conn"
+description: "Native macOS, iPhone, and Rust server workspace for running coding-agent threads across local and Orbit-linked machines."
+---
+
+Conn is a multi-machine workspace for running coding agents (Claude, Codex, Antigravity, Grok, and ACP agents). A single Rust server owns threads, provider sessions, git worktrees, MCP tools, files, terminals, and previews; native macOS (GPUI) and iPhone (SwiftUI) clients connect to it over the same typed WebSocket protocol and share one Rust core.
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="layers" href="/architecture">
+    How the three Cargo workspaces, SwiftUI/UniFFI iPhone app, and Orbit integration fit together.
+  </Card>
+  <Card title="Sequence diagrams" icon="workflow" href="/flows/index">
+    Interactive step-by-step flows for threads, remote sub-agents, profile sync, PHP/Laravel LSP, and previews.
+  </Card>
+  <Card title="Files panel & PHP/Laravel LSP" icon="file-code" href="/concepts/files-panel-and-lsp">
+    How the Files panel actually renders code (without Zed) and resolves symbols with Phpactor and laravel-lsp.
+  </Card>
+  <Card title="Doc-first flow workflow" icon="git-branch" href="/workflow">
+    How to refine a broken interaction in a sequence diagram first so agents implement the right contract.
+  </Card>
+</CardGroup>
+
+## Three apps, one shared core
+
+| Surface | Path | Stack | Role |
+| --- | --- | --- | --- |
+| **Shared Rust core** | `crates/*` | Rust (GPUI-free) | WebSocket client (`conn-client`), pure state reducers (`conn-state`), Orbit client (`conn-orbit`), themes (`conn-theme`), and UniFFI bridge (`conn-ffi`). |
+| **Conn Server** | `apps/server/` | Rust (`axum`, `rusqlite`, `tokio`) | Event-sourced thread engine, provider adapters, `/ws` Effect RPC, `/mcp` Streamable HTTP, files/LSP, terminals, git, browser & device relays. |
+| **Conn Desktop** | `apps/gpui/` | Rust + GPUI + CEF | Native macOS Metal UI, native right-side panels (Files, Diff, Terminal, Database, API, MCP), embedded Chromium (`conn-web`), and web-panel add-ons. |
+| **Conn iPhone** | `apps/ios/` | SwiftUI + `ConnCore.xcframework` | Native iOS client sharing `conn-client`, `conn-state`, and `conn-orbit` over UniFFI, with APNs push notifications and voice dictation. |
+
+## Where to go next
+
+- Read [Concepts](/concepts) for the shared vocabulary (Environments, Projects, Threads, Runs, Sub-agents, Profiles, Panels).
+- Read [Architecture](/architecture) and [Tech stack](/tech-stack) to understand crate boundaries and dependency rules across the monorepo.
+- Open the [Flows](/flows/index) tab to inspect any end-to-end operation interactively step by step.

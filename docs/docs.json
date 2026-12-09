@@ -1,0 +1,120 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Conn",
+  "description": "Native macOS, iPhone, and Rust server workspace for running coding-agent threads across local and Orbit-linked machines.",
+  "colors": {
+    "primary": "#20231f",
+    "light": "#f4f2ec",
+    "dark": "#20231f"
+  },
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg"
+  },
+  "favicon": "/logo/favicon.svg",
+  "appearance": {
+    "default": "system",
+    "strict": false
+  },
+  "background": {
+    "color": {
+      "light": "#f6f5f1",
+      "dark": "#050506"
+    }
+  },
+  "fonts": {
+    "family": "Space Grotesk",
+    "heading": {
+      "family": "Space Grotesk",
+      "weight": 500
+    },
+    "body": {
+      "family": "Space Grotesk",
+      "weight": 400
+    }
+  },
+  "styling": {
+    "codeblocks": "dark",
+    "eyebrows": "section"
+  },
+  "icons": {
+    "library": "lucide"
+  },
+  "contextual": {
+    "options": [
+      "copy",
+      "view",
+      "claude",
+      "chatgpt"
+    ]
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Start here",
+            "pages": [
+              "index",
+              "concepts",
+              "architecture",
+              "tech-stack",
+              "workflow"
+            ]
+          },
+          {
+            "group": "Apps & clients",
+            "pages": [
+              "apps/server",
+              "apps/desktop",
+              "apps/ios"
+            ]
+          },
+          {
+            "group": "Subsystems",
+            "pages": [
+              "concepts/threads-and-engine",
+              "concepts/providers",
+              "concepts/subagents-and-linking",
+              "concepts/profiles-and-orbit-sync",
+              "concepts/files-panel-and-lsp",
+              "concepts/browser-and-devices"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Flows",
+        "groups": [
+          {
+            "group": "Sequence diagrams",
+            "pages": [
+              "flows/index",
+              "flows/thread-lifecycle",
+              "flows/orbit-project-thread",
+              "flows/remote-subagent",
+              "flows/profile-sync",
+              "flows/files-definition",
+              "flows/browser-and-devices"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "Contracts & tooling",
+            "pages": [
+              "reference/wire-protocol",
+              "reference/mcp-tools",
+              "reference/development"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

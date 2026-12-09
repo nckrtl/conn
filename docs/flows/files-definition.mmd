@@ -1,0 +1,59 @@
+sequenceDiagram
+  %% kind: files.php_laravel_definition
+  %% status: reviewed
+  autonumber
+  %% lane Caller icon=desktop pill=client-or-mcp tone=gray
+  %% lane Server icon=server pill=conn-files tone=blue
+  %% lane Phpactor icon=lsp pill=php-lsp tone=purple
+  %% lane LaravelLS icon=lsp pill=laravel-lsp tone=amber
+  participant Caller as Files Panel / MCP<br/>conn-panel-files · files_definition
+  participant Server as Conn Server<br/>conn-files · LaravelNavigation
+  participant Phpactor as Phpactor<br/>phpactor rpc · phpactor lsp
+  participant LaravelLS as Laravel LS<br/>laravel-lsp
+  Caller->>Server: Request definition at position<br/>path · line · utf16_col · mode
+  %%> Entry points:
+  %%> - Desktop Files panel triggers this on Cmd-hover (`DefinitionMode::Hover`) or Cmd-click (`DefinitionMode::First`)
+  %%> - Coding agents call the exact same backend via the `files_definition` MCP tool (`DefinitionMode::All`)
+  Note over Server: Validate path & locate project root<br/>artisan -> composer.json -> workspace
+  %%> Security & root detection:
+  %%> - Canonicalizes paths inside the workspace and rejects `.git` or `laravel-app.key*` (`InternalPaths`)
+  %%> - Walks upward from the file to find `artisan` (sets `laravel = true`) or `composer.json`
+  %%> - Acquires a per-project worker (max 8 concurrent workspace sessions, 90s idle shutdown, 45s lookup cap)
+  Note over Server: Check notify watcher & 128-entry cache<br/>CallSite(path, offset, source_hash)
+  %%> Cache invalidation:
+  %%> - A recursive `notify` watcher ignores `.git`, `storage`, `node_modules`, and `bootstrap/cache`
+  %%> - Any relevant file write marks the worker dirty, restarting stale LSP processes and clearing the 128-entry `ResolvedSite` cache
+  %%> - A cached target is returned immediately only if its on-disk `modified` timestamp still matches
+  alt Cache hit (verified target mtime)
+    Server-->>Caller: Return cached target<br/>path · line · column
+  else Non-Blade .php fast path (hover or cold PHP LSP)
+    Server->>Phpactor: Single-target RPC lookup<br/>phpactor rpc goto_definition (8s cap)
+    %%> Why direct RPC first:
+    %%> - Uses Phpactor's persisted reflection map (`warm_reflection` via `phpactor class:reflect stdClass`) without waiting for a full workspace index job
+    %%> - Strips `CONN_LARAVEL_APP_KEY*` env vars before spawning child processes
+    Phpactor-->>Server: Target location or miss
+    opt Hover mode miss
+      Server-->>Caller: Return empty (no index queued)<br/>keeps clicks responsive
+      %%> Why hover stops here:
+      %%> - A speculative hover miss returns empty immediately so it never queues a slow full-LSP index build ahead of the user's actual click
+    end
+  else .blade.php in a Laravel project
+    Server->>LaravelLS: textDocument/definition<br/>persistent laravel-lsp session
+    %%> Blade routing:
+    %%> - Blade templates skip Phpactor completely and route straight to `laravel-lsp` for view, component, route, config, and translation targets
+    LaravelLS-->>Server: Definition targets
+    Server-->>Caller: Resolved workspace targets<br/>path · range
+  else Regular .php click (DefinitionMode::First or All)
+    Server->>Phpactor: textDocument/definition<br/>persistent phpactor LSP session
+    Phpactor-->>Server: PHP symbol targets (or empty)
+    opt Empty result & Laravel project (artisan exists)
+      Server->>LaravelLS: Fallback textDocument/definition<br/>views · routes · configs · bindings
+      %%> Dual-LSP fallback:
+      %%> - Resolves Laravel string references inside PHP controllers/classes (such as `view('emails.welcome')` or `config('app.name')`) that pure PHP analysis cannot resolve
+      LaravelLS-->>Server: Laravel framework targets
+    end
+    Server-->>Caller: Resolved targets<br/>validated inside workspace
+    %%> Next step in UI / MCP:
+    %%> - Files panel opens the target tab via `projects.readFile` and scrolls/highlights the line
+    %%> - Agents can follow up with `files_reveal` (exact-excerpt verified) to highlight the passage in Desktop Files
+  end

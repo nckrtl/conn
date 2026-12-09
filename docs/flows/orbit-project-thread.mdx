@@ -1,0 +1,30 @@
+---
+title: "Start a Thread on an Orbit Project"
+description: "Interactive sequence diagram of cloning an Orbit Project into an isolated container and attaching Desktop or iPhone to its Conn Server."
+---
+
+Starting a thread directly on an **Orbit Project** lets Desktop and iPhone users go from picking a repository and branch to chatting inside a dedicated Linux container at `/srv/workspace` — with zero manual SSH, zero pairing cards, and identical shared code in `crates/conn-orbit/src/thread_start.rs`.
+
+<div className="flow-at" data-chart="orbit-project-thread"></div>
+
+## Key timings and edge cases
+
+| Stage | Timeout / polling rule | Failure handling |
+| --- | --- | --- |
+| **Project preflight** | `GET /api/v1/conn/projects?include_unavailable=1` | `is_startable()` requires `cloneable == true` and an assigned node; unavailable projects display their exact `cloneable_reason` and `checks[]` in the picker. |
+| **Branch search** | **25 s** timeout | Falls back cleanly with an inline retry without blocking instance naming. |
+| **Instance name check** | **5 s** timeout | Automatically retries shorter slugified names if a collision or length constraint occurs. |
+| **Reservation & clone finalization** | Reservation up to **120 s**; finalization polls at **200 ms** (`FINALIZE_FAST_POLL_MS`), then **500 ms**, up to **30 m** cap. | Surfaces Orbit Operation progress live; cancelling stops client polling without corrupting server state. |
+| **Session handoff** | `GET /api/v1/conn/environments/{id}/session` | Returns a scoped `ConnHeldSession` over WireGuard HTTPS (no pairing card, bearer never written to logs). |
+| **Workspace root** | Fixed `/srv/workspace` (`ORBIT_CLONE_WORKSPACE`) | Once `/ws?orchestrationProtocol=2` connects, the thread runs identically to any local host thread. |
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Profiles & Orbit Sync" icon="refresh-cw" href="/concepts/profiles-and-orbit-sync">
+    WireGuard authentication, `rustls-platform-verifier`, and profile synchronization.
+  </Card>
+  <Card title="Conn iPhone (iOS)" icon="smartphone" href="/apps/ios">
+    How iPhone runs the exact same `thread_start.rs` flow through `ConnCore.xcframework`.
+  </Card>
+</CardGroup>

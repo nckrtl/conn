@@ -1,0 +1,66 @@
+---
+title: "Threads & Engine"
+description: "Event-sourced thread runtime in conn-engine: durable commands, runs, turn queuing, checkpoints, forks, worktree handoffs, and Orbit outbox."
+---
+
+Every coding conversation in Conn is a **thread** stored as an append-only event stream and read projections inside `apps/server/crates/conn-engine` (`<state-dir>/engine.sqlite`, bundled `rusqlite 0.37` with JSON1).
+
+Because all mutations pass through durable commands in SQLite before any provider process starts or any client receives a chunk, Desktop, iPhone, and remote MCP callers always converge on the exact same thread state — even across disconnects or server restarts.
+
+## Command and projection pipeline
+
+1. **Client or MCP dispatch:** Clients call `orchestration.dispatchCommand` over `/ws` (with user provenance enforced by `MethodTable`), while agents call `/mcp` tools such as `conn_thread_send`, `conn_thread_launch`, or `delegate_task`.
+2. **Idempotent command commit:** Commands carry a `commandId`. `conn-engine` validates project state, worktree/branch metadata, and permission caps, appends the canonical event (`thread.created`, `thread.turn.start`, `delegated_task.request`, etc.), and updates read projections inside one SQLite transaction.
+3. **Streamed projections:** Active `orchestration.subscribeShell` (sidebar, titles, unread/working status, badges) and `orchestration.subscribeThread` (timeline items, diffs, approvals, pending questions) subscribers receive `FromServer::Chunk` frames governed by `FromClient::Ack`.
+
+See the interactive [Thread Creation & Turn Lifecycle](/flows/thread-lifecycle) diagram for every step end to end.
+
+## Runs, turns, and message modes
+
+A thread can have at most one active provider run at a time, plus a FIFO queue of follow-up turns:
+
+| Mode | When used | Behavior |
+| --- | --- | --- |
+| `auto` | Default on `conn_thread_send` | Starts an idle thread, steers a running turn if supported, or queues otherwise. |
+| `steer` | Mid-turn course correction | Delivers steering text into the active run. Steer fallback commits use separate admission and execution locks so shutdown drains cleanly without SQLite lock races. |
+| `queue` | Follow-up work while busy | Appends a queued run (`conn_queue` supports `list`, `read`, `edit`, `cancel`, `reorder`, and `promote_to_steer`). Starts automatically once the active run terminates. |
+| `restart` | Hard reset of current run | Interrupts the active provider run and immediately starts a fresh run with the new message. |
+| `freshContext` | Clear provider session (`/clear`) | Starts a new provider session without earlier provider-side history while keeping the Conn thread intact. Never steers. |
+
+## Checkpoints, forks, and merge-back
+
+`conn-engine` records durable checkpoints alongside provider turns so threads are safe to branch and compose:
+
+- **Fork (`conn_thread_transfer` `action: "fork"`):** Copies context from `latest_stable`, a specific `runId`, or a `checkpointId` into a new thread with identical setup without starting a turn yet.
+- **Merge-back (`action: "merge_back"`):** Transfers context from a branched thread back into a related target thread inside the same project.
+- **Worktree handoff (`conn_worktree_handoff`):** Moves the active thread into a fresh git worktree and branch (`conn-vcs`), optionally running the project's worktree setup script and resuming with a `continuationPrompt`.
+- **In-thread Find:** `conn-engine/src/fold.rs` extracts visible text from Markdown messages using `pulldown-cmark` (chosen over `markdown` for ~24× lower CPU) with Unicode NFC case and accent folding.
+
+## Permission boundaries and interaction modes
+
+Every thread carries two explicit controls:
+
+- **Interaction mode:** `default` or `plan`.
+- **Runtime mode:** `approval-required`, `auto-accept-edits`, `auto`, or `full-access`.
+
+Permission scoping is strictly monotonic: a thread or MCP caller can never launch, message, or delegate to another thread with broader runtime modes than its own.
+
+## Async Orbit thread outbox
+
+When `conn-server` runs as an Orbit-registered host, starting or updating a thread writes a row to `thread_push_outbox` **inside the same SQLite transaction** as the turn commit. A background drainer sends thread metadata (`POST /api/v1/conn/environments/{id}/threads`) over WireGuard HTTPS:
+
+- Turns never block on Gateway latency or offline networks.
+- Retries back off at `1 s`, `5 s`, `30 s`, then every `5 m`, surviving server restarts.
+- Only thread IDs, titles, and project metadata leave the host — never full transcripts or secrets.
+- Orbit's thread librarian indexes these pushes for fleet-wide search and `conn_thread_organize` (`file_project`) without polling individual hosts.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Thread Lifecycle Flow" icon="workflow" href="/flows/thread-lifecycle">
+    Step-by-step interactive sequence diagram of thread creation, streaming, and outbox delivery.
+  </Card>
+  <Card title="Providers" icon="terminal" href="/concepts/providers">
+    How `conn-engine` drives Claude, Codex, and ACP agents through `conn-provider`.
+  </Card>
+</CardGroup>

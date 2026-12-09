@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% kind: orbit.thread_start
+  %% status: reviewed
+  autonumber
+  %% lane Client icon=desktop pill=client tone=gray
+  %% lane Orbit icon=gateway pill=control tone=blue
+  %% lane Instance icon=server pill=container tone=green
+  participant Client as Desktop / iOS<br/>conn-orbit · thread_start
+  participant Orbit as Orbit Gateway<br/>gateway.orbit/api/v1/conn
+  participant Instance as Cloned Instance<br/>conn-server · /srv/workspace
+  Client->>Orbit: List startable Projects<br/>GET /api/v1/conn/projects?include_unavailable=1
+  %%> Request:
+  %%> - Plain HTTPS over WireGuard via `rustls-platform-verifier` (OS Keychain / iOS trust store trusts Orbit's Root CA; no bearer token)
+  %%> - Returns each `OrbitConnProject` with `cloneable`, `node_name`, `instance_domain_suffix`, and preflight `checks[]`
+  Orbit-->>Client: Project catalog & readiness checks<br/>200 OK
+  %%> Client behavior:
+  %%> - `is_startable()` requires `cloneable == true` and an assigned node; unavailable projects display their exact `cloneable_reason`
+  Client->>Orbit: Search branches & check instance name<br/>GET /projects/{slug}/branches · name check
+  %%> What it does:
+  %%> - Fetches remote branches (25s timeout) and validates a slugified instance name (5s timeout, retrying shorter slugs if needed)
+  Client->>Orbit: Reserve & create feature Instance<br/>POST /api/v1/conn/projects/{slug}/instances
+  %%> What it does:
+  %%> - Requests a fast ZFS/Btrfs seed clone on the target Orbit node with Conn Server preinstalled inside the container
+  %%> - Returns an Orbit Operation ID (`202 Accepted`) and reservation state
+  loop Poll clone Operation until active
+    Client->>Orbit: Poll reservation & Operation status<br/>200–500 ms backoff
+    %%> Timing:
+    %%> - Polls reservation readiness (up to 120s) and clone finalization (`FINALIZE_FAST_POLL_MS = 200ms`, then `500ms`, up to 30m cap)
+    Orbit-->>Client: Instance active & Conn Server ready<br/>environment_id · url
+  end
+  Client->>Orbit: Request session or pairing ticket<br/>GET /api/v1/conn/environments/{id}/session
+  %%> Auth handoff:
+  %%> - Orbit Gateway holds an admin session for the container's Conn Server and issues this operator node a scoped session without showing a pairing card
+  %%> - The session bearer stays in memory / Keychain and is never printed to logs
+  Orbit-->>Client: Environment URL & bearer token<br/>ConnHeldSession
+  Client->>Instance: Connect WebSocket & start thread<br/>/ws?orchestrationProtocol=2 · /srv/workspace
+  %%> Result:
+  %%> - `conn-client` connects to the new container's Conn Server, selects `/srv/workspace` (`ORBIT_CLONE_WORKSPACE`), and dispatches `thread.create` + `thread.turn.start`
+  %%> - Desktop and iOS then follow the thread identically to any local host thread

@@ -1,0 +1,3 @@
+# Exclude non-page helpers from Mintlify page discovery
+flows/*.mmd
+flows/build.py

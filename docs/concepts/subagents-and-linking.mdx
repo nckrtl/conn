@@ -1,0 +1,62 @@
+---
+title: "Sub-Agents & Linked Environments"
+description: "Local delegated threads, adopting/promoting sub-agents, manual peer links, Orbit held sessions, and resilient remote task followers."
+---
+
+Conn treats delegation as a first-class, reactive workflow that works identically whether a child agent runs on the **same machine** or on a **linked remote Mac or Orbit container**. Parent agents never poll in loops: they launch a child, end their turn, and Conn Server wakes the parent automatically when the child reaches a terminal state.
+
+## Local sub-agents
+
+When an agent calls `delegate_task` on its own environment (or omits `target.environmentId`):
+
+1. `conn-mcp` validates caller permissions so the child's runtime mode can never exceed its parent's.
+2. `conn-engine` commits a `delegated_task.request` event creating an app-owned child thread and starting its first turn.
+3. The parent receives `taskId` and `childThreadId` and ends its turn.
+4. When the child finishes, fails, or is cancelled, `conn-engine` records the outcome and injects a completion notification into the parent thread, starting a new parent turn automatically.
+
+### Adopting and promoting threads
+
+Two tools in `attach-subagent-tools.jsonl` let an orchestrator change parent/child ownership without restarting work:
+
+- **`attach_subagent`:** Adopts an existing top-level thread (idle or running) on this server — or registers a thread on a linked remote environment — as a sub-agent of the current thread so future completions wake the parent. Ancestors, archived threads, and provider-native sub-agents cannot be adopted.
+- **`detach_subagent`:** Promotes a local sub-agent back into an ordinary top-level thread while its active run keeps going.
+
+## Remote environments: PeerLinks vs. Orbit held sessions
+
+`conn-server` reaches remote Conn servers through two mechanisms unified inside `conn-mcp/src/peers.rs`:
+
+| Link type | How credentials are obtained | Persistence & limits |
+| --- | --- | --- |
+| **Manual peer link** | Paired via `conn-server environment link-orbit` or Settings → Connections. | Persisted in `<state-dir>/peer-links.json`. Session pool capped at **64** active peer sessions. MCP agents can list (`conn_environment_links`) or unlink (`conn_environment_unlink`), never create new link cards. |
+| **Orbit-linked environment** | Resolved on demand via Orbit Gateway `GET /api/v1/conn/environments/{id}/session` over WireGuard HTTPS (`orbit_link.rs`, `rustls-platform-verifier`, zero static bearer). | Held **in memory only** (`ConnHeldSession`), capped at **256** held sessions, refreshed **60 seconds** before expiry. Bearers never touch disk or logs. |
+
+<Note>
+  `conn_environment_links` reports cached Orbit sessions even when the Gateway directory listing is temporarily unreachable, and OAuth peer registration respects the same Linked Environments setting as `PeerLinks::enabled()`.
+</Note>
+
+## Remote delegation flow
+
+Click any message in the sequence diagram below to inspect how `delegate_task` crosses `PeerLinks`, `orbit_link.rs`, and `remote_tasks.rs`:
+
+<div className="flow-at" data-chart="remote-subagent"></div>
+
+## Follower durability and cascading Stop
+
+Remote delegation is built to survive restarts, flaky Wi-Fi, and user cancellations (`apps/server/crates/conn-mcp/src/remote_tasks.rs`):
+
+- **Local durable record:** `delegated_task.remote.request` stores the remote `environmentId`, `threadId`, and `runId` in the parent server's SQLite event store without creating a dummy local thread.
+- **Bounded followers:** The parent server runs one background follower task per open remote task (`MAX_FOLLOWERS = 1024`).
+- **45-second step waits:** Each follower polls `conn_thread_wait` capped at 45 seconds (`FOLLOW_WAIT_MS`) raced against local cancellation. On network failure it backs off from **2 seconds up to 5 minutes** and resumes automatically.
+- **Follow-up turns:** Sending another message to a finished remote child thread via `conn_thread_send` starts a fresh remote task and returns a new `taskId` wired into the same follower loop.
+- **Cascading Stop:** Calling `task_cancel` or pressing Stop on the parent thread cancels both local work and remote children. If a remote server is momentarily offline, the follower keeps trying until the cancellation is delivered.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Remote Sub-Agent Flow" icon="workflow" href="/flows/remote-subagent">
+    Full dedicated flow page with failure-mode checklist.
+  </Card>
+  <Card title="Start a Thread on an Orbit Project" icon="rocket" href="/flows/orbit-project-thread">
+    How Desktop and iOS provision a fresh Orbit container before connecting.
+  </Card>
+</CardGroup>

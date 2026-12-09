@@ -1,0 +1,69 @@
+---
+title: "Architecture"
+description: "How the Conn monorepo separates shared Rust core, macOS GPUI desktop, SwiftUI iPhone, and Linux-independent Rust server."
+---
+
+Conn is organized as a **single monorepo** containing **three independent Cargo workspaces** plus one **SwiftUI Xcode project**. Keeping separate workspaces is deliberate: Linux and musl releases of `conn-server` never compile or resolve macOS GPUI, AppKit, or CEF dependencies, while both Desktop and iOS share one GPUI-free Rust core.
+
+```text
+conn (monorepo root)
+├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Desktop + iOS)
+│   ├── conn-client             # Dedicated Tokio WebSocket RPC client (/ws?orchestrationProtocol=2)
+│   ├── conn-state              # Pure Rust reducers for workspaces, threads, turns, and panels
+│   ├── conn-orbit              # Orbit Gateway HTTPS client, profile sync, Tasks & NATS WSS realtime
+│   ├── conn-ffi                # UniFFI bridge compiling ConnCore.xcframework for iOS
+│   ├── conn-theme              # Theme palettes, role colors, and shell tokens
+│   ├── conn-panel-proto        # Line-delimited JSON protocol for out-of-process declarative panels
+│   └── conn-{api-client,cache,database,image-cache,mcp-client,process}
+│
+├── apps/gpui/                  # Workspace 2: Native macOS desktop app (Rust + GPUI + CEF)
+│   ├── crates/conn-app         # Metal 120fps shell, workspace rail, sidebar, chat, composer, panels
+│   ├── crates/conn-desktop     # Desktop-only panel backends (API, DB, MCP, Orbit session store)
+│   ├── crates/conn-ui          # Shared GPUI chrome controls, icons, accessibility, color utilities
+│   ├── crates/conn-web         # On-demand Chromium via cef-rs + dlopen loader
+│   ├── crates/conn-preview-driver # Desktop CDP runner answering server preview_* calls
+│   ├── crates/conn-panel-*     # Native panels (files, diff, terminal, database, api, mcp, laravel-toolbar)
+│   └── panels/                 # Bundled Bun web panels staged into Conn GPUI.app/Contents/Resources/panels
+│
+├── apps/ios/                   # Native iOS client (SwiftUI + DesignKit + ConnCore.xcframework)
+│   ├── Conn/                   # SwiftUI views, KeychainStore, APNs push, Dictation, OrbitConnectView
+│   └── ConnCore/Generated/     # Swift bindings + C header generated from crates/conn-ffi
+│
+└── apps/server/                # Workspace 3: Headless Rust server (macOS + Linux / Orbit containers)
+    └── crates/
+        ├── conn-server         # Axum HTTP/WS server, MethodTable, auth/pairing, PeerLinks, Orbit link
+        ├── conn-engine         # SQLite event store, projections, run/queue/wake engine, outbox
+        ├── conn-ws / conn-contract # Canonical Effect 4 RPC wire frames and shared contract types
+        ├── conn-mcp            # Streamable HTTP /mcp server, caller scoping, remote task followers
+        ├── conn-provider*      # Provider trait + Claude, Codex, ACP adapters & process supervisor
+        └── conn-{files,vcs,terminal,preview,devices,source-control*,support}
+```
+
+## Primary thread execution flow
+
+Every client action — whether started from Conn Desktop, Conn iPhone, or an MCP tool call — flows through `conn-server`'s typed `MethodTable` into `conn-engine`'s SQLite event log before starting provider work. Click any step below for exact implementation details.
+
+<div className="flow-at" data-chart="thread-lifecycle"></div>
+
+## Key architectural boundaries
+
+### 1. Wire contract ownership (`conn-ws` & `conn-contract`)
+
+The server workspace owns the canonical protocol types (`apps/server/crates/conn-contract`) and Effect 4 RPC wire framing (`apps/server/crates/conn-ws`). Both the root shared core (`crates/`) and Desktop (`apps/gpui/`) import them by relative path. Any protocol change starts in `conn-contract` or `conn-ws` and must preserve compatibility with installed clients and saved SQLite state.
+
+### 2. Non-blocking UI threads on both clients
+
+- **Desktop (GPUI):** GPUI runs on macOS's main thread without Tokio. `conn-client` and `conn-orbit` run on a dedicated Tokio runtime and push snapshots/events across bounded channels into pure `conn-state` reducers, notifying GPUI entities only when state changes.
+- **iPhone (SwiftUI):** `crates/conn-ffi` exposes the exact same `conn-client`, `conn-state`, and `conn-orbit` crates through UniFFI (`ConnCore.xcframework`). SwiftUI views observe `CoreStore` snapshots without duplicating WebSocket framing, state reduction, or Orbit sync merge rules.
+
+### 3. On-demand heavy runtimes
+
+Heavy native runtimes are isolated and loaded only when needed so idle memory stays low:
+
+- **Chromium (`conn-web`):** CEF is loaded on demand via `dlopen` when a browser tab or web-panel add-on opens, rather than at app startup.
+- **Language servers (`conn-files`):** `phpactor` and `laravel-lsp` start lazily per workspace (capped at 8 concurrent workspaces, 90-second idle shutdown) and only when PHP/Laravel definitions are requested.
+- **Headless preview Chrome (`conn-preview`):** Only launches as a fallback when no Conn Desktop browser is connected to the server.
+
+### 4. Orbit integration without credentials on disk
+
+When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches `https://gateway.orbit` over WireGuard with plain HTTPS and **no bearer token** (Orbit identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. Held sessions for linked Conn servers live in memory and never touch disk or logs.

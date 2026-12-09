@@ -1,0 +1,50 @@
+---
+title: "Providers"
+description: "Official-protocol adapters for Claude, Codex, and ACP agents inside conn-provider, isolated by conn-provider-support."
+---
+
+Conn Server treats every coding-agent provider as a strict protocol boundary defined by `apps/server/crates/conn-provider`. The guiding rule in `apps/server/AGENTS.md` is simple: **speak only the official protocol or SDK**, match upstream T3 byte-for-byte on what the provider sees, and **never read, store, or proxy a provider's credentials** inside Conn Server.
+
+## Provider matrix
+
+| Provider | Official transport | Crate & helper | Notes |
+| --- | --- | --- | --- |
+| **Claude** | Anthropic `@anthropic-ai/claude-agent-sdk` | `conn-provider-claude` + `helpers/sdk-host` | Small Node SDK host started on the first Claude session and stopped after the last session exits. |
+| **Codex** | `codex app-server` JSON-RPC over stdio | `conn-provider-codex` | Direct Rust stdio JSON-RPC client with process-group lifecycle and event normalization. |
+| **Grok** | Agent Client Protocol (ACP) over stdio | `conn-provider-acp` | Built and offered (disabled until enabled in settings), with `/compact`, background work, and sub-agents. |
+| **Antigravity (`agy`)** | Agent Client Protocol (ACP) over stdio | `conn-provider-acp` | Built and offered (disabled until enabled in settings); carries compact MCP tool results via `McpToolResults`. |
+| **Cursor, OpenCode, Muse** | Vendor SDKs | Not yet built | Planned as additional driver modules inside `helpers/sdk-host` rather than separate helpers. |
+| **Kiro, fx, ACP registry** | ACP over stdio | Not yet built | Future extensions to `conn-provider-acp`. |
+
+## Shared supervisor (`conn-provider-support`)
+
+Every provider adapter builds on `apps/server/crates/conn-provider-support` so process management and security invariants stay uniform across providers:
+
+- **Safe process groups (`rustix`):** Spawns provider subprocesses in isolated process groups without `unsafe` Rust so interrupting a run or stopping the server cleans up the entire child tree cleanly.
+- **Bounded stdout line framing:** Prevents runaway provider output from exhausting container memory on the single-threaded Tokio runtime.
+- **Secret redaction & agent scoping:** Strips sensitive host env vars, tracks `agent_scope`, and ensures leaked credentials never enter SQLite events or client streams.
+- **Per-thread `/mcp` injection:** Calls `McpService::issue_thread_credential` to hand each provider session a thread-scoped bearer token and loopback `/mcp` URL formatted for Claude, Codex, or ACP.
+
+## The Node SDK host (`helpers/sdk-host`)
+
+Rather than reimplementing private vendor wire protocols in Rust, SDK-based providers share one lightweight Node host (`apps/server/helpers/sdk-host`, documented in its `PROTOCOL.md`):
+
+- Started lazily when the first SDK-backed session launches and shut down automatically after the last session ends — preserving Conn Server's ~4.5 MiB idle RSS when no Claude turn is running.
+- Run `(cd apps/server/helpers/sdk-host && npm ci)` once in a fresh checkout before launching real Claude sessions.
+- Verified with stub-CLI conformance checks (`crates/conn-provider-claude/tools/conformance/run.sh`) asserting identical `argv`, environment, and stdin framing against the upstream T3 server, plus transcript replay (`tools/t3-replay/run.sh`).
+
+## Model manifest and upstream audit
+
+- **Capabilities & models:** `orchestrator_capabilities` exposes each provider's available instances, models, and effort/thinking options from the live server snapshot (`ServerConfig.providers`).
+- **Upstream comparison on demand:** Conn keeps upstream T3 comparisons completely out of normal builds and CI. Use `.agents/skills/audit-t3-providers/SKILL.md` and `apps/server/tools/audit.sh` against a separate pinned `CONN_T3_CHECKOUT` whenever upgrading a provider SDK or CLI pin.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Sub-Agents & Linked Environments" icon="network" href="/concepts/subagents-and-linking">
+    How threads delegate work to local or remote providers across machines.
+  </Card>
+  <Card title="MCP Tools Reference" icon="wrench" href="/reference/mcp-tools">
+    How Conn's `/mcp` server exposes 112 tools to every provider session.
+  </Card>
+</CardGroup>

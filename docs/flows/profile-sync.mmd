@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% kind: orbit.profile_sync
+  %% status: reviewed
+  autonumber
+  %% lane ClientA icon=desktop pill=writer tone=gray
+  %% lane Orbit icon=gateway pill=authority tone=blue
+  %% lane NATS icon=workflow pill=realtime tone=green
+  %% lane ClientB icon=mobile pill=peer-client tone=purple
+  participant ClientA as Desktop (GPUI)<br/>conn-orbit · orbit_sync
+  participant Orbit as Orbit Gateway<br/>/api/v1/conn/profiles
+  participant NATS as Orbit NATS WSS<br/>ProfileUpdatedNotice
+  participant ClientB as iPhone / Other Mac<br/>conn-ffi · conn-orbit
+  ClientA->>Orbit: Identify node & bound profile<br/>GET /api/v1/conn/me
+  %%> Request:
+  %%> - Identifies the calling Mac or iPhone solely by its WireGuard peer IP over HTTPS (`rustls-platform-verifier` trusts Orbit Root CA)
+  %%> - Returns the `OrbitNode` record and currently bound `profile_id` (or `Unbound` if the user has not chosen a profile yet)
+  Orbit-->>ClientA: Node info & bound profile<br/>200 OK
+  ClientA->>Orbit: Fetch profile settings document<br/>GET /api/v1/conn/profiles/{id}/settings
+  %%> What is synced:
+  %%> - `workspaces` (project/server links), `appearance` (theme mode, light/dark slots, contrast, up to 50 custom themes), `devices.desktop` (up to 128 keys), and `panels` (up to 64 Orbit-hosted web panel descriptors)
+  %%> - Returns per-section `SectionMeta` version numbers (`PROFILE_SCHEMA_VERSION = 1`)
+  Orbit-->>ClientA: Settings document + section versions<br/>200 OK
+  Note over ClientA: User edits theme, panel, or workspace<br/>pure merge in conn-orbit::profile
+  %%> Shared merge logic:
+  %%> - `merge_appearance`, `merge_device_section`, `merge_workspaces`, and `profile_panels_to_wire` live in GPUI-free `crates/conn-orbit` so Desktop and iOS share identical merge and validation rules
+  ClientA->>Orbit: Patch changed sections<br/>PATCH /api/v1/conn/profiles/{id}/settings
+  %%> Optimistic concurrency:
+  %%> - Sends an all-or-nothing `SectionPatch` carrying the expected base version for each modified section
+  alt Base version matches
+    Orbit-->>ClientA: 200 OK · updated section versions<br/>Settings persisted
+    Orbit->>NATS: Publish ProfileUpdatedNotice<br/>orbit.events.profile.{id}
+    %%> Invalidation-only contract:
+    %%> - NATS WebSocket notices only carry invalidation metadata (`ProfileUpdatedNotice`), never secrets or full payloads
+    NATS-->>ClientB: Deliver invalidation notice<br/>coalesced over 250 ms
+    %%> Fallback safety:
+    %%> - If NATS WSS is disconnected, `conn-orbit::realtime` backs off from 2s to 60s and falls back to periodic 30s polling
+    ClientB->>Orbit: Fetch authoritative settings<br/>GET /api/v1/conn/profiles/{id}/settings
+    Orbit-->>ClientB: Updated settings & themes<br/>200 OK
+    Note over ClientB: Apply new theme, workspaces, or panels<br/>live UI update without restart
+  else Stale version (concurrent edit from another device)
+    Orbit--xClientA: 409 conn.settings_version_conflict<br/>ProfileError::VersionConflict
+    %%> Automatic rebase & retry:
+    %%> - Client re-fetches `GET /profiles/{id}/settings`, re-applies the pure section merge on top of the newer server state, and retries up to `MAX_CONFLICT_ATTEMPTS = 3` times
+  end

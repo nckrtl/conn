@@ -1,0 +1,80 @@
+---
+title: "Tech stack"
+description: "Languages, runtimes, crate inventory, and deliberate dependency choices across the Conn monorepo."
+---
+
+Conn prioritizes small binaries, low idle memory, shared typed contracts, and native Apple UI performance.
+
+## Core stack summary
+
+| Layer | Technology | Notes |
+| --- | --- | --- |
+| **Server runtime** | Rust (Edition 2024, `rustc 1.99+`), `axum 0.8`, `tokio` (`rt` single-thread by default), `rusqlite`, `laravel-rust` | Built for both macOS hosts and Linux Orbit containers (one or two clients per container). |
+| **Wire protocol** | Effect 4 RPC over WebSocket (`/ws?orchestrationProtocol=2`) | Hand-written codec in `conn-ws` + typed contract in `conn-contract`. |
+| **MCP server** | Hand-written Streamable HTTP `/mcp` (`conn-mcp`, ~300 LOC transport) | Deliberately rejected `rmcp` (+0.94 MB binary, +0.12 MB RSS/session, SSE-only). |
+| **Desktop UI** | Rust + GPUI (`gpui-kit = "=0.9.0"`), Metal 120fps, AppKit vibrancy | Native macOS windowing; bundled Bun web panels staged in `Contents/Resources/panels`. |
+| **Desktop browser** | `cef-rs` (`conn-web`) loaded via `dlopen` + CDP (`conn-preview-driver`) | Shared Chromium runtime for collaborative browser tabs and web-panel add-ons. |
+| **Desktop terminal** | `alacritty_terminal` (`conn-panel-terminal`) + server `pty-process` (`conn-terminal`) | Native GPU-rendered terminal attached to server-owned PTYs with scrollback. |
+| **iPhone UI** | SwiftUI + `DesignKit` + `ConnCore.xcframework` (UniFFI from `crates/conn-ffi`) | Reuses `conn-client`, `conn-state`, and `conn-orbit` verbatim from Rust. |
+| **Orbit transport** | HTTPS + NATS WebSockets via `rustls-platform-verifier` | Uses macOS Keychain / iOS `SecTrustEvaluateWithError` / OS trust store directly for Orbit's Root CA. |
+
+## Crate inventory
+
+### Shared Rust core (`crates/`)
+
+| Crate | Purpose |
+| --- | --- |
+| `conn-client` | Dedicated Tokio WebSocket client speaking `conn-ws` Effect RPC with `Ack` flow control and reconnect. |
+| `conn-state` | Pure Rust state reducers for workspaces, threads, turns, diffs, and panels (zero GPUI deps). |
+| `conn-orbit` | Orbit Gateway client (`GET /me`, profiles/settings sync, Tasks board, Fleet discovery, NATS WSS follower, Project clone thread starts). |
+| `conn-ffi` | UniFFI surface exposing `conn-client`, `conn-state`, `conn-orbit`, and question/task projections to SwiftUI on iOS. |
+| `conn-theme` | Theme definitions, light/dark palettes, contrast rules, and shell tokens. |
+| `conn-panel-proto` | Line-delimited JSON protocol on stdio between `ConnApp` and out-of-process declarative panels. |
+| `conn-database` | Desktop database client helpers (PostgreSQL, MySQL, SQLite queries for the Database panel). |
+| `conn-api-client` | HTTP request runner for the desktop API panel. |
+| `conn-mcp-client` | MCP client used by the desktop MCP inspector panel. |
+| `conn-process` | Local child-process management helpers for desktop. |
+| `conn-cache` / `conn-image-cache` | Local caching and bounded decoded-image cache for file/attachment previews. |
+
+### Conn Desktop (`apps/gpui/crates/`)
+
+| Crate | Purpose |
+| --- | --- |
+| `conn-app` | GPUI macOS binary: shell, workspace rail, thread sidebar, chat timeline, composer, command palette, settings, and panel host. |
+| `conn-desktop` | Desktop-only panel backends and Orbit session storage. |
+| `conn-ui` | Shared GPUI chrome controls, superheroicons, file icons, accessibility extensions, and color helpers. |
+| `conn-web` | On-demand CEF Chromium runtime, sealed HTML renderer, and DevTools/CDP host. |
+| `conn-preview-driver` | Runs server-forwarded `preview_*` operations on desktop CEF tabs over CDP. |
+| `conn-panel-files` | Native Files tree (`projects.listEntries`), search, breadcrumbs, read-only preview, and PHP/Laravel definition jump. |
+| `conn-panel-diff` | Native Git diff inspector panel. |
+| `conn-panel-terminal` | Native `alacritty_terminal` panel bound to server PTY sessions. |
+| `conn-panel-database` | Native SQL query editor and results table panel. |
+| `conn-panel-api` / `conn-panel-mcp` | Native API and MCP inspector panels (plus bundled Bun panels in `apps/gpui/panels/`). |
+| `conn-panel-laravel-toolbar` / `conn-laravel-toolbar` | Laravel debug toolbar panel and protocol parser. |
+
+### Conn Server (`apps/server/crates/`)
+
+| Crate | Purpose |
+| --- | --- |
+| `conn-server` | Server binary: Axum HTTP + `/ws`, `MethodTable`, pairing/auth (`auth.json`), settings, `PeerLinks`, `orbit_link`, `thread_push_outbox`, attention/APNs, worktree cleanup. |
+| `conn-engine` | SQLite event store, shell/thread projections, turn queue/steer/interrupt, checkpoints, forks, merge-back, and sub-agent wake policy. |
+| `conn-ws` / `conn-contract` | Effect 4 RPC wire frames and canonical request/response/event schemas. |
+| `conn-mcp` | Streamable HTTP `/mcp` tool server, caller/sub-agent scoping, and remote task followers. |
+| `conn-provider` / `conn-provider-support` | Provider trait, model manifests, process-group supervision (`rustix`), agent scopes, and secret redaction. |
+| `conn-provider-{claude,codex,acp}` | Concrete adapters for Claude Agent SDK, Codex `app-server`, and ACP (Antigravity, Grok, Kiro, fx). |
+| `conn-files` | Workspace file listing/reads, `ignore` + `nucleo-matcher` search, signed assets, attachments, and `LaravelNavigation` (Phpactor + `laravel-lsp`). |
+| `conn-vcs` | Git CLI wrapper for status, refs, diffs, and worktrees. |
+| `conn-source-control` / `conn-source-control-core` | GitHub PR discovery, linking, review guides, and PR watch wake rules. |
+| `conn-terminal` | Server-managed PTY shells (`pty-process`), scrollback, and multi-viewer broadcast. |
+| `conn-preview` | Bounded headless Chrome fallback transport for agent previews. |
+| `conn-devices` | Local and SSH Mac simulator/emulator host discovery, Device panel relay, and `agent-device` binding. |
+| `conn-support` | Shared low-level helpers (time, hex, base64, HMAC, atomic file writes, IDs). |
+
+## Deliberate rejections
+
+Several crates were measured and explicitly kept out (documented in `apps/server/CRATES.md` and `apps/gpui/docs/stack.md`):
+
+- **`rmcp`:** Rejected in favor of a ~300-line Streamable HTTP `/mcp` transport to avoid ~0.94 MB binary growth and SSE-only responses.
+- **`zed_editor` for Files:** The experimental `zed-files` Cargo feature pulled in Zed's editor/language crates (plus `wasmtime`/`cranelift`) solely for read-only `.php` previews. Conn's native `gpui-kit` viewer + server-side `LaravelNavigation` covers all file browsing and PHP/Laravel go-to-definition without the Zed dependency weight.
+- **Alternative allocators (`mimalloc`/`jemalloc`):** Rejected on the server because they increased idle RSS by +560–640 KB per container without helping single-client workloads.
+- **Bundled timezone databases:** Server scheduled tasks use `jiff` with `tz-system` / `tzdb-zoneinfo` only, reading the host OS timezone database.

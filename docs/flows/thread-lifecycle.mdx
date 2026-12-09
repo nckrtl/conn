@@ -1,0 +1,26 @@
+---
+title: "Thread Creation & Turn Lifecycle"
+description: "Interactive sequence diagram of creating a thread, running a provider turn, streaming chunked RPC updates, and draining the Orbit outbox."
+---
+
+Every thread in Conn follows one event-sourced execution path regardless of whether it starts from Conn Desktop (GPUI), Conn iPhone (SwiftUI + UniFFI), or an `/mcp` tool call. Click any message below to inspect the exact RPC frame, SQLite commit boundary, or provider adapter behavior.
+
+<div className="flow-at" data-chart="thread-lifecycle"></div>
+
+## Key invariants to preserve
+
+- **Idempotent command writes:** `thread.create` and `thread.turn.start` are separate durable commands keyed by client `commandId`. Reconnecting clients can safely retry without duplicating threads or turns.
+- **Ack-driven stream backpressure:** Clients must send `FromClient::Ack { request_id }` after consuming each `FromServer::Chunk` on `orchestration.subscribeShell` and `orchestration.subscribeThread` so slow clients never cause unbounded server buffers.
+- **Steer vs. queue locking:** Mid-turn steering uses separate admission and execution locks so server shutdown closes admission, drains asynchronously, and joins commit callbacks cleanly before exiting.
+- **Zero network blocking in turn commits:** `thread_push_outbox` rows commit in the same SQLite transaction as the turn. Outbox delivery to Orbit Gateway runs asynchronously with `1 s → 5 s → 30 s → 5 m` retry backoff and ships only thread IDs and titles.
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Threads & Engine" icon="database" href="/concepts/threads-and-engine">
+    Deep dive into `conn-engine` runs, queuing, checkpoints, forks, and worktree handoffs.
+  </Card>
+  <Card title="Wire Protocol" icon="plug" href="/reference/wire-protocol">
+    Exact `FromClient` / `FromServer` JSON schema and Effect 4 RPC framing.
+  </Card>
+</CardGroup>

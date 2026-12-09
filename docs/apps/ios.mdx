@@ -1,0 +1,75 @@
+---
+title: "Conn iPhone (iOS)"
+description: "Native SwiftUI iOS client sharing Conn's Rust networking, state reducers, and Orbit sync core through UniFFI."
+---
+
+`apps/ios` is Conn's native iPhone client built with **Swift 6 / SwiftUI** (targeting iOS 26.0, arm64 only), **DesignKit**, and **`ConnCore.xcframework`** — a UniFFI bridge compiling the exact same GPUI-free Rust crates (`conn-client`, `conn-state`, `conn-orbit`) that power Conn Desktop.
+
+## Why SwiftUI + UniFFI
+
+Instead of reimplementing WebSocket RPC framing, stream acknowledgments, thread state reduction, or Orbit 3-way profile merge logic in Swift, `crates/conn-ffi` wraps the shared Rust workspace behind a typed FFI boundary:
+
+```text
+SwiftUI Views (apps/ios/Conn/)
+       │  observes snapshots & dispatches typed actions
+       ▼
+Generated Swift Bindings (apps/ios/ConnCore/Generated/conn_ffi.swift)
+       │  UniFFI ABI
+       ▼
+ConnCore.xcframework (crates/conn-ffi)
+  ├── Dedicated Tokio runtime & event pump
+  ├── Snapshot coalescing (avoids flooding SwiftUI MainActor)
+  ├── crates/conn-client  (WebSocket /ws + Effect 4 RPC + Ack flow control)
+  ├── crates/conn-state   (Pure Rust shell, thread, and turn reducers)
+  └── crates/conn-orbit   (WireGuard HTTPS + NATS WSS + Profile/Theme/Workspace sync)
+```
+
+Hand-written Rust inside `crates/conn-ffi` remains free of `unsafe` (only UniFFI's generated scaffolding uses FFI `unsafe`).
+
+## App architecture and capabilities
+
+- **Project generation (`apps/ios/project.yml`):** `Conn.xcodeproj` is generated via XcodeGen (`xcodegen generate --spec apps/ios/project.yml`); both `project.yml` and `Conn.xcodeproj` are committed together.
+- **Design system:** Depends on the sibling `DesignKit` Swift package (`../../../design-kit/DesignKit`) and hand-owned custom SF Symbols in `Conn/ConnSymbols.xcassets` + `Conn/ConnSymbolNames.swift`.
+- **Deep linking (`conn://`):** Registers the `conn` URL scheme (`conn://thread/<environment>/<thread>`) used by APNs push notification taps and universal thread handoffs.
+- **Pairing & Keychain (`KeychainStore`):** Stores paired Conn Server bearer tokens securely in the iOS Keychain (`Security.framework`). Supports pairing links (`/pair#token=<code>`) as well as zero-card Orbit connections via `OrbitConnectView` when the iPhone is on the Orbit WireGuard tailnet.
+- **Orbit TLS trust:** `conn-orbit` uses `rustls-platform-verifier`, trusting the Orbit Root CA installed as an iOS configuration profile directly through `Security.framework` for both HTTPS and NATS WebSockets.
+- **Voice dictation:** Requests `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` for on-device voice-to-text composer input.
+- **APNs push notifications:** Uses `aps-environment: development` for Apple Development installs so Conn Server attention events wake the phone and deep-link straight into the thread needing approval or input.
+
+## Build pipeline
+
+Since 2026-11-26, `apps/ios` builds, tests, and signs directly on Nick's Mac (not inside `nick-vm`). From the monorepo root:
+
+```bash
+# 1. Build host conn-ffi and regenerate Swift bindings + C headers + modulemap
+apps/ios/scripts/ios-bindings.sh
+
+# 2. Cross-compile release static libs for aarch64-apple-ios & aarch64-apple-ios-sim
+#    and assemble apps/ios/build/ConnCore.xcframework
+apps/ios/scripts/build-core.sh
+
+# 3. Regenerate Xcode project whenever project.yml changes
+xcodegen generate --spec apps/ios/project.yml
+
+# 4. Build and run unit/UI tests against your own simulator UDID
+xcodebuild \
+  -project apps/ios/Conn.xcodeproj \
+  -scheme Conn \
+  -destination "platform=iOS Simulator,id=<SIMULATOR_UDID>" \
+  test
+```
+
+<Note>
+  `ConnCore.xcframework` ships **arm64 slices only** (`aarch64-apple-ios` and `aarch64-apple-ios-sim`), and `project.yml` excludes `x86_64` on the simulator SDK.
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Profiles & Orbit Sync" icon="refresh-cw" href="/concepts/profiles-and-orbit-sync">
+    How iPhone and Desktop stay synchronized on workspaces, themes, and panels via `conn-orbit`.
+  </Card>
+  <Card title="Start a Thread on an Orbit Project" icon="workflow" href="/flows/orbit-project-thread">
+    Interactive sequence diagram of launching a fresh Orbit container thread from iPhone or Desktop.
+  </Card>
+</CardGroup>

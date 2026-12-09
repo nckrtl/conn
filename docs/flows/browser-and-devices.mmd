@@ -1,0 +1,42 @@
+sequenceDiagram
+  %% kind: preview.browser_and_devices
+  %% status: reviewed
+  autonumber
+  %% lane Agent icon=terminal pill=mcp-caller tone=gray
+  %% lane Server icon=server pill=conn-server tone=blue
+  %% lane Desktop icon=browser pill=gpui-cef tone=purple
+  %% lane DeviceHost icon=mobile pill=sim-host tone=green
+  participant Agent as Coding Agent<br/>MCP tools · agent-device CLI
+  participant Server as Conn Server<br/>conn-mcp · conn-preview · conn-devices
+  participant Desktop as Conn Desktop (GPUI)<br/>conn-web (CEF) · conn-preview-driver
+  participant DeviceHost as Device Host (Mac)<br/>local or SSH · agent-device
+  par Collaborative Browser flow
+    Agent->>Server: Open or drive preview tab<br/>preview_open · preview_snapshot · preview_run
+    %%> Routing rule:
+    %%> - When a Conn Desktop app is connected to this server, `preview_open` targets the user's integrated CEF browser tab so user and agent share one live view
+    %%> - Server-side headless Chrome (`conn-preview`) is only a fallback when no Desktop app is connected
+    Server->>Desktop: Forward browser operation<br/>WebSocket relay -> DesktopTabRunner
+    %%> Shared engine:
+    %%> - `conn-preview-driver` drives the on-demand CEF (`conn-web`, loaded via `dlopen`) tab over Chrome DevTools Protocol (CDP)
+    %%> - Uses the exact same injected snapshot/action scripts as server `conn-preview`, returning `aria-ref=<ref>` accessibility tree locators
+    opt Test login credential fill
+      Agent->>Server: Fill saved test login field<br/>fill_credential(itemId, field)
+      %%> Zero-leak credential fill:
+      %%> - Secret values are injected straight into the CEF page input via CDP and are never returned to the agent or logged; Vault fills automatically close temporary CDP endpoints first
+      Server->>Desktop: Inject value into input via CDP<br/>status only returned
+    end
+    Desktop-->>Server: Snapshot, refs, or action result<br/>PNG optional
+    Server-->>Agent: Tool result<br/>accessibilityTree · diagnostics
+  and iOS Simulator / Android Emulator flow
+    Agent->>Server: Discover & open device<br/>device_list -> device_open(hostId, deviceId)
+    %%> Multi-host support:
+    %%> - `conn-devices` discovers iOS Simulators and Android Emulators on the local Mac or across an SSH Mac host (essential when Conn Server runs inside a Linux Orbit container)
+    Server->>DeviceHost: Boot simulator & bind session<br/>stream to Desktop Device panel
+    %%> Visual sharing:
+    %%> - Opens the device inside the user's Desktop Device panel so the user watches every tap, launch, and screenshot live
+    DeviceHost-->>Server: Pinned agent-device CLI command<br/>device ready
+    Server-->>Agent: Return bound agent-device command
+    Agent->>DeviceHost: Launch app, tap, type, inspect<br/>agent-device open/tap/type
+    %%> Direct driving:
+    %%> - Agents drive the device through the returned `agent-device` CLI (never raw `simctl`/`adb` UI hacks) and inspect pixels via `device_screenshot`
+  end

@@ -1,0 +1,91 @@
+---
+title: "Files Panel & PHP/Laravel LSP"
+description: "Technical reality of Conn Desktop's native GPUI Files panel, why it is not Zed, and how Conn Server powers PHP & Laravel go-to-definition with Phpactor and laravel-lsp."
+---
+
+The Files panel is one of the most misunderstood parts of Conn's architecture because a legacy Cargo feature (`zed-files`) briefly lived inside `conn-panel-files`. This page documents how the Files panel **actually works** across Conn Desktop (`conn-panel-files`) and Conn Server (`conn-files`), including the dual **Phpactor + `laravel-lsp`** navigation pipeline.
+
+## Reality check: the Files panel is NOT Zed
+
+Everything the user interacts with in Conn Desktop's Files panel is **Conn's own native GPUI code** built on **`gpui-kit = "=0.9.0"`**:
+
+| Surface | Implementation | Backing RPC / crate |
+| --- | --- | --- |
+| **Lazy directory tree** | `FileTreeState` (`conn-panel-files/src/tree.rs`) with 28 px rows, superheroicons, and resizable 160–560 px navigator split (`navigator.rs`, persisted to `files-navigator.json`). | `projects.listEntries` (`conn-files`) |
+| **Fuzzy file search** | Soft toolbar search field ranking paths live with `ignore` + `nucleo-matcher` on the server. | `projects.searchEntries` (`conn-files`) |
+| **Breadcrumb subheader** | Native GPUI clickable path crumbs with 14 px edge fade (`file_path.rs`). | Local path state |
+| **Syntax-highlighted code preview** | `gpui-kit`'s `Editor` + `EditorState` with `syntect` highlighting, 5 selectable palettes (`One`, `Ayu`, `Gruvbox`, `Tokyo Night`, `Catppuccin`), configurable font size (8–32 px) and line height (1.0–2.5). | `projects.readFile` (`conn-files`) |
+| **Image & document preview** | Native `RenderImage` decoding via `conn-image-cache` (frees window textures on tab close); PDFs hand off to the Browser panel without reading bytes into the text editor. | `projects.readFile` / `conn-web` |
+
+### What `zed-files` actually was
+
+Inside `apps/gpui/crates/conn-panel-files/Cargo.toml`, an optional Cargo feature named `zed-files` pulled in Zed's `editor`, `language`, `text`, and `tree-sitter-php` crates **solely** to render read-only `.php` previews (`zed_preview.rs` + `navigation.rs`).
+
+- It **never** powered the file tree, search, breadcrumbs, non-PHP previews, diff viewer, or terminal.
+- In `apps/gpui/Cargo.toml`, `conn-app` already disables it via `conn-panel-files = { path = "crates/conn-panel-files", default-features = false }` (keeping the heavy Zed / tree-sitter dependency chain out of the shipping desktop app).
+- All code navigation — Cmd-hover, Cmd-click, and agent `files_definition` calls — runs **server-side** in `apps/server/crates/conn-files`, completely independent of Zed.
+
+## Server-side `conn-files`: security & search
+
+Every file operation runs on the thread's Conn Server (whether local Mac or remote Linux Orbit container), so remote workspaces feel identical to local ones:
+
+- **Workspace sandboxing (`InternalPaths`):** Every relative path is canonicalized inside the workspace root. Access to `.git` and `laravel-app.key*` is rejected across tree listing, file reads, search, and definition lookups.
+- **Truncation guard:** `projects.readFile` caps large files and reports `truncated: true`; `LaravelNavigation` refuses truncated files rather than computing wrong byte/UTF-16 offsets.
+- **Line validation (`expected_line`):** Definition queries convert 1-based `(line, utf16_column)` to byte offsets and optionally assert `expected_line` still matches the disk line so stale UI selections never jump to the wrong symbol.
+
+## PHP & Laravel go-to-definition (`LaravelNavigation`)
+
+PHP and Laravel symbol resolution lives in `apps/server/crates/conn-files/src/navigation.rs`. Rather than forcing one language server to handle both PHP type inference and Laravel framework magic (Blade views, routes, config keys, translations), Conn orchestrates **Phpactor** and **`laravel-lsp`** together behind a single worker pool.
+
+Click any step in the sequence diagram below to trace the exact lookup algorithm:
+
+<div className="flow-at" data-chart="files-definition"></div>
+
+### Worker lifecycle and resource bounds
+
+To respect Conn Server's low-memory container budget, `LaravelNavigation` enforces strict caps:
+
+- **Project root discovery (`navigation_paths`):** Walks upward from the requested `.php` file inside the workspace to find `artisan` (sets `laravel = true`), falling back to `composer.json`, then the workspace root.
+- **Bounded concurrency:** At most **8** concurrent per-project worker tasks live at once.
+- **Idle shutdown:** Each worker shuts down its child `phpactor` and `laravel-lsp` processes automatically after **90 seconds** of inactivity.
+- **Per-lookup cap:** Total lookup timeout is **45 seconds**; the Phpactor single-target RPC fast path is capped at **8 seconds**; reflection warm-up (`phpactor class:reflect stdClass`) is capped at **10 seconds**.
+- **Environment hygiene:** `CONN_LARAVEL_APP_KEY` and `CONN_LARAVEL_APP_PREVIOUS_KEYS` are explicitly stripped before spawning `phpactor` or `laravel-lsp`.
+
+### Watch-backed cache invalidation
+
+Each project worker runs a recursive `notify::RecommendedWatcher` rooted at the project directory:
+
+- **Ignored noisy paths:** Writes inside `.git`, `storage`, `node_modules`, and `bootstrap/cache` do not invalidate sessions.
+- **Dirty flush:** Any other file write (or watcher rescan error) flips an atomic `dirty` flag, tearing down stale LSP processes and clearing the **128-entry** `VecDeque<(CallSite, ResolvedSite)>` cache (`CallSite` hashes file path, byte offset, and full file content).
+- **Verified cache hits:** Even on a cache hit (when `mode != DefinitionMode::All`), Conn re-checks the target file's canonical path, `InternalPaths` guard, and on-disk `modified` timestamp before returning it.
+
+### Routing strategy: fast hover vs. dual-LSP click
+
+Conn splits lookups by `DefinitionMode` (`Hover`, `First`, `All`) and file extension so hovering feels instantaneous while clicks resolve both PHP symbols and Laravel strings:
+
+1. **Checked cache hit:** Returns immediately when valid for `Hover` / `First`.
+2. **Non-Blade `.php` fast path (`Hover` or cold PHP LSP):** Runs `phpactor rpc --no-interaction --config-extra={"class_to_file.brute_force_conversion":false}` (`goto_definition`, 8 s timeout) reusing Phpactor's persisted reflection map warmed via `phpactor class:reflect stdClass`.
+3. **Speculative hover stop:** If `mode == DefinitionMode::Hover` misses the fast path, Conn returns **empty immediately** instead of starting a persistent LSP workspace index behind a passing cursor — preventing hovers from queueing slow work ahead of the user's actual Cmd-click.
+4. **Blade templates (`.blade.php` in Laravel projects):** Skip Phpactor completely and query persistent **`laravel-lsp`** directly.
+5. **Regular `.php` clicks (`DefinitionMode::First` or `All`):** Query persistent **`phpactor`** LSP first. If it returns empty and `artisan` exists, fall back to persistent **`laravel-lsp`** to resolve Laravel framework strings such as `view('emails.welcome')`, routes, config keys, and translations.
+
+## Agent alignment via MCP tools
+
+Coding agents share the exact same Files panel state and navigation backend through three MCP tools (`apps/server/crates/conn-mcp/src/source-tools.jsonl`):
+
+| MCP tool | What it does |
+| --- | --- |
+| `files_selection` | Reads the user's current text selection in Desktop's Files panel (returns `null` when empty). |
+| `files_reveal` | Opens and highlights a workspace-relative passage (`path`, inclusive 1-based `startLine`–`endLine`) in Desktop Files, verifying the exact full lines via `excerpt` so stale passages are refused. |
+| `files_definition` | Runs `LaravelNavigation::definition` (`DefinitionMode::All`) at `(path, line, column)` and returns resolved workspace targets that can be shown with `files_reveal`. |
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="PHP & Laravel Definition Flow" icon="workflow" href="/flows/files-definition">
+    Dedicated interactive flow page for the Phpactor + `laravel-lsp` lookup pipeline.
+  </Card>
+  <Card title="Conn Desktop (GPUI)" icon="monitor" href="/apps/desktop">
+    How `conn-panel-files` fits alongside Diff, Terminal, Database, and Browser panels.
+  </Card>
+</CardGroup>

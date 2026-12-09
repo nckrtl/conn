@@ -435,7 +435,10 @@ export function App() {
   );
 
   const reloadThread = useCallback(
-    async (quiet: boolean): Promise<ThreadLinkedData | null> => {
+    async (
+      quiet: boolean,
+      options?: { joinInFlight?: boolean },
+    ): Promise<ThreadLinkedData | null> => {
       const activeBridge = stateRef.current.bridge;
       const activeContext = stateRef.current.context;
       if (!activeBridge || !activeContext) {
@@ -456,7 +459,7 @@ export function App() {
       }
 
       const rKey = `${getBridgeKey(activeBridge)}\0${threadId}`;
-      if (quiet && inFlightReloadRef.current?.key === rKey) {
+      if (options?.joinInFlight && inFlightReloadRef.current?.key === rKey) {
         return await inFlightReloadRef.current.promise;
       }
 
@@ -466,6 +469,23 @@ export function App() {
         setLoadStateSynced({ kind: "loading" });
       }
 
+      const resolveAfterPreemption = async (): Promise<ThreadLinkedData | null> => {
+        const activeInFlight = inFlightReloadRef.current;
+        if (activeInFlight && activeInFlight.key === rKey && activeInFlight.generation !== generation) {
+          return await activeInFlight.promise;
+        }
+        const curLoaded = loadedForRef.current;
+        if (
+          curLoaded &&
+          curLoaded.bridgeKey === getBridgeKey(activeBridge) &&
+          curLoaded.threadId === threadId &&
+          stateRef.current.loadState.kind === "ready"
+        ) {
+          return stateRef.current.loadState.data;
+        }
+        return null;
+      };
+
       const run = (async (): Promise<ThreadLinkedData | null> => {
         try {
           const projection = await connRpc<Record<string, unknown>>(
@@ -474,19 +494,7 @@ export function App() {
             { threadId },
           );
           if (loadGenRef.current !== generation) {
-            if (inFlightReloadRef.current?.key === rKey) {
-              return await inFlightReloadRef.current.promise;
-            }
-            const curLoaded = loadedForRef.current;
-            if (
-              curLoaded &&
-              curLoaded.bridgeKey === getBridgeKey(activeBridge) &&
-              curLoaded.threadId === threadId &&
-              stateRef.current.loadState.kind === "ready"
-            ) {
-              return stateRef.current.loadState.data;
-            }
-            return null;
+            return await resolveAfterPreemption();
           }
           const threadJson =
             projection && typeof projection === "object" && "thread" in projection
@@ -497,10 +505,7 @@ export function App() {
           return data;
         } catch (err) {
           if (loadGenRef.current !== generation) {
-            if (inFlightReloadRef.current?.key === rKey) {
-              return await inFlightReloadRef.current.promise;
-            }
-            return null;
+            return await resolveAfterPreemption();
           }
           if (!quiet || stateRef.current.loadState.kind !== "ready") {
             setLoadStateSynced({
@@ -799,7 +804,7 @@ export function App() {
               ? curBefore.loadState.data
               : null;
           if (!data) {
-            data = await reloadThread(true);
+            data = await reloadThread(true, { joinInFlight: true });
           }
           const cur = stateRef.current;
           const resolvedData =
@@ -1059,6 +1064,7 @@ export function App() {
             );
             if (found) {
               loadGenRef.current += 1;
+              inFlightReloadRef.current = null;
               const parsed = parseThreadLinkedData(found);
               applyThreadData(parsed, bridge, activeThreadId, threadSessionRef.current);
             }
@@ -1080,6 +1086,7 @@ export function App() {
           const activeThreadId = stateRef.current.context?.threadId;
           if (activeThreadId && (item.thread as { id?: unknown }).id === activeThreadId) {
             loadGenRef.current += 1;
+            inFlightReloadRef.current = null;
             const parsed = parseThreadLinkedData(item.thread);
             applyThreadData(parsed, bridge, activeThreadId, threadSessionRef.current);
           }

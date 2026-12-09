@@ -301,8 +301,8 @@ fn safe_id(id: &str) -> bool {
 /// copies its database files, its brain and its subagents' conversations into the slot. Each
 /// part is copied under a staging name and then renamed; the `.db` is renamed last, so a
 /// conversation counts as migrated only once all of it is there. The legacy folder is only
-/// read.
-pub(crate) fn migrate(legacy: &Path, slot: &Path, session: &str) -> std::io::Result<()> {
+/// read. True when the root conversation was copied now.
+pub(crate) fn migrate(legacy: &Path, slot: &Path, session: &str) -> std::io::Result<bool> {
     let mut budget = MAX_CONVERSATIONS;
     migrate_one(legacy, slot, session, 0, &mut budget)
 }
@@ -313,15 +313,15 @@ fn migrate_one(
     id: &str,
     depth: usize,
     budget: &mut usize,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     if !safe_id(id) || *budget == 0 {
-        return Ok(());
+        return Ok(false);
     }
     *budget -= 1;
     let conversations = slot.join("conversations");
     let db = format!("{id}.db");
     if conversations.join(&db).symlink_metadata().is_ok() {
-        return Ok(());
+        return Ok(false);
     }
     let source = legacy.join("conversations");
     if !source
@@ -329,7 +329,7 @@ fn migrate_one(
         .symlink_metadata()
         .is_ok_and(|m| m.is_file())
     {
-        return Ok(());
+        return Ok(false);
     }
     std::fs::create_dir_all(&conversations)?;
     let brain = legacy.join("brain").join(id);
@@ -345,7 +345,7 @@ fn migrate_one(
     }
     if depth < MAX_CHILD_DEPTH {
         for child in children(&slot_brain.join(id)) {
-            migrate_one(legacy, slot, &child, depth + 1, budget)?;
+            let _ = migrate_one(legacy, slot, &child, depth + 1, budget)?;
         }
     }
     let suffixes = [".meta", ".db-wal", ".db-shm", ".db"];
@@ -362,7 +362,7 @@ fn migrate_one(
     for (staging, target) in staged {
         std::fs::rename(staging, target)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The subagent conversations a brain names (`.system_generated/subagents/<id>.json`).
@@ -569,7 +569,7 @@ mod tests {
         );
         let slot = thread_slot(&profile, "t").dir;
         std::fs::create_dir_all(&slot).unwrap();
-        migrate(&legacy, &slot, "root").unwrap();
+        assert!(migrate(&legacy, &slot, "root").unwrap());
         for id in ["root", "child"] {
             assert!(
                 slot.join(format!("conversations/{id}.db")).is_file(),
@@ -593,14 +593,14 @@ mod tests {
         assert!(legacy.join("brain/root/notes.md").is_file());
         // A slot that already has the conversation keeps its own copy.
         std::fs::write(slot.join("conversations/root.db"), "slot").unwrap();
-        migrate(&legacy, &slot, "root").unwrap();
+        assert!(!migrate(&legacy, &slot, "root").unwrap());
         assert_eq!(
             std::fs::read_to_string(slot.join("conversations/root.db")).unwrap(),
             "slot"
         );
         // Unsafe ids and absent conversations copy nothing.
-        migrate(&legacy, &slot, "../root").unwrap();
-        migrate(&legacy, &slot, "missing").unwrap();
+        assert!(!migrate(&legacy, &slot, "../root").unwrap());
+        assert!(!migrate(&legacy, &slot, "missing").unwrap());
         assert!(!slot.join("conversations/missing.db").exists());
         assert_eq!(app_data_for_session(&profile, "root"), slot);
         assert_eq!(app_data_for_session(&profile, "other"), legacy);

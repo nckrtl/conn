@@ -323,7 +323,11 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   boot. On the first resume of a conversation that still lives in `antigravity-acp/`, its
   `.meta`, `.db`, `.db-wal` and `.db-shm`, its `brain/<id>` and its subagents' conversations
   are copied into the slot under staging names, and the `.db` is renamed last. The legacy
-  folder is never changed. The work readers (`antigravity_work.rs`) read the slot.
+  folder is never changed. The copy runs before the boot when agy (re)starts anyway; when it
+  copies into the slot of a running agy, agy is restarted once before the resume. Live check
+  (agy 1.5.25, 2026-12-09): a slot resumes its own conversation with its history after the
+  summaries were cleared, and resumes or loads a conversation copied in after boot. The work
+  readers (`antigravity_work.rs`) read the slot.
 - **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
   with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;
   `authenticate` with the configured method

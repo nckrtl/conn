@@ -19,8 +19,9 @@ use super::ui::{
     PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, SwitchSize, compact_outline_button, conn_switch,
     device_host_updates, outline_sm_button, primary_sm_button,
 };
-use conn_ui::chrome::CONTROL_RADIUS_PX;
-use conn_ui::chrome::{self, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 

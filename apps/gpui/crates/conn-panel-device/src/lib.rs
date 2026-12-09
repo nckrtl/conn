@@ -68,8 +68,9 @@ use self::ui::{
     outline_sm_button,
 };
 use self::workspace::{ToolsInputs, WorkspaceMenu, render_workspace};
-use conn_ui::chrome::CONTROL_RADIUS_PX;
-use conn_ui::chrome::{self, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX};
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 

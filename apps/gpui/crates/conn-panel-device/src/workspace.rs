@@ -45,9 +45,8 @@ use conn_annotations::{
     AnnotationAction, PinComposerCallbacks, QueuePopoverAnchor, QueuePopoverCallbacks,
     render_pin_composer, render_pins_overlay, render_queue_popover, toggle_annotation_dictation,
 };
-use conn_ui::chrome::CONTROL_RADIUS_PX;
 use conn_ui::chrome::{
-    self, ConnTooltipExt as _, MenuEntry, MenuRow, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, MenuEntry, MenuRow, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;

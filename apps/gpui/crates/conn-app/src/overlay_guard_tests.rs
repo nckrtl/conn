@@ -85,6 +85,15 @@ fn the_guard_reads_the_sources() {
             .any(|(path, _)| path.ends_with("sidebar/thread_list.rs")),
         "the sidebar is read"
     );
+    for expected in [
+        "conn-annotations/src/lib.rs",
+        "conn-panel-device/src/lib.rs",
+    ] {
+        assert!(
+            files.iter().any(|(path, _)| path.ends_with(expected)),
+            "expected extracted crate source {expected} to be scanned"
+        );
+    }
 }
 
 /// A deferred draw is an overlay: it goes through `conn_ui::overlay::deferred`.

@@ -1,7 +1,7 @@
 //! Shared Conn-exact UI primitives for the Device surface.
 //!
 //! All colors come strictly from [`conn_theme::Tokens`] and every icon uses
-//! `superhero/*.svg` through [`super::super::header::superhero_icon`].
+//! `superhero/*.svg` through [`conn_ui::icons::superhero_icon`].
 
 use conn_contract::{DeviceHostStatus, DevicePlatformAvailability, DeviceToolVersions};
 use conn_theme::{Appearance, Tokens};
@@ -18,10 +18,9 @@ use super::logic::{
     HostDiagnostic, HostView, active_tool_version, discovery_warning_text, platform_name,
 };
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::CONTROL_RADIUS_PX;
 use conn_ui::chrome::{
-    self, ConnTooltipExt as _, FloatingSurfaceExt as _, MenuEntry, UI_LINE_HEIGHT_PX, UI_TEXT_PX,
-    XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, FloatingSurfaceExt as _, MenuEntry,
+    UI_LINE_HEIGHT_PX, UI_TEXT_PX, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;

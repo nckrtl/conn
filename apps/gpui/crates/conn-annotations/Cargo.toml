@@ -14,9 +14,5 @@ conn-theme.workspace = true
 conn-ui.workspace = true
 gpui-kit.workspace = true
 
-[dev-dependencies]
-conn-ui = { workspace = true, features = ["test-support"] }
-gpui-kit = { workspace = true, features = ["test-support"] }
-
 [lints]
 workspace = true

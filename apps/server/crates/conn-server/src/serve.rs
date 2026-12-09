@@ -404,8 +404,8 @@ pub async fn serve_with_instances(
     // The host's services (scheduled tasks, devices, `/mcp`) start below; a replayed effect
     // must find them, so the worker starts after them.
     config.hold_effects = true;
-    let text_generators = Arc::new(crate::text_generation::TextGenerators::for_environment(
-        environment.clone(),
+    let text_generators = Arc::new(crate::text_generation::TextGenerators::for_settings(
+        environment.settings.clone(),
     ));
     config.title_generator = Some(Arc::new(
         crate::text_generation::title::Titles::new(text_generators.clone())

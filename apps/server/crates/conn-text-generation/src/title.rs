@@ -80,7 +80,7 @@ impl Titles {
 }
 
 /// Whether a selection's instance is on (`resolveTextGenerationSelectionEnabled`).
-pub(crate) fn selection_enabled(
+pub fn selection_enabled(
     settings: &Map<String, Value>,
     project_id: Option<&str>,
     instance_id: &str,
@@ -91,10 +91,10 @@ pub(crate) fn selection_enabled(
     {
         return generator.get("enabled") != Some(&Value::Bool(false));
     }
-    crate::settings::provider_instance_enabled(settings, project_id, instance_id)
+    conn_settings::provider_instance_enabled(settings, project_id, instance_id)
 }
 
-pub(crate) fn project_override<'a>(
+pub fn project_override<'a>(
     settings: &'a Map<String, Value>,
     project_id: Option<&str>,
     key: &str,

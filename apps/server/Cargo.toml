@@ -16,6 +16,7 @@ conn-app-db = { path = "crates/conn-app-db" }
 conn-app-services = { path = "crates/conn-app-services" }
 conn-scheduled = { path = "crates/conn-scheduled" }
 conn-settings = { path = "crates/conn-settings" }
+conn-text-generation = { path = "crates/conn-text-generation" }
 conn-contract = { path = "crates/conn-contract" }
 conn-engine = { path = "crates/conn-engine" }
 conn-provider = { path = "crates/conn-provider" }

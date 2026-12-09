@@ -849,9 +849,9 @@ dependencies = [
  "conn-source-control",
  "conn-support",
  "conn-terminal",
+ "conn-text-generation",
  "conn-vcs",
  "conn-ws",
- "flate2",
  "futures-core",
  "futures-util",
  "getrandom 0.4.3",
@@ -947,6 +947,24 @@ dependencies = [
  "conn-support",
  "pty-process",
  "rustix",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "conn-text-generation"
+version = "0.7.2"
+dependencies = [
+ "conn-app-services",
+ "conn-contract",
+ "conn-engine",
+ "conn-provider",
+ "conn-provider-support",
+ "conn-settings",
+ "conn-source-control",
+ "conn-support",
+ "flate2",
+ "serde",
  "serde_json",
  "tokio",
 ]

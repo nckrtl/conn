@@ -12,13 +12,12 @@ name = "conn-server"
 path = "src/main.rs"
 
 [dependencies]
-# Decodes compressed text generator answers (text_generation/drivers.rs).
-flate2.workspace = true
 conn-support = { workspace = true, features = ["tls"] }
 conn-app-db.workspace = true
 conn-app-services.workspace = true
 conn-scheduled.workspace = true
 conn-settings.workspace = true
+conn-text-generation.workspace = true
 conn-preview.workspace = true
 conn-ws.workspace = true
 conn-contract.workspace = true
@@ -82,6 +81,7 @@ async-nats.workspace = true
 
 [dev-dependencies]
 conn-support = { workspace = true, features = ["test-util"] }
+conn-text-generation = { workspace = true, features = ["test-util"] }
 # `TerminalManager::hold_lock`: stalls a terminal close in host tests.
 conn-terminal = { workspace = true, features = ["test-util"] }
 # examples/replay_server.rs: the scripted provider instead of Claude.

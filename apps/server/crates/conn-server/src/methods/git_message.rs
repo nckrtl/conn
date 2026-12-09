@@ -261,7 +261,10 @@ fn lowercase_description(subject: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_generation::{TextGenerators, tests::Stub};
+    use crate::text_generation::{
+        TextGenerators,
+        test_util::{AgentProvider, Stub},
+    };
     use std::sync::Arc;
     #[test]
     fn conventional_prefix_and_whole_word_match_t3() {
@@ -356,12 +359,11 @@ mod tests {
                 "sourceControlWriterModelSelection".into(),
                 json!({"instanceId":"writer","model":"wrong"}),
             );
-            let providers: Vec<Arc<dyn conn_provider::Provider>> =
-                vec![crate::text_generation::tests::titles::AgentProvider::new(
-                    "writer",
-                    "codex",
-                    Some(json!({"subject":"Wrong","body":""})),
-                )];
+            let providers: Vec<Arc<dyn conn_provider::Provider>> = vec![AgentProvider::new(
+                "writer",
+                "codex",
+                Some(json!({"subject":"Wrong","body":""})),
+            )];
             let deps = Deps {
                 text_generators: Some(Arc::new(TextGenerators::new(move || settings.clone()))),
                 providers: providers.into(),

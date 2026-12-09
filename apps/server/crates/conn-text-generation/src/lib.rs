@@ -18,20 +18,25 @@ pub mod drivers;
 pub mod js;
 pub mod prompts;
 pub mod review_guide;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 pub mod title;
 
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use conn_contract::{
     ListTextGeneratorModelsInput, ListTextGeneratorModelsResult, TextGeneratorModel, to_json,
 };
+use conn_settings::{SECRET_REDACTED, SettingsStore};
 use conn_source_control::Secret;
 use serde_json::{Map, Value};
 
-use crate::settings::SECRET_REDACTED;
 pub use drivers::{Connection, Kind, RequestError};
 
-pub(crate) async fn generate(
+pub async fn generate(
     generators: &TextGenerators,
     providers: &conn_provider::ProviderSet,
     request: conn_provider::TextGenerationRequest,
@@ -169,9 +174,9 @@ impl TextGenerators {
         }
     }
 
-    /// Reads the server's own settings and its state folder.
-    pub fn for_environment(environment: std::sync::Arc<crate::environment::Environment>) -> Self {
-        Self::new(move || environment.settings.raw())
+    /// Reads the server's settings store.
+    pub fn for_settings(settings: Arc<SettingsStore>) -> Self {
+        Self::new(move || settings.raw())
     }
 
     /// The stored settings, secrets included.
@@ -270,7 +275,7 @@ impl TextGenerators {
         // Checking unsaved settings, or testing, must reach the API rather than trust the cache.
         let fresh = input.config.is_some() || input.test == Some(true);
         if !fresh && input.refresh != Some(true) {
-            let cache = crate::lock(&self.cache);
+            let cache = conn_support::lock(&self.cache);
             if let Some(hit) = cache
                 .iter()
                 .find(|c| c.id == input.id && c.config == config)
@@ -308,7 +313,7 @@ impl TextGenerators {
                 tested_model: Some(model),
             });
         }
-        let mut cache = crate::lock(&self.cache);
+        let mut cache = conn_support::lock(&self.cache);
         cache.retain(|c| c.id != input.id);
         if cache.len() >= MAX_CACHED_LISTS {
             cache.pop_front();
@@ -334,4 +339,4 @@ fn is_small_model(id: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

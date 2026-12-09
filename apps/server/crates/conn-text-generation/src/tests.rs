@@ -1,158 +1,11 @@
 //! The cases of `TextGenerators.test.ts`, against a stub API on loopback. No outside call.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use serde_json::{Map, Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-};
+use serde_json::{Value, json};
 
 use super::*;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Recorded {
-    pub(crate) method: String,
-    pub(crate) path: String,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) body: String,
-}
-
-impl Recorded {
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-type Answer = Arc<dyn Fn(&Recorded) -> (u16, String) + Send + Sync>;
-
-/// A loopback HTTP/1.1 server that records each request and answers from `answer`.
-pub(crate) struct Stub {
-    pub(crate) base: String,
-    pub(crate) requests: Arc<Mutex<Vec<Recorded>>>,
-    answer: Arc<Mutex<Answer>>,
-}
-
-impl Stub {
-    pub(crate) async fn start(
-        answer: impl Fn(&Recorded) -> (u16, String) + Send + Sync + 'static,
-    ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let answer: Arc<Mutex<Answer>> = Arc::new(Mutex::new(Arc::new(answer)));
-        let (log, script) = (requests.clone(), answer.clone());
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let (log, script) = (log.clone(), script.clone());
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let (head_end, length) = loop {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
-                            let length = head
-                                .lines()
-                                .find_map(|l| l.strip_prefix("content-length:"))
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                .unwrap_or(0);
-                            break (end + 4, length);
-                        }
-                    };
-                    while buf.len() < head_end + length {
-                        let n = socket.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                    }
-                    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-                    let mut lines = head.split("\r\n");
-                    let mut first = lines.next().unwrap_or_default().split(' ');
-                    let recorded = Recorded {
-                        method: first.next().unwrap_or_default().to_owned(),
-                        path: first.next().unwrap_or_default().to_owned(),
-                        headers: lines
-                            .filter_map(|l| l.split_once(':'))
-                            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
-                            .collect(),
-                        body: String::from_utf8_lossy(&buf[head_end..]).into_owned(),
-                    };
-                    let answer = script.lock().unwrap().clone();
-                    let (status, text) = answer(&recorded);
-                    log.lock().unwrap().push(recorded);
-                    let reply = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        Self {
-            base,
-            requests,
-            answer,
-        }
-    }
-
-    pub(crate) fn answer(
-        &self,
-        answer: impl Fn(&Recorded) -> (u16, String) + Send + Sync + 'static,
-    ) {
-        *self.answer.lock().unwrap() = Arc::new(answer);
-    }
-
-    pub(crate) fn taken(&self) -> Vec<Recorded> {
-        std::mem::take(&mut *self.requests.lock().unwrap())
-    }
-}
-
-pub(crate) struct Fixture {
-    pub(crate) generators: TextGenerators,
-    pub(crate) settings: Arc<Mutex<Map<String, Value>>>,
-    _dir: TempDir,
-}
-
-pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) fn temp_dir(name: &str) -> TempDir {
-    let dir = std::env::temp_dir().join(format!(
-        "conn-textgen-{name}-{}-{}",
-        std::process::id(),
-        conn_support::time::now_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    TempDir(dir)
-}
-
-pub(crate) fn fixture(name: &str, settings: Value) -> Fixture {
-    let dir = temp_dir(name);
-    let Value::Object(map) = settings else {
-        panic!("settings must be an object")
-    };
-    let settings = Arc::new(Mutex::new(map));
-    let read = settings.clone();
-    Fixture {
-        generators: TextGenerators::new(move || read.lock().unwrap().clone()),
-        settings,
-        _dir: dir,
-    }
-}
+use crate::test_util::{Fixture, Stub, fixture, temp_dir};
 
 const ID: &str = "router";
 
@@ -324,7 +177,7 @@ async fn checks_unsaved_settings_keeping_the_saved_key_behind_the_marker_for_its
         json!([{"id": "model-a", "name": "model-a"}])
     );
     f.generators
-        .list_models(unsaved(ID, crate::settings::SECRET_REDACTED))
+        .list_models(unsaved(ID, conn_settings::SECRET_REDACTED))
         .await
         .unwrap();
     let sent = stub.taken();
@@ -343,7 +196,7 @@ async fn checks_unsaved_settings_keeping_the_saved_key_behind_the_marker_for_its
     f.generators
         .list_models(input(json!({"id": ID, "config": {
             "kind": "openaiCompatible", "baseUrl": format!("{}/v1", stub.base),
-            "apiKey": crate::settings::SECRET_REDACTED, "enabled": true,
+            "apiKey": conn_settings::SECRET_REDACTED, "enabled": true,
         }})))
         .await
         .unwrap();
@@ -404,7 +257,7 @@ async fn a_marker_reads_the_key_from_the_t3_secret_store() {
     let dir = temp_dir("store");
     let Value::Object(settings) = generator(
         &stub.base,
-        json!({"apiKey": crate::settings::SECRET_REDACTED}),
+        json!({"apiKey": conn_settings::SECRET_REDACTED}),
     ) else {
         panic!("settings must be an object")
     };
@@ -420,7 +273,7 @@ async fn a_marker_reads_the_key_from_the_t3_secret_store() {
         b"stored-key",
     )
     .unwrap();
-    let store = crate::settings::SettingsStore::open(dir.0.join("settings.json"));
+    let store = conn_settings::SettingsStore::open(dir.0.join("settings.json"));
     let generators = TextGenerators::new(move || store.raw());
     generators
         .list_models(input(json!({"id": ID})))
@@ -519,11 +372,12 @@ fn the_debug_output_never_holds_a_key() {
     assert!(!format!("{:?}", f.generators).contains("sk-very-secret"));
 }
 
-pub(crate) mod titles {
+mod titles {
     use std::time::Duration;
 
     use super::*;
-    use crate::text_generation::title::{AGENT_TITLES_NOT_SERVED, Titles, title_selection};
+    use crate::test_util::AgentProvider;
+    use crate::title::{AGENT_TITLES_NOT_SERVED, Titles, title_selection};
     use conn_engine::{TitleKind, TitleMessage, TitleRequest};
 
     fn initial(text: &str) -> TitleRequest {
@@ -546,64 +400,6 @@ pub(crate) mod titles {
         let mut settings = generator(base, json!({"apiKey": "tk"}));
         settings["textGenerationModelSelection"] = selection;
         settings
-    }
-
-    /// An agent provider for titles: answers `generate_text` with `answer`, or does not
-    /// generate text at all (`None`), and keeps the requests it got.
-    pub(crate) struct AgentProvider {
-        id: conn_contract::ProviderInstanceId,
-        driver: &'static str,
-        answer: Option<Value>,
-        requests: std::sync::Mutex<Vec<conn_provider::TextGenerationRequest>>,
-    }
-
-    impl AgentProvider {
-        pub(crate) fn new(id: &str, driver: &'static str, answer: Option<Value>) -> Arc<Self> {
-            Arc::new(Self {
-                id: id.into(),
-                driver,
-                answer,
-                requests: std::sync::Mutex::default(),
-            })
-        }
-    }
-
-    impl conn_provider::Provider for AgentProvider {
-        fn instance_id(&self) -> &conn_contract::ProviderInstanceId {
-            &self.id
-        }
-        fn driver(&self) -> &str {
-            self.driver
-        }
-        fn capabilities(
-            &self,
-        ) -> conn_provider::BoxFuture<
-            '_,
-            conn_provider::ProviderResult<conn_contract::ProviderCapabilities>,
-        > {
-            Box::pin(async { Err(conn_provider::ProviderError::SessionStopped) })
-        }
-        fn open_session(
-            &self,
-            _input: conn_provider::OpenSessionInput,
-        ) -> conn_provider::BoxFuture<'_, conn_provider::ProviderResult<conn_provider::OpenedSession>>
-        {
-            Box::pin(async { Err(conn_provider::ProviderError::SessionStopped) })
-        }
-        fn generate_text(
-            &self,
-            request: conn_provider::TextGenerationRequest,
-        ) -> conn_provider::BoxFuture<'_, conn_provider::ProviderResult<Value>> {
-            if let Ok(mut requests) = self.requests.lock() {
-                requests.push(request);
-            }
-            let answer = self.answer.clone();
-            Box::pin(async move {
-                answer.ok_or(conn_provider::ProviderError::Unsupported {
-                    operation: "generate_text",
-                })
-            })
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]

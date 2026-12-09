@@ -429,7 +429,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "conn-browser-panel-spike"
+name = "conn-browser-panel"
 version = "0.1.0"
 dependencies = [
  "conn-panel-proto",

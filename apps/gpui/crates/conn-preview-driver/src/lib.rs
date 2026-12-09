@@ -6,6 +6,8 @@
 //! operation scripts `conn-server` uses for its own browser, so agents see the same snapshots
 //! and refs from every kind of tab.
 
+#![forbid(unsafe_code)]
+
 mod cdp;
 mod page;
 mod runner;

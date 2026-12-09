@@ -6,6 +6,8 @@
 //! the viewport are built. GPUI has no `position: sticky`; the current file's header is drawn as
 //! an overlay from the list's scroll offset and pushed up by the next file's header.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};

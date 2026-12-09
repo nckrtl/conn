@@ -160,7 +160,7 @@ echo "dev-daily: conn-app $(stat -f %z "$BIN") bytes, __eh_frame $EH_FRAME_BYTES
 # repo-root workspace only (from apps/gpui the helper's `runner` feature is off and Cargo takes
 # no features for a package outside the workspace), so they build there, with that workspace's
 # own `dev-daily` profile.
-(cd "$REPO_ROOT" && cargo build --profile "$PROFILE" -p conn-browser-panel-spike -p conn-database \
+(cd "$REPO_ROOT" && cargo build --profile "$PROFILE" -p conn-browser-panel -p conn-database \
   --bin conn-browser-panel --bin conn-database-helper) \
   || die "failed to build conn-browser-panel and conn-database-helper ($PROFILE)"
 HELPER_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/$PROFILE"

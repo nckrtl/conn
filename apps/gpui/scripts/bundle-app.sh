@@ -33,9 +33,9 @@ fi
 PANEL_CACHE="$ROOT/target/$PROFILE/bundled-panels"
 "$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
 # The declarative browser is the default, so every bundle ships its out-of-process child.
-# `conn-browser-panel-spike` lives in the repo-root workspace and builds into its target dir.
+# `conn-browser-panel` lives in the repo-root workspace and builds into its target dir.
 REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
-BROWSER_PANEL_BUILD=(cargo build -p conn-browser-panel-spike)
+BROWSER_PANEL_BUILD=(cargo build -p conn-browser-panel)
 if [[ "$PROFILE" == "release" ]]; then
   BROWSER_PANEL_BUILD+=(--release)
 fi

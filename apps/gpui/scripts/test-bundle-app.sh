@@ -48,7 +48,7 @@ setup() {
     chmod +x "$repo/apps/gpui/target/$profile/conn-app"
   done
   # Stub cargo: records its args and cwd; with STUB_CARGO_CREATES=1 it writes the binary where
-  # the real `cargo build -p conn-browser-panel-spike [--release]` would.
+  # the real `cargo build -p conn-browser-panel [--release]` would.
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$PWD|$*" >> "$STUB_CARGO_LOG"
@@ -87,7 +87,7 @@ run_bundle() {
 }
 
 for profile in debug release; do
-  want_args="build -p conn-browser-panel-spike"
+  want_args="build -p conn-browser-panel"
   [[ "$profile" == "release" ]] && want_args+=" --release"
 
   # Missing binary after the build step: bundle-app.sh must exit non-zero, never skip.

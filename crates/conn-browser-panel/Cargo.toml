@@ -1,5 +1,5 @@
 [package]
-name = "conn-browser-panel-spike"
+name = "conn-browser-panel"
 description = "Standalone GPUI-free declarative browser panel binary speaking conn-panel-proto over stdio."
 version.workspace = true
 edition.workspace = true

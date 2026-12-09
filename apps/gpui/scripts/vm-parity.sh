@@ -50,7 +50,7 @@ case "$cmd" in
     if [[ ! -s "$DEV/bearer" ]]; then
       "$CONN_SERVER_BIN" auth session issue --state-dir "$DEV/state" --token-only --label conn-gpui-parity > "$DEV/bearer"
     fi
-    (cd "$ROOT/../.." && cargo build -p conn-browser-panel-spike)
+    (cd "$ROOT/../.." && cargo build -p conn-browser-panel)
     (cd "$ROOT" && cargo build -p conn-app --features automation ${CARGO_FLAGS:-})
     APP_PATH="$(CONN_DEV_SIGNING_IDENTITY="${CONN_DEV_SIGNING_IDENTITY:--}" "$ROOT/scripts/bundle-app.sh" debug | tail -n 1)"
     # Resolve symlinks (e.g. shared Cargo `target/`) so LaunchServices never fails

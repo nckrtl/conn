@@ -3,6 +3,8 @@
 //! field and `ToolbarGroup`; a file opens as its own tab showing a selectable syntax-highlighted
 //! read-only preview (`projects.readFile`) under a breadcrumb subheader.
 
+#![forbid(unsafe_code)]
+
 mod definition;
 pub mod editor_settings;
 mod file_kind;

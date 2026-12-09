@@ -321,7 +321,7 @@ fn the_picker_stays_away_from_pages_it_must_not_serve(cx: &mut TestAppContext) {
 fn the_page_never_receives_the_account_list(cx: &mut TestAppContext) {
     // The watcher script reports a field kind and its rectangle; the picker rows are native.
     // Check the script itself carries no way to hand the page a label or a value.
-    let script = include_str!("../panels/browser_overlay_bridge.js");
+    let script = include_str!("../../../conn-panel-browser/src/browser_overlay_bridge.js");
     let watcher = script
         .split("function startCredentialInlineWatcher")
         .nth(1)

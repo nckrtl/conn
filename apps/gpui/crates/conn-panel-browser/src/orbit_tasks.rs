@@ -1,8 +1,8 @@
 //! App-level Orbit Tasks client and shared NATS realtime follower (`EVENTS` + `PROFILE_NOTICES`).
 //!
-//! Owned directly by [`crate::app::ConnApp`] so Orbit fleet and profile notices stay alive even
-//! when the Tasks panel is not mounted, and shared with bundled web panels subscribing to
-//! `GET /conn/events` (`conn.events.orbit_tasks`).
+//! Owned directly by `ConnApp` so Orbit fleet and profile notices stay alive even
+//! when the Tasks panel is not mounted, and shared with bundled web panels subscribing
+//! to `GET /conn/events` (`conn.events.orbit_tasks`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,14 +24,14 @@ fn build_client() -> Result<OrbitTasksClient, String> {
             scenario,
         ))));
     }
-    if cfg!(test) {
+    if conn_ui::in_test() {
         return Err("Orbit Tasks live client disabled in tests".to_owned());
     }
     OrbitTasksClient::live().map_err(|err| err.to_string())
 }
 
 /// Shared Orbit Tasks client + NATS realtime follower managed at app lifetime.
-pub(crate) struct OrbitTasksRuntime {
+pub struct OrbitTasksRuntime {
     client: Option<OrbitTasksClient>,
     follower: Option<TasksFollower>,
 }
@@ -46,21 +46,21 @@ impl fmt::Debug for OrbitTasksRuntime {
 }
 
 impl OrbitTasksRuntime {
-    /// Starts the shared Orbit Tasks client and background NATS follower on [`crate::live::RT`].
+    /// Starts the shared Orbit Tasks client and background NATS follower on [`conn_ui::RT`].
     #[must_use]
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         let client = build_client().ok();
         let follower = client
             .as_ref()
-            .map(|c| follow_orbit_tasks(crate::live::RT.handle(), c.clone()));
+            .map(|c| follow_orbit_tasks(conn_ui::RT.handle(), c.clone()));
         Self { client, follower }
     }
 
     /// Creates a runtime backed by an explicit client (without starting a live NATS socket unless
     /// desired) for unit tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn for_test_client(client: OrbitTasksClient) -> Self {
+    pub fn for_test_client(client: OrbitTasksClient) -> Self {
         Self {
             client: Some(client),
             follower: None,
@@ -69,13 +69,13 @@ impl OrbitTasksRuntime {
 
     /// Subscribes to app-wide Orbit Gateway NATS events (`FleetChanged`, `ProfileChanged`).
     #[must_use]
-    pub(crate) fn subscribe_orbit_events(&self) -> Option<broadcast::Receiver<OrbitRealtimeEvent>> {
+    pub fn subscribe_orbit_events(&self) -> Option<broadcast::Receiver<OrbitRealtimeEvent>> {
         self.follower.as_ref().map(TasksFollower::subscribe_events)
     }
 
     /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
     /// shared Orbit NATS follower so `PROFILE_NOTICES` broadcasts arrive live.
-    pub(crate) fn set_orbit_profile_channel(&self, channel: Option<String>) {
+    pub fn set_orbit_profile_channel(&self, channel: Option<String>) {
         if let Some(follower) = &self.follower {
             follower.set_profile_channel(channel);
         }
@@ -83,15 +83,13 @@ impl OrbitTasksRuntime {
 
     /// Subscribes to task list/detail invalidation events emitted by the shared follower.
     #[must_use]
-    pub(crate) fn subscribe_task_invalidations(
-        &self,
-    ) -> Option<broadcast::Receiver<TasksInvalidation>> {
+    pub fn subscribe_task_invalidations(&self) -> Option<broadcast::Receiver<TasksInvalidation>> {
         self.client.as_ref().map(OrbitTasksClient::subscribe)
     }
 
     /// Returns a watch receiver tracking the shared follower's [`TasksLiveStatus`].
     #[must_use]
-    pub(crate) fn live_status(&self) -> Option<watch::Receiver<TasksLiveStatus>> {
+    pub fn live_status(&self) -> Option<watch::Receiver<TasksLiveStatus>> {
         self.follower.as_ref().map(TasksFollower::status)
     }
 }

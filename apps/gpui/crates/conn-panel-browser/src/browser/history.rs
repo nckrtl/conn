@@ -72,14 +72,14 @@ impl BrowserHistory {
         // A test runs on a thread of its own with a deterministic scheduler. One store for the
         // whole process would let a change in one test wake the panels of another, on a thread
         // that scheduler does not own, so tests get a store per thread.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             thread_local! {
                 static GLOBAL: BrowserHistory = BrowserHistory::open(None);
             }
             GLOBAL.with(Self::clone)
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             static GLOBAL: std::sync::OnceLock<BrowserHistory> = std::sync::OnceLock::new();
             GLOBAL
@@ -547,7 +547,7 @@ fn evict_excess_projects(by_project: &mut ByProject) {
 
 /// `browser-history.json` beside the other `conn-gpui` files, or under `CONN_GPUI_CONFIG_DIR`.
 /// Tests keep nothing on disk: they open their stores in memory.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn history_file_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CONN_GPUI_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("browser-history.json"));

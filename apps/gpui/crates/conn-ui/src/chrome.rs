@@ -858,3 +858,145 @@ pub fn dropdown_glass_shadow(tokens: &Tokens) -> gpui_kit::BoxShadow {
         inset: false,
     }
 }
+
+/// `focus-visible:ring-2 ring-inset ring-ring`: the ring a keyboard-focused row shows.
+#[must_use]
+pub fn focus_ring(tokens: &Tokens) -> gpui_kit::BoxShadow {
+    gpui_kit::BoxShadow {
+        color: crate::theme::hsla(tokens.ring),
+        offset: gpui_kit::point(px(0.0), px(0.0)),
+        blur_radius: px(0.0),
+        spread_radius: px(2.0),
+        inset: true,
+    }
+}
+
+/// Exposed top corners are 24px, concentric with the 32px pill toolbars and their 8px inset.
+const SHELL_TOP_CORNER_PX: f32 = 24.0;
+
+/// Which horizontal edges of an inset card join an adjacent panel across a
+/// `1px` two-tone seam divider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardJoin {
+    /// True when a panel sits immediately to the left across a seam divider.
+    pub left: bool,
+    /// True when a panel sits immediately to the right across a seam divider.
+    pub right: bool,
+}
+
+impl CardJoin {
+    #[must_use]
+    pub fn corners(
+        self,
+        geometry: &conn_theme::ShellGeometry,
+    ) -> gpui_kit::Corners<gpui_kit::Pixels> {
+        let top = px(SHELL_TOP_CORNER_PX);
+        let bottom = px(geometry.shell_corner_px);
+        gpui_kit::Corners {
+            top_left: if self.left {
+                gpui_kit::Pixels::ZERO
+            } else {
+                top
+            },
+            bottom_left: if self.left {
+                gpui_kit::Pixels::ZERO
+            } else {
+                bottom
+            },
+            top_right: if self.right {
+                gpui_kit::Pixels::ZERO
+            } else {
+                top
+            },
+            bottom_right: if self.right {
+                gpui_kit::Pixels::ZERO
+            } else {
+                bottom
+            },
+        }
+    }
+}
+
+/// The shell measures the card content during layout. CEF frames touching its corners
+/// use the same radii, even when a toolbar or footer separates one edge from the card.
+#[derive(Clone, Debug, Default)]
+pub struct CardClip(std::rc::Rc<std::cell::Cell<CardContent>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CardContent {
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    corners: gpui_kit::Corners<gpui_kit::Pixels>,
+}
+
+impl CardClip {
+    pub fn set(
+        &self,
+        bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+        corners: gpui_kit::Corners<gpui_kit::Pixels>,
+    ) {
+        self.0.set(CardContent { bounds, corners });
+    }
+
+    #[must_use]
+    pub fn frame_corners(
+        &self,
+        frame: gpui_kit::Bounds<gpui_kit::Pixels>,
+    ) -> gpui_kit::Corners<gpui_kit::Pixels> {
+        let card = self.0.get();
+        let radius = |corner| {
+            if frame.corner(corner) == card.bounds.corner(corner) {
+                card.corners.corner(corner)
+            } else {
+                gpui_kit::Pixels::ZERO
+            }
+        };
+        gpui_kit::Corners {
+            top_left: radius(gpui_kit::Anchor::TopLeft),
+            top_right: radius(gpui_kit::Anchor::TopRight),
+            bottom_left: radius(gpui_kit::Anchor::BottomLeft),
+            bottom_right: radius(gpui_kit::Anchor::BottomRight),
+        }
+    }
+}
+
+/// The padding between a timeline card's edge and its body.
+pub const CARD_INSET_PX: f32 = 3.0;
+/// A timeline card's corner radius; its body's is this less the inset.
+pub const CARD_RADIUS_PX: f32 = 14.0;
+pub const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
+
+/// `menu.tsx` popup geometry (`rounded-xl`, `p-1`, `min-w-[10rem]`), rows
+/// `min-h-7 rounded-lg px-2 py-1 gap-2 text-sm`.
+pub const MENU_RADIUS_PX: f32 = 12.0;
+pub const MENU_ROW_RADIUS_PX: f32 = 8.0;
+pub const MENU_ROW_HEIGHT_PX: f32 = 28.0;
+pub const MENU_MIN_WIDTH_PX: f32 = 180.0;
+pub const MENU_FONT_PX: f32 = 14.0;
+pub const MENU_LINE_PX: f32 = 20.0;
+pub const MENU_ICON_PX: f32 = 16.0;
+/// Row icons draw at 80% opacity; disabled rows at 64%.
+pub const MENU_ICON_OPACITY: f32 = 0.8;
+pub const MENU_DISABLED_OPACITY: f32 = 0.64;
+
+/// Floating `dropdown-glass` menu surface container.
+#[must_use]
+pub fn menu_surface(id: SharedString, tokens: &Tokens) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_w(px(MENU_MIN_WIDTH_PX))
+        .p(px(4.0))
+        .rounded(px(MENU_RADIUS_PX))
+        .bg(crate::theme::hsla(tokens.popover))
+        .border_1()
+        .border_color(crate::theme::hsla(tokens.foreground.with_alpha(0.08)))
+        .shadow(vec![dropdown_glass_shadow(tokens)])
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation()
+        })
+}

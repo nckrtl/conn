@@ -9,11 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::a11y::ConnA11yExt as _;
 use crate::runtime_warmup;
 use crate::screen_anchor;
 use conn_client::Connection;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 use conn_desktop::vault::VaultClient;
 use conn_desktop::vault::{PasskeyAnchor, PasskeyError};
 use conn_desktop::vault::{
@@ -22,6 +21,7 @@ use conn_desktop::vault::{
 };
 use conn_state::AnnotationRecord;
 use conn_theme::Tokens;
+use conn_ui::a11y::ConnA11yExt as _;
 use conn_web::{
     BrowserView, ContextMenuEvent, CursorKind, Modifiers as WebModifiers,
     MouseButton as WebMouseButton, NewTabRequest, Rect as WebRect, WebRuntime, WebRuntimeState,
@@ -40,22 +40,22 @@ use gpui_kit::{
     ScrollEvent, Task, TouchPhase, canvas,
 };
 
-use super::annotations::{
-    AnnotationAction, AnnotationSubject, AnnotationUiState, QueuePopoverAnchor,
-    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_queue_popover,
-};
 use super::annotator_surfaces::{self, SurfaceHitTester};
 use super::browser_context_menu::{MenuActions, OpenMenu, render_context_menu};
 use super::browser_inline_logins::{
     self as inline, InlineEvent, InlineLogins, KeyOutcome, PickerActions, RowAction,
 };
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
-use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
-use super::color::to_hsla;
-use super::header::superhero_icon;
-#[cfg(feature = "panel-web-toolbar")]
-use super::web_toolbar::{WebToolbar, host_script};
 use crate::preview_host::{BrowserHandle, PageFacts};
+use conn_annotations::{
+    AnnotationAction, AnnotationSubject, AnnotationUiState, QueuePopoverAnchor,
+    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_queue_popover,
+};
+#[cfg(feature = "panel-web-toolbar")]
+use conn_panel_web_toolbar::{WebToolbar, host_script};
+use conn_ui::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 mod favicons;
 mod history;
@@ -81,7 +81,7 @@ const ADDRESS_PLACEHOLDER: &str = "Search or enter URL";
 const SCROLL_LINE_PX: f32 = 40.0;
 const OVERLAY_RPC_PREFIX: &str = "__CONN_OVERLAY_RPC__:";
 const BROWSER_OVERLAY_BRIDGE_JS: &str = include_str!("browser_overlay_bridge.js");
-const CONN_ANNOTATION_OVERLAY_JS: &str = include_str!("../../assets/annotation-overlay/inject.js");
+const CONN_ANNOTATION_OVERLAY_JS: &str = include_str!("../assets/annotation-overlay/inject.js");
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -179,7 +179,7 @@ enum BrowserOverlayEvent {
 
 /// Why a browser is told to load an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Navigation {
+pub enum Navigation {
     /// The user opened it: the address bar, a link in chat, a Recently used row, an Open URL route.
     /// It goes into the history.
     User,
@@ -190,7 +190,7 @@ pub(crate) enum Navigation {
 
 /// What a browser tab tells its host.
 #[derive(Clone, Debug)]
-pub(crate) enum BrowserTabEvent {
+pub enum BrowserTabEvent {
     /// The tab's title (page title or host) changed.
     TitleChanged,
     /// The page's committed address changed: typed, a link, a redirect, back or forward.
@@ -228,21 +228,21 @@ static NEXT_ANNOTATOR_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 /// so [`super::declarative_browser::DeclarativeBrowserPanel`] only repaints its toolbar
 /// when toolbar-visible state changes, never on 60fps CEF page frames.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct BrowserChromeSnapshot {
-    pub(crate) annotating: bool,
-    pub(crate) queue_open: bool,
-    pub(crate) project_ready: bool,
-    pub(crate) confirming_remove: bool,
-    pub(crate) annotations_revision: u64,
-    pub(crate) vault_open: bool,
-    pub(crate) passkey_active: bool,
-    pub(crate) is_https: bool,
+pub struct BrowserChromeSnapshot {
+    pub annotating: bool,
+    pub queue_open: bool,
+    pub project_ready: bool,
+    pub confirming_remove: bool,
+    pub annotations_revision: u64,
+    pub vault_open: bool,
+    pub passkey_active: bool,
+    pub is_https: bool,
 }
 
 /// Browser right-panel surface with navigation toolbar, soft URL field, and
 /// on-demand CEF offscreen-rendered view.
-pub(crate) struct BrowserPanel {
-    card_clip: crate::shell::CardClip,
+pub struct BrowserPanel {
+    card_clip: conn_ui::chrome::CardClip,
     tokens: Tokens,
     connection: Option<Connection>,
     project_id: Option<String>,
@@ -301,7 +301,7 @@ pub(crate) struct BrowserPanel {
     /// screen, so Vault can open its panel there.
     window_handle: Option<gpui_kit::AnyWindowHandle>,
     /// Replies sent to the page's passkey shim, view or not, so tests can read them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     passkey_replies: RefCell<Vec<String>>,
     /// The Laravel debug bar under the page (`x-toolbar` headers and `__LARAVEL_TOOLBAR_DATA__`).
     #[cfg(feature = "panel-web-toolbar")]
@@ -330,30 +330,30 @@ pub(crate) struct BrowserPanel {
     /// The address last reported with [`BrowserTabEvent::AddressChanged`].
     reported_url: String,
     /// `__connAnnotationsChanged` calls, CEF view or not, so tests can count them.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     annotation_scripts: Cell<usize>,
     /// What the page's overlay was answered, by request id, so tests can read it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     overlay_replies: std::cell::RefCell<Vec<(String, Result<serde_json::Value, String>)>>,
     /// A page loaded while hidden; its bridge and pins go in when it shows.
     load_injection_pending: bool,
     /// A page started loading while hidden; the debug bar's host script goes in when it shows.
     host_script_pending: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     host_scripts: Cell<usize>,
     /// The automation hook needs this page while it is hidden, so its view is made anyway.
     view_while_hidden: Rc<Cell<bool>>,
     /// Preview requests the automation hook sent this page, view or not.
-    #[cfg(all(test, feature = "automation"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "automation"))]
     preview_requests: Cell<usize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     bridge_injections: Cell<usize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     overlay_injections: Cell<usize>,
     /// Fields the Vault fill path put into the page, in order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     filled: RefCell<Vec<VaultLoginField>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
 }
 
@@ -376,10 +376,10 @@ impl fmt::Debug for BrowserPanel {
 }
 
 impl BrowserPanel {
-    pub(crate) fn new(
+    pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -495,7 +495,7 @@ impl BrowserPanel {
             passkeys: PasskeyGate::default(),
             passkey_token: passkeys::SharedToken::default(),
             window_handle: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             passkey_replies: RefCell::new(Vec::new()),
             #[cfg(feature = "panel-web-toolbar")]
             laravel_toolbar,
@@ -509,24 +509,24 @@ impl BrowserPanel {
             host_handle: Arc::new(BrowserHandle::default()),
             reported_title: String::new(),
             reported_url: String::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             annotation_scripts: Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             overlay_replies: std::cell::RefCell::default(),
             load_injection_pending: false,
             host_script_pending: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             host_scripts: Cell::new(0),
             view_while_hidden: Rc::new(Cell::new(false)),
-            #[cfg(all(test, feature = "automation"))]
+            #[cfg(all(any(test, feature = "test-support"), feature = "automation"))]
             preview_requests: Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             bridge_injections: Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             overlay_injections: Cell::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             filled: RefCell::new(Vec::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
         }
         .with_reported_title()
@@ -558,7 +558,7 @@ impl BrowserPanel {
     /// runs on (so a page on that host is the page on `localhost`). An absent or empty key means
     /// the context is still loading: addresses opened meanwhile wait and are recorded once it is
     /// known. The history is the app's own, so this is also where the new-tab rows come from.
-    pub(crate) fn set_history_context(
+    pub fn set_history_context(
         &mut self,
         project_key: Option<String>,
         environment_hostname: Option<String>,
@@ -624,14 +624,14 @@ impl BrowserPanel {
     }
 
     /// The project key this panel keeps its history under, once the app named it.
-    #[cfg(test)]
-    pub(crate) fn history_context_for_test(&self) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_context_for_test(&self) -> Option<String> {
         self.visits.project_key().map(str::to_owned)
     }
 
     /// `(address, title)` of the pages the app's history holds under `key`, newest first.
-    #[cfg(test)]
-    pub(crate) fn history_for_test(key: &str) -> Vec<(String, Option<String>)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn history_for_test(key: &str) -> Vec<(String, Option<String>)> {
         BrowserHistory::global()
             .recent(key, history::MAX_ENTRIES_PER_PROJECT)
             .into_iter()
@@ -639,65 +639,61 @@ impl BrowserPanel {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn target_url(&self) -> &str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn target_url(&self) -> &str {
         &self.url
     }
 
-    #[cfg(test)]
-    pub(crate) fn visible_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn visible_for_test(&self) -> bool {
         self.visible.get()
     }
 
     /// Feeds the page's watcher message (the JSON `credentialInline` carries) as the console
     /// bridge would after parsing. Malformed ones are dropped, as there.
-    #[cfg(test)]
-    pub(crate) fn inline_event_for_test(
-        &mut self,
-        event: &serde_json::Value,
-        cx: &mut Context<'_, Self>,
-    ) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inline_event_for_test(&mut self, event: &serde_json::Value, cx: &mut Context<'_, Self>) {
         if let Some(event) = inline::parse_inline_event(event) {
             self.on_inline_event(event, cx);
         }
     }
 
     /// A plain key press; `true` when the picker took it.
-    #[cfg(test)]
-    pub(crate) fn inline_key_for_test(&mut self, key: &str, cx: &mut Context<'_, Self>) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inline_key_for_test(&mut self, key: &str, cx: &mut Context<'_, Self>) -> bool {
         self.handle_inline_key(key, cx)
     }
 
-    #[cfg(test)]
-    pub(crate) fn inline_shown_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inline_shown_for_test(&self) -> bool {
         self.inline_logins.shown()
     }
 
     /// The picker's rows as their accessible labels.
-    #[cfg(test)]
-    pub(crate) fn inline_labels_for_test(&self) -> Vec<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn inline_labels_for_test(&self) -> Vec<String> {
         self.inline_logins.labels()
     }
 
-    #[cfg(test)]
-    pub(crate) fn filled_for_test(&self) -> Vec<VaultLoginField> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn filled_for_test(&self) -> Vec<VaultLoginField> {
         self.filled.borrow().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn annotations_for_test(&self) -> &AnnotationUiState {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn annotations_for_test(&self) -> &AnnotationUiState {
         &self.annotations
     }
 
-    #[cfg(test)]
-    pub(crate) fn focus_for_test(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn focus_for_test(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         window.focus(&self.focus_handle, cx);
     }
 
     /// A request from the page's annotation overlay (`__CONN_ANNOTATIONS__.submit` and the
     /// others), as the page sends it.
-    #[cfg(test)]
-    pub(crate) fn overlay_rpc_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn overlay_rpc_for_test(
         &mut self,
         request_id: &str,
         op: &str,
@@ -708,25 +704,23 @@ impl BrowserPanel {
     }
 
     /// What the page's overlay was answered so far.
-    #[cfg(test)]
-    pub(crate) fn overlay_replies_for_test(
-        &self,
-    ) -> Vec<(String, Result<serde_json::Value, String>)> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn overlay_replies_for_test(&self) -> Vec<(String, Result<serde_json::Value, String>)> {
         self.overlay_replies.borrow().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn annotation_scripts(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn annotation_scripts(&self) -> usize {
         self.annotation_scripts.get()
     }
 
-    #[cfg(test)]
-    pub(crate) fn project_for_test(&self) -> Option<&str> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn project_for_test(&self) -> Option<&str> {
         self.project_id.as_deref()
     }
 
     /// The tab strip's title (`surfaceTitle`): the page title, else its host, else Browser.
-    pub(crate) fn tab_title(&self) -> String {
+    pub fn tab_title(&self) -> String {
         let view = self.view.borrow();
         match view.as_ref() {
             Some(view) => conn_state::browser_tab_title(&view.title(), &view.url()),
@@ -797,7 +791,7 @@ impl BrowserPanel {
 
     /// Shares the tab's handle with the preview host, so one handle serves the tab for as long
     /// as the tab lives.
-    pub(crate) fn set_host_handle(&mut self, handle: Arc<BrowserHandle>) {
+    pub fn set_host_handle(&mut self, handle: Arc<BrowserHandle>) {
         if !Arc::ptr_eq(&self.host_handle, &handle) {
             self.host_handle.set_control(None);
         }
@@ -807,19 +801,19 @@ impl BrowserPanel {
     }
 
     /// Returns the shared [`BrowserHandle`] attached to this panel.
-    #[cfg(test)]
-    pub(crate) fn host_handle(&self) -> Arc<BrowserHandle> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_handle(&self) -> Arc<BrowserHandle> {
         Arc::clone(&self.host_handle)
     }
 
     /// Detaches the current [`BrowserHandle`] (used when a declarative surface is unbound).
-    pub(crate) fn clear_host_handle(&mut self) {
+    pub fn clear_host_handle(&mut self) {
         self.host_handle.set_control(None);
         self.host_handle = Arc::new(BrowserHandle::default());
     }
 
     /// Hides the built-in toolbar row when `DeclarativeBrowserPanel` supplies the toolbar chrome.
-    pub(crate) fn set_hide_toolbar(&mut self, hide: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_hide_toolbar(&mut self, hide: bool, cx: &mut Context<'_, Self>) {
         if self.hide_toolbar != hide {
             self.hide_toolbar = hide;
             cx.notify();
@@ -828,19 +822,19 @@ impl BrowserPanel {
 
     /// Returns whether page annotation mode is currently active.
     #[must_use]
-    pub(crate) fn is_annotating(&self) -> bool {
+    pub fn is_annotating(&self) -> bool {
         self.annotations.annotating
     }
 
     /// Returns the persisted color-scheme override for this page.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn color_scheme(&self) -> conn_panel_proto::ColorScheme {
+    pub fn color_scheme(&self) -> conn_panel_proto::ColorScheme {
         self.color_scheme
     }
 
     /// Sets the page's emulated `prefers-color-scheme` via CDP and persists it across view creation.
-    pub(crate) fn set_color_scheme(
+    pub fn set_color_scheme(
         &mut self,
         scheme: conn_panel_proto::ColorScheme,
         cx: &mut Context<'_, Self>,
@@ -853,7 +847,7 @@ impl BrowserPanel {
     }
 
     /// Queues an initial URL before CEF creates a view, if the tab is still blank.
-    pub(crate) fn queue_initial_url(&mut self, url: String) -> bool {
+    pub fn queue_initial_url(&mut self, url: String) -> bool {
         if self.view.borrow().is_none() && is_blank_page(&self.url) {
             self.url = normalize_url(&url);
             self.user_load = !is_blank_page(&self.url);
@@ -864,11 +858,7 @@ impl BrowserPanel {
     }
 
     /// Syncs navigation facts after an external `preview_host` agent operation.
-    pub(crate) fn sync_from_agent(
-        &mut self,
-        navigated_url: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn sync_from_agent(&mut self, navigated_url: Option<String>, cx: &mut Context<'_, Self>) {
         if let Some(url) = navigated_url
             && (self.view.borrow().is_none() || is_blank_page(&self.current_url()))
             && self.url != url
@@ -881,7 +871,7 @@ impl BrowserPanel {
     }
 
     /// Dismisses host-rendered toolbar popovers (annotations queue and Vault logins).
-    pub(crate) fn dismiss_chrome_popovers(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn dismiss_chrome_popovers(&mut self, cx: &mut Context<'_, Self>) {
         let mut changed = false;
         if self.annotations.queue_open || self.annotations.confirming_remove {
             self.annotations.queue_open = false;
@@ -899,7 +889,7 @@ impl BrowserPanel {
 
     /// Snapshot of toolbar-visible host chrome state for declarative host change detection.
     #[must_use]
-    pub(crate) fn chrome_snapshot(&self) -> BrowserChromeSnapshot {
+    pub fn chrome_snapshot(&self) -> BrowserChromeSnapshot {
         BrowserChromeSnapshot {
             annotating: self.annotations.annotating,
             queue_open: self.annotations.queue_open,
@@ -914,10 +904,7 @@ impl BrowserPanel {
 
     /// Authoritative navigation snapshot formatted for `conn-browser-panel`.
     #[must_use]
-    pub(crate) fn nav_state_for_declarative(
-        &self,
-        surface_id: &str,
-    ) -> conn_panel_proto::PanelInbound {
+    pub fn nav_state_for_declarative(&self, surface_id: &str) -> conn_panel_proto::PanelInbound {
         let url = self.current_url();
         let blank = is_blank_page(&url);
         let (title, loading, can_go_back, can_go_forward) = {
@@ -944,29 +931,25 @@ impl BrowserPanel {
     }
 
     /// A page the view committed while no frame ran, as the CEF view reports one in tests.
-    #[cfg(test)]
-    pub(crate) fn commit_url_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commit_url_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
         self.url = url.to_owned();
         self.report_title(cx);
     }
 
-    pub(crate) fn set_connection(
-        &mut self,
-        connection: Option<Connection>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         self.connection = connection;
         cx.notify();
     }
 
     /// The Laravel debug bar entity, for the host to follow its events.
     #[cfg(feature = "panel-web-toolbar")]
-    pub(crate) fn laravel_toolbar(&self) -> Entity<WebToolbar> {
+    pub fn laravel_toolbar(&self) -> Entity<WebToolbar> {
         self.laravel_toolbar.clone()
     }
 
     /// The Conn server the thread runs on: the debug bar changes only its Orbit Instance.
-    pub(crate) fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
+    pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-web-toolbar")]
         self.laravel_toolbar
             .update(cx, |bar, cx| bar.set_environment(environment_id, cx));
@@ -975,7 +958,7 @@ impl BrowserPanel {
     }
 
     /// The workspace root: the debug bar opens source files only inside it.
-    pub(crate) fn set_workspace_root(&mut self, root: Option<String>, cx: &mut Context<'_, Self>) {
+    pub fn set_workspace_root(&mut self, root: Option<String>, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-web-toolbar")]
         self.laravel_toolbar.update(cx, |bar, cx| {
             bar.set_project_root(root.map(std::path::PathBuf::from), cx);
@@ -984,7 +967,7 @@ impl BrowserPanel {
         let _ = (root, cx);
     }
 
-    pub(crate) fn set_project(&mut self, project_id: Option<String>, cx: &mut Context<'_, Self>) {
+    pub fn set_project(&mut self, project_id: Option<String>, cx: &mut Context<'_, Self>) {
         if self.project_id != project_id {
             self.project_id = project_id;
             self.notify_overlay_annotations_changed();
@@ -992,7 +975,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn sync_annotations(
+    pub fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
         project_ready: bool,
@@ -1011,17 +994,13 @@ impl BrowserPanel {
     }
 
     /// Where the page is drawn, once it has been.
-    pub(crate) fn web_bounds(&self) -> Option<WebRect> {
+    pub fn web_bounds(&self) -> Option<WebRect> {
         self.last_bounds.get()
     }
 
     /// Makes this page's view while it is hidden, at `bounds` if it was never drawn, so an agent
     /// can act on a tab that is not on screen.
-    pub(crate) fn make_view_while_hidden(
-        &mut self,
-        bounds: Option<WebRect>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn make_view_while_hidden(&mut self, bounds: Option<WebRect>, cx: &mut Context<'_, Self>) {
         self.view_while_hidden.set(true);
         if self.last_bounds.get().is_none() {
             self.last_bounds.set(bounds);
@@ -1040,13 +1019,13 @@ impl BrowserPanel {
         self.maybe_create_view_deferred(cx);
     }
 
-    #[cfg(all(test, feature = "automation"))]
-    pub(crate) fn preview_requests(&self) -> usize {
+    #[cfg(all(any(test, feature = "test-support"), feature = "automation"))]
+    pub fn preview_requests(&self) -> usize {
         self.preview_requests.get()
     }
 
     /// The page's address now, else the one it was asked to load.
-    pub(crate) fn page_url(&self) -> String {
+    pub fn page_url(&self) -> String {
         self.current_url()
     }
 
@@ -1145,7 +1124,7 @@ impl BrowserPanel {
 
     /// Answers the page's shim.
     fn reply_passkey(&self, id: &str, result: &Result<String, PasskeyError>) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.passkey_replies.borrow_mut().push(match result {
             Ok(credential) => format!("{id}:ok:{credential}"),
             Err(error) => format!("{id}:{}", error.name()),
@@ -1233,12 +1212,12 @@ impl BrowserPanel {
     }
 
     /// Runs the ceremony in Vault off the UI thread. Aborting the task closes the pipe.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn run_vault_passkey(
         request: passkeys::Admitted,
         anchor: Option<PasskeyAnchor>,
     ) -> tokio::task::JoinHandle<Result<String, PasskeyError>> {
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             VaultClient::new()
                 .passkey(request.mode, &request.url, &request.options, anchor)
                 .await
@@ -1246,16 +1225,16 @@ impl BrowserPanel {
     }
 
     /// Tests never reach the real Vault: the options say what the stand-in does.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn run_vault_passkey(
         request: passkeys::Admitted,
         _anchor: Option<PasskeyAnchor>,
     ) -> tokio::task::JoinHandle<Result<String, PasskeyError>> {
-        crate::live::RT.spawn(async move { passkeys::stub_vault(&request).await })
+        conn_ui::RT.spawn(async move { passkeys::stub_vault(&request).await })
     }
 
-    #[cfg(test)]
-    pub(crate) fn passkey_message_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_message_for_test(
         &mut self,
         (token, op, id): (&str, &str, &str),
         (mode, options): (&str, &str),
@@ -1273,29 +1252,29 @@ impl BrowserPanel {
     }
 
     /// Makes the page's token as the browser does when a document starts.
-    #[cfg(test)]
-    pub(crate) fn document_start_for_test(&self, url: &str) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn document_start_for_test(&self, url: &str) -> Option<String> {
         passkeys::document_script(url, &self.passkey_token)
     }
 
-    #[cfg(test)]
-    pub(crate) fn passkey_token_for_test(&self) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_token_for_test(&self) -> Option<String> {
         self.page_passkey_token()
     }
 
-    #[cfg(test)]
-    pub(crate) fn passkey_replies_for_test(&self) -> Vec<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_replies_for_test(&self) -> Vec<String> {
         self.passkey_replies.borrow().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn passkey_waiting_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn passkey_waiting_for_test(&self) -> bool {
         self.passkeys.is_active()
     }
 
     fn inject_host_script(&mut self) {
         self.host_script_pending = false;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.host_scripts.set(self.host_scripts.get() + 1);
         #[cfg(feature = "panel-web-toolbar")]
         if let Some(view) = self.view.borrow().as_ref() {
@@ -1303,13 +1282,13 @@ impl BrowserPanel {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_start_for_test(&mut self, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_start_for_test(&mut self, cx: &mut Context<'_, Self>) {
         self.on_load_start(cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn host_scripts_for_test(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn host_scripts_for_test(&self) -> usize {
         self.host_scripts.get()
     }
 
@@ -1319,19 +1298,19 @@ impl BrowserPanel {
         self.maybe_show_existing_pins();
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_end_for_test(&mut self, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_end_for_test(&mut self, cx: &mut Context<'_, Self>) {
         self.on_load_end(cx);
     }
 
     /// Bridge and overlay injections so far, CEF view or not.
-    #[cfg(test)]
-    pub(crate) fn injections_for_test(&self) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn injections_for_test(&self) -> (usize, usize) {
         (self.bridge_injections.get(), self.overlay_injections.get())
     }
 
     fn ensure_bridge_injected(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.bridge_injections.set(self.bridge_injections.get() + 1);
         if let Some(view) = self.view.borrow().as_ref() {
             view.execute_javascript(BROWSER_OVERLAY_BRIDGE_JS);
@@ -1339,7 +1318,7 @@ impl BrowserPanel {
     }
 
     fn ensure_overlay_injected(&self, force: bool) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.overlay_injections
             .set(self.overlay_injections.get() + 1);
         let guard = self.view.borrow();
@@ -1361,11 +1340,11 @@ impl BrowserPanel {
 
     /// Evaluates JS in the active CEF page and returns its JSON result via the bridge.
     #[cfg(feature = "automation")]
-    pub(crate) fn start_preview_eval(
+    pub fn start_preview_eval(
         &mut self,
         expression: &str,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.preview_requests.set(self.preview_requests.get() + 1);
         self.ensure_bridge_injected();
         let guard = self.view.borrow();
@@ -1386,12 +1365,12 @@ impl BrowserPanel {
 
     /// Runs a structured `preview_*` helper (`snapshot` or `act`) in the active CEF page.
     #[cfg(feature = "automation")]
-    pub(crate) fn start_preview_call(
+    pub fn start_preview_call(
         &mut self,
         op: &str,
         params: &serde_json::Value,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.preview_requests.set(self.preview_requests.get() + 1);
         self.ensure_bridge_injected();
         let guard = self.view.borrow();
@@ -1413,7 +1392,7 @@ impl BrowserPanel {
 
     /// Saves the active CEF view's latest BGRA frame as a PNG file.
     #[cfg(feature = "automation")]
-    pub(crate) fn save_browser_screenshot(
+    pub fn save_browser_screenshot(
         &self,
         path: &std::path::Path,
     ) -> Result<serde_json::Value, String> {
@@ -1482,12 +1461,12 @@ impl BrowserPanel {
 
     /// Lists the Vault logins of `url` off the UI thread. The toolbar popover and the inline
     /// picker both look up this way.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn lookup_vault_logins(
         url: String,
         allow_unlock: bool,
     ) -> tokio::task::JoinHandle<VaultLoginsResponse> {
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             inline::bounded_lookup(
                 allow_unlock,
                 VaultClient::new().list_logins(&url, allow_unlock),
@@ -1497,25 +1476,25 @@ impl BrowserPanel {
     }
 
     /// Tests never reach the real Vault: canned answers by host.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn lookup_vault_logins(
         url: String,
         allow_unlock: bool,
     ) -> tokio::task::JoinHandle<VaultLoginsResponse> {
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             inline::bounded_lookup(allow_unlock, inline::stub_lookup(url, allow_unlock)).await
         })
     }
 
     /// Reads one field of a Vault login off the UI thread.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn lookup_vault_fill(
         url: String,
         origin: String,
         item_id: String,
         field: VaultLoginField,
     ) -> tokio::task::JoinHandle<VaultLoginFillLookup> {
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             VaultClient::new()
                 .login_credential(&url, &origin, &item_id, field)
                 .await
@@ -1523,14 +1502,14 @@ impl BrowserPanel {
     }
 
     /// Tests never reach the real Vault: canned answers by login id.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn lookup_vault_fill(
         _url: String,
         _origin: String,
         item_id: String,
         _field: VaultLoginField,
     ) -> tokio::task::JoinHandle<VaultLoginFillLookup> {
-        crate::live::RT.spawn(async move { inline::stub_fill(&item_id) })
+        conn_ui::RT.spawn(async move { inline::stub_fill(&item_id) })
     }
 
     /// A lookup that could not run reads as a Vault error.
@@ -1609,12 +1588,12 @@ impl BrowserPanel {
                     return false;
                 }
                 self.ensure_bridge_injected();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 self.filled.borrow_mut().push(field);
                 let guard = self.view.borrow();
                 let Some(view) = guard.as_ref() else {
                     // No Chromium view to fill, as in tests: the lookup itself succeeded.
-                    return cfg!(test);
+                    return conn_ui::in_test();
                 };
                 let field_json =
                     serde_json::to_string(field.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
@@ -1807,7 +1786,7 @@ impl BrowserPanel {
     }
 
     fn notify_overlay_annotations_changed(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.annotation_scripts
             .set(self.annotation_scripts.get() + 1);
         if let Some(view) = self.view.borrow().as_ref() {
@@ -1830,7 +1809,7 @@ impl BrowserPanel {
     }
 
     fn reply_overlay_rpc(&self, request_id: &str, result: Result<serde_json::Value, String>) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.overlay_replies
             .borrow_mut()
             .push((request_id.to_owned(), result.clone()));
@@ -1910,7 +1889,7 @@ impl BrowserPanel {
                 // The shell saves the pin in the thread that owns this tab and answers here. A
                 // refusal reaches the page's overlay, which keeps the pin with the error.
                 let panel = cx.entity().downgrade();
-                let reply = super::annotations::CreateReply::new(move |result, cx| {
+                let reply = conn_annotations::CreateReply::new(move |result, cx| {
                     let outcome = result.and_then(|record| {
                         serde_json::to_value(&record).map_err(|e| e.to_string())
                     });
@@ -1954,7 +1933,7 @@ impl BrowserPanel {
                     scope: None,
                 };
                 cx.spawn(async move |this, cx| {
-                    let outcome = crate::live::RT
+                    let outcome = conn_ui::RT
                         .spawn(async move {
                             conn.call::<conn_contract::AnnotationRemoveInput, conn_contract::AnnotationRemoveResult>(
                                 "annotations.remove",
@@ -1975,7 +1954,7 @@ impl BrowserPanel {
             "dictation" => {
                 let origin = self.current_origin();
                 cx.spawn(async move |this, cx| {
-                    let ok = crate::live::RT
+                    let ok = conn_ui::RT
                         .spawn(async move {
                             let Ok(mut client) =
                                 conn_desktop::operator::OperatorClient::from_config()
@@ -2008,7 +1987,7 @@ impl BrowserPanel {
                     .to_owned();
                 let origin = self.current_origin();
                 cx.spawn(async move |this, cx| {
-                    let value = crate::live::RT
+                    let value = conn_ui::RT
                         .spawn(async move {
                             use conn_desktop::operator::{
                                 DictationStart, DictationWait, OperatorClient,
@@ -2065,7 +2044,7 @@ impl BrowserPanel {
 
     /// Shows or hides the browser panel. When hidden, CEF stops painting; when
     /// shown again, painting resumes without reloading.
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible.get() != visible {
             self.visible.set(visible);
             apply_hidden(&self.view, &self.applied_hidden, !visible);
@@ -2086,7 +2065,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+    pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-web-toolbar")]
         self.laravel_toolbar
             .update(cx, |bar, cx| bar.set_tokens(tokens.clone(), cx));
@@ -2096,13 +2075,13 @@ impl BrowserPanel {
 
     /// Navigates the embedded browser to `url`, lazily installing and starting
     /// the CEF runtime on first use.
-    pub(crate) fn navigate(&mut self, url: impl Into<String>, cx: &mut Context<'_, Self>) {
+    pub fn navigate(&mut self, url: impl Into<String>, cx: &mut Context<'_, Self>) {
         self.load(url, Navigation::User, cx);
     }
 
     /// Loads the address of a tab that comes back: restored at startup, or made again after its
     /// browser was closed. The user opened nothing, so this records no visit and follows no title.
-    pub(crate) fn restore(&mut self, url: impl Into<String>, cx: &mut Context<'_, Self>) {
+    pub fn restore(&mut self, url: impl Into<String>, cx: &mut Context<'_, Self>) {
         self.load(url, Navigation::Restore, cx);
     }
 
@@ -2139,7 +2118,7 @@ impl BrowserPanel {
 
     /// Diagnostic state for the automation hook.
     #[cfg(feature = "automation")]
-    pub(crate) fn automation_state(&self) -> serde_json::Value {
+    pub fn automation_state(&self) -> serde_json::Value {
         let view = self.view.borrow();
         serde_json::json!({
             "phase": format!("{:?}", self.phase),
@@ -2157,19 +2136,15 @@ impl BrowserPanel {
 
     /// Returns the active document title reported by CEF, or an empty string
     /// when no page is loaded.
-    #[cfg_attr(
-        not(feature = "automation"),
-        expect(dead_code, reason = "read by the automation hook")
-    )]
     #[must_use]
-    pub(crate) fn title(&self) -> String {
+    pub fn title(&self) -> String {
         self.view
             .borrow()
             .as_ref()
             .map_or_else(String::new, BrowserView::title)
     }
 
-    pub(crate) fn go_back(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn go_back(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_back();
@@ -2177,7 +2152,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn go_forward(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
         if let Some(view) = self.view.borrow().as_ref() {
             view.go_forward();
@@ -2185,7 +2160,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn reload(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.user_load = true;
         if let Some(view) = self.view.borrow().as_ref() {
             view.reload();
@@ -2195,7 +2170,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn stop_loading(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn stop_loading(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(view) = self.view.borrow().as_ref() {
             if let Some(cdp) = view.cdp() {
                 cdp.send("Page.stopLoading", serde_json::json!({}), Box::new(|_| {}));
@@ -2206,7 +2181,7 @@ impl BrowserPanel {
         }
     }
 
-    pub(crate) fn open_dev_tools(&self) {
+    pub fn open_dev_tools(&self) {
         if let Some(view) = self.view.borrow().as_ref() {
             view.show_dev_tools(None);
         }
@@ -2689,12 +2664,12 @@ impl BrowserPanel {
         }
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "panel-web-toolbar"))]
-    pub(crate) fn set_frame_for_test(
-        &mut self,
-        frame: Arc<RenderImage>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "macos",
+        feature = "panel-web-toolbar"
+    ))]
+    pub fn set_frame_for_test(&mut self, frame: Arc<RenderImage>, cx: &mut Context<'_, Self>) {
         self.rendered_frame = Some((1, frame));
         cx.notify();
     }
@@ -2723,18 +2698,18 @@ impl BrowserPanel {
 
     /// Records a pointer event as the page receives it, view or not.
     fn note_sent(&mut self, _kind: &'static str, _x: i32, _y: i32) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.sent_pointer.push((_kind, _x, _y));
     }
 
     /// The pointer events sent to the page, in page coordinates.
-    #[cfg(test)]
-    pub(crate) fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sent_pointer_for_test(&self) -> &[(&'static str, i32, i32)] {
         &self.sent_pointer
     }
 
-    #[cfg(test)]
-    pub(crate) fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_origin_for_test(&self) -> Option<Point<Pixels>> {
         let bounds = self.last_bounds.get()?;
         Some(gpui_kit::point(px(bounds.x), px(bounds.y)))
     }
@@ -3356,7 +3331,7 @@ impl BrowserPanel {
             .bg(to_hsla(tokens.popover))
             .border_1()
             .border_color(to_hsla(tokens.foreground.with_alpha(0.08)))
-            .shadow(vec![super::header::dropdown_glass_shadow(tokens)])
+            .shadow(vec![conn_ui::chrome::dropdown_glass_shadow(tokens)])
             .floating_surface()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.more_menu_open = false;
@@ -3377,10 +3352,7 @@ impl BrowserPanel {
     }
 
     /// Renders the address-bar trailing Vault controls (passkey waiting status + HTTPS Vault button).
-    pub(crate) fn render_vault_slot(
-        &self,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<gpui_kit::AnyElement> {
+    pub fn render_vault_slot(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
         let passkey_active = self.passkeys.is_active();
         let is_https = https_origin(&self.current_url()).is_some();
         if !passkey_active && !is_https {
@@ -3432,10 +3404,7 @@ impl BrowserPanel {
     }
 
     /// Renders the toolbar Annotations button (comment icon, active tint, waiting badge).
-    pub(crate) fn render_annotations_button(
-        &self,
-        cx: &mut Context<'_, Self>,
-    ) -> gpui_kit::AnyElement {
+    pub fn render_annotations_button(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
         let fg = to_hsla(self.tokens.foreground);
         let hover_bg = to_hsla(self.tokens.shell_highlight);
         let primary = to_hsla(self.tokens.primary);
@@ -3500,7 +3469,7 @@ impl BrowserPanel {
     }
 
     /// Renders the floating Annotation Queue popover when open, anchored below-right of the right pill.
-    pub(crate) fn render_annotations_popover(
+    pub fn render_annotations_popover(
         &self,
         cx: &mut Context<'_, Self>,
     ) -> Option<gpui_kit::AnyElement> {

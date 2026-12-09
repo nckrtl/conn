@@ -11,13 +11,13 @@ use gpui_kit::{
     Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, div, px,
 };
 
-use crate::a11y::ConnA11yExt as _;
-use crate::icons;
-use crate::sidebar::thread_menu::{
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{
     MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX, MENU_LINE_PX,
     MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
 };
-use crate::theme::{hsla, hsla_alpha};
+use conn_ui::icons;
+use conn_ui::theme::{hsla, hsla_alpha};
 
 /// Extra left padding per submenu level.
 const INDENT_PX: f32 = 12.0;

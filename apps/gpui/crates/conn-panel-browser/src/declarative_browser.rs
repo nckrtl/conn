@@ -49,18 +49,20 @@ use tokio::process::Command;
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::task::JoinHandle;
 
-use super::annotations::AnnotationAction;
 use super::browser::{BrowserChromeSnapshot, BrowserPanel, BrowserTabEvent, Navigation};
-use super::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
-use super::color::to_hsla;
-use super::header::{dropdown_glass_shadow, superhero_icon};
-#[cfg(feature = "panel-web-toolbar")]
-use super::web_toolbar::WebToolbarEvent;
-use crate::a11y::ConnA11yExt as _;
 use crate::preview_host::{BrowserHandle, Handles, PageFacts};
+use conn_annotations::AnnotationAction;
+#[cfg(feature = "panel-web-toolbar")]
+use conn_panel_web_toolbar::WebToolbarEvent;
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::dropdown_glass_shadow;
+use conn_ui::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
 
 const ENV_ENABLE: &str = "CONN_DECLARATIVE_BROWSER";
 const ENV_BIN: &str = "CONN_DECLARATIVE_BROWSER_BIN";
+#[cfg(any(test, not(feature = "test-support")))]
 const BINARY_NAME: &str = "conn-browser-panel";
 const DEFAULT_OWNER_KEY: &str = "default";
 /// Hidden browser surfaces kept alive alongside the shown one, matching `RightPanel`'s cap.
@@ -82,7 +84,7 @@ const UI_LINE_HEIGHT_PX: f32 = 20.0;
 /// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnApp` keep the tab strip,
 /// saved thread layout, annotations queue, Laravel SQL handoff, and `preview_host` in sync.
 #[derive(Clone, Debug)]
-pub(crate) enum DeclarativeBrowserEvent {
+pub enum DeclarativeBrowserEvent {
     TitleChanged,
     AddressChanged,
     NavChanged,
@@ -95,20 +97,21 @@ pub(crate) enum DeclarativeBrowserEvent {
 
 impl EventEmitter<DeclarativeBrowserEvent> for DeclarativeBrowserPanel {}
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static TEST_ENABLED_OVERRIDE: RefCell<Option<bool>> = const { RefCell::new(None) };
     static TEST_BINARY_OVERRIDE: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
 }
 
 /// Thread-local override for [`is_enabled`] in tests so parallel tests never race on process env.
-#[cfg(test)]
-pub(crate) struct TestDeclarativeBrowserGuard {
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct TestDeclarativeBrowserGuard {
     previous_enabled: Option<bool>,
     previous_binary: Option<Option<PathBuf>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TestDeclarativeBrowserGuard {
     fn drop(&mut self) {
         let previous_enabled = self.previous_enabled.take();
@@ -118,8 +121,8 @@ impl Drop for TestDeclarativeBrowserGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn set_test_enabled(enabled: Option<bool>) -> TestDeclarativeBrowserGuard {
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_enabled(enabled: Option<bool>) -> TestDeclarativeBrowserGuard {
     let previous_enabled = TEST_ENABLED_OVERRIDE.with(|slot| {
         let prev = *slot.borrow();
         *slot.borrow_mut() = enabled;
@@ -150,8 +153,8 @@ pub(crate) fn set_test_enabled(enabled: Option<bool>) -> TestDeclarativeBrowserG
 /// this returns `false` so every browser tab uses the legacy in-process [`BrowserPanel`] instead of
 /// an error page. The lookup runs once per process and logs one line when it falls back.
 #[must_use]
-pub(crate) fn is_enabled() -> bool {
-    #[cfg(test)]
+pub fn is_enabled() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(overridden) = TEST_ENABLED_OVERRIDE.with(|slot| *slot.borrow()) {
         return overridden;
     }
@@ -169,7 +172,7 @@ fn uses_declarative_browser(requested: bool, binary: Option<&Path>) -> bool {
 }
 
 fn declarative_binary_available() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         // Tests that pin the binary (`Some(None)` = missing) exercise the fallback; others keep
         // the built-in declarative tree that `spawn_child` renders without a child process.
@@ -179,7 +182,7 @@ fn declarative_binary_available() -> bool {
                 .is_none_or(|binary| uses_declarative_browser(true, binary.as_deref()))
         })
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *AVAILABLE.get_or_init(|| {
@@ -223,8 +226,8 @@ fn is_enabled_from_values(flag: Option<&std::ffi::OsStr>, bin: Option<&std::ffi:
 /// 3. Most recently modified `target/{debug,release}/conn-browser-panel` found walking up from
 ///    `current_exe()`, `current_dir()`, or the compile-time workspace root.
 #[must_use]
-pub(crate) fn resolve_binary_path() -> Option<PathBuf> {
-    #[cfg(test)]
+pub fn resolve_binary_path() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
     {
         if let Some(overridden) = TEST_BINARY_OVERRIDE.with(|slot| slot.borrow().clone()) {
             return overridden;
@@ -233,7 +236,7 @@ pub(crate) fn resolve_binary_path() -> Option<PathBuf> {
         // auto-discover and spawn an external `conn-browser-panel` binary under `cfg(test)`.
         None
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
         if let Some(explicit) = std::env::var_os(ENV_BIN).filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(explicit));
@@ -260,6 +263,7 @@ pub(crate) fn resolve_binary_path() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(test, not(feature = "test-support")))]
 fn resolve_binary_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for root in roots {
@@ -357,8 +361,8 @@ impl Drop for ChildSession {
 }
 
 /// Native GPUI host for the out-of-process declarative browser panel.
-pub(crate) struct DeclarativeBrowserPanel {
-    card_clip: crate::shell::CardClip,
+pub struct DeclarativeBrowserPanel {
+    card_clip: conn_ui::chrome::CardClip,
     tokens: Tokens,
     connection: Option<Connection>,
     environment_id: Option<String>,
@@ -392,7 +396,7 @@ pub(crate) struct DeclarativeBrowserPanel {
     active_tab_id: Option<BrowserTabId>,
     pending_tab_urls: HashMap<BrowserTabId, (String, Navigation)>,
     pending_surface_urls: HashMap<String, (String, Navigation)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     inbound_observer: Option<UnboundedSender<PanelInbound>>,
     _mtime_watcher: Option<Task<()>>,
 }
@@ -410,10 +414,10 @@ impl fmt::Debug for DeclarativeBrowserPanel {
 }
 
 impl DeclarativeBrowserPanel {
-    pub(crate) fn new(
+    pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -423,7 +427,7 @@ impl DeclarativeBrowserPanel {
     fn new_with_binary(
         tokens: Tokens,
         connection: Option<Connection>,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         binary_override: Option<PathBuf>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -465,7 +469,7 @@ impl DeclarativeBrowserPanel {
             active_tab_id: None,
             pending_tab_urls: HashMap::new(),
             pending_surface_urls: HashMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             inbound_observer: None,
             _mtime_watcher: watcher,
         };
@@ -486,7 +490,7 @@ impl DeclarativeBrowserPanel {
     }
 
     fn send_to_child(&self, msg: PanelInbound) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(observer) = &self.inbound_observer {
             let _ = observer.send(msg.clone());
         }
@@ -495,11 +499,7 @@ impl DeclarativeBrowserPanel {
         }
     }
 
-    pub(crate) fn set_connection(
-        &mut self,
-        connection: Option<Connection>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         self.connection = connection.clone();
         for entry in self.surfaces.values() {
             entry
@@ -509,7 +509,7 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub(crate) fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
+    pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
         self.environment_id = Some(environment_id.clone());
         for entry in self.surfaces.values() {
             entry
@@ -518,7 +518,7 @@ impl DeclarativeBrowserPanel {
         }
     }
 
-    pub(crate) fn set_history_context(
+    pub fn set_history_context(
         &mut self,
         project: Option<String>,
         hostname: Option<String>,
@@ -540,7 +540,7 @@ impl DeclarativeBrowserPanel {
         }
     }
 
-    pub(crate) fn sync_annotations(
+    pub fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
         project_ready: bool,
@@ -551,7 +551,7 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub(crate) fn refresh_active_surface_context(&self, cx: &mut Context<'_, Self>) {
+    pub fn refresh_active_surface_context(&self, cx: &mut Context<'_, Self>) {
         if !self.visible {
             return;
         }
@@ -575,11 +575,7 @@ impl DeclarativeBrowserPanel {
         });
     }
 
-    pub(crate) fn set_preview_handles(
-        &mut self,
-        handles: Arc<Handles>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn set_preview_handles(&mut self, handles: Arc<Handles>, cx: &mut Context<'_, Self>) {
         self.preview_handles = Some(Arc::clone(&handles));
         let bindings: Vec<(BrowserTabId, String)> = self
             .tab_surfaces
@@ -600,18 +596,7 @@ impl DeclarativeBrowserPanel {
 
     /// Shares a direct [`BrowserHandle`] with the active declarative surface (matching
     /// `BrowserPanel::set_host_handle`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "direct single-handle API matching BrowserPanel::set_host_handle"
-        )
-    )]
-    pub(crate) fn set_host_handle(
-        &mut self,
-        handle: Arc<BrowserHandle>,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn set_host_handle(&mut self, handle: Arc<BrowserHandle>, cx: &mut Context<'_, Self>) {
         self.direct_host_handle = Some(Arc::clone(&handle));
         if let Some(surface_id) = self.active_surface_id.clone() {
             self.attach_surface_handle(&surface_id, Some(handle), cx);
@@ -852,7 +837,7 @@ impl DeclarativeBrowserPanel {
 
     /// Binds a `RightPanel` [`BrowserTabId`] to a declarative `surface_id`, ensuring its backing
     /// [`BrowserPanel`] (when `window` is provided) and `preview_host` [`BrowserHandle`] are wired.
-    pub(crate) fn bind_tab(
+    pub fn bind_tab(
         &mut self,
         tab_id: BrowserTabId,
         owner_key: &str,
@@ -905,7 +890,7 @@ impl DeclarativeBrowserPanel {
         surface_id
     }
 
-    pub(crate) fn queue_tab_url(
+    pub fn queue_tab_url(
         &mut self,
         tab_id: BrowserTabId,
         url: String,
@@ -921,7 +906,7 @@ impl DeclarativeBrowserPanel {
         self.pending_tab_urls.insert(tab_id, (url, source));
     }
 
-    pub(crate) fn select_tab(
+    pub fn select_tab(
         &mut self,
         tab_id: BrowserTabId,
         owner_key: &str,
@@ -952,9 +937,9 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    /// Materializes the CEF [`BrowserView`] for `tab_id` (even while hidden) so `preview_host`
+    /// Materializes the CEF `BrowserView` for `tab_id` (even while hidden) so `preview_host`
     /// agents or automation hooks can drive it live.
-    pub(crate) fn materialize_tab(
+    pub fn materialize_tab(
         &mut self,
         tab_id: BrowserTabId,
         owner_key: &str,
@@ -987,7 +972,7 @@ impl DeclarativeBrowserPanel {
 
     /// Navigates `tab_id` (or the active surface) and syncs `PageFacts`, `RightPanel` title/URL,
     /// and `PanelInbound::BrowserState` to `conn-browser-panel`.
-    pub(crate) fn navigate_tab(
+    pub fn navigate_tab(
         &mut self,
         tab_id: Option<BrowserTabId>,
         owner_key: &str,
@@ -998,7 +983,7 @@ impl DeclarativeBrowserPanel {
         self.navigate_tab_with_source(tab_id, owner_key, url, Navigation::User, window, cx);
     }
 
-    pub(crate) fn navigate_tab_with_source(
+    pub fn navigate_tab_with_source(
         &mut self,
         tab_id: Option<BrowserTabId>,
         owner_key: &str,
@@ -1058,7 +1043,7 @@ impl DeclarativeBrowserPanel {
     /// Syncs the surface bound to `tab_id` after an inbound `preview_host` agent operation
     /// (`navigate`, `open`, `click`, `press`, `resize`), updating `PageFacts`, `RightPanel`, and
     /// `conn-browser-panel`.
-    pub(crate) fn handle_agent_sync_tab(
+    pub fn handle_agent_sync_tab(
         &mut self,
         tab_id: BrowserTabId,
         navigated_url: Option<String>,
@@ -1084,7 +1069,7 @@ impl DeclarativeBrowserPanel {
 
     /// Syncs an inbound `preview_host` `setColorScheme` command onto `tab_id`'s surface and
     /// updates `conn-browser-panel` via `PanelInbound::BrowserState`.
-    pub(crate) fn handle_agent_color_scheme(
+    pub fn handle_agent_color_scheme(
         &mut self,
         tab_id: BrowserTabId,
         scheme_str: &str,
@@ -1107,7 +1092,7 @@ impl DeclarativeBrowserPanel {
     }
 
     /// Releases the declarative surface bound to a closed `RightPanel` browser tab.
-    pub(crate) fn close_tab(&mut self, tab_id: BrowserTabId, cx: &mut Context<'_, Self>) {
+    pub fn close_tab(&mut self, tab_id: BrowserTabId, cx: &mut Context<'_, Self>) {
         self.pending_tab_urls.remove(&tab_id);
         self.tab_owners.remove(&tab_id);
         if self.active_tab_id == Some(tab_id) {
@@ -1134,16 +1119,16 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn browser_handle_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn browser_handle_for_test(
         &self,
         tab_id: BrowserTabId,
     ) -> Option<gpui_kit::WeakEntity<BrowserPanel>> {
         self.browser_for_tab(tab_id).map(|b| b.downgrade())
     }
 
-    #[cfg(test)]
-    pub(crate) fn browser_target_for_test(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn browser_target_for_test(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
         self.browser_for_tab(tab_id)
             .map(|b| b.read(cx).target_url().to_owned())
     }
@@ -1172,7 +1157,7 @@ impl DeclarativeBrowserPanel {
     }
 
     /// The tab strip title for `tab_id`, if this panel holds state for it.
-    pub(crate) fn tab_title(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
+    pub fn tab_title(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
         if let Some(browser) = self.browser_for_tab(tab_id) {
             return Some(browser.read(cx).tab_title());
         }
@@ -1187,7 +1172,7 @@ impl DeclarativeBrowserPanel {
     }
 
     /// The current URL for `tab_id`, if this panel holds state for it.
-    pub(crate) fn tab_url(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
+    pub fn tab_url(&self, tab_id: BrowserTabId, cx: &App) -> Option<String> {
         if let Some(browser) = self.browser_for_tab(tab_id) {
             let url = browser.read(cx).page_url();
             return Some(if is_blank_page(&url) {
@@ -1202,7 +1187,7 @@ impl DeclarativeBrowserPanel {
     }
 
     #[cfg(feature = "automation")]
-    pub(crate) fn surface_count(&self) -> usize {
+    pub fn surface_count(&self) -> usize {
         self.surfaces.len()
     }
 
@@ -1256,43 +1241,36 @@ impl DeclarativeBrowserPanel {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_inbound_observer_for_test(&mut self, tx: UnboundedSender<PanelInbound>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_inbound_observer_for_test(&mut self, tx: UnboundedSender<PanelInbound>) {
         self.inbound_observer = Some(tx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn bound_surface_for_test(&self, tab_id: BrowserTabId) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bound_surface_for_test(&self, tab_id: BrowserTabId) -> Option<String> {
         self.tab_surfaces.get(&tab_id).cloned()
     }
 
-    #[cfg(test)]
-    pub(crate) fn surface_host_handle_for_test(
-        &self,
-        surface_id: &str,
-    ) -> Option<Arc<BrowserHandle>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn surface_host_handle_for_test(&self, surface_id: &str) -> Option<Arc<BrowserHandle>> {
         self.surfaces
             .get(surface_id)
             .and_then(|entry| entry.host_handle.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn surface_scheme_for_test(
-        &self,
-        surface_id: &str,
-        cx: &App,
-    ) -> Option<ColorScheme> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn surface_scheme_for_test(&self, surface_id: &str, cx: &App) -> Option<ColorScheme> {
         self.surfaces
             .get(surface_id)
             .map(|entry| entry.browser.read(cx).color_scheme())
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_preview_handles_for_test(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_preview_handles_for_test(&self) -> bool {
         self.preview_handles.is_some()
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+    pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens.clone();
         for entry in self.surfaces.values() {
             entry
@@ -1302,7 +1280,7 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         self.visible = visible;
         if !visible {
             self.open_menu_id = None;
@@ -1314,7 +1292,7 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub(crate) fn set_context(
+    pub fn set_context(
         &mut self,
         owner_key: String,
         thread_id: Option<String>,
@@ -1349,7 +1327,7 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
-    pub(crate) fn navigate(&mut self, url: String, cx: &mut Context<'_, Self>) {
+    pub fn navigate(&mut self, url: String, cx: &mut Context<'_, Self>) {
         if self.child.is_some() {
             self.send_to_child(PanelInbound::UiEvent {
                 id: "url.submit".to_owned(),
@@ -1363,7 +1341,7 @@ impl DeclarativeBrowserPanel {
 
     /// Restarts the `conn-browser-panel` child in place without dropping any live [`BrowserPanel`]
     /// in `self.surfaces`.
-    pub(crate) fn restart_child(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn restart_child(&mut self, cx: &mut Context<'_, Self>) {
         self.restart_count = self.restart_count.saturating_add(1);
         self.child = None;
         self.open_menu_id = None;
@@ -1375,7 +1353,7 @@ impl DeclarativeBrowserPanel {
         let Some(binary_path) = self.binary_override.clone().or_else(resolve_binary_path) else {
             // Under `cfg(test)` with no explicit binary override, deterministic GPUI tests skip
             // spawning an external Tokio child and render the built-in default declarative tree.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if self.binary_override.is_none()
                 && TEST_BINARY_OVERRIDE.with(|slot| slot.borrow().is_none())
             {
@@ -1524,7 +1502,7 @@ impl DeclarativeBrowserPanel {
             project_id: self.project_id.clone(),
             workspace_root: self.workspace_root.clone(),
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(observer) = &self.inbound_observer {
             let _ = observer.send(init_msg.clone());
         }
@@ -1539,7 +1517,7 @@ impl DeclarativeBrowserPanel {
                     .read(cx)
                     .nav_state_for_declarative(&surface_id);
                 entry.last_nav_state = Some(state_msg.clone());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(observer) = &self.inbound_observer {
                     let _ = observer.send(state_msg.clone());
                 }
@@ -1554,7 +1532,7 @@ impl DeclarativeBrowserPanel {
                 id: format!("tab.select:{active_id}"),
                 kind: UiEventKind::Click,
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(observer) = &self.inbound_observer {
                 let _ = observer.send(select_msg.clone());
             }
@@ -1566,7 +1544,7 @@ impl DeclarativeBrowserPanel {
                 id: "url.submit".to_owned(),
                 kind: UiEventKind::Submit { value: url },
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(observer) = &self.inbound_observer {
                 let _ = observer.send(submit_msg.clone());
             }
@@ -1600,9 +1578,9 @@ impl DeclarativeBrowserPanel {
     ) {
         match command {
             BrowserCmd::OpenExternal { url } => {
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-support")))]
                 cx.open_url(&url);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 let _ = url;
                 return;
             }
@@ -2727,7 +2705,7 @@ mod tests {
         ];
         for icon in icons {
             let path = icon_asset(icon);
-            let loaded = crate::superhero::AppAssets
+            let loaded = conn_assets::superhero::AppAssets
                 .load(path)
                 .unwrap_or_else(|err| panic!("asset load failed for {path}: {err}"));
             assert!(
@@ -2747,7 +2725,7 @@ mod tests {
         );
         let (window, panel) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -2967,7 +2945,7 @@ mod tests {
         );
         let (window, panel) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -3183,7 +3161,7 @@ mod tests {
         );
         let (window, panel) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(

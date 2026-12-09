@@ -1,5 +1,5 @@
 // Tests for `browser_passkeys.js`, the passkey shim Conn injects into HTTPS pages.
-// Run with `node --test crates/conn-app/src/panels/browser_passkeys.test.mjs` from `apps/gpui`.
+// Run with `node --test crates/conn-panel-browser/src/browser_passkeys.test.mjs` from `apps/gpui`.
 // The shim runs in a `node:vm` context with a stand-in for the WebAuthn classes.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

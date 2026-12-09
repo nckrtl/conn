@@ -4,121 +4,121 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub(crate) use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url};
+pub use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url};
 use conn_desktop::orbit::profile::{PanelDriver, ProfilePanelRow, ProfilePanelsSection};
 use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};
 use url::Host;
 
 /// Environment variable overriding the default `~/.conn/panels` scan root.
-pub(crate) const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
+pub const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
 
 /// Optional environment variable pointing directly at staged bundled panels during local dev
 /// or automation runs outside a macOS `.app` bundle.
 #[cfg(any(debug_assertions, feature = "automation"))]
-pub(crate) const BUNDLED_PANELS_DIR_ENV: &str = "CONN_BUNDLED_PANELS_DIR";
+pub const BUNDLED_PANELS_DIR_ENV: &str = "CONN_BUNDLED_PANELS_DIR";
 
 /// Manifest filename expected inside each add-on folder.
-pub(crate) const MANIFEST_FILENAME: &str = "conn-panel.json";
+pub const MANIFEST_FILENAME: &str = "conn-panel.json";
 
 /// The API Client add-on (`apps/gpui/panels/api`) that `scripts/bundle-app.sh` ships in the app bundle.
-pub(crate) const API_CLIENT_ADDON_ID: &str = "api-addon";
+pub const API_CLIENT_ADDON_ID: &str = "api-addon";
 
 /// The Linked items add-on (`apps/gpui/panels/linked-items`) shipped in the app bundle.
-pub(crate) use super::web_host_bridge::LINKED_ITEMS_ADDON_ID;
+pub use super::web_host_bridge::LINKED_ITEMS_ADDON_ID;
 /// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`) shipped in the app bundle.
-pub(crate) use super::web_host_bridge::PULL_REQUEST_ADDON_ID;
+pub use super::web_host_bridge::PULL_REQUEST_ADDON_ID;
 /// The Tasks add-on (`apps/gpui/panels/tasks`) shipped in the app bundle.
-pub(crate) use super::web_host_bridge::TASKS_ADDON_ID;
+pub use super::web_host_bridge::TASKS_ADDON_ID;
 
 /// The panel id agents used for the API Client before it shipped as `api-addon`.
-pub(crate) const LEGACY_API_PANEL_ID: &str = "api";
+pub const LEGACY_API_PANEL_ID: &str = "api";
 
 /// Default superheroicon used when an add-on omits `icon` or names an unknown icon.
-pub(crate) const DEFAULT_ADDON_ICON: &str = "superhero/apps.svg";
+pub const DEFAULT_ADDON_ICON: &str = "superhero/apps.svg";
 
 /// Tool schema exposed by a web-panel add-on for live agent dispatch (`navigator.modelContext`
 /// or `window.__connPanel.handleToolCall`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PanelAddonTool {
-    pub(crate) name: String,
+pub struct PanelAddonTool {
+    pub name: String,
     #[serde(default)]
-    pub(crate) description: String,
+    pub description: String,
     #[serde(default)]
-    pub(crate) input_schema: serde_json::Value,
+    pub input_schema: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) annotations: Option<serde_json::Value>,
+    pub annotations: Option<serde_json::Value>,
 }
 
 /// On-disk `conn-panel.json` manifest for an installable or remote web-panel add-on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PanelAddonManifest {
-    pub(crate) id: String,
-    pub(crate) name: String,
+pub struct PanelAddonManifest {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    pub(crate) icon: Option<String>,
+    pub icon: Option<String>,
     #[serde(default)]
-    pub(crate) needs_project: bool,
+    pub needs_project: bool,
     #[serde(default)]
-    pub(crate) entry: Option<String>,
+    pub entry: Option<String>,
     #[serde(default)]
-    pub(crate) url: Option<String>,
+    pub url: Option<String>,
     /// Optional active preview/feature-instance route URL overriding `url` without losing it.
     #[serde(default)]
-    pub(crate) preview_url: Option<String>,
+    pub preview_url: Option<String>,
     /// Optional Orbit Project slug backing this panel (e.g. `"orbit-panel"`).
     #[serde(default)]
-    pub(crate) orbit_project: Option<String>,
+    pub orbit_project: Option<String>,
     #[serde(default)]
-    pub(crate) dev_url: Option<String>,
+    pub dev_url: Option<String>,
     #[serde(skip)]
-    pub(crate) settings: Option<serde_json::Map<String, serde_json::Value>>,
+    pub settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
-    pub(crate) order: Option<i64>,
+    pub order: Option<i64>,
     #[serde(default)]
-    pub(crate) capabilities: Vec<String>,
+    pub capabilities: Vec<String>,
     /// When true, the panel registers tools dynamically via WebMCP (`navigator.modelContext`)
     /// and may be booted lazily on `panel_list_tools(panelId)` or cold `panel_call_tool`.
     #[serde(default)]
-    pub(crate) webmcp: bool,
+    pub webmcp: bool,
     #[serde(default)]
-    pub(crate) tools: Vec<PanelAddonTool>,
+    pub tools: Vec<PanelAddonTool>,
 }
 
 /// A validated, discovered web-panel add-on (local or Orbit-hosted) ready to be offered in the
 /// surface picker and mounted.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PanelAddon {
-    pub(crate) manifest: PanelAddonManifest,
+pub struct PanelAddon {
+    pub manifest: PanelAddonManifest,
     /// Canonical root directory of this add-on on disk (`None` for remote/Orbit panels).
-    pub(crate) root_dir: Option<PathBuf>,
+    pub root_dir: Option<PathBuf>,
     /// Validated relative entry path normalized with forward slashes (e.g. `"dist/index.html"`),
     /// or `None` when the panel loads from a loopback or profile URL.
-    pub(crate) entry_rel_path: Option<String>,
+    pub entry_rel_path: Option<String>,
     /// Loaded from the Orbit profile.
-    pub(crate) synced: bool,
+    pub synced: bool,
     /// Ships in the app bundle’s Resources/panels.
-    pub(crate) bundled: bool,
+    pub bundled: bool,
 }
 
 impl PanelAddon {
     /// Returns the embedded superheroicon or brand asset path for this add-on.
     #[must_use]
-    pub(crate) fn icon_path(&self) -> &'static str {
+    pub fn icon_path(&self) -> &'static str {
         addon_icon_path(self.manifest.icon.as_deref())
     }
 
     #[must_use]
-    pub(crate) fn default_url(&self) -> Option<String> {
+    pub fn default_url(&self) -> Option<String> {
         self.manifest.url.clone()
     }
 
     /// Returns the active preview/feature-instance route URL when set and distinct from the
     /// panel's canonical default URL.
     #[must_use]
-    pub(crate) fn preview_url(&self) -> Option<&str> {
+    pub fn preview_url(&self) -> Option<&str> {
         let preview = self
             .manifest
             .preview_url
@@ -134,7 +134,7 @@ impl PanelAddon {
 
     /// Returns the backing Orbit Project slug when configured (e.g. `"orbit-panel"`).
     #[must_use]
-    pub(crate) fn orbit_project(&self) -> Option<&str> {
+    pub fn orbit_project(&self) -> Option<&str> {
         self.manifest
             .orbit_project
             .as_deref()
@@ -147,7 +147,7 @@ impl PanelAddon {
     /// added capability, or a new configured origin, remounts the panel and its script policy
     /// never disagrees with the bridge it runs with.
     #[must_use]
-    pub(crate) fn same_host(&self, next: &Self) -> bool {
+    pub fn same_host(&self, next: &Self) -> bool {
         self.external_url() == next.external_url()
             && self.bundled == next.bundled
             && self.manifest.settings == next.manifest.settings
@@ -158,7 +158,7 @@ impl PanelAddon {
 
     /// Profile panels may use only the scoped Gateway capability on a trusted active URL.
     #[must_use]
-    pub(crate) fn bridge_capabilities(&self) -> Vec<String> {
+    pub fn bridge_capabilities(&self) -> Vec<String> {
         if self.manifest.capabilities.is_empty() {
             return Vec::new();
         }
@@ -196,7 +196,7 @@ impl PanelAddon {
     /// the bridge token and act as this Mac. Every panel stays on `origin`, and its answers never
     /// carry the bridge credentials of its address.
     #[must_use]
-    pub(crate) fn preview_policy(&self, origin: Option<String>) -> conn_preview_driver::PagePolicy {
+    pub fn preview_policy(&self, origin: Option<String>) -> conn_preview_driver::PagePolicy {
         let config = super::web_panel::WebPanelConfig::for_addon(self);
         conn_preview_driver::PagePolicy {
             scripts: config.bridge_config().capabilities.is_empty(),
@@ -207,7 +207,7 @@ impl PanelAddon {
     }
 
     #[must_use]
-    pub(crate) fn external_url(&self) -> Option<String> {
+    pub fn external_url(&self) -> Option<String> {
         self.manifest
             .preview_url
             .clone()
@@ -217,7 +217,7 @@ impl PanelAddon {
 
 /// Validates an Orbit Project slug against `^[a-z0-9][a-z0-9-]{0,99}$`.
 #[must_use]
-pub(crate) fn is_valid_orbit_project_slug(slug: &str) -> bool {
+pub fn is_valid_orbit_project_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
     if bytes.is_empty() || bytes.len() > 100 {
         return false;
@@ -233,7 +233,7 @@ pub(crate) fn is_valid_orbit_project_slug(slug: &str) -> bool {
 
 /// Validates an add-on `id` against `^[a-z0-9][a-z0-9-]{0,47}$`.
 #[must_use]
-pub(crate) fn is_valid_addon_id(id: &str) -> bool {
+pub fn is_valid_addon_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 48 {
         return false;
@@ -258,7 +258,7 @@ fn has_domain_suffix(host: Option<Host<&str>>, suffix: &str) -> bool {
 /// True when `raw` is an Orbit-hosted HTTPS panel URL (`https://*.orbit` or `https://*.test`)
 /// with no embedded credentials.
 #[must_use]
-pub(crate) fn is_orbit_hosted_panel_url(raw: &str) -> bool {
+pub fn is_orbit_hosted_panel_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
     };
@@ -273,14 +273,14 @@ pub(crate) fn is_orbit_hosted_panel_url(raw: &str) -> bool {
 
 /// Returns the ASCII serialized `Origin` (e.g. `"https://orbit-panel.test"`) for an HTTP(S) URL.
 #[must_use]
-pub(crate) fn origin_of_url(raw: &str) -> Option<String> {
+pub fn origin_of_url(raw: &str) -> Option<String> {
     let origin = url::Url::parse(raw.trim()).ok()?.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
 }
 
 /// Maps a friendly manifest icon name to a Conn embedded superheroicon or brand asset path.
 #[must_use]
-pub(crate) fn addon_icon_path(icon: Option<&str>) -> &'static str {
+pub fn addon_icon_path(icon: Option<&str>) -> &'static str {
     let Some(raw) = icon else {
         return DEFAULT_ADDON_ICON;
     };
@@ -525,7 +525,7 @@ fn load_addon_dir(addon_dir: &Path, bundled: bool) -> Result<PanelAddon, String>
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static TEST_PANELS_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static TEST_BUNDLED_PANELS_DIR: std::cell::RefCell<Option<Option<PathBuf>>> =
@@ -534,12 +534,13 @@ std::thread_local! {
 
 /// Thread-local override for [`default_panels_dir`] in tests so parallel tests never race on
 /// process-wide `CONN_PANELS_DIR`.
-#[cfg(test)]
-pub(crate) struct TestPanelsDirGuard {
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct TestPanelsDirGuard {
     previous: Option<PathBuf>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TestPanelsDirGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -547,19 +548,20 @@ impl Drop for TestPanelsDirGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn set_test_panels_dir(dir: PathBuf) -> TestPanelsDirGuard {
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_panels_dir(dir: PathBuf) -> TestPanelsDirGuard {
     let previous = TEST_PANELS_DIR.with(|slot| slot.borrow_mut().replace(dir));
     TestPanelsDirGuard { previous }
 }
 
 /// Thread-local override for [`bundled_panels_dir`] in tests.
-#[cfg(test)]
-pub(crate) struct TestBundledPanelsDirGuard {
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct TestBundledPanelsDirGuard {
     previous: Option<Option<PathBuf>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for TestBundledPanelsDirGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -567,16 +569,14 @@ impl Drop for TestBundledPanelsDirGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn set_test_bundled_panels_dir(dir: Option<PathBuf>) -> TestBundledPanelsDirGuard {
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_bundled_panels_dir(dir: Option<PathBuf>) -> TestBundledPanelsDirGuard {
     let previous = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow_mut().replace(dir));
     TestBundledPanelsDirGuard { previous }
 }
 
 /// Validates a profile panel before mounting its page.
-pub(crate) fn addon_from_orbit_panel(
-    descriptor: &OrbitPanelDescriptor,
-) -> Result<PanelAddon, String> {
+pub fn addon_from_orbit_panel(descriptor: &OrbitPanelDescriptor) -> Result<PanelAddon, String> {
     let id = descriptor.id.trim();
     if !(1..=64).contains(&id.len())
         || !id
@@ -670,8 +670,8 @@ pub(crate) fn addon_from_orbit_panel(
 
 /// Resolves the panels directory from `CONN_PANELS_DIR` or `~/.conn/panels`.
 #[must_use]
-pub(crate) fn default_panels_dir() -> Option<PathBuf> {
-    #[cfg(test)]
+pub fn default_panels_dir() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(dir) = TEST_PANELS_DIR.with(|slot| slot.borrow().clone()) {
         return Some(dir);
     }
@@ -687,8 +687,8 @@ pub(crate) fn default_panels_dir() -> Option<PathBuf> {
 /// The app bundle's panels folder: `<App>.app/Contents/Resources/panels` beside
 /// `Contents/MacOS/<exe>`, where `scripts/bundle-app.sh` stages the built API Client.
 #[must_use]
-pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
-    #[cfg(test)]
+pub fn bundled_panels_dir() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(dir) = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow().clone()) {
         return dir;
     }
@@ -712,7 +712,7 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
 
 /// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.
 #[must_use]
-pub(crate) fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
+pub fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let app = contents.parent()?;
@@ -724,7 +724,7 @@ pub(crate) fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
 
 /// [`bundled_panels_dir`] for the executable at `exe`, when that folder exists.
 #[must_use]
-pub(crate) fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
+pub fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
     bundled_panels_dir_for(exe).filter(|dir| dir.is_dir())
 }
 
@@ -737,7 +737,7 @@ fn scan_bundled_addons() -> Vec<PanelAddon> {
 
 /// [`mcp_addon_route`] for the merged `addons`, reading the disk only when no installed MCP
 /// add-on is in that list.
-pub(crate) fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
+pub fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
     let installed_in_list = addons
         .iter()
         .any(|addon| addon.manifest.id == MCP_ADDON_ID && !addon.synced);
@@ -746,7 +746,7 @@ pub(crate) fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_
 
 /// Whether the app bundle contains an MCP package, including one with a damaged entry.
 #[must_use]
-pub(crate) fn mcp_package_on_disk() -> bool {
+pub fn mcp_package_on_disk() -> bool {
     let bundled = bundled_panels_dir();
     // Staging uses the manifest id as its directory name. A damaged shipped entry still counts.
     if bundled
@@ -764,7 +764,7 @@ pub(crate) fn mcp_package_on_disk() -> bool {
 
 /// Maps an agent's legacy `api` panel id to the API Client add-on unless a panel claims `api`.
 #[must_use]
-pub(crate) fn resolve_addon_id<'a>(id: &'a str, addons: &[PanelAddon]) -> &'a str {
+pub fn resolve_addon_id<'a>(id: &'a str, addons: &[PanelAddon]) -> &'a str {
     let has = |wanted: &str| addons.iter().any(|a| a.manifest.id == wanted);
     if id == LEGACY_API_PANEL_ID && !has(LEGACY_API_PANEL_ID) && has(API_CLIENT_ADDON_ID) {
         API_CLIENT_ADDON_ID
@@ -775,7 +775,7 @@ pub(crate) fn resolve_addon_id<'a>(id: &'a str, addons: &[PanelAddon]) -> &'a st
 
 /// The add-on an agent's panel `id` reaches, through the legacy `api` alias.
 #[must_use]
-pub(crate) fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a PanelAddon> {
+pub fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a PanelAddon> {
     let id = resolve_addon_id(id, addons);
     addons.iter().find(|addon| addon.manifest.id == id)
 }
@@ -783,10 +783,7 @@ pub(crate) fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a P
 /// Whether a cached lookup must be rescanned before it is trusted: a miss, or a tool a non-WebMCP
 /// panel does not declare in its static manifest.
 #[must_use]
-pub(crate) fn addon_lookup_may_be_stale(
-    found: Option<&PanelAddon>,
-    tool_name: Option<&str>,
-) -> bool {
+pub fn addon_lookup_may_be_stale(found: Option<&PanelAddon>, tool_name: Option<&str>) -> bool {
     found.is_none_or(|addon| {
         !addon.manifest.webmcp
             && tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
@@ -795,7 +792,7 @@ pub(crate) fn addon_lookup_may_be_stale(
 
 /// Scans `panels_dir/*/conn-panel.json`, logging and skipping invalid manifests cleanly.
 #[must_use]
-pub(crate) fn scan_addons_in(panels_dir: &Path, bundled: bool) -> Vec<PanelAddon> {
+pub fn scan_addons_in(panels_dir: &Path, bundled: bool) -> Vec<PanelAddon> {
     let entries = match fs::read_dir(panels_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -844,7 +841,7 @@ pub(crate) fn scan_addons_in(panels_dir: &Path, bundled: bool) -> Vec<PanelAddon
 
 /// Scans the configured default panels directory (`CONN_PANELS_DIR` or `~/.conn/panels`).
 #[must_use]
-pub(crate) fn scan_default_addons() -> Vec<PanelAddon> {
+pub fn scan_default_addons() -> Vec<PanelAddon> {
     default_panels_dir()
         .map(|dir| scan_addons_in(&dir, false))
         .unwrap_or_default()
@@ -854,7 +851,7 @@ pub(crate) fn scan_default_addons() -> Vec<PanelAddon> {
 ///
 /// - `Some(url)` sets `manifest.preview_url` (unless it matches `default_url()`, which clears it).
 /// - `None` clears `manifest.preview_url` back to the canonical default URL immediately.
-pub(crate) fn apply_route_overrides(
+pub fn apply_route_overrides(
     addons: &mut [PanelAddon],
     overrides: &HashMap<String, Option<String>>,
 ) {
@@ -888,7 +885,7 @@ pub(crate) fn apply_route_overrides(
 }
 
 /// Bundled panels own their code and identity. Any profile row reserves its id against local folders.
-pub(crate) fn load_profile_addons(
+pub fn load_profile_addons(
     section: Option<&ProfilePanelsSection>,
     descriptors: &[OrbitPanelDescriptor],
 ) -> Vec<PanelAddon> {
@@ -964,34 +961,34 @@ pub(crate) fn load_profile_addons(
     addons
 }
 
-pub(crate) fn load_addons() -> Vec<PanelAddon> {
+pub fn load_addons() -> Vec<PanelAddon> {
     load_profile_addons(None, &[])
 }
 
 /// One panel's entry in the `panel_list_tools` catalog returned to agents.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PanelToolCatalogEntry {
-    pub(crate) source: String,
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) needs_project: bool,
+pub struct PanelToolCatalogEntry {
+    pub source: String,
+    pub id: String,
+    pub name: String,
+    pub needs_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) url: Option<String>,
+    pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) default_url: Option<String>,
+    pub default_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) preview_url: Option<String>,
+    pub preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) orbit_project: Option<String>,
+    pub orbit_project: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) webmcp: bool,
-    pub(crate) tools: Vec<PanelAddonTool>,
+    pub webmcp: bool,
+    pub tools: Vec<PanelAddonTool>,
 }
 
 /// Returns the effective add-on catalog in profile order using static manifests only.
-#[cfg(test)]
-pub(crate) fn build_tool_catalog(
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_tool_catalog(
     addons: &[PanelAddon],
     filter_id: Option<&str>,
 ) -> Vec<PanelToolCatalogEntry> {
@@ -1000,7 +997,7 @@ pub(crate) fn build_tool_catalog(
 
 /// Returns the effective add-on catalog in profile order, overlaying live WebMCP tools reported
 /// by already-mounted panels over their static `conn-panel.json` declarations.
-pub(crate) fn build_tool_catalog_with_live(
+pub fn build_tool_catalog_with_live(
     addons: &[PanelAddon],
     filter_id: Option<&str>,
     live_tools: &HashMap<String, Vec<PanelAddonTool>>,
@@ -1039,15 +1036,15 @@ pub(crate) fn build_tool_catalog_with_live(
 }
 
 /// The packaged MCP web panel that legacy `mcp_connect` / `mcp_call` route to.
-pub(crate) const MCP_ADDON_ID: &str = "mcp-addon";
-pub(crate) const MCP_ADDON_CONNECT_TOOL: &str = "connect_server";
-pub(crate) const MCP_ADDON_CALL_TOOL: &str = "call_tool";
+pub const MCP_ADDON_ID: &str = "mcp-addon";
+pub const MCP_ADDON_CONNECT_TOOL: &str = "connect_server";
+pub const MCP_ADDON_CALL_TOOL: &str = "call_tool";
 
 /// The installed MCP add-on when it is the official local build: installed on this Mac (not
 /// synced from a profile) and served from its bundled `entry` with no URL override, so a
 /// hosted page with the same id never receives agent MCP actions.
-#[cfg(test)]
-pub(crate) fn official_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn official_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
     match mcp_addon_route(addons, false) {
         McpAddonRoute::Official(addon) => Some(addon),
         McpAddonRoute::Absent | McpAddonRoute::Ineligible(_) => None,
@@ -1056,7 +1053,7 @@ pub(crate) fn official_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
 
 /// Where legacy `mcp_connect` / `mcp_call` go.
 #[derive(Debug, PartialEq)]
-pub(crate) enum McpAddonRoute<'a> {
+pub enum McpAddonRoute<'a> {
     /// No MCP add-on is installed on this Mac.
     Absent,
     Official(&'a PanelAddon),
@@ -1069,7 +1066,7 @@ pub(crate) enum McpAddonRoute<'a> {
 /// installed ([`mcp_package_on_disk`]). Only when no panel claims `MCP_ADDON_ID` and no package
 /// is on disk is the route [`McpAddonRoute::Absent`]; a profile panel claiming `MCP_ADDON_ID`, or
 /// a damaged/overridden package, fails closed as [`McpAddonRoute::Ineligible`].
-pub(crate) fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddonRoute<'_> {
+pub fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddonRoute<'_> {
     let entry = addons
         .iter()
         .find(|addon| addon.manifest.id == MCP_ADDON_ID);
@@ -1110,7 +1107,7 @@ pub(crate) fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> M
 /// A legacy MCP action after native preparation: the saved server it acts on is referenced by
 /// id only, so no header or env value reaches the web panel.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum McpAddonAction {
+pub enum McpAddonAction {
     Connect {
         server_id: String,
     },
@@ -1124,7 +1121,7 @@ pub(crate) enum McpAddonAction {
 impl McpAddonAction {
     /// The add-on tool and its arguments (`connect_server({serverId})`,
     /// `call_tool({tool, arguments, serverId})`).
-    pub(crate) fn tool_call(&self) -> (&'static str, serde_json::Value) {
+    pub fn tool_call(&self) -> (&'static str, serde_json::Value) {
         match self {
             Self::Connect { server_id } => (
                 MCP_ADDON_CONNECT_TOOL,
@@ -1145,7 +1142,7 @@ impl McpAddonAction {
 }
 
 /// Reads the add-on's typed legacy result into the panel response.
-pub(crate) fn apply_mcp_addon_result(
+pub fn apply_mcp_addon_result(
     action: &McpAddonAction,
     value: serde_json::Value,
     resp: &mut conn_contract::AgentPanelResponse,
@@ -1164,14 +1161,18 @@ pub(crate) fn apply_mcp_addon_result(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn stage_bundled_api_client(resources: &Path) -> PathBuf {
+#[cfg(any(test, feature = "test-support"))]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture staging helper panics on tempdir IO failure"
+)]
+pub fn stage_bundled_api_client(resources: &Path) -> PathBuf {
     let panels = resources.join("panels");
     let dir = panels.join(API_CLIENT_ADDON_ID);
     fs::create_dir_all(dir.join("dist")).expect("create API fixture");
     fs::write(
         dir.join(MANIFEST_FILENAME),
-        include_str!("../../../../panels/api/conn-panel.json"),
+        include_str!("../../../panels/api/conn-panel.json"),
     )
     .expect("manifest");
     fs::write(dir.join("dist/index.html"), "<!doctype html>").expect("entry");
@@ -1248,7 +1249,7 @@ mod tests {
 
     #[test]
     fn mapped_addon_icons_all_exist_in_embedded_assets() {
-        let assets = crate::superhero::AppAssets;
+        let assets = conn_assets::superhero::AppAssets;
         for name in [
             None,
             Some("globe"),
@@ -1547,7 +1548,7 @@ mod tests {
         assert!(catalog[0].tools.iter().any(|t| t.name == "api_request"));
         #[cfg(feature = "panel-api")]
         assert!(
-            super::super::web_panel::WebPanelConfig::for_addon(api)
+            crate::web_panel::WebPanelConfig::for_addon(api)
                 .bridge_config()
                 .requests_store
                 .is_some(),
@@ -1584,7 +1585,7 @@ mod tests {
             orbit_project: None,
             needs_project: false,
             platforms: Vec::new(),
-            capabilities: vec![super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()],
+            capabilities: vec![crate::web_bridge::CAPABILITY_ORBIT_GATEWAY.to_owned()],
             tools: Vec::new(),
         }
     }
@@ -1865,16 +1866,16 @@ mod tests {
     fn routed(
         addon: &PanelAddon,
         route: Option<&str>,
-    ) -> (PanelAddon, super::super::web_panel::WebPanelConfig) {
+    ) -> (PanelAddon, crate::web_panel::WebPanelConfig) {
         let mut addons = vec![addon.clone()];
         let overrides = HashMap::from([(addon.manifest.id.clone(), route.map(str::to_owned))]);
         apply_route_overrides(&mut addons, &overrides);
         let addon = addons.remove(0);
-        let config = super::super::web_panel::WebPanelConfig::for_addon(&addon);
+        let config = crate::web_panel::WebPanelConfig::for_addon(&addon);
         (addon, config)
     }
 
-    fn bridge_caps(config: &super::super::web_panel::WebPanelConfig) -> HashSet<String> {
+    fn bridge_caps(config: &crate::web_panel::WebPanelConfig) -> HashSet<String> {
         match &config.external_url {
             Some(url) => config.effective_capabilities(url),
             None => config.capabilities.iter().cloned().collect(),
@@ -1883,7 +1884,7 @@ mod tests {
 
     #[test]
     fn loopback_routes_do_not_escalate_to_declared_capabilities() {
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        let gateway = crate::web_bridge::CAPABILITY_ORBIT_GATEWAY;
 
         // A loopback URL the user configured keeps everything it declares, at that origin only.
         let dev = local_panel(Some("http://127.0.0.1:5181"), &["api.send", gateway]);
@@ -1911,7 +1912,7 @@ mod tests {
 
     #[test]
     fn a_route_change_remounts_the_panel() {
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        let gateway = crate::web_bridge::CAPABILITY_ORBIT_GATEWAY;
         let local = local_panel(Some("http://localhost:5190"), &[gateway]);
         let (away, _) = routed(&local, Some("http://localhost:5191"));
         let (home, _) = routed(&away, None);
@@ -1946,7 +1947,7 @@ mod tests {
 
     #[test]
     fn only_the_declared_gateway_bridge_follows_trusted_profile_routes() {
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        let gateway = crate::web_bridge::CAPABILITY_ORBIT_GATEWAY;
         for (route, granted) in [
             ("http://127.0.0.1:5199", true),
             ("https://localhost:5199", true),
@@ -1958,7 +1959,7 @@ mod tests {
             row.capabilities
                 .extend(["api.send".into(), "mcp.call".into()]);
             let addon = addon_from_orbit_panel(&row).unwrap();
-            let config = super::super::web_panel::WebPanelConfig::for_addon(&addon);
+            let config = crate::web_panel::WebPanelConfig::for_addon(&addon);
             assert_eq!(config.needs_bridge(), granted);
             assert_eq!(
                 config
@@ -1978,9 +1979,8 @@ mod tests {
             assert_eq!(config.external_url.as_deref(), Some(route));
             assert_eq!(addon.preview_policy(None).scripts, !granted);
             row.capabilities.retain(|cap| cap != gateway);
-            let config = super::super::web_panel::WebPanelConfig::for_addon(
-                &addon_from_orbit_panel(&row).unwrap(),
-            );
+            let config =
+                crate::web_panel::WebPanelConfig::for_addon(&addon_from_orbit_panel(&row).unwrap());
             assert!(!config.needs_bridge());
         }
     }
@@ -1991,7 +1991,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let _bundled = set_test_bundled_panels_dir(None);
         let _user = set_test_panels_dir(temp.path().to_owned());
-        let gateway = super::super::web_bridge::CAPABILITY_ORBIT_GATEWAY;
+        let gateway = crate::web_bridge::CAPABILITY_ORBIT_GATEWAY;
         let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":[
             {"id":"preview","driver":"orbit","previewUrl":"https://preview.orbit","capabilities":[gateway]},
             {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173"},"capabilities":[gateway]},
@@ -2023,7 +2023,7 @@ mod tests {
                 entry.preview_url.as_deref(),
                 (active != default).then_some(active)
             );
-            let config = super::super::web_panel::WebPanelConfig::for_addon(addon);
+            let config = crate::web_panel::WebPanelConfig::for_addon(addon);
             assert_eq!(config.external_url.as_deref(), Some(active));
             assert_eq!(bridge_caps(&config).contains(gateway), grant);
             assert_eq!(
@@ -2045,7 +2045,7 @@ mod tests {
         let mcp = bundled.join(MCP_ADDON_ID);
         write_file(
             &mcp.join(MANIFEST_FILENAME),
-            include_str!("../../../../panels/mcp/conn-panel.json"),
+            include_str!("../../../panels/mcp/conn-panel.json"),
         );
         write_file(&mcp.join("dist/index.html"), "<!doctype html>");
         let _bundled = set_test_bundled_panels_dir(Some(bundled));

@@ -31,7 +31,7 @@ const MAX_DOMAIN_LENGTH: usize = 256;
 const MAX_NAME_LENGTH: usize = 256;
 const MAX_RESOURCE_URI_LENGTH: usize = 4096;
 /// The largest message the app may post (and the largest the host page forwards).
-pub(super) const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub(super) use conn_panel_browser::isolated_surface::MAX_MESSAGE_BYTES;
 const MAX_PENDING_REQUESTS: usize = 16;
 const MAX_DOWNLOAD_NAME: usize = 200;
 /// How long the host waits for the app's answer to `ui/resource-teardown`.

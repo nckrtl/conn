@@ -17,26 +17,15 @@ use gpui_kit::{
 use crate::a11y::ConnA11yExt as _;
 use crate::app::ConnApp;
 use crate::icons;
-use crate::panels::header::dropdown_glass_shadow;
 use crate::sidebar::submenu_placement::{
     MENU_SURFACE_INSET_PX, SUBMENU_VIEWPORT_MARGIN_PX, placed_submenu,
 };
 use crate::theme::{hsla, hsla_alpha};
 
-/// `menu.tsx` popup geometry (`rounded-xl`, `p-1`, `min-w-[10rem]`), rows
-/// `min-h-7 rounded-lg px-2 py-1 gap-2 text-sm`.
-pub(crate) const MENU_RADIUS_PX: f32 = 12.0;
-pub(crate) const MENU_ROW_RADIUS_PX: f32 = 8.0;
-pub(crate) const MENU_ROW_HEIGHT_PX: f32 = 28.0;
-const MENU_MIN_WIDTH_PX: f32 = 180.0;
-pub(crate) const MENU_FONT_PX: f32 = 14.0;
-pub(crate) const MENU_LINE_PX: f32 = 20.0;
-pub(crate) const MENU_ICON_PX: f32 = 16.0;
-/// Row icons draw at 80% opacity; disabled rows at 64%.
-pub(crate) const MENU_ICON_OPACITY: f32 = 0.8;
-pub(crate) const MENU_DISABLED_OPACITY: f32 = 0.64;
-
-pub(crate) use conn_ui::chrome::MenuHighlight;
+pub(crate) use conn_ui::chrome::{
+    MENU_DISABLED_OPACITY, MENU_FONT_PX, MENU_ICON_OPACITY, MENU_ICON_PX, MENU_LINE_PX,
+    MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
+};
 
 /// One thread action (`ThreadActionMenuId`), limited to what `conn-gpui` ships.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -431,23 +420,6 @@ pub(crate) fn render_thread_action_menu(
     )
     .with_priority(6)
     .into_any_element()
-}
-
-pub(crate) fn menu_surface(id: SharedString, tokens: &Tokens) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .occlude()
-        .flex()
-        .flex_col()
-        .min_w(px(MENU_MIN_WIDTH_PX))
-        .p(px(4.0))
-        .rounded(px(MENU_RADIUS_PX))
-        .bg(hsla(tokens.popover))
-        .border_1()
-        .border_color(hsla(tokens.foreground.with_alpha(0.08)))
-        .shadow(vec![dropdown_glass_shadow(tokens)])
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
 #[expect(

@@ -23,7 +23,7 @@ static FAILURE: Mutex<Option<String>> = Mutex::new(None);
 /// Held while the download or the helper apps are being prepared, so the launch preparation and
 /// a first use never do that file work at the same time.
 static PREPARING: Mutex<()> = Mutex::new(());
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times something on this thread asked for Chromium ([`begin`]), counted even
     /// though CEF is off in tests, so a test can see which actions would start it.
@@ -32,13 +32,13 @@ thread_local! {
 
 /// Whether this process must never start CEF.
 #[must_use]
-pub(crate) fn disabled() -> bool {
-    cfg!(test) || std::env::var_os("CONN_GPUI_NO_CEF").is_some()
+pub fn disabled() -> bool {
+    conn_ui::in_test() || std::env::var_os("CONN_GPUI_NO_CEF").is_some()
 }
 
 /// Why the last start failed before CEF could report a state of its own (helpers, framework).
 #[must_use]
-pub(crate) fn failure() -> Option<String> {
+pub fn failure() -> Option<String> {
     FAILURE.lock().ok().and_then(|f| f.clone())
 }
 
@@ -46,12 +46,12 @@ pub(crate) fn failure() -> Option<String> {
 /// failed to initialize, or another Conn holds the browser profile). Agents then get no desktop
 /// tab from this app, so another app or the server can serve them.
 #[must_use]
-pub(crate) fn hosts_agent_tabs() -> bool {
+pub fn hosts_agent_tabs() -> bool {
     WebRuntime::global().unusable().is_none()
 }
 
 /// Calls `observer` on the main thread each time a start settles.
-pub(crate) fn on_settled(observer: impl Fn(&mut App) + 'static) {
+pub fn on_settled(observer: impl Fn(&mut App) + 'static) {
     SETTLED.with(|settled| settled.borrow_mut().push(Box::new(observer)));
 }
 
@@ -71,21 +71,21 @@ fn notify_settled(cx: &mut AsyncApp) {
 
 /// Whether a warm-up is under way (download, helpers, framework, or the start itself).
 #[must_use]
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     BEGUN.load(Ordering::Acquire)
 }
 
 /// How many times something on this thread asked for Chromium so far.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
-pub(crate) fn requests() -> usize {
+pub fn requests() -> usize {
     REQUESTS.with(std::cell::Cell::get)
 }
 
 /// After launch, does the file work CEF will need on a background thread: the first-run download
 /// and the helper apps. Starts no Chromium process and maps no framework. A failure here is only
 /// logged: the first use tries again and shows it.
-pub(crate) fn prepare_after_launch() {
+pub fn prepare_after_launch() {
     if disabled() {
         return;
     }
@@ -103,8 +103,8 @@ pub(crate) fn prepare_after_launch() {
 
 /// Starts Chromium for its first user: a Browser tab, an agent's page or an embedded document.
 /// Does nothing while a start is under way or CEF is up, and tries again after a failure.
-pub(crate) fn begin(cx: &mut App) {
-    #[cfg(test)]
+pub fn begin(cx: &mut App) {
+    #[cfg(any(test, feature = "test-support"))]
     REQUESTS.with(|requests| requests.set(requests.get() + 1));
     if disabled() {
         return;

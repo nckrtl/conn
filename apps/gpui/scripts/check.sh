@@ -27,7 +27,7 @@ cargo test --locked --workspace
 # Drives the annotation overlay in headless Chrome; the tests skip themselves when Chrome is missing.
 echo "==> annotation overlay browser tests"
 if command -v node >/dev/null 2>&1; then
-  node --test crates/conn-app/src/panels/browser_annotation_overlay.test.mjs
+  node --test crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs
 else
   echo "skipped: node is not installed"
 fi

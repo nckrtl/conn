@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::a11y::ConnA11yExt as _;
+use conn_ui::a11y::ConnA11yExt as _;
 
 // ── The extension's numbers (`picker.html`, `inline.js` `position()`) ──────────────────────────
 
@@ -96,14 +96,14 @@ const MAX_SAFE_REVISION: u64 = 1 << 53;
 
 /// How long a lookup that never prompts may take. Vault answers a locked or unlocked list at
 /// once, so a longer wait means the relay is stuck.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
 /// How long an unlock may take: Vault's own prompt stays up for under two minutes.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 const UNLOCK_DEADLINE: Duration = Duration::from_secs(125);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const LOOKUP_DEADLINE: Duration = Duration::from_millis(300);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 const UNLOCK_DEADLINE: Duration = Duration::from_millis(600);
 /// The panel's own timer waits this much longer than the lookup's deadline, so the lookup's
 /// answer comes first and the timer only catches a lookup that never came back at all.
@@ -1119,7 +1119,7 @@ fn row_shell<T: 'static>(
         .child(content)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl InlineLogins {
     /// The rows as their accessible labels.
     pub(super) fn labels(&self) -> Vec<String> {
@@ -1142,7 +1142,7 @@ impl InlineLogins {
 
 /// Canned Vault answers for tests, by host. Tests never reach the real Vault. A host named
 /// `hang.example` never answers, and `broken.example` answers with an error.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn stub_lookup(url: String, allow_unlock: bool) -> VaultLoginsResponse {
     if url.contains("hang.example") {
         return std::future::pending().await;
@@ -1151,7 +1151,7 @@ pub(super) async fn stub_lookup(url: String, allow_unlock: bool) -> VaultLoginsR
 }
 
 /// Canned Vault answers for tests, by host.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn stub_logins(url: &str, allow_unlock: bool) -> VaultLoginsResponse {
     let answer = |status, items| VaultLoginsResponse {
         status,
@@ -1191,7 +1191,7 @@ pub(super) fn stub_logins(url: &str, allow_unlock: bool) -> VaultLoginsResponse 
 }
 
 /// A canned fill answer for tests, by login id. The value is a fixed placeholder.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn stub_fill(item_id: &str) -> conn_desktop::vault::VaultLoginFillLookup {
     use conn_desktop::vault::VaultLoginFillLookup;
     match item_id {
@@ -2059,7 +2059,7 @@ mod tests {
                 panic!("dark-ocean must be a built-in theme");
             };
             let tokens = Tokens::derive(&theme);
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
@@ -2552,7 +2552,7 @@ mod tests {
         // `current_platform(true)` needs the main thread, which libtest does not give a test.
         let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
-            Arc::new(crate::superhero::AppAssets),
+            Arc::new(conn_assets::superhero::AppAssets),
             gpui_kit::platform::current_headless_renderer,
         );
         let one = [("a", "Moneybird", Some("nick@example.com"))];
@@ -2594,8 +2594,8 @@ mod tests {
             for (name, state, with_icon) in cases {
                 let (window, _view) = ctx.update(|cx| {
                     gpui_kit::init(cx);
-                    crate::fonts::register(cx);
-                    crate::theme::apply_kit_theme(&tokens, cx);
+                    conn_assets::fonts::register(cx);
+                    conn_ui::theme::apply_kit_theme(&tokens, cx);
                     let mut state = Some(state);
                     let tokens = tokens.clone();
                     gpui_kit::open_window(

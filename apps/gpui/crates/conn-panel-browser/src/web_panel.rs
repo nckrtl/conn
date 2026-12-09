@@ -34,11 +34,11 @@ use super::addons::{PanelAddon, PanelAddonTool};
 #[cfg(feature = "panel-api")]
 use super::web_bridge::CAPABILITY_API_SEND;
 use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, WebBridgeConfig};
-use crate::chat::embedded_document::{IsolatedSurface, SurfaceEvent};
+use crate::isolated_surface::{IsolatedSurface, SurfaceEvent};
 use crate::preview_host::{BrowserHandle, PageFacts};
 
 /// Default timeout for a live `window.__connPanel.handleToolCall(tool, args)` evaluation.
-pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
@@ -46,7 +46,7 @@ const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Maximum time `panel_list_tools(panelId)` waits for an unmounted WebMCP panel to boot and
 /// register its live tools.
-pub(crate) const WEBMCP_LIST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WEBMCP_LIST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum number of live WebMCP tools accepted from one web panel document.
 const MAX_WEBMCP_TOOLS: usize = 64;
@@ -69,26 +69,26 @@ const ALLOWED_WEBMCP_ANNOTATION_KEYS: &[&str] = &[
 
 /// Configuration for launching a [`WebPanelHost`].
 #[derive(Clone, Debug)]
-pub(crate) struct WebPanelConfig {
+pub struct WebPanelConfig {
     /// Stable panel identifier (e.g. `"api"` or an add-on's `manifest.id`).
-    pub(crate) id: String,
+    pub id: String,
     /// Human-readable surface label for accessibility and Annotator surfaces.
-    pub(crate) label: String,
+    pub label: String,
     /// Active profile or loopback URL. When `None`,
     /// `static_root` is served via this host's loopback [`WebBridge`].
-    pub(crate) external_url: Option<String>,
+    pub external_url: Option<String>,
     /// Optional local static directory served under `/panels/<id>/...` on [`WebBridge`].
-    pub(crate) static_root: Option<StaticAddonRoot>,
+    pub static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
-    pub(crate) capabilities: Vec<String>,
+    pub capabilities: Vec<String>,
     /// The saved-requests file, for the trusted API Client only (never from a manifest).
-    pub(crate) requests_store: Option<std::path::PathBuf>,
+    pub requests_store: Option<std::path::PathBuf>,
 }
 
 impl WebPanelConfig {
     /// Configuration for a discovered `conn-panel.json` add-on or dynamic Orbit panel.
     #[must_use]
-    pub(crate) fn for_addon(addon: &PanelAddon) -> Self {
+    pub fn for_addon(addon: &PanelAddon) -> Self {
         let static_root = match (&addon.root_dir, &addon.entry_rel_path) {
             (Some(root_dir), Some(entry_rel_path)) => Some(StaticAddonRoot {
                 root_dir: root_dir.clone(),
@@ -112,9 +112,9 @@ impl WebPanelConfig {
     /// - Orbit-hosted HTTPS URLs (`https://*.orbit`, `https://*.test`) may ONLY use the strictly
     ///   scoped `orbit.gateway` capability (never arbitrary `api.send`).
     /// - Arbitrary public HTTPS URLs receive zero bridge capabilities.
-    /// - `mcp.*` grants hold only for the bundled MCP Client panel ([`Self::grant_allowed`]).
+    /// - `mcp.*` grants hold only for the bundled MCP Client panel (`grant_allowed`).
     #[must_use]
-    pub(crate) fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
+    pub fn effective_capabilities(&self, base_url: &str) -> HashSet<String> {
         if super::addons::is_loopback_url(base_url) {
             return self
                 .capabilities
@@ -181,7 +181,7 @@ impl WebPanelConfig {
     /// scoped `orbit.gateway` capability to an Orbit-hosted `https://*.orbit` / `https://*.test`
     /// panel).
     #[must_use]
-    pub(crate) fn needs_bridge(&self) -> bool {
+    pub fn needs_bridge(&self) -> bool {
         match &self.external_url {
             None => self.static_root.is_some() || !self.capabilities.is_empty(),
             Some(external) => !self.effective_capabilities(external).is_empty(),
@@ -191,7 +191,7 @@ impl WebPanelConfig {
     /// The exact origin of a remote (non-loopback) panel that may hold bridge credentials.
     /// Credentials reach only documents of this origin; `None` for bundled and loopback panels.
     #[must_use]
-    pub(crate) fn remote_bridge_origin(&self) -> Option<String> {
+    pub fn remote_bridge_origin(&self) -> Option<String> {
         let external = self.external_url.as_deref()?;
         if super::addons::is_loopback_url(external)
             || self.effective_capabilities(external).is_empty()
@@ -205,7 +205,7 @@ impl WebPanelConfig {
     /// configured loopback dev origin (scheme, host and port), or the bridge's own origin for
     /// bundled files. A navigation or redirect anywhere else gets nothing.
     #[must_use]
-    pub(crate) fn credential_origin(&self, bridge_url: Option<&str>) -> Option<String> {
+    pub fn credential_origin(&self, bridge_url: Option<&str>) -> Option<String> {
         match self.external_url.as_deref() {
             Some(external) if super::addons::is_loopback_url(external) => {
                 super::addons::origin_of_url(external)
@@ -218,7 +218,7 @@ impl WebPanelConfig {
     /// The bridge setup for this panel. A remote panel gets no static root, so its origin
     /// cannot read the add-on directory through the bridge.
     #[must_use]
-    pub(crate) fn bridge_config(&self) -> WebBridgeConfig {
+    pub fn bridge_config(&self) -> WebBridgeConfig {
         let mut static_roots = HashMap::new();
         let remote = self
             .external_url
@@ -262,7 +262,7 @@ impl WebPanelConfig {
 
     /// True when the local [`WebBridge`] URL + bearer token may be exposed to `base_url`.
     #[must_use]
-    pub(crate) fn should_attach_bridge_credentials(&self, base_url: &str) -> bool {
+    pub fn should_attach_bridge_credentials(&self, base_url: &str) -> bool {
         !self.effective_capabilities(base_url).is_empty()
     }
 
@@ -286,7 +286,7 @@ impl WebPanelConfig {
     /// (so bearer tokens never hit HTTP logs or Service Worker cache keys) and receive credentials
     /// strictly in-memory via `window.__connPanel.setBridge(...)` on `PageLoaded`.
     #[must_use]
-    pub(crate) fn resolve_target_url(&self, bridge: Option<(&str, &str)>) -> (String, bool) {
+    pub fn resolve_target_url(&self, bridge: Option<(&str, &str)>) -> (String, bool) {
         let base_url = self.resolved_base_url(bridge.map(|(url, _)| url));
         let attach_credentials =
             bridge.is_some() && self.should_attach_bridge_credentials(&base_url);
@@ -321,16 +321,16 @@ fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
 /// Active thread/project context pushed to `window.__connPanel.setContext(...)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WebPanelContext {
+pub struct WebPanelContext {
     #[cfg(feature = "panel-api")]
     #[serde(skip)]
-    pub(crate) requests_scope: Option<conn_api_client::store::ApiProjectScope>,
+    pub requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) settings: Option<Map<String, Value>>,
-    pub(crate) owner_key: String,
-    pub(crate) thread_id: Option<String>,
-    pub(crate) project_id: Option<String>,
-    pub(crate) workspace_root: Option<String>,
+    pub settings: Option<Map<String, Value>>,
+    pub owner_key: String,
+    pub thread_id: Option<String>,
+    pub project_id: Option<String>,
+    pub workspace_root: Option<String>,
 }
 
 fn rgba_to_css(color: Rgba) -> String {
@@ -347,7 +347,7 @@ fn rgba_to_css(color: Rgba) -> String {
 
 /// Serializes Conn's [`Tokens`] into the `window.__connPanel.setTheme({ appearance, vars })` payload.
 #[must_use]
-pub(crate) fn theme_payload(tokens: &Tokens) -> Value {
+pub fn theme_payload(tokens: &Tokens) -> Value {
     let appearance = match tokens.appearance {
         Appearance::Dark => "dark",
         Appearance::Light => "light",
@@ -916,7 +916,7 @@ fn evaluate_tool_call_on_cdp(
         }
     };
     let tool_name = tool.to_owned();
-    crate::live::RT.spawn(async move {
+    conn_ui::RT.spawn(async move {
         let reply = cdp.send(
             "Runtime.evaluate",
             json!({
@@ -947,11 +947,11 @@ const HIDDEN_PAGE_BOUNDS: conn_web::Rect = conn_web::Rect {
 };
 
 /// The query parameters that carry a loopback panel's bridge credentials in its address.
-pub(crate) const BRIDGE_URL_PARAMS: [&str; 2] = ["bridge", "token"];
+pub const BRIDGE_URL_PARAMS: [&str; 2] = ["bridge", "token"];
 
 /// [`BRIDGE_URL_PARAMS`] as the preview policy's private parameters, which the preview host
 /// cuts from every answer a panel tab gives.
-pub(crate) fn bridge_url_params() -> Vec<String> {
+pub fn bridge_url_params() -> Vec<String> {
     BRIDGE_URL_PARAMS
         .iter()
         .map(|&key| key.to_owned())
@@ -966,7 +966,7 @@ fn public_panel_url(raw: &str) -> String {
 
 /// What a web panel tells its owner.
 #[derive(Debug)]
-pub(crate) enum WebPanelEvent {
+pub enum WebPanelEvent {
     CallsFinished,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
@@ -1017,21 +1017,29 @@ struct PendingNotice {
 }
 
 /// Supplies a separate scripted CDP page for each host in headless routing tests.
-#[cfg(test)]
-pub(crate) struct TestPanelPages {
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestPanelPages {
     pub make_page: fn(&WebPanelContext) -> Arc<dyn Cdp>,
     pub loaded: bool,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+impl fmt::Debug for TestPanelPages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestPanelPages")
+            .field("loaded", &self.loaded)
+            .finish_non_exhaustive()
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
 impl gpui_kit::Global for TestPanelPages {}
 
 /// GPUI entity hosting a mini web-app panel inside an offscreen CEF surface with live theme,
 /// context, authenticated loopback bridge, static asset serving, and Annotator surface sync.
-pub(crate) struct WebPanelHost {
+pub struct WebPanelHost {
     surface: Entity<IsolatedSurface>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_page: Option<Arc<dyn Cdp>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     invoked_tools_for_test: Vec<String>,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
@@ -1042,7 +1050,7 @@ pub(crate) struct WebPanelHost {
     context: WebPanelContext,
     page_loaded: bool,
     calls: usize,
-    pub(super) last_used: std::time::Instant,
+    pub last_used: std::time::Instant,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
     pending_notices: Vec<PendingNotice>,
@@ -1107,19 +1115,19 @@ impl fmt::Debug for WebPanelHost {
 
 /// Whether a tool call queued for a cold page requires the thread/project context to match on load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ToolCallContextScope {
+pub enum ToolCallContextScope {
     Any,
     Bound,
 }
 
 impl WebPanelHost {
     /// Lazily starts the loopback [`WebBridge`] and mounts the offscreen CEF surface for `config`.
-    #[cfg(test)]
-    pub(crate) fn new(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(
         config: WebPanelConfig,
         tokens: Tokens,
         context: WebPanelContext,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -1132,13 +1140,13 @@ impl WebPanelHost {
         clippy::too_many_arguments,
         reason = "mounts web panel with host config, theme, context, live connection, and Orbit runtime"
     )]
-    pub(crate) fn new_with_host_runtime(
+    pub fn new_with_host_runtime(
         config: WebPanelConfig,
         tokens: Tokens,
         context: WebPanelContext,
         connection: Option<conn_client::Connection>,
         orbit_tasks: Option<Arc<crate::orbit_tasks::OrbitTasksRuntime>>,
-        card_clip: crate::shell::CardClip,
+        card_clip: conn_ui::chrome::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -1362,18 +1370,18 @@ impl WebPanelHost {
             }
         });
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let test_page = cx
             .try_global::<TestPanelPages>()
             .map(|pages| (pages.make_page)(&context));
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             page_loaded: cx
                 .try_global::<TestPanelPages>()
                 .is_some_and(|pages| pages.loaded),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_page,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             invoked_tools_for_test: Vec::new(),
             surface,
             _surface_sub: surface_sub,
@@ -1382,7 +1390,7 @@ impl WebPanelHost {
             bridge_origin: config_bridge_origin,
             tokens,
             context,
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             page_loaded: false,
             next_tool_call_id: 1,
             calls: 0,
@@ -1417,7 +1425,7 @@ impl WebPanelHost {
     /// Updates the live `Connection` routed by this panel's bundled host bridge, avoiding
     /// redundant notifications (and SSE stream churn) when the handle points to the same server
     /// connection.
-    pub(crate) fn set_connection(&mut self, connection: Option<conn_client::Connection>) {
+    pub fn set_connection(&mut self, connection: Option<conn_client::Connection>) {
         self.connection_tx.send_if_modified(|current| {
             let unchanged = match (current.as_ref(), connection.as_ref()) {
                 (Some(a), Some(b)) => a.same_connection(b),
@@ -1433,13 +1441,13 @@ impl WebPanelHost {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) fn connection_for_test(&self) -> Option<conn_client::Connection> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connection_for_test(&self) -> Option<conn_client::Connection> {
         self.connection_tx.borrow().clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn subscribe_connection_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subscribe_connection_for_test(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<conn_client::Connection>> {
         self.connection_tx.subscribe()
@@ -1447,13 +1455,13 @@ impl WebPanelHost {
 
     /// Returns the live WebMCP tools reported by this panel's active document, if any.
     #[must_use]
-    pub(crate) fn live_tools(&self) -> Option<&[PanelAddonTool]> {
+    pub fn live_tools(&self) -> Option<&[PanelAddonTool]> {
         self.live_tools.as_deref()
     }
 
     /// Waits for live WebMCP tools to be reported by a newly booted panel, or until `timeout`
     /// elapses after load.
-    pub(crate) fn wait_for_tools(
+    pub fn wait_for_tools(
         &mut self,
         timeout: Duration,
         cx: &mut Context<'_, Self>,
@@ -1564,7 +1572,7 @@ impl WebPanelHost {
 
     /// Records whose thread the shared page shows now: `tab` is that thread's desktop tab for
     /// this panel, `None` for no thread (a draft).
-    pub(crate) fn set_serving_tab(&self, tab: Option<BrowserTabId>, cx: &mut Context<'_, Self>) {
+    pub fn set_serving_tab(&self, tab: Option<BrowserTabId>, cx: &mut Context<'_, Self>) {
         let changed = self.serving.send_if_modified(|held| {
             let changed = *held != tab;
             *held = tab;
@@ -1589,23 +1597,23 @@ impl WebPanelHost {
     }
 
     /// The title of this panel's desktop tabs, which tells agents it is a panel.
-    pub(crate) fn preview_title(&self) -> &str {
+    pub fn preview_title(&self) -> &str {
         &self.preview_title
     }
 
     /// The origin agents may navigate this panel within: the one it was made with.
-    pub(crate) fn origin(&self) -> Option<String> {
+    pub fn origin(&self) -> Option<String> {
         super::addons::origin_of_url(&self.target_url)
     }
 
     /// The address the panel shows, without bridge credentials.
-    pub(crate) fn current_url(&self) -> String {
+    pub fn current_url(&self) -> String {
         public_panel_url(self.address.as_deref().unwrap_or(&self.target_url))
     }
 
     /// Hands the panel the desktop tabs agents drive it through, with what they may do there.
     /// The panel's page, once it exists, is theirs; tabs no longer listed let go of it.
-    pub(crate) fn set_preview_handles(
+    pub fn set_preview_handles(
         &mut self,
         handles: Vec<(BrowserTabId, Arc<BrowserHandle>)>,
         policy: PagePolicy,
@@ -1643,7 +1651,7 @@ impl WebPanelHost {
     }
 
     /// Makes the panel's page even while it is hidden, for an agent's request.
-    pub(crate) fn make_page_for_agent(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn make_page_for_agent(&mut self, cx: &mut Context<'_, Self>) {
         self.surface.update(cx, |surface, cx| {
             surface.make_view_while_hidden(HIDDEN_PAGE_BOUNDS, cx);
         });
@@ -1679,23 +1687,27 @@ impl WebPanelHost {
         })
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "panel-api"))]
-    pub(crate) fn surface_for_test(&self) -> &Entity<IsolatedSurface> {
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "macos",
+        feature = "panel-api"
+    ))]
+    pub fn surface_for_test(&self) -> &Entity<IsolatedSurface> {
         &self.surface
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_tool_calls_for_test(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_tool_calls_for_test(&self) -> usize {
         self.pending_tool_calls.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn invoked_tools_for_test(&self) -> &[String] {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn invoked_tools_for_test(&self) -> &[String] {
         &self.invoked_tools_for_test
     }
 
-    #[cfg(test)]
-    pub(crate) fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
         self.surface
             .update(cx, |_, cx| cx.emit(SurfaceEvent::PageLoaded { url }));
@@ -1703,17 +1715,17 @@ impl WebPanelHost {
 
     /// The address the panel was made with, without bridge credentials: what a thread's tab
     /// shows before the shared page serves it.
-    pub(crate) fn resting_url(&self) -> String {
+    pub fn resting_url(&self) -> String {
         public_panel_url(&self.target_url)
     }
 
     /// Stands in for the main frame's address changing to `url`, by a load or a `pushState`.
-    #[cfg(test)]
-    pub(crate) fn address_changed_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn address_changed_for_test(&mut self, url: &str, cx: &mut Context<'_, Self>) {
         self.address_changed(url, cx);
     }
 
-    pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+    pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
         self.tokens = tokens.clone();
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
@@ -1727,7 +1739,7 @@ impl WebPanelHost {
     }
 
     /// Syncs the active Orbit environment id to the docked debug toolbar (when present).
-    pub(crate) fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
+    pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let Some(toolbar) = &self.laravel_toolbar {
             toolbar.update(cx, |bar, cx| bar.set_environment(environment_id, cx));
@@ -1737,13 +1749,13 @@ impl WebPanelHost {
     }
 
     /// Refresh the picker and editor after a native assignment without remounting the guest.
-    pub(crate) fn refresh_mcp_servers(&self, cx: &gpui_kit::App) {
+    pub fn refresh_mcp_servers(&self, cx: &gpui_kit::App) {
         self.surface
             .read(cx)
             .run_js("window.dispatchEvent(new Event('conn-mcp-servers-changed'))");
     }
 
-    pub(crate) fn set_context(&mut self, context: WebPanelContext, cx: &mut Context<'_, Self>) {
+    pub fn set_context(&mut self, context: WebPanelContext, cx: &mut Context<'_, Self>) {
         if self.context == context {
             return;
         }
@@ -1775,9 +1787,24 @@ impl WebPanelHost {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_page(&mut self, page: Arc<dyn Cdp>) {
+        self.test_page = Some(page);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn surface_weak(&self) -> gpui_kit::WeakEntity<IsolatedSurface> {
+        self.surface.downgrade()
+    }
+
+    #[cfg(all(any(test, feature = "test-support"), feature = "panel-api"))]
+    pub fn nodes_relay_for_test(&self) -> Option<crate::nodes_relay::Relay> {
+        self.bridge.as_ref().and_then(|b| b.nodes.clone())
+    }
+
     /// Remove agent control immediately. Only an API page with a saved-request store
     /// keeps its surface and bridge until the page acknowledges its last write.
-    pub(super) fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
         self.detach_preview();
         let Some(bridge) = self.bridge.take() else {
             return;
@@ -1819,7 +1846,7 @@ impl WebPanelHost {
     }
 
     #[cfg(feature = "panel-mcp")]
-    pub(crate) fn bind_mcp_editor(
+    pub fn bind_mcp_editor(
         &self,
         scope: &super::web_bridge::McpEditorScope,
         linked: bool,
@@ -1830,7 +1857,7 @@ impl WebPanelHost {
         }
     }
 
-    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
             bridge.set_mcp_editor_visible(visible);
@@ -1843,7 +1870,7 @@ impl WebPanelHost {
     }
 
     /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
-    pub(crate) fn reload(&mut self, cx: &mut Context<'_, Self>) {
+    pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.page_loaded = false;
         self.live_tools = None;
         self.surface.read(cx).reload_page();
@@ -1858,7 +1885,7 @@ impl WebPanelHost {
     /// With
     /// [`ToolCallContextScope::Bound`], a call queued for a cold page runs only if the thread and
     /// project are unchanged when it loads.
-    pub(crate) fn invoke_tool_with(
+    pub fn invoke_tool_with(
         &mut self,
         tool: &str,
         args: Value,
@@ -1866,7 +1893,7 @@ impl WebPanelHost {
         context_scope: ToolCallContextScope,
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Result<Value, String>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.invoked_tools_for_test.push(tool.to_owned());
         let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
         self.calls += 1;
@@ -1887,14 +1914,14 @@ impl WebPanelHost {
         rx
     }
 
-    pub(super) fn last_use(&self) -> std::time::Instant {
+    pub fn last_use(&self) -> std::time::Instant {
         self.preview_handles
             .iter()
             .filter_map(|(_, handle)| handle.last_panel_call())
             .fold(self.last_used, std::cmp::max)
     }
 
-    pub(super) fn busy(&self) -> bool {
+    pub fn busy(&self) -> bool {
         self.calls != 0
             || !self.pending_tools_waiters.is_empty()
             || self
@@ -1969,12 +1996,7 @@ impl WebPanelHost {
     /// Tells the page, one way, that `tool` failed before Conn called it. Only a page this Mac's
     /// bridge serves receives it; a cold page gets it once it loads, in the same thread and
     /// project only. Nothing is retried and no tool runs.
-    pub(crate) fn report_tool_error(
-        &mut self,
-        tool: &str,
-        message: &str,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub fn report_tool_error(&mut self, tool: &str, message: &str, cx: &mut Context<'_, Self>) {
         if self.page_loaded {
             self.deliver_tool_error(tool, message, cx);
             return;
@@ -2016,7 +2038,7 @@ impl WebPanelHost {
     }
 
     fn page_unavailable_reason(&self, cx: &gpui_kit::App) -> Option<String> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.test_page.is_some() {
             return None;
         }
@@ -2024,7 +2046,7 @@ impl WebPanelHost {
     }
 
     fn tool_cdp(&self, cx: &gpui_kit::App) -> Option<Arc<dyn Cdp>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(cdp) = &self.test_page {
             return Some(cdp.clone());
         }
@@ -2061,7 +2083,7 @@ impl WebPanelHost {
         }
         // Drain cold-queued tool calls strictly in FIFO order so prerequisite state transitions
         // (such as `open_inbox` before `get_pr_state`) complete before subsequent calls dispatch.
-        crate::live::RT.spawn(async move {
+        conn_ui::RT.spawn(async move {
             for (cdp, call) in ready {
                 let eval_rx = evaluate_tool_call_on_cdp(
                     cdp,
@@ -2170,197 +2192,6 @@ impl Render for WebPanelHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "panel-api")]
-    #[gpui_kit::test]
-    fn closing_api_keeps_page_until_save_acknowledgement_or_timeout(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use super::super::RightPanel;
-        use conn_state::{PanelSurface, RightPanelTab};
-
-        struct Page(tokio::sync::watch::Receiver<bool>);
-        impl Cdp for Page {
-            fn send(&self, method: &str, params: Value) -> conn_preview_driver::CdpFuture {
-                assert_eq!(method, "Runtime.evaluate");
-                assert!(
-                    params["expression"]
-                        .as_str()
-                        .unwrap()
-                        .contains("flushSavedRequests")
-                );
-                assert_eq!(params["awaitPromise"], true);
-                let mut acknowledged = self.0.clone();
-                Box::pin(async move {
-                    acknowledged
-                        .wait_for(|done| *done)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(json!({"result": {"value": true}}))
-                })
-            }
-            fn on_event(
-                &self,
-                _: conn_preview_driver::EventListener,
-            ) -> conn_preview_driver::Subscription {
-                unreachable!("no preview attached")
-            }
-        }
-
-        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
-        });
-        use crate::panels::addons::{
-            API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-        };
-        let store = tempfile::tempdir().unwrap();
-        let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(store.path())));
-        for responds in [true, false] {
-            let (ack, waiting) = tokio::sync::watch::channel(false);
-            let (panel, _) = cx.add_window_view(|window, cx| {
-                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-                let context = panel.web_panel_context_for_addon(API_CLIENT_ADDON_ID);
-                let addon =
-                    super::super::addons::find_addon(API_CLIENT_ADDON_ID, &panel.addons).unwrap();
-                let mut config = WebPanelConfig::for_addon(addon);
-                assert!(config.requests_store.is_some());
-                config.requests_store = Some(store.path().join("requests.json"));
-                let host = cx.new(|cx| {
-                    let mut host = WebPanelHost::new(
-                        config,
-                        tokens.clone(),
-                        context,
-                        panel.card_clip.clone(),
-                        window,
-                        cx,
-                    );
-                    host.test_page = Some(Arc::new(Page(waiting)));
-                    host
-                });
-                panel.addon_hosts.insert(API_CLIENT_ADDON_ID.into(), host);
-                panel
-            });
-            let surface = panel.update(cx, |panel, cx| {
-                let surface = panel.addon_hosts[API_CLIENT_ADDON_ID]
-                    .read(cx)
-                    .surface
-                    .downgrade();
-                panel.close_surface(
-                    &PanelSurface::Kind(RightPanelTab::Addon(API_CLIENT_ADDON_ID.into())),
-                    cx,
-                );
-                assert!(!panel.addon_hosts.contains_key(API_CLIENT_ADDON_ID));
-                surface
-            });
-            cx.run_until_parked();
-            assert!(
-                surface.upgrade().is_some(),
-                "keep the closing page alive for its write"
-            );
-            if responds {
-                ack.send(true).unwrap();
-            } else {
-                cx.executor().advance_clock(Duration::from_secs(2));
-            }
-            cx.run_until_parked();
-            assert!(
-                surface.upgrade().is_none(),
-                "release the page on acknowledgement or timeout"
-            );
-        }
-    }
-
-    #[cfg(feature = "panel-api")]
-    #[gpui_kit::test]
-    fn closing_orbit_revokes_nodes_but_switching_tabs_preserves_selection(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use super::super::RightPanel;
-        use conn_state::{PanelSurface, RightPanelTab};
-
-        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
-        });
-        for shell_close in [false, true] {
-            let (panel, _) = cx.add_window_view(|window, cx| {
-                let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
-                let context = panel.web_panel_context();
-                let host = cx.new(|cx| {
-                    WebPanelHost::new(
-                        WebPanelConfig {
-                            id: "orbit".into(),
-                            label: "Orbit".into(),
-                            external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
-                            static_root: None,
-                            capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
-                            requests_store: None,
-                        },
-                        tokens.clone(),
-                        context,
-                        panel.card_clip.clone(),
-                        window,
-                        cx,
-                    )
-                });
-                panel.addon_hosts.insert("orbit".into(), host);
-                panel
-            });
-            let relay = panel.read_with(cx, |panel, cx| {
-                panel.addon_hosts["orbit"]
-                    .read(cx)
-                    .bridge
-                    .as_ref()
-                    .unwrap()
-                    .nodes
-                    .as_ref()
-                    .unwrap()
-                    .clone()
-            });
-            let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
-            panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
-            relay.user_input();
-            let selected = relay
-                .command(
-                    "/api/desktop-nodes/select",
-                    br#"{"projectId":89,"instanceId":4197}"#,
-                    "http://127.0.0.1:12345",
-                )
-                .unwrap();
-            panel.update(cx, |panel, cx| panel.set_tab(RightPanelTab::Files, cx));
-            assert_eq!(
-                serde_json::to_value(relay.status()).unwrap()["state"],
-                "awaitingBrowser"
-            );
-            panel.update(cx, |panel, cx| {
-                if shell_close {
-                    panel.close_surface(&orbit, cx);
-                } else {
-                    panel.close_tab(&orbit, cx);
-                }
-                assert!(!panel.addon_hosts.contains_key("orbit"));
-            });
-            let status = serde_json::to_value(relay.status()).unwrap();
-            assert_eq!(status["state"], "detached");
-            assert_eq!(status["reason"], "Panel closed");
-            let pair = serde_json::to_vec(&json!({
-                "selectionId": serde_json::to_value(selected).unwrap()["selectionId"],
-                "browserId": uuid::Uuid::new_v4()
-            }))
-            .unwrap();
-            assert_eq!(
-                relay
-                    .command("/api/desktop-nodes/pair", &pair, "http://127.0.0.1:12345")
-                    .err()
-                    .unwrap()
-                    .0,
-                409
-            );
-        }
-    }
 
     #[test]
     fn tool_error_notices_reach_only_the_local_panel_and_carry_no_details() {
@@ -3251,7 +3082,7 @@ mc.registerTool({{
                             config,
                             tokens,
                             ctx,
-                            crate::shell::CardClip::default(),
+                            conn_ui::chrome::CardClip::default(),
                             window,
                             cx,
                         )
@@ -3323,7 +3154,7 @@ mc.registerTool({{
     fn bundled_conn_capabilities_require_bundle_dir_and_disable_preview_scripts() {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let bundled_dir = temp.path().join("bundled");
-        let panel_dir = bundled_dir.join(super::super::web_host_bridge::LINKED_ITEMS_ADDON_ID);
+        let panel_dir = bundled_dir.join(crate::web_host_bridge::LINKED_ITEMS_ADDON_ID);
         std::fs::create_dir_all(panel_dir.join("dist")).expect("mkdir");
         std::fs::write(panel_dir.join("dist/index.html"), "<!doctype html>").expect("write");
 
@@ -3331,7 +3162,7 @@ mc.registerTool({{
         let make_addon =
             |bundled: bool, root: Option<std::path::PathBuf>, url: Option<String>| PanelAddon {
                 manifest: super::super::addons::PanelAddonManifest {
-                    id: super::super::web_host_bridge::LINKED_ITEMS_ADDON_ID.to_owned(),
+                    id: crate::web_host_bridge::LINKED_ITEMS_ADDON_ID.to_owned(),
                     name: "Linked items".to_owned(),
                     icon: None,
                     needs_project: false,
@@ -3343,8 +3174,8 @@ mc.registerTool({{
                     settings: None,
                     order: None,
                     capabilities: vec![
-                        super::super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
-                        super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
+                        crate::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
+                        crate::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
                     ],
                     webmcp: false,
                     tools: Vec::new(),
@@ -3362,12 +3193,12 @@ mc.registerTool({{
         assert!(
             bridge_cfg
                 .capabilities
-                .contains(super::super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS)
+                .contains(crate::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS)
         );
         assert!(
             bridge_cfg
                 .capabilities
-                .contains(super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS)
+                .contains(crate::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS)
         );
         let policy = bundled_addon.preview_policy(None);
         assert!(!policy.scripts, "conn.* panels must disable agent scripts");
@@ -3393,227 +3224,6 @@ mc.registerTool({{
         assert!(
             external_bridge.capabilities.is_empty(),
             "external_url route must not receive bundled conn.* capabilities"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn cross_environment_panel_switch_preserves_owner_connections_and_filters_parked_actions(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use super::super::{RightPanel, RightPanelEvent};
-        use conn_state::{PanelOwner, RightPanelTab};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
-        });
-
-        let temp = tempfile::TempDir::new().expect("tempdir");
-        let bundled = temp.path().join("bundled");
-        let pr_dir = bundled.join(super::super::web_host_bridge::PULL_REQUEST_ADDON_ID);
-        std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
-        std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
-        std::fs::write(
-            pr_dir.join("conn-panel.json"),
-            json!({
-                "id": super::super::web_host_bridge::PULL_REQUEST_ADDON_ID,
-                "name": "Pull request",
-                "entry": "dist/index.html",
-                "capabilities": [
-                    super::super::web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS,
-                    super::super::web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
-                    super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS
-                ]
-            })
-            .to_string(),
-        )
-        .expect("write manifest");
-        let _user = super::super::addons::set_test_panels_dir(temp.path().join("user"));
-        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled));
-
-        let (conn_a, _ev_a) = conn_client::Connection::start(
-            conn_client::ServerConfig {
-                http_base_url: url::Url::parse("http://127.0.0.1:1").expect("url"),
-                credential: conn_client::Credential::Bearer("tok-a".to_owned()),
-            },
-            crate::live::RT.handle(),
-        );
-        let (conn_b, _ev_b) = conn_client::Connection::start(
-            conn_client::ServerConfig {
-                http_base_url: url::Url::parse("http://127.0.0.1:2").expect("url"),
-                credential: conn_client::Credential::Bearer("tok-b".to_owned()),
-            },
-            crate::live::RT.handle(),
-        );
-
-        let owner_a = PanelOwner::new("env-a", "thread-a");
-        let owner_b = PanelOwner::new("env-b", "thread-b");
-        let addon_id = super::super::web_host_bridge::PULL_REQUEST_ADDON_ID;
-        let prompts_received = Arc::new(AtomicUsize::new(0));
-        let prompts_clone = Arc::clone(&prompts_received);
-
-        let window = cx.update(|cx| {
-            cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
-                let panel = cx.new(|cx| RightPanel::new(tokens.clone(), None, window, cx));
-                cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
-                    if matches!(event, RightPanelEvent::SendPrompt(_)) {
-                        prompts_clone.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .detach();
-                panel
-            })
-            .expect("open window")
-        });
-
-        // 1. Foreground Owner A with conn_a and mount its pull-request-addon host.
-        let host_a = window
-            .update(cx, |panel, window, cx| {
-                panel.set_owner(Some(owner_a.clone()), cx);
-                panel.set_context(
-                    Some("proj-a".to_owned()),
-                    None,
-                    Some(conn_a.clone()),
-                    Some("thread-a".to_owned()),
-                    None,
-                    cx,
-                );
-                panel.set_tab(RightPanelTab::Addon(addon_id.to_owned()), cx);
-                panel
-                    .ensure_owner_web_panel(
-                        &owner_a,
-                        &RightPanelTab::Addon(addon_id.to_owned()),
-                        WebPanelContext::default(),
-                        window,
-                        cx,
-                    )
-                    .expect("mount host A")
-            })
-            .expect("window update");
-
-        let watch_a = cx.read(|cx| {
-            let h = host_a.read(cx);
-            assert!(
-                h.connection_for_test()
-                    .as_ref()
-                    .is_some_and(|c| c.same_connection(&conn_a)),
-                "host A must start with conn_a"
-            );
-            let mut rx = h.subscribe_connection_for_test();
-            let _ = rx.borrow_and_update();
-            rx
-        });
-
-        // 2. Simulate sync_chat switching to disconnected linked Owner B:
-        //    set_connection(Some(conn_b)) runs BEFORE set_owner(Some(owner_b)), followed by
-        //    set_context(..., None, ...) because Owner B is not connected yet.
-        let host_b = window
-            .update(cx, |panel, window, cx| {
-                panel.set_connection(Some(conn_b.clone()), cx);
-                // Host A must NOT be clobbered by set_connection before set_owner!
-                assert!(
-                    panel
-                        .addon_host_for_test(addon_id)
-                        .expect("host A still mounted")
-                        .read(cx)
-                        .connection_for_test()
-                        .as_ref()
-                        .is_some_and(|c| c.same_connection(&conn_a)),
-                    "set_connection must not clobber departing owner's web panel"
-                );
-                panel.set_owner(Some(owner_b.clone()), cx);
-                panel.set_context(
-                    Some("proj-b".to_owned()),
-                    None,
-                    None,
-                    Some("thread-b".to_owned()),
-                    None,
-                    cx,
-                );
-                // Parked host A retains conn_a.
-                let parked_a = panel
-                    .parked_addon_host_for_test(&owner_a, addon_id)
-                    .expect("host A parked");
-                assert!(
-                    parked_a
-                        .read(cx)
-                        .connection_for_test()
-                        .as_ref()
-                        .is_some_and(|c| c.same_connection(&conn_a)),
-                    "parked host A must keep conn_a"
-                );
-                // Mounting host B on disconnected Owner B must get None (never conn_b or conn_a).
-                panel
-                    .ensure_owner_web_panel(
-                        &owner_b,
-                        &RightPanelTab::Addon(addon_id.to_owned()),
-                        WebPanelContext::default(),
-                        window,
-                        cx,
-                    )
-                    .expect("mount host B")
-            })
-            .expect("window update");
-
-        cx.read(|cx| {
-            assert!(
-                host_b.read(cx).connection_for_test().is_none(),
-                "disconnected linked thread must not inherit previous environment connection"
-            );
-        });
-
-        // 3. Switch back to Owner A with the same conn_a: watch_a must NOT fire a redundant change.
-        window
-            .update(cx, |panel, _, cx| {
-                panel.set_owner(Some(owner_a.clone()), cx);
-                panel.set_context(
-                    Some("proj-a".to_owned()),
-                    None,
-                    Some(conn_a.clone()),
-                    Some("thread-a".to_owned()),
-                    None,
-                    cx,
-                );
-            })
-            .expect("window update");
-        assert!(
-            !watch_a.has_changed().unwrap_or(true),
-            "re-applying same conn_a must not notify connection_tx"
-        );
-
-        // 4. Parked host B emitting SendPrompt is filtered out; active host A emitting SendPrompt succeeds.
-        cx.update(|cx| {
-            host_b.update(cx, |_, cx| {
-                cx.emit(WebPanelEvent::HostAction(
-                    super::super::web_host_bridge::HostPanelAction::SendPrompt {
-                        prompt: "from parked B".to_owned(),
-                    },
-                ));
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            prompts_received.load(Ordering::SeqCst),
-            0,
-            "foreground action from parked owner B must be ignored"
-        );
-
-        cx.update(|cx| {
-            host_a.update(cx, |_, cx| {
-                cx.emit(WebPanelEvent::HostAction(
-                    super::super::web_host_bridge::HostPanelAction::SendPrompt {
-                        prompt: "from active A".to_owned(),
-                    },
-                ));
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            prompts_received.load(Ordering::SeqCst),
-            1,
-            "foreground action from active owner A must be delivered"
         );
     }
 }

@@ -338,7 +338,7 @@ Matching already: Pierre tree metrics (28 px rows, 5 px radius, 2 px row margin,
 ## 10. Pull Request & Linked Items Panels
 
 **TS Sources:** `components/pullRequest/{PullRequestDetailPanel.tsx,PullRequestDetailLayout.tsx,PullRequestDetailActions.tsx,PullRequestActionsMenu.tsx,PullRequestSummaryTab.tsx,PullRequestTimelineTab.tsx,PullRequestCodeTab.tsx,PullRequestChecksPopover.tsx,PullRequestComposer.tsx,PullRequestReviewForm.tsx,PullRequestCommentForm.tsx,PullRequestReviewerPicker.tsx,PullRequestLabelPicker.tsx,PullRequestBaseBranch.tsx,PullRequestReactions.tsx,ThreadPullRequestsPanel.tsx,PullRequestListRow.tsx,PullRequestSpeedActions.tsx,PullRequestStackMenu.tsx,LinkPullRequestDialog.tsx}`
-**Rust Sources:** `crates/conn-app/src/panels/pull_request/{mod.rs,header.rs,pickers.rs,tabs.rs,logic.rs}`, `crates/conn-app/src/panels/linked_items/{mod.rs,render.rs,logic.rs}`
+**Bundled WebMCP Panel Sources:** `apps/gpui/panels/pull-request/` (`pull-request-addon`), `apps/gpui/panels/linked-items/` (`linked-items-addon`) — wired through `crates/conn-app/src/panels/mod.rs` and `web_host_bridge.rs`.
 
 ### Exact Parity (`[x]`)
 - `[x]` **PR Detail fixed title header with inline title editor (`Enter` save / `Cancel`) and hover pencil trigger** (`PullRequestTitleEditor.tsx` -> `panels/pull_request/header.rs:136-231`).

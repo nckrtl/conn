@@ -543,6 +543,8 @@ impl ConnApp {
                 if shown {
                     let display_tab = if addon_id == crate::panels::addons::TASKS_ADDON_ID {
                         conn_state::RightPanelTab::Tasks
+                    } else if addon_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
+                        conn_state::RightPanelTab::PullRequest
                     } else {
                         tab.clone()
                     };

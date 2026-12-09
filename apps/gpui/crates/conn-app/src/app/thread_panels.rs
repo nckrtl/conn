@@ -302,6 +302,8 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     let linked_items_addon =
         RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned());
     let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
+    let pull_request_addon =
+        RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
         let old_active = thread.active;
         let mut new_active = None;
@@ -316,6 +318,8 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
                     *tab = linked_items_addon.clone();
                 } else if *tab == tasks_addon {
                     *tab = RightPanelTab::Tasks;
+                } else if *tab == pull_request_addon {
+                    *tab = RightPanelTab::PullRequest;
                 }
             }
             let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
@@ -509,6 +513,35 @@ mod tests {
             ]
         );
         assert_eq!(saved_tasks.threads[0].active, Some(1));
+
+        // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequest and deduplicates cleanly.
+        let pr_addon =
+            RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
+        let mut saved_pr = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::PullRequest,
+                },
+                SavedSurface::Panel { tab: pr_addon },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ],
+            Some(2),
+        );
+        normalize_retired_panel_tabs(&mut saved_pr);
+        assert_eq!(
+            saved_pr.threads[0].tabs,
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::PullRequest,
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ]
+        );
+        assert_eq!(saved_pr.threads[0].active, Some(1));
     }
 
     #[test]

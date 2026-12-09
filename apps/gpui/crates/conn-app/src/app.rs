@@ -1206,6 +1206,8 @@ fn agent_panel_tab(
                 let resolved = crate::panels::addons::resolve_addon_id(id, addons);
                 if resolved == crate::panels::addons::TASKS_ADDON_ID {
                     RightPanelTab::Tasks
+                } else if resolved == crate::panels::addons::PULL_REQUEST_ADDON_ID {
+                    RightPanelTab::PullRequest
                 } else {
                     RightPanelTab::Addon(resolved.to_owned())
                 }

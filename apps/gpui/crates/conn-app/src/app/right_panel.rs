@@ -758,6 +758,9 @@ impl ConnApp {
             RightPanelTab::Addon(id) if id == crate::panels::addons::TASKS_ADDON_ID => {
                 RightPanelTab::Tasks
             }
+            RightPanelTab::Addon(id) if id == crate::panels::addons::PULL_REQUEST_ADDON_ID => {
+                RightPanelTab::PullRequest
+            }
             other => other,
         };
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {

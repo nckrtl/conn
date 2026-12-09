@@ -31,6 +31,7 @@ interface InboxViewProps {
   initialState?: PullRequestListState;
   initialInvolvement?: PullRequestInvolvement;
   initialQuery?: string;
+  commandNonce?: number;
   refreshNonce: number;
   onOpenPullRequest: (target: ResolvedPullRequestTarget) => void;
   onInboxSnapshot?: (snapshot: {
@@ -60,13 +61,14 @@ export function InboxView({
   initialState = "open",
   initialInvolvement = "all",
   initialQuery = "",
+  commandNonce = 0,
   refreshNonce,
   onOpenPullRequest,
   onInboxSnapshot,
 }: InboxViewProps) {
   const [stateFilter, setStateFilter] = useState<PullRequestListState>(initialState);
   const [involvement, setInvolvement] = useState<PullRequestInvolvement>(initialInvolvement);
-  const [scopeCurrentProject, setScopeCurrentProject] = useState(Boolean(context?.projectId));
+  const [scopeCurrentProject, setScopeCurrentProject] = useState(false);
   const [queryInput, setQueryInput] = useState(initialQuery);
   const [query, setQuery] = useState(initialQuery);
   const [entries, setEntries] = useState<PullRequestListEntry[]>([]);
@@ -83,49 +85,67 @@ export function InboxView({
 
   useEffect(() => {
     setStateFilter(initialState);
-  }, [initialState]);
+  }, [initialState, commandNonce]);
 
   useEffect(() => {
     setInvolvement(initialInvolvement);
-  }, [initialInvolvement]);
+  }, [initialInvolvement, commandNonce]);
 
   useEffect(() => {
     setQueryInput(initialQuery);
     setQuery(initialQuery);
-  }, [initialQuery]);
+  }, [initialQuery, commandNonce]);
 
   useEffect(() => {
     const timer = setTimeout(() => setQuery(queryInput.trim()), 250);
     return () => clearTimeout(timer);
   }, [queryInput]);
 
-  const entryKey = (e: { projectId: string; repository: string; number: number }) =>
-    `${e.projectId}::${e.repository}#${e.number}`;
+  const entryKey = (e: { projectId: string; host?: string | null; repository: string; number: number }) =>
+    `${e.projectId}::${(e.host ?? "").toLowerCase()}::${e.repository}#${e.number}`;
+
+  const entryKeyNoHost = (e: { projectId: string; repository: string; number: number }) =>
+    `${e.projectId}::::${e.repository}#${e.number}`;
 
   const fetchStats = useCallback(
     async (items: PullRequestListEntry[], generation: number) => {
       if (!bridge) return;
-      const missing = items.filter((e) => e.additions === 0 && e.deletions === 0).slice(0, 25);
+      const missing = items.filter((e) => e.additions === 0 && e.deletions === 0).slice(0, 30);
       if (missing.length === 0) return;
-      try {
-        const res = await connRpc<PullRequestListStatsResult>(bridge, "pullRequests.listStats", {
-          refs: missing.map((e) => ({
-            projectId: e.projectId,
-            host: e.host,
-            repository: e.repository,
-            number: e.number,
-          })),
-        });
-        if (generationRef.current !== generation) return;
-        setStatsByKey((prev) => {
-          const next = { ...prev };
-          for (const stat of res.stats ?? []) {
-            next[entryKey(stat)] = { additions: stat.additions, deletions: stat.deletions };
-          }
-          return next;
-        });
-      } catch {
-        // Optional stats hydration failure is non-fatal.
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < missing.length; i += BATCH_SIZE) {
+        const batch = missing.slice(i, i + BATCH_SIZE);
+        const batchHostByRepoNum = new Map<string, string>();
+        for (const item of batch) {
+          batchHostByRepoNum.set(entryKeyNoHost(item), item.host);
+        }
+        try {
+          const res = await connRpc<PullRequestListStatsResult>(bridge, "pullRequests.listStats", {
+            refs: batch.map((e) => ({
+              projectId: e.projectId,
+              host: e.host,
+              repository: e.repository,
+              number: e.number,
+            })),
+          });
+          if (generationRef.current !== generation) return;
+          setStatsByKey((prev) => {
+            const next = { ...prev };
+            for (const stat of res.stats ?? []) {
+              const statHost =
+                (stat as { host?: string | null }).host ??
+                batchHostByRepoNum.get(entryKeyNoHost(stat)) ??
+                "";
+              next[entryKey({ ...stat, host: statHost })] = {
+                additions: stat.additions,
+                deletions: stat.deletions,
+              };
+            }
+            return next;
+          });
+        } catch {
+          // Optional stats hydration failure is non-fatal.
+        }
       }
     },
     [bridge],

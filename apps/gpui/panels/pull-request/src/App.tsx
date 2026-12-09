@@ -19,6 +19,7 @@ import {
 import {
   buildFixFailingChecksPrompt,
   buildFixReviewThreadsPrompt,
+  isSafeExternalUrl,
   parsePullRequestUrl,
   resolveThreadPullRequestTarget,
   summarizeChecks,
@@ -63,6 +64,22 @@ function refPayload(reference: PullRequestRef): Record<string, unknown> {
   return out;
 }
 
+function makeTargetKey(target: ResolvedPullRequestTarget | null): string | null {
+  if (!target) return null;
+  const host = (target.reference.host ?? "").trim().toLowerCase();
+  return `${target.reference.projectId}::${host}::${target.reference.repository}#${target.reference.number}`;
+}
+
+function contextsEqual(a: ConnPanelContext | null, b: ConnPanelContext): boolean {
+  return (
+    a !== null &&
+    a.ownerKey === b.ownerKey &&
+    a.threadId === b.threadId &&
+    a.projectId === b.projectId &&
+    a.workspaceRoot === b.workspaceRoot
+  );
+}
+
 export function App() {
   const [bridge, setBridge] = useState<ConnPanelBridgeConfig | null>(null);
   const [context, setContext] = useState<ConnPanelContext | null>(null);
@@ -99,6 +116,7 @@ export function App() {
   const [inboxState, setInboxState] = useState<PullRequestListState>("open");
   const [inboxInvolvement, setInboxInvolvement] = useState<PullRequestInvolvement>("all");
   const [inboxQuery, setInboxQuery] = useState("");
+  const [inboxCommandNonce, setInboxCommandNonce] = useState(0);
   const inboxSnapshotRef = useRef({
     state: "open" as PullRequestListState,
     involvement: "all" as PullRequestInvolvement,
@@ -107,39 +125,83 @@ export function App() {
   });
 
   const target = explicitTarget ?? resolvedTarget;
-  const targetKey = target
-    ? `${target.reference.projectId}::${target.reference.repository}#${target.reference.number}`
-    : null;
+  const targetKey = makeTargetKey(target);
 
   const generationRef = useRef(0);
+  const codeGenRef = useRef(0);
+  const pickerGenRef = useRef(0);
+  const loadedDetailKeyRef = useRef<string | null>(null);
+  const pendingJumpPathRef = useRef<string | null>(null);
   const stateRef = useRef({
     bridge,
     context,
     viewMode,
     activeTab,
     target,
+    targetKey,
     detail,
     activity,
+    codeLoadedForKey,
+    codeFiles,
+    diffsByPath,
   });
-  stateRef.current = { bridge, context, viewMode, activeTab, target, detail, activity };
+  stateRef.current.viewMode = viewMode;
+  stateRef.current.activeTab = activeTab;
+  stateRef.current.target = target;
+  stateRef.current.targetKey = targetKey;
+  stateRef.current.detail = detail;
+  stateRef.current.activity = activity;
+  stateRef.current.codeLoadedForKey = codeLoadedForKey;
+  stateRef.current.codeFiles = codeFiles;
+  stateRef.current.diffsByPath = diffsByPath;
+
+  const setBridgeSynced = useCallback((next: ConnPanelBridgeConfig) => {
+    const cur = stateRef.current.bridge;
+    if (cur && cur.url === next.url && cur.token === next.token) return;
+    stateRef.current.bridge = next;
+    setBridge(next);
+  }, []);
+
+  const setContextSynced = useCallback((next: ConnPanelContext) => {
+    if (contextsEqual(stateRef.current.context, next)) return;
+    stateRef.current.context = next;
+    setContext(next);
+  }, []);
+
+  const clearPerPrState = useCallback(() => {
+    loadedDetailKeyRef.current = null;
+    pendingJumpPathRef.current = null;
+    codeGenRef.current += 1;
+    pickerGenRef.current += 1;
+    setDetail(null);
+    setActivity(null);
+    setDetailError(null);
+    setNotice(null);
+    setReviewerCandidates([]);
+    setReviewersLoading(false);
+    setLabelCandidates([]);
+    setLabelsLoading(false);
+    setViewedStates({});
+    setCodeLoadedForKey(null);
+    setCodeFiles([]);
+    setCodeFilesError(null);
+    setLoadingCodeFiles(false);
+    setDiffsByPath({});
+    setSelectedFilePath(null);
+  }, []);
 
   // Reset explicit target & resolved PR when active thread changes.
   const prevThreadKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const key = context ? `${context.ownerKey}:${context.threadId ?? ""}` : null;
     if (prevThreadKeyRef.current !== null && prevThreadKeyRef.current !== key) {
+      generationRef.current += 1;
       setExplicitTarget(null);
       setResolvedTarget(null);
-      setDetail(null);
-      setActivity(null);
-      setDetailError(null);
-      setCodeLoadedForKey(null);
-      setCodeFiles([]);
-      setDiffsByPath({});
-      setSelectedFilePath(null);
+      clearPerPrState();
     }
     prevThreadKeyRef.current = key;
-  }, [context]);
+  }, [clearPerPrState, context]);
 
   // Auto-resolve thread PR when no explicit PR target is pinned.
   useEffect(() => {
@@ -188,7 +250,7 @@ export function App() {
                     repository: parsed.repository,
                     number: gitRes.pullRequest?.number ?? parsed.number,
                   },
-                  url,
+                  url: isSafeExternalUrl(url) ?? undefined,
                 });
                 return;
               }
@@ -212,7 +274,7 @@ export function App() {
                   repository: match.repository,
                   number: match.number,
                 },
-                url: match.url,
+                url: isSafeExternalUrl(match.url) ?? undefined,
               });
               return;
             }
@@ -240,6 +302,7 @@ export function App() {
     async (currentTarget: ResolvedPullRequestTarget, quiet = false) => {
       const activeBridge = stateRef.current.bridge;
       if (!activeBridge) return;
+      const expectedKey = makeTargetKey(currentTarget);
       const generation = ++generationRef.current;
       if (!quiet) {
         setLoadingDetail(true);
@@ -249,11 +312,17 @@ export function App() {
       const payload = refPayload(currentTarget.reference);
       try {
         const det = await connRpc<PullRequestDetail>(activeBridge, "pullRequests.detail", payload);
-        if (generationRef.current !== generation) return;
+        if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
+          return;
+        }
+        loadedDetailKeyRef.current = expectedKey;
         setDetail(det);
+        setDetailError(null);
         setLoadingDetail(false);
       } catch (err) {
-        if (generationRef.current !== generation) return;
+        if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
+          return;
+        }
         setDetailError(err instanceof Error ? err.message : String(err));
         setLoadingDetail(false);
         setLoadingActivity(false);
@@ -266,13 +335,17 @@ export function App() {
           "pullRequests.activity",
           payload,
         );
-        if (generationRef.current !== generation) return;
+        if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
+          return;
+        }
         setActivity(act);
       } catch (err) {
-        if (generationRef.current !== generation) return;
+        if (generationRef.current !== generation || stateRef.current.targetKey !== expectedKey) {
+          return;
+        }
         setNotice(err instanceof Error ? err.message : String(err));
       } finally {
-        if (generationRef.current === generation) {
+        if (generationRef.current === generation && stateRef.current.targetKey === expectedKey) {
           setLoadingActivity(false);
         }
       }
@@ -282,18 +355,59 @@ export function App() {
 
   useEffect(() => {
     if (!bridge || !target || viewMode !== "detail") return;
-    setCodeLoadedForKey(null);
-    setCodeFiles([]);
-    setDiffsByPath({});
-    setSelectedFilePath(null);
-    void loadDetailAndActivity(target);
-  }, [bridge, loadDetailAndActivity, targetKey, viewMode]);
+    if (loadedDetailKeyRef.current !== targetKey) {
+      clearPerPrState();
+    }
+    void loadDetailAndActivity(target, loadedDetailKeyRef.current === targetKey);
+  }, [bridge, clearPerPrState, loadDetailAndActivity, target, targetKey, viewMode]);
+
+  const fetchFullFileContents = useCallback(
+    (path: string, entry?: CodeFileEntry) => {
+      const activeBridge = stateRef.current.bridge;
+      const activeTarget = stateRef.current.target;
+      const opKey = stateRef.current.targetKey;
+      const codeGen = codeGenRef.current;
+      if (!activeBridge || !activeTarget || !opKey) return;
+
+      setDiffsByPath((prev) => ({ ...prev, [path]: { status: "loading" } }));
+      const oldPath = entry?.oldPath ?? path;
+      const changeType = entry?.changeType ?? "change";
+      void connRpc<{ oldContents: string; newContents: string }>(
+        activeBridge,
+        "pullRequests.diffFileContents",
+        {
+          ...refPayload(activeTarget.reference),
+          changeType,
+          oldPath,
+          newPath: path,
+        },
+      )
+        .then((res) => {
+          if (stateRef.current.targetKey !== opKey || codeGenRef.current !== codeGen) return;
+          const diff = buildUnifiedDiffFromContents(oldPath, path, res.oldContents, res.newContents);
+          setDiffsByPath((prev) => ({
+            ...prev,
+            [path]: { status: "loaded", diff, fullContentsLoaded: true },
+          }));
+        })
+        .catch((err) => {
+          if (stateRef.current.targetKey !== opKey || codeGenRef.current !== codeGen) return;
+          setDiffsByPath((prev) => ({
+            ...prev,
+            [path]: { status: "error", error: err instanceof Error ? err.message : String(err) },
+          }));
+        });
+    },
+    [],
+  );
 
   // Lazy-load Code tab files & host diff pages.
   const loadCodeDiff = useCallback(async () => {
     const activeBridge = stateRef.current.bridge;
     const activeTarget = stateRef.current.target;
-    if (!activeBridge || !activeTarget || !targetKey) return;
+    const opKey = stateRef.current.targetKey;
+    if (!activeBridge || !activeTarget || !opKey) return;
+    const codeGen = ++codeGenRef.current;
     setLoadingCodeFiles(true);
     setCodeFilesError(null);
     try {
@@ -304,8 +418,10 @@ export function App() {
           "pullRequests.filesViewed",
           refPayload(activeTarget.reference),
         );
+        if (codeGenRef.current !== codeGen || stateRef.current.targetKey !== opKey) return;
         viewedList = res.files ?? [];
       } catch {
+        if (codeGenRef.current !== codeGen || stateRef.current.targetKey !== opKey) return;
         viewedList = null;
       }
 
@@ -316,6 +432,7 @@ export function App() {
         const page = await connPullRequestDiffPage(activeBridge, activeTarget.reference, {
           cursor,
         });
+        if (codeGenRef.current !== codeGen || stateRef.current.targetKey !== opKey) return;
         hosted.push(...extractFilesFromDiffPage(page));
         if (!page.nextCursor) break;
         if (seenCursors.has(page.nextCursor)) break;
@@ -334,18 +451,32 @@ export function App() {
         }
       }
       setDiffsByPath(nextDiffs);
+      const jumpPath = pendingJumpPathRef.current;
+      pendingJumpPathRef.current = null;
+      const resolvedSelected =
+        jumpPath && merged.files.some((f) => f.path === jumpPath)
+          ? jumpPath
+          : null;
       setSelectedFilePath((prev) =>
-        prev && merged.files.some((f) => f.path === prev)
-          ? prev
-          : merged.files[0]?.path ?? null,
+        resolvedSelected ??
+        (prev && merged.files.some((f) => f.path === prev) ? prev : merged.files[0]?.path ?? null),
       );
-      setCodeLoadedForKey(targetKey);
+      setCodeLoadedForKey(opKey);
+      if (resolvedSelected) {
+        const entry = merged.files.find((f) => f.path === resolvedSelected);
+        if (entry && !entry.patch) {
+          fetchFullFileContents(resolvedSelected, entry);
+        }
+      }
     } catch (err) {
+      if (codeGenRef.current !== codeGen || stateRef.current.targetKey !== opKey) return;
       setCodeFilesError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingCodeFiles(false);
+      if (codeGenRef.current === codeGen && stateRef.current.targetKey === opKey) {
+        setLoadingCodeFiles(false);
+      }
     }
-  }, [targetKey]);
+  }, [fetchFullFileContents]);
 
   useEffect(() => {
     if (viewMode === "detail" && activeTab === "code" && targetKey && codeLoadedForKey !== targetKey) {
@@ -354,44 +485,36 @@ export function App() {
   }, [activeTab, codeLoadedForKey, loadCodeDiff, targetKey, viewMode]);
 
   const handleSelectFile = useCallback(
-    (path: string) => {
+    (path: string, opts?: { forceFullContents?: boolean }) => {
       setSelectedFilePath(path);
-      const existing = diffsByPath[path];
-      if (existing?.status === "loaded" || existing?.status === "loading") return;
-      const entry = codeFiles.find((f) => f.path === path);
-      if (entry?.patch) {
+      const existing = stateRef.current.diffsByPath[path];
+      if (existing?.status === "loading") return;
+      if (!opts?.forceFullContents && existing?.status === "loaded") return;
+      if (opts?.forceFullContents && existing?.fullContentsLoaded) return;
+
+      const entry = stateRef.current.codeFiles.find((f) => f.path === path);
+      if (!opts?.forceFullContents && entry?.patch && entry.patch.hunks.length > 0) {
         setDiffsByPath((prev) => ({ ...prev, [path]: { status: "loaded", diff: entry.patch! } }));
         return;
       }
-      const activeBridge = stateRef.current.bridge;
-      const activeTarget = stateRef.current.target;
-      if (!activeBridge || !activeTarget) return;
-
-      setDiffsByPath((prev) => ({ ...prev, [path]: { status: "loading" } }));
-      const oldPath = entry?.oldPath ?? path;
-      const changeType = entry?.changeType ?? "change";
-      void connRpc<{ oldContents: string; newContents: string }>(
-        activeBridge,
-        "pullRequests.diffFileContents",
-        {
-          ...refPayload(activeTarget.reference),
-          changeType,
-          oldPath,
-          newPath: path,
-        },
-      )
-        .then((res) => {
-          const diff = buildUnifiedDiffFromContents(oldPath, path, res.oldContents, res.newContents);
-          setDiffsByPath((prev) => ({ ...prev, [path]: { status: "loaded", diff } }));
-        })
-        .catch((err) => {
-          setDiffsByPath((prev) => ({
-            ...prev,
-            [path]: { status: "error", error: err instanceof Error ? err.message : String(err) },
-          }));
-        });
+      fetchFullFileContents(path, entry);
     },
-    [codeFiles, diffsByPath],
+    [fetchFullFileContents],
+  );
+
+  const handleJumpToFile = useCallback(
+    (path: string) => {
+      const cur = stateRef.current;
+      if (cur.targetKey && cur.codeLoadedForKey === cur.targetKey) {
+        setActiveTab("code");
+        handleSelectFile(path);
+      } else {
+        pendingJumpPathRef.current = path;
+        setSelectedFilePath(path);
+        setActiveTab("code");
+      }
+    },
+    [handleSelectFile],
   );
 
   // Live SSE updates (`pullRequests.refresh`, `orchestration.shell`, `connection`).
@@ -406,15 +529,46 @@ export function App() {
           void loadDetailAndActivity(cur.target, true);
         }
       } else if (ev.event === "connection") {
+        const isConnected =
+          Boolean(ev.data && typeof ev.data === "object") &&
+          (ev.data as { connected?: unknown }).connected === true;
+        if (!isConnected) return;
         const cur = stateRef.current;
         if (cur.viewMode === "inbox") {
           setRefreshNonce((n) => n + 1);
         } else if (cur.target) {
           void loadDetailAndActivity(cur.target, true);
         }
+      } else if (ev.event === "orchestration.shell" && ev.data && typeof ev.data === "object") {
+        const cur = stateRef.current;
+        const activeThreadId = cur.context?.threadId;
+        if (!activeThreadId || cur.viewMode !== "detail" || explicitTarget) return;
+        const item = ev.data as Record<string, unknown>;
+        let matchedThread: ThreadProjectionResponse["thread"] | null = null;
+        if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
+          const candidate = item.thread as ThreadProjectionResponse["thread"];
+          if (candidate.id === activeThreadId) matchedThread = candidate;
+        } else if (item.kind === "snapshot" && item.snapshot && typeof item.snapshot === "object") {
+          const snap = item.snapshot as { threads?: unknown[]; archivedThreads?: unknown[] };
+          const allThreads = [
+            ...(Array.isArray(snap.threads) ? snap.threads : []),
+            ...(Array.isArray(snap.archivedThreads) ? snap.archivedThreads : []),
+          ];
+          const found = allThreads.find(
+            (t) => t && typeof t === "object" && (t as { id?: unknown }).id === activeThreadId,
+          );
+          if (found) matchedThread = found as ThreadProjectionResponse["thread"];
+        }
+        if (matchedThread) {
+          const next = resolveThreadPullRequestTarget(matchedThread);
+          const nextKey = makeTargetKey(next);
+          if (nextKey !== cur.targetKey) {
+            setResolvedTarget(next);
+          }
+        }
       }
     });
-  }, [bridge, loadDetailAndActivity]);
+  }, [bridge, explicitTarget, loadDetailAndActivity]);
 
   const handleRefresh = useCallback(async () => {
     const cur = stateRef.current;
@@ -428,17 +582,20 @@ export function App() {
       setRefreshNonce((n) => n + 1);
       return;
     }
-    if (!cur.target) return;
+    if (!cur.target || !cur.targetKey) return;
+    const opTarget = cur.target;
+    const opKey = cur.targetKey;
     setLoadingDetail(true);
     try {
       await connRpc(cur.bridge, "pullRequests.invalidate", {
-        reference: refPayload(cur.target.reference),
+        reference: refPayload(opTarget.reference),
       });
     } catch {
       // Non-fatal
     }
-    await loadDetailAndActivity(cur.target, false);
-    if (cur.activeTab === "code") {
+    if (stateRef.current.targetKey !== opKey) return;
+    await loadDetailAndActivity(opTarget, false);
+    if (stateRef.current.targetKey === opKey && stateRef.current.activeTab === "code") {
       setCodeLoadedForKey(null);
     }
   }, [loadDetailAndActivity]);
@@ -462,24 +619,46 @@ export function App() {
         },
         execute: async (args) => {
           const repository = typeof args.repository === "string" ? args.repository.trim() : "";
-          const number = Number(args.number);
-          const projectId =
-            (typeof args.projectId === "string" && args.projectId.trim()) ||
-            stateRef.current.context?.projectId ||
-            "";
-          if (!repository || !Number.isInteger(number) || number <= 0) {
+          const number = args.number;
+          if (
+            !repository ||
+            typeof number !== "number" ||
+            !Number.isSafeInteger(number) ||
+            number <= 0
+          ) {
             throw new Error("repository and positive integer number are required");
           }
+          const projectId =
+            (typeof args.projectId === "string" ? args.projectId.trim() : "") ||
+            (stateRef.current.context?.projectId ?? "").trim();
+          if (!projectId) {
+            throw new Error("projectId is required when no active project context is set");
+          }
+          let safeUrl: string | undefined;
+          if (args.url !== undefined && args.url !== null) {
+            const validated = isSafeExternalUrl(args.url);
+            if (!validated) {
+              throw new Error("url must be a valid http(s) URL");
+            }
+            safeUrl = validated;
+          }
+          const host =
+            (typeof args.host === "string" && args.host.trim().toLowerCase()) ||
+            (safeUrl ? parsePullRequestUrl(safeUrl)?.host : undefined) ||
+            undefined;
           const next: ResolvedPullRequestTarget = {
             reference: {
               projectId,
-              host: typeof args.host === "string" && args.host.trim() ? args.host.trim() : undefined,
+              host,
               repository,
               number,
             },
-            url: typeof args.url === "string" && args.url.trim() ? args.url.trim() : undefined,
+            url: safeUrl,
           };
-          setExplicitTarget(next);
+          const nextKey = makeTargetKey(next);
+          if (stateRef.current.targetKey !== nextKey) {
+            setExplicitTarget(next);
+          }
           setViewMode("detail");
           return { ok: true, viewMode: "detail", repository, number };
         },
@@ -497,6 +676,7 @@ export function App() {
           },
         },
         execute: async (args) => {
+          let filterSpecified = false;
           if (
             args.state === "all" ||
             args.state === "open" ||
@@ -504,6 +684,7 @@ export function App() {
             args.state === "merged"
           ) {
             setInboxState(args.state);
+            filterSpecified = true;
           }
           if (
             args.involvement === "all" ||
@@ -511,12 +692,27 @@ export function App() {
             args.involvement === "authored"
           ) {
             setInboxInvolvement(args.involvement);
+            filterSpecified = true;
           }
           if (typeof args.query === "string") {
             setInboxQuery(args.query);
+            filterSpecified = true;
+          }
+          if (filterSpecified) {
+            setInboxCommandNonce((n) => n + 1);
           }
           setViewMode("inbox");
           return { ok: true, viewMode: "inbox" };
+        },
+      },
+      {
+        name: "open_detail",
+        description:
+          "Switch the Pull request panel back to the Pull request detail view without changing the active detail tab.",
+        inputSchema: { type: "object", properties: {} },
+        execute: async () => {
+          setViewMode("detail");
+          return { ok: true, viewMode: "detail", activeTab: stateRef.current.activeTab };
         },
       },
       {
@@ -599,17 +795,22 @@ export function App() {
   }, [handleRefresh]);
 
   useEffect(() => {
-    bootstrapConnPanel({
-      onBridge: (next) => setBridge(next),
-      onContext: (next) => setContext(next),
+    return bootstrapConnPanel({
+      onBridge: setBridgeSynced,
+      onContext: setContextSynced,
       tools: toolsFactory,
     });
-  }, [toolsFactory]);
+  }, [setBridgeSynced, setContextSynced, toolsFactory]);
 
-  const handleOpenExternal = useCallback((url: string) => {
+  const handleOpenExternal = useCallback((rawUrl: string) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
-    void dispatchHostAction(activeBridge, { action: "openExternal", url }).catch((err) => {
+    const safeUrl = isSafeExternalUrl(rawUrl);
+    if (!safeUrl) {
+      setNotice("Cannot open invalid URL.");
+      return;
+    }
+    void dispatchHostAction(activeBridge, { action: "openExternal", url: safeUrl }).catch((err) => {
       setNotice(err instanceof Error ? err.message : String(err));
     });
   }, []);
@@ -622,27 +823,71 @@ export function App() {
     });
   }, []);
 
+  const handleBackToInbox = useCallback(() => {
+    setViewMode("inbox");
+    const activeBridge = stateRef.current.bridge;
+    if (activeBridge) {
+      void dispatchHostAction(activeBridge, { action: "openPullRequestsInbox" }).catch(() => {
+        // Local view switch already succeeded.
+      });
+    }
+  }, []);
+
+  const handleOpenFromInbox = useCallback((next: ResolvedPullRequestTarget) => {
+    setExplicitTarget(next);
+    setViewMode("detail");
+    setActiveTab("description");
+    const activeBridge = stateRef.current.bridge;
+    const safeUrl = isSafeExternalUrl(next.url);
+    const host =
+      next.reference.host?.trim() || (safeUrl ? parsePullRequestUrl(safeUrl)?.host : undefined);
+    if (activeBridge && safeUrl && host) {
+      void dispatchHostAction(activeBridge, {
+        action: "openPullRequest",
+        ...(next.reference.projectId.trim() ? { projectId: next.reference.projectId.trim() } : {}),
+        host,
+        repository: next.reference.repository,
+        number: next.reference.number,
+        url: safeUrl,
+      }).catch(() => {
+        // Local detail navigation already succeeded.
+      });
+    }
+  }, []);
+
   const handleRunAction = useCallback(
     async (
       action: PullRequestAction,
       opts?: { mergeMethod?: PullRequestMergeMethod; updateMethod?: "merge" | "rebase" },
     ) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       setActionPending(true);
       setNotice(null);
       try {
         const payload: Record<string, unknown> = {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           action,
         };
         if (opts?.mergeMethod) payload.mergeMethod = opts.mergeMethod;
         if (opts?.updateMethod) payload.updateMethod = opts.updateMethod;
-        if (cur.detail?.headSha) payload.expectedHeadSha = cur.detail.headSha;
+        // Scope expectedHeadSha to head-sensitive actions only.
+        if (
+          cur.detail?.headSha &&
+          (action === "merge" || action === "enable-auto-merge")
+        ) {
+          payload.expectedHeadSha = cur.detail.headSha;
+        }
         await connRpc(cur.bridge, "pullRequests.runAction", payload);
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         setActionPending(false);
       }
@@ -653,16 +898,22 @@ export function App() {
   const handleUpdatePr = useCallback(
     async (patch: { title?: string; body?: string }) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       setNotice(null);
       try {
         await connRpc(cur.bridge, "pullRequests.update", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           ...patch,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
         throw err;
       }
     },
@@ -671,22 +922,36 @@ export function App() {
 
   const handleLoadReviewers = useCallback(() => {
     const cur = stateRef.current;
-    if (!cur.bridge || !cur.target) return;
+    if (!cur.bridge || !cur.target || !cur.targetKey) return;
+    const opKey = cur.targetKey;
+    const gen = ++pickerGenRef.current;
     setReviewersLoading(true);
     void connRpc<{ candidates: PullRequestReviewerCandidate[] }>(
       cur.bridge,
       "pullRequests.reviewerCandidates",
       refPayload(cur.target.reference),
     )
-      .then((res) => setReviewerCandidates(res.candidates ?? []))
-      .catch((err) => setNotice(err instanceof Error ? err.message : String(err)))
-      .finally(() => setReviewersLoading(false));
+      .then((res) => {
+        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        setReviewerCandidates(res.candidates ?? []);
+      })
+      .catch((err) => {
+        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        setNotice(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (stateRef.current.targetKey === opKey && pickerGenRef.current === gen) {
+          setReviewersLoading(false);
+        }
+      });
   }, []);
 
   const handleToggleReviewer = useCallback(
     async (candidate: PullRequestReviewerCandidate) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       const nextRequested = !candidate.isRequested;
       setReviewerCandidates((prev) =>
         prev.map((c) =>
@@ -697,12 +962,15 @@ export function App() {
       );
       try {
         await connRpc(cur.bridge, "pullRequests.requestReviewers", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           reviewers: [{ id: candidate.id, kind: candidate.kind }],
           requested: nextRequested,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
+        if (stateRef.current.targetKey !== opKey) return;
         setReviewerCandidates((prev) =>
           prev.map((c) =>
             c.id === candidate.id && c.kind === candidate.kind
@@ -718,34 +986,51 @@ export function App() {
 
   const handleLoadLabels = useCallback(() => {
     const cur = stateRef.current;
-    if (!cur.bridge || !cur.target) return;
+    if (!cur.bridge || !cur.target || !cur.targetKey) return;
+    const opKey = cur.targetKey;
+    const gen = ++pickerGenRef.current;
     setLabelsLoading(true);
     void connRpc<{ candidates: PullRequestLabelCandidate[] }>(
       cur.bridge,
       "pullRequests.labelCandidates",
       refPayload(cur.target.reference),
     )
-      .then((res) => setLabelCandidates(res.candidates ?? []))
-      .catch((err) => setNotice(err instanceof Error ? err.message : String(err)))
-      .finally(() => setLabelsLoading(false));
+      .then((res) => {
+        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        setLabelCandidates(res.candidates ?? []);
+      })
+      .catch((err) => {
+        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        setNotice(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (stateRef.current.targetKey === opKey && pickerGenRef.current === gen) {
+          setLabelsLoading(false);
+        }
+      });
   }, []);
 
   const handleToggleLabel = useCallback(
     async (candidate: PullRequestLabelCandidate) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       const nextApplied = !candidate.isApplied;
       setLabelCandidates((prev) =>
         prev.map((c) => (c.name === candidate.name ? { ...c, isApplied: nextApplied } : c)),
       );
       try {
         await connRpc(cur.bridge, "pullRequests.setLabels", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           labels: [candidate.name],
           applied: nextApplied,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
+        if (stateRef.current.targetKey !== opKey) return;
         setLabelCandidates((prev) =>
           prev.map((c) => (c.name === candidate.name ? { ...c, isApplied: !nextApplied } : c)),
         );
@@ -758,15 +1043,21 @@ export function App() {
   const handleAddComment = useCallback(
     async (body: string) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       try {
         await connRpc(cur.bridge, "pullRequests.comment", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           body,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
         throw err;
       }
     },
@@ -776,16 +1067,22 @@ export function App() {
   const handleReplyThread = useCallback(
     async (threadId: string, body: string) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       try {
         await connRpc(cur.bridge, "pullRequests.replyToThread", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           threadId,
           body,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
         throw err;
       }
     },
@@ -795,16 +1092,22 @@ export function App() {
   const handleResolveThread = useCallback(
     async (threadId: string, resolved: boolean) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       try {
         await connRpc(cur.bridge, "pullRequests.setThreadResolution", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           threadId,
           resolved,
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
       }
     },
     [loadDetailAndActivity],
@@ -813,17 +1116,23 @@ export function App() {
   const handleSubmitReview = useCallback(
     async (verdict: PullRequestReviewVerdict, body: string) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       try {
         await connRpc(cur.bridge, "pullRequests.submitReview", {
-          ...refPayload(cur.target.reference),
+          ...refPayload(opTarget.reference),
           verdict,
           body,
           comments: [],
         });
-        await loadDetailAndActivity(cur.target, true);
+        if (stateRef.current.targetKey === opKey) {
+          await loadDetailAndActivity(opTarget, true);
+        }
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        if (stateRef.current.targetKey === opKey) {
+          setNotice(err instanceof Error ? err.message : String(err));
+        }
         throw err;
       }
     },
@@ -833,43 +1142,59 @@ export function App() {
   const handleToggleReaction = useCallback(
     (subjectId: string | null, content: IssueReactionContent, reacted: boolean) => {
       const cur = stateRef.current;
-      if (!cur.bridge || !cur.target) return;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
       const payload: Record<string, unknown> = {
-        ...refPayload(cur.target.reference),
+        ...refPayload(opTarget.reference),
         content,
         reacted,
       };
       if (subjectId) payload.subjectId = subjectId;
       void connRpc(cur.bridge, "pullRequests.setReaction", payload)
-        .then(() => loadDetailAndActivity(cur.target!, true))
-        .catch((err) => setNotice(err instanceof Error ? err.message : String(err)));
+        .then(() => {
+          if (stateRef.current.targetKey === opKey) {
+            return loadDetailAndActivity(opTarget, true);
+          }
+        })
+        .catch((err) => {
+          if (stateRef.current.targetKey === opKey) {
+            setNotice(err instanceof Error ? err.message : String(err));
+          }
+        });
     },
     [loadDetailAndActivity],
   );
 
-  const handleToggleViewed = useCallback((path: string, viewed: boolean) => {
-    const cur = stateRef.current;
-    if (!cur.bridge || !cur.target) return;
-    const prevState = viewedStates[path];
-    setViewedStates((prev) => ({
-      ...prev,
-      [path]: viewed ? "viewed" : "unviewed",
-    }));
-    const fileItem: Record<string, unknown> = { path, viewed };
-    if (cur.detail?.headSha) fileItem.revision = cur.detail.headSha;
-    void connRpc(cur.bridge, "pullRequests.setFilesViewed", {
-      ...refPayload(cur.target.reference),
-      files: [fileItem],
-    }).catch((err) => {
-      setViewedStates((prev) => {
-        const next = { ...prev };
-        if (prevState) next[path] = prevState;
-        else delete next[path];
-        return next;
+  const handleToggleViewed = useCallback(
+    (path: string, viewed: boolean) => {
+      const cur = stateRef.current;
+      if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      const opTarget = cur.target;
+      const opKey = cur.targetKey;
+      const prevState = viewedStates[path];
+      setViewedStates((prev) => ({
+        ...prev,
+        [path]: viewed ? "viewed" : "unviewed",
+      }));
+      const fileItem: Record<string, unknown> = { path, viewed };
+      if (cur.detail?.headSha) fileItem.revision = cur.detail.headSha;
+      void connRpc(cur.bridge, "pullRequests.setFilesViewed", {
+        ...refPayload(opTarget.reference),
+        files: [fileItem],
+      }).catch((err) => {
+        if (stateRef.current.targetKey !== opKey) return;
+        setViewedStates((prev) => {
+          const next = { ...prev };
+          if (prevState) next[path] = prevState;
+          else delete next[path];
+          return next;
+        });
+        setNotice(err instanceof Error ? err.message : String(err));
       });
-      setNotice(err instanceof Error ? err.message : String(err));
-    });
-  }, [viewedStates]);
+    },
+    [viewedStates],
+  );
 
   if (!bridge) {
     return (
@@ -888,15 +1213,12 @@ export function App() {
         initialState={inboxState}
         initialInvolvement={inboxInvolvement}
         initialQuery={inboxQuery}
+        commandNonce={inboxCommandNonce}
         refreshNonce={refreshNonce}
         onInboxSnapshot={(snap) => {
           inboxSnapshotRef.current = snap;
         }}
-        onOpenPullRequest={(next) => {
-          setExplicitTarget(next);
-          setViewMode("detail");
-          setActiveTab("description");
-        }}
+        onOpenPullRequest={handleOpenFromInbox}
       />
     );
   }
@@ -913,6 +1235,7 @@ export function App() {
   if (detail) {
     return (
       <DetailView
+        key={targetKey ?? "detail"}
         detail={detail}
         activity={activity}
         loadingActivity={loadingActivity}
@@ -932,7 +1255,7 @@ export function App() {
         labelsLoading={labelsLoading}
         onDismissNotice={() => setNotice(null)}
         onTabChange={setActiveTab}
-        onBackToInbox={() => setViewMode("inbox")}
+        onBackToInbox={handleBackToInbox}
         onRefresh={() => void handleRefresh()}
         onOpenExternal={handleOpenExternal}
         onRunAction={handleRunAction}
@@ -947,6 +1270,7 @@ export function App() {
         onSubmitReview={handleSubmitReview}
         onToggleReaction={handleToggleReaction}
         onSelectFile={handleSelectFile}
+        onJumpToFile={handleJumpToFile}
         onToggleViewed={handleToggleViewed}
         onFixFailingChecks={(checks: PullRequestCheck[]) =>
           handleSendPrompt(buildFixFailingChecksPrompt(detail, checks))
@@ -973,7 +1297,7 @@ export function App() {
       <div className="flex items-center gap-2">
         <button
           type="button"
-          onClick={() => setViewMode("inbox")}
+          onClick={handleBackToInbox}
           className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
         >
           <Inbox className="h-3.5 w-3.5" />

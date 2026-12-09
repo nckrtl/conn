@@ -1742,6 +1742,48 @@ mod tests {
     }
 
     #[test]
+    fn bundled_pull_request_addon_deduplicates_menu_slots() {
+        let manifest: super::super::addons::PanelAddonManifest = serde_json::from_str(
+            include_str!("../../../../panels/pull-request/conn-panel.json"),
+        )
+        .expect("shipped pull-request conn-panel.json should parse");
+        assert_eq!(manifest.id, "pull-request-addon");
+        assert_eq!(manifest.name, "Pull request");
+        assert_eq!(manifest.icon.as_deref(), Some("pull-request"));
+        assert!(!manifest.needs_project);
+
+        let shipped_pr = PanelAddon {
+            manifest,
+            root_dir: None,
+            entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
+            bundled: true,
+        };
+        let addons = vec![shipped_pr];
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("pull-request-addon".to_owned()));
+
+        for has_project in [true, false] {
+            let items = panel_menu_items(&available, &addons, has_project);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.tab == RightPanelTab::Addon("pull-request-addon".to_owned())),
+                "bundled pull-request-addon must not appear as a duplicate add-on row"
+            );
+            let pr_rows: Vec<_> = items
+                .iter()
+                .filter(|item| item.tab == RightPanelTab::PullRequest)
+                .collect();
+            assert_eq!(pr_rows.len(), 1, "has_project={has_project}");
+            assert_eq!(
+                pr_rows[0].shortcut,
+                RightPanelTab::PullRequest.menu_shortcut()
+            );
+        }
+    }
+
+    #[test]
     fn header_superhero_icons_exist_in_embedded_assets() {
         let assets = crate::superhero::AppAssets;
         let mut paths: Vec<&str> = RightPanelTab::MENU_ORDER

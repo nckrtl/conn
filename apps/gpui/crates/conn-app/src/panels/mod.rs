@@ -261,6 +261,12 @@ pub(crate) enum AgentPanelDispatch {
     ),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrAddonMode {
+    Detail,
+    Inbox,
+}
+
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
 #[expect(
     unreachable_pub,
@@ -347,7 +353,10 @@ pub struct RightPanel {
     pending_open_task_id: Option<i64>,
     /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
     pull_requests_opened: bool,
-    /// Pending WebMCP command (`open_pull_request` or `open_inbox`) for `pull-request-addon`.
+    /// Last view mode synced to `pull-request-addon` (`detail` vs `inbox`), so switching
+    /// `PullRequests -> Files -> PullRequest` always transitions back to detail mode.
+    pr_addon_last_mode: Option<PrAddonMode>,
+    /// Pending WebMCP command (`open_pull_request`, `open_inbox`, or `open_detail`) for `pull-request-addon`.
     pending_pr_command: Option<(&'static str, serde_json::Value)>,
     device: Option<Entity<DevicePanel>>,
     /// The latest server config, handed to the Device panel when it mounts.
@@ -529,6 +538,7 @@ impl RightPanel {
             selected_task_id: None,
             pending_open_task_id: None,
             pull_requests_opened: false,
+            pr_addon_last_mode: None,
             pending_pr_command: None,
             device: None,
             server_config: None,
@@ -1843,6 +1853,10 @@ impl RightPanel {
         if self.owner.as_ref() == next {
             return;
         }
+        // Clear any unconsumed PR command/mode so thread A's queued transition never leaks into
+        // thread B when the right panel is closed or switches owners.
+        self.pending_pr_command = None;
+        self.pr_addon_last_mode = None;
         let mut pages = HashMap::new();
         pages.extend(
             self.addon_hosts
@@ -2637,9 +2651,72 @@ impl RightPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_pr_command_for_test(&self) -> Option<&'static str> {
+        self.pending_pr_command.as_ref().map(|(tool, _)| *tool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_pr_host_action_for_test(
+        &mut self,
+        inbox: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let action = if inbox {
+            web_host_bridge::HostPanelAction::OpenPullRequestsInbox
+        } else {
+            web_host_bridge::HostPanelAction::OpenPullRequest {
+                project_id: Some("proj-1".to_owned()),
+                host: "github.com".to_owned(),
+                repository: "nckrtl/conn".to_owned(),
+                number: 709,
+                url: "https://github.com/nckrtl/conn/pull/709".to_owned(),
+            }
+        };
+        let owner = self.owner.clone();
+        self.handle_web_panel_host_action(owner, &action, cx);
+    }
+
+    fn dispatch_or_queue_pr_command(
+        &mut self,
+        mode: PrAddonMode,
+        tool: &'static str,
+        args: serde_json::Value,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.pr_addon_last_mode = Some(mode);
+        self.pending_pr_command = None;
+        if let Some(panel_host) = self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned() {
+            panel_host.update(cx, |panel, cx| {
+                let rx = panel.invoke_tool_with(
+                    tool,
+                    args,
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = rx.await;
+                })
+                .detach();
+            });
+        } else {
+            self.pending_pr_command = Some((tool, args));
+        }
+    }
+
     /// Switches the active right-panel tab (opening it if not yet open), lazily spawning the
     /// terminal PTY on first visit. Browser shows the browser tab shown last, or a new one.
     pub fn set_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
+        self.set_tab_internal(tab, true, cx);
+    }
+
+    fn set_tab_internal(
+        &mut self,
+        tab: RightPanelTab,
+        sync_pr_mode: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
         let tab = match tab {
             RightPanelTab::Api => RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned()),
             RightPanelTab::Mcp => RightPanelTab::Addon(addons::MCP_ADDON_ID.to_owned()),
@@ -2647,6 +2724,9 @@ impl RightPanel {
                 RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
             RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
+            RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
+                RightPanelTab::PullRequest
+            }
             other => other,
         };
         if tab == RightPanelTab::File {
@@ -2665,20 +2745,39 @@ impl RightPanel {
         if self.tab == RightPanelTab::File || tab == RightPanelTab::Files {
             self.files.update(cx, |p, cx| p.show_tree(cx));
         }
-        if self.tab == tab {
+        let tab_changed = self.tab != tab;
+        let is_terminal = tab == RightPanelTab::Terminal;
+        self.tab = tab.clone();
+        if sync_pr_mode {
+            if tab == RightPanelTab::PullRequests
+                && (tab_changed || self.pr_addon_last_mode != Some(PrAddonMode::Inbox))
+            {
+                self.dispatch_or_queue_pr_command(
+                    PrAddonMode::Inbox,
+                    "open_inbox",
+                    serde_json::json!({}),
+                    cx,
+                );
+            } else if tab == RightPanelTab::PullRequest
+                && self.pr_addon_last_mode != Some(PrAddonMode::Detail)
+            {
+                let preserve_explicit_open =
+                    matches!(self.pending_pr_command, Some(("open_pull_request", _)));
+                if preserve_explicit_open {
+                    self.pr_addon_last_mode = Some(PrAddonMode::Detail);
+                } else {
+                    self.dispatch_or_queue_pr_command(
+                        PrAddonMode::Detail,
+                        "open_detail",
+                        serde_json::json!({}),
+                        cx,
+                    );
+                }
+            }
+        }
+        if !tab_changed {
             cx.notify();
             return;
-        }
-        let is_terminal = tab == RightPanelTab::Terminal;
-        let prev_tab = std::mem::replace(&mut self.tab, tab.clone());
-        if tab == RightPanelTab::PullRequests && self.pending_pr_command.is_none() {
-            self.pending_pr_command = Some(("open_inbox", serde_json::json!({})));
-        } else if tab == RightPanelTab::PullRequest
-            && prev_tab == RightPanelTab::PullRequests
-            && self.pending_pr_command.is_none()
-        {
-            self.pending_pr_command =
-                Some(("switch_tab", serde_json::json!({ "tab": "description" })));
         }
         self.sync_surface_visibility(cx);
         if is_terminal {
@@ -2823,12 +2922,39 @@ impl RightPanel {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
-        let host = match surface {
-            PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
-            PanelSurface::Kind(RightPanelTab::Tasks) => {
-                self.addon_hosts.remove(addons::TASKS_ADDON_ID)
+        let is_pr_surface = matches!(
+            surface,
+            PanelSurface::Kind(RightPanelTab::PullRequest | RightPanelTab::PullRequests)
+        ) || matches!(
+            surface,
+            PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::PULL_REQUEST_ADDON_ID
+        );
+        let host = if is_pr_surface {
+            let other_pr_open = self.tabs.tabs().iter().any(|open| {
+                matches!(
+                    open,
+                    PanelSurface::Kind(RightPanelTab::PullRequest | RightPanelTab::PullRequests)
+                ) || matches!(
+                    open,
+                    PanelSurface::Kind(RightPanelTab::Addon(id))
+                        if id == addons::PULL_REQUEST_ADDON_ID
+                )
+            });
+            if other_pr_open {
+                None
+            } else {
+                self.pending_pr_command = None;
+                self.pr_addon_last_mode = None;
+                self.addon_hosts.remove(addons::PULL_REQUEST_ADDON_ID)
             }
-            _ => None,
+        } else {
+            match surface {
+                PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
+                PanelSurface::Kind(RightPanelTab::Tasks) => {
+                    self.addon_hosts.remove(addons::TASKS_ADDON_ID)
+                }
+                _ => None,
+            }
         };
         if let Some(host) = host {
             host.update(cx, |page, cx| page.tab_closed(cx));
@@ -3283,50 +3409,23 @@ impl RightPanel {
                     "number": number,
                     "url": url,
                 });
-                if let Some(panel_host) =
-                    self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned()
-                {
-                    panel_host.update(cx, |panel, cx| {
-                        let rx = panel.invoke_tool_with(
-                            "open_pull_request",
-                            args,
-                            web_panel::TOOL_CALL_TIMEOUT,
-                            web_panel::ToolCallContextScope::Any,
-                            cx,
-                        );
-                        cx.spawn(async move |_, _| {
-                            let _ = rx.await;
-                        })
-                        .detach();
-                    });
-                } else {
-                    self.pending_pr_command = Some(("open_pull_request", args));
-                }
-                self.set_tab(RightPanelTab::PullRequest, cx);
+                self.dispatch_or_queue_pr_command(
+                    PrAddonMode::Detail,
+                    "open_pull_request",
+                    args,
+                    cx,
+                );
+                self.set_tab_internal(RightPanelTab::PullRequest, false, cx);
                 cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
             }
             web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
-                let args = serde_json::json!({});
-                if let Some(panel_host) =
-                    self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned()
-                {
-                    panel_host.update(cx, |panel, cx| {
-                        let rx = panel.invoke_tool_with(
-                            "open_inbox",
-                            args,
-                            web_panel::TOOL_CALL_TIMEOUT,
-                            web_panel::ToolCallContextScope::Any,
-                            cx,
-                        );
-                        cx.spawn(async move |_, _| {
-                            let _ = rx.await;
-                        })
-                        .detach();
-                    });
-                } else {
-                    self.pending_pr_command = Some(("open_inbox", args));
-                }
-                self.set_tab(RightPanelTab::PullRequests, cx);
+                self.dispatch_or_queue_pr_command(
+                    PrAddonMode::Inbox,
+                    "open_inbox",
+                    serde_json::json!({}),
+                    cx,
+                );
+                self.set_tab_internal(RightPanelTab::PullRequests, false, cx);
                 cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
             }
             web_host_bridge::HostPanelAction::OpenIssue { url, .. }

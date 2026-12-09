@@ -22,7 +22,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CodeTab, type FileDiffState } from "@/components/CodeTab";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ReactionsBar } from "@/components/ReactionsBar";
@@ -31,6 +31,7 @@ import type { CodeFileEntry } from "@/lib/diff";
 import {
   availableActions,
   availableMergeMethods,
+  availableUpdateMethods,
   formatRelativeTime,
   summarizeChecks,
 } from "@/lib/prLogic";
@@ -90,7 +91,8 @@ interface DetailViewProps {
     content: IssueReactionContent,
     reacted: boolean,
   ) => void;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, opts?: { forceFullContents?: boolean }) => void;
+  onJumpToFile: (path: string) => void;
   onToggleViewed: (path: string, viewed: boolean) => void;
   onFixFailingChecks: (checks: PullRequestCheck[]) => void;
   onFixReviewThreads: (threads: PullRequestReviewThread[]) => void;
@@ -131,6 +133,7 @@ export function DetailView({
   onSubmitReview,
   onToggleReaction,
   onSelectFile,
+  onJumpToFile,
   onToggleViewed,
   onFixFailingChecks,
   onFixReviewThreads,
@@ -140,20 +143,70 @@ export function DetailView({
   const [mergeMethodOpen, setMergeMethodOpen] = useState(false);
   const [reviewerPickerOpen, setReviewerPickerOpen] = useState(false);
   const [labelPickerOpen, setLabelPickerOpen] = useState(false);
+  const [confirmingAction, setConfirmingAction] = useState<PullRequestAction | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(detail.title);
   const [editingBody, setEditingBody] = useState(false);
   const [bodyDraft, setBodyDraft] = useState(detail.body);
   const [savingEdit, setSavingEdit] = useState(false);
 
+  const closeAllPopovers = () => {
+    setActionsMenuOpen(false);
+    setMergeMethodOpen(false);
+    setReviewerPickerOpen(false);
+    setLabelPickerOpen(false);
+    setConfirmingAction(null);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeAllPopovers();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const actions = useMemo(() => availableActions(detail), [detail]);
   const mergeMethods = useMemo(() => availableMergeMethods(detail), [detail]);
+  const updateMethods = useMemo(() => availableUpdateMethods(detail), [detail]);
   const [selectedMergeMethod, setSelectedMergeMethod] = useState<PullRequestMergeMethod>(
     mergeMethods.includes("squash") ? "squash" : mergeMethods[0] ?? "merge",
   );
   const effectiveMergeMethod = mergeMethods.includes(selectedMergeMethod)
     ? selectedMergeMethod
     : mergeMethods[0] ?? "merge";
+
+  const hasOverflowActions =
+    (detail.state === "open" && detail.isDraft && actions.has("ready")) ||
+    (detail.state === "open" && !detail.isDraft && actions.has("draft")) ||
+    (detail.state === "open" && actions.has("update-branch") && updateMethods.length > 0) ||
+    (detail.state === "open" &&
+      !detail.autoMergeEnabled &&
+      actions.has("enable-auto-merge") &&
+      mergeMethods.length > 0) ||
+    (detail.state === "open" && detail.autoMergeEnabled && actions.has("disable-auto-merge")) ||
+    (detail.state === "open" &&
+      (detail.workflowApprovalsRequired ?? 0) > 0 &&
+      actions.has("approve-workflows")) ||
+    (detail.state === "open" && actions.has("close")) ||
+    (detail.state === "closed" && actions.has("reopen")) ||
+    (detail.state === "merged" && actions.has("revert")) ||
+    (detail.state !== "open" && actions.has("delete-branch"));
+
+  const triggerDestructiveAction = (
+    action: PullRequestAction,
+    opts?: { mergeMethod?: PullRequestMergeMethod },
+  ) => {
+    if (confirmingAction !== action) {
+      setConfirmingAction(action);
+      return;
+    }
+    setConfirmingAction(null);
+    setActionsMenuOpen(false);
+    void onRunAction(action, opts);
+  };
 
   const checksSummary = useMemo(() => summarizeChecks(detail.checks), [detail.checks]);
   const failingChecks = useMemo(
@@ -238,7 +291,14 @@ export function DetailView({
     );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
+    <div
+      className="flex h-full flex-col overflow-hidden bg-background text-foreground"
+      onClick={() => {
+        if (actionsMenuOpen || mergeMethodOpen || reviewerPickerOpen || labelPickerOpen || confirmingAction) {
+          closeAllPopovers();
+        }
+      }}
+    >
       {/* Header */}
       <div className="border-b border-border bg-card px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -274,145 +334,179 @@ export function DetailView({
             >
               <ExternalLink className="h-3 w-3" />
             </button>
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setActionsMenuOpen((o) => !o)}
-                title="Pull request actions"
-                className="inline-flex h-6 w-6 items-center justify-center rounded border border-border bg-secondary/40 text-muted-foreground hover:bg-secondary hover:text-foreground"
-              >
-                <MoreHorizontal className="h-3.5 w-3.5" />
-              </button>
-              {actionsMenuOpen && (
-                <div className="absolute right-0 top-7 z-30 w-48 rounded-md border border-border bg-popover p-1 shadow-xl">
-                  {detail.state === "open" && detail.isDraft && actions.has("ready") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("ready");
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                    >
-                      Mark ready for review
-                    </button>
-                  )}
-                  {detail.state === "open" && !detail.isDraft && actions.has("draft") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("draft");
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                    >
-                      Convert to draft
-                    </button>
-                  )}
-                  {detail.state === "open" && actions.has("update-branch") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("update-branch", { updateMethod: "rebase" });
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                    >
-                      Update branch
-                    </button>
-                  )}
-                  {detail.state === "open" &&
-                    !detail.autoMergeEnabled &&
-                    actions.has("enable-auto-merge") && (
+            {hasOverflowActions && (
+              <div className="relative" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !actionsMenuOpen;
+                    closeAllPopovers();
+                    setActionsMenuOpen(next);
+                  }}
+                  title="Pull request actions"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded border border-border bg-secondary/40 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+                {actionsMenuOpen && (
+                  <div className="absolute right-0 top-7 z-30 w-52 rounded-md border border-border bg-popover p-1 shadow-xl">
+                    {detail.state === "open" && detail.isDraft && actions.has("ready") && (
                       <button
                         type="button"
                         disabled={actionPending}
                         onClick={() => {
-                          setActionsMenuOpen(false);
-                          void onRunAction("enable-auto-merge", {
-                            mergeMethod: effectiveMergeMethod,
-                          });
+                          closeAllPopovers();
+                          void onRunAction("ready");
                         }}
                         className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
                       >
-                        Enable auto-merge ({effectiveMergeMethod})
+                        Mark ready for review
                       </button>
                     )}
-                  {detail.state === "open" &&
-                    detail.autoMergeEnabled &&
-                    actions.has("disable-auto-merge") && (
+                    {detail.state === "open" && !detail.isDraft && actions.has("draft") && (
                       <button
                         type="button"
                         disabled={actionPending}
                         onClick={() => {
-                          setActionsMenuOpen(false);
-                          void onRunAction("disable-auto-merge");
+                          closeAllPopovers();
+                          void onRunAction("draft");
                         }}
                         className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
                       >
-                        Disable auto-merge
+                        Convert to draft
                       </button>
                     )}
-                  {detail.state === "open" &&
-                    (detail.workflowApprovalsRequired ?? 0) > 0 &&
-                    actions.has("approve-workflows") && (
+                    {detail.state === "open" &&
+                      actions.has("update-branch") &&
+                      updateMethods.map((method) => (
+                        <button
+                          key={method}
+                          type="button"
+                          disabled={actionPending}
+                          onClick={() => {
+                            closeAllPopovers();
+                            void onRunAction("update-branch", { updateMethod: method });
+                          }}
+                          className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
+                        >
+                          {updateMethods.length > 1
+                            ? `Update branch (${method})`
+                            : "Update branch"}
+                        </button>
+                      ))}
+                    {detail.state === "open" &&
+                      !detail.autoMergeEnabled &&
+                      actions.has("enable-auto-merge") &&
+                      mergeMethods.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={actionPending}
+                          onClick={() => {
+                            closeAllPopovers();
+                            void onRunAction("enable-auto-merge", {
+                              mergeMethod: effectiveMergeMethod,
+                            });
+                          }}
+                          className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
+                        >
+                          Enable auto-merge ({effectiveMergeMethod})
+                        </button>
+                      )}
+                    {detail.state === "open" &&
+                      detail.autoMergeEnabled &&
+                      actions.has("disable-auto-merge") && (
+                        <button
+                          type="button"
+                          disabled={actionPending}
+                          onClick={() => {
+                            closeAllPopovers();
+                            void onRunAction("disable-auto-merge");
+                          }}
+                          className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
+                        >
+                          Disable auto-merge
+                        </button>
+                      )}
+                    {detail.state === "open" &&
+                      (detail.workflowApprovalsRequired ?? 0) > 0 &&
+                      actions.has("approve-workflows") && (
+                        <button
+                          type="button"
+                          disabled={actionPending}
+                          onClick={() => {
+                            closeAllPopovers();
+                            void onRunAction("approve-workflows");
+                          }}
+                          className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
+                        >
+                          Approve workflows
+                        </button>
+                      )}
+                    {detail.state === "open" && actions.has("close") && (
+                      <button
+                        type="button"
+                        disabled={actionPending}
+                        onClick={() => triggerDestructiveAction("close")}
+                        className={`flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-destructive-foreground ${
+                          confirmingAction === "close"
+                            ? "bg-destructive/15 font-medium"
+                            : "hover:bg-accent"
+                        }`}
+                      >
+                        {confirmingAction === "close"
+                          ? "Click again to confirm close"
+                          : "Close pull request"}
+                      </button>
+                    )}
+                    {detail.state === "closed" && actions.has("reopen") && (
                       <button
                         type="button"
                         disabled={actionPending}
                         onClick={() => {
-                          setActionsMenuOpen(false);
-                          void onRunAction("approve-workflows");
+                          closeAllPopovers();
+                          void onRunAction("reopen");
                         }}
                         className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
                       >
-                        Approve workflows
+                        Reopen pull request
                       </button>
                     )}
-                  {detail.state === "open" && actions.has("close") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("close");
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-destructive-foreground hover:bg-accent"
-                    >
-                      Close pull request
-                    </button>
-                  )}
-                  {detail.state === "closed" && actions.has("reopen") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("reopen");
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
-                    >
-                      Reopen pull request
-                    </button>
-                  )}
-                  {detail.state !== "open" && actions.has("delete-branch") && (
-                    <button
-                      type="button"
-                      disabled={actionPending}
-                      onClick={() => {
-                        setActionsMenuOpen(false);
-                        void onRunAction("delete-branch");
-                      }}
-                      className="flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-destructive-foreground hover:bg-accent"
-                    >
-                      Delete branch
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+                    {detail.state === "merged" && actions.has("revert") && (
+                      <button
+                        type="button"
+                        disabled={actionPending}
+                        onClick={() => triggerDestructiveAction("revert")}
+                        className={`flex w-full items-center rounded px-2 py-1.5 text-left text-xs ${
+                          confirmingAction === "revert"
+                            ? "bg-warning/20 font-medium text-warning-foreground"
+                            : "hover:bg-accent"
+                        }`}
+                      >
+                        {confirmingAction === "revert"
+                          ? "Click again to confirm revert"
+                          : "Revert pull request"}
+                      </button>
+                    )}
+                    {detail.state !== "open" && actions.has("delete-branch") && (
+                      <button
+                        type="button"
+                        disabled={actionPending}
+                        onClick={() => triggerDestructiveAction("delete-branch")}
+                        className={`flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-destructive-foreground ${
+                          confirmingAction === "delete-branch"
+                            ? "bg-destructive/15 font-medium"
+                            : "hover:bg-accent"
+                        }`}
+                      >
+                        {confirmingAction === "delete-branch"
+                          ? "Click again to delete branch"
+                          : "Delete branch"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -516,14 +610,14 @@ export function DetailView({
             {detail.author?.login && <span>by @{detail.author.login}</span>}
             <span>· updated {formatRelativeTime(detail.updatedAt)}</span>
             {/* Reviewers button */}
-            <div className="relative">
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 disabled={!canPickReviewers}
                 onClick={() => {
                   const next = !reviewerPickerOpen;
+                  closeAllPopovers();
                   setReviewerPickerOpen(next);
-                  setLabelPickerOpen(false);
                   if (next) onLoadReviewers();
                 }}
                 className="inline-flex items-center gap-1 rounded border border-border bg-secondary/40 px-1.5 py-0.5 text-[10.5px] text-foreground hover:bg-secondary disabled:cursor-default disabled:opacity-70"
@@ -571,14 +665,14 @@ export function DetailView({
             </div>
 
             {/* Labels button */}
-            <div className="relative">
+            <div className="relative" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 disabled={!canPickLabels}
                 onClick={() => {
                   const next = !labelPickerOpen;
+                  closeAllPopovers();
                   setLabelPickerOpen(next);
-                  setReviewerPickerOpen(false);
                   if (next) onLoadLabels();
                 }}
                 className="inline-flex items-center gap-1 rounded border border-border bg-secondary/40 px-1.5 py-0.5 text-[10.5px] text-foreground hover:bg-secondary disabled:cursor-default disabled:opacity-70"
@@ -629,50 +723,67 @@ export function DetailView({
           </div>
 
           {/* Primary merge button */}
-          {detail.state === "open" && !detail.isDraft && actions.has("merge") && (
-            <div className="relative inline-flex items-center">
-              <button
-                type="button"
-                disabled={actionPending}
-                onClick={() => void onRunAction("merge", { mergeMethod: effectiveMergeMethod })}
-                className="inline-flex h-6 items-center gap-1 rounded-l bg-success px-2.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
-              >
-                {actionPending ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <GitMerge className="h-3 w-3" />
-                )}
-                <span className="capitalize">{effectiveMergeMethod}</span>
-              </button>
-              {mergeMethods.length > 1 && (
+          {detail.state === "open" &&
+            !detail.isDraft &&
+            actions.has("merge") &&
+            mergeMethods.length > 0 && (
+              <div className="relative inline-flex items-center" onClick={(e) => e.stopPropagation()}>
                 <button
                   type="button"
-                  onClick={() => setMergeMethodOpen((o) => !o)}
-                  className="inline-flex h-6 items-center rounded-r border-l border-background/25 bg-success px-1 text-primary-foreground hover:opacity-90"
+                  disabled={actionPending}
+                  onClick={() =>
+                    triggerDestructiveAction("merge", { mergeMethod: effectiveMergeMethod })
+                  }
+                  className={`inline-flex h-6 items-center gap-1 ${
+                    mergeMethods.length > 1 ? "rounded-l" : "rounded"
+                  } ${
+                    confirmingAction === "merge" ? "bg-warning" : "bg-success"
+                  } px-2.5 text-[11px] font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50`}
                 >
-                  <ChevronDown className="h-3 w-3" />
+                  {actionPending ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <GitMerge className="h-3 w-3" />
+                  )}
+                  <span className="capitalize">
+                    {confirmingAction === "merge"
+                      ? `Confirm ${effectiveMergeMethod}?`
+                      : effectiveMergeMethod}
+                  </span>
                 </button>
-              )}
-              {mergeMethodOpen && (
-                <div className="absolute right-0 top-7 z-30 w-36 rounded-md border border-border bg-popover p-1 shadow-xl">
-                  {mergeMethods.map((method) => (
-                    <button
-                      key={method}
-                      type="button"
-                      onClick={() => {
-                        setSelectedMergeMethod(method);
-                        setMergeMethodOpen(false);
-                      }}
-                      className="flex w-full items-center justify-between rounded px-2 py-1 text-xs capitalize hover:bg-accent"
-                    >
-                      <span>{method}</span>
-                      {effectiveMergeMethod === method && <Check className="h-3 w-3" />}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+                {mergeMethods.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !mergeMethodOpen;
+                      closeAllPopovers();
+                      setMergeMethodOpen(next);
+                    }}
+                    className="inline-flex h-6 items-center rounded-r border-l border-background/25 bg-success px-1 text-primary-foreground hover:opacity-90"
+                  >
+                    <ChevronDown className="h-3 w-3" />
+                  </button>
+                )}
+                {mergeMethodOpen && (
+                  <div className="absolute right-0 top-7 z-30 w-36 rounded-md border border-border bg-popover p-1 shadow-xl">
+                    {mergeMethods.map((method) => (
+                      <button
+                        key={method}
+                        type="button"
+                        onClick={() => {
+                          setSelectedMergeMethod(method);
+                          setMergeMethodOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded px-2 py-1 text-xs capitalize hover:bg-accent"
+                      >
+                        <span>{method}</span>
+                        {effectiveMergeMethod === method && <Check className="h-3 w-3" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
         </div>
 
         {/* Applied label chips */}
@@ -804,7 +915,11 @@ export function DetailView({
               </div>
             ) : (
               <div className="rounded-md border border-border bg-card p-3">
-                <MarkdownBody content={detail.body} onOpenExternal={onOpenExternal} />
+                <MarkdownBody
+                  content={detail.body}
+                  emptyText="No description provided."
+                  onOpenExternal={onOpenExternal}
+                />
                 <ReactionsBar
                   reactions={activity?.reactions}
                   enabled={reactionsEnabled}
@@ -918,10 +1033,7 @@ export function DetailView({
             onToggleReaction={onToggleReaction}
             onFixReviewThreads={onFixReviewThreads}
             onOpenExternal={onOpenExternal}
-            onJumpToFile={(path) => {
-              onSelectFile(path);
-              onTabChange("code");
-            }}
+            onJumpToFile={onJumpToFile}
           />
         )}
 
@@ -937,10 +1049,12 @@ export function DetailView({
             reviewThreads={activity?.reviewThreads ?? []}
             canReply={detail.capabilities.review.reply && detail.viewerPermissions.comment}
             canResolve={detail.capabilities.review.resolve && detail.viewerPermissions.resolve}
+            reactionsEnabled={reactionsEnabled}
             onSelectFile={onSelectFile}
             onToggleViewed={onToggleViewed}
             onReplyThread={onReplyThread}
             onResolveThread={onResolveThread}
+            onToggleReaction={onToggleReaction}
             onOpenExternal={onOpenExternal}
           />
         )}

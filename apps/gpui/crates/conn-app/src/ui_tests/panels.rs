@@ -3702,3 +3702,119 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         "closing Tasks surface must emit CloseTaskAgent when an overlay was active"
     );
 }
+
+#[gpui_kit::test]
+fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    std::fs::create_dir_all(pr_dir.path().join("dist")).expect("dist dir");
+    std::fs::write(pr_dir.path().join("dist/index.html"), "<!doctype html>").expect("entry");
+    let pr_addon = crate::panels::addons::PanelAddon {
+        manifest: crate::panels::addons::PanelAddonManifest {
+            id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
+            name: "Pull request".to_owned(),
+            icon: Some("pull-request".to_owned()),
+            needs_project: false,
+            entry: Some("dist/index.html".to_owned()),
+            url: None,
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            settings: None,
+            order: None,
+            capabilities: vec![
+                "conn.rpc.pull_requests".to_owned(),
+                "conn.events.pull_requests".to_owned(),
+                "conn.host.actions".to_owned(),
+            ],
+            webmcp: true,
+            tools: Vec::new(),
+        },
+        root_dir: Some(std::fs::canonicalize(pr_dir.path()).expect("canonical pr root")),
+        entry_rel_path: Some("dist/index.html".to_owned()),
+        synced: false,
+        bundled: true,
+    };
+
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, _| {
+            panel.set_addons_for_test(std::sync::Arc::from([pr_addon]));
+        });
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+        });
+    });
+
+    // 1. Cold transitions: PullRequests -> Files -> PullRequest must queue `open_detail`
+    // (not stay stuck in inbox mode).
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.set_tab(conn_state::RightPanelTab::PullRequests, cx);
+            assert_eq!(panel.pending_pr_command_for_test(), Some("open_inbox"));
+            panel.set_tab(conn_state::RightPanelTab::Files, cx);
+            panel.set_tab(conn_state::RightPanelTab::PullRequest, cx);
+            assert_eq!(
+                panel.pending_pr_command_for_test(),
+                Some("open_detail"),
+                "PullRequests -> Files -> PullRequest must transition back to detail mode"
+            );
+        });
+    });
+
+    // 2. Switching owner clears any unconsumed pending PR command so thread A's queued
+    // transition never leaks into thread B.
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.set_tab(conn_state::RightPanelTab::PullRequests, cx);
+            assert_eq!(panel.pending_pr_command_for_test(), Some("open_inbox"));
+            panel.set_owner(
+                Some(conn_state::PanelOwner::new("env-a", "thread-other")),
+                cx,
+            );
+            assert_eq!(
+                panel.pending_pr_command_for_test(),
+                None,
+                "set_owner must clear stale pending_pr_command"
+            );
+        });
+    });
+
+    // 3. Hot HostPanelAction on a mounted host dispatches directly without double-queuing
+    // a trailing command in `pending_pr_command`.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "pull-request-addon mounted on render"
+        );
+        assert_eq!(right_panel.read(cx).pending_pr_command_for_test(), None);
+    });
+
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.handle_pr_host_action_for_test(false, cx);
+            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequest);
+            assert_eq!(
+                panel.pending_pr_command_for_test(),
+                None,
+                "hot OpenPullRequest must not queue a redundant trailing command"
+            );
+            panel.handle_pr_host_action_for_test(true, cx);
+            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
+            assert_eq!(
+                panel.pending_pr_command_for_test(),
+                None,
+                "hot OpenPullRequestsInbox must not queue a duplicate open_inbox"
+            );
+        });
+    });
+}

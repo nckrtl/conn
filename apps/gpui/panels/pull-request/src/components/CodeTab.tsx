@@ -10,9 +10,11 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { ReactionsBar } from "@/components/ReactionsBar";
 import type { CodeFileEntry, ParsedDiffFile } from "@/lib/diff";
 import { formatRelativeTime } from "@/lib/prLogic";
 import type {
+  IssueReactionContent,
   PullRequestFileViewedState,
   PullRequestReviewThread,
 } from "@/types";
@@ -20,6 +22,7 @@ import type {
 export interface FileDiffState {
   status: "idle" | "loading" | "loaded" | "error";
   diff?: ParsedDiffFile;
+  fullContentsLoaded?: boolean;
   error?: string;
 }
 
@@ -34,10 +37,12 @@ interface CodeTabProps {
   reviewThreads: PullRequestReviewThread[];
   canReply: boolean;
   canResolve: boolean;
-  onSelectFile: (path: string) => void;
+  reactionsEnabled: boolean;
+  onSelectFile: (path: string, opts?: { forceFullContents?: boolean }) => void;
   onToggleViewed: (path: string, viewed: boolean) => void;
   onReplyThread: (threadId: string, body: string) => Promise<void>;
   onResolveThread: (threadId: string, resolved: boolean) => Promise<void>;
+  onToggleReaction: (subjectId: string | null, content: IssueReactionContent, reacted: boolean) => void;
   onOpenExternal: (url: string) => void;
 }
 
@@ -52,10 +57,12 @@ export function CodeTab({
   reviewThreads,
   canReply,
   canResolve,
+  reactionsEnabled,
   onSelectFile,
   onToggleViewed,
   onReplyThread,
   onResolveThread,
+  onToggleReaction,
   onOpenExternal,
 }: CodeTabProps) {
   const [filter, setFilter] = useState("");
@@ -171,6 +178,11 @@ export function CodeTab({
               <span>{formatRelativeTime(comment.createdAt)}</span>
             </div>
             <MarkdownBody content={comment.body} onOpenExternal={onOpenExternal} />
+            <ReactionsBar
+              reactions={comment.reactions}
+              enabled={reactionsEnabled}
+              onToggle={(content, reacted) => onToggleReaction(comment.id, content, reacted)}
+            />
           </div>
         ))}
       </div>
@@ -383,28 +395,36 @@ export function CodeTab({
                     })}
                   </div>
                 ))}
-                {/* Threads whose line didn't match visible hunks */}
-                {activeThreads.filter((t) => !attachedThreadIds.has(t.id)).length > 0 && (
-                  <div className="border-t border-border bg-background p-3">
-                    <div className="mb-1.5 font-sans text-[11px] font-medium text-muted-foreground">
-                      Other review threads on this file
-                    </div>
-                    {activeThreads
-                      .filter((t) => !attachedThreadIds.has(t.id))
-                      .map(renderInlineThread)}
-                  </div>
-                )}
               </div>
             ) : (
               <div className="flex flex-col items-center justify-center gap-2 p-6 font-sans text-xs text-muted-foreground">
-                <span>Patch withheld or empty for this file.</span>
-                <button
-                  type="button"
-                  onClick={() => onSelectFile(activeFile.path)}
-                  className="rounded border border-border bg-secondary px-2.5 py-1 text-xs text-foreground hover:bg-accent"
-                >
-                  Load full file contents
-                </button>
+                <span>
+                  {activeDiffState?.fullContentsLoaded
+                    ? "No textual changes in this file."
+                    : "Patch withheld or empty for this file."}
+                </span>
+                {!activeDiffState?.fullContentsLoaded && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectFile(activeFile.path, { forceFullContents: true })}
+                    className="rounded border border-border bg-secondary px-2.5 py-1 text-xs text-foreground hover:bg-accent"
+                  >
+                    Load full file contents
+                  </button>
+                )}
+              </div>
+            )}
+            {/* Review threads on binary, withheld, empty, or out-of-hunk lines */}
+            {activeThreads.filter((t) => !attachedThreadIds.has(t.id)).length > 0 && (
+              <div className="border-t border-border bg-background p-3">
+                <div className="mb-1.5 font-sans text-[11px] font-medium text-muted-foreground">
+                  {attachedThreadIds.size > 0
+                    ? "Other review threads on this file"
+                    : "Review threads on this file"}
+                </div>
+                {activeThreads
+                  .filter((t) => !attachedThreadIds.has(t.id))
+                  .map(renderInlineThread)}
               </div>
             )}
           </div>

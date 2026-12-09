@@ -39,6 +39,14 @@
       }
     },
     {
+      "name": "open_detail",
+      "description": "Switch the Pull request panel back to the Pull request detail view without changing the active detail tab.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
       "name": "get_pr_state",
       "description": "Read the current Pull request panel view mode, active PR metadata, checks summary, and open review thread counts.",
       "annotations": {

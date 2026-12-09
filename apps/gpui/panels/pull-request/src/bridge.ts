@@ -17,12 +17,62 @@ export interface HostBridgeRpcError extends Error {
   details?: unknown;
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
+}
+
+export function normalizeTrustedBridgeConfig(
+  candidate: unknown,
+): ConnPanelBridgeConfig | null {
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as { url?: unknown; token?: unknown };
+  if (typeof obj.url !== "string" || !obj.url.trim()) return null;
+  try {
+    const parsed = new URL(obj.url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
+    const sameOrigin =
+      typeof window !== "undefined" &&
+      Boolean(window.location?.origin) &&
+      window.location.origin !== "null" &&
+      parsed.origin === window.location.origin;
+    if (!isLoopbackHost(parsed.hostname) && !sameOrigin) return null;
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    return {
+      url: `${parsed.origin}${normalizedPath}`,
+      token: typeof obj.token === "string" ? obj.token : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isValidTheme(theme: unknown): theme is ConnPanelTheme {
+  if (!theme || typeof theme !== "object") return false;
+  const obj = theme as { appearance?: unknown; vars?: unknown };
+  return (
+    (obj.appearance === "light" || obj.appearance === "dark") &&
+    Boolean(obj.vars) &&
+    typeof obj.vars === "object" &&
+    !Array.isArray(obj.vars)
+  );
+}
+
+function isValidContext(context: unknown): context is ConnPanelContext {
+  if (!context || typeof context !== "object") return false;
+  return typeof (context as { ownerKey?: unknown }).ownerKey === "string";
+}
+
 export function applyTheme(theme: ConnPanelTheme): void {
+  if (typeof document === "undefined" || !isValidTheme(theme)) return;
   const root = document.documentElement;
   root.dataset.appearance = theme.appearance;
   root.classList.toggle("dark", theme.appearance === "dark");
   root.style.colorScheme = theme.appearance;
   for (const [rawKey, value] of Object.entries(theme.vars)) {
+    if (typeof value !== "string") continue;
     const key = rawKey.startsWith("--") ? rawKey : `--${rawKey}`;
     root.style.setProperty(key, value);
   }
@@ -65,7 +115,8 @@ export async function connRpc<T = unknown>(
   method: string,
   payload: Record<string, unknown> = {},
 ): Promise<T> {
-  const res = await fetch(`${bridge.url}/conn/rpc`, {
+  const baseUrl = bridge.url.replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/conn/rpc`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -91,6 +142,7 @@ export async function connPullRequestDiffPage(
   reference: PullRequestRef,
   options?: { cursor?: string | null; path?: string | null; commit?: string | null },
 ): Promise<PullRequestDiffResult> {
+  const baseUrl = bridge.url.replace(/\/+$/, "");
   const body: Record<string, unknown> = {
     projectId: reference.projectId,
     repository: reference.repository,
@@ -105,7 +157,7 @@ export async function connPullRequestDiffPage(
   if (options?.path) body.path = options.path;
   if (options?.commit) body.commit = options.commit;
 
-  const res = await fetch(`${bridge.url}/conn/pull-requests/diff`, {
+  const res = await fetch(`${baseUrl}/conn/pull-requests/diff`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -140,7 +192,8 @@ export async function dispatchHostAction(
   bridge: ConnPanelBridgeConfig,
   action: Record<string, unknown>,
 ): Promise<void> {
-  const res = await fetch(`${bridge.url}/conn/host-action`, {
+  const baseUrl = bridge.url.replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/conn/host-action`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -165,16 +218,19 @@ export function subscribeConnEvents(
   bridge: ConnPanelBridgeConfig,
   onEvent: (event: SseEvent) => void,
 ): () => void {
+  const baseUrl = bridge.url.replace(/\/+$/, "");
   let stopped = false;
   let controller: AbortController | null = null;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   let retryDelayMs = 500;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   const connect = async (): Promise<void> => {
     if (stopped) return;
     controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     try {
-      const res = await fetch(`${bridge.url}/conn/events`, {
+      const res = await fetch(`${baseUrl}/conn/events`, {
         method: "GET",
         headers: {
           Accept: "text/event-stream",
@@ -182,11 +238,21 @@ export function subscribeConnEvents(
         },
         signal: controller.signal,
       });
+      if (res.status === 401 || res.status === 403) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore cancel errors on terminal auth failure.
+        }
+        stopped = true;
+        return;
+      }
       if (!res.ok || !res.body) {
         throw new Error(`SSE failed (${res.status})`);
       }
       retryDelayMs = 500;
-      const reader = res.body.getReader();
+      reader = res.body.getReader();
+      activeReader = reader;
       const decoder = new TextDecoder();
       let buffer = "";
       let eventName = "message";
@@ -231,6 +297,22 @@ export function subscribeConnEvents(
       }
     } catch {
       // Reconnect below unless stopped.
+    } finally {
+      if (activeReader === reader) {
+        activeReader = null;
+      }
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors during teardown.
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors during teardown.
+        }
+      }
     }
     if (!stopped) {
       retryTimer = setTimeout(() => {
@@ -244,8 +326,16 @@ export function subscribeConnEvents(
 
   return () => {
     stopped = true;
-    if (retryTimer !== null) clearTimeout(retryTimer);
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     controller?.abort();
+    const readerToCancel = activeReader;
+    activeReader = null;
+    if (readerToCancel) {
+      void readerToCancel.cancel().catch(() => {});
+    }
   };
 }
 
@@ -255,12 +345,15 @@ export interface HostBootstrapCallbacks {
   tools: () => WebMcpTool[];
 }
 
-export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): void {
+export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => void {
   const params = new URLSearchParams(window.location.search);
   const bridgeUrl = params.get("bridge");
   const bridgeToken = params.get("token");
-  if (bridgeUrl) {
-    callbacks.onBridge({ url: bridgeUrl, token: bridgeToken ?? "" });
+  const queryBridge = bridgeUrl
+    ? normalizeTrustedBridgeConfig({ url: bridgeUrl, token: bridgeToken ?? "" })
+    : null;
+  if (queryBridge) {
+    callbacks.onBridge(queryBridge);
   }
   const ownerKey = params.get("ownerKey");
   if (ownerKey) {
@@ -272,7 +365,11 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): void {
     });
   }
 
-  const handleToolCall = async (toolName: string, args: unknown): Promise<unknown> => {
+  const executeTool = async (
+    toolName: string,
+    args: unknown,
+    client?: Parameters<WebMcpTool["execute"]>[1],
+  ): Promise<unknown> => {
     const tool = callbacks.tools().find((t) => t.name === toolName);
     if (!tool) {
       throw new Error(`Unknown tool: ${toolName}`);
@@ -281,20 +378,24 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): void {
       args && typeof args === "object" && !Array.isArray(args)
         ? (args as Record<string, unknown>)
         : {};
-    return await tool.execute(input);
+    return await tool.execute(input, client);
   };
 
   const api = {
     setBridge(bridge: ConnPanelBridgeConfig) {
-      callbacks.onBridge(bridge);
+      const normalized = normalizeTrustedBridgeConfig(bridge);
+      if (!normalized) return;
+      callbacks.onBridge(normalized);
     },
     setTheme(theme: ConnPanelTheme) {
+      if (!isValidTheme(theme)) return;
       applyTheme(theme);
     },
     setContext(context: ConnPanelContext) {
+      if (!isValidContext(context)) return;
       callbacks.onContext(context);
     },
-    handleToolCall,
+    handleToolCall: (toolName: string, args: unknown) => executeTool(toolName, args),
   };
   window.__connPanel = api;
 
@@ -302,13 +403,45 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): void {
   if (Array.isArray(pending) && pending.length > 0) {
     window.__connPanelPending = [];
     for (const item of pending) {
+      if (!item || typeof item !== "object") continue;
       if (item.type === "bridge") api.setBridge(item.payload);
       else if (item.type === "theme") api.setTheme(item.payload);
       else if (item.type === "context") api.setContext(item.payload);
     }
   }
 
-  if (navigator.modelContext?.provideContext) {
-    navigator.modelContext.provideContext({ tools: callbacks.tools() });
+  let registerController: AbortController | null = null;
+  const modelContext = typeof navigator !== "undefined" ? navigator.modelContext : undefined;
+  if (modelContext) {
+    const wrappedTools: WebMcpTool[] = callbacks.tools().map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      execute: (input, client) => executeTool(tool.name, input, client),
+    }));
+    let provided = false;
+    if (typeof modelContext.provideContext === "function") {
+      try {
+        modelContext.provideContext({ tools: wrappedTools });
+        provided = true;
+      } catch {
+        // Fall through to registerTool or keep window.__connPanel fallback active.
+      }
+    }
+    if (!provided && typeof modelContext.registerTool === "function") {
+      registerController = new AbortController();
+      for (const tool of wrappedTools) {
+        try {
+          modelContext.registerTool(tool, { signal: registerController.signal });
+        } catch {
+          // Keep window.__connPanel fallback active when WebMCP rejects registration.
+        }
+      }
+    }
   }
+
+  return () => {
+    registerController?.abort();
+  };
 }

@@ -20,14 +20,14 @@ export interface WebMcpTool {
   description: string;
   inputSchema: Record<string, unknown>;
   annotations?: Record<string, unknown>;
-  execute: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+  execute: (args: Record<string, unknown>, client?: unknown) => Promise<unknown> | unknown;
 }
 
 declare global {
   interface Navigator {
     modelContext?: {
       provideContext?: (options: { tools: WebMcpTool[] }) => void;
-      registerTool?: (tool: WebMcpTool) => void;
+      registerTool?: (tool: WebMcpTool, options?: { signal?: AbortSignal }) => void;
     };
   }
   interface Window {
@@ -388,11 +388,18 @@ export interface PullRequestLabelCandidate {
 }
 
 export interface ThreadPullRequestLink {
-  host: string;
+  host?: string | null;
   repository: string;
   number: number;
   url: string;
   projectId?: string | null;
+  source?: string | null;
+  linkedAt?: string | null;
+  snapshot?: {
+    state?: string | null;
+    updatedAt?: string | null;
+    syncedAt?: string | null;
+  } | null;
 }
 
 export interface ThreadProjectionResponse {

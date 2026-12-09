@@ -17,6 +17,10 @@ unsafe extern "C" {
 
 static STATE: Mutex<WebRuntimeState> = Mutex::new(WebRuntimeState::NotInstalled);
 static INITIALIZE_CALLED: AtomicBool = AtomicBool::new(false);
+/// This process's hold on the browser profile ([`crate::profile_lock`]), kept for its lifetime.
+static PROFILE_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// The last start found another process holding the browser profile.
+static PROFILE_BUSY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static PENDING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -25,6 +29,20 @@ thread_local! {
 pub(crate) fn set_state(next: WebRuntimeState) {
     if let Ok(mut state) = STATE.lock() {
         *state = next;
+    }
+}
+
+/// Why this process cannot show pages: CEF failed to initialize (it cannot start twice in one
+/// process), or another process held the browser profile at the last start. `None` otherwise.
+pub(crate) fn unusable() -> Option<String> {
+    match state() {
+        WebRuntimeState::Failed(why)
+            if INITIALIZE_CALLED.load(Ordering::Acquire)
+                || PROFILE_BUSY.load(Ordering::Acquire) =>
+        {
+            Some(why)
+        }
+        _ => None,
     }
 }
 
@@ -207,6 +225,27 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
     let began = std::time::Instant::now();
     let (layout, (runtime_bundle, helper_exe)) = timed("start: helpers current?", prepare_helpers)?;
 
+    let profile_dir = options.profile_dir.unwrap_or_else(|| layout.profile());
+    std::fs::create_dir_all(&profile_dir)?;
+    // Before anything else of CEF runs: a second Conn on this profile would fail to initialize
+    // for good, while this refusal lets a later start try again.
+    let mut held = PROFILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.is_none() {
+        match crate::profile_lock::acquire(&profile_dir) {
+            Ok(file) => *held = Some(file),
+            Err(why) => {
+                tracing::error!(profile = %profile_dir.display(), "{why}");
+                PROFILE_BUSY.store(true, Ordering::Release);
+                set_state(WebRuntimeState::Failed(why.clone()));
+                return Err(WebError::Runtime(why));
+            }
+        }
+    }
+    drop(held);
+    PROFILE_BUSY.store(false, Ordering::Release);
+
     if let Err(err) = timed("start: framework mapped?", || load_framework(&layout)) {
         set_state(WebRuntimeState::Failed(err.to_string()));
         return Err(err);
@@ -232,9 +271,6 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         set_state(WebRuntimeState::Failed(why.clone()));
         return Err(WebError::Runtime(why));
     }
-
-    let profile_dir = options.profile_dir.unwrap_or_else(|| layout.profile());
-    std::fs::create_dir_all(&profile_dir)?;
 
     let log_file = layout.log_file();
     let settings = Settings {

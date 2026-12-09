@@ -19,6 +19,8 @@ mod load_error;
 mod mac;
 mod menu;
 mod popup;
+#[cfg(any(target_os = "macos", test))]
+mod profile_lock;
 mod trace;
 mod wheel;
 
@@ -324,6 +326,22 @@ impl WebRuntime {
         #[cfg(not(target_os = "macos"))]
         {
             WebRuntimeState::NotInstalled
+        }
+    }
+
+    /// Why this process cannot show pages until it restarts, or until the other process that
+    /// holds the browser profile quits: CEF failed to initialize (it cannot start twice in one
+    /// process), or another Conn held the profile at the last start. `None` while pages can
+    /// still work.
+    #[must_use]
+    pub fn unusable(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::unusable()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 

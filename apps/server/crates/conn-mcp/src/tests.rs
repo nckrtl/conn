@@ -7296,6 +7296,70 @@ async fn preview_open_after_a_panel_tab_makes_a_new_browser_tab() {
     assert_eq!(last_tab(), "desk-new");
 }
 
+/// When the desktop tab relay is full and no registered tab can make room, `panel_open` and
+/// `preview_open` say so, instead of blaming an older Conn.
+#[tokio::test]
+async fn a_full_desktop_tab_relay_is_named_when_a_tab_cannot_register() {
+    let rig = desktop_rig("desktop-relay-full").await;
+    let mut agent = rig.agent().await;
+    // Web panels of other threads fill the relay; they are never evicted.
+    let mut registered = 0;
+    let mut feeds = Vec::new();
+    loop {
+        let mut binding = desktop_binding(
+            &rig.environment,
+            &format!("other-{registered}"),
+            &format!("panel-{registered}"),
+        );
+        binding["panel"] = json!(true);
+        match rig.preview.desktop_register(
+            "s1",
+            &rig.environment,
+            &binding,
+            conn_preview::relay::SecretAccess::Allowed,
+        ) {
+            Ok(id) => feeds.push(rig.preview.desktop_requests("s1", &id).unwrap()),
+            Err(reason) => {
+                assert_eq!(reason, "binding");
+                break;
+            }
+        }
+        registered += 1;
+        assert!(registered < 10_000, "the relay never filled");
+    }
+    assert!(rig.preview.desktop_relay_full());
+    let mut gpui = rig.broker.subscribe_tab_host().unwrap();
+    let broker = rig.broker.clone();
+    let desktop = tokio::spawn(async move {
+        while let Some(request) = gpui.recv().await {
+            broker.respond(
+                from_json(
+                    json!({"requestId":request.panel.request_id,"ok":true,"deviceName":"GPUI Mac"}),
+                )
+                .unwrap(),
+            );
+        }
+    });
+    let reply = agent
+        .request(
+            "tools/call",
+            json!({"name":"panel_open","arguments":{"panel":"browser","url":"http://localhost:5173"}}),
+        )
+        .await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(error_text(&reply).contains("relay is full"), "{reply}");
+    assert!(!error_text(&reply).contains("older Conn"), "{reply}");
+    let reply = agent
+        .request(
+            "tools/call",
+            json!({"name":"preview_open","arguments":{"url":"http://localhost:5173"}}),
+        )
+        .await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(error_text(&reply).contains("relay is full"), "{reply}");
+    desktop.abort();
+}
+
 /// `panel_open` for the browser with a url shows the Browser panel, waits for the thread's desktop
 /// tab, and loads the page there; with a tabId it shows that desktop tab. Either way the tab is
 /// the agent's current one afterwards, and the server's own browser is never used.

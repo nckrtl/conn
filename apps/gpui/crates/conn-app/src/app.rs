@@ -365,6 +365,9 @@ pub(crate) struct ConnApp {
     preview_host: crate::preview_host::PreviewHost,
     /// The window that makes the pages agents ask for.
     preview_window: Option<gpui_kit::AnyWindowHandle>,
+    /// This process's browser cannot run (`runtime_warmup::hosts_agent_tabs`), so it hosts no
+    /// agent tabs and tells its servers so.
+    browser_unusable: bool,
     /// Environment links tests give the preview host instead of the app's own connections.
     #[cfg(test)]
     preview_test_envs: Option<Vec<crate::preview_host::EnvConnection>>,
@@ -908,6 +911,7 @@ impl ConnApp {
             preview_window: Some(window.window_handle()),
             #[cfg(test)]
             preview_test_envs: None,
+            browser_unusable: false,
             primary_environment: None,
             primary_confirmed: false,
             right_panel_add_menu_open: false,
@@ -977,6 +981,10 @@ impl ConnApp {
             panel.set_preview_handles(preview_handles, cx)
         });
         Self::pump_preview_requests(preview_ui_rx, cx);
+        let weak = cx.weak_entity();
+        crate::runtime_warmup::on_settled(move |cx| {
+            let _ = weak.update(cx, |app, cx| app.browser_runtime_settled(cx));
+        });
         cx.on_app_quit(|app, cx| {
             app.preview_host.close_all();
             crate::panels::annotator_surfaces::shutdown();

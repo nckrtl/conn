@@ -36,6 +36,18 @@ for arg in "$@"; do
   esac
 done
 
+# One Conn per browser profile. A Conn left running (an orphan of an earlier dev-hot, or the
+# installed app) keeps the profile, and the app dx starts would show no browser and host no agent
+# tabs. conn-web writes its process id into this lock file while it holds the profile.
+CEF_PROFILE="${CONN_GPUI_CEF_PROFILE_DIR:-${CONN_GPUI_CEF_DIR:-$HOME/Library/Application Support/conn-gpui/cef}/profile}"
+PROFILE_PID="$(cat "$CEF_PROFILE/conn-app.lock" 2>/dev/null || true)"
+if [[ "$PROFILE_PID" =~ ^[0-9]+$ ]] && kill -0 "$PROFILE_PID" 2>/dev/null \
+  && lsof -t "$CEF_PROFILE/conn-app.lock" 2>/dev/null | grep -qx "$PROFILE_PID"; then
+  echo "error: Conn process $PROFILE_PID ($(ps -o comm= -p "$PROFILE_PID" 2>/dev/null)) holds the browser profile at $CEF_PROFILE." >&2
+  echo "Quit it first (kill $PROFILE_PID), or set CONN_GPUI_CEF_PROFILE_DIR to another profile." >&2
+  exit 1
+fi
+
 if [[ ! -x "$DX_BIN" ]] || ! "$DX_BIN" --version 2>/dev/null | grep -qi "dioxus"; then
   echo "error: Dioxus CLI (dx 0.7.10) not found at $DX_BIN" >&2
   echo "Install with:" >&2

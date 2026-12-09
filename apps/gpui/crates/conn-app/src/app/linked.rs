@@ -2583,6 +2583,7 @@ impl ConnApp {
             label,
             config,
         });
+        connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
         connection.subscribe_panel_requests(Some(device_name));
         self.start_engine(&environment_id, connection, cx);
     }

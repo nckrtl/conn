@@ -224,7 +224,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
         && tab_host
         && !matches!(name, "preview_status" | "conn_preview_close")
     {
-        return Err(desktop_tab_not_ready());
+        return Err(desktop_tab_not_ready(preview));
     }
     let desktop = routed.is_some();
     let mut target_tab = None;
@@ -397,11 +397,24 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
 
 /// A call that names no tab while a tab-hosting Conn Desktop is connected but has no tab for the
 /// thread yet. Retryable; never served by the server's own browser.
-fn desktop_tab_not_ready() -> ToolError {
+fn desktop_tab_not_ready(preview: &Preview) -> ToolError {
+    let message = if preview.desktop_relay_full() {
+        format!(
+            "Conn Desktop is connected, but its browser tab for this thread could not register: {}",
+            relay_full_advice()
+        )
+    } else {
+        "Conn Desktop is connected, but its browser tab for this thread has not registered yet. Retry preview_open in a few seconds. The server's fallback browser is not used while Conn Desktop is connected.".into()
+    };
     ToolError::Preview {
         tag: "PreviewAutomationNoAvailableHostError",
-        message: "Conn Desktop is connected, but its browser tab for this thread has not registered yet. Retry preview_open in a few seconds. The server's fallback browser is not used while Conn Desktop is connected.".into(),
+        message,
     }
+}
+
+/// Why a desktop tab cannot register while the relay is full, and what helps.
+pub(super) fn relay_full_advice() -> String {
+    "this server's desktop tab relay is full. Every registered tab is a web panel or is serving a request, so none could make room. Close web panels or Browser tabs that are no longer needed in Conn Desktop, then retry.".into()
 }
 
 fn relay_failure(failure: RelayFailure) -> ToolError {
@@ -589,7 +602,7 @@ pub(super) async fn execute_op(
             }
             Ok((relayed.value, relayed.tab, true))
         }
-        None if tab.is_none() && target.tab_host => Err(desktop_tab_not_ready()),
+        None if tab.is_none() && target.tab_host => Err(desktop_tab_not_ready(target.preview)),
         None => {
             let mut server_input = match input {
                 Value::Object(map) => map,
@@ -721,7 +734,7 @@ async fn new_desktop_tab(
     let deadline = tokio::time::Instant::now() + DESKTOP_TAB_WAIT;
     while preview.desktop_tab(environment, thread, &id).is_none() {
         if tokio::time::Instant::now() >= deadline {
-            return Err(desktop_tab_not_ready());
+            return Err(desktop_tab_not_ready(preview));
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

@@ -530,3 +530,23 @@ async fn dropping_the_host_releases_the_registration_and_the_page() {
         "no registration after drop"
     );
 }
+
+/// A host that keeps failing to register logs the reason once, not once a second, and logs again
+/// when the reason changes or a registration ends the run of failures.
+#[test]
+fn registration_failures_log_once_per_reason() {
+    let mut log = FailureLog::default();
+    assert!(log.failed("DesktopTabRelayError binding".to_owned()));
+    assert!(!log.failed("DesktopTabRelayError binding".to_owned()));
+    assert!(log.failed("DesktopTabRelayError conflict".to_owned()));
+    assert!(log.succeeded());
+    assert!(!log.succeeded());
+    assert!(log.failed("DesktopTabRelayError conflict".to_owned()));
+}
+
+#[test]
+fn a_relay_refusal_names_its_reason() {
+    let refused = ClientError::Rpc(json!({"_tag":"DesktopTabRelayError","reason":"binding"}));
+    assert_eq!(failure_reason(&refused), "DesktopTabRelayError binding");
+    assert_eq!(failure_reason(&ClientError::Closed), "connection closed");
+}

@@ -153,6 +153,7 @@ impl DesktopTabHost {
             connected,
             rehost_rx,
             generation: Arc::new(AtomicU64::new(0)),
+            failures: FailureLog::default(),
         };
         let task = runtime.spawn(run(ctx));
         Self {
@@ -198,6 +199,41 @@ struct Ctx {
     connected: watch::Receiver<bool>,
     rehost_rx: watch::Receiver<u64>,
     generation: Arc<AtomicU64>,
+    failures: FailureLog,
+}
+
+/// Logs registration failures once per reason, not once per retry.
+#[derive(Debug, Default)]
+struct FailureLog {
+    last: Option<String>,
+}
+
+impl FailureLog {
+    /// Records a failed registration. True when the reason differs from the last one.
+    fn failed(&mut self, reason: String) -> bool {
+        if self.last.as_deref() == Some(reason.as_str()) {
+            return false;
+        }
+        self.last = Some(reason);
+        true
+    }
+
+    /// Records a registration. True when it ends a run of failures.
+    fn succeeded(&mut self) -> bool {
+        self.last.take().is_some()
+    }
+}
+
+/// Why a registration failed: the `DesktopTabRelayError` reason (`binding`, `session`,
+/// `conflict`) when the server sent one, else the error itself.
+fn failure_reason(error: &ClientError) -> String {
+    ["binding", "session", "conflict"]
+        .into_iter()
+        .find(|reason| super::is_desktop_relay_error_reason(error, reason))
+        .map_or_else(
+            || error.to_string(),
+            |reason| format!("DesktopTabRelayError {reason}"),
+        )
 }
 
 /// Why one registration attempt ended.
@@ -316,8 +352,30 @@ async fn attempt(ctx: &mut Ctx, version: u64) -> Attempt {
     if let Ok(list) = ctx.api.list(ctx.target.thread_id.clone()).await {
         ctx.state.observe_list(list);
     }
-    let Ok(DesktopTabConnection { connection_id }) = registration else {
-        return Attempt::Retry;
+    let DesktopTabConnection { connection_id } = match registration {
+        Ok(connection) => {
+            if ctx.failures.succeeded() {
+                tracing::info!(
+                    thread = %ctx.target.thread_id,
+                    tab = %ctx.target.tab_id,
+                    "desktop tab registered after failed attempts"
+                );
+            }
+            connection
+        }
+        Err(error) => {
+            let reason = failure_reason(&error);
+            if ctx.failures.failed(reason.clone()) {
+                // `binding` also means the server's relay had no room for the tab.
+                tracing::warn!(
+                    thread = %ctx.target.thread_id,
+                    tab = %ctx.target.tab_id,
+                    %reason,
+                    "desktop tab registration failed; retrying"
+                );
+            }
+            return Attempt::Retry;
+        }
     };
     // Even if a disconnect overtook registration, subscribe and drop the stream so the server
     // releases the reservation instead of waiting for its expiry.

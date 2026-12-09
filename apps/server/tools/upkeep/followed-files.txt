@@ -232,6 +232,6 @@ packages/contracts/src/credentials.ts
 apps/server/src/credentials/credentialOrigin.ts
 apps/server/src/mcp/toolkits/credentials
 
-[crates/conn-server/src/methods/pull_requests/watches.rs]
+[crates/conn-pull-requests/src/watches.rs]
 apps/server/src/orchestration-v2/PullRequestWatchReactor.ts
 apps/server/src/orchestration-v2/pullRequestWatch.ts

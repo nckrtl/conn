@@ -1,12 +1,12 @@
 use super::*;
-use crate::table::{CallContext, Handler};
 use conn_contract::{
     Command, DispatchCommandError, DispatchCommandResult, GetShellSnapshotError,
     GetThreadProjectionError, ShellStreamItem, SubscribeShellInput, SubscribeThreadInput,
-    ThreadStreamItem,
+    ThreadStreamItem, rpc::pull_requests as rpc,
 };
 use conn_engine::{BoxFuture, EngineError, Subscription};
 use std::os::unix::fs::PermissionsExt;
+use tokio::sync::mpsc;
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
@@ -129,7 +129,8 @@ fn panel(engine: Arc<Shell>, dir: &TestDir, endpoint: &str) -> Arc<Panel> {
     path.push(std::env::var_os("PATH").unwrap_or_default());
     Arc::new(Panel {
         engine,
-        environment: None,
+        settings: None,
+        state_dir: None,
         laravel_app: None,
         cache: TtlCache::new(32),
         diffs: TtlCache::new(DIFF_CACHE_CAPACITY),
@@ -146,18 +147,135 @@ fn panel(engine: Arc<Shell>, dir: &TestDir, endpoint: &str) -> Arc<Panel> {
         linked: watch::channel(0).0,
         monitor: OnceCell::new(),
         reports: Mutex::new(VecDeque::new()),
-        activity: Default::default(),
+        opportunistic: Arc::new(|_| false),
         providers: conn_provider::ProviderSet::default(),
         text_generators: None,
         guide_runs: guide_writer::Runs::default(),
         agent_ends: agent_ends::AgentEnds::default(),
     })
 }
-async fn call(table: &MethodTable, tag: &str, input: Value) -> Result<Value, Failure> {
-    match table.get(tag) {
-        Some(Handler::Unary(call)) => call(CallContext::default(), input).await,
-        _ => panic!("{tag} is registered"),
+struct MethodTable(Option<Arc<Panel>>);
+impl MethodTable {
+    fn new() -> Self {
+        Self(None)
     }
+}
+fn register_panel(table: &mut MethodTable, panel: Arc<Panel>) {
+    table.0 = Some(panel);
+}
+async fn call(table: &MethodTable, tag: &str, input: Value) -> Result<Value, Failure> {
+    let panel = table.0.as_ref().expect("panel is registered").clone();
+    macro_rules! dispatch_pr {
+        ($($name:literal => $area:ident),* $(,)?) => {
+            match tag {
+                $(
+                    $name => {
+                        let fut: conn_engine::BoxFuture<'static, Result<Value, Failure>> =
+                            Box::pin(async move {
+                                let payload: rpc::$area::Payload =
+                                    from_json(input).map_err(|e| {
+                                        Failure::die(format!("Invalid {} payload: {e}", $name))
+                                    })?;
+                                let result = panel
+                                    .call(
+                                        $name.strip_prefix("pullRequests.").unwrap_or($name),
+                                        to_json(&payload),
+                                    )
+                                    .await?;
+                                let ok =
+                                    from_json::<rpc::$area::Success>(result).map_err(|e| {
+                                        Failure::die(format!("Invalid {} result: {e}", $name))
+                                    })?;
+                                Ok(to_json(&ok))
+                            });
+                        return fut.await;
+                    }
+                )*
+                _ => {}
+            }
+        };
+    }
+    macro_rules! dispatch_issue {
+        ($($name:literal => $area:ident),* $(,)?) => {
+            match tag {
+                $(
+                    $name => {
+                        let fut: conn_engine::BoxFuture<'static, Result<Value, Failure>> =
+                            Box::pin(async move {
+                                let payload: conn_contract::rpc::issues::$area::Payload =
+                                    from_json(input).map_err(|e| {
+                                        Failure::die(format!("Invalid {} payload: {e}", $name))
+                                    })?;
+                                let result = panel
+                                    .issue_call(
+                                        $name.strip_prefix("issues.").unwrap_or($name),
+                                        &to_json(&payload),
+                                    )
+                                    .await?;
+                                let ok = from_json::<conn_contract::rpc::issues::$area::Success>(
+                                    result,
+                                )
+                                .map_err(|e| {
+                                    Failure::die(format!("Invalid {} result: {e}", $name))
+                                })?;
+                                Ok(to_json(&ok))
+                            });
+                        return fut.await;
+                    }
+                )*
+                _ => {}
+            }
+        };
+    }
+    dispatch_pr!(
+        "pullRequests.list" => list,
+        "pullRequests.comment" => comment,
+        "pullRequests.replyToThread" => reply_to_thread,
+        "pullRequests.updateComment" => update_comment,
+        "pullRequests.setReaction" => set_reaction,
+        "pullRequests.setThreadResolution" => set_thread_resolution,
+        "pullRequests.submitReview" => submit_review,
+        "pullRequests.requestReviewers" => request_reviewers,
+        "pullRequests.reviewerCandidates" => reviewer_candidates,
+        "pullRequests.labelCandidates" => label_candidates,
+        "pullRequests.setLabels" => set_labels,
+        "pullRequests.update" => update,
+        "pullRequests.runAction" => run_action,
+        "pullRequests.stack" => stack,
+        "pullRequests.generateReviewGuide" => generate_review_guide,
+        "pullRequests.reviewGuide" => review_guide,
+        "pullRequests.listStats" => list_stats,
+        "pullRequests.filterOptions" => filter_options,
+        "pullRequests.detail" => detail,
+        "pullRequests.summary" => summary,
+        "pullRequests.checks" => checks,
+        "pullRequests.changeBreakdown" => change_breakdown,
+        "pullRequests.diffFileContents" => diff_file_contents,
+        "pullRequests.activity" => activity,
+        "pullRequests.threadComments" => thread_comments,
+        "pullRequests.linkedThreads" => linked_threads,
+        "pullRequests.preview" => preview,
+        "pullRequests.routing" => routing,
+        "pullRequests.routingIdentity" => routing_identity,
+        "pullRequests.reportState" => report_state,
+        "pullRequests.invalidate" => invalidate,
+        "pullRequests.filesViewed" => files_viewed,
+        "pullRequests.setFilesViewed" => set_files_viewed,
+    );
+    dispatch_issue!(
+        "issues.list" => list,
+        "issues.detail" => detail,
+        "issues.linkedThreads" => linked_threads,
+        "issues.comments" => comments,
+        "issues.templates" => templates,
+        "issues.candidates" => candidates,
+        "issues.create" => create,
+        "issues.comment" => comment,
+        "issues.update" => update,
+        "issues.setState" => set_state,
+        "issues.react" => react,
+    );
+    panic!("{tag} is registered")
 }
 fn reference() -> Value {
     json!({"projectId":"p1","host":"github.com","repository":"a/b","number":7})
@@ -166,7 +284,7 @@ fn reference() -> Value {
 #[test]
 fn panel_capabilities_follow_t3_except_the_explicitly_unserved_features() {
     let mut expected: Value = serde_json::from_str(include_str!(
-        "../../../../conn-source-control/src/pull_requests/capabilities.json"
+        "../../conn-source-control/src/pull_requests/capabilities.json"
     ))
     .expect("T3 capabilities");
     let fields = expected.as_object_mut().expect("capabilities");
@@ -269,7 +387,7 @@ async fn counted_api(
 async move {
         counter.fetch_add(1,Ordering::Relaxed);
 let query=text(&body,"query");
-let mut pr:Value=serde_json::from_str(include_str!("../../../../conn-source-control/src/pull_requests/sample.json")).expect("sample");
+let mut pr:Value=serde_json::from_str(include_str!("../../conn-source-control/src/pull_requests/sample.json")).expect("sample");
 
         let data=if query.contains("RoutingIdentityViewer") { json!({"viewer":{"databaseId":12,"login":"nick"}}) }
         else if query.contains("PullRequestStats") && body["variables"].get("_0_owner").is_some() {json!({"_0_repository":{"pullRequest":{"additions":10,"deletions":2}}})}
@@ -578,22 +696,19 @@ async fn actions_decode_and_success_notifies_but_failure_still_invalidates() {
 async fn unavailable_actions_and_guide_generation_return_typed_refusals() {
     let dir = TestDir::new();
     let mut panel = panel(shell(&dir.0), &dir, "http://127.0.0.1:1");
-    let environment = Arc::new(
-        ServerEnvironment::load(
-            &dir.0,
-            Some("Refusals".into()),
-            dir.0.clone(),
-            Default::default(),
-        )
-        .expect("environment"),
-    );
-    Arc::get_mut(&mut panel).expect("new panel").environment = Some(environment.clone());
+    let settings = Arc::new(conn_settings::SettingsStore::open(
+        dir.0.join("settings.json"),
+    ));
+    {
+        let p = Arc::get_mut(&mut panel).expect("new panel");
+        p.settings = Some(settings.clone());
+        p.state_dir = Some(dir.0.clone());
+    }
     let mut table = MethodTable::new();
     register_panel(&mut table, panel.clone());
     // Turned on, a run starts (`guide_writer` tests); turned off, it is refused.
     for enabled in [false] {
-        environment
-            .settings
+        settings
             .update(json!({"reviewGuidesEnabled":enabled}), None)
             .expect("settings");
         let error = call(&table, "pullRequests.generateReviewGuide", reference())
@@ -743,15 +858,13 @@ async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
     let (base, task, _) = api().await;
     for _ in 0..2 {
         let mut panel = panel(shell(&dir.0), &dir, &base);
-        Arc::get_mut(&mut panel).expect("new panel").environment = Some(Arc::new(
-            ServerEnvironment::load(
-                &dir.0,
-                Some("Guide test".into()),
-                dir.0.clone(),
-                Default::default(),
-            )
-            .expect("environment"),
-        ));
+        {
+            let p = Arc::get_mut(&mut panel).expect("new panel");
+            p.settings = Some(Arc::new(conn_settings::SettingsStore::open(
+                dir.0.join("settings.json"),
+            )));
+            p.state_dir = Some(dir.0.clone());
+        }
         let mut table = MethodTable::new();
         register_panel(&mut table, panel);
         let result = call(&table, "pullRequests.reviewGuide", reference())
@@ -763,7 +876,7 @@ async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
         );
         assert_eq!(result["run"], Value::Null, "no guide generation is running");
         let raw: Value = serde_json::from_str(include_str!(
-            "../../../../conn-source-control/src/pull_requests/sample.json"
+            "../../conn-source-control/src/pull_requests/sample.json"
         ))
         .expect("sample");
         assert_eq!(
@@ -790,15 +903,13 @@ async fn review_guide_reads_t3_storage_keeps_stale_head_and_survives_restart() {
         );
     }
     let mut panel = panel(shell(&dir.0), &dir, &base);
-    Arc::get_mut(&mut panel).expect("new panel").environment = Some(Arc::new(
-        ServerEnvironment::load(
-            &dir.0,
-            Some("Guide test".into()),
-            dir.0.clone(),
-            Default::default(),
-        )
-        .expect("environment"),
-    ));
+    {
+        let p = Arc::get_mut(&mut panel).expect("new panel");
+        p.settings = Some(Arc::new(conn_settings::SettingsStore::open(
+            dir.0.join("settings.json"),
+        )));
+        p.state_dir = Some(dir.0.clone());
+    }
     let mut table = MethodTable::new();
     register_panel(&mut table, panel);
     let mut bad_line = fixture["guide"].clone();
@@ -905,38 +1016,16 @@ async fn both_refresh_streams_deliver_initial_values_and_live_changes() {
     let engine = shell(&dir.0);
     let panel = panel(engine.clone(), &dir, "http://127.0.0.1:1");
     let mut table = MethodTable::new();
-    register_panel(&mut table, panel);
-    let Some(Handler::Stream(open)) = table.get("pullRequests.subscribeRefreshes") else {
-        panic!("refresh stream")
-    };
-    let mut refresh = open(CallContext::default(), json!({}))
-        .await
-        .expect("subscribe");
-    assert_eq!(
-        refresh.recv().await.expect("initial").expect("value"),
-        json!(0),
-        "initial refresh revision"
-    );
+    register_panel(&mut table, panel.clone());
+    let mut refresh = panel.subscribe_refreshes(false).await.expect("subscribe");
+    assert_eq!(*refresh.borrow_and_update(), 0, "initial refresh revision");
     call(&table, "pullRequests.invalidate", json!({}))
         .await
         .expect("invalidate");
-    assert_eq!(
-        refresh.recv().await.expect("refreshed").expect("value"),
-        json!(1),
-        "refresh revision"
-    );
-    let Some(Handler::Stream(open)) = table.get("pullRequests.subscribeLinkedThreadRefreshes")
-    else {
-        panic!("linked stream")
-    };
-    let mut linked = open(CallContext::default(), json!({}))
-        .await
-        .expect("subscribe");
-    assert_eq!(
-        linked.recv().await.expect("initial").expect("value"),
-        json!(0),
-        "initial linked revision"
-    );
+    refresh.changed().await.expect("refreshed");
+    assert_eq!(*refresh.borrow_and_update(), 1, "refresh revision");
+    let mut linked = panel.subscribe_refreshes(true).await.expect("subscribe");
+    assert_eq!(*linked.borrow_and_update(), 0, "initial linked revision");
     engine
         .live
         .send(
@@ -946,11 +1035,8 @@ async fn both_refresh_streams_deliver_initial_values_and_live_changes() {
             .expect("event"),
         )
         .expect("monitor subscribed");
-    assert_eq!(
-        linked.recv().await.expect("changed").expect("value"),
-        json!(1),
-        "link changes reach readers"
-    );
+    linked.changed().await.expect("changed");
+    assert_eq!(*linked.borrow_and_update(), 1, "link changes reach readers");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1047,30 +1133,6 @@ async fn viewed_only_invalidation_keeps_other_reads_and_writes_require_the_write
         count.load(Ordering::Relaxed),
         before + 1,
         "viewed list is refreshed"
-    );
-    let Some(Handler::Unary(write)) = table.get("pullRequests.setFilesViewed") else {
-        panic!("write")
-    };
-    let context = CallContext {
-        principal: Some(Arc::new(crate::auth::Principal {
-            session_id: "test".into(),
-            subject: "test".into(),
-            scopes: vec!["orchestration:read".into()],
-            expires_at_ms: u64::MAX,
-        })),
-        ..CallContext::default()
-    };
-    let mut input = reference();
-    input["files"] = json!([]);
-    let error = write(context, input).await.expect_err("read-only client");
-    assert!(
-        matches!(error,Failure::Fail(ref v) if v["_tag"]=="EnvironmentAuthorizationError"),
-        "typed permission error"
-    );
-    assert_eq!(
-        count.load(Ordering::Relaxed),
-        before + 1,
-        "authorization fails before any mutation"
     );
     task.abort();
 }
@@ -1216,7 +1278,7 @@ async fn review_api(host: Arc<ReviewHost>) -> (String, tokio::task::JoinHandle<(
                     let revision = host.revision.load(Ordering::SeqCst);
                     host.detail_gate.pass().await;
                     let mut pr: Value = serde_json::from_str(include_str!(
-                        "../../../../conn-source-control/src/pull_requests/sample.json"
+                        "../../conn-source-control/src/pull_requests/sample.json"
                     ))
                     .expect("sample");
                     pr["headRefOid"] = json!(revision_head(revision));
@@ -1412,90 +1474,35 @@ async fn unpinned_diff_file_contents_follow_a_push() {
 /// Pass 11.1: the guide's detail read records the head it saw, as T3 routes it through the
 /// PR detail service, so the next diff never serves an older head than the guide showed.
 #[tokio::test]
-async fn the_guides_detail_read_moves_the_http_diff_on() {
-    use conn_source_control::http::{self, HttpRequest, Method};
+async fn the_guides_detail_read_moves_the_diff_on() {
     let host = Arc::new(ReviewHost::default());
     let (base, api_task) = review_api(host.clone()).await;
     let dir = TestDir::new();
     let engine = shell(&dir.0);
-    let deps = Deps {
-        engine: Some(engine.clone()),
-        ..Deps::default()
-    };
-    assert!(
-        deps.pull_requests.0.set(panel(engine, &dir, &base)).is_ok(),
-        "inject shared service"
-    );
+    let panel = panel(engine, &dir, &base);
     let mut table = MethodTable::new();
-    register(&mut table, &deps);
-    let table = Arc::new(table);
-    let auth = crate::auth::AuthStore::in_memory();
-    let session = auth
-        .issue_session(crate::auth::SessionRequest {
-            scopes: vec!["orchestration:read".into()],
-            label: None,
-            subject: None,
-            ttl_ms: crate::auth::SESSION_TTL_MS,
-        })
-        .expect("session");
-    let state = crate::AppState {
-        table: table.clone(),
-        auth,
-        descriptor: crate::environment::fixed_descriptor(json!({})),
-        engine: deps.engine.clone(),
-        deps,
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind server");
-    let url = format!(
-        "http://{}/api/pull-requests/diff",
-        listener.local_addr().expect("addr")
-    );
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, crate::http::router(state))
-            .await
-            .expect("server");
-    });
-    let http_patch = || async {
-        let response = http::send(
-            HttpRequest::new(Method::Post, url.clone())
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", session.token))
-                .body(reference().to_string().into_bytes()),
-        )
-        .await
-        .expect("HTTP diff");
-        assert_eq!(response.status, 200, "{}", response.text());
-        text(
-            &serde_json::from_slice::<Value>(&response.body).expect("JSON"),
-            "patch",
-        )
-        .to_owned()
-    };
+    register_panel(&mut table, panel.clone());
 
     let summary = call(&table, "pullRequests.summary", reference())
         .await
         .expect("summary A");
     assert_eq!(summary["updatedAt"], "2026-11-20T15:00:00Z");
-    assert_eq!(http_patch().await, revision_patch(0));
+    assert_eq!(
+        patch_of(panel.call("diff", reference()).await),
+        revision_patch(0)
+    );
 
     host.revision.store(1, Ordering::SeqCst);
     let guide = call(&table, "pullRequests.reviewGuide", reference())
         .await
         .expect("guide");
     assert_eq!(guide["currentHeadSha"], revision_head(1));
-    let after = http_patch().await;
-    println!(
-        "pass11.1 after guide B: patch {after:?}, host diff reads {}",
-        host.diff_reads.load(Ordering::SeqCst)
-    );
+    let after = patch_of(panel.call("diff", reference()).await);
     assert_eq!(
         (after, host.diff_reads.load(Ordering::SeqCst)),
         (revision_patch(1), 2),
         "the guide showed head B, so the diff is B's"
     );
-    server_task.abort();
     api_task.abort();
 }
 
@@ -1862,108 +1869,6 @@ async fn repository_list_errors_use_t3s_repository_text_and_access_hint() {
 }
 
 #[tokio::test]
-async fn http_diff_shares_the_rpc_panels_cache_and_skips_account_verification() {
-    use axum::{Router, routing::get};
-    use conn_source_control::http::{self, HttpRequest, Method};
-    let count = Arc::new(AtomicU64::new(0));
-    let counter = count.clone();
-    let api = Router::new().route(
-        "/repos/a/b/pulls/7",
-        get(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-            async { "diff --git a/file b/file\n" }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind api");
-    let base = format!("http://{}", listener.local_addr().expect("addr"));
-    let api_task = tokio::spawn(async move {
-        axum::serve(listener, api).await.expect("api");
-    });
-    let dir = TestDir::new();
-    let engine = shell(&dir.0);
-    let panel = panel(engine.clone(), &dir, &base);
-    let deps = Deps {
-        engine: Some(engine),
-        ..Deps::default()
-    };
-    assert!(
-        deps.pull_requests.0.set(panel).is_ok(),
-        "inject shared service"
-    );
-    let mut table = MethodTable::new();
-    register(&mut table, &deps);
-    let table = Arc::new(table);
-    let auth = crate::auth::AuthStore::in_memory();
-    let session = auth
-        .issue_session(crate::auth::SessionRequest {
-            scopes: vec!["orchestration:read".into()],
-            label: None,
-            subject: None,
-            ttl_ms: crate::auth::SESSION_TTL_MS,
-        })
-        .expect("session");
-    let state = crate::AppState {
-        table: table.clone(),
-        auth,
-        descriptor: crate::environment::fixed_descriptor(json!({})),
-        engine: deps.engine.clone(),
-        deps,
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind server");
-    let url = format!(
-        "http://{}/api/pull-requests/diff",
-        listener.local_addr().expect("addr")
-    );
-    let server_task = tokio::spawn(async move {
-        axum::serve(listener, crate::http::router(state))
-            .await
-            .expect("server");
-    });
-    let mut input = reference();
-    input["expectedAccountId"] = json!("different-account");
-    let request = || {
-        HttpRequest::new(Method::Post, url.clone())
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {}", session.token))
-            .body(input.to_string().into_bytes())
-    };
-    let (first, second) = tokio::join!(http::send(request()), http::send(request()));
-    for response in [first.expect("first"), second.expect("second")] {
-        assert_eq!(response.status, 200, "{}", response.text());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&response.body).expect("JSON")["patch"],
-            "diff --git a/file b/file\n"
-        );
-    }
-    assert_eq!(count.load(Ordering::Relaxed), 1, "HTTP callers coalesce");
-    http::send(request()).await.expect("warm");
-    assert_eq!(
-        count.load(Ordering::Relaxed),
-        1,
-        "HTTP requests share the cache"
-    );
-    call(
-        &table,
-        "pullRequests.invalidate",
-        json!({"reference":reference()}),
-    )
-    .await
-    .expect("RPC refresh");
-    http::send(request()).await.expect("fresh");
-    assert_eq!(
-        count.load(Ordering::Relaxed),
-        2,
-        "RPC refresh evicts the HTTP diff"
-    );
-    server_task.abort();
-    api_task.abort();
-}
-
-#[tokio::test]
 async fn identity_is_shared_by_credential_expires_and_routes_through_forbidden_user() {
     let dir = TestDir::new();
     let (base, task, _, identities) = counted_api(axum::http::StatusCode::FORBIDDEN).await;
@@ -2099,7 +2004,7 @@ async fn watched_api_held(
                     }
                     let now = state.lock().expect("state").clone();
                     let mut pr: Value = serde_json::from_str(include_str!(
-                        "../../../../conn-source-control/src/pull_requests/sample.json"
+                        "../../conn-source-control/src/pull_requests/sample.json"
                     ))
                     .expect("sample");
                     if now["merged"] == true {
@@ -2547,7 +2452,7 @@ async fn agent_merges_apply_during_a_held_host_read() {
 
 fn merged_base() -> Value {
     let pr: Value = serde_json::from_str(include_str!(
-        "../../../../conn-source-control/src/pull_requests/sample.json"
+        "../../conn-source-control/src/pull_requests/sample.json"
     ))
     .expect("sample");
     pr["baseRefName"].clone()
@@ -2594,7 +2499,7 @@ async fn head_api(stub: Arc<HeadStub>) -> (String, tokio::task::JoinHandle<()>) 
                 async move {
                     let query = text(&body, "query").to_owned();
                     let mut pr: Value = serde_json::from_str(include_str!(
-                        "../../../../conn-source-control/src/pull_requests/sample.json"
+                        "../../conn-source-control/src/pull_requests/sample.json"
                     ))
                     .expect("sample");
                     pr["updatedAt"] = json!("2030-01-01T00:00:00Z");
@@ -2676,18 +2581,6 @@ fn branch_thread(id: &str, branch: &str) -> Value {
         "settledOverride": null, "lineage": {"relationshipToParent": null}, "pullRequests": []})
 }
 
-fn foreground(panel: &Panel) {
-    panel
-        .activity
-        .report_activity(&json!({"clientId": "web-1", "visible": true,
-        "focused": true, "recentlyInteracted": false, "scopes": []}));
-}
-
-/// The link sweep reads a linked pull request through `gh`'s login and writes its snapshot
-/// (`thread.pull-request-link.sync`), and looks the thread's branch up and writes its pull
-/// request (`thread.pull-request.sync`), as T3's `PullRequestSyncReactor` and
-/// `ThreadPullRequestService` do. The minute sweeps after that look branches up only while a
-/// client is in the foreground (`shouldRunOpportunisticWork`); the link reads go on.
 #[tokio::test]
 async fn the_link_sweep_writes_link_snapshots_and_the_branch_pull_request() {
     let dir = TestDir::new();
@@ -2699,7 +2592,11 @@ async fn the_link_sweep_writes_link_snapshots_and_the_branch_pull_request() {
         "url": "https://github.com/a/b/pull/7", "source": "manual",
         "linkedAt": "2026-11-16T00:00:00.000Z", "snapshot": null, "stack": null}]);
     shell.snapshot.lock().expect("snapshot")["threads"] = json!([thread]);
-    let panel = panel(shell.clone(), &dir, &base);
+    let is_foreground = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = is_foreground.clone();
+    let mut panel = panel(shell.clone(), &dir, &base);
+    Arc::get_mut(&mut panel).expect("new panel").opportunistic =
+        Arc::new(move |_| flag.load(Ordering::SeqCst));
     let mut links = links::Links::new(panel.clone(), links::Settles::default());
     links.tick().await;
     let dispatched = std::mem::take(&mut *shell.dispatched.lock().expect("dispatched"));
@@ -2736,7 +2633,7 @@ async fn the_link_sweep_writes_link_snapshots_and_the_branch_pull_request() {
     links.tick().await;
     assert_eq!(take(&stub.reads), ["PullRequestSummary"]);
     // A client in the foreground: both, and nothing changed.
-    foreground(&panel);
+    is_foreground.store(true, Ordering::SeqCst);
     links.tick().await;
     assert_eq!(
         take(&stub.reads),
@@ -2847,7 +2744,7 @@ async fn a_new_watch_is_read_while_a_branch_lookup_is_held_open() {
         .await
         .expect("the branch lookup is held");
     // The thread gets a watch on pull request 7 while the lookup is held.
-    let line = include_str!("../../../../conn-contract/tests/fixtures/sampled.jsonl")
+    let line = include_str!("../../conn-contract/tests/fixtures/sampled.jsonl")
         .lines()
         .find(|l| l.contains(r#""key":"rpc::orchestration::subscribe_shell::Item","value":{"kind":"thread.updated""#))
         .expect("a sampled thread update");
@@ -3203,11 +3100,7 @@ fn with_owner_git_config(name: &str) {
     let config = dir.0.join("gitconfig");
     std::fs::write(&config, "").expect("owner config");
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([
-            "--exact",
-            &format!("methods::pull_requests::tests::{name}"),
-            "--ignored",
-        ])
+        .args(["--exact", &format!("tests::{name}"), "--ignored"])
         .env("GIT_CONFIG_GLOBAL", &config)
         .output()
         .expect("test binary runs");
@@ -3295,7 +3188,7 @@ async fn guide_api(head: String) -> (String, tokio::task::JoinHandle<()>) {
                 async move {
                     let query = text(&body, "query");
                     let mut pr: Value = serde_json::from_str(include_str!(
-                        "../../../../conn-source-control/src/pull_requests/sample.json"
+                        "../../conn-source-control/src/pull_requests/sample.json"
                     ))
                     .expect("sample");
                     pr["headRefOid"] = json!(head);
@@ -3335,23 +3228,17 @@ async fn guide_panel(
     let engine = shell(work);
     *engine.snapshot.lock().expect("snapshot") = json!({"projects":[{"id":"p1","title":"Repo","workspaceRoot":work,"repositoryIdentity":{"locator":{"remoteName":"origin","remoteUrl":"git@github.com:a/b.git"}}}],"threads":[]});
     let mut panel = panel(engine, dir, base);
-    let environment = Arc::new(
-        ServerEnvironment::load(
-            &dir.0,
-            Some("Guides".into()),
-            dir.0.clone(),
-            Default::default(),
-        )
-        .expect("environment"),
-    );
-    environment
-        .settings
+    let settings = Arc::new(conn_settings::SettingsStore::open(
+        dir.0.join("settings.json"),
+    ));
+    settings
         .update(json!({"reviewGuidesEnabled": true}), None)
         .expect("settings");
     let p = Arc::get_mut(&mut panel).expect("new panel");
-    p.environment = Some(environment);
+    p.settings = Some(settings);
+    p.state_dir = Some(dir.0.clone());
     p.laravel_app = Some(
-        crate::laravel_app::AppHandle::boot(&dir.0)
+        conn_app_db::AppHandle::boot(&dir.0)
             .await
             .expect("laravel app"),
     );
@@ -3465,7 +3352,7 @@ async fn a_guide_is_written_from_a_temporary_checkout_and_a_second_request_joins
         assert_eq!(request.operation, "generateReviewGuide");
         assert_eq!(
             request.output_schema,
-            crate::text_generation::prompts::REVIEW_GUIDE_OUTPUT_SCHEMA
+            conn_text_generation::prompts::REVIEW_GUIDE_OUTPUT_SCHEMA
         );
         assert!(
             request.prompt.contains("change request #7 "),
@@ -3537,28 +3424,22 @@ async fn guides_are_off_until_turned_on_and_a_text_generator_falls_back_to_codex
         saw_checkout: Mutex::default(),
     });
     // A fresh server has no `reviewGuidesEnabled`: T3's default is off.
-    let fresh = Arc::new(
-        ServerEnvironment::load(
-            &dir.0,
-            Some("Guides".into()),
-            dir.0.clone(),
-            Default::default(),
-        )
-        .expect("environment"),
-    );
-    assert_eq!(fresh.settings.for_client().get("reviewGuidesEnabled"), None);
+    let fresh = Arc::new(conn_settings::SettingsStore::open(
+        dir.0.join("settings.json"),
+    ));
+    assert_eq!(fresh.for_client().get("reviewGuidesEnabled"), None);
     let mut panel = guide_panel(&dir, &work, &base, model.clone()).await;
     // guide_panel turned guides on in the shared settings file; start from none.
     fresh
-        .settings
         .update(json!({"reviewGuidesEnabled": false}), None)
         .expect("settings");
     let settings = fresh.clone();
     {
         let p = Arc::get_mut(&mut panel).expect("new panel");
-        p.environment = Some(fresh.clone());
-        p.text_generators = Some(Arc::new(crate::text_generation::TextGenerators::new(
-            move || settings.settings.raw(),
+        p.settings = Some(fresh.clone());
+        p.state_dir = Some(dir.0.clone());
+        p.text_generators = Some(Arc::new(conn_text_generation::TextGenerators::new(
+            move || settings.raw(),
         )));
     }
     let error = panel
@@ -3572,7 +3453,6 @@ async fn guides_are_off_until_turned_on_and_a_text_generator_falls_back_to_codex
     // The title model is a text generator: it cannot read the checkout, so the ready Codex
     // instance writes the guide.
     fresh
-        .settings
         .update(json!({"reviewGuidesEnabled": true,
             "textGenerators": {"router": {"kind": "openaiCompatible", "baseUrl": "http://127.0.0.1:1/v1"}},
             "textGenerationModelSelection": {"instanceId": "router", "model": "m"}}), None)

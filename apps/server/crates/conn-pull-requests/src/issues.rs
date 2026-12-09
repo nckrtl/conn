@@ -4,8 +4,7 @@
 //!
 //! Not built: standalone trackers (Linear) and their `issueTrackers.*` connections.
 
-use super::{Panel, Project};
-use crate::table::Failure;
+use super::{Failure, Panel, Project};
 use conn_source_control::pull_requests::{
     Client,
     issues::{self, TrackerError},
@@ -157,7 +156,7 @@ impl Panel {
         detail
     }
 
-    pub(super) async fn issue_call(&self, method: &str, input: &Value) -> Result<Value, Failure> {
+    pub async fn issue_call(&self, method: &str, input: &Value) -> Result<Value, Failure> {
         match method {
             "list" => self.issue_list(input).await,
             "linkedThreads" => self.issue_linked_threads(input).await,

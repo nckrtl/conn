@@ -19,7 +19,7 @@ use conn_vcs::process::{GitCommand, OnLimit, ProcessError};
 use serde_json::{Value, json};
 
 use super::{Failure, Panel, Project, guides, operation_error};
-use crate::text_generation::{
+use conn_text_generation::{
     prompts::{self, ReviewGuidePromptInput, StackLayer},
     review_guide, title,
 };
@@ -642,16 +642,12 @@ struct Job {
     lookup: Lookup,
     detail: Value,
     head_sha: String,
-    laravel_app: crate::laravel_app::AppHandle,
+    laravel_app: conn_app_db::AppHandle,
 }
 
 /// `write`: everything after the claim, in the background.
 async fn write(panel: Arc<Panel>, job: Job) -> Result<(), String> {
-    let settings = panel
-        .environment
-        .as_ref()
-        .map(|e| e.settings.raw())
-        .unwrap_or_default();
+    let settings = panel.settings.as_ref().map(|s| s.raw()).unwrap_or_default();
     let (activity, stack) = tokio::join!(
         job.client.activity(&job.lookup),
         job.client.stack(&job.lookup)
@@ -671,14 +667,14 @@ async fn write(panel: Arc<Panel>, job: Job) -> Result<(), String> {
             .map(str::to_owned);
     // T3's server-managed `worktreesDir` (`<base>/worktrees`), not the user's setting.
     let worktrees = panel
-        .environment
+        .state_dir
         .as_ref()
-        .map_or_else(std::env::temp_dir, |e| {
+        .map_or_else(std::env::temp_dir, |state_dir| {
             // `<base>/worktrees`: the state folder is `<base>/userdata` unless named directly.
-            let base = if e.state_dir.file_name().is_some_and(|n| n == "userdata") {
-                e.state_dir.parent().unwrap_or(&e.state_dir)
+            let base = if state_dir.file_name().is_some_and(|n| n == "userdata") {
+                state_dir.parent().unwrap_or(state_dir)
             } else {
-                &e.state_dir
+                state_dir
             };
             base.join("worktrees")
         });
@@ -750,8 +746,8 @@ impl Panel {
         input: &Value,
     ) -> Result<Value, Failure> {
         // `reviewGuidesEnabled` defaults to false; the settings here are sparse.
-        let off = self.environment.as_ref().is_none_or(|environment| {
-            environment.settings.for_client().get("reviewGuidesEnabled") != Some(&Value::Bool(true))
+        let off = self.settings.as_ref().is_none_or(|settings| {
+            settings.for_client().get("reviewGuidesEnabled") != Some(&Value::Bool(true))
         });
         if off {
             return Err(operation_error(
@@ -759,7 +755,7 @@ impl Panel {
                 "Review guides are off. Turn them on in Settings → Source control & issues.",
             ));
         }
-        let Some(environment) = self.environment.clone() else {
+        let Some(state_dir) = self.state_dir.clone() else {
             return Err(operation_error(
                 "generateReviewGuide",
                 "This server cannot generate review guides yet.",
@@ -792,8 +788,8 @@ impl Panel {
         let lookup = Lookup::new(&project.repository, key.number)
             .map_err(|error| super::host_error(&error, "detail"))?;
         let paths = vec![
-            environment.state_dir.join(guides::OWN_FILE),
-            environment.state_dir.join("statev2.sqlite"),
+            state_dir.join(guides::OWN_FILE),
+            state_dir.join("statev2.sqlite"),
         ];
         let (detail, stored) = tokio::join!(
             self.fresh_detail(&project, &client, &lookup),
@@ -863,7 +859,7 @@ impl Panel {
         }
         let laravel_app = match self.laravel_app.clone() {
             Some(app) => app,
-            None => crate::laravel_app::AppHandle::boot(&environment.state_dir)
+            None => conn_app_db::AppHandle::boot(&state_dir)
                 .await
                 .map_err(|_| {
                     operation_error(

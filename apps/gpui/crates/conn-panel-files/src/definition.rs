@@ -8,7 +8,7 @@ use conn_contract::source::{
     workspace_relative,
 };
 use gpui_kit::{
-    App, Task, WeakEntity, Window,
+    App, Modifiers, Task, WeakEntity, Window,
     component::input::{DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt},
 };
 use lsp_types::{LocationLink, Position, Range};
@@ -23,7 +23,6 @@ pub(super) fn configure(
     thread: String,
     path: String,
     cwd: Option<String>,
-    generation: u64,
     panel: WeakEntity<FilesPanel>,
 ) {
     editor.lsp_mut().hover_provider = Some(Rc::new(PassiveHover {
@@ -36,7 +35,6 @@ pub(super) fn configure(
         thread: thread.clone(),
         path: path.clone(),
         cwd,
-        generation,
         panel: panel.clone(),
     }));
     editor.lsp_mut().show_document = Some(Rc::new(move |params, _, cx| {
@@ -115,7 +113,6 @@ struct Definitions {
     thread: String,
     path: String,
     cwd: Option<String>,
-    generation: u64,
     panel: WeakEntity<FilesPanel>,
 }
 
@@ -127,6 +124,30 @@ impl DefinitionProvider for Definitions {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<gpui_kit::Result<Vec<LocationLink>>> {
+        // `gpui-base` probes `handle_hover_definition` during right-click mouse-up (with no
+        // modifiers held) before opening the context menu; never fire a definition lookup or
+        // surface errors for that probe (explicit "Go to Definition" menu clicks still run
+        // `on_action_go_to_definition` later).
+        let suppressed_by_right_click = self
+            .panel
+            .read_with(cx, |panel, _| panel.suppress_right_click_definition)
+            .unwrap_or(true);
+        if suppressed_by_right_click {
+            return Task::ready(Ok(vec![]));
+        }
+
+        let modifiers = window.modifiers();
+        let is_hover = modifiers.secondary(cx);
+        let pure_secondary = modifiers == Modifiers::secondary_key(cx);
+        if is_hover && !pure_secondary {
+            let _ = self.panel.update(cx, |panel, _| {
+                if panel.is_showing(&self.thread, &self.path) {
+                    panel.cancel_hover_lookup();
+                }
+            });
+            return Task::ready(Ok(vec![]));
+        }
+
         let Some((row, utf16_col)) = offset_to_row_utf16(text, offset) else {
             return Task::ready(Ok(vec![]));
         };
@@ -136,22 +157,29 @@ impl DefinitionProvider for Definitions {
             .trim_end_matches(['\r', '\n'])
             .to_owned();
         let span = symbol_span(&line, row, utf16_col);
-        let is_hover = window.modifiers().secondary(cx);
         let mouse_pos = window.mouse_position();
 
-        if is_hover {
-            let _ = self.panel.update(cx, |panel, _| {
-                if panel.is_showing(&self.thread, &self.path) {
-                    panel.last_hover_offset = Some(offset);
-                    panel.last_hover_position = Some(mouse_pos);
-                    if span.is_none() {
-                        panel.cancel_hover_lookup();
-                    }
-                }
-            });
-            if span.is_none() {
-                return Task::ready(Ok(vec![]));
+        // Snapshot `preview_generation` per lookup rather than at editor construction so
+        // unchanged reloads (which bump `preview_generation` while reusing `self.editor`)
+        // never permanently disable Cmd-hover.
+        let Ok(Some(generation)) = self.panel.update(cx, |panel, _| {
+            if !panel.is_showing(&self.thread, &self.path) {
+                return None;
             }
+            if is_hover {
+                panel.last_hover_offset = Some(offset);
+                panel.last_hover_position = Some(mouse_pos);
+                if span.is_none() {
+                    panel.cancel_hover_lookup();
+                }
+            }
+            Some(panel.preview_generation)
+        }) else {
+            return Task::ready(Ok(vec![]));
+        };
+
+        if is_hover && span.is_none() {
+            return Task::ready(Ok(vec![]));
         }
 
         let (column, origin_range) = match span {
@@ -219,25 +247,22 @@ impl DefinitionProvider for Definitions {
         let thread = self.thread.clone();
         let path = self.path.clone();
         let cwd = self.cwd.clone();
-        let generation = self.generation;
         let panel = self.panel.clone();
 
         cx.spawn(async move |cx| {
             if is_hover {
                 cx.background_executor().timer(HOVER_DEBOUNCE).await;
-                let cached = panel
-                    .update(cx, |panel, _| {
-                        if panel.preview_generation != generation
-                            || !panel.is_showing(&thread, &path)
-                        {
-                            return Some(Err(()));
-                        }
-                        panel
-                            .cached_lookup(symbol)
-                            .map(|res| res.as_ref().map(|(loc, _)| loc.clone()).map_err(|_| ()))
-                    })
-                    .ok()
-                    .flatten();
+                let Ok(cached) = panel.update(cx, |panel, _| {
+                    if panel.preview_generation != generation || !panel.is_showing(&thread, &path) {
+                        return Some(Err(()));
+                    }
+                    panel
+                        .cached_lookup(symbol)
+                        .map(|res| res.as_ref().map(|(loc, _)| loc.clone()).map_err(|_| ()))
+                }) else {
+                    // Panel was dropped during the debounce window; do not send a request.
+                    return Ok(vec![]);
+                };
                 if let Some(cached) = cached {
                     return match cached {
                         Ok(location) => Ok(link_from_location(&location, origin_range)

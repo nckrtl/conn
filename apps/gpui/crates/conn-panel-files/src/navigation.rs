@@ -7,7 +7,7 @@ use conn_contract::{
     source::{DefinitionQuery, DefinitionRequest, SourceLines, SourceLocation},
 };
 use gpui_kit::component::input::{Rope, RopeExt as _};
-use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
+use gpui_kit::{AsyncApp, Context, Modifiers, Task, WeakEntity, Window};
 use lsp_types::{Position, Range};
 use std::time::{Duration, Instant};
 
@@ -66,15 +66,25 @@ impl FilesPanel {
         }
     }
 
+    pub(super) fn clear_hover_cursor(&mut self, cx: &mut Context<'_, Self>) {
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
+        self.cancel_hover(cx);
+    }
+
     /// Responds to modifier transitions while the Files preview is visible.
     /// Releasing `⌘` immediately clears any underline/pointer cursor left on the editor.
     pub fn php_modifiers_changed(
         &mut self,
-        modifiers: gpui_kit::Modifiers,
+        modifiers: Modifiers,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if modifiers == gpui_kit::Modifiers::command() {
-            if let Some(offset) = self.last_hover_offset {
+        if modifiers == Modifiers::secondary_key(cx) {
+            let pointer_still_on_symbol = self
+                .last_hover_position
+                .is_some_and(|pos| (window.mouse_position() - pos).magnitude() <= 2.0);
+            if pointer_still_on_symbol && let Some(offset) = self.last_hover_offset {
                 self.php_definition_at_offset(offset, false, false, cx);
             }
         } else {

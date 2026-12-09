@@ -231,6 +231,7 @@ pub struct FilesPanel {
     editor: Option<Entity<EditorState>>,
     definition_press: Option<Point<Pixels>>,
     definition_handled_on_down: bool,
+    suppress_right_click_definition: bool,
     last_hover_offset: Option<usize>,
     last_hover_position: Option<Point<Pixels>>,
     definition_lookup: Option<navigation::Lookup>,
@@ -324,6 +325,7 @@ impl FilesPanel {
             editor: None,
             definition_press: None,
             definition_handled_on_down: false,
+            suppress_right_click_definition: false,
             last_hover_offset: None,
             last_hover_position: None,
             definition_lookup: None,
@@ -494,6 +496,7 @@ impl FilesPanel {
         self.definition_lookup = None;
         self.definition_press = None;
         self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
         self.last_hover_offset = None;
         self.last_hover_position = None;
         self.editor_subscription = None;
@@ -508,6 +511,7 @@ impl FilesPanel {
         self.definition_lookup = None;
         self.definition_press = None;
         self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
         self.last_hover_offset = None;
         self.last_hover_position = None;
         self.definition_file = None;
@@ -785,9 +789,8 @@ impl FilesPanel {
         self.showing_preview = false;
         self.definition_press = None;
         self.definition_handled_on_down = false;
-        self.last_hover_offset = None;
-        self.last_hover_position = None;
-        self.cancel_hover(cx);
+        self.suppress_right_click_definition = false;
+        self.clear_hover_cursor(cx);
         self.definition_lookup = None;
         cx.notify();
     }
@@ -975,6 +978,7 @@ impl FilesPanel {
             self.definition_lookup = None;
             self.definition_press = None;
             self.definition_handled_on_down = false;
+            self.suppress_right_click_definition = false;
             self.last_hover_offset = None;
             self.last_hover_position = None;
             if let Some(highlight) = self.highlight.take() {
@@ -1013,6 +1017,7 @@ impl FilesPanel {
         self.definition_lookup = None;
         self.definition_press = None;
         self.definition_handled_on_down = false;
+        self.suppress_right_click_definition = false;
         self.last_hover_offset = None;
         self.last_hover_position = None;
         self.reveal = None;
@@ -1924,7 +1929,6 @@ impl FilesPanel {
                                 thread.clone(),
                                 path.clone(),
                                 self.workspace_root.clone(),
-                                self.preview_generation,
                                 panel,
                             );
                         }
@@ -1988,18 +1992,32 @@ impl FilesPanel {
                 let digits = editor.read(cx).text().lines_len().max(1).ilog10() + 1;
                 let space = cx.text_system().advance(font_id, size, ' ').map(|s| s.width).unwrap_or_default();
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
-                let editor_wrap = div().flex_1().min_h_0().w_full().child(
-                    Editor::new(editor)
-                        .font_family(family)
-                        .text_size(px(prefs.font_size))
-                        .line_height(gpui_kit::relative(prefs.line_height))
-                        .appearance(false)
-                        .bordered(false)
-                        .readonly(true)
-                        .size_full(),
-                );
+                let editor_wrap = div()
+                    .id("files-php-editor-wrap")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        Editor::new(editor)
+                            .font_family(family)
+                            .text_size(px(prefs.font_size))
+                            .line_height(gpui_kit::relative(prefs.line_height))
+                            .appearance(false)
+                            .bordered(false)
+                            .readonly(true)
+                            .size_full(),
+                    );
                 let editor_wrap = if is_php_navigable {
                     editor_wrap
+                        .on_hover(cx.listener(|panel, hovered: &bool, _, cx| {
+                            if !*hovered {
+                                panel.clear_hover_cursor(cx);
+                            }
+                        }))
+                        .on_scroll(cx.listener(|panel, _, _, _| {
+                            panel.last_hover_offset = None;
+                            panel.last_hover_position = None;
+                        }))
                         .on_mouse_move(cx.listener(
                             |panel, event: &gpui_kit::MouseMoveEvent, _, cx| {
                                 if event.pressed_button.is_none()
@@ -2017,14 +2035,13 @@ impl FilesPanel {
                             },
                         ))
                         .on_mouse_exit(cx.listener(|panel, _, _, cx| {
-                            panel.last_hover_offset = None;
-                            panel.last_hover_position = None;
-                            panel.cancel_hover(cx);
+                            panel.clear_hover_cursor(cx);
                         }))
                         .capture_any_mouse_down(cx.listener(
                             |panel, event: &MouseDownEvent, _, cx| {
+                                panel.suppress_right_click_definition = false;
                                 let is_cmd_click = event.button == MouseButton::Left
-                                    && event.modifiers == gpui_kit::Modifiers::command()
+                                    && event.modifiers == gpui_kit::Modifiers::secondary_key(cx)
                                     && event.click_count == 1;
                                 panel.definition_handled_on_down = false;
                                 panel.definition_press = is_cmd_click.then_some(event.position);
@@ -2042,11 +2059,13 @@ impl FilesPanel {
                         ))
                         .capture_any_mouse_up(cx.listener(
                             |panel, event: &gpui_kit::MouseUpEvent, _, cx| {
+                                panel.suppress_right_click_definition =
+                                    event.button == MouseButton::Right;
                                 let handled = std::mem::take(&mut panel.definition_handled_on_down);
                                 if let Some(start) = panel.definition_press.take()
                                     && !handled
                                     && event.button == MouseButton::Left
-                                    && event.modifiers == gpui_kit::Modifiers::command()
+                                    && event.modifiers == gpui_kit::Modifiers::secondary_key(cx)
                                     && (event.position - start).magnitude() <= 4.0
                                     && let Some(offset) =
                                         panel.editor.as_ref().map(|e| e.read(cx).cursor())
@@ -2055,6 +2074,12 @@ impl FilesPanel {
                                 }
                             },
                         ))
+                        .on_mouse_up(
+                            MouseButton::Right,
+                            cx.listener(|panel, _, _, _| {
+                                panel.suppress_right_click_definition = false;
+                            }),
+                        )
                 } else {
                     editor_wrap
                 };
@@ -4080,8 +4105,8 @@ mod php_navigation_tests {
             files.read_with(v, |p, _| p.definition_lookup.is_some())
         });
 
-        files.update(&mut visual, |panel, cx| {
-            panel.php_modifiers_changed(Modifiers::default(), cx);
+        files.update_in(&mut visual, |panel, window, cx| {
+            panel.php_modifiers_changed(Modifiers::default(), window, cx);
         });
         visual.run_until_parked();
         files.read_with(&visual, |panel, _| {
@@ -4092,7 +4117,35 @@ mod php_navigation_tests {
         visual.run_until_parked();
         assert_eq!(emitted.lock().expect("lock").len(), 1);
 
-        // 4. Cmd+Shift click on an actively Cmd-hovered symbol must clear hover state and NOT jump.
+        // 4. Right-clicking on whitespace or a symbol (to open the context menu) must send
+        //    zero definition requests and never write a sticky `range_error`.
+        visual.simulate_mouse_down(
+            find_bounds.center(),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        visual.simulate_mouse_up(
+            find_bounds.center(),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.range_error.is_none());
+            assert!(!panel.suppress_right_click_definition);
+        });
+
+        // 5. Cmd+Shift hover sends zero requests; Cmd+Shift click on an actively Cmd-hovered
+        //    symbol clears hover state and does NOT jump.
+        let cmd_shift = Modifiers {
+            shift: true,
+            ..Modifiers::command()
+        };
+        visual.simulate_mouse_move(find_bounds.center(), None, cmd_shift);
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
         visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
         visual.executor().advance_clock(Duration::from_millis(120));
         let (target, _) = server.recv_request(&mut visual);
@@ -4100,10 +4153,6 @@ mod php_navigation_tests {
         wait_until(&mut visual, |v| {
             files.read_with(v, |p, _| p.definition_lookup.is_some())
         });
-        let cmd_shift = Modifiers {
-            shift: true,
-            ..Modifiers::command()
-        };
         visual.simulate_click(find_bounds.center(), cmd_shift);
         visual.run_until_parked();
         assert_eq!(
@@ -4112,10 +4161,94 @@ mod php_navigation_tests {
             "Cmd+Shift click must not jump to definition"
         );
 
-        // 5. A pure single Cmd-click on the same symbol still jumps cleanly (reusing the cache).
+        // 6. A pure single Cmd-click on the same symbol jumps cleanly while reusing the 5s cache
+        //    (zero extra HTTP requests).
         visual.simulate_click(find_bounds.center(), Modifiers::command());
         visual.run_until_parked();
+        server.assert_no_request(&mut visual);
         assert_eq!(emitted.lock().expect("lock").len(), 2);
+
+        // 7. Cmd-double-click (`click_count == 2`) must not jump to a definition.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: find_bounds.center(),
+                    modifiers: Modifiers::command(),
+                    click_count: 2,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: find_bounds.center(),
+                    modifiers: Modifiers::command(),
+                    click_count: 2,
+                }),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            emitted.lock().expect("lock").len(),
+            2,
+            "Cmd-double-click must not jump to definition"
+        );
+
+        // 8. Moving the pointer out of the editor pane clears `last_hover_offset` so pressing
+        //    Cmd in another pane does not trigger a stale PHP hover lookup.
+        visual.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        visual.run_until_parked();
+        files.update_in(&mut visual, |panel, window, cx| {
+            panel.php_modifiers_changed(Modifiers::command(), window, cx);
+        });
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 9. Reloading an unchanged PHP file bumps `preview_generation` while reusing
+        //    `self.editor`; Cmd-hover must continue resolving afterwards.
+        let reloaded_source = files.read_with(&visual, |panel, _| match &panel.preview {
+            PreviewState::Loaded { raw_contents, .. } => raw_contents.clone(),
+            _ => panic!("expected loaded preview"),
+        });
+        let editor_before = files.read_with(&visual, |panel, _| {
+            panel.editor.as_ref().expect("editor").entity_id()
+        });
+        files.update(&mut visual, |panel, cx| {
+            panel.preview_generation = panel.preview_generation.wrapping_add(1);
+            panel.definition_lookup = None;
+            panel.present(
+                PreviewState::Loaded {
+                    path: "app/Http/OrderController.php".into(),
+                    raw_contents: reloaded_source,
+                    truncated: false,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let editor_after = files.read_with(&visual, |panel, _| {
+            panel.editor.as_ref().expect("editor").entity_id()
+        });
+        assert_eq!(
+            editor_before, editor_after,
+            "unchanged reload must reuse self.editor"
+        );
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 45);
+        assert_eq!(req.query.column, 23);
     }
 }
 

@@ -2639,12 +2639,13 @@ impl RightPanel {
     pub(crate) fn file_modifiers_changed(
         &self,
         modifiers: gpui_kit::Modifiers,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.surface_visible && self.tab == RightPanelTab::File {
-            self.files
-                .update(cx, |panel, cx| panel.php_modifiers_changed(modifiers, cx));
+            self.files.update(cx, |panel, cx| {
+                panel.php_modifiers_changed(modifiers, window, cx)
+            });
         }
     }
 

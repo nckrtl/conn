@@ -1,5 +1,5 @@
 use super::*;
-use crate::editor_settings::{self, Palette};
+use conn_panel_files::editor_settings::{self, Palette};
 
 impl SettingsModal {
     pub(super) fn render_editor_page(&self, cx: &mut Context<'_, Self>) -> AnyElement {

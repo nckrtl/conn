@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
     OrbitNode, OrbitPairingTicket, OrbitPanelDescriptor, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore, OrbitSyncPrefs,
-    OrbitSyncSnapshot, OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
+    OrbitProfileSettings, OrbitProjectsClient, OrbitSessionStore, OrbitSyncSnapshot,
+    OrbitWorkspace, PANELS_SECTION, PROFILE_SCHEMA_VERSION, ProfileAppearance,
     ProfileAppearanceMode, ProfileError, ProfilePanelsSection, ProfileThemeAppearance,
     ProfileThemeSlot, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
     merge_appearance, merge_device_section, parse_profile_appearance, parse_profile_device_section,
@@ -20,76 +20,9 @@ use conn_desktop::orbit::{
 use conn_theme::{Appearance, Rgba, ThemeDefinition, theme_from_role_colors};
 use serde_json::{Map, Value, json};
 
-/// High-level Orbit Gateway sync status shown in Settings → Connections.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum OrbitSyncStatus {
-    #[default]
-    Idle,
-    Syncing,
-    Synced {
-        node_name: String,
-        wireguard_ip: String,
-        profile_name: String,
-        profile_version: i64,
-        workspace_count: usize,
-        custom_theme_count: usize,
-    },
-    Unbound {
-        node_name: String,
-        wireguard_ip: String,
-    },
-    Offline(String),
-}
-
-/// Snapshot of Orbit Nodes, Instances, and profile sync state displayed inside Settings → Connections.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OrbitSettingsInfo {
-    pub(crate) status: OrbitSyncStatus,
-    pub(crate) local_node_name: Option<String>,
-    pub(crate) active_profile_id: Option<i64>,
-    pub(crate) profiles: Vec<OrbitProfile>,
-    pub(crate) prefs: OrbitSyncPrefs,
-    pub(crate) fleet: OrbitFleet,
-    /// Gateway `server_id` of the currently connected Node or Instance (when connected via Orbit).
-    pub(crate) active_server_id: Option<String>,
-    /// Gateway `server_id` currently pairing/connecting.
-    pub(crate) connecting_server_id: Option<String>,
-    /// Orbit `instance_id` currently waking.
-    pub(crate) waking_instance_id: Option<i64>,
-    /// Paired `server_id`s that already have a cached local bearer token.
-    pub(crate) paired_server_ids: Vec<String>,
-    /// Section attribution lines (e.g. `"Appearance: changed by beast"`).
-    pub(crate) section_changes: Vec<String>,
-    /// True when a local backup exists before a "Use the profile" pull.
-    pub(crate) has_backup: bool,
-    /// Optional status/error banner shown in the Orbit section.
-    pub(crate) notice: Option<String>,
-    /// The environments listed beside the connected one, with their switches.
-    pub(crate) linked_environments: Vec<LinkedEnvironmentInfo>,
-    /// Orbit Instance servers chosen for linking or already paired.
-    pub(crate) linked_instance_ids: Vec<String>,
-}
-
-/// How a linked environment stands, for its Settings row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinkedEnvironmentState {
-    Connected,
-    Connecting,
-    /// Not connected: asleep or unreachable. Its saved threads still list.
-    Offline,
-    /// Switched off by the user.
-    Off,
-}
-
-/// One linked environment on the Connections settings page.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LinkedEnvironmentInfo {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) enabled: bool,
-    pub(crate) state: LinkedEnvironmentState,
-    pub(crate) thread_count: usize,
-}
+pub(crate) use conn_settings_ui::{
+    LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo, OrbitSyncStatus,
+};
 
 /// Full result returned by a background Orbit Gateway sync fetch.
 #[derive(Clone, Debug)]

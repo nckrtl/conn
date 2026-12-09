@@ -17,7 +17,8 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 
 | Crate | Owns |
 | --- | --- |
-| `conn-app` | macOS desktop binary: window frame, workspace rail, thread sidebar, 44 px glass header, chat timeline, composer, right-panel container, settings modal, command palette, `superheroicons` 16/solid mapping, AX tree (`a11y.rs`), and scripted automation hooks. |
+| `conn-app` | macOS desktop binary: window frame, workspace rail, thread sidebar, 44 px glass header, chat timeline, composer, right-panel container, command palette, `superheroicons` 16/solid mapping, AX tree (`a11y.rs`), and scripted automation hooks. |
+| `conn-settings-ui` | GPUI Settings modal (General, Appearance, Terminal, Editor, Connections, Providers, Passwords, Projects, Scheduled Tasks, Keyboard) and Orbit settings display DTOs. |
 | `conn-ui` | Reusable GPUI chrome controls, tooltips, floating surfaces, file icons, color conversion (`to_hsla`), and `ConnA11yExt`. |
 | `conn-desktop` | Desktop-only non-UI backends: Database (`sqlx`), local API/MCP clients, Vault/Keychain, Operator hooks, and Application Support storage wrapping `conn-orbit`. |
 | `conn-web` | On-demand Chromium runtime built on `cef-rs` (`cef = "=156.4.0"`), loaded lazily via `dlopen` only when a browser or web-panel tab opens. |

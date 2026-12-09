@@ -11,13 +11,20 @@
 //!   raised `SettingsGroup` cards (`shell_settings_card`, `shell_settings_card_border`,
 //!   `shell_divider_raised` between square rows, no trailing divider).
 
-pub(crate) use conn_ui::controls;
+#![forbid(unsafe_code)]
+
+pub use conn_ui::controls;
 mod editor;
+mod orbit_info;
 pub(crate) mod passwords;
 pub(crate) mod projects;
 pub(crate) mod providers;
 pub(crate) mod scheduled_tasks;
 mod terminal;
+
+pub use self::orbit_info::{
+    LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo, OrbitSyncStatus,
+};
 
 use conn_client::{Connection, ConnectionStatus};
 use conn_theme::{Appearance, Rgba, ShellGeometry, Tokens};
@@ -31,21 +38,21 @@ use gpui_kit::{
     actions, anchored, div, point, px,
 };
 
-use crate::a11y::ConnA11yExt as _;
-use crate::icons;
-use crate::orbit_sync::{OrbitSettingsInfo, OrbitSyncStatus};
-use crate::shell::{DIVIDER_WIDTH_PX, INNER_BORDER_PX};
-use crate::theme::{hsla, hsla_alpha};
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::icons;
+use conn_ui::theme::{hsla, hsla_alpha};
+
+const INNER_BORDER_PX: f32 = 0.5;
+const DIVIDER_WIDTH_PX: f32 = 1.0;
 
 use self::controls::{kbd_cap, pill_switch, settings_row, settings_row_with_id, settings_section};
-pub(crate) use self::scheduled_tasks::{
-    ScheduledTaskProjectOption, ScheduledTasksInit, ScheduledTasksView,
-};
+pub use self::scheduled_tasks::ScheduledTaskProjectOption;
+pub(crate) use self::scheduled_tasks::{ScheduledTasksInit, ScheduledTasksView};
 
 actions!(conn_settings, [OpenSettings]);
 
 /// Registers the global `Cmd+,` shortcut for opening Settings.
-pub(crate) fn register_keybindings(cx: &mut App) {
+pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("cmd-,", OpenSettings, None)]);
 }
 
@@ -56,7 +63,7 @@ const NAV_ROW_HEIGHT_PX: f32 = 32.0;
 
 /// Sections listed in the Settings left navigation rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SettingsPage {
+pub enum SettingsPage {
     General,
     Appearance,
     Terminal,
@@ -118,15 +125,15 @@ impl SettingsPage {
 
 /// Connection metadata displayed on the Connections settings page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SettingsConnectionInfo {
-    pub(crate) server_label: Option<String>,
-    pub(crate) server_url: Option<String>,
-    pub(crate) status: Option<ConnectionStatus>,
+pub struct SettingsConnectionInfo {
+    pub server_label: Option<String>,
+    pub server_url: Option<String>,
+    pub status: Option<ConnectionStatus>,
 }
 
 /// Events emitted by [`SettingsModal`] for `ConnApp` to handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SettingsEvent {
+pub enum SettingsEvent {
     ApplyTheme(String),
     ReduceTransparency(bool),
     PersistComposerContextStrip(bool),
@@ -207,7 +214,7 @@ fn build_theme_options(custom_themes: &[conn_theme::ThemeDefinition]) -> Vec<The
 }
 
 /// Settings route modal entity.
-pub(crate) struct SettingsModal {
+pub struct SettingsModal {
     tokens: Tokens,
     geometry: ShellGeometry,
     active_page: SettingsPage,
@@ -266,7 +273,7 @@ impl SettingsModal {
         reason = "initializes modal with theme, transparency, connection, Orbit sync, and custom themes"
     )]
     #[must_use]
-    pub(crate) fn new(
+    pub fn new(
         active_theme_id: impl Into<String>,
         tokens: Tokens,
         reduce_transparency: bool,
@@ -294,20 +301,22 @@ impl SettingsModal {
 
         let editor_family_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::theme::MONO_FONT)
-                .default_value(crate::editor_settings::current(cx).font_family)
+                .placeholder(conn_ui::theme::MONO_FONT)
+                .default_value(conn_panel_files::editor_settings::current(cx).font_family)
         });
         let editor_family_sub = cx.subscribe(
             &editor_family_input,
             |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let family = input.read(cx).value().to_string();
-                    crate::editor_settings::update(cx, &this.tokens, |s| s.font_family = family);
+                    conn_panel_files::editor_settings::update(cx, &this.tokens, |s| {
+                        s.font_family = family
+                    });
                 }
             },
         );
 
-        let terminal_family = crate::terminal_settings::current(cx).font_family;
+        let terminal_family = conn_panel_terminal::settings::current(cx).font_family;
         let terminal_family_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Theme monospace font")
@@ -318,7 +327,7 @@ impl SettingsModal {
             |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let family = input.read(cx).value().to_string();
-                    crate::terminal_settings::update(cx, |s| s.font_family = family);
+                    conn_panel_terminal::settings::update(cx, |s| s.font_family = family);
                     // The new family has its own weights: a new slider range.
                     this.terminal_weight.rebuild(cx);
                 }
@@ -422,7 +431,7 @@ impl SettingsModal {
     }
 
     /// The live provider catalog, for the Providers page.
-    pub(crate) fn set_server_config(
+    pub fn set_server_config(
         &mut self,
         config: std::sync::Arc<conn_state::providers::ServerConfigState>,
         cx: &mut Context<'_, Self>,
@@ -438,7 +447,7 @@ impl SettingsModal {
     }
 
     /// The projects the server lists, for each one's actions and workspace default.
-    pub(crate) fn set_project_shells(
+    pub fn set_project_shells(
         &mut self,
         shells: Vec<conn_contract::OrchestrationProjectShell>,
         cx: &mut Context<'_, Self>,
@@ -448,14 +457,14 @@ impl SettingsModal {
     }
 
     /// `Open provider setup`: the Providers page with `instance_id`'s Account row open.
-    pub(crate) fn focus_provider(&mut self, instance_id: String, cx: &mut Context<'_, Self>) {
+    pub fn focus_provider(&mut self, instance_id: String, cx: &mut Context<'_, Self>) {
         self.providers
             .update(cx, |view, cx| view.focus_provider(instance_id, cx));
         self.select_page(SettingsPage::Providers, cx);
     }
 
     /// Updates Orbit sync status, Nodes/Instances fleet, profiles, prefs, and custom themes live.
-    pub(crate) fn set_orbit_state(
+    pub fn set_orbit_state(
         &mut self,
         connection: SettingsConnectionInfo,
         live_connection: Option<Connection>,
@@ -496,7 +505,7 @@ impl SettingsModal {
     }
 
     /// Updates the modal's active theme id and derived tokens after a live theme switch.
-    pub(crate) fn set_tokens(
+    pub fn set_tokens(
         &mut self,
         theme_id: impl Into<String>,
         tokens: Tokens,
@@ -517,7 +526,7 @@ impl SettingsModal {
     }
 
     /// Switches the active Settings page.
-    pub(crate) fn select_page(&mut self, page: SettingsPage, cx: &mut Context<'_, Self>) {
+    pub fn select_page(&mut self, page: SettingsPage, cx: &mut Context<'_, Self>) {
         self.active_page = page;
         self.scroll.scroll_to_item(0);
         if page == SettingsPage::Passwords {
@@ -1046,7 +1055,7 @@ impl SettingsModal {
         }
 
         if "editor font family font size line height syntax theme jetbrains mono".contains(needle)
-            || crate::editor_settings::Palette::ALL
+            || conn_panel_files::editor_settings::Palette::ALL
                 .iter()
                 .any(|palette| palette.label().to_lowercase().contains(needle))
         {
@@ -2026,15 +2035,15 @@ impl SettingsModal {
         let mut linked_rows: Vec<AnyElement> = Vec::new();
         for (idx, environment) in self.orbit.linked_environments.iter().enumerate() {
             let state_text = match environment.state {
-                crate::orbit_sync::LinkedEnvironmentState::Connected => {
+                crate::orbit_info::LinkedEnvironmentState::Connected => {
                     format!("Connected · {} threads", environment.thread_count)
                 }
-                crate::orbit_sync::LinkedEnvironmentState::Connecting => "Connecting…".to_owned(),
-                crate::orbit_sync::LinkedEnvironmentState::Offline => format!(
+                crate::orbit_info::LinkedEnvironmentState::Connecting => "Connecting…".to_owned(),
+                crate::orbit_info::LinkedEnvironmentState::Offline => format!(
                     "Offline or asleep · showing {} saved threads",
                     environment.thread_count
                 ),
-                crate::orbit_sync::LinkedEnvironmentState::Off => {
+                crate::orbit_info::LinkedEnvironmentState::Off => {
                     "Switched off · its threads are not listed".to_owned()
                 }
             };
@@ -2251,13 +2260,13 @@ impl Render for SettingsModal {
                     .child(modal),
             ),
         )
-        .with_priority(crate::panels::chrome::MODAL_LAYER_PRIORITY)
+        .with_priority(conn_ui::chrome::MODAL_LAYER_PRIORITY)
     }
 }
 
 /// Renders an open [`SettingsModal`] entity as a deferred window overlay.
 #[must_use]
-pub(crate) fn render_overlay(modal: &Entity<SettingsModal>) -> AnyElement {
+pub fn render_overlay(modal: &Entity<SettingsModal>) -> AnyElement {
     modal.clone().into_any_element()
 }
 
@@ -2464,7 +2473,7 @@ mod tests {
         use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
 
         use super::{SettingsConnectionInfo, SettingsModal, SettingsPage};
-        use crate::orbit_sync::{LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo};
+        use crate::orbit_info::{LinkedEnvironmentInfo, LinkedEnvironmentState, OrbitSettingsInfo};
 
         let tokens = conn_theme::Tokens::derive(
             &conn_theme::theme_by_id("dark-ocean").expect("dark-ocean built-in theme missing"),
@@ -2526,7 +2535,7 @@ mod tests {
 
         let (window, modal) = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(

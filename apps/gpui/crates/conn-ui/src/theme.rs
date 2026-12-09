@@ -42,6 +42,36 @@ pub fn selection_highlight(tokens: &Tokens) -> Hsla {
     hsla_alpha(tokens.ring, alpha)
 }
 
+/// Fill alpha of a disabled primary button in a dark theme.
+pub const DISABLED_PRIMARY_FILL_ALPHA_DARK: f32 = 0.40;
+/// Fill alpha of a disabled primary button in a light theme.
+pub const DISABLED_PRIMARY_FILL_ALPHA_LIGHT: f32 = 0.35;
+/// Label alpha of a disabled primary button.
+pub const DISABLED_PRIMARY_LABEL_ALPHA: f32 = 0.60;
+
+/// The colours of a disabled primary button: the primary colour at reduced opacity for the fill
+/// and a muted primary-foreground for the label, never fully transparent.
+#[must_use]
+pub fn disabled_primary_colors(tokens: &Tokens) -> (ThemeRgba, ThemeRgba) {
+    let fill_alpha = match tokens.appearance {
+        Appearance::Dark => DISABLED_PRIMARY_FILL_ALPHA_DARK,
+        Appearance::Light => DISABLED_PRIMARY_FILL_ALPHA_LIGHT,
+    };
+    (
+        tokens.primary.with_alpha(fill_alpha),
+        tokens
+            .primary_foreground
+            .with_alpha(DISABLED_PRIMARY_LABEL_ALPHA),
+    )
+}
+
+/// [`disabled_primary_colors`] as GPUI colours: `(fill, label)`.
+#[must_use]
+pub fn disabled_primary(tokens: &Tokens) -> (Hsla, Hsla) {
+    let (fill, label) = disabled_primary_colors(tokens);
+    (hsla(fill), hsla(label))
+}
+
 /// Synchronizes `gpui-kit`'s global theme with Conn's active [`Tokens`] so
 /// default kit colors and radii never leak into Conn surfaces.
 pub fn apply_kit_theme(tokens: &Tokens, cx: &mut App) {

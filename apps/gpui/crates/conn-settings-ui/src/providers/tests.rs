@@ -13,11 +13,11 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use super::{ProvidersInit, ProvidersView};
-use crate::theme::apply_kit_theme;
+use conn_ui::theme::apply_kit_theme;
 
 fn config() -> Arc<ServerConfigState> {
     let mut snapshot: Value = serde_json::from_str(include_str!(
-        "../../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
     ))
     .expect("fixture is JSON");
     let config = &mut snapshot["config"];
@@ -111,7 +111,7 @@ fn the_editor_renders_models_and_variables(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn only_antigravity_offers_a_credential_check(cx: &mut TestAppContext) {
     let mut snapshot: Value = serde_json::from_str(include_str!(
-        "../../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
+        "../../../../../../crates/conn-state/tests/fixtures/server-config-snapshot.json"
     ))
     .expect("fixture is JSON");
     for provider in snapshot["config"]["providers"]

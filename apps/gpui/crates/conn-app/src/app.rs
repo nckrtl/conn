@@ -1203,7 +1203,12 @@ fn agent_panel_tab(
         AgentPanelKind::Terminal => RightPanelTab::Terminal,
         AgentPanelKind::Addon => match addon_id {
             Some(id) if !id.is_empty() => {
-                RightPanelTab::Addon(crate::panels::addons::resolve_addon_id(id, addons).to_owned())
+                let resolved = crate::panels::addons::resolve_addon_id(id, addons);
+                if resolved == crate::panels::addons::TASKS_ADDON_ID {
+                    RightPanelTab::Tasks
+                } else {
+                    RightPanelTab::Addon(resolved.to_owned())
+                }
             }
             _ => RightPanelTab::Files,
         },

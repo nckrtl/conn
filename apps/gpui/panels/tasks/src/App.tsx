@@ -66,9 +66,11 @@ export function App() {
 
   // Detail view state
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
+  const [openSeq, setOpenSeq] = useState<number>(0);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const listReqIdRef = useRef(0);
   const insightsReqIdRef = useRef(0);
@@ -209,6 +211,8 @@ export function App() {
           agents: Array.isArray(candidate.agents) ? candidate.agents : [],
         });
         setDetailError(null);
+      } else if (!quiet) {
+        setDetailError("Unexpected task detail response from Orbit Gateway.");
       }
     } catch (err) {
       if (reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId) return;
@@ -223,16 +227,24 @@ export function App() {
   }, []);
 
   const openTask = useCallback((taskId: number) => {
+    const isSameTask = stateRef.current.selectedTaskId === taskId;
     setSelectedTaskId(taskId);
-    setDetail(null);
+    if (!isSameTask) {
+      setDetail(null);
+    }
     setDetailError(null);
+    setActionNotice(null);
+    setOpenSeq((n) => n + 1);
   }, []);
 
   const openPullRequest = useCallback(async (url: string) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setActionNotice(null);
     try {
-      const parts = parsePullRequestUrlParts(url);
+      const parts = parsePullRequestUrlParts(trimmed);
       if (parts) {
         const rawProjectId = stateRef.current.context?.projectId;
         const projectId =
@@ -246,16 +258,17 @@ export function App() {
           url: parts.url,
         });
       } else {
-        await dispatchHostAction(activeBridge, { action: "openExternal", url });
+        await dispatchHostAction(activeBridge, { action: "openExternal", url: trimmed });
       }
     } catch (err) {
-      setListError(err instanceof Error ? err.message : String(err));
+      setActionNotice(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
   const openAgent = useCallback(async (taskId: number, taskTitle: string, agent: TaskAgent) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge || !agent.conn) return;
+    setActionNotice(null);
     try {
       const rawRole = typeof agent.role === "string" && agent.role.trim() ? agent.role.trim() : "agent";
       const roleLabel =
@@ -272,7 +285,7 @@ export function App() {
         agentRole: detailText ? `${roleLabel} · ${detailText}` : roleLabel,
       });
     } catch (err) {
-      setDetailError(err instanceof Error ? err.message : String(err));
+      setActionNotice(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -442,12 +455,12 @@ export function App() {
     };
   }, [bridge, loadInsights, loadTaskDetail, loadTasks]);
 
-  // Load selected task detail whenever either bridge or selectedTaskId becomes ready
+  // Load selected task detail whenever bridge, selectedTaskId, or openSeq changes
   useEffect(() => {
     if (bridge && selectedTaskId !== null) {
       void loadTaskDetail(selectedTaskId, false);
     }
-  }, [bridge, loadTaskDetail, selectedTaskId]);
+  }, [bridge, loadTaskDetail, openSeq, selectedTaskId]);
 
   // Reload insights whenever bridge or period changes
   useEffect(() => {
@@ -474,20 +487,37 @@ export function App() {
 
   if (selectedTaskId !== null) {
     return (
-      <TaskDetailView
-        key={selectedTaskId}
-        detail={detail}
-        loading={detailLoading}
-        error={detailError}
-        nowMs={nowMs}
-        onBack={() => {
-          setSelectedTaskId(null);
-          setDetail(null);
-        }}
-        onRetry={() => void loadTaskDetail(selectedTaskId, false)}
-        onOpenPullRequest={(url) => void openPullRequest(url)}
-        onOpenAgent={(taskId, title, agent) => void openAgent(taskId, title, agent)}
-      />
+      <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
+        {actionNotice && (
+          <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive shrink-0">
+            <span className="truncate">{actionNotice}</span>
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              className="text-destructive/80 hover:text-destructive"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+        <div className="min-h-0 flex-1">
+          <TaskDetailView
+            key={selectedTaskId}
+            detail={detail}
+            loading={detailLoading}
+            error={detailError}
+            nowMs={nowMs}
+            onBack={() => {
+              setSelectedTaskId(null);
+              setDetail(null);
+              setActionNotice(null);
+            }}
+            onRetry={() => void loadTaskDetail(selectedTaskId, false)}
+            onOpenPullRequest={(url) => void openPullRequest(url)}
+            onOpenAgent={(taskId, title, agent) => void openAgent(taskId, title, agent)}
+          />
+        </div>
+      </div>
     );
   }
 
@@ -631,6 +661,18 @@ export function App() {
 
       {/* Board body */}
       <div className="flex-1 overflow-y-auto px-3 py-3">
+        {actionNotice && (
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+            <span className="truncate">{actionNotice}</span>
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              className="text-destructive/80 hover:text-destructive"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {loadingList && tasks.length === 0 && (
           <div className="flex h-32 items-center justify-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />

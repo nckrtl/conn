@@ -101,7 +101,7 @@ describe("tasks panel domain logic", () => {
     expect(groupTasksByLane(page.rows).backlog.map((t) => t.id)).toEqual([7]);
   });
 
-  test("parses GitHub, GitLab, and Bitbucket pull request URLs", () => {
+  test("parses GitHub, GitLab, Bitbucket, Forgejo, and Azure DevOps pull request URLs", () => {
     expect(parsePullRequestUrlParts("https://github.com/nckrtl/conn/pull/715")).toEqual({
       host: "github.com",
       repository: "nckrtl/conn",
@@ -113,6 +113,26 @@ describe("tasks panel domain logic", () => {
       repository: "org/sub/repo",
       number: 42,
       url: "https://gitlab.com/org/sub/repo/-/merge_requests/42",
+    });
+    expect(parsePullRequestUrlParts("https://bitbucket.org/team/repo/pull-requests/19")).toEqual({
+      host: "bitbucket.org",
+      repository: "team/repo",
+      number: 19,
+      url: "https://bitbucket.org/team/repo/pull-requests/19",
+    });
+    expect(parsePullRequestUrlParts("https://codeberg.org/org/repo/pulls/8")).toEqual({
+      host: "codeberg.org",
+      repository: "org/repo",
+      number: 8,
+      url: "https://codeberg.org/org/repo/pulls/8",
+    });
+    expect(
+      parsePullRequestUrlParts("https://dev.azure.com/org/proj/_git/repo/pullrequest/31"),
+    ).toEqual({
+      host: "dev.azure.com",
+      repository: "org/proj/_git/repo",
+      number: 31,
+      url: "https://dev.azure.com/org/proj/_git/repo/pullrequest/31",
     });
     expect(parsePullRequestUrlParts("https://example.com/docs")).toBeNull();
   });

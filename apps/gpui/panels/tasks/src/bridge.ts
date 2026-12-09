@@ -19,6 +19,8 @@ export function normalizeTrustedBridgeConfig(
   try {
     const parsed = new URL(obj.url.trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
     const host = parsed.hostname.toLowerCase();
     const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
     const sameOrigin =
@@ -27,7 +29,8 @@ export function normalizeTrustedBridgeConfig(
       window.location.origin !== "null" &&
       parsed.origin === window.location.origin;
     if (!isLoopback && !sameOrigin) return null;
-    const normalizedUrl = parsed.toString().replace(/\/+$/, "");
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    const normalizedUrl = `${parsed.origin}${normalizedPath}`;
     const token = typeof obj.token === "string" ? obj.token : "";
     return { url: normalizedUrl, token };
   } catch {

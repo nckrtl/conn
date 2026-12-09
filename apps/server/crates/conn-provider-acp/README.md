@@ -237,8 +237,10 @@ prompts; our replay and the stub conformance check compare against those.
 ## Not built
 
 Grok supports native interjection, plan capture, leading skill mentions, late
-subagent completions and background completion notifications. Grok and Antigravity can load a saved conversation, fork
-a negotiated session head, generate short text and accept external app context.
+subagent completions and background completion notifications. Grok and Antigravity can load a saved conversation,
+generate short text and accept external app context. Grok can fork a negotiated session head. Antigravity cannot,
+because each thread has its own app-data folder (see Launch below). Its `fork_thread` is `Unsupported`, so the engine
+sends portable history instead.
 The engine handles a fork or rollback at a fixed historical boundary with the
 kept conversation. Its native ACP thread stays immutable on rollback.
 
@@ -298,12 +300,34 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   (`gemini-api-key`) or `GOOGLE_API_KEY` (`agent-platform`). Never logged. Other variables of
   the server's environment reach the agent, so a model endpoint the host sets (Orbit:
   `GOOGLE_GEMINI_BASE_URL`) applies.
-- **Launch:** `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`, profile
+- **Launch:** `agy acp --gemini-dir <profile> --app-data-dir <slot>`, profile
   `<state>/providers/antigravity/<sha256 of the instance id>` (0700) with
   `antigravity-acp/settings.json` naming the sign-in method; the driver's own keys removed
   from the inherited environment, then `GEMINI_HOME`, `AGY_ACP_FORCE_FILE_STORAGE`,
   `BROWSER`, `PYTHONUNBUFFERED`, `ELECTRON_RUN_AS_NODE`, and `TMPDIR` = a fresh
   `run-<random>` folder per process, removed after it ends.
+- **App-data slots (a deliberate divergence from T3):** T3 gives every process
+  `--app-data-dir antigravity-acp`. agy resumes every unfinished conversation in its app-data
+  folder on boot, so with a shared folder each new process also resumed other threads'
+  conversations, with their persisted MCP entries, and sent their live conversations a
+  "server restart" notice (pingdotgg/t3code#43012). Conn gives each thread its own slot,
+  `threads/<sha256(thread id)[..24]>`. A throwaway (model refresh, credential check, text
+  generation) gets `disposable/<uuid>`, which is removed when its process ends
+  (`src/antigravity_slot.rs`). A slot links the account files (`acp_token.json`,
+  `antigravity-oauth-token`, `installation_id`, `mcp_oauth_tokens.json`, `plugin_data`) to
+  `antigravity-acp/`. Before each spawn and after each exit, a file that agy wrote in place of
+  a link (agy 1.5.27 rewrites OAuth files with a rename) moves back to the shared folder when
+  it is newer. A slot keeps its own `settings.json`. Skills and `mcp_config.json` stay under
+  `--gemini-dir`. Each process holds `<slot>/.conn.lock` (`flock`) for its lifetime. Under
+  the lock, `conversation_summaries.db*` and `jetbox_summaries_proto.pb` are cleared before
+  boot. On the first resume of a conversation that still lives in `antigravity-acp/`, its
+  `.meta`, `.db`, `.db-wal` and `.db-shm`, its `brain/<id>` and its subagents' conversations
+  are copied into the slot under staging names, and the `.db` is renamed last. The legacy
+  folder is never changed. The copy runs before the boot when agy (re)starts anyway; when it
+  copies into the slot of a running agy, agy is restarted once before the resume. Live check
+  (agy 1.5.25, 2026-12-09): a slot resumes its own conversation with its history after the
+  summaries were cleared, and resumes or loads a conversation copied in after boot. The work
+  readers (`antigravity_work.rs`) read the slot.
 - **Wire:** `initialize` as client `t3-code` with `fs.readTextFile`; an agent that answers
   with a version below 1.5.1 serves only allowlisted editors and is refused, as T3 does;
   `authenticate` with the configured method

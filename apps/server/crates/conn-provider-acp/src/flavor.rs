@@ -138,6 +138,10 @@ pub struct Flavor {
     /// environment instead. For an agent that persists entry `env` and resumes other threads'
     /// conversations in one process (agy 1.5.25), so a foreign entry can win the `conn` name.
     pub(crate) mcp_credential_from_process_env: bool,
+    /// Whether `fork_thread` forks the native conversation. Off for Antigravity: each thread
+    /// has its own app-data folder, so the fork's process cannot load the source's
+    /// conversation; the engine sends portable history instead.
+    pub(crate) native_fork: bool,
     /// `supportsImagePrompts`: image blocks go even when `promptCapabilities.image` is
     /// false (Grok accepts them).
     pub(crate) supports_image_prompts: bool,
@@ -429,6 +433,7 @@ pub static GROK: Flavor = Flavor {
     tool_outlives_prompt: None,
     mcp_over_http: false,
     mcp_credential_from_process_env: false,
+    native_fork: true,
     supports_image_prompts: true,
     rpc_failure: |_| None,
     stdout_signal: None,

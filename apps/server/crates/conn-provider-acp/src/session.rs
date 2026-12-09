@@ -167,6 +167,10 @@ pub(crate) struct Config {
     /// (`applyAntigravityAcpModelSelection`'s `defaultModel`).
     pub default_model: Option<String>,
     pub profile: Option<std::path::PathBuf>,
+    /// Antigravity's app-data folder for this session (its slot, `antigravity_slot`): the
+    /// native conversations and brains the work readers read. A resume first copies a
+    /// conversation still in the legacy shared folder of `profile` into it.
+    pub app_data: Option<std::path::PathBuf>,
     pub skill_cli: Option<(String, Vec<(String, String)>)>,
     /// Told about the session's config options and commands as the agent reports them.
     pub observer: Option<Observer>,
@@ -1206,7 +1210,7 @@ impl AcpSession {
         }
         inner.check_abandoned(run_id)?;
         inner.await_profile_mcp_servers(run_id).await?;
-        let step_boundary = if let Some(path) = inner.config.profile.clone() {
+        let step_boundary = if let Some(path) = inner.config.app_data.clone() {
             let session = inner
                 .state
                 .lock()
@@ -1930,10 +1934,58 @@ impl Inner {
                 .clone();
             let initialize = state.initialize.clone();
             drop(state);
-            self.activate(&connection, &initialize, native, false)
+            self.activate_running(&connection, &initialize, native, false)
                 .await?;
         }
         Ok(())
+    }
+
+    /// A conversation from before per-thread app-data folders is still in the profile's shared
+    /// folder: copies it into this session's folder (`antigravity_slot::migrate`). True when
+    /// anything was copied. Only for a session whose app-data folder is a slot.
+    async fn copy_legacy_conversation(&self, session_id: &str) -> bool {
+        let (Some(slot), Some(profile)) = (&self.config.app_data, &self.config.profile) else {
+            return false;
+        };
+        let legacy = profile.join(crate::antigravity_slot::LEGACY);
+        if slot == &legacy {
+            return false;
+        }
+        let (slot, id) = (slot.clone(), session_id.to_owned());
+        match tokio::task::spawn_blocking(move || {
+            crate::antigravity_slot::migrate(&legacy, &slot, &id)
+        })
+        .await
+        {
+            Ok(Ok(copied)) => copied,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "Could not copy the Antigravity conversation into its thread folder: {error}"
+                );
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Activates `session_id` on the running agent. When a legacy conversation was copied into
+    /// the slot just now, the agent started without it: it is restarted once first, so it
+    /// boots with the conversation on disk (agy 1.5.25 also finds a file copied after boot;
+    /// the restart keeps later releases that index at boot safe).
+    async fn activate_running(
+        self: &Arc<Self>,
+        connection: &Connection,
+        initialize: &Value,
+        session_id: &str,
+        for_snapshot: bool,
+    ) -> ProviderResult<Option<Box<crate::snapshot::Snapshot>>> {
+        if self.copy_legacy_conversation(session_id).await {
+            self.end_runtime().await;
+            self.state.lock().await.restart_required = true;
+            return self.restart_if_needed(session_id, for_snapshot).await;
+        }
+        self.activate(connection, initialize, session_id, for_snapshot)
+            .await
     }
 
     async fn restart_if_needed(
@@ -1946,6 +1998,8 @@ impl Inner {
             return Ok(None);
         }
         drop(state);
+        // Before the boot, so the agent starts with the conversation on disk.
+        self.copy_legacy_conversation(target).await;
         let connection = self.start_runtime().await?;
         let restored = async {
             let initialize = self.initialize(&connection).await?;
@@ -3076,7 +3130,7 @@ impl Inner {
             elapsed.await;
             let Some(inner) = weak.upgrade() else { return };
             let mut state = inner.state.lock().await;
-            if let Some(profile) = inner.config.profile.clone()
+            if let Some(profile) = inner.config.app_data.clone()
                 && state.mapper.recheck_reply(&timer)
                 && let Some(session) = state.session_id.clone()
             {
@@ -3175,7 +3229,7 @@ impl Inner {
         let turn = state.mapper.current_provider_turn_id().map(str::to_owned);
         let session = state.session_id.clone().unwrap_or_default();
         drop(state);
-        let active = if let Some(profile) = self.config.profile.clone() {
+        let active = if let Some(profile) = self.config.app_data.clone() {
             tokio::task::spawn_blocking(move || {
                 crate::antigravity_work::active_children(&profile, &session, &ids)
             })
@@ -3210,7 +3264,7 @@ impl Inner {
         let mut outcome = outcome;
         let mut native_reply_pending = false;
         let mut executed_model = None;
-        if let Some(profile) = self.config.profile.clone()
+        if let Some(profile) = self.config.app_data.clone()
             && matches!(&outcome,PromptOutcome::Stopped(r) if r=="end_turn" || r=="refusal")
         {
             let state = self.state.lock().await;
@@ -4493,7 +4547,7 @@ impl Session for AcpSession {
                 let initialize = state.initialize.clone();
                 drop(state);
                 uncached = inner
-                    .activate(&connection, &initialize, native, true)
+                    .activate_running(&connection, &initialize, native, true)
                     .await?;
                 state = inner.state.lock().await;
             }
@@ -4526,6 +4580,11 @@ impl Session for AcpSession {
         input: conn_provider::ForkThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
+            if !self.inner.config.flavor.native_fork {
+                return Err(ProviderError::Unsupported {
+                    operation: "fork_thread",
+                });
+            }
             let source = to_json(&input.source_provider_thread);
             let native = source["nativeThreadRef"]["nativeId"]
                 .as_str()
@@ -5267,6 +5326,7 @@ mod spawn_tests {
             self_command: "/conn-server".into(),
             default_model: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             observer: None,
             tool_results: None,
@@ -5883,6 +5943,110 @@ mod spawn_tests {
         (port, requests)
     }
 
+    /// Switching a running agy to a conversation that is still in the legacy shared folder
+    /// copies it into the thread's slot and restarts agy once, so the conversation is on disk
+    /// when the process boots; the resume goes to the new process. A conversation already in
+    /// the slot switches on the running agent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_legacy_copy_on_a_running_agent_restarts_it_once() {
+        let profile =
+            std::env::temp_dir().join(format!("acp-legacy-restart-{}", conn_support::uuid_v4()));
+        let legacy = profile.join("antigravity-acp/conversations");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy-1.db"), "db").unwrap();
+        let slot = profile.join("threads/0123456789abcdef01234567");
+        std::fs::create_dir_all(slot.join("conversations")).unwrap();
+        std::fs::write(slot.join("conversations/own-1.db"), "db").unwrap();
+        let init = |caps: Value| {
+            [
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": caps}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+            ]
+        };
+        let resume = |id: &str| {
+            [
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/resume", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/resume",
+                    "result": {"sessionId": id}}}),
+            ]
+        };
+        let caps = json!({"sessionCapabilities": {"resume": {}}});
+        let mut entries: Vec<Value> = init(caps.clone()).to_vec();
+        entries.extend([
+            json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+            json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                "result": {"sessionId": "s1"}}}),
+        ]);
+        // The conversation already in the slot: resumed on the running agent.
+        entries.extend(resume("own-1"));
+        // The legacy one: copied, then a second agent boots and resumes it.
+        entries.extend(init(caps));
+        entries.extend(resume("legacy-1"));
+        let script = crate::replay_agent::Script::new(entries, "/tmp");
+        let spawned = script.clone();
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(spawned.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                profile_mcp_log: None,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let mut config = config();
+        config.flavor = &crate::antigravity::ANTIGRAVITY;
+        config.instance_id = "antigravity".into();
+        config.profile = Some(profile.clone());
+        config.app_data = Some(slot.clone());
+        let (tx, _events) = mpsc::channel(64);
+        let (session, _) =
+            AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+        let thread = |native: &str| -> ProviderThread {
+            from_json(json!({"id": format!("provider-thread:{native}"), "driver": "antigravity",
+                "providerInstanceId": "antigravity", "providerSessionId": "s",
+                "appThreadId": "thread-1", "ownerNodeId": null,
+                "nativeThreadRef": {"driver": "antigravity", "nativeId": native, "strength": "strong"},
+                "nativeConversationHeadRef": null, "status": "active", "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1, "handoffIds": [], "forkedFrom": null, "contextUsage": null,
+                "nativeMetadata": {}, "createdAt": "1970-01-01T00:00:00.001Z",
+                "updatedAt": "1970-01-01T00:00:00.002Z"}))
+            .unwrap()
+        };
+        session
+            .inner
+            .ensure_active_thread(&thread("own-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::lock(&script).processes,
+            1,
+            "no restart for the slot's own"
+        );
+        session
+            .inner
+            .ensure_active_thread(&thread("legacy-1"))
+            .await
+            .unwrap();
+        {
+            let script = crate::lock(&script);
+            assert!(script.complete(), "{:?}", script.failure);
+            assert_eq!(script.processes, 2, "one restart after the copy");
+        }
+        assert!(slot.join("conversations/legacy-1.db").is_file());
+        assert!(legacy.join("legacy-1.db").is_file());
+        assert_eq!(
+            session.inner.state.lock().await.session_id.as_deref(),
+            Some("legacy-1")
+        );
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
+    }
+
     /// An open Antigravity session whose agy wrote `log` with the language server's `port`.
     /// The profile lists `slow` and a disabled server, and `antigravity-acp/mcp/slow/` was just
     /// rewritten, as another agy process of the instance does.
@@ -5933,6 +6097,7 @@ mod spawn_tests {
         config.flavor = &crate::antigravity::ANTIGRAVITY;
         config.instance_id = "antigravity".into();
         config.profile = Some(profile.clone());
+        config.app_data = Some(profile.join("antigravity-acp"));
         let (tx, _events) = mpsc::channel(64);
         let (session, _) =
             AcpSession::open_with(config, spawner, system_env(), tx, OpenControl::default())
@@ -6308,6 +6473,7 @@ mod drain_tests {
             attachments_dir: None,
             auth_method: None,
             profile: None,
+            app_data: None,
             skill_cli: None,
             default_model: None,
             observer: None,

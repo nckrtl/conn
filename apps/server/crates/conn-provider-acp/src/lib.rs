@@ -15,6 +15,7 @@ mod antigravity;
 mod antigravity_edits;
 mod antigravity_outcome;
 mod antigravity_provider;
+mod antigravity_slot;
 mod antigravity_work;
 mod connection;
 mod diff;
@@ -550,6 +551,7 @@ impl Provider for AcpProvider {
                 auth_method: None,
                 default_model: None,
                 profile: None,
+                app_data: None,
                 skill_cli: Some((launch.program.clone(), {
                     let mut env = conn_support::login_env::child_env();
                     for (k, v) in &launch.env {

@@ -607,6 +607,7 @@ mod tests {
                 }
             });
             Ok(session::Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),

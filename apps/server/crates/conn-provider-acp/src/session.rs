@@ -38,8 +38,9 @@ const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap how long `StopStyle::KillProcessGroup` waits for permission-cancel replies to flush to
 /// child stdin before proceeding to `StopKind::Terminate` so a wedged stdin pipe cannot hang Stop.
 const KILL_REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-/// How long an early Antigravity steer waits for peer admission evidence before declining safely.
-const INITIAL_PROMPT_ADMISSION_WAIT: Duration = Duration::from_millis(100);
+/// How often an early Antigravity steer rechecks the turn while it waits for peer admission
+/// evidence. State changes wake it sooner; this only bounds a missed wake.
+const INITIAL_PROMPT_RECHECK: Duration = Duration::from_secs(1);
 /// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
 /// Match the prompt inactivity limit; expiry kills the runtime before fallback can deliver.
 const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -373,6 +374,23 @@ fn is_echo_sideband_update(kind: &str) -> bool {
 }
 
 impl<E: Env> State<E> {
+    /// Whether root-turn execution proves the pending steer was accepted: the earlier prompt
+    /// replied as superseded, or it had already settled into deferred background work, so
+    /// nothing but the steer can start new turn work. `settled_ok` lets callers exclude
+    /// updates that background work also sends after settlement. While agy's own wake reply
+    /// streams, its frames are not the steer's: agy may still reject the steer as busy, so only
+    /// the steer's reply or a frame after the wake's `usage_update` counts.
+    fn steer_evidence(&self, settled_ok: bool) -> bool {
+        self.pending_steer.as_ref().is_some_and(|steer| {
+            steer.previous_superseded_ok()
+                || (settled_ok
+                    && steer.previous_reply.is_none()
+                    && self.mapper.prompt_settled_flag()
+                    && !self.mapper.wake_open()
+                    && self.active_prompt.is_none())
+        })
+    }
+
     fn clear_prompt_settlement(&mut self) {
         if let Some(changed) = self.prompt_settling.take() {
             changed.notify_waiters();
@@ -491,7 +509,6 @@ enum InitialPrompt {
     Ready { echoes: Vec<String> },
     /// Initial prompt was sent; waiting for genuine peer execution/echo or busy retry.
     Pending {
-        sent_at: tokio::time::Instant,
         /// Set once the peer rejected the initial prompt as busy and a retry is pending.
         retrying: bool,
         /// Exact or joined echo strings that prove the initial prompt was admitted.
@@ -529,7 +546,6 @@ impl InitialPrompt {
         match self {
             Self::Ready { echoes } => {
                 *self = Self::Pending {
-                    sent_at: tokio::time::Instant::now(),
                     retrying: true,
                     echoes: std::mem::take(echoes),
                     changed: Arc::new(tokio::sync::Notify::new()),
@@ -546,13 +562,9 @@ impl InitialPrompt {
 
     fn reset_after_retry(&mut self) {
         if let Self::Pending {
-            sent_at,
-            retrying,
-            changed,
-            ..
+            retrying, changed, ..
         } = self
         {
-            *sent_at = tokio::time::Instant::now();
             *retrying = false;
             changed.notify_waiters();
         }
@@ -1386,7 +1398,6 @@ impl AcpSession {
                     state.trailing_echo_blocks.push(notes);
                 }
                 state.initial_prompt = InitialPrompt::Pending {
-                    sent_at: tokio::time::Instant::now(),
                     retrying: false,
                     echoes: initial_echoes,
                     changed: Arc::new(tokio::sync::Notify::new()),
@@ -2360,10 +2371,7 @@ impl Inner {
         if turn_execution {
             if state.initial_prompt.is_awaiting_evidence() {
                 state.initial_prompt.mark_ready();
-            } else if state
-                .pending_steer
-                .as_ref()
-                .is_some_and(PendingSteer::previous_superseded_ok)
+            } else if state.steer_evidence(kind != "tool_call_update")
                 && let Some(steer) = state.pending_steer.take()
             {
                 self.accept_steer(state, steer);
@@ -3932,11 +3940,15 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
                 return;
             }
         } else if state.mapper.has_turn()
-            && !state.mapper.prompt_settled_flag()
             && state.session_id.as_deref() == params["sessionId"].as_str()
-            && state.initial_prompt.is_awaiting_evidence()
         {
-            state.initial_prompt.mark_ready();
+            if !state.mapper.prompt_settled_flag() && state.initial_prompt.is_awaiting_evidence() {
+                state.initial_prompt.mark_ready();
+            } else if state.steer_evidence(true)
+                && let Some(steer) = state.pending_steer.take()
+            {
+                inner.accept_steer(&mut state, steer);
+            }
         }
     }
     let (params, policy, kind, locations) = {
@@ -4744,6 +4756,7 @@ impl Session for AcpSession {
             }
             // Wait for attributable peer admission evidence on the initial prompt without
             // discarding `initial_prompt` / `retry_prompt` on timeout.
+            let mut admission_deadline = None;
             loop {
                 if state.closed
                     || state.mapper.current_provider_turn_id()
@@ -4777,12 +4790,15 @@ impl Session for AcpSession {
                         ));
                     }
                     InitialPrompt::Pending {
-                        sent_at,
                         retrying: false,
                         changed,
                         ..
                     } => {
-                        let deadline = *sent_at + INITIAL_PROMPT_ADMISSION_WAIT;
+                        // agy no longer echoes a prompt, so admission evidence is its first
+                        // execution, which can take many seconds. Wait for it, for a busy
+                        // decline, or for the turn to end; each changes this state.
+                        let deadline = *admission_deadline
+                            .get_or_insert_with(|| tokio::time::Instant::now() + STEER_ACK_TIMEOUT);
                         if tokio::time::Instant::now() >= deadline {
                             state.queue_steers = true;
                             return Err(protocol_error(
@@ -4796,6 +4812,7 @@ impl Session for AcpSession {
                         drop(state);
                         tokio::select! {
                             () = &mut notified => {}
+                            () = tokio::time::sleep(INITIAL_PROMPT_RECHECK) => {}
                             () = tokio::time::sleep_until(deadline) => {}
                         }
                         state = inner.state.lock().await;
@@ -5408,6 +5425,7 @@ mod spawn_tests {
         let spawner: Spawner = Arc::new(move || {
             let (writer, events) = crate::replay_agent::spawn(script.clone());
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -5449,6 +5467,7 @@ mod spawn_tests {
         let spawner: Spawner = Arc::new(move || {
             let (writer, events) = crate::replay_agent::spawn(script.clone());
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),
@@ -5474,6 +5493,7 @@ mod spawn_tests {
         Arc::new(move || {
             let (writer, events) = crate::replay_agent::spawn(script.clone());
             Ok(Spawned {
+                profile_mcp_log: None,
                 writer: writer.into(),
                 events,
                 stop: Box::new(|_| Box::pin(async {})),

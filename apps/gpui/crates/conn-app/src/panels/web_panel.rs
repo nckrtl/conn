@@ -1157,13 +1157,33 @@ impl WebPanelHost {
                 .iter()
                 .any(|cap| cap.starts_with("conn."))
             {
-                let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
-                bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
-                    connection: Some(connection_rx),
-                    orbit_tasks,
-                    host_action_tx: Some(action_tx),
+                let needs_connection = bridge_config.capabilities.iter().any(|cap| {
+                    matches!(
+                        cap.as_str(),
+                        super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS
+                            | super::web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS
+                            | super::web_host_bridge::CAPABILITY_CONN_EVENTS_LINKED_ITEMS
+                            | super::web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS
+                    )
                 });
-                host_action_rx = Some(action_rx);
+                let needs_orbit_tasks = bridge_config
+                    .capabilities
+                    .contains(super::web_host_bridge::CAPABILITY_CONN_EVENTS_ORBIT_TASKS);
+                let needs_host_actions = bridge_config
+                    .capabilities
+                    .contains(super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS);
+                let host_action_tx = if needs_host_actions {
+                    let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
+                    host_action_rx = Some(action_rx);
+                    Some(action_tx)
+                } else {
+                    None
+                };
+                bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
+                    connection: needs_connection.then_some(connection_rx),
+                    orbit_tasks: if needs_orbit_tasks { orbit_tasks } else { None },
+                    host_action_tx,
+                });
             }
             match WebBridge::start_with_config(bridge_config) {
                 Ok(bridge) => Some(bridge),
@@ -1390,9 +1410,35 @@ impl WebPanelHost {
         }
     }
 
-    /// Updates the live `Connection` routed by this panel's bundled host bridge.
+    /// Updates the live `Connection` routed by this panel's bundled host bridge, avoiding
+    /// redundant notifications (and SSE stream churn) when the handle points to the same server
+    /// connection.
     pub(crate) fn set_connection(&mut self, connection: Option<conn_client::Connection>) {
-        let _ = self.connection_tx.send(connection);
+        self.connection_tx.send_if_modified(|current| {
+            let unchanged = match (current.as_ref(), connection.as_ref()) {
+                (Some(a), Some(b)) => a.same_connection(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if unchanged {
+                false
+            } else {
+                *current = connection;
+                true
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connection_for_test(&self) -> Option<conn_client::Connection> {
+        self.connection_tx.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_connection_for_test(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<conn_client::Connection>> {
+        self.connection_tx.subscribe()
     }
 
     /// Returns the live WebMCP tools reported by this panel's active document, if any.
@@ -3250,6 +3296,304 @@ mc.registerTool({{
             focus_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "focus request emitted only while tool call was active"
+        );
+    }
+
+    #[test]
+    fn bundled_conn_capabilities_require_bundle_dir_and_disable_preview_scripts() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let bundled_dir = temp.path().join("bundled");
+        let panel_dir = bundled_dir.join(super::super::web_host_bridge::LINKED_ITEMS_ADDON_ID);
+        std::fs::create_dir_all(panel_dir.join("dist")).expect("mkdir");
+        std::fs::write(panel_dir.join("dist/index.html"), "<!doctype html>").expect("write");
+
+        let _guard = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
+        let make_addon =
+            |bundled: bool, root: Option<std::path::PathBuf>, url: Option<String>| PanelAddon {
+                manifest: super::super::addons::PanelAddonManifest {
+                    id: super::super::web_host_bridge::LINKED_ITEMS_ADDON_ID.to_owned(),
+                    name: "Linked items".to_owned(),
+                    icon: None,
+                    needs_project: false,
+                    entry: Some("dist/index.html".to_owned()),
+                    url,
+                    preview_url: None,
+                    orbit_project: None,
+                    dev_url: None,
+                    settings: None,
+                    order: None,
+                    capabilities: vec![
+                        super::super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS.to_owned(),
+                        super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS.to_owned(),
+                    ],
+                    webmcp: false,
+                    tools: Vec::new(),
+                },
+                root_dir: root,
+                entry_rel_path: Some("dist/index.html".to_owned()),
+                synced: false,
+                bundled,
+            };
+
+        // Genuine bundled panel keeps its declared conn.* capabilities in bridge_config and
+        // disables scripts in preview_policy.
+        let bundled_addon = make_addon(true, Some(panel_dir.clone()), None);
+        let bridge_cfg = WebPanelConfig::for_addon(&bundled_addon).bridge_config();
+        assert!(
+            bridge_cfg
+                .capabilities
+                .contains(super::super::web_host_bridge::CAPABILITY_CONN_RPC_LINKED_ITEMS)
+        );
+        assert!(
+            bridge_cfg
+                .capabilities
+                .contains(super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS)
+        );
+        let policy = bundled_addon.preview_policy(None);
+        assert!(!policy.scripts, "conn.* panels must disable agent scripts");
+        assert_eq!(policy.private_params, ["bridge", "token"]);
+
+        // User-installed copy outside bundled dir is stripped of all conn.* capabilities.
+        let user_dir = temp.path().join("user").join("linked-items-addon");
+        std::fs::create_dir_all(user_dir.join("dist")).expect("mkdir");
+        let user_addon = make_addon(false, Some(user_dir), None);
+        let user_bridge = WebPanelConfig::for_addon(&user_addon).bridge_config();
+        assert!(
+            user_bridge.capabilities.is_empty(),
+            "non-bundled copy must receive zero conn.* capabilities"
+        );
+
+        // Even a bundled manifest routed to an external loopback URL gets zero conn.* capabilities.
+        let external_addon = make_addon(
+            true,
+            Some(panel_dir),
+            Some("http://127.0.0.1:5173".to_owned()),
+        );
+        let external_bridge = WebPanelConfig::for_addon(&external_addon).bridge_config();
+        assert!(
+            external_bridge.capabilities.is_empty(),
+            "external_url route must not receive bundled conn.* capabilities"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cross_environment_panel_switch_preserves_owner_connections_and_filters_parked_actions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{RightPanel, RightPanelEvent};
+        use conn_state::{PanelOwner, RightPanelTab};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_kit_theme(&tokens, cx);
+        });
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let bundled = temp.path().join("bundled");
+        let pr_dir = bundled.join(super::super::web_host_bridge::PULL_REQUEST_ADDON_ID);
+        std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
+        std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
+        std::fs::write(
+            pr_dir.join("conn-panel.json"),
+            json!({
+                "id": super::super::web_host_bridge::PULL_REQUEST_ADDON_ID,
+                "name": "Pull request",
+                "entry": "dist/index.html",
+                "capabilities": [
+                    super::super::web_host_bridge::CAPABILITY_CONN_RPC_PULL_REQUESTS,
+                    super::super::web_host_bridge::CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
+                    super::super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        let _user = super::super::addons::set_test_panels_dir(temp.path().join("user"));
+        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled));
+
+        let (conn_a, _ev_a) = conn_client::Connection::start(
+            conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:1").expect("url"),
+                credential: conn_client::Credential::Bearer("tok-a".to_owned()),
+            },
+            crate::live::RT.handle(),
+        );
+        let (conn_b, _ev_b) = conn_client::Connection::start(
+            conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:2").expect("url"),
+                credential: conn_client::Credential::Bearer("tok-b".to_owned()),
+            },
+            crate::live::RT.handle(),
+        );
+
+        let owner_a = PanelOwner::new("env-a", "thread-a");
+        let owner_b = PanelOwner::new("env-b", "thread-b");
+        let addon_id = super::super::web_host_bridge::PULL_REQUEST_ADDON_ID;
+        let prompts_received = Arc::new(AtomicUsize::new(0));
+        let prompts_clone = Arc::clone(&prompts_received);
+
+        let window = cx.update(|cx| {
+            cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
+                let panel = cx.new(|cx| RightPanel::new(tokens.clone(), None, window, cx));
+                cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
+                    if matches!(event, RightPanelEvent::SendPrompt(_)) {
+                        prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .detach();
+                panel
+            })
+            .expect("open window")
+        });
+
+        // 1. Foreground Owner A with conn_a and mount its pull-request-addon host.
+        let host_a = window
+            .update(cx, |panel, window, cx| {
+                panel.set_owner(Some(owner_a.clone()), cx);
+                panel.set_context(
+                    Some("proj-a".to_owned()),
+                    None,
+                    Some(conn_a.clone()),
+                    Some("thread-a".to_owned()),
+                    None,
+                    cx,
+                );
+                panel.set_tab(RightPanelTab::Addon(addon_id.to_owned()), cx);
+                panel
+                    .ensure_owner_web_panel(
+                        &owner_a,
+                        &RightPanelTab::Addon(addon_id.to_owned()),
+                        WebPanelContext::default(),
+                        window,
+                        cx,
+                    )
+                    .expect("mount host A")
+            })
+            .expect("window update");
+
+        let watch_a = cx.read(|cx| {
+            let h = host_a.read(cx);
+            assert!(
+                h.connection_for_test()
+                    .as_ref()
+                    .is_some_and(|c| c.same_connection(&conn_a)),
+                "host A must start with conn_a"
+            );
+            let mut rx = h.subscribe_connection_for_test();
+            let _ = rx.borrow_and_update();
+            rx
+        });
+
+        // 2. Simulate sync_chat switching to disconnected linked Owner B:
+        //    set_connection(Some(conn_b)) runs BEFORE set_owner(Some(owner_b)), followed by
+        //    set_context(..., None, ...) because Owner B is not connected yet.
+        let host_b = window
+            .update(cx, |panel, window, cx| {
+                panel.set_connection(Some(conn_b.clone()), cx);
+                // Host A must NOT be clobbered by set_connection before set_owner!
+                assert!(
+                    panel
+                        .addon_host_for_test(addon_id)
+                        .expect("host A still mounted")
+                        .read(cx)
+                        .connection_for_test()
+                        .as_ref()
+                        .is_some_and(|c| c.same_connection(&conn_a)),
+                    "set_connection must not clobber departing owner's web panel"
+                );
+                panel.set_owner(Some(owner_b.clone()), cx);
+                panel.set_context(
+                    Some("proj-b".to_owned()),
+                    None,
+                    None,
+                    Some("thread-b".to_owned()),
+                    None,
+                    cx,
+                );
+                // Parked host A retains conn_a.
+                let parked_a = panel
+                    .parked_addon_host_for_test(&owner_a, addon_id)
+                    .expect("host A parked");
+                assert!(
+                    parked_a
+                        .read(cx)
+                        .connection_for_test()
+                        .as_ref()
+                        .is_some_and(|c| c.same_connection(&conn_a)),
+                    "parked host A must keep conn_a"
+                );
+                // Mounting host B on disconnected Owner B must get None (never conn_b or conn_a).
+                panel
+                    .ensure_owner_web_panel(
+                        &owner_b,
+                        &RightPanelTab::Addon(addon_id.to_owned()),
+                        WebPanelContext::default(),
+                        window,
+                        cx,
+                    )
+                    .expect("mount host B")
+            })
+            .expect("window update");
+
+        cx.read(|cx| {
+            assert!(
+                host_b.read(cx).connection_for_test().is_none(),
+                "disconnected linked thread must not inherit previous environment connection"
+            );
+        });
+
+        // 3. Switch back to Owner A with the same conn_a: watch_a must NOT fire a redundant change.
+        window
+            .update(cx, |panel, _, cx| {
+                panel.set_owner(Some(owner_a.clone()), cx);
+                panel.set_context(
+                    Some("proj-a".to_owned()),
+                    None,
+                    Some(conn_a.clone()),
+                    Some("thread-a".to_owned()),
+                    None,
+                    cx,
+                );
+            })
+            .expect("window update");
+        assert!(
+            !watch_a.has_changed().unwrap_or(true),
+            "re-applying same conn_a must not notify connection_tx"
+        );
+
+        // 4. Parked host B emitting SendPrompt is filtered out; active host A emitting SendPrompt succeeds.
+        cx.update(|cx| {
+            host_b.update(cx, |_, cx| {
+                cx.emit(WebPanelEvent::HostAction(
+                    super::super::web_host_bridge::HostPanelAction::SendPrompt {
+                        prompt: "from parked B".to_owned(),
+                    },
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            prompts_received.load(Ordering::SeqCst),
+            0,
+            "foreground action from parked owner B must be ignored"
+        );
+
+        cx.update(|cx| {
+            host_a.update(cx, |_, cx| {
+                cx.emit(WebPanelEvent::HostAction(
+                    super::super::web_host_bridge::HostPanelAction::SendPrompt {
+                        prompt: "from active A".to_owned(),
+                    },
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            prompts_received.load(Ordering::SeqCst),
+            1,
+            "foreground action from active owner A must be delivered"
         );
     }
 }

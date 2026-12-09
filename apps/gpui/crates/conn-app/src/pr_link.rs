@@ -213,4 +213,30 @@ mod tests {
             Some("2d ago")
         );
     }
+
+    #[test]
+    fn visible_thread_pull_requests_filters_out_stack_dismissed_tombstones() {
+        let make_pr = |number: i64, source: ThreadPullRequestLinkSource| ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "nckrtl/conn".to_owned(),
+            number,
+            url: format!("https://github.com/nckrtl/conn/pull/{number}"),
+            repository_web_url: None,
+            source,
+            linked_at: "2026-12-09T12:00:00Z".to_owned(),
+            snapshot: None,
+            stack: None,
+            watch: None,
+            ended_watch: None,
+        };
+        let prs = vec![
+            make_pr(10, ThreadPullRequestLinkSource::Manual),
+            make_pr(20, ThreadPullRequestLinkSource::StackDismissed),
+            make_pr(30, ThreadPullRequestLinkSource::Agent),
+            make_pr(40, ThreadPullRequestLinkSource::Stack),
+        ];
+        let visible = visible_thread_pull_requests(&prs);
+        let numbers: Vec<i64> = visible.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, vec![10, 30, 40]);
+    }
 }

@@ -320,6 +320,10 @@ pub struct RightPanel {
     preview_handles: Option<Arc<crate::preview_host::Handles>>,
     /// What a new browser tab starts with.
     connection: Option<Connection>,
+    /// Live server connection for the shown thread's owning environment (`None` while a linked
+    /// thread's environment is disconnected), synced in [`Self::set_context`] after `set_owner`
+    /// so cross-environment switches never clobber parked web panels.
+    web_panel_connection: Option<Connection>,
     /// Shared app-level Orbit Tasks client and NATS follower.
     orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     environment_id: Option<String>,
@@ -398,6 +402,7 @@ impl RightPanel {
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
     /// [`Connection`] to `conn-server`.
+    #[cfg(test)]
     pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
@@ -527,7 +532,8 @@ impl RightPanel {
             browsers_by_use: Vec::new(),
             parked_titles: Vec::new(),
             preview_handles: None,
-            connection,
+            connection: connection.clone(),
+            web_panel_connection: connection,
             orbit_tasks,
             environment_id: None,
             owner: None,
@@ -1300,6 +1306,23 @@ impl RightPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn addon_host_for_test(&self, id: &str) -> Option<Entity<web_panel::WebPanelHost>> {
+        self.addon_hosts.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_addon_host_for_test(
+        &self,
+        owner: &conn_state::PanelOwner,
+        id: &str,
+    ) -> Option<Entity<web_panel::WebPanelHost>> {
+        self.parked_web_panels
+            .get(owner)
+            .and_then(|pages| pages.get(&RightPanelTab::Addon(id.to_owned())))
+            .cloned()
+    }
+
+    #[cfg(test)]
     pub(crate) fn owner_addon_host_for_test(
         &self,
         owner: &conn_state::PanelOwner,
@@ -1509,7 +1532,7 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
-        let connection = self.connection.clone();
+        let connection = self.web_panel_connection.clone();
         let orbit_tasks = Arc::clone(&self.orbit_tasks);
         let host = cx.new(|cx| {
             web_panel::WebPanelHost::new_with_host_runtime(
@@ -1743,18 +1766,15 @@ impl RightPanel {
             host.update(cx, |host, cx| host.set_context(context, cx));
             host.clone()
         } else {
-            let connection = if self.owner.as_ref() == Some(owner) {
-                self.connection.clone()
-            } else {
-                None
-            };
+            // Parked hosts only receive their owning environment's connection when foregrounded
+            // via `set_context`, preventing cross-environment connection leaks.
             let orbit_tasks = Arc::clone(&self.orbit_tasks);
             let host = cx.new(|cx| {
                 web_panel::WebPanelHost::new_with_host_runtime(
                     config,
                     self.tokens.clone(),
                     context,
-                    connection,
+                    None,
                     Some(orbit_tasks),
                     self.card_clip.clone(),
                     window,
@@ -1863,13 +1883,11 @@ impl RightPanel {
         if let Some(pages) = next.and_then(|owner| self.parked_web_panels.remove(owner)) {
             let environment_id = self.environment_id.clone();
             for (tab, host) in pages {
-                let connection = self.connection.clone();
                 host.update(cx, |page, cx| {
                     page.set_tokens(self.tokens.clone(), cx);
                     if let Some(env_id) = environment_id.clone() {
                         page.set_environment(env_id, cx);
                     }
-                    page.set_connection(connection);
                 });
                 if let RightPanelTab::Addon(id) = tab {
                     self.addon_hosts.insert(id, host);
@@ -2311,9 +2329,9 @@ impl RightPanel {
     }
 
     /// Updates the live `conn-server` connection across every server-backed right-panel surface
-    /// but Files. Files takes its connection with its folder, in [`Self::set_context`]: a
-    /// connection set here, before the folder follows, would list the last thread's folder on
-    /// the new server.
+    /// except Files and bundled web panels. Both take their owning-environment connection in
+    /// [`Self::set_context`] (after `set_owner`), so cross-environment switches never clobber
+    /// parked web panels or list the last thread's folder on a new server.
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
@@ -2333,9 +2351,6 @@ impl RightPanel {
         }
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        }
-        for host in self.addon_hosts.values() {
-            host.update(cx, |p, _| p.set_connection(connection.clone()));
         }
         self.connection = connection;
         cx.notify();
@@ -2476,6 +2491,10 @@ impl RightPanel {
             for_each_project_panel(self, key, workspace_root.clone(), cx);
         }
         self.project_id = project_id;
+        self.web_panel_connection = files_connection.clone();
+        for host in self.addon_hosts.values() {
+            host.update(cx, |p, _| p.set_connection(files_connection.clone()));
+        }
         self.files.update(cx, |files, cx| {
             files.set_source(files_connection, workspace_root.clone(), cx);
         });
@@ -3228,7 +3247,12 @@ impl RightPanel {
                 number,
                 url,
             } => {
-                let Some(project_id) = project_id.clone().or_else(|| self.project_id.clone())
+                let Some(project_id) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.project_id.clone())
                 else {
                     open_external(url);
                     return;
@@ -3272,7 +3296,12 @@ impl RightPanel {
                 number,
                 url,
             } => {
-                let Some(project_id) = project_id.clone().or_else(|| self.project_id.clone())
+                let Some(project_id) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.project_id.clone())
                 else {
                     open_external(url);
                     return;

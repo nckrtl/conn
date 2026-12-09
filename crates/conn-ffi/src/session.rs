@@ -1026,6 +1026,10 @@ enum Recover {
 
 #[derive(Debug, uniffi::Record)]
 pub struct FfiLinkedDiscovery {
+    /// This device's Orbit node name (e.g. `polar`), from `GET /api/v1/conn/me`.
+    pub orbit_node_name: Option<String>,
+    /// Display label of the primary connected server in Orbit (e.g. `agent`), if listed.
+    pub primary_label: Option<String>,
     pub targets: Vec<crate::orbit::FfiOrbitEnvironment>,
     pub unresolved_endpoints: Vec<String>,
     pub unresolved_server_ids: Vec<String>,
@@ -1568,11 +1572,27 @@ impl ConnSession {
         });
     }
 
+    /// Orbit environment IDs of remote subagents currently running under open threads on this
+    /// connection, used to drive work-driven on-demand Instance connections.
+    pub async fn active_remote_child_environments(&self) -> Vec<String> {
+        match self.core() {
+            Some(core) => core.active_remote_child_environments().await,
+            None => Vec::new(),
+        }
+    }
+
+    /// Reads this device's Orbit node name from `GET /api/v1/conn/me` (if reachable on WireGuard).
+    pub async fn orbit_node_name(&self) -> Option<String> {
+        self.orbit.me().await.ok().map(|me| me.name)
+    }
+
     pub async fn linked_nodes(
         &self,
         primary_id: String,
         saved_sessions: Vec<FfiSavedSession>,
         disabled: Vec<String>,
+        demand: Vec<String>,
+        instance_opt_in: Vec<String>,
     ) -> Result<FfiLinkedDiscovery, FfiError> {
         use conn_orbit::linked::{LinkedPlanInput, plan_linked_environments};
         use std::collections::HashSet;
@@ -1584,12 +1604,16 @@ impl ConnSession {
                     status: FfiConnectionStatus::Connected
                 }
             );
-        self.orbit.me().await?;
+        let me = self.orbit.me().await?;
+        let orbit_node_name = Some(me.name);
         let client = self.orbit.fleet_client();
         self.orbit
             .spawn_on_rt(async move {
                 let fleet = client.list_fleet(None).await.map_err(FfiError::from)?;
-                if !is_connected_primary && fleet.find_by_server_id(&primary_id).is_none() {
+                let primary_label = fleet
+                    .find_by_server_id(&primary_id)
+                    .map(conn_orbit::fleet::OrbitServerTarget::display_title);
+                if !is_connected_primary && primary_label.is_none() {
                     return Err(FfiError::Connection {
                         message: "The connected server is not registered in this Orbit fleet."
                             .into(),
@@ -1601,14 +1625,16 @@ impl ConnSession {
                     .filter_map(|saved| saved.orbit_server_id.clone())
                     .collect();
                 let disabled = disabled.into_iter().collect();
+                let demand_set: HashSet<String> = demand.into_iter().collect();
+                let opt_in_set: HashSet<String> = instance_opt_in.into_iter().collect();
                 let plan = plan_linked_environments(&LinkedPlanInput {
                     targets: &targets,
                     primary_id: Some(&primary_id),
                     saved: &saved,
                     held: &HashSet::new(),
                     disabled: &disabled,
-                    instance_opt_in: &HashSet::new(),
-                    demand: None,
+                    instance_opt_in: &opt_in_set,
+                    demand: Some(&demand_set),
                     pair_attempted_at_ms: &Default::default(),
                     now_ms: 0,
                 });
@@ -1623,7 +1649,8 @@ impl ConnSession {
                         .or_default()
                         .push(target);
                 }
-                // A saved, registered sleeping instance still owns its offline inventory.
+                // A saved, registered sleeping instance still owns its offline inventory only when
+                // explicitly opted in or currently in demand.
                 let mut linked: Vec<_> = targets
                     .iter()
                     .filter(|t| {
@@ -1632,6 +1659,9 @@ impl ConnSession {
                             && t.status == conn_orbit::fleet::OrbitTargetStatus::Registered
                             && saved.contains(&t.server_id)
                             && !disabled.contains(&t.server_id)
+                            && (!t.is_instance()
+                                || opt_in_set.contains(&t.server_id)
+                                || demand_set.contains(&t.server_id))
                     })
                     .map(|t| crate::orbit::map_orbit_environment(t, false))
                     .collect();
@@ -1694,6 +1724,8 @@ impl ConnSession {
                     }
                 }
                 Ok(FfiLinkedDiscovery {
+                    orbit_node_name,
+                    primary_label,
                     targets: linked,
                     unresolved_endpoints,
                     unresolved_server_ids,
@@ -2747,6 +2779,8 @@ mod tests {
                     .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
                     .to_vec(),
                     vec!["disabled".into()],
+                    vec!["desktop".into(), "sleeping".into()],
+                    vec![],
                 ),
             )
         };
@@ -2759,6 +2793,167 @@ mod tests {
             std::collections::BTreeSet::from([("desktop", true), ("sleeping", false)])
         );
         assert!(discover("other").is_err());
+    }
+
+    #[test]
+    fn discovery_auto_connects_granted_host_nodes_and_connects_instances_only_on_demand() {
+        use conn_orbit::gateway::GatewayResponse;
+        let gateway = MockGateway::new(|request| {
+            let data = match request.path.as_str() {
+                "/me" => json!({"name": "polar", "profile": null}),
+                "/nodes" => json!([
+                    {
+                        "name": "agent",
+                        "host": "10.44.0.17",
+                        "wireguard_ip": "10.44.0.17",
+                        "online": false,
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-agent",
+                            "label": "agent",
+                            "url": "http://10.44.0.17:3773",
+                            "is_primary_agent": true
+                        }
+                    },
+                    {
+                        "name": "nick",
+                        "host": "10.44.0.6",
+                        "wireguard_ip": "10.44.0.6",
+                        "online": false,
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-nick",
+                            "label": "nick",
+                            "url": "http://10.44.0.6:3773",
+                            "is_primary_agent": false
+                        }
+                    },
+                    {
+                        "name": "mini",
+                        "host": "10.44.0.9",
+                        "wireguard_ip": "10.44.0.9",
+                        "online": false,
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-mini",
+                            "label": "mini",
+                            "url": "http://10.44.0.9:3773",
+                            "is_primary_agent": false
+                        }
+                    },
+                    {
+                        "name": "vpn",
+                        "host": "10.44.0.1",
+                        "wireguard_ip": "10.44.0.1",
+                        "online": true,
+                        "roles": [{"role": "vpn", "status": "active"}],
+                        "conn": null
+                    }
+                ]),
+                "/instances" => json!([
+                    {
+                        "id": 10,
+                        "project_id": 1,
+                        "project": "orbit",
+                        "node": "beast",
+                        "name": "default",
+                        "status": "active",
+                        "power": "awake",
+                        "conn": {
+                            "environment_id": "env-inst-idle",
+                            "url": "http://10.44.0.7:3800"
+                        }
+                    },
+                    {
+                        "id": 11,
+                        "project_id": 1,
+                        "project": "orbit",
+                        "node": "beast",
+                        "name": "subagent-task",
+                        "status": "active",
+                        "power": "awake",
+                        "conn": {
+                            "environment_id": "env-inst-active",
+                            "url": "http://10.44.0.7:3801"
+                        }
+                    }
+                ]),
+                "/projects" => json!([{"id": 1, "name": "Orbit"}]),
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data": data}).to_string(),
+            })
+        });
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway).unwrap(),
+            None,
+            Arc::new(Recorder::default()),
+        );
+        // Zero saved credentials, zero demand: host Nodes (`nick`, `mini`) auto-connect; neither Instance connects.
+        let idle = futures::executor::block_on(session.linked_nodes(
+            "env-agent".into(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        let ids: std::collections::BTreeSet<_> = idle
+            .targets
+            .iter()
+            .map(|t| (t.server_id.as_str(), t.is_node))
+            .collect();
+        assert_eq!(
+            ids,
+            std::collections::BTreeSet::from([("env-mini", true), ("env-nick", true)])
+        );
+
+        // Even with a previously saved Instance credential, idle Instances stay unconnected without demand.
+        let saved_idle = saved(
+            "http://10.44.0.7:3800",
+            Some("env-inst-idle"),
+            Some("env-inst-idle"),
+        );
+        let still_idle = futures::executor::block_on(session.linked_nodes(
+            "env-agent".into(),
+            vec![saved_idle],
+            vec![],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(
+            still_idle
+                .targets
+                .iter()
+                .map(|t| t.server_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["env-mini", "env-nick"])
+        );
+
+        // Once a host orchestrator delegates a live subagent into `env-inst-active`, demand connects it immediately.
+        let active = futures::executor::block_on(session.linked_nodes(
+            "env-agent".into(),
+            vec![],
+            vec![],
+            vec!["env-inst-active".into()],
+            vec![],
+        ))
+        .unwrap();
+        assert_eq!(
+            active
+                .targets
+                .iter()
+                .map(|t| (t.server_id.as_str(), t.is_node))
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([
+                ("env-inst-active", false),
+                ("env-mini", true),
+                ("env-nick", true),
+            ])
+        );
     }
 
     #[test]
@@ -2799,6 +2994,8 @@ mod tests {
         let discovery = futures::executor::block_on(primary.linked_nodes(
             "primary".to_owned(),
             vec![tagged.clone(), old.clone(), node.clone(), retiring],
+            vec![],
+            vec![],
             vec![],
         ))
         .unwrap();
@@ -2872,6 +3069,13 @@ mod tests {
                 ["stale", "current", "removed", "ambiguous-a", "ambiguous-b"]
                     .map(|id| saved(&format!("http://{id}/"), Some(id), Some(id)))
                     .to_vec(),
+                vec![],
+                vec![
+                    "stale".into(),
+                    "current".into(),
+                    "ambiguous-a".into(),
+                    "ambiguous-b".into(),
+                ],
                 vec![],
             ),
         )
@@ -3308,8 +3512,14 @@ mod tests {
         let (restored, events) = start("primary");
         restored.launch(Some(credential.clone()));
         read(&restored, &events, None);
-        let targets =
-            futures::executor::block_on(restored.linked_nodes(primary_id, vec![], vec![])).unwrap();
+        let targets = futures::executor::block_on(restored.linked_nodes(
+            primary_id,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ))
+        .unwrap();
         assert!(targets.targets.iter().any(|t| t.server_id == desktop_id));
         assert!(targets.unresolved_endpoints.is_empty());
         eprintln!(

@@ -232,10 +232,19 @@ impl ConnApp {
                         target_title.clone(),
                         session.access_token,
                     );
-                    app.orbit
-                        .sessions
-                        .instance_server_ids
-                        .insert(server_id.clone());
+                    if app
+                        .orbit
+                        .fleet
+                        .find_by_server_id(&server_id)
+                        .is_some_and(conn_desktop::orbit::OrbitServerTarget::is_instance)
+                    {
+                        app.orbit
+                            .sessions
+                            .instance_server_ids
+                            .insert(server_id.clone());
+                    } else {
+                        app.orbit.sessions.instance_server_ids.remove(&server_id);
+                    }
                     app.orbit.persist_sessions();
                     app.connect_to_server_config(config, Some(server_id), Some(target_title), cx);
                 }

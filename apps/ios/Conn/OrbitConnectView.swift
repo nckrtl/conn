@@ -42,20 +42,13 @@ struct OrbitConnectView: View {
                             .padding(.horizontal, 20)
                     }
                     Rectangle().fill(theme.border).frame(height: 1).padding(.top, 20)
-                    HStack(spacing: 0) {
-                        Button("Connect manually") { store.showManualPairing() }
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .accessibilityIdentifier("orbit.manualButton")
-                        Rectangle().fill(theme.border).frame(width: 1)
-                        Button("Try again") { store.retry() }
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .accessibilityIdentifier("orbit.retryButton")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(theme.accentForeground)
-                    .frame(height: 46)
+                    Button("Try again") { store.retry() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.accentForeground)
+                        .accessibilityIdentifier("orbit.retryButton")
                 }
                 .foregroundStyle(theme.foreground)
                 .multilineTextAlignment(.center)

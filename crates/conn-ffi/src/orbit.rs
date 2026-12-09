@@ -1962,7 +1962,34 @@ impl OrbitCore {
             })
             .await;
         let target = match fleet {
-            Ok(fleet) => select_primary_agent_node(&fleet.nodes, None).cloned(),
+            Ok(fleet) => select_primary_agent_node(&fleet.nodes, None)
+                .cloned()
+                .or_else(|| {
+                    // When Orbit grants host Nodes without marking one `is_primary_agent`, prefer
+                    // the previously connected host Node if still granted, else pick deterministically.
+                    let eligible = |node: &&OrbitServerTarget| {
+                        node.is_node()
+                            && !node.cleanup_pending
+                            && node.status == OrbitTargetStatus::Registered
+                    };
+                    if let Some(saved_id) = saved.as_ref().map(|s| s.server_id.as_str())
+                        && let Some(matched) = fleet
+                            .nodes
+                            .iter()
+                            .filter(eligible)
+                            .find(|node| node.server_id == saved_id)
+                    {
+                        return Some(matched.clone());
+                    }
+                    fleet
+                        .nodes
+                        .iter()
+                        .filter(eligible)
+                        .min_by_key(|node| {
+                            (node.label.to_ascii_lowercase(), node.server_id.as_str())
+                        })
+                        .cloned()
+                }),
             Err(err) => {
                 // Only a Gateway that can't be reached falls back to the saved session; one that
                 // answers and refuses this device must not be bypassed.

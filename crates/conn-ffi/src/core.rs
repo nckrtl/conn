@@ -171,6 +171,7 @@ enum PumpControl {
         thread_id: String,
         reply: oneshot::Sender<crate::details::FfiThreadDetails>,
     },
+    ActiveRemoteChildren(oneshot::Sender<Vec<String>>),
     ModelPicker {
         thread_id: String,
         query: String,
@@ -764,6 +765,21 @@ impl ConnCore {
     #[must_use]
     pub fn server_url(&self) -> String {
         self.server_url.clone()
+    }
+
+    /// Orbit environment IDs of remote subagents still at work (`pending`, `running`, or
+    /// `waiting`) belonging to open (unsettled, unarchived, undeleted) parent threads on this
+    /// connection — matching Desktop's work-driven Instance demand.
+    pub async fn active_remote_child_environments(&self) -> Vec<String> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .ctrl_tx
+            .send(PumpControl::ActiveRemoteChildren(tx))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     pub fn worktree_setup(
@@ -2239,6 +2255,51 @@ impl PumpState {
                     now_epoch_ms() / 1000,
                 );
                 let _ = reply.send(details);
+                true
+            }
+            PumpControl::ActiveRemoteChildren(reply) => {
+                let open_parents: HashSet<String> = self
+                    .shell
+                    .threads
+                    .iter()
+                    .filter(|t| {
+                        t.settled_at.is_none() && t.archived_at.is_none() && t.deleted_at.is_none()
+                    })
+                    .map(|t| t.id.clone())
+                    .collect();
+                let own_env = self.shell.server_environment_id().map(str::to_owned);
+                let mut envs: HashSet<String> = HashSet::new();
+                if let Some(engine) = &self.engine {
+                    for (parent, state) in engine.threads() {
+                        if !open_parents.contains(parent) {
+                            continue;
+                        }
+                        for record in state.subagents.values().filter(|record| record.live()) {
+                            if let Some((env, _)) = &record.remote_child
+                                && own_env.as_deref() != Some(env.as_str())
+                            {
+                                envs.insert(env.clone());
+                            }
+                        }
+                    }
+                    let query = engine.active_remote_children();
+                    tokio::spawn(async move {
+                        if let Ok(rows) = query.await {
+                            for work in rows {
+                                if open_parents.contains(&work.parent_thread_id)
+                                    && own_env.as_deref() != Some(work.environment_id.as_str())
+                                {
+                                    envs.insert(work.environment_id);
+                                }
+                            }
+                        }
+                        let mut out: Vec<String> = envs.into_iter().collect();
+                        out.sort();
+                        let _ = reply.send(out);
+                    });
+                } else {
+                    let _ = reply.send(Vec::new());
+                }
                 true
             }
             #[cfg(test)]

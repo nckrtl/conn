@@ -236,6 +236,11 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: navigationPath) { _, path in
             if isSearching && !path.isEmpty { searchFocused = false }
+            let activeLinkedScope: String? = path.reversed().compactMap { route in
+                if case let .thread(_, scope) = route, !scope.isEmpty { return scope }
+                return nil
+            }.first
+            store.setViewedLinkedScope(activeLinkedScope)
             guard let environment = restoredEnvironment, environment == store.environmentId else { return }
             let key = "workspace.route." + environment
             guard let route = path.last else { UserDefaults.standard.removeObject(forKey: key); return }

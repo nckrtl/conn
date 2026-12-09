@@ -2412,10 +2412,22 @@ impl ConnApp {
                     label.clone(),
                     session.access_token.clone(),
                 );
-                app.orbit
-                    .sessions
-                    .instance_server_ids
-                    .insert(environment_id.clone());
+                if app
+                    .orbit
+                    .fleet
+                    .find_by_server_id(&environment_id)
+                    .is_some_and(conn_desktop::orbit::OrbitServerTarget::is_instance)
+                {
+                    app.orbit
+                        .sessions
+                        .instance_server_ids
+                        .insert(environment_id.clone());
+                } else {
+                    app.orbit
+                        .sessions
+                        .instance_server_ids
+                        .remove(&environment_id);
+                }
                 app.orbit.persist_sessions();
                 app.connect_linked(
                     environment_id,

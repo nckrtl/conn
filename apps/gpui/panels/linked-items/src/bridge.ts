@@ -382,13 +382,16 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => voi
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
       execute: (input, client) => executeTool(tool.name, input, client),
     }));
+    let provided = false;
     if (typeof modelContext.provideContext === "function") {
       try {
         modelContext.provideContext({ tools: wrappedTools });
+        provided = true;
       } catch {
-        // Keep window.__connPanel fallback active when WebMCP rejects registration.
+        // Fall through to registerTool or keep window.__connPanel fallback active.
       }
-    } else if (typeof modelContext.registerTool === "function") {
+    }
+    if (!provided && typeof modelContext.registerTool === "function") {
       registerController = new AbortController();
       for (const tool of wrappedTools) {
         try {

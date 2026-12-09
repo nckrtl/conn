@@ -146,10 +146,11 @@ function IssueStateIcon({ detail }: { detail: IssueDetailSummary | undefined }) 
     return <CircleDot className="h-4 w-4 shrink-0 text-muted-foreground" />;
   }
   if (detail.state.category === "closed") {
-    if (detail.state.closeReason === "completed") {
-      return <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--merged)" }} />;
+    const reason = detail.state.closeReason?.trim().toLowerCase();
+    if (reason && reason !== "completed") {
+      return <Ban className="h-4 w-4 shrink-0 text-muted-foreground" />;
     }
-    return <Ban className="h-4 w-4 shrink-0 text-muted-foreground" />;
+    return <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--merged)" }} />;
   }
   return <CircleDot className="h-4 w-4 shrink-0 text-success" />;
 }
@@ -237,6 +238,13 @@ export function App() {
   const [linkError, setLinkError] = useState<string | null>(null);
 
   const loadGenRef = useRef(0);
+  const threadSessionRef = useRef(0);
+  const loadedForRef = useRef<{ bridgeKey: string; threadId: string | null } | null>(null);
+  const inFlightReloadRef = useRef<{
+    key: string;
+    generation: number;
+    promise: Promise<ThreadLinkedData | null>;
+  } | null>(null);
   const commandSeqRef = useRef(0);
   const issueDetailsRef = useRef<Record<string, IssueDetailSummary>>({});
   const inFlightIssuesRef = useRef<Set<string>>(new Set());
@@ -254,27 +262,49 @@ export function App() {
   stateRef.current.capabilities = capabilities;
   stateRef.current.nowMs = nowMs;
 
-  const setBridgeSynced = useCallback((next: ConnPanelBridgeConfig) => {
-    const cur = stateRef.current.bridge;
-    if (cur && cur.url === next.url && cur.token === next.token) {
-      return;
-    }
-    stateRef.current.bridge = next;
-    setBridge(next);
-  }, []);
-
-  const setContextSynced = useCallback((next: ConnPanelContext) => {
-    if (contextsEqual(stateRef.current.context, next)) {
-      return;
-    }
-    stateRef.current.context = next;
-    setContext(next);
-  }, []);
+  const getBridgeKey = (b: ConnPanelBridgeConfig | null): string =>
+    b ? `${b.url}\0${b.token}` : "";
 
   const setLoadStateSynced = useCallback((next: LoadState) => {
     stateRef.current.loadState = next;
     setLoadState(next);
   }, []);
+
+  const setBridgeSynced = useCallback(
+    (next: ConnPanelBridgeConfig) => {
+      const cur = stateRef.current.bridge;
+      if (cur && cur.url === next.url && cur.token === next.token) {
+        return;
+      }
+      stateRef.current.bridge = next;
+      threadSessionRef.current += 1;
+      loadGenRef.current += 1;
+      loadedForRef.current = null;
+      inFlightReloadRef.current = null;
+      setLoadStateSynced({ kind: "loading" });
+      setBridge(next);
+    },
+    [setLoadStateSynced],
+  );
+
+  const setContextSynced = useCallback(
+    (next: ConnPanelContext) => {
+      if (contextsEqual(stateRef.current.context, next)) {
+        return;
+      }
+      const threadChanged = (stateRef.current.context?.threadId ?? null) !== (next.threadId ?? null);
+      stateRef.current.context = next;
+      if (threadChanged) {
+        threadSessionRef.current += 1;
+        loadGenRef.current += 1;
+        loadedForRef.current = null;
+        inFlightReloadRef.current = null;
+        setLoadStateSynced({ kind: "loading" });
+      }
+      setContext(next);
+    },
+    [setLoadStateSynced],
+  );
 
   const setProjectsSynced = useCallback(
     (updater: (prev: Record<string, ProjectRepoInfo>) => Record<string, ProjectRepoInfo>) => {
@@ -305,7 +335,7 @@ export function App() {
     async (
       activeBridge: ConnPanelBridgeConfig,
       issues: readonly ThreadIssueLink[],
-      generation: number,
+      session: number,
       caps: ServerCapabilities,
     ) => {
       if (!caps.issues || issues.length === 0) return;
@@ -337,7 +367,7 @@ export function App() {
         }),
       );
 
-      if (loadGenRef.current !== generation) return;
+      if (threadSessionRef.current !== session) return;
       const updates: Record<string, IssueDetailSummary> = {};
       let hasUpdates = false;
       for (const settled of results) {
@@ -361,36 +391,45 @@ export function App() {
     for (const pr of prs) {
       fingerprints.set(pullRequestKey(pr), breakdownFingerprint(pr));
     }
-    const staleKeys: string[] = [];
+    const staleKeys = new Set<string>();
     for (const [key, cachedFp] of Object.entries(breakdownMetaRef.current)) {
       if (fingerprints.get(key) !== cachedFp) {
-        staleKeys.push(key);
+        staleKeys.add(key);
       }
     }
-    if (staleKeys.length === 0) return;
-    for (const key of staleKeys) {
-      delete breakdownMetaRef.current[key];
-    }
-    setBreakdowns((prev) => {
-      let changed = false;
-      const next = { ...prev };
+    if (staleKeys.size > 0) {
       for (const key of staleKeys) {
-        if (key in next) {
-          delete next[key];
-          changed = true;
-        }
+        delete breakdownMetaRef.current[key];
       }
-      return changed ? next : prev;
-    });
-    setOpenBreakdownKey((prev) => (prev && !fingerprints.has(prev) ? null : prev));
+      setBreakdowns((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const key of staleKeys) {
+          if (key in next) {
+            delete next[key];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+    setOpenBreakdownKey((prev) =>
+      prev && (staleKeys.has(prev) || !fingerprints.has(prev)) ? null : prev,
+    );
   }, []);
 
   const applyThreadData = useCallback(
-    (data: ThreadLinkedData, activeBridge: ConnPanelBridgeConfig, generation: number) => {
+    (
+      data: ThreadLinkedData,
+      activeBridge: ConnPanelBridgeConfig,
+      threadId: string | null,
+      session: number,
+    ) => {
+      loadedForRef.current = { bridgeKey: getBridgeKey(activeBridge), threadId };
       setNowMs(Date.now());
       setLoadStateSynced({ kind: "ready", data });
       invalidateStaleBreakdowns(data.pullRequests);
-      void fetchIssueDetails(activeBridge, data.issues, generation, stateRef.current.capabilities);
+      void fetchIssueDetails(activeBridge, data.issues, session, stateRef.current.capabilities);
     },
     [fetchIssueDetails, invalidateStaleBreakdowns, setLoadStateSynced],
   );
@@ -398,57 +437,89 @@ export function App() {
   const reloadThread = useCallback(
     async (quiet: boolean): Promise<ThreadLinkedData | null> => {
       const activeBridge = stateRef.current.bridge;
-      const threadId = stateRef.current.context?.threadId;
-      if (!activeBridge) {
+      const activeContext = stateRef.current.context;
+      if (!activeBridge || !activeContext) {
         return null;
       }
+      const threadId = activeContext.threadId ?? null;
       if (!threadId) {
+        loadGenRef.current += 1;
+        inFlightReloadRef.current = null;
         const emptyData: ThreadLinkedData = {
-          projectId: normalizeOptionalId(stateRef.current.context?.projectId),
+          projectId: normalizeOptionalId(activeContext.projectId),
           pullRequests: [],
           issues: [],
         };
+        loadedForRef.current = { bridgeKey: getBridgeKey(activeBridge), threadId: null };
         setLoadStateSynced({ kind: "ready", data: emptyData });
         return emptyData;
       }
+
+      const rKey = `${getBridgeKey(activeBridge)}\0${threadId}`;
+      if (quiet && inFlightReloadRef.current?.key === rKey) {
+        return await inFlightReloadRef.current.promise;
+      }
+
       const generation = ++loadGenRef.current;
+      const session = threadSessionRef.current;
       if (!quiet) {
         setLoadStateSynced({ kind: "loading" });
       }
-      try {
-        const projection = await connRpc<Record<string, unknown>>(
-          activeBridge,
-          "orchestration.getThreadProjection",
-          { threadId },
-        );
-        if (loadGenRef.current !== generation) {
+
+      const run = (async (): Promise<ThreadLinkedData | null> => {
+        try {
+          const projection = await connRpc<Record<string, unknown>>(
+            activeBridge,
+            "orchestration.getThreadProjection",
+            { threadId },
+          );
+          if (loadGenRef.current !== generation) {
+            if (inFlightReloadRef.current?.key === rKey) {
+              return await inFlightReloadRef.current.promise;
+            }
+            const curLoaded = loadedForRef.current;
+            if (
+              curLoaded &&
+              curLoaded.bridgeKey === getBridgeKey(activeBridge) &&
+              curLoaded.threadId === threadId &&
+              stateRef.current.loadState.kind === "ready"
+            ) {
+              return stateRef.current.loadState.data;
+            }
+            return null;
+          }
+          const threadJson =
+            projection && typeof projection === "object" && "thread" in projection
+              ? projection.thread
+              : projection;
+          const data = parseThreadLinkedData(threadJson);
+          applyThreadData(data, activeBridge, threadId, session);
+          return data;
+        } catch (err) {
+          if (loadGenRef.current !== generation) {
+            if (inFlightReloadRef.current?.key === rKey) {
+              return await inFlightReloadRef.current.promise;
+            }
+            return null;
+          }
+          if (!quiet || stateRef.current.loadState.kind !== "ready") {
+            setLoadStateSynced({
+              kind: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
           return stateRef.current.loadState.kind === "ready"
             ? stateRef.current.loadState.data
             : null;
+        } finally {
+          if (inFlightReloadRef.current?.generation === generation) {
+            inFlightReloadRef.current = null;
+          }
         }
-        const threadJson =
-          projection && typeof projection === "object" && "thread" in projection
-            ? projection.thread
-            : projection;
-        const data = parseThreadLinkedData(threadJson);
-        applyThreadData(data, activeBridge, generation);
-        return data;
-      } catch (err) {
-        if (loadGenRef.current !== generation) {
-          return stateRef.current.loadState.kind === "ready"
-            ? stateRef.current.loadState.data
-            : null;
-        }
-        if (!quiet || stateRef.current.loadState.kind !== "ready") {
-          setLoadStateSynced({
-            kind: "error",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-        return stateRef.current.loadState.kind === "ready"
-          ? stateRef.current.loadState.data
-          : null;
-      }
+      })();
+
+      inFlightReloadRef.current = { key: rKey, generation, promise: run };
+      return await run;
     },
     [applyThreadData, setLoadStateSynced],
   );
@@ -639,8 +710,7 @@ export function App() {
       if (existing && existing.kind !== "error") return;
       const activeBridge = stateRef.current.bridge;
       if (!activeBridge) return;
-      const generation = loadGenRef.current;
-      const threadId = stateRef.current.context?.threadId;
+      const session = threadSessionRef.current;
       const fp = breakdownFingerprint(link);
       const threadProjectId =
         normalizeOptionalId(
@@ -672,13 +742,27 @@ export function App() {
             number: link.number,
           },
         );
-        if (loadGenRef.current !== generation || stateRef.current.context?.threadId !== threadId) {
+        if (threadSessionRef.current !== session) {
+          return;
+        }
+        const latestPr =
+          stateRef.current.loadState.kind === "ready"
+            ? stateRef.current.loadState.data.pullRequests.find((pr) => pullRequestKey(pr) === key)
+            : undefined;
+        if (!latestPr || breakdownFingerprint(latestPr) !== fp) {
+          setBreakdowns((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          setOpenBreakdownKey((prev) => (prev === key ? null : prev));
           return;
         }
         breakdownMetaRef.current[key] = fp;
         setBreakdowns((prev) => ({ ...prev, [key]: { kind: "ready", data: result } }));
       } catch (err) {
-        if (loadGenRef.current !== generation || stateRef.current.context?.threadId !== threadId) {
+        if (threadSessionRef.current !== session) {
           return;
         }
         setBreakdowns((prev) => ({
@@ -702,14 +786,29 @@ export function App() {
         annotations: { readOnlyHint: true, idempotentHint: true },
         inputSchema: { type: "object", properties: {} },
         execute: async () => {
+          const curBefore = stateRef.current;
+          const expectedBridgeKey = getBridgeKey(curBefore.bridge);
+          const expectedThreadId = curBefore.context?.threadId ?? null;
+          const isLoadedForCurrent =
+            loadedForRef.current !== null &&
+            loadedForRef.current.bridgeKey === expectedBridgeKey &&
+            loadedForRef.current.threadId === expectedThreadId;
+
           let data: ThreadLinkedData | null =
-            stateRef.current.loadState.kind === "ready" ? stateRef.current.loadState.data : null;
+            isLoadedForCurrent && curBefore.loadState.kind === "ready"
+              ? curBefore.loadState.data
+              : null;
           if (!data) {
             data = await reloadThread(true);
           }
           const cur = stateRef.current;
           const resolvedData =
-            data ?? (cur.loadState.kind === "ready" ? cur.loadState.data : null);
+            data ??
+            (cur.loadState.kind === "ready" &&
+            loadedForRef.current?.bridgeKey === getBridgeKey(cur.bridge) &&
+            loadedForRef.current?.threadId === (cur.context?.threadId ?? null)
+              ? cur.loadState.data
+              : null);
           const visible = resolvedData ? visibleThreadPullRequests(resolvedData.pullRequests) : [];
           return {
             threadId: cur.context?.threadId ?? null,
@@ -849,13 +948,11 @@ export function App() {
               url = existingUrl;
             } else {
               const matchedProject =
-                (projectId ? stateRef.current.projects[projectId] : null) ??
                 allProjects.find(
                   (p) =>
                     p.host?.trim().toLowerCase() === host.toLowerCase() &&
                     p.repository?.trim().toLowerCase() === repository.toLowerCase(),
-                ) ??
-                null;
+                ) ?? null;
               url = isSafeHttpUrl(buildChangeRequestUrl(matchedProject, host, repository, number));
             }
           }
@@ -952,14 +1049,18 @@ export function App() {
             setProjectsSynced(() => nextProjects);
           }
           const activeThreadId = stateRef.current.context?.threadId;
-          if (activeThreadId && Array.isArray(snap.threads)) {
-            const found = snap.threads.find(
+          if (activeThreadId) {
+            const allThreads = [
+              ...(Array.isArray(snap.threads) ? snap.threads : []),
+              ...(Array.isArray(snap.archivedThreads) ? snap.archivedThreads : []),
+            ];
+            const found = allThreads.find(
               (t) => t && typeof t === "object" && (t as { id?: unknown }).id === activeThreadId,
             );
             if (found) {
-              const generation = ++loadGenRef.current;
+              loadGenRef.current += 1;
               const parsed = parseThreadLinkedData(found);
-              applyThreadData(parsed, bridge, generation);
+              applyThreadData(parsed, bridge, activeThreadId, threadSessionRef.current);
             }
           }
         } else if (item.kind === "project.updated" && item.project && typeof item.project === "object") {
@@ -978,9 +1079,9 @@ export function App() {
         } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
           const activeThreadId = stateRef.current.context?.threadId;
           if (activeThreadId && (item.thread as { id?: unknown }).id === activeThreadId) {
-            const generation = ++loadGenRef.current;
+            loadGenRef.current += 1;
             const parsed = parseThreadLinkedData(item.thread);
-            applyThreadData(parsed, bridge, generation);
+            applyThreadData(parsed, bridge, activeThreadId, threadSessionRef.current);
           }
         } else if (item.kind === "thread.removed") {
           const activeThreadId = stateRef.current.context?.threadId;
@@ -999,7 +1100,7 @@ export function App() {
     };
   }, [applyThreadData, bridge, reloadThread, setProjectsSynced]);
 
-  // Reload whenever active thread or bridge changes.
+  // Reload whenever active thread or bridge changes (only once context has been delivered).
   useEffect(() => {
     setOpenBreakdownKey(null);
     setOpenMenuKey(null);
@@ -1009,10 +1110,10 @@ export function App() {
     issueDetailsRef.current = {};
     inFlightIssuesRef.current.clear();
     setActionNotice(null);
-    if (bridge) {
+    if (bridge && context) {
       void reloadThread(false);
     }
-  }, [bridge, context?.threadId, reloadThread]);
+  }, [bridge, context, context?.threadId, reloadThread]);
 
   // Escape closes dialogs/menus.
   useEffect(() => {
@@ -1340,15 +1441,26 @@ export function App() {
                                 type="button"
                                 onClick={() => {
                                   setOpenMenuKey(null);
-                                  void navigator.clipboard?.writeText(link.url);
-                                  setCopiedKey(key);
-                                  if (copyTimerRef.current !== null) {
-                                    clearTimeout(copyTimerRef.current);
+                                  const clipboard = navigator.clipboard;
+                                  if (!clipboard?.writeText) {
+                                    setActionNotice("Clipboard is unavailable.");
+                                    return;
                                   }
-                                  copyTimerRef.current = setTimeout(() => {
-                                    copyTimerRef.current = null;
-                                    setCopiedKey(null);
-                                  }, 1500);
+                                  void clipboard
+                                    .writeText(link.url)
+                                    .then(() => {
+                                      setCopiedKey(key);
+                                      if (copyTimerRef.current !== null) {
+                                        clearTimeout(copyTimerRef.current);
+                                      }
+                                      copyTimerRef.current = setTimeout(() => {
+                                        copyTimerRef.current = null;
+                                        setCopiedKey(null);
+                                      }, 1500);
+                                    })
+                                    .catch(() => {
+                                      setActionNotice("Could not copy URL to clipboard.");
+                                    });
                                 }}
                                 className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
                               >

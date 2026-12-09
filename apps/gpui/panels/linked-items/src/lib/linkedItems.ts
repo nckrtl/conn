@@ -19,6 +19,8 @@ function nonEmptyString(value: unknown): string | null {
 export function isSafeHttpUrl(raw: unknown): string | null {
   const trimmed = nonEmptyString(raw);
   if (!trimmed) return null;
+  // Reject ASCII control characters and embedded whitespace (matching web_host_bridge).
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;

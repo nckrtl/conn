@@ -105,6 +105,68 @@ describe("linked-items bridge", () => {
     cleanup();
   });
 
+  test("cold-boot handleToolCall awaits delayed setContext and falls back to registerTool", async () => {
+    let deliveredContext: ConnPanelContext | null = null;
+    const registered: string[] = [];
+    const fakeWindow: Record<string, unknown> = {
+      location: {
+        origin: "http://127.0.0.1:4000",
+        pathname: "/panels/linked-items-addon/dist/index.html",
+        search: "?bridge=http%3A%2F%2F127.0.0.1%3A4000&token=secret",
+      },
+    };
+    (globalThis as Record<string, unknown>).window = fakeWindow;
+    (globalThis as Record<string, unknown>).navigator = {
+      modelContext: {
+        provideContext: () => {
+          throw new Error("provideContext unsupported");
+        },
+        registerTool: (tool: WebMcpTool) => {
+          registered.push(tool.name);
+        },
+      },
+    };
+
+    const cleanup = bootstrapConnPanel({
+      onBridge: () => {},
+      onContext: (ctx) => {
+        deliveredContext = ctx;
+      },
+      hasContext: () => deliveredContext !== null,
+      tools: () => [
+        {
+          name: "check_ctx",
+          description: "Check ctx",
+          inputSchema: { type: "object", properties: {} },
+          execute: () => ({ threadId: deliveredContext?.threadId ?? null }),
+        },
+      ],
+    });
+
+    expect(registered).toEqual(["check_ctx"]);
+    const api = fakeWindow.__connPanel as {
+      setContext: (ctx: ConnPanelContext) => void;
+      handleToolCall: (tool: string, args: unknown) => Promise<unknown>;
+    };
+
+    let resolved = false;
+    const pendingCall = api.handleToolCall("check_ctx", {}).then((res) => {
+      resolved = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(resolved).toBe(false);
+
+    api.setContext({
+      ownerKey: "env:t-cold",
+      threadId: "t-cold",
+      projectId: "p-cold",
+      workspaceRoot: "/repo",
+    });
+    expect(await pendingCall).toEqual({ threadId: "t-cold" });
+    cleanup();
+  });
+
   test("subscribes to SSE, parses events, stops on 401/403, and cancels reader on cleanup", async () => {
     const encoder = new TextEncoder();
     let cancelled = false;

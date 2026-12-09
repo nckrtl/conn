@@ -93,6 +93,7 @@ impl ConnApp {
             .map(|t| t.project_id.clone())
             .or_else(|| self.draft.as_ref().map(|d| d.project_id.clone()));
         let thread_id = selected.map(str::to_owned);
+        let open_tabs = self.right_panel_tabs.clone();
         let surface = self.right_panel_surface();
         let surface_visible = self.right_panel_surface_visible();
         let panel_root = root.clone();
@@ -144,6 +145,7 @@ impl ConnApp {
             panel.set_environment(environment_id, cx);
             panel.set_browser_history_context(history_key, history_hostname, cx);
             panel.set_owner(panel_owner, cx);
+            panel.set_tabs(open_tabs);
             panel.set_linked_environment(linked_environment, cx);
             #[cfg(feature = "panel-mcp")]
             let newly_bound_general = panel.set_mcp_editor_scope(mcp_editor_scope);

@@ -542,7 +542,7 @@ impl ConnApp {
     }
 
     /// Whose right panel thread `thread` shows: the thread on its own environment.
-    pub(super) fn panel_owner_of_thread(&self, thread: &str) -> PanelOwner {
+    pub(crate) fn panel_owner_of_thread(&self, thread: &str) -> PanelOwner {
         let environment = self
             .linked_environment_of_thread(thread)
             .map_or_else(|| self.primary_panel_environment(), str::to_owned);
@@ -837,8 +837,11 @@ impl ConnApp {
         let Some(closed) = self.right_panel_tabs.close(surface) else {
             return;
         };
-        self.right_panel
-            .update(cx, |panel, cx| panel.close_surface(surface, cx));
+        let remaining_tabs = self.right_panel_tabs.clone();
+        self.right_panel.update(cx, |panel, cx| {
+            panel.set_tabs(remaining_tabs);
+            panel.close_surface(surface, cx);
+        });
         if closed.was_last {
             self.right_panel_add_menu_open = false;
             if self.layout.right_panel_open {

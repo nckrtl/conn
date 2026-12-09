@@ -517,74 +517,7 @@ impl ConnApp {
         };
         let started = window_handle.update(cx, |_, window, cx| {
             this.update(cx, |app, cx| {
-                let target = app.owner_panel_target(&owner, &addon_id)?;
-                let tab = app.validate_addon_for_tool(
-                    &owner,
-                    &addon_id,
-                    &tool_name,
-                    target.has_project,
-                    cx,
-                )?;
-                let shown = app.thread_panels.owner() == Some(&owner);
-                #[cfg(feature = "panel-mcp")]
-                if !shown && addon_id == crate::panels::addons::MCP_ADDON_ID {
-                    use crate::panels::addons::{McpAddonRoute, current_mcp_addon_route};
-                    match current_mcp_addon_route(&app.panel_addons) {
-                        McpAddonRoute::Official(_) => {}
-                        McpAddonRoute::Ineligible(error) => return Err(error),
-                        McpAddonRoute::Absent => {
-                            return Err(format!(
-                                "Add-on panel '{}' is not installed.",
-                                crate::panels::addons::MCP_ADDON_ID
-                            ));
-                        }
-                    }
-                }
-                if shown {
-                    let display_tab = if addon_id == crate::panels::addons::TASKS_ADDON_ID {
-                        conn_state::RightPanelTab::Tasks
-                    } else if addon_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                        conn_state::RightPanelTab::PullRequest
-                    } else {
-                        tab.clone()
-                    };
-                    app.select_right_panel_tab(display_tab, cx);
-                }
-                app.right_panel.update(cx, |panel, cx| {
-                    let host =
-                        panel.ensure_owner_web_panel(&owner, &tab, target.context, window, cx)?;
-                    host.update(cx, |host, cx| {
-                        host.make_page_for_agent(cx);
-                        #[cfg(feature = "panel-mcp")]
-                        if addon_id == crate::panels::addons::MCP_ADDON_ID
-                            && matches!(
-                                crate::panels::addons::current_mcp_addon_route(&app.panel_addons),
-                                crate::panels::addons::McpAddonRoute::Official(_)
-                            )
-                            && let Err(error) = conn_mcp_client::disk::verify_store_readable()
-                        {
-                            host.report_tool_error(
-                                &tool_name,
-                                crate::panels::MCP_PREPARATION_FAILURE,
-                                cx,
-                            );
-                            return Err(error);
-                        }
-                        use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
-                        let scope = if shown {
-                            ToolCallContextScope::Any
-                        } else {
-                            ToolCallContextScope::Bound
-                        };
-                        Ok::<_, String>(host.invoke_tool_with(
-                            &tool_name,
-                            tool_args,
-                            TOOL_CALL_TIMEOUT,
-                            scope,
-                            cx,
-                        ))
-                    })
-                })
+                app.start_addon_tool_call(&owner, &addon_id, &tool_name, tool_args, window, cx)
             })
         });
         let result = match started {
@@ -602,6 +535,112 @@ impl ConnApp {
             }
         }
         resp
+    }
+
+    pub(crate) fn start_addon_tool_call(
+        &mut self,
+        owner: &PanelOwner,
+        addon_id: &str,
+        tool_name: &str,
+        tool_args: serde_json::Value,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<serde_json::Value, String>>, String> {
+        let target = self.owner_panel_target(owner, addon_id)?;
+        let tab =
+            self.validate_addon_for_tool(owner, addon_id, tool_name, target.has_project, cx)?;
+        let canonical_id = tab.addon_id().unwrap_or(addon_id);
+        let shown = self.thread_panels.owner() == Some(owner);
+        #[cfg(feature = "panel-mcp")]
+        if !shown && canonical_id == crate::panels::addons::MCP_ADDON_ID {
+            use crate::panels::addons::{McpAddonRoute, current_mcp_addon_route};
+            match current_mcp_addon_route(&self.panel_addons) {
+                McpAddonRoute::Official(_) => {}
+                McpAddonRoute::Ineligible(error) => return Err(error),
+                McpAddonRoute::Absent => {
+                    return Err(format!(
+                        "Add-on panel '{}' is not installed.",
+                        crate::panels::addons::MCP_ADDON_ID
+                    ));
+                }
+            }
+        }
+        let mut should_flush_pending_pr = false;
+        if shown {
+            let display_tab = if canonical_id == crate::panels::addons::TASKS_ADDON_ID {
+                conn_state::RightPanelTab::Tasks
+            } else if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
+                match tool_name {
+                    "open_inbox" => {
+                        self.right_panel.update(cx, |panel, _| {
+                            panel.prepare_pr_agent_tool(crate::panels::PrAddonMode::Inbox);
+                        });
+                        conn_state::RightPanelTab::PullRequests
+                    }
+                    "get_pr_state" | "refresh_pr" => {
+                        if self.right_panel_surface().kind()
+                            == conn_state::RightPanelTab::PullRequests
+                        {
+                            should_flush_pending_pr = true;
+                            conn_state::RightPanelTab::PullRequests
+                        } else {
+                            self.right_panel.update(cx, |panel, _| {
+                                if !panel
+                                    .addon_mounted(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+                                    && !panel.has_pending_open_pull_request()
+                                {
+                                    panel.prepare_pr_agent_tool(crate::panels::PrAddonMode::Detail);
+                                }
+                            });
+                            should_flush_pending_pr = true;
+                            conn_state::RightPanelTab::PullRequest
+                        }
+                    }
+                    _ => {
+                        self.right_panel.update(cx, |panel, _| {
+                            panel.prepare_pr_agent_tool(crate::panels::PrAddonMode::Detail);
+                        });
+                        conn_state::RightPanelTab::PullRequest
+                    }
+                }
+            } else {
+                tab.clone()
+            };
+            self.select_right_panel_tab(display_tab, cx);
+        }
+        self.right_panel.update(cx, |panel, cx| {
+            let host = panel.ensure_owner_web_panel(owner, &tab, target.context, window, cx)?;
+            host.update(cx, |host, cx| host.make_page_for_agent(cx));
+            if should_flush_pending_pr {
+                panel.flush_pending_pr_command(&host, cx);
+            }
+            host.update(cx, |host, cx| {
+                #[cfg(feature = "panel-mcp")]
+                if canonical_id == crate::panels::addons::MCP_ADDON_ID
+                    && matches!(
+                        crate::panels::addons::current_mcp_addon_route(&self.panel_addons),
+                        crate::panels::addons::McpAddonRoute::Official(_)
+                    )
+                    && let Err(error) = conn_mcp_client::disk::verify_store_readable()
+                {
+                    host.report_tool_error(tool_name, crate::panels::MCP_PREPARATION_FAILURE, cx);
+                    return Err(error);
+                }
+                use crate::panels::web_panel::{TOOL_CALL_TIMEOUT, ToolCallContextScope};
+                let scope = if shown {
+                    ToolCallContextScope::Any
+                } else {
+                    ToolCallContextScope::Bound
+                };
+                Ok::<_, String>(host.invoke_tool_with(
+                    tool_name,
+                    tool_args,
+                    TOOL_CALL_TIMEOUT,
+                    scope,
+                    cx,
+                ))
+            })
+        })
     }
 
     /// Re-scans panel add-ons once when `mcp-addon` is not yet cached so newly staged add-ons are

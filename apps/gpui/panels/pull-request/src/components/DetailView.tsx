@@ -252,6 +252,8 @@ export function DetailView({
     try {
       await onUpdatePr({ title: trimmed });
       setEditingTitle(false);
+    } catch {
+      // App.tsx surfaces the error notice; keep the editor open for retry.
     } finally {
       setSavingEdit(false);
     }
@@ -262,6 +264,8 @@ export function DetailView({
     try {
       await onUpdatePr({ body: bodyDraft });
       setEditingBody(false);
+    } catch {
+      // App.tsx surfaces the error notice; keep the editor open for retry.
     } finally {
       setSavingEdit(false);
     }

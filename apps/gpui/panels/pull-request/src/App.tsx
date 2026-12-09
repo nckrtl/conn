@@ -128,15 +128,23 @@ export function App() {
   const targetKey = makeTargetKey(target);
 
   const generationRef = useRef(0);
+  const targetSessionRef = useRef(0);
+  const actionGenRef = useRef(0);
   const codeGenRef = useRef(0);
-  const pickerGenRef = useRef(0);
+  const reviewerGenRef = useRef(0);
+  const labelGenRef = useRef(0);
   const loadedDetailKeyRef = useRef<string | null>(null);
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const resolvedSourceRef = useRef<"linked" | "branch" | null>(null);
+  const resolvedBranchRef = useRef<string | null>(null);
+  const [resolveNonce, setResolveNonce] = useState(0);
   const pendingJumpPathRef = useRef<string | null>(null);
   const stateRef = useRef({
     bridge,
     context,
     viewMode,
     activeTab,
+    explicitTarget,
     target,
     targetKey,
     detail,
@@ -147,6 +155,7 @@ export function App() {
   });
   stateRef.current.viewMode = viewMode;
   stateRef.current.activeTab = activeTab;
+  stateRef.current.explicitTarget = explicitTarget;
   stateRef.current.target = target;
   stateRef.current.targetKey = targetKey;
   stateRef.current.detail = detail;
@@ -171,10 +180,17 @@ export function App() {
   const clearPerPrState = useCallback(() => {
     loadedDetailKeyRef.current = null;
     pendingJumpPathRef.current = null;
+    targetSessionRef.current += 1;
+    generationRef.current += 1;
+    actionGenRef.current += 1;
     codeGenRef.current += 1;
-    pickerGenRef.current += 1;
+    reviewerGenRef.current += 1;
+    labelGenRef.current += 1;
     setDetail(null);
     setActivity(null);
+    setLoadingDetail(false);
+    setLoadingActivity(false);
+    setActionPending(false);
     setDetailError(null);
     setNotice(null);
     setReviewerCandidates([]);
@@ -190,12 +206,18 @@ export function App() {
     setSelectedFilePath(null);
   }, []);
 
+  const setResolvedTargetIfChanged = useCallback((next: ResolvedPullRequestTarget | null) => {
+    setResolvedTarget((prev) => (makeTargetKey(prev) === makeTargetKey(next) ? prev : next));
+  }, []);
+
   // Reset explicit target & resolved PR when active thread changes.
   const prevThreadKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const key = context ? `${context.ownerKey}:${context.threadId ?? ""}` : null;
     if (prevThreadKeyRef.current !== null && prevThreadKeyRef.current !== key) {
-      generationRef.current += 1;
+      lastTargetKeyRef.current = null;
+      resolvedSourceRef.current = null;
+      resolvedBranchRef.current = null;
       setExplicitTarget(null);
       setResolvedTarget(null);
       clearPerPrState();
@@ -205,9 +227,14 @@ export function App() {
 
   // Auto-resolve thread PR when no explicit PR target is pinned.
   useEffect(() => {
-    if (!bridge || viewMode !== "detail" || explicitTarget) return;
+    if (!bridge || viewMode !== "detail" || explicitTarget) {
+      setResolving(false);
+      return;
+    }
     if (!context?.threadId) {
-      setResolvedTarget(null);
+      resolvedSourceRef.current = null;
+      resolvedBranchRef.current = null;
+      setResolvedTargetIfChanged(null);
       setResolving(false);
       return;
     }
@@ -224,9 +251,11 @@ export function App() {
           { threadId: context.threadId },
         );
         if (cancelled) return;
+        resolvedBranchRef.current = proj.thread.branch ?? null;
         const direct = resolveThreadPullRequestTarget(proj.thread);
         if (direct) {
-          setResolvedTarget(direct);
+          resolvedSourceRef.current = "linked";
+          setResolvedTargetIfChanged(direct);
           return;
         }
         const cwd = proj.thread.worktreePath ?? context.workspaceRoot ?? null;
@@ -243,7 +272,8 @@ export function App() {
             if (url) {
               const parsed = parsePullRequestUrl(url);
               if (parsed) {
-                setResolvedTarget({
+                resolvedSourceRef.current = "branch";
+                setResolvedTargetIfChanged({
                   reference: {
                     projectId: proj.thread.projectId,
                     host: parsed.host,
@@ -267,7 +297,8 @@ export function App() {
             if (cancelled) return;
             const match = (listRes.entries ?? []).find((e) => e.headBranch === branch);
             if (match) {
-              setResolvedTarget({
+              resolvedSourceRef.current = "branch";
+              setResolvedTargetIfChanged({
                 reference: {
                   projectId: match.projectId,
                   host: match.host,
@@ -282,7 +313,8 @@ export function App() {
             // No open PR matched this branch.
           }
         }
-        setResolvedTarget(null);
+        resolvedSourceRef.current = null;
+        setResolvedTargetIfChanged(null);
       } catch (err) {
         if (!cancelled) {
           setDetailError(err instanceof Error ? err.message : String(err));
@@ -296,7 +328,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [bridge, context, explicitTarget, viewMode]);
+  }, [bridge, context, explicitTarget, resolveNonce, setResolvedTargetIfChanged, viewMode]);
 
   const loadDetailAndActivity = useCallback(
     async (currentTarget: ResolvedPullRequestTarget, quiet = false) => {
@@ -354,7 +386,15 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!bridge || !target || viewMode !== "detail") return;
+    if (!bridge || viewMode !== "detail") return;
+    if (!target) {
+      if (lastTargetKeyRef.current !== null) {
+        lastTargetKeyRef.current = null;
+        clearPerPrState();
+      }
+      return;
+    }
+    lastTargetKeyRef.current = targetKey;
     if (loadedDetailKeyRef.current !== targetKey) {
       clearPerPrState();
     }
@@ -542,7 +582,7 @@ export function App() {
       } else if (ev.event === "orchestration.shell" && ev.data && typeof ev.data === "object") {
         const cur = stateRef.current;
         const activeThreadId = cur.context?.threadId;
-        if (!activeThreadId || cur.viewMode !== "detail" || explicitTarget) return;
+        if (!activeThreadId || cur.viewMode !== "detail" || cur.explicitTarget) return;
         const item = ev.data as Record<string, unknown>;
         let matchedThread: ThreadProjectionResponse["thread"] | null = null;
         if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
@@ -562,13 +602,24 @@ export function App() {
         if (matchedThread) {
           const next = resolveThreadPullRequestTarget(matchedThread);
           const nextKey = makeTargetKey(next);
-          if (nextKey !== cur.targetKey) {
-            setResolvedTarget(next);
+          if (next) {
+            resolvedSourceRef.current = "linked";
+            if (nextKey !== cur.targetKey) {
+              setResolvedTargetIfChanged(next);
+            }
+          } else if (resolvedSourceRef.current === "linked") {
+            // A previously linked PR was unlinked; clear immediately and re-run branch fallback.
+            resolvedSourceRef.current = null;
+            setResolvedTargetIfChanged(null);
+            setResolveNonce((n) => n + 1);
+          } else if ((matchedThread.branch ?? null) !== resolvedBranchRef.current) {
+            // Thread switched branches while using branch fallback; re-resolve for the new branch.
+            setResolveNonce((n) => n + 1);
           }
         }
       }
     });
-  }, [bridge, explicitTarget, loadDetailAndActivity]);
+  }, [bridge, loadDetailAndActivity, setResolvedTargetIfChanged]);
 
   const handleRefresh = useCallback(async () => {
     const cur = stateRef.current;
@@ -585,6 +636,8 @@ export function App() {
     if (!cur.target || !cur.targetKey) return;
     const opTarget = cur.target;
     const opKey = cur.targetKey;
+    const opSession = targetSessionRef.current;
+    const refreshGen = ++generationRef.current;
     setLoadingDetail(true);
     try {
       await connRpc(cur.bridge, "pullRequests.invalidate", {
@@ -593,9 +646,21 @@ export function App() {
     } catch {
       // Non-fatal
     }
-    if (stateRef.current.targetKey !== opKey) return;
+    if (targetSessionRef.current !== opSession || stateRef.current.targetKey !== opKey) {
+      return;
+    }
+    if (stateRef.current.viewMode !== "detail") {
+      if (generationRef.current === refreshGen) {
+        setLoadingDetail(false);
+      }
+      return;
+    }
     await loadDetailAndActivity(opTarget, false);
-    if (stateRef.current.targetKey === opKey && stateRef.current.activeTab === "code") {
+    if (
+      targetSessionRef.current === opSession &&
+      stateRef.current.targetKey === opKey &&
+      stateRef.current.activeTab === "code"
+    ) {
       setCodeLoadedForKey(null);
     }
   }, [loadDetailAndActivity]);
@@ -864,6 +929,7 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
+      const actionGen = ++actionGenRef.current;
       setActionPending(true);
       setNotice(null);
       try {
@@ -881,15 +947,17 @@ export function App() {
           payload.expectedHeadSha = cur.detail.headSha;
         }
         await connRpc(cur.bridge, "pullRequests.runAction", payload);
-        if (stateRef.current.targetKey === opKey) {
+        if (actionGenRef.current === actionGen && stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
       } catch (err) {
-        if (stateRef.current.targetKey === opKey) {
+        if (actionGenRef.current === actionGen && stateRef.current.targetKey === opKey) {
           setNotice(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        setActionPending(false);
+        if (actionGenRef.current === actionGen && stateRef.current.targetKey === opKey) {
+          setActionPending(false);
+        }
       }
     },
     [loadDetailAndActivity],
@@ -924,7 +992,7 @@ export function App() {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
     const opKey = cur.targetKey;
-    const gen = ++pickerGenRef.current;
+    const gen = ++reviewerGenRef.current;
     setReviewersLoading(true);
     void connRpc<{ candidates: PullRequestReviewerCandidate[] }>(
       cur.bridge,
@@ -932,15 +1000,15 @@ export function App() {
       refPayload(cur.target.reference),
     )
       .then((res) => {
-        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        if (stateRef.current.targetKey !== opKey || reviewerGenRef.current !== gen) return;
         setReviewerCandidates(res.candidates ?? []);
       })
       .catch((err) => {
-        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        if (stateRef.current.targetKey !== opKey || reviewerGenRef.current !== gen) return;
         setNotice(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (stateRef.current.targetKey === opKey && pickerGenRef.current === gen) {
+        if (stateRef.current.targetKey === opKey && reviewerGenRef.current === gen) {
           setReviewersLoading(false);
         }
       });
@@ -988,7 +1056,7 @@ export function App() {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
     const opKey = cur.targetKey;
-    const gen = ++pickerGenRef.current;
+    const gen = ++labelGenRef.current;
     setLabelsLoading(true);
     void connRpc<{ candidates: PullRequestLabelCandidate[] }>(
       cur.bridge,
@@ -996,15 +1064,15 @@ export function App() {
       refPayload(cur.target.reference),
     )
       .then((res) => {
-        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        if (stateRef.current.targetKey !== opKey || labelGenRef.current !== gen) return;
         setLabelCandidates(res.candidates ?? []);
       })
       .catch((err) => {
-        if (stateRef.current.targetKey !== opKey || pickerGenRef.current !== gen) return;
+        if (stateRef.current.targetKey !== opKey || labelGenRef.current !== gen) return;
         setNotice(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (stateRef.current.targetKey === opKey && pickerGenRef.current === gen) {
+        if (stateRef.current.targetKey === opKey && labelGenRef.current === gen) {
           setLabelsLoading(false);
         }
       });

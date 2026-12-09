@@ -3818,3 +3818,356 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
         });
     });
 }
+
+fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
+    std::fs::create_dir_all(root.join("dist")).expect("dist dir");
+    std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("entry");
+    crate::panels::addons::PanelAddon {
+        manifest: crate::panels::addons::PanelAddonManifest {
+            id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
+            name: "Pull request".to_owned(),
+            icon: Some("pull-request".to_owned()),
+            needs_project: false,
+            entry: Some("dist/index.html".to_owned()),
+            url: None,
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            settings: None,
+            order: None,
+            capabilities: vec![
+                "conn.rpc.pull_requests".to_owned(),
+                "conn.events.pull_requests".to_owned(),
+                "conn.host.actions".to_owned(),
+            ],
+            webmcp: true,
+            tools: Vec::new(),
+        },
+        root_dir: Some(std::fs::canonicalize(root).expect("canonical pr root")),
+        entry_rel_path: Some("dist/index.html".to_owned()),
+        synced: false,
+        bundled: true,
+    }
+}
+
+#[gpui_kit::test]
+fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    let pr_addon = make_test_pr_addon(pr_dir.path());
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_panel_addons_for_test(vec![pr_addon], cx);
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "thread A mounts pull-request-addon on PullRequests"
+        );
+    });
+
+    // Switch to thread B, open only PullRequest, mount its own host, then close PullRequest.
+    // Thread A's open PullRequests tab must NOT keep thread B's pull-request-addon host alive.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-other", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "thread B mounts its own pull-request-addon"
+        );
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.close_right_panel_tab(
+                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequest),
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "closing thread B's only PR tab must drop thread B's host despite thread A having PullRequests"
+        );
+        assert_eq!(panel.pending_pr_command_for_test(), None);
+    });
+
+    // Switching back to thread A restores thread A's parked host. Opening BOTH PullRequests and
+    // PullRequest on thread A keeps the host alive while one PR tab remains open, and drops it
+    // once the second PR tab closes.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
+        });
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "thread A's host is restored"
+        );
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.close_right_panel_tab(
+                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequest),
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "host stays alive on thread A while PullRequests tab is still open"
+        );
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.close_right_panel_tab(
+                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequests),
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| {
+        assert!(
+            !right_panel
+                .read(cx)
+                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+            "host drops once thread A closes its last PR tab"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn pull_request_agent_tool_routing_preserves_inbox_and_avoids_open_detail_race(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_two_thread_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    let pr_addon = make_test_pr_addon(pr_dir.path());
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_panel_addons_for_test(vec![pr_addon], cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    let owner = cx.read(|cx| app.read(cx).panel_owner_of_thread("thread-selected"));
+
+    // 1. Cold `open_inbox` routes to `PullRequests`, queues NO competing `open_detail` or
+    // duplicate `open_inbox`, and invokes only the agent's single `open_inbox` call.
+    let _rx_inbox = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "open_inbox",
+                    serde_json::json!({ "state": "open", "query": "gpui" }),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("cold open_inbox starts");
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests,
+            "cold open_inbox must select PullRequests tab"
+        );
+        let panel = right_panel.read(cx);
+        assert_eq!(
+            panel.pending_pr_command_for_test(),
+            None,
+            "cold open_inbox must not leave a stale pending open_detail or duplicate open_inbox"
+        );
+        let host = panel
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("host mounted");
+        assert_eq!(
+            host.read(cx).invoked_tools_for_test(),
+            &["open_inbox"],
+            "only the explicit open_inbox call should be dispatched"
+        );
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests,
+            "rendering after cold open_inbox must keep PullRequests active"
+        );
+        let host = right_panel
+            .read(cx)
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("host mounted");
+        assert_eq!(
+            host.read(cx).invoked_tools_for_test(),
+            &["open_inbox"],
+            "rendering must not dispatch a trailing open_detail"
+        );
+    });
+
+    // 2. Hot `get_pr_state` and `refresh_pr` while on `PullRequests` must preserve the Inbox tab
+    // and dispatch no mode-switching `open_detail` call.
+    let _rx_state = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "get_pr_state",
+                    serde_json::json!({}),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("hot get_pr_state starts");
+    let _rx_refresh = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "refresh_pr",
+                    serde_json::json!({}),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("hot refresh_pr starts");
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests,
+            "get_pr_state / refresh_pr must not hijack PullRequests back to PullRequest"
+        );
+        let host = right_panel
+            .read(cx)
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("host mounted");
+        assert_eq!(
+            host.read(cx).invoked_tools_for_test(),
+            &["open_inbox", "get_pr_state", "refresh_pr"],
+            "open_inbox + get_pr_state + refresh_pr without any spurious open_detail"
+        );
+    });
+
+    // 3. Hot `open_pull_request` while on `PullRequests` switches to `PullRequest` and dispatches
+    // only `open_pull_request` (no duplicate `open_detail`).
+    let _rx_open = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "open_pull_request",
+                    serde_json::json!({ "repository": "nckrtl/conn", "number": 719 }),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("hot open_pull_request starts");
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequest,
+            "open_pull_request switches active tab to PullRequest"
+        );
+        assert_eq!(
+            right_panel.read(cx).pending_pr_command_for_test(),
+            None,
+            "open_pull_request must not leave a pending command"
+        );
+        let host = right_panel
+            .read(cx)
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("host mounted");
+        assert_eq!(
+            host.read(cx).invoked_tools_for_test(),
+            &[
+                "open_inbox",
+                "get_pr_state",
+                "refresh_pr",
+                "open_pull_request"
+            ],
+            "open_pull_request adds exactly one tool call without a competing open_detail"
+        );
+    });
+
+    // 4. Cold `get_pr_state` when `PullRequests` is already the active tab (panel closed before
+    // first render) preserves `PullRequests` and flushes `open_inbox` before `get_pr_state`.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-other", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
+        });
+    });
+    let other_owner = cx.read(|cx| app.read(cx).panel_owner_of_thread("thread-other"));
+    let _rx_cold_state = cx
+        .update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_addon_tool_call(
+                    &other_owner,
+                    crate::panels::addons::PULL_REQUEST_ADDON_ID,
+                    "get_pr_state",
+                    serde_json::json!({}),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("window update")
+        .expect("cold get_pr_state on PullRequests starts");
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests,
+            "cold get_pr_state on PullRequests preserves PullRequests tab"
+        );
+        assert_eq!(right_panel.read(cx).pending_pr_command_for_test(), None);
+        let host = right_panel
+            .read(cx)
+            .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+            .expect("other thread host mounted");
+        assert_eq!(
+            host.read(cx).invoked_tools_for_test(),
+            &["open_inbox", "get_pr_state"],
+            "cold get_pr_state on PullRequests flushes open_inbox first"
+        );
+    });
+}

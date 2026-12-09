@@ -245,6 +245,9 @@ describe("pull request URL, target resolution, permissions, and safety", () => {
     expect(isSafeMarkdownImageUrl("http://127.0.0.1:4321/secret")).toBeNull();
     expect(isSafeMarkdownImageUrl("http://localhost:8080/x.png")).toBeNull();
     expect(isSafeMarkdownImageUrl("http://[::1]:3000/x.png")).toBeNull();
+    expect(isSafeMarkdownImageUrl("http://[::]:3000/x.png")).toBeNull();
+    expect(isSafeMarkdownImageUrl("http://[::ffff:127.0.0.1]/x.png")).toBeNull();
+    expect(isSafeMarkdownImageUrl("http://[::ffff:0.0.0.0]/x.png")).toBeNull();
     expect(isSafeMarkdownImageUrl("data:image/png;base64,abc")).toBeNull();
   });
 

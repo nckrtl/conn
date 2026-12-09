@@ -262,7 +262,7 @@ pub(crate) enum AgentPanelDispatch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrAddonMode {
+pub(crate) enum PrAddonMode {
     Detail,
     Inbox,
 }
@@ -1279,6 +1279,48 @@ impl RightPanel {
         }
     }
 
+    pub(crate) fn addon_mounted(&self, id: &str) -> bool {
+        self.addon_hosts.contains_key(id)
+    }
+
+    pub(crate) fn has_pending_open_pull_request(&self) -> bool {
+        matches!(self.pending_pr_command, Some(("open_pull_request", _)))
+    }
+
+    pub(crate) fn prepare_pr_agent_tool(&mut self, mode: PrAddonMode) {
+        self.pr_addon_last_mode = Some(mode);
+        self.pending_pr_command = None;
+    }
+
+    pub(crate) fn flush_pending_pr_command(
+        &mut self,
+        host: &Entity<web_panel::WebPanelHost>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some((tool, args)) = self.pending_pr_command.take() {
+            host.update(cx, |panel, cx| {
+                let rx = panel.invoke_tool_with(
+                    tool,
+                    args,
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = rx.await;
+                })
+                .detach();
+            });
+        }
+    }
+
+    /// Syncs the shell's per-owner open tab list into this panel so surface cleanup (such as
+    /// keeping `pull-request-addon` alive only while another PR tab remains open) inspects the
+    /// active owner's tabs rather than tabs accumulated from previous threads.
+    pub(crate) fn set_tabs(&mut self, tabs: RightPanelTabs) {
+        self.tabs = tabs;
+    }
+
     #[cfg(test)]
     pub(crate) fn addon_mounted_for_test(&self, id: &str) -> bool {
         self.addon_hosts.contains_key(id)
@@ -1853,10 +1895,11 @@ impl RightPanel {
         if self.owner.as_ref() == next {
             return;
         }
-        // Clear any unconsumed PR command/mode so thread A's queued transition never leaks into
-        // thread B when the right panel is closed or switches owners.
+        // Clear any unconsumed PR command/mode and per-owner tab list so thread A's state never
+        // leaks into thread B when the right panel is closed or switches owners.
         self.pending_pr_command = None;
         self.pr_addon_last_mode = None;
+        self.tabs = RightPanelTabs::default();
         let mut pages = HashMap::new();
         pages.extend(
             self.addon_hosts
@@ -2188,6 +2231,9 @@ impl RightPanel {
         self.parked_web_panels.remove(owner);
         if self.owner.as_ref() == Some(owner) {
             self.addon_hosts.clear();
+            self.pending_pr_command = None;
+            self.pr_addon_last_mode = None;
+            self.tabs = RightPanelTabs::default();
         }
         #[cfg(not(feature = "panel-database"))]
         let _ = cx;
@@ -2750,7 +2796,7 @@ impl RightPanel {
         self.tab = tab.clone();
         if sync_pr_mode {
             if tab == RightPanelTab::PullRequests
-                && (tab_changed || self.pr_addon_last_mode != Some(PrAddonMode::Inbox))
+                && self.pr_addon_last_mode != Some(PrAddonMode::Inbox)
             {
                 self.dispatch_or_queue_pr_command(
                     PrAddonMode::Inbox,
@@ -3552,21 +3598,7 @@ impl RightPanel {
         }
         match self.ensure_addon_host(addons::PULL_REQUEST_ADDON_ID, window, cx) {
             Some(host) => {
-                if let Some((tool, args)) = self.pending_pr_command.take() {
-                    host.update(cx, |panel, cx| {
-                        let rx = panel.invoke_tool_with(
-                            tool,
-                            args,
-                            web_panel::TOOL_CALL_TIMEOUT,
-                            web_panel::ToolCallContextScope::Any,
-                            cx,
-                        );
-                        cx.spawn(async move |_, _| {
-                            let _ = rx.await;
-                        })
-                        .detach();
-                    });
-                }
+                self.flush_pending_pr_command(&host, cx);
                 host.into_any_element()
             }
             None => chrome::empty_state(

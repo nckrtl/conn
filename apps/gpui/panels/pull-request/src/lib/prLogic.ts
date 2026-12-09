@@ -52,8 +52,14 @@ export function isSafeMarkdownImageUrl(raw: unknown): string | null {
       host === "127.0.0.1" ||
       host.startsWith("127.") ||
       host === "0.0.0.0" ||
+      host === "::" ||
+      host === "[::]" ||
       host === "::1" ||
-      host === "[::1]"
+      host === "[::1]" ||
+      host.startsWith("[::ffff:7f") ||
+      host.startsWith("[::ffff:127.") ||
+      host === "[::ffff:0:0]" ||
+      host === "[::ffff:0.0.0.0]"
     ) {
       return null;
     }

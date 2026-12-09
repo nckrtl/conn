@@ -91,6 +91,8 @@ export function TimelineTab({
     try {
       await onAddComment(trimmed);
       setCommentText("");
+    } catch {
+      // App.tsx surfaces the error notice; preserve draft text for retry.
     } finally {
       setSubmittingComment(false);
     }
@@ -103,6 +105,8 @@ export function TimelineTab({
     try {
       await onReplyThread(threadId, trimmed);
       setReplyDrafts((prev) => ({ ...prev, [threadId]: "" }));
+    } catch {
+      // App.tsx surfaces the error notice; preserve draft text for retry.
     } finally {
       setBusyThread(null);
     }
@@ -115,6 +119,8 @@ export function TimelineTab({
       await onSubmitReview(effectiveVerdict, reviewBody.trim());
       setReviewBody("");
       setReviewOpen(false);
+    } catch {
+      // App.tsx surfaces the error notice; keep the review composer open for retry.
     } finally {
       setSubmittingReview(false);
     }

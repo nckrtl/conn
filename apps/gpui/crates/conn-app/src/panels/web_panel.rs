@@ -1031,6 +1031,8 @@ pub(crate) struct WebPanelHost {
     surface: Entity<IsolatedSurface>,
     #[cfg(test)]
     test_page: Option<Arc<dyn Cdp>>,
+    #[cfg(test)]
+    invoked_tools_for_test: Vec<String>,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1371,6 +1373,8 @@ impl WebPanelHost {
                 .is_some_and(|pages| pages.loaded),
             #[cfg(test)]
             test_page,
+            #[cfg(test)]
+            invoked_tools_for_test: Vec::new(),
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1686,6 +1690,11 @@ impl WebPanelHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn invoked_tools_for_test(&self) -> &[String] {
+        &self.invoked_tools_for_test
+    }
+
+    #[cfg(test)]
     pub(crate) fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
         self.surface
@@ -1857,6 +1866,8 @@ impl WebPanelHost {
         context_scope: ToolCallContextScope,
         cx: &mut Context<'_, Self>,
     ) -> oneshot::Receiver<Result<Value, String>> {
+        #[cfg(test)]
+        self.invoked_tools_for_test.push(tool.to_owned());
         let result = self.start_tool_call(tool, args, timeout, context_scope, cx);
         self.calls += 1;
         let (tx, rx) = oneshot::channel();

@@ -109,6 +109,8 @@ export function CodeTab({
     try {
       await onReplyThread(threadId, body);
       setReplyDrafts((prev) => ({ ...prev, [threadId]: "" }));
+    } catch {
+      // App.tsx surfaces the error notice; preserve draft text for retry.
     } finally {
       setBusyThread(null);
     }

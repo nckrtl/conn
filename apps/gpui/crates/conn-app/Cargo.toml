@@ -82,7 +82,7 @@ libc = "0.2"
 [dev-dependencies]
 conn-panel-mcp = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-conn-state = { workspace = true, features = ["testkit"] }
+conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }

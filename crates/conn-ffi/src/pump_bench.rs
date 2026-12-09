@@ -129,7 +129,7 @@ fn thread(id: &str, item: Value) -> ClientEvent {
 /// The synthetic snapshot with its one run marked running under `id`.
 fn snapshot(id: &str, turns: usize) -> (Value, String, i64) {
     let raw =
-        conn_state::testkit::synthetic_thread_snapshot_json(conn_state::testkit::SyntheticThread {
+        conn_state_testkit::synthetic_thread_snapshot_json(conn_state_testkit::SyntheticThread {
             turns,
             commands_per_turn: 3,
             command_output_bytes: 512,
@@ -947,8 +947,8 @@ struct Turns {
 
 impl Turns {
     fn new(turns: usize) -> Self {
-        let raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns,
                 commands_per_turn: 3,
                 command_output_bytes: 64,

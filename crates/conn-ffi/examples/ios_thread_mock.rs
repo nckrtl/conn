@@ -89,7 +89,7 @@ fn shell_row(id: &str, title: &str, status: &str, now: &str) -> Value {
 
 fn synthetic(turns: usize) -> Value {
     let raw =
-        conn_state::testkit::synthetic_thread_snapshot_json(conn_state::testkit::SyntheticThread {
+        conn_state_testkit::synthetic_thread_snapshot_json(conn_state_testkit::SyntheticThread {
             turns,
             commands_per_turn: 2,
             command_output_bytes: 400,

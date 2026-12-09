@@ -27,6 +27,7 @@ conn-orbit = { path = "crates/conn-orbit" }
 conn-panel-proto = { path = "crates/conn-panel-proto" }
 conn-process = { path = "crates/conn-process" }
 conn-state = { path = "crates/conn-state" }
+conn-state-testkit = { path = "crates/conn-state-testkit" }
 conn-theme = { path = "crates/conn-theme" }
 
 # The wire and contract crates, still in the conn-server workspace.

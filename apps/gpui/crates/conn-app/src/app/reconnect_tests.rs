@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use conn_client::{ConnectionStatus, Credential, ServerConfig};
-use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
 use conn_ws::{Exit, FromClient, FromServer, Request, encode_server_frame};
 use futures::{SinkExt, StreamExt};
 use gpui_kit::{Entity, TestAppContext};

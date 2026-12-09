@@ -1323,7 +1323,7 @@ pub(super) fn render_header_body(
                 .as_ref()
                 .map_or("ghost", |a| a.login.as_str())
                 .to_owned();
-            let actor_label = actor_tooltip_label(entry.actor.as_ref());
+            let actor_label = actor_tooltip_label(entry.actor.as_ref().map(avatar_actor));
             let reviewer_tip = match entry.outcome {
                 Some(outcome) => {
                     let status = if entry.stale {
@@ -1364,7 +1364,7 @@ pub(super) fn render_header_body(
                 .conn_fast_tooltip(reviewer_tip, tokens)
                 .child(chrome::actor_avatar(
                     tokens,
-                    entry.actor.as_ref(),
+                    entry.actor.as_ref().map(avatar_actor),
                     16.0,
                     ring_color,
                     false,
@@ -1538,18 +1538,26 @@ fn meta_row(
 }
 
 /// Circular 16px/24px remote avatar with monogram fallback (`IssueActorAvatar`).
+pub(super) fn avatar_actor(actor: &IssueActor) -> chrome::AvatarActor<'_> {
+    chrome::AvatarActor {
+        login: &actor.login,
+        name: actor.name.as_deref(),
+        avatar_url: actor.avatar_url.as_deref(),
+    }
+}
+
 pub(super) fn render_actor_avatar(
     tokens: &Tokens,
     actor: Option<&IssueActor>,
     size_px: f32,
 ) -> AnyElement {
-    chrome::actor_avatar(tokens, actor, size_px, None, false)
+    chrome::actor_avatar(tokens, actor.map(avatar_actor), size_px, None, false)
 }
 
 /// Avatar + login label (`IssueActorLabel`).
 pub(super) fn render_actor_label(tokens: &Tokens, actor: Option<&IssueActor>) -> AnyElement {
     let login = actor.map_or("ghost", |a| a.login.as_str()).to_owned();
-    let tip = actor_tooltip_label(actor);
+    let tip = actor_tooltip_label(actor.map(avatar_actor));
     h_flex()
         .id(SharedString::from(format!("pr-actor-{login}")))
         .min_w_0()

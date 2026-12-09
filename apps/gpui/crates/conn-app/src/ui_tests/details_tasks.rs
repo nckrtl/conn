@@ -15,8 +15,8 @@ pub(crate) fn receipt() -> serde_json::Value {
 
 pub(crate) fn snapshot(cursor: Option<&str>, include_task: bool) -> serde_json::Value {
     let mut snapshot: serde_json::Value =
-        serde_json::from_str(&conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread::sized(1),
+        serde_json::from_str(&conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread::sized(1),
         ))
         .expect("thread fixture");
     snapshot["projection"]["thread"]["id"] = json!(THREAD);

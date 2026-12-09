@@ -12,7 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;

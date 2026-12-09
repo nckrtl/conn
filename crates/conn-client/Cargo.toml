@@ -26,7 +26,8 @@ yawc.workspace = true
 [dev-dependencies]
 # Paused test clock for the attachment download deadlines.
 tokio = { workspace = true, features = ["test-util"] }
-conn-state = { workspace = true, features = ["testkit"] }
+conn-state.workspace = true
+conn-state-testkit.workspace = true
 tempfile.workspace = true
 
 [lints]

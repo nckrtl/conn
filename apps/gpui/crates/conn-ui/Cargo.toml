@@ -8,8 +8,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-conn-contract.workspace = true
-conn-state.workspace = true
 conn-theme.workspace = true
 gpui-kit.workspace = true
 image.workspace = true

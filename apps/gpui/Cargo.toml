@@ -32,6 +32,7 @@ conn-panel-terminal = { path = "crates/conn-panel-terminal" }
 conn-preview-driver = { path = "crates/conn-preview-driver" }
 conn-process = { path = "../../crates/conn-process" }
 conn-state = { path = "../../crates/conn-state" }
+conn-state-testkit = { path = "../../crates/conn-state-testkit" }
 conn-theme = { path = "../../crates/conn-theme" }
 conn-ui = { path = "crates/conn-ui" }
 conn-web = { path = "crates/conn-web" }

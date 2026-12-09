@@ -431,7 +431,7 @@ fn render_issue_row(
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(6.0))
-                .conn_tooltip(actor_tooltip_label(Some(author)), tokens)
+                .conn_tooltip(actor_tooltip_label(Some(avatar_actor(author))), tokens)
                 .child(render_actor_avatar(tokens, Some(author), 16.0))
                 .child(
                     div()
@@ -735,7 +735,7 @@ fn render_pull_request_row(
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(4.0))
-                .conn_tooltip(actor_tooltip_label(Some(author)), tokens)
+                .conn_tooltip(actor_tooltip_label(Some(avatar_actor(author))), tokens)
                 .child(render_actor_avatar(tokens, Some(author), 14.0))
                 .child(
                     div()
@@ -1250,12 +1250,20 @@ pub(super) fn render_link_dialog(
 }
 
 /// Circular remote avatar with initial fallback (`PullRequestActorAvatar`).
+fn avatar_actor(actor: &conn_contract::IssueActor) -> chrome::AvatarActor<'_> {
+    chrome::AvatarActor {
+        login: &actor.login,
+        name: actor.name.as_deref(),
+        avatar_url: actor.avatar_url.as_deref(),
+    }
+}
+
 fn render_actor_avatar(
     tokens: &Tokens,
     actor: Option<&conn_contract::IssueActor>,
     size_px: f32,
 ) -> AnyElement {
-    chrome::actor_avatar(tokens, actor, size_px, None, false)
+    chrome::actor_avatar(tokens, actor.map(avatar_actor), size_px, None, false)
 }
 
 /// Conn's `Button size="sm" variant="outline"` (`button.tsx`: `sm:h-7 gap-1.5 px-2.5 text-sm`).

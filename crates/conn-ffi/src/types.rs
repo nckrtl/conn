@@ -2176,8 +2176,8 @@ mod tests {
 
     #[test]
     fn builds_thread_snapshot_from_testkit_synthetic_thread() {
-        let raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns: 2,
                 commands_per_turn: 1,
                 command_output_bytes: 32,
@@ -2234,8 +2234,8 @@ mod tests {
         let title = "Use native Liquid Glass for iPhone floating controls";
         let body = "**Build 5 is ready.** [Dark workspace](https://example.org/dark.png)\n\n| Screenshots | Light |\n| --- | --- |\n| Task | Detail |";
         let transport = format!("Delegated task {TASK} ({title}) [completed]:\n{body}");
-        let raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns: 1,
                 commands_per_turn: 0,
                 command_output_bytes: 0,
@@ -2344,8 +2344,8 @@ mod tests {
 
     /// A one-turn thread whose run is still working, its work started at `work_started`.
     fn running_turn(work_started: &str) -> (ThreadState, serde_json::Value, String) {
-        let raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns: 1,
                 commands_per_turn: 1,
                 command_output_bytes: 16,
@@ -2447,8 +2447,8 @@ mod tests {
 
     #[test]
     fn the_agents_capsule_comes_from_the_projection_and_a_completion_is_not_a_new_turn() {
-        let raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns: 1,
                 commands_per_turn: 0,
                 command_output_bytes: 0,

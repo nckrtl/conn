@@ -3122,8 +3122,8 @@ mod tests {
         let server_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let snapshot_raw = conn_state::testkit::synthetic_thread_snapshot_json(
-            conn_state::testkit::SyntheticThread {
+        let snapshot_raw = conn_state_testkit::synthetic_thread_snapshot_json(
+            conn_state_testkit::SyntheticThread {
                 turns: 1,
                 commands_per_turn: 1,
                 command_output_bytes: 24,
@@ -3753,8 +3753,8 @@ mod tests {
             "payload": { "settings": picker_settings(&base_settings, true) },
         });
         let mut thread_snapshot: serde_json::Value =
-            serde_json::from_str(&conn_state::testkit::synthetic_thread_snapshot_json(
-                conn_state::testkit::SyntheticThread {
+            serde_json::from_str(&conn_state_testkit::synthetic_thread_snapshot_json(
+                conn_state_testkit::SyntheticThread {
                     turns: 1,
                     commands_per_turn: 1,
                     command_output_bytes: 8,

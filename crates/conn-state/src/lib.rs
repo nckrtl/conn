@@ -43,8 +43,6 @@ pub mod sidebar_rows;
 pub mod terminal_settings;
 #[cfg(test)]
 mod test_threads;
-#[cfg(feature = "testkit")]
-pub mod testkit;
 mod thread;
 pub mod thread_details;
 pub mod thread_feed;

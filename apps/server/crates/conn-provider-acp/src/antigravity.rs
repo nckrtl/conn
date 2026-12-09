@@ -1423,6 +1423,7 @@ pub(crate) fn runtime_capabilities(version: Option<&str>) -> Value {
     let mut caps = capabilities();
     if version_triple(version).is_some_and(|v| v >= [1, 5, 0]) {
         caps["turns"]["supportsActiveSteering"] = json!(true);
+        caps["turns"]["supportsSteeringByInterruptRestart"] = json!(false);
     }
     caps
 }

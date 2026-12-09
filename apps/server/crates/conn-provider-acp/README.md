@@ -357,6 +357,12 @@ more per `providerInstances` entry with that driver (`supportsMultipleInstances`
   prompt reply after Stop stays with the pending steer until that steer replies or expires.
   Steers wait while a prompt reply checks native state and settles, including recovery with
   `continue`; settlement wakes them to recheck whether the turn is still active.
+  agy 1.5.25 sends no prompt echo, so an early steer waits for the first execution or
+  permission request of the initial prompt, however long the first token takes. It
+  declines only on a busy reply, and returns when the turn ends first so the engine starts
+  it as the next turn. A steer sent after the prompt settled into background work is
+  accepted by its own execution or permission request, before its reply; background
+  `tool_call_update` frames from earlier work do not count.
   Busy replies close admission again, including after permission admission or recovery.
   During the one-second retry backoff, steers stay queued and draining execution or
   compaction updates cannot discard the retry payload. Echo candidates survive admission

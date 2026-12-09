@@ -1027,8 +1027,13 @@ impl<E: Env> Mapper<E> {
                 self.buffer_usage_after_wake(params);
             }
         }
-        let active_root_turn =
-            self.is_root(&session_id) && self.turn.as_ref().is_some_and(|t| !t.bg.prompt_settled);
+        // A steer sent after the prompt settled into deferred background work resumes the
+        // turn: its execution is the only evidence agy accepted it when there is no echo.
+        let active_root_turn = self.is_root(&session_id)
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|t| !t.bg.prompt_settled || t.bg.steer_in_flight);
         if kind == "usage_update" || kind == "session_info_update" {
             self.session_state_update(&session_id, kind, update, &mut out);
             return (out, false);

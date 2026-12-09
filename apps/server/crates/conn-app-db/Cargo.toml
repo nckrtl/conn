@@ -1,0 +1,27 @@
+[package]
+name = "conn-app-db"
+description = "Embedded laravel-rust application database, encryption keys, migrations, and models for Conn Server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes `AppHandle::boot_for_paused_test` for downstream tests that use `start_paused = true`.
+test-util = ["tokio/rt-multi-thread"]
+
+[dependencies]
+axum.workspace = true
+conn-support.workspace = true
+laravel-rust.workspace = true
+rusqlite.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

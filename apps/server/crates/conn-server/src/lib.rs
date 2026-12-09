@@ -21,7 +21,7 @@ pub mod local_servers;
 pub mod managed;
 pub mod methods;
 pub mod model_manifest;
-pub mod models;
+pub use conn_app_db::models;
 pub mod oauth;
 pub mod orbit_events;
 pub mod orbit_link;

@@ -15,6 +15,7 @@ path = "src/main.rs"
 # Decodes compressed text generator answers (text_generation/drivers.rs).
 flate2.workspace = true
 conn-support = { workspace = true, features = ["tls"] }
+conn-app-db.workspace = true
 conn-preview.workspace = true
 conn-ws.workspace = true
 conn-contract.workspace = true
@@ -76,12 +77,13 @@ futures-util = { workspace = true, features = ["sink"] }
 # features; deflate through flate2's miniz_oxide, already in the tree.
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
 # Application foundation (`app.sqlite`, migrations, models, encryption, HTTP routing).
-laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust.workspace = true
 # Managed targets read the Gateway's TARGET_NOTICES consumer over NATS WSS.
 orbit-nats.workspace = true
 async-nats.workspace = true
 
 [dev-dependencies]
+conn-app-db = { workspace = true, features = ["test-util"] }
 conn-support = { workspace = true, features = ["test-util"] }
 # `TerminalManager::hold_lock`: stalls a terminal close in host tests.
 conn-terminal = { workspace = true, features = ["test-util"] }

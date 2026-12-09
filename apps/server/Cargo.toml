@@ -12,6 +12,7 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 conn-ws = { path = "crates/conn-ws" }
+conn-app-db = { path = "crates/conn-app-db" }
 conn-contract = { path = "crates/conn-contract" }
 conn-engine = { path = "crates/conn-engine" }
 conn-provider = { path = "crates/conn-provider" }
@@ -115,6 +116,8 @@ http-body-util = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-util = { version = "0.3", default-features = false }
+# Embedded Laravel application foundation (`app.sqlite`, migrations, models, encryption, HTTP/CLI).
+laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
 stats_alloc = "0.1"
 
 # BeautifulRust's lint set (lints/beautiful-rust/lints.toml), stage 1, plus `large_futures`.

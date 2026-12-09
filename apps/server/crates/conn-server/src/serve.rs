@@ -241,7 +241,7 @@ pub async fn serve_with_instances(
     // Boot `app.sqlite` before `Environment::load_with_app` so `AuthStore` shares the same
     // `AppHandle` and registers itself into the Laravel container.
     let laravel_app = or_exit(
-        crate::laravel_app::AppHandle::boot(&state_dir).await,
+        crate::laravel_app::boot(&state_dir).await,
         "cannot boot the Laravel application",
     );
     let load_environment = {
@@ -515,7 +515,7 @@ pub async fn serve_with_instances(
         engine: Some(engine.clone()),
         deps,
     };
-    laravel_app.attach_state(state.clone());
+    crate::laravel_app::attach_state(&laravel_app, state.clone());
 
     // Orbit's task turns read `model-manifest.json` once the server says it is ready.
     if !crate::model_manifest::write(&state_dir).await {

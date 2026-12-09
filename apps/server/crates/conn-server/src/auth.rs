@@ -960,7 +960,7 @@ impl AuthStore {
             let mut state = store.lock();
             store.reload(&mut state)?;
         }
-        app.set_auth_store(Arc::clone(&store));
+        crate::laravel_app::set_auth_store(&app, Arc::clone(&store));
         Ok(store)
     }
 

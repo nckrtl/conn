@@ -568,6 +568,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-app-db"
+version = "0.7.2"
+dependencies = [
+ "axum",
+ "conn-support",
+ "laravel-rust",
+ "rusqlite",
+ "rustix",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "conn-contract"
 version = "0.7.2"
 dependencies = [
@@ -769,6 +782,7 @@ version = "0.7.2"
 dependencies = [
  "async-nats",
  "axum",
+ "conn-app-db",
  "conn-contract",
  "conn-devices",
  "conn-engine",

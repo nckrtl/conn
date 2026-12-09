@@ -196,7 +196,7 @@ mod tests {
 
     async fn boot_with_auth_routes() -> (TempDir, AppHandle, Arc<AuthStore>) {
         let dir = TempDir::new("guards");
-        let app = AppHandle::boot_with_options(
+        let app = crate::laravel_app::boot_with_options(
             &dir.0,
             None,
             Some(Box::new(|routing| {
@@ -349,7 +349,7 @@ mod tests {
     async fn middleware_returns_500_on_missing_or_failing_auth_store() {
         // Case 1: AuthStore not registered in container -> 500 EnvironmentInternalError.
         let missing_dir = TempDir::new("missing-store");
-        let missing_app = AppHandle::boot_with_options(
+        let missing_app = crate::laravel_app::boot_with_options(
             &missing_dir.0,
             None,
             Some(Box::new(|routing| {

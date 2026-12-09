@@ -425,7 +425,7 @@ mod regression_tests {
         // `app.sqlite` is unavailable (shut down) rather than failing open.
         let auth_dir = dir.join("auth-state");
         std::fs::create_dir_all(&auth_dir).expect("create auth dir");
-        let app = crate::laravel_app::AppHandle::boot_with_options(&auth_dir, None, None)
+        let app = crate::laravel_app::boot_with_options(&auth_dir, None, None)
             .await
             .expect("boot app");
         let auth =

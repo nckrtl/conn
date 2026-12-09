@@ -230,6 +230,9 @@ pub struct FilesPanel {
     _copied_reset: Option<Task<()>>,
     editor: Option<Entity<EditorState>>,
     definition_press: Option<Point<Pixels>>,
+    definition_handled_on_down: bool,
+    last_hover_offset: Option<usize>,
+    last_hover_position: Option<Point<Pixels>>,
     definition_lookup: Option<navigation::Lookup>,
     php_preparation: Option<Task<()>>,
     definition_file: Option<conn_contract::ProjectReadFileResult>,
@@ -320,6 +323,9 @@ impl FilesPanel {
             _copied_reset: None,
             editor: None,
             definition_press: None,
+            definition_handled_on_down: false,
+            last_hover_offset: None,
+            last_hover_position: None,
             definition_lookup: None,
             php_preparation: None,
             definition_file: None,
@@ -487,6 +493,9 @@ impl FilesPanel {
         self.php_preparation = None;
         self.definition_lookup = None;
         self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
         self.editor_subscription = None;
         self.highlight = None;
         self.reveal = None;
@@ -497,6 +506,10 @@ impl FilesPanel {
     pub fn cancel_reveal(&mut self) {
         self.reveal = None;
         self.definition_lookup = None;
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
         self.definition_file = None;
     }
 
@@ -770,6 +783,11 @@ impl FilesPanel {
     /// Draws the Files tree.
     pub fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
         self.showing_preview = false;
+        self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
+        self.cancel_hover(cx);
         self.definition_lookup = None;
         cx.notify();
     }
@@ -956,6 +974,9 @@ impl FilesPanel {
             self.editor_subscription = None;
             self.definition_lookup = None;
             self.definition_press = None;
+            self.definition_handled_on_down = false;
+            self.last_hover_offset = None;
+            self.last_hover_position = None;
             if let Some(highlight) = self.highlight.take() {
                 highlight.dispose(cx);
             }
@@ -991,6 +1012,9 @@ impl FilesPanel {
         self.pending_path = None;
         self.definition_lookup = None;
         self.definition_press = None;
+        self.definition_handled_on_down = false;
+        self.last_hover_offset = None;
+        self.last_hover_position = None;
         self.reveal = None;
         self.range_error = None;
         // A file outside the workspace (a link to `/abs/file` or `~/file`) has no row in the
@@ -1899,6 +1923,8 @@ impl FilesPanel {
                                 conn.clone(),
                                 thread.clone(),
                                 path.clone(),
+                                self.workspace_root.clone(),
+                                self.preview_generation,
                                 panel,
                             );
                         }
@@ -1962,7 +1988,7 @@ impl FilesPanel {
                 let digits = editor.read(cx).text().lines_len().max(1).ilog10() + 1;
                 let space = cx.text_system().advance(font_id, size, ' ').map(|s| s.width).unwrap_or_default();
                 let gutter_pad = px(6.0) + space * 3u32.saturating_sub(digits) as f32;
-                let body = body.w_auto().ml(px(FILE_TEXT_INSET_PX) - gutter_pad).child(
+                let editor_wrap = div().flex_1().min_h_0().w_full().child(
                     Editor::new(editor)
                         .font_family(family)
                         .text_size(px(prefs.font_size))
@@ -1972,39 +1998,69 @@ impl FilesPanel {
                         .readonly(true)
                         .size_full(),
                 );
-                if is_php_navigable {
-                    body.on_mouse_move(cx.listener(|panel, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                        if event.pressed_button.is_none()
-                            && (event.modifiers == gpui_kit::Modifiers::command()
-                                || event.modifiers == gpui_kit::Modifiers::default())
-                        {
-                            panel.php_definition_at(event.position, false, window, cx);
-                        } else {
-                            panel.cancel_hover();
-                        }
-                    }))
-                    .on_mouse_exit(cx.listener(|panel, _, _, _| panel.cancel_hover()))
-                    .capture_any_mouse_down(cx.listener(|panel, event: &MouseDownEvent, _, cx| {
-                        let is_cmd_click = event.button == MouseButton::Left
-                            && event.modifiers == gpui_kit::Modifiers::command()
-                            && event.click_count == 1;
-                        panel.definition_press = is_cmd_click.then_some(event.position);
-                        if is_cmd_click {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_any_mouse_up(cx.listener(|panel, event: &gpui_kit::MouseUpEvent, window, cx| {
-                        if let Some(start) = panel.definition_press.take()
-                            && event.button == MouseButton::Left
-                            && event.modifiers == gpui_kit::Modifiers::command()
-                            && (event.position - start).magnitude() <= 4.0
-                        {
-                            panel.php_definition_at(event.position, true, window, cx);
-                        }
-                    }))
+                let editor_wrap = if is_php_navigable {
+                    editor_wrap
+                        .on_mouse_move(cx.listener(
+                            |panel, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                                if event.pressed_button.is_none()
+                                    && !event.modifiers.secondary(cx)
+                                {
+                                    if event.modifiers != gpui_kit::Modifiers::default() {
+                                        panel.cancel_hover_lookup();
+                                    }
+                                    if panel.last_hover_position.is_some_and(|last| {
+                                        (event.position - last).magnitude() > 2.0
+                                    }) {
+                                        panel.last_hover_offset = None;
+                                    }
+                                }
+                            },
+                        ))
+                        .on_mouse_exit(cx.listener(|panel, _, _, cx| {
+                            panel.last_hover_offset = None;
+                            panel.last_hover_position = None;
+                            panel.cancel_hover(cx);
+                        }))
+                        .capture_any_mouse_down(cx.listener(
+                            |panel, event: &MouseDownEvent, _, cx| {
+                                let is_cmd_click = event.button == MouseButton::Left
+                                    && event.modifiers == gpui_kit::Modifiers::command()
+                                    && event.click_count == 1;
+                                panel.definition_handled_on_down = false;
+                                panel.definition_press = is_cmd_click.then_some(event.position);
+                                // Align gpui-base's hover-definition click with single pure
+                                // Cmd-click so Cmd-double-click or Cmd+Shift-click falls through
+                                // to normal editor selection instead of jumping.
+                                if !is_cmd_click
+                                    && event.modifiers.secondary(cx)
+                                    && !event.modifiers.alt
+                                    && let Some(editor) = &panel.editor
+                                {
+                                    editor.update(cx, |editor, cx| editor.clear_hover_state(cx));
+                                }
+                            },
+                        ))
+                        .capture_any_mouse_up(cx.listener(
+                            |panel, event: &gpui_kit::MouseUpEvent, _, cx| {
+                                let handled = std::mem::take(&mut panel.definition_handled_on_down);
+                                if let Some(start) = panel.definition_press.take()
+                                    && !handled
+                                    && event.button == MouseButton::Left
+                                    && event.modifiers == gpui_kit::Modifiers::command()
+                                    && (event.position - start).magnitude() <= 4.0
+                                    && let Some(offset) =
+                                        panel.editor.as_ref().map(|e| e.read(cx).cursor())
+                                {
+                                    panel.php_definition_at_offset(offset, true, false, cx);
+                                }
+                            },
+                        ))
                 } else {
-                    body
-                }
+                    editor_wrap
+                };
+                body.w_auto()
+                    .ml(px(FILE_TEXT_INSET_PX) - gutter_pad)
+                    .child(editor_wrap)
             }
         }
     }
@@ -3592,6 +3648,474 @@ mod tests {
             assert!(files.read(cx).selected_source(cx).is_none());
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod php_navigation_tests {
+    use super::*;
+    use conn_client::{Connection, Credential, ServerConfig};
+    use conn_contract::source::{DefinitionRequest, DefinitionTarget, SourceLines, SourceLocation};
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    type RecordedRequest = (String, DefinitionRequest);
+    type MockResponder =
+        Arc<dyn Fn(&str, &DefinitionRequest) -> (&'static str, String) + Send + Sync>;
+
+    struct MockDefinitionServer {
+        conn: Connection,
+        _events: tokio::sync::mpsc::Receiver<conn_client::ClientEvent>,
+        requests: mpsc::Receiver<RecordedRequest>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl MockDefinitionServer {
+        fn start(responder: MockResponder) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().expect("mock addr");
+            let (tx, rx) = mpsc::channel::<RecordedRequest>();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let tx = tx.clone();
+                    let responder = Arc::clone(&responder);
+                    std::thread::spawn(move || {
+                        let _ = handle_http_connection(stream, &tx, &responder);
+                    });
+                }
+            });
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let base_url = url::Url::parse(&format!("http://{addr}/")).expect("base url");
+            let (conn, events) = Connection::start(
+                ServerConfig {
+                    http_base_url: base_url,
+                    credential: Credential::Bearer("test-token".to_owned()),
+                },
+                rt.handle(),
+            );
+            // This mock only serves HTTP `/api/files/definition`; close the WS driver so
+            // speculative `projects.readFile` RPCs fail fast instead of waiting on WS reconnect.
+            conn.close();
+            Self {
+                conn,
+                _events: events,
+                requests: rx,
+                _rt: rt,
+            }
+        }
+
+        fn recv_request(&self, cx: &mut VisualTestContext) -> RecordedRequest {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if let Ok(req) = self.requests.try_recv() {
+                    return req;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for definition request");
+        }
+
+        fn assert_no_request(&self, cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(30));
+            cx.run_until_parked();
+            if let Ok(unexpected) = self.requests.try_recv() {
+                panic!("unexpected definition request: {unexpected:?}");
+            }
+        }
+    }
+
+    impl Drop for MockDefinitionServer {
+        fn drop(&mut self) {
+            self.conn.close();
+        }
+    }
+
+    fn handle_http_connection(
+        mut stream: std::net::TcpStream,
+        tx: &mpsc::Sender<RecordedRequest>,
+        responder: &MockResponder,
+    ) -> std::io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_text.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let target = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let content_length = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_bytes = &buf[header_end..buf.len().min(header_end + content_length)];
+        let (status, response_body) = if target.starts_with("/api/files/definition") {
+            let parsed: DefinitionRequest =
+                serde_json::from_slice(body_bytes).expect("parse DefinitionRequest");
+            let response = responder(&target, &parsed);
+            let _ = tx.send((target, parsed));
+            response
+        } else {
+            ("404 Not Found", "{}".to_owned())
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len()
+        );
+        stream.write_all(reply.as_bytes())?;
+        stream.flush()
+    }
+
+    fn mount_php_panel(
+        cx: &mut TestAppContext,
+        conn: Connection,
+        raw_contents: String,
+    ) -> (
+        VisualTestContext,
+        Entity<FilesPanel>,
+        Arc<Mutex<Vec<SourceLocation>>>,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::<SourceLocation>::new()));
+        let events_sub = Arc::clone(&events);
+        let (window, files) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+            let (window, files) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut files = FilesPanel::new(tokens, None, window, cx);
+                    files.connection = Some(conn);
+                    files.thread = Some("thread-1".into());
+                    files.workspace_root = Some("/workspace".into());
+                    files.showing_preview = true;
+                    files.preview = PreviewState::Loaded {
+                        path: "app/Http/OrderController.php".into(),
+                        raw_contents,
+                        truncated: false,
+                    };
+                    files
+                })
+            })
+            .expect("open window");
+            cx.subscribe(&files, move |_, event: &FilesEvent, _| {
+                if let FilesEvent::Definition(location) = event {
+                    events_sub.lock().expect("lock").push(location.clone());
+                }
+            })
+            .detach();
+            (window, files)
+        });
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        (visual, files, events)
+    }
+
+    fn wait_until(visual: &mut VisualTestContext, check: impl Fn(&mut VisualTestContext) -> bool) {
+        for _ in 0..200 {
+            visual.run_until_parked();
+            if check(visual) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition did not become true within timeout");
+    }
+
+    #[gpui_kit::test]
+    fn php_multiline_cmd_hover_click_and_passive_method_prefetch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let source = concat!(
+            "<?php\n",
+            "use App\\Models\\Invoice;\n",
+            "class OrderController {\n",
+            "    public function show(Invoice $invoice) {\n",
+            "        return $invoice->total();\n",
+            "    }\n",
+            "}\n",
+        )
+        .to_owned();
+        let invoice_offset = source.find("Invoice $invoice").expect("Invoice offset");
+        let total_offset = source.find("total()").expect("total offset");
+        let whitespace_offset = source.find("    public").expect("indent offset");
+
+        let server = MockDefinitionServer::start(Arc::new(|_target, req| {
+            let target = match req.query.line {
+                4 => DefinitionTarget {
+                    path: "app/Models/Invoice.php".into(),
+                    lines: SourceLines {
+                        start_line: 12,
+                        end_line: 12,
+                    },
+                },
+                5 => DefinitionTarget {
+                    path: "app/Models/Invoice.php".into(),
+                    lines: SourceLines {
+                        start_line: 34,
+                        end_line: 34,
+                    },
+                },
+                other => panic!("unexpected line {other}: {req:?}"),
+            };
+            (
+                "200 OK",
+                serde_json::to_string(&vec![target]).expect("json"),
+            )
+        }));
+
+        let (mut visual, files, emitted) = mount_php_panel(cx, server.conn.clone(), source);
+        let editor = files.read_with(&visual, |panel, _| {
+            panel.editor.clone().expect("editor created")
+        });
+
+        let (ws_bounds, invoice_first, invoice_mid, total_bounds) =
+            editor.read_with(&visual, |ed, _| {
+                (
+                    ed.range_to_bounds(&(whitespace_offset..whitespace_offset + 2))
+                        .expect("whitespace bounds"),
+                    ed.range_to_bounds(&(invoice_offset..invoice_offset + 1))
+                        .expect("Invoice first char bounds"),
+                    ed.range_to_bounds(&(invoice_offset + 3..invoice_offset + 4))
+                        .expect("Invoice mid char bounds"),
+                    ed.range_to_bounds(&(total_offset..total_offset + 5))
+                        .expect("total bounds"),
+                )
+            });
+
+        // 1. Cmd-hovering whitespace on line 4 sends zero requests.
+        visual.simulate_mouse_move(ws_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(200));
+        server.assert_no_request(&mut visual);
+
+        // 2. Cmd-hovering `Invoice` on line 4 (past line 1 + with line-number gutter)
+        //    fires one debounced `mode=hover` lookup at exact line 4, column 26.
+        visual.simulate_mouse_move(invoice_first.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 4);
+        assert_eq!(req.query.column, 26);
+
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+
+        // 3. Moving across another character of the same identifier sends zero extra requests.
+        visual.simulate_mouse_move(invoice_mid.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 4. Cmd-clicking the hovered identifier opens it exactly once with no range_error.
+        visual.simulate_click(invoice_mid.center(), Modifiers::command());
+        visual.run_until_parked();
+        let definitions = emitted.lock().expect("lock").clone();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].path, "app/Models/Invoice.php");
+        assert_eq!(
+            definitions[0].lines,
+            Some(SourceLines {
+                start_line: 12,
+                end_line: 12,
+            })
+        );
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.range_error.is_none());
+        });
+
+        // 5. Plain hover (no Cmd) on a non-method-call sends zero requests.
+        visual.simulate_mouse_move(invoice_first.center(), None, Modifiers::default());
+        visual.executor().advance_clock(Duration::from_millis(300));
+        server.assert_no_request(&mut visual);
+
+        // 6. Plain hover (no Cmd) on `$invoice->total()` triggers passive `mode=hover` prefetch.
+        visual.simulate_mouse_move(total_bounds.center(), None, Modifiers::default());
+        visual.executor().advance_clock(Duration::from_millis(160));
+        visual.run_until_parked();
+        visual.executor().advance_clock(Duration::from_millis(60));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 5);
+        assert_eq!(req.query.column, 26);
+    }
+
+    #[gpui_kit::test]
+    fn php_scrolled_immediate_cmd_click_hover_errors_and_modifier_release(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut source = String::from("<?php\n");
+        for i in 2..=44 {
+            source.push_str(&format!("// padding line {i}\n"));
+        }
+        let target_line = "        return $repo->findOrder();\n";
+        let find_offset = source.len() + target_line.find("findOrder").expect("findOrder");
+        source.push_str(target_line);
+        let error_line = "        return MissingClass::make();\n";
+        let missing_offset = source.len() + error_line.find("MissingClass").expect("MissingClass");
+        source.push_str(error_line);
+        for i in 47..=70 {
+            source.push_str(&format!("// trailing line {i}\n"));
+        }
+
+        let server = MockDefinitionServer::start(Arc::new(|_target, req| {
+            if req.query.line == 45 {
+                let target = DefinitionTarget {
+                    path: "app/Repositories/OrderRepository.php".into(),
+                    lines: SourceLines {
+                        start_line: 88,
+                        end_line: 88,
+                    },
+                };
+                (
+                    "200 OK",
+                    serde_json::to_string(&vec![target]).expect("json"),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    r#"{"error":"lsp failed"}"#.to_owned(),
+                )
+            }
+        }));
+
+        let (mut visual, files, emitted) = mount_php_panel(cx, server.conn.clone(), source);
+        let editor = files.read_with(&visual, |panel, _| {
+            panel.editor.clone().expect("editor created")
+        });
+
+        // Scroll far down past the first viewport so lines 45-46 are visible.
+        editor.update(&mut visual, |ed, cx| {
+            let height = ed.line_height().expect("line height after draw");
+            ed.set_scroll_offset(point(px(0.0), -height * 40.0), cx);
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (find_bounds, missing_first, missing_mid) = editor.read_with(&visual, |ed, _| {
+            (
+                ed.range_to_bounds(&(find_offset..find_offset + 9))
+                    .expect("scrolled findOrder bounds"),
+                ed.range_to_bounds(&(missing_offset..missing_offset + 1))
+                    .expect("scrolled MissingClass first char"),
+                ed.range_to_bounds(&(missing_offset + 5..missing_offset + 6))
+                    .expect("scrolled MissingClass mid char"),
+            )
+        });
+
+        // 1. Immediate Cmd-click on scrolled line 45 (no prior hover) sends `mode=first`
+        //    at exact line 45, column 23 and emits `FilesEvent::Definition`.
+        visual.simulate_click(find_bounds.center(), Modifiers::command());
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=first");
+        assert_eq!(req.query.line, 45);
+        assert_eq!(req.query.column, 23);
+
+        wait_until(&mut visual, |_| !emitted.lock().expect("lock").is_empty());
+        let definitions = emitted.lock().expect("lock").clone();
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].path, "app/Repositories/OrderRepository.php");
+        assert_eq!(
+            definitions[0].lines,
+            Some(SourceLines {
+                start_line: 88,
+                end_line: 88,
+            })
+        );
+
+        // 2. Cmd-hovering a symbol whose server lookup errors does NOT leave a sticky
+        //    `range_error` banner and caches the miss so moving within the identifier
+        //    sends zero additional requests.
+        visual.simulate_mouse_move(missing_first.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, req) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        assert_eq!(req.query.line, 46);
+        assert_eq!(req.query.column, 16);
+
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        files.read_with(&visual, |panel, _| {
+            assert!(
+                panel.range_error.is_none(),
+                "hover errors must not show a sticky range_error banner"
+            );
+        });
+        visual.simulate_mouse_move(missing_mid.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(150));
+        server.assert_no_request(&mut visual);
+
+        // 3. Releasing Cmd clears both `definition_lookup` and `EditorState` hover state.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+
+        files.update(&mut visual, |panel, cx| {
+            panel.php_modifiers_changed(Modifiers::default(), cx);
+        });
+        visual.run_until_parked();
+        files.read_with(&visual, |panel, _| {
+            assert!(panel.definition_lookup.is_none());
+        });
+        // Plain click after releasing Cmd must not jump to a definition.
+        visual.simulate_click(find_bounds.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(emitted.lock().expect("lock").len(), 1);
+
+        // 4. Cmd+Shift click on an actively Cmd-hovered symbol must clear hover state and NOT jump.
+        visual.simulate_mouse_move(find_bounds.center(), None, Modifiers::command());
+        visual.executor().advance_clock(Duration::from_millis(120));
+        let (target, _) = server.recv_request(&mut visual);
+        assert_eq!(target, "/api/files/definition?mode=hover");
+        wait_until(&mut visual, |v| {
+            files.read_with(v, |p, _| p.definition_lookup.is_some())
+        });
+        let cmd_shift = Modifiers {
+            shift: true,
+            ..Modifiers::command()
+        };
+        visual.simulate_click(find_bounds.center(), cmd_shift);
+        visual.run_until_parked();
+        assert_eq!(
+            emitted.lock().expect("lock").len(),
+            1,
+            "Cmd+Shift click must not jump to definition"
+        );
+
+        // 5. A pure single Cmd-click on the same symbol still jumps cleanly (reusing the cache).
+        visual.simulate_click(find_bounds.center(), Modifiers::command());
+        visual.run_until_parked();
+        assert_eq!(emitted.lock().expect("lock").len(), 2);
     }
 }
 

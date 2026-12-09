@@ -2639,23 +2639,21 @@ impl RightPanel {
     pub(crate) fn file_modifiers_changed(
         &self,
         modifiers: gpui_kit::Modifiers,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.surface_visible && self.tab == RightPanelTab::File {
-            self.files.update(cx, |panel, cx| {
-                if modifiers == gpui_kit::Modifiers::command() {
-                    panel.php_definition_at(window.mouse_position(), false, window, cx);
-                } else {
-                    panel.cancel_hover();
-                }
-            });
+            self.files
+                .update(cx, |panel, cx| panel.php_modifiers_changed(modifiers, cx));
         }
     }
 
     fn sync_surface_visibility(&mut self, cx: &mut Context<'_, Self>) {
         if !self.surface_visible || self.tab != RightPanelTab::File {
-            self.files.update(cx, |files, _| files.cancel_reveal());
+            self.files.update(cx, |files, cx| {
+                files.cancel_reveal();
+                files.cancel_hover(cx);
+            });
         }
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
         let (show_browser, show_device) =

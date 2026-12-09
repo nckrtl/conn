@@ -4316,6 +4316,9 @@ pub(crate) fn apply_thread_environment(
         ("T3_ACP_MCP_NODE", command),
         ("T3_ACP_MCP_ENDPOINT", server.url.as_str()),
         ("T3_ACP_MCP_AUTHORIZATION", auth),
+        // The stdio bridge prefers this one: a persisted MCP entry from another thread can
+        // still carry its own `T3_ACP_MCP_AUTHORIZATION`, but never this name.
+        ("CONN_ACP_MCP_AUTHORIZATION", auth),
     ] {
         env.retain(|(k, _)| k != name);
         env.push((name.to_owned(), value.to_owned()));
@@ -4377,20 +4380,22 @@ fn mcp_entries(
                     );
             }
             let env = |name: &str, value: String| obj().with("name", name).with("value", value);
+            let mut vars = vec![
+                // T3 sets it so an Electron executable runs as Node; this server's
+                // binary ignores it. Kept so the agent sees T3's environment list.
+                env("ELECTRON_RUN_AS_NODE", "1".into()),
+                env("T3_ACP_MCP_ENDPOINT", server.url.clone()),
+            ];
+            // Without it the bridge reads `CONN_ACP_MCP_AUTHORIZATION` from the agent's own
+            // environment (`apply_thread_environment`).
+            if !flavor.mcp_credential_from_process_env {
+                vars.push(env("T3_ACP_MCP_AUTHORIZATION", authorization));
+            }
             obj()
                 .with("name", server.name.clone())
                 .with("command", self_command.to_owned())
                 .with("args", J::Arr(vec![J::from("acp-mcp-bridge")]))
-                .with(
-                    "env",
-                    J::Arr(vec![
-                        // T3 sets it so an Electron executable runs as Node; this server's
-                        // binary ignores it. Kept so the agent sees T3's environment list.
-                        env("ELECTRON_RUN_AS_NODE", "1".into()),
-                        env("T3_ACP_MCP_ENDPOINT", server.url.clone()),
-                        env("T3_ACP_MCP_AUTHORIZATION", authorization),
-                    ]),
-                )
+                .with("env", J::Arr(vars))
         })
         .collect()
 }
@@ -6082,42 +6087,78 @@ mod mcp_tests {
         }
     }
 
-    /// As in T3 (#47463 only keeps user HTTP servers in the stdio list): agy before 1.5.26
-    /// advertises no `mcpCapabilities.http`, so Conn's server stays on the stdio bridge; 1.5.26
-    /// advertises it and gets the HTTP entry.
+    /// Conn diverges from T3 here: T3 sends agy 1.5.26+ Conn's server as HTTP with the bearer
+    /// in `headers`. Conn keeps agy on the stdio bridge on every version, and the entry carries
+    /// no bearer, because agy persists entries per conversation and resumes other threads'
+    /// conversations in the same process.
     #[test]
-    fn antigravity_uses_http_only_when_advertised() {
+    fn antigravity_gets_the_stdio_bridge_without_a_bearer() {
         let server = conn_provider::McpServer {
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer t".into())],
         };
-        let entry = |initialize: serde_json::Value| -> serde_json::Value {
+        for initialize in [
+            json!({"agentInfo": {"version": "1.5.25"},
+                "agentCapabilities": {"loadSession": true}}),
+            json!({"agentInfo": {"version": "1.5.26"},
+                "agentCapabilities": {"mcpCapabilities": {"http": true}}}),
+        ] {
             let entries = super::mcp_entries(
                 &crate::antigravity::ANTIGRAVITY,
                 std::slice::from_ref(&server),
                 "/bin/conn-server",
                 &initialize,
             );
-            serde_json::from_str(&entries[0].to_line()).unwrap()
+            let line = entries[0].to_line();
+            assert!(!line.contains("Bearer"), "{line}");
+            let entry: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                entry,
+                json!({"name": "conn", "command": "/bin/conn-server", "args": ["acp-mcp-bridge"],
+                "env": [
+                    {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
+                    {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"}
+                ]})
+            );
+        }
+    }
+
+    /// The agent's process carries the thread's bearer under both names: `acp-mcp-call`
+    /// reads T3's, the stdio bridge prefers Conn's.
+    #[test]
+    fn thread_environment_carries_both_credential_names() {
+        let server = conn_provider::McpServer {
+            device_tools: false,
+            name: "conn".into(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            headers: vec![("Authorization".into(), "Bearer own".into())],
         };
-        assert_eq!(
-            entry(json!({"agentInfo": {"version": "1.5.22"},
-                "agentCapabilities": {"loadSession": true}})),
-            json!({"name": "conn", "command": "/bin/conn-server", "args": ["acp-mcp-bridge"],
-            "env": [
-                {"name": "ELECTRON_RUN_AS_NODE", "value": "1"},
-                {"name": "T3_ACP_MCP_ENDPOINT", "value": "http://127.0.0.1:1/mcp"},
-                {"name": "T3_ACP_MCP_AUTHORIZATION", "value": "Bearer t"}
-            ]})
+        let mut env = vec![
+            (
+                "CONN_ACP_MCP_AUTHORIZATION".to_owned(),
+                "Bearer stale".to_owned(),
+            ),
+            ("PATH".to_owned(), "/bin".to_owned()),
+        ];
+        super::apply_thread_environment(
+            &mut env,
+            "thread-1",
+            std::slice::from_ref(&server),
+            "/bin/conn-server",
         );
-        assert_eq!(
-            entry(json!({"agentInfo": {"version": "1.5.26"},
-                "agentCapabilities": {"mcpCapabilities": {"http": true}}})),
-            json!({"type": "http", "name": "conn", "url": "http://127.0.0.1:1/mcp",
-                "headers": [{"name": "Authorization", "value": "Bearer t"}]})
-        );
+        let get = |name: &str| -> Vec<&str> {
+            env.iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(get("CONN_ACP_MCP_AUTHORIZATION"), ["Bearer own"]);
+        assert_eq!(get("T3_ACP_MCP_AUTHORIZATION"), ["Bearer own"]);
+        assert_eq!(get("T3_ACP_MCP_ENDPOINT"), ["http://127.0.0.1:1/mcp"]);
+        assert_eq!(get("T3CODE_THREAD_ID"), ["thread-1"]);
+        assert_eq!(get("PATH"), ["/bin"]);
     }
 }
 

@@ -1478,7 +1478,13 @@ pub static ANTIGRAVITY: Flavor = Flavor {
         subagent,
     }),
     tool_outlives_prompt: Some(tool_outlives_prompt),
-    mcp_over_http: true,
+    // T3 sends Conn's server as HTTP with the bearer in `headers` when agy offers HTTP
+    // (1.5.26+). Conn keeps agy on the stdio bridge with no bearer in the entry: agy 1.5.25
+    // persists entry `env` per conversation and resumes other threads' conversations on boot,
+    // so a persisted entry could win the process-wide `conn` name. The bridge inherits the
+    // owning `agy` process's `CONN_ACP_MCP_AUTHORIZATION` instead (README, "/mcp").
+    mcp_over_http: false,
+    mcp_credential_from_process_env: true,
     supports_image_prompts: true,
     rpc_failure,
     stdout_signal: Some(stdout_signal),

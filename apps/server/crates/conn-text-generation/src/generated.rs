@@ -68,8 +68,8 @@ pub(super) const REGENERATE_WITHOUT_PROJECT: &[Part] = &[
 ];
 
 /// The title's output schema, as T3 writes it for a CLI (`JSON.stringify(toJsonSchemaObject(...))`).
-pub(crate) const TITLE_OUTPUT_SCHEMA: &str = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"needsRefinement\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"needsRefinement\"],\"additionalProperties\":false}";
-pub(crate) const COMMIT_POLICIES: [&str; 2] = [
+pub const TITLE_OUTPUT_SCHEMA: &str = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"needsRefinement\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"needsRefinement\"],\"additionalProperties\":false}";
+pub const COMMIT_POLICIES: [&str; 2] = [
     "Use Conventional Commits when generating commit subjects. Prefer the narrowest accurate type and include a scope only when it is obvious from the diff. Start the description after the colon with a lowercase word, never a proper noun or acronym, because commitlint rejects a capitalized description.",
     "Follow the repository's established commit message style when examples are available.",
 ];
@@ -123,7 +123,7 @@ pub(super) const COMMIT_PROMPTS: [[&[Part]; 2]; 2] = [
         ],
     ],
 ];
-pub(crate) const COMMIT_SCHEMAS: [&str; 2] = [
+pub const COMMIT_SCHEMAS: [&str; 2] = [
     "{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"subject\",\"body\"],\"additionalProperties\":false}",
     "{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"branch\":{\"type\":\"string\"}},\"required\":[\"subject\",\"body\",\"branch\"],\"additionalProperties\":false}",
 ];
@@ -175,9 +175,9 @@ pub(super) const REVIEW_GUIDE_PREFERENCES: [&str; 2] = [
     "Follow these for tone, emphasis, ordering, and what to dwell on or skip. They do not change the JSON format, the coverage rule, or the rules on line numbers and excerpt ranges.",
 ];
 /// `DEFAULT_TEXT_GENERATION_MODEL`: the default text generation selection's model (Codex).
-pub(crate) const DEFAULT_TEXT_GENERATION_MODEL: &str = "gpt-6-luna";
+pub const DEFAULT_TEXT_GENERATION_MODEL: &str = "gpt-6-luna";
 /// `defaultTextGenerationModel` of the drivers that can write review guides, in T3's fallback order.
-pub(crate) const INVESTIGATING_DEFAULT_MODELS: [(&str, &str); 2] =
+pub const INVESTIGATING_DEFAULT_MODELS: [(&str, &str); 2] =
     [("codex", "gpt-6-luna"), ("claudeAgent", "claude-haiku-5-5")];
 /// The guide's output schema, as T3 writes it for a CLI.
-pub(crate) const REVIEW_GUIDE_OUTPUT_SCHEMA: &str = "{\"type\":\"object\",\"properties\":{\"stops\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attention\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"tradeoff\",\"contract\",\"product\",\"risk\",\"accessibility\"]},\"note\":{\"type\":\"string\"}},\"required\":[\"kind\",\"note\"],\"additionalProperties\":false},{\"type\":\"null\"}]},\"excerpts\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"new\",\"old\"]},\"start\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"end\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"caption\":{\"type\":\"string\"}},\"required\":[\"path\",\"side\",\"start\",\"end\",\"caption\"],\"additionalProperties\":false}},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}},\"required\":[\"path\",\"note\"],\"additionalProperties\":false}},\"notes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"path\",\"line\",\"title\",\"body\"],\"additionalProperties\":false}},\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"summary\",\"attention\",\"excerpts\",\"files\",\"notes\",\"questions\"],\"additionalProperties\":false}}},\"required\":[\"stops\"],\"additionalProperties\":false}";
+pub const REVIEW_GUIDE_OUTPUT_SCHEMA: &str = "{\"type\":\"object\",\"properties\":{\"stops\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attention\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"tradeoff\",\"contract\",\"product\",\"risk\",\"accessibility\"]},\"note\":{\"type\":\"string\"}},\"required\":[\"kind\",\"note\"],\"additionalProperties\":false},{\"type\":\"null\"}]},\"excerpts\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"side\":{\"type\":\"string\",\"enum\":[\"new\",\"old\"]},\"start\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"end\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"caption\":{\"type\":\"string\"}},\"required\":[\"path\",\"side\",\"start\",\"end\",\"caption\"],\"additionalProperties\":false}},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}},\"required\":[\"path\",\"note\"],\"additionalProperties\":false}},\"notes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991},\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"path\",\"line\",\"title\",\"body\"],\"additionalProperties\":false}},\"questions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\",\"summary\",\"attention\",\"excerpts\",\"files\",\"notes\",\"questions\"],\"additionalProperties\":false}}},\"required\":[\"stops\"],\"additionalProperties\":false}";

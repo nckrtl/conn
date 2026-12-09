@@ -51,7 +51,7 @@ impl SettingsStore {
                 message: format!("at most {MAX_MUTATIONS} mutations"),
             });
         }
-        let _writer = crate::lock(&self.writer);
+        let _writer = conn_support::lock(&self.writer);
         // A dry run on the file as it is, read only: a refused batch writes nothing, not even
         // the migrations `load` writes.
         let decoded = file::decode(&self.path);

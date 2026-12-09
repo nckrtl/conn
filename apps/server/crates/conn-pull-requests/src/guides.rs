@@ -3,7 +3,7 @@
 //! and T3's `statev2.sqlite` when a pull request has no row in `app.sqlite` yet.
 
 use super::{Failure, operation_error};
-use crate::{laravel_app::AppHandle, models::PullRequestReviewGuide as StoredReviewGuide};
+use conn_app_db::{AppHandle, models::PullRequestReviewGuide as StoredReviewGuide};
 use conn_contract::{PullRequestReviewGuide, from_json, to_json};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};

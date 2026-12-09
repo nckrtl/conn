@@ -1,0 +1,25 @@
+[package]
+name = "conn-settings"
+description = "Server settings persistence, redaction, secret references, and typed policy readers for Conn Server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-contract.workspace = true
+conn-engine.workspace = true
+conn-provider-support.workspace = true
+conn-support.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+conn-source-control.workspace = true
+
+[lints]
+workspace = true

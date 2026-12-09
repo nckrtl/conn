@@ -78,7 +78,7 @@ mod tests {
     use crate::{
         auth::Principal,
         table::Handler,
-        text_generation::tests::{Stub, fixture},
+        text_generation::test_util::{Stub, fixture},
     };
 
     fn caller(scopes: &[&str]) -> CallContext {

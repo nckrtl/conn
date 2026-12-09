@@ -157,9 +157,9 @@ fn wake_json(wake: &Wake, includes_remarks: bool, message_id: &str) -> Value {
 }
 
 /// T3's `providerFailureReason`: the provider's reason inside a `PullRequestOperationError`.
-fn failure_reason(failure: &crate::table::Failure) -> Option<String> {
+fn failure_reason(failure: &super::Failure) -> Option<String> {
     match failure {
-        crate::table::Failure::Fail(value)
+        super::Failure::Fail(value)
             if value["_tag"] == "PullRequestOperationError"
                 && value["cause"]["_tag"] == "PullRequestProviderError" =>
         {

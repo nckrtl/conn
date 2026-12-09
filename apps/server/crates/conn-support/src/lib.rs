@@ -28,6 +28,15 @@ pub fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().expect("mutex poisoned")
 }
 
+/// `CONN_SERVER_INERT=1`: a rehearsal copy of a state folder. The server imports, recovers and
+/// answers as usual, but no agent can run: it has no providers, the scheduled-task timer is
+/// off, it has no peer links, refuses pull request actions, and neither follows tasks in
+/// linked environments nor sweeps pull request watches.
+/// Runs it imported or recovers fail on the copy instead of doing the original's work twice.
+pub fn inert() -> bool {
+    std::env::var_os("CONN_SERVER_INERT").is_some_and(|v| v == "1")
+}
+
 /// A random version 4 UUID from the OS random source, lowercase and hyphenated, as
 /// `crypto.randomUUID` makes them.
 ///

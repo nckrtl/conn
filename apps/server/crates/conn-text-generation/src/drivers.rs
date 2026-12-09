@@ -1,7 +1,7 @@
 //! The two text generator APIs, as `textGeneratorDrivers.ts` calls them: OpenAI-compatible
 //! (`/chat/completions`, `/models`) and Anthropic (`/messages`, `/models` with pages).
 //!
-//! Calls go through `crate::services::http_client` (`laravel::http::client::Client`) with
+//! Calls go through `conn_app_services::http_client` (`laravel::http::client::Client`) with
 //! redirects disabled (`Policy::none()`) so a redirect can never carry the key to another
 //! origin, and with link-local SSRF protection enforced on both literal IPs and DNS answers.
 //! Errors are worded for the person who configured the generator and never hold the key.
@@ -12,7 +12,7 @@ use conn_contract::TextGeneratorModel;
 use conn_source_control::Secret;
 use serde_json::Value;
 
-use crate::services::http_client::{self, HttpRequest, HttpResponse, LinkLocal, Method};
+use conn_app_services::http_client::{self, HttpRequest, HttpResponse, LinkLocal, Method};
 
 use super::js;
 

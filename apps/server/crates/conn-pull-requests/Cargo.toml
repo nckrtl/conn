@@ -1,0 +1,35 @@
+[package]
+name = "conn-pull-requests"
+description = "GitHub pull request panel, issue routing, review guide generation, link sweeps, and PR watch loop for Conn Server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+test-util = []
+
+[dependencies]
+conn-app-db.workspace = true
+conn-contract.workspace = true
+conn-engine.workspace = true
+conn-provider.workspace = true
+conn-settings.workspace = true
+conn-source-control.workspace = true
+conn-support.workspace = true
+conn-text-generation.workspace = true
+conn-vcs.workspace = true
+laravel-rust.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

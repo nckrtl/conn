@@ -32,14 +32,7 @@ use crate::{
 /// Codex provider sends the same value in `initialize`, as the T3 server does.
 pub const CONTRACT_SERVER_VERSION: &str = conn_contract::T3_SERVER_VERSION;
 
-/// `CONN_SERVER_INERT=1`: a rehearsal copy of a state folder. The server imports, recovers and
-/// answers as usual, but no agent can run: it has no providers, the scheduled-task timer is
-/// off, it has no peer links, refuses pull request actions, and neither follows tasks in
-/// linked environments nor sweeps pull request watches.
-/// Runs it imported or recovers fail on the copy instead of doing the original's work twice.
-pub fn inert() -> bool {
-    std::env::var_os("CONN_SERVER_INERT").is_some_and(|v| v == "1")
-}
+pub use conn_support::inert;
 
 /// Orbit writes this root-owned file before an Instance's first boot, and rewrites it when it
 /// renames an Instance (`crate::reload` re-reads it).
@@ -64,7 +57,7 @@ pub struct Environment {
     pub state_dir: PathBuf,
     /// The No project's folder (`--scratch-dir`, default `<state_dir>/scratch`).
     pub scratch_dir: PathBuf,
-    pub settings: SettingsStore,
+    pub settings: Arc<SettingsStore>,
     pub keybindings: KeybindingsStore,
     /// Sessions and pairing links (`auth.json`).
     pub auth: Arc<AuthStore>,
@@ -138,7 +131,7 @@ impl Environment {
             cwd,
             state_dir: state_dir.to_owned(),
             scratch_dir: state_dir.join("scratch"),
-            settings: SettingsStore::open(state_dir.join("settings.json")),
+            settings: Arc::new(SettingsStore::open(state_dir.join("settings.json"))),
             keybindings: KeybindingsStore::open(state_dir.join("keybindings.json")),
             auth,
         })

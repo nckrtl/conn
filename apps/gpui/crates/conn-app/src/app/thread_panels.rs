@@ -299,6 +299,8 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
 
     let api_addon = RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned());
     let mcp_addon = RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned());
+    let linked_items_addon =
+        RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
         let old_active = thread.active;
         let mut new_active = None;
@@ -309,6 +311,8 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
                     *tab = api_addon.clone();
                 } else if *tab == RightPanelTab::Mcp {
                     *tab = mcp_addon.clone();
+                } else if *tab == RightPanelTab::LinkedItems {
+                    *tab = linked_items_addon.clone();
                 }
             }
             let target_idx = if matches!(surface, SavedSurface::Browser { .. }) {
@@ -445,6 +449,35 @@ mod tests {
             ]
         );
         assert_eq!(saved_mcp.threads[0].active, Some(1));
+
+        // Legacy LinkedItems tab normalizes to `linked-items-addon` and deduplicates cleanly.
+        let linked_addon =
+            RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned());
+        let mut saved_linked = saved_with(
+            vec![
+                SavedSurface::Panel {
+                    tab: RightPanelTab::LinkedItems,
+                },
+                SavedSurface::Panel {
+                    tab: linked_addon.clone(),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ],
+            Some(2),
+        );
+        normalize_retired_panel_tabs(&mut saved_linked);
+        assert_eq!(
+            saved_linked.threads[0].tabs,
+            vec![
+                SavedSurface::Panel { tab: linked_addon },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ]
+        );
+        assert_eq!(saved_linked.threads[0].active, Some(1));
     }
 
     #[test]

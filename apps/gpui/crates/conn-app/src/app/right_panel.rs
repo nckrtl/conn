@@ -742,8 +742,8 @@ impl ConnApp {
     }
 
     /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`, `RightPanelTab::Mcp` →
-    /// `Addon("mcp-addon")`), or Tasks when the shown thread has no project and `tab` is an add-on
-    /// that needs one.
+    /// `Addon("mcp-addon")`, `RightPanelTab::LinkedItems` → `Addon("linked-items-addon")`), or
+    /// Tasks when the shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
             RightPanelTab::Api => {
@@ -751,6 +751,9 @@ impl ConnApp {
             }
             RightPanelTab::Mcp => {
                 RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned())
+            }
+            RightPanelTab::LinkedItems => {
+                RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned())
             }
             other => other,
         };
@@ -1025,6 +1028,10 @@ pub(crate) fn resolve_menu_shortcut_tab(
     }
     if tab == RightPanelTab::Mcp {
         return crate::panels::mcp_client_addon(addons)
+            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
+    }
+    if tab == RightPanelTab::LinkedItems {
+        return crate::panels::linked_items_addon(addons)
             .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
     }
     Some(tab)

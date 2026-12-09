@@ -24,6 +24,9 @@ pub(crate) const MANIFEST_FILENAME: &str = "conn-panel.json";
 /// The API Client add-on (`apps/gpui/panels/api`) that `scripts/bundle-app.sh` ships in the app bundle.
 pub(crate) const API_CLIENT_ADDON_ID: &str = "api-addon";
 
+/// The Linked items add-on (`apps/gpui/panels/linked-items`) shipped in the app bundle.
+pub(crate) use super::web_host_bridge::LINKED_ITEMS_ADDON_ID;
+
 /// The panel id agents used for the API Client before it shipped as `api-addon`.
 pub(crate) const LEGACY_API_PANEL_ID: &str = "api";
 

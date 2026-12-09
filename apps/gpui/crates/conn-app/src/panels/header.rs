@@ -231,20 +231,23 @@ pub(crate) fn panel_menu_items(
 ) -> Vec<PanelMenuItem> {
     let api_client = super::api_client_addon(addons);
     let mcp_client = super::mcp_client_addon(addons);
-    // Keep the API and MCP shortcuts, but let an explicit profile order place their rows among
-    // add-ons.
+    let linked_items = super::linked_items_addon(addons);
+    // Keep the native shortcuts, but let an explicit profile order place their rows among add-ons.
     let addons_in_native_slots = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter_map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // The bundled add-ons own the API and MCP menu slots and shortcuts (native
-            // conn-panel-api and conn-panel-mcp were retired in favor of the web panels).
-            if matches!(tab, RightPanelTab::Api | RightPanelTab::Mcp) {
-                let addon = if tab == RightPanelTab::Api {
-                    api_client?
-                } else {
-                    mcp_client?
+            // Bundled web panels own the API, MCP, and Linked items menu slots and shortcuts.
+            if matches!(
+                tab,
+                RightPanelTab::Api | RightPanelTab::Mcp | RightPanelTab::LinkedItems
+            ) {
+                let addon = match tab {
+                    RightPanelTab::Api => api_client?,
+                    RightPanelTab::Mcp => mcp_client?,
+                    RightPanelTab::LinkedItems => linked_items?,
+                    _ => unreachable!(),
                 };
                 if !addons_in_native_slots || (!has_project && addon.manifest.needs_project) {
                     return None;
@@ -281,7 +284,9 @@ pub(crate) fn panel_menu_items(
         }
         let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
         let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        if (is_api || is_mcp) && addons_in_native_slots {
+        let is_linked_items =
+            linked_items.is_some_and(|client| client.manifest.id == addon.manifest.id);
+        if (is_api || is_mcp || is_linked_items) && addons_in_native_slots {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -294,6 +299,8 @@ pub(crate) fn panel_menu_items(
                 RightPanelTab::Api.menu_shortcut()
             } else if is_mcp {
                 RightPanelTab::Mcp.menu_shortcut()
+            } else if is_linked_items {
+                RightPanelTab::LinkedItems.menu_shortcut()
             } else {
                 ""
             },
@@ -1645,6 +1652,41 @@ mod tests {
                 ("MCP Client", RightPanelTab::Mcp.menu_shortcut())
             ]
         );
+    }
+
+    #[test]
+    fn bundled_linked_items_addon_owns_menu_slot_and_l_shortcut() {
+        let shipped_linked =
+            sample_addon("linked-items-addon", "Linked items", Some("link"), false);
+        let addons = vec![shipped_linked];
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("linked-items-addon".to_owned()));
+
+        let l_tab = crate::app::resolve_menu_shortcut_tab("l", &addons);
+        assert_eq!(
+            l_tab,
+            Some(RightPanelTab::Addon("linked-items-addon".to_owned()))
+        );
+        assert_eq!(
+            panel_tab_label(l_tab.as_ref().expect("l tab"), &addons),
+            "Linked items"
+        );
+
+        for has_project in [true, false] {
+            let items = panel_menu_items(&available, &addons, has_project);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.tab == RightPanelTab::LinkedItems),
+                "retired native RightPanelTab::LinkedItems must not appear"
+            );
+            let rows: Vec<_> = items
+                .iter()
+                .filter(|item| item.tab == RightPanelTab::Addon("linked-items-addon".to_owned()))
+                .collect();
+            assert_eq!(rows.len(), 1, "has_project={has_project}");
+            assert_eq!(rows[0].shortcut, RightPanelTab::LinkedItems.menu_shortcut());
+        }
     }
 
     #[test]

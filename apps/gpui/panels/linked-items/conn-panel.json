@@ -1,0 +1,87 @@
+{
+  "id": "linked-items-addon",
+  "name": "Linked items",
+  "icon": "link",
+  "needsProject": false,
+  "entry": "dist/index.html",
+  "webmcp": true,
+  "capabilities": [
+    "conn.rpc.linked_items",
+    "conn.events.linked_items",
+    "conn.host.actions"
+  ],
+  "tools": [
+    {
+      "name": "list_linked_items",
+      "description": "List the active thread's linked pull requests (including stack chains) and linked issues.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "link_pull_request",
+      "description": "Link a pull request to the active thread by URL or PR number (e.g. '#123').",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "description": "Full pull request URL or PR number such as '#123'."
+          }
+        },
+        "required": ["input"]
+      }
+    },
+    {
+      "name": "unlink_pull_request",
+      "description": "Unlink a pull request from the active thread.",
+      "annotations": {
+        "destructiveHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string" },
+          "repository": { "type": "string" },
+          "number": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["host", "repository", "number"]
+      }
+    },
+    {
+      "name": "set_watch",
+      "description": "Enable or disable watch mode for a linked pull request on the active thread.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string" },
+          "repository": { "type": "string" },
+          "number": { "type": "integer", "minimum": 1 },
+          "enabled": { "type": "boolean" },
+          "until": { "type": "string", "enum": ["checks", "merged"] }
+        },
+        "required": ["host", "repository", "number", "enabled"]
+      }
+    },
+    {
+      "name": "open_pull_request",
+      "description": "Open a linked pull request in Conn's Pull request panel.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host": { "type": "string" },
+          "repository": { "type": "string" },
+          "number": { "type": "integer", "minimum": 1 },
+          "url": { "type": "string" },
+          "projectId": { "type": "string" }
+        },
+        "required": ["host", "repository", "number"]
+      }
+    }
+  ]
+}

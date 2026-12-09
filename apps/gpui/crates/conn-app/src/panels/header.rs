@@ -230,17 +230,23 @@ pub(crate) fn panel_menu_items(
     has_project: bool,
 ) -> Vec<PanelMenuItem> {
     let api_client = super::api_client_addon(addons);
-    // Keep the API shortcut, but let an explicit profile order place its row among add-ons.
-    let api_in_native_slot = !addons.iter().any(|addon| addon.manifest.order.is_some());
+    let mcp_client = super::mcp_client_addon(addons);
+    // Keep the API and MCP shortcuts, but let an explicit profile order place their rows among
+    // add-ons.
+    let addons_in_native_slots = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
         .filter_map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // The API add-on owns the API menu slot and shortcut (native conn-panel-api was
-            // retired in favor of the bundled `api-addon` web panel).
-            if tab == RightPanelTab::Api {
-                let addon = api_client?;
-                if !api_in_native_slot || (!has_project && addon.manifest.needs_project) {
+            // The bundled add-ons own the API and MCP menu slots and shortcuts (native
+            // conn-panel-api and conn-panel-mcp were retired in favor of the web panels).
+            if matches!(tab, RightPanelTab::Api | RightPanelTab::Mcp) {
+                let addon = if tab == RightPanelTab::Api {
+                    api_client?
+                } else {
+                    mcp_client?
+                };
+                if !addons_in_native_slots || (!has_project && addon.manifest.needs_project) {
                     return None;
                 }
                 let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -274,7 +280,8 @@ pub(crate) fn panel_menu_items(
             continue;
         }
         let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        if is_api && api_in_native_slot {
+        let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
+        if (is_api || is_mcp) && addons_in_native_slots {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -285,6 +292,8 @@ pub(crate) fn panel_menu_items(
             icon: addon.icon_path(),
             shortcut: if is_api {
                 RightPanelTab::Api.menu_shortcut()
+            } else if is_mcp {
+                RightPanelTab::Mcp.menu_shortcut()
             } else {
                 ""
             },

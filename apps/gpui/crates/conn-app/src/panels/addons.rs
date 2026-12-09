@@ -280,6 +280,7 @@ pub(crate) fn addon_icon_path(icon: Option<&str>) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "globe" | "web" => "superhero/globe.svg",
         "orbit" => "brand/orbit.svg",
+        "mcp" => "brand/mcp.svg",
         "plug" | "plugin" | "connector" => "superhero/plug.svg",
         "webhook" | "api" => "superhero/webhook.svg",
         "database" | "db" => "superhero/database.svg",
@@ -1243,6 +1244,8 @@ mod tests {
         for name in [
             None,
             Some("globe"),
+            Some("orbit"),
+            Some("mcp"),
             Some("plug"),
             Some("webhook"),
             Some("database"),

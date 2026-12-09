@@ -1420,7 +1420,10 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             "database starts unmounted"
         );
         #[cfg(feature = "panel-mcp")]
-        assert!(panel.mcp_for_test().is_none(), "mcp starts unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::MCP_ADDON_ID),
+            "mcp-addon starts unmounted"
+        );
         assert!(
             !panel.pull_requests_mounted_for_test(),
             "pull requests inbox starts unmounted"
@@ -1485,7 +1488,10 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             "database stays unmounted"
         );
         #[cfg(feature = "panel-mcp")]
-        assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::MCP_ADDON_ID),
+            "mcp-addon stays unmounted"
+        );
         assert!(
             !panel.pull_requests_mounted_for_test(),
             "pull requests inbox stays unmounted"
@@ -1511,10 +1517,13 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             "database stays unmounted"
         );
         #[cfg(feature = "panel-mcp")]
-        assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::MCP_ADDON_ID),
+            "mcp-addon stays unmounted"
+        );
     });
 
-    // Opening MCP mounts only MCP.
+    // Opening the legacy MCP tab normalizes to `mcp-addon` without mounting Database.
     #[cfg(feature = "panel-mcp")]
     {
         cx.update(|cx| {
@@ -1525,7 +1534,11 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         render_frames(cx, window);
         cx.read(|cx| {
             let panel = app.read(cx).right_panel_for_test().read(cx);
-            assert!(panel.mcp_for_test().is_some(), "mcp mounted on tab open");
+            assert_eq!(
+                app.read(cx).layout().right_panel_tab,
+                RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned()),
+                "legacy MCP tab normalizes to mcp-addon"
+            );
             #[cfg(feature = "panel-database")]
             assert!(
                 panel.database_for_test().is_none(),
@@ -1628,7 +1641,7 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
         assert!(!panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID));
         assert!(panel.database_for_test().is_none());
         #[cfg(feature = "panel-mcp")]
-        assert!(panel.mcp_for_test().is_none());
+        assert!(!panel.addon_mounted_for_test(crate::panels::addons::MCP_ADDON_ID));
         assert!(!panel.pull_requests_mounted_for_test());
         assert!(!panel.diff_mounted_for_test());
         assert!(!panel.device_mounted_for_test());
@@ -1663,7 +1676,10 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
             "api-addon stays unmounted"
         );
         #[cfg(feature = "panel-mcp")]
-        assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::MCP_ADDON_ID),
+            "mcp-addon stays unmounted"
+        );
         assert!(
             !panel.pull_requests_mounted_for_test(),
             "pull requests stays unmounted"
@@ -2297,7 +2313,7 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
     let store_file = temp.path().join("mcp.json");
     let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
     let _bundle = crate::panels::addons::set_test_bundled_panels_dir(Some(resources));
-    let _store = conn_panel_mcp::set_test_store_path(store_file.clone());
+    let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
 
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
@@ -2344,12 +2360,6 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
         cx.run_until_parked();
         rx.try_recv().expect("answered").panel
     };
-    let native = |cx: &mut TestAppContext| {
-        cx.read(|cx| {
-            let panel = app.read(cx).right_panel_for_test().read(cx).mcp_for_test();
-            panel.map(|mcp| mcp.read(cx).agent_state_for_test())
-        })
-    };
     let laravel = json!({
         "mcpServer": {
             "name": "Laravel",
@@ -2393,10 +2403,6 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             && persisted.contains("Bearer s3cret"),
         "{persisted}"
     );
-    assert!(
-        native(cx).is_none(),
-        "the native panel is not mounted for web add-on preparation"
-    );
     let saved_project = |key: &str| {
         serde_json::from_str::<conn_mcp_client::store::McpServerStore>(
             &std::fs::read_to_string(&store_file).expect("store file"),
@@ -2435,7 +2441,6 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
                 .addon_mounted_for_test("mcp-addon")
         );
     });
-    assert!(native(cx).is_none(), "the native panel never connected");
     let saved = saved_project(selected_project).expect("project servers");
     let server = saved.selected().expect("selected").clone();
     assert_eq!(
@@ -2577,7 +2582,6 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
         json!({ "mcpCall": { "tool": "search", "arguments": { "q": "x" } } }),
     );
     assert!(!response.ok && response.mcp_call.is_none(), "{response:?}");
-    assert!(native(cx).is_none(), "the native panel never connected");
     assert_eq!(
         saved_project(selected_project).and_then(|p| p.selected_id),
         Some(server.id.clone()),
@@ -2612,7 +2616,6 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             std::fs::read(&store_file).expect("read after ro"),
             before_bytes
         );
-        assert!(native(cx).is_none(), "the native panel never connected");
         let saved = saved_project(selected_project).expect("project servers");
         assert!(saved.servers.iter().all(|s| s.name != "Other"), "undone");
         assert_eq!(saved.selected_id.as_deref(), Some(server.id.as_str()));

@@ -333,20 +333,19 @@ impl ConnApp {
             return Self::handle_addon_panel_request(this, request, owner, window_handle, resp, cx)
                 .await;
         }
-        #[cfg(feature = "panel-mcp")]
         if request.panel == AgentPanelKind::Mcp
             && (request.mcp_server.is_some() || request.mcp_call.is_some())
         {
-            if this
-                .update(cx, |app, cx| app.mcp_addon_installed(cx))
-                .unwrap_or(false)
+            #[cfg(feature = "panel-mcp")]
             {
+                let _ = this.update(cx, |app, cx| app.ensure_mcp_addon_loaded(cx));
                 return Self::handle_mcp_via_addon(this, request, owner, window_handle, resp, cx)
                     .await;
             }
-            if !on_thread {
+            #[cfg(not(feature = "panel-mcp"))]
+            {
                 resp.ok = false;
-                resp.error = Some("Background MCP actions require the packaged MCP add-on; open the thread to use the native MCP panel.".into());
+                resp.error = Some("The MCP panel is not enabled in this build.".to_owned());
                 return resp;
             }
         }
@@ -400,15 +399,6 @@ impl ConnApp {
                     }
                 }
             }),
-            AgentPanelKind::Mcp => {
-                if let Some(call) = request.mcp_call {
-                    Some(crate::panels::AgentPanelAction::McpCall(call))
-                } else {
-                    request
-                        .mcp_server
-                        .map(crate::panels::AgentPanelAction::McpConnect)
-                }
-            }
             // A named tab is one of this thread's desktop tabs (the server checked it is hosted):
             // show that one instead of the tab the Browser panel showed last.
             AgentPanelKind::Browser => {
@@ -435,6 +425,7 @@ impl ConnApp {
             }
             AgentPanelKind::Diff
             | AgentPanelKind::Files
+            | AgentPanelKind::Mcp
             | AgentPanelKind::Terminal
             | AgentPanelKind::Addon => None,
         };
@@ -467,28 +458,6 @@ impl ConnApp {
                     Err(_) => {
                         resp.ok = false;
                         resp.error = Some("Database query cancelled.".to_owned());
-                    }
-                },
-                Ok(Ok(crate::panels::AgentPanelDispatch::McpCall(rx))) => match rx.await {
-                    Ok(Ok(call_res)) => resp.mcp_call = Some(call_res),
-                    Ok(Err(err)) => {
-                        resp.ok = false;
-                        resp.error = Some(err);
-                    }
-                    Err(_) => {
-                        resp.ok = false;
-                        resp.error = Some("MCP tool call cancelled.".to_owned());
-                    }
-                },
-                Ok(Ok(crate::panels::AgentPanelDispatch::McpConnect(rx))) => match rx.await {
-                    Ok(Ok(mcp_res)) => resp.mcp = Some(mcp_res),
-                    Ok(Err(err)) => {
-                        resp.ok = false;
-                        resp.error = Some(err);
-                    }
-                    Err(_) => {
-                        resp.ok = false;
-                        resp.error = Some("MCP connect cancelled.".to_owned());
                     }
                 },
                 _ => {
@@ -582,7 +551,7 @@ impl ConnApp {
                                 crate::panels::addons::current_mcp_addon_route(&app.panel_addons),
                                 crate::panels::addons::McpAddonRoute::Official(_)
                             )
-                            && let Err(error) = conn_panel_mcp::verify_store_readable()
+                            && let Err(error) = conn_mcp_client::disk::verify_store_readable()
                         {
                             host.report_tool_error(
                                 &tool_name,
@@ -621,12 +590,11 @@ impl ConnApp {
         resp
     }
 
-    /// Whether legacy MCP actions go to the MCP add-on route rather than the native panel.
-    /// Re-scans once when no add-on with its id is cached, so only a truly absent add-on keeps
-    /// the native panel; an overridden or incomplete one fails in [`Self::handle_mcp_via_addon`].
+    /// Re-scans panel add-ons once when `mcp-addon` is not yet cached so newly staged add-ons are
+    /// discovered before [`Self::handle_mcp_via_addon`] resolves the route.
     #[cfg(feature = "panel-mcp")]
-    fn mcp_addon_installed(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        use crate::panels::addons::{MCP_ADDON_ID, McpAddonRoute, current_mcp_addon_route};
+    fn ensure_mcp_addon_loaded(&mut self, cx: &mut Context<'_, Self>) {
+        use crate::panels::addons::MCP_ADDON_ID;
         if !self
             .panel_addons
             .iter()
@@ -634,7 +602,6 @@ impl ConnApp {
         {
             self.reload_panel_addons(cx);
         }
-        current_mcp_addon_route(&self.panel_addons) != McpAddonRoute::Absent
     }
 
     /// Runs a legacy `mcp_connect` / `mcp_call` in the MCP add-on: the native store saves or
@@ -691,7 +658,7 @@ impl ConnApp {
                     let prepared = app.right_panel.update(cx, |panel, cx| {
                         panel.prepare_mcp_addon_action(
                             Some(project_key.as_str()),
-                            conn_panel_mcp::AgentSelectionPolicy::Preserve,
+                            conn_mcp_client::disk::AgentSelectionPolicy::Preserve,
                             request.mcp_server,
                             request.mcp_call,
                             window,
@@ -745,7 +712,7 @@ impl ConnApp {
                 let prepared = app.right_panel.update(cx, |panel, cx| {
                     panel.prepare_mcp_addon_action(
                         Some(project_key.as_str()),
-                        conn_panel_mcp::AgentSelectionPolicy::Select,
+                        conn_mcp_client::disk::AgentSelectionPolicy::Select,
                         request.mcp_server,
                         request.mcp_call,
                         window,

@@ -391,7 +391,7 @@ fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::b
         return None;
     }
     let (sessions, mut events) = conn_mcp_client::McpSessions::new();
-    let path = conn_panel_mcp::store_path()?;
+    let path = conn_mcp_client::disk::store_path()?;
     let read_path = path.clone();
     let bridge = McpBridge::new(
         sessions,

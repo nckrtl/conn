@@ -107,8 +107,6 @@ pub(crate) mod header;
 use conn_panel_laravel_toolbar as laravel_toolbar;
 use conn_theme::highlight;
 pub(crate) mod linked_items;
-#[cfg(feature = "panel-mcp")]
-use conn_panel_mcp as mcp;
 mod pull_request;
 mod tasks;
 pub(crate) use conn_panel_terminal as terminal;
@@ -149,8 +147,6 @@ use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
 #[cfg(feature = "panel-laravel-toolbar")]
 use self::laravel_toolbar::LaravelToolbarEvent;
 use self::linked_items::LinkedItemsPanel;
-#[cfg(feature = "panel-mcp")]
-use self::mcp::McpPanel;
 use self::pull_request::PullRequestPanel;
 use self::tasks::TasksPanel;
 use self::terminal::TerminalPanel;
@@ -159,15 +155,11 @@ use crate::a11y::ConnA11yExt as _;
 /// Whether a right-panel surface is compiled into this build.
 #[must_use]
 pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
-    if matches!(tab, RightPanelTab::Api) {
+    if matches!(tab, RightPanelTab::Api | RightPanelTab::Mcp) {
         return false;
     }
     #[cfg(not(feature = "panel-database"))]
     if matches!(tab, RightPanelTab::Database) {
-        return false;
-    }
-    #[cfg(not(feature = "panel-mcp"))]
-    if matches!(tab, RightPanelTab::Mcp) {
         return false;
     }
     let _ = tab;
@@ -181,6 +173,14 @@ pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons:
     addons
         .iter()
         .find(|addon| addon.manifest.id == addons::API_CLIENT_ADDON_ID)
+}
+
+/// The MCP add-on that stands in for the retired native MCP panel (menu row and `I` shortcut).
+#[must_use]
+pub(crate) fn mcp_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    addons
+        .iter()
+        .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
 }
 
 /// What the right panel asks of the shell.
@@ -267,13 +267,9 @@ pub(crate) enum AgentPanelAction {
         owner: conn_state::PanelOwner,
         sql: String,
     },
-    McpConnect(conn_contract::AgentPanelMcpServer),
-    McpCall(conn_contract::AgentPanelMcpCall),
     /// Lazily mounts the opt-in declarative browser panel when an agent calls
     /// `panel_open(panel: "browser", ...)` while `CONN_DECLARATIVE_BROWSER` is active.
-    OpenDeclarativeBrowser {
-        tab_id: Option<BrowserTabId>,
-    },
+    OpenDeclarativeBrowser { tab_id: Option<BrowserTabId> },
 }
 
 /// Outcome of [`RightPanel::dispatch_agent_action`].
@@ -282,8 +278,6 @@ pub(crate) enum AgentPanelDispatch {
     Database(
         tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelDatabaseResult, String>>,
     ),
-    McpConnect(tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpResult, String>>),
-    McpCall(tokio::sync::oneshot::Receiver<Result<conn_contract::AgentPanelMcpCallResult, String>>),
 }
 
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
@@ -358,8 +352,6 @@ pub struct RightPanel {
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
-    #[cfg(feature = "panel-mcp")]
-    mcp: Option<Entity<McpPanel>>,
     tasks: Entity<TasksPanel>,
     pull_request: Entity<PullRequestPanel>,
     pull_requests: Option<Entity<pull_request::inbox::PullRequestInbox>>,
@@ -537,8 +529,6 @@ impl RightPanel {
             addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
-            #[cfg(feature = "panel-mcp")]
-            mcp: None,
             tasks,
             pull_request,
             pull_requests: None,
@@ -1509,7 +1499,8 @@ impl RightPanel {
         });
         let visible = self.surface_visible
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID));
+                || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
+                || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -1867,15 +1858,15 @@ impl RightPanel {
     pub(crate) fn prepare_mcp_addon_action(
         &mut self,
         project_key: Option<&str>,
-        selection: conn_panel_mcp::AgentSelectionPolicy,
+        selection: conn_mcp_client::disk::AgentSelectionPolicy,
         server: Option<conn_contract::AgentPanelMcpServer>,
         call: Option<conn_contract::AgentPanelMcpCall>,
         window: &mut Window,
-        cx: &mut Context<'_, Self>,
+        _cx: &mut Context<'_, Self>,
     ) -> Result<addons::McpAddonAction, String> {
         let named = |name: Option<&String>| name.is_some_and(|name| !name.trim().is_empty());
         if let Some(call) = call.as_ref().filter(|call| !named(call.server.as_ref())) {
-            conn_panel_mcp::verify_store_readable()?;
+            conn_mcp_client::disk::verify_store_readable()?;
             return Ok(addons::McpAddonAction::Call {
                 server_id: None,
                 call: call.clone(),
@@ -1886,8 +1877,8 @@ impl RightPanel {
             .map(str::to_owned)
             .or_else(|| self.mcp_project_key.clone())
             .ok_or_else(|| "MCP panel has no active environment owner.".to_owned())?;
-        let outcome = match (call, server) {
-            (Some(call), _) => conn_panel_mcp::prepare_agent_call_server_on_disk(
+        match (call, server) {
+            (Some(call), _) => conn_mcp_client::disk::prepare_agent_call_server_on_disk(
                 &resolved_key,
                 selection,
                 call.server.as_deref(),
@@ -1897,17 +1888,12 @@ impl RightPanel {
                 call,
             }),
             (None, Some(spec)) => {
-                conn_panel_mcp::prepare_agent_server_on_disk(&resolved_key, selection, spec)
+                let spec = agent_mcp_server(spec);
+                conn_mcp_client::disk::prepare_agent_server_on_disk(&resolved_key, selection, &spec)
                     .map(|server_id| addons::McpAddonAction::Connect { server_id })
             }
             (None, None) => Err("Missing MCP server or call.".to_owned()),
-        };
-        if outcome.is_ok()
-            && let Some(mcp) = self.mcp.clone()
-        {
-            mcp.update(cx, |panel, cx| panel.reload_store_from_disk(cx));
         }
-        outcome
     }
 
     /// Mounts the Database panel on first use with the latest theme tokens, owner, linked
@@ -1935,24 +1921,6 @@ impl RightPanel {
         });
         self.database = Some(database.clone());
         database
-    }
-
-    /// Mounts the MCP panel on first use with the latest theme tokens and project context.
-    #[cfg(feature = "panel-mcp")]
-    fn ensure_mcp(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> Entity<McpPanel> {
-        if let Some(mcp) = &self.mcp {
-            return mcp.clone();
-        }
-        let tokens = self.tokens.clone();
-        let mcp = cx.new(|cx| McpPanel::new(tokens, window, cx));
-        let project = self.mcp_project_key.clone();
-        let root = self.workspace_root.clone().filter(|_| {
-            self.linked_environment.is_none()
-                && matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
-        });
-        mcp.update(cx, |p, cx| p.set_project(project, root, cx));
-        self.mcp = Some(mcp.clone());
-        mcp
     }
 
     /// Mounts the Pull Requests inbox on first use with the latest theme tokens and connection.
@@ -2118,38 +2086,6 @@ impl RightPanel {
                     ))
                 }
             }
-            AgentPanelAction::McpConnect(spec) => {
-                #[cfg(feature = "panel-mcp")]
-                {
-                    let mcp = self.ensure_mcp(window, cx);
-                    AgentPanelDispatch::McpConnect(
-                        mcp.update(cx, |panel, cx| panel.run_agent_connect(spec, cx)),
-                    )
-                }
-                #[cfg(not(feature = "panel-mcp"))]
-                {
-                    let _ = (spec, window, cx);
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(Err("The MCP panel is not enabled in this build.".to_owned()));
-                    AgentPanelDispatch::McpConnect(rx)
-                }
-            }
-            AgentPanelAction::McpCall(call) => {
-                #[cfg(feature = "panel-mcp")]
-                {
-                    let mcp = self.ensure_mcp(window, cx);
-                    AgentPanelDispatch::McpCall(
-                        mcp.update(cx, |panel, cx| panel.run_agent_call(call, cx)),
-                    )
-                }
-                #[cfg(not(feature = "panel-mcp"))]
-                {
-                    let _ = (call, window, cx);
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(Err("The MCP panel is not enabled in this build.".to_owned()));
-                    AgentPanelDispatch::McpCall(rx)
-                }
-            }
             AgentPanelAction::OpenDeclarativeBrowser { tab_id } => {
                 if declarative_browser::is_enabled() {
                     let owner_key = self.declarative_owner_key();
@@ -2297,11 +2233,6 @@ impl RightPanel {
         self.database.clone()
     }
 
-    #[cfg(all(test, feature = "panel-mcp"))]
-    pub(crate) fn mcp_for_test(&self) -> Option<Entity<McpPanel>> {
-        self.mcp.clone()
-    }
-
     #[cfg(test)]
     pub(crate) fn pull_requests_mounted_for_test(&self) -> bool {
         self.pull_requests.is_some()
@@ -2420,10 +2351,6 @@ impl RightPanel {
         if let Some(database) = &self.database {
             database.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
-        #[cfg(feature = "panel-mcp")]
-        if let Some(mcp) = &self.mcp {
-            mcp.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        }
         self.tasks
             .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         self.pull_request
@@ -2521,15 +2448,6 @@ impl RightPanel {
         if self.project_id != project_id || self.workspace_root != workspace_root {
             let key = project_id.clone();
             for_each_project_panel(self, key, workspace_root.clone(), cx);
-        }
-        #[cfg(feature = "panel-mcp")]
-        if let Some(mcp) = &self.mcp {
-            let key = self.mcp_project_key.clone();
-            let root = workspace_root.clone().filter(|_| {
-                self.linked_environment.is_none()
-                    && matches!(self.mcp_editor_scope, McpEditorScope::Project(_))
-            });
-            mcp.update(cx, |p, cx| p.set_project(key, root, cx));
         }
         self.project_id = project_id;
         self.files.update(cx, |files, cx| {
@@ -2691,7 +2609,8 @@ impl RightPanel {
         for (id, host) in &self.addon_hosts {
             let show = self.surface_visible
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                    || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID));
+                    || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
+                    || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
         // Diff, Pull request and Linked items load only while shown, as in Conn. Before, every
@@ -2712,10 +2631,10 @@ impl RightPanel {
     /// Switches the active right-panel tab (opening it if not yet open), lazily spawning the
     /// terminal PTY on first visit. Browser shows the browser tab shown last, or a new one.
     pub fn set_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
-        let tab = if tab == RightPanelTab::Api {
-            RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned())
-        } else {
-            tab
+        let tab = match tab {
+            RightPanelTab::Api => RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned()),
+            RightPanelTab::Mcp => RightPanelTab::Addon(addons::MCP_ADDON_ID.to_owned()),
+            other => other,
         };
         if tab == RightPanelTab::File {
             if let Some(path) = self.file.clone() {
@@ -3055,13 +2974,11 @@ impl Render for RightPanel {
                 "The Database panel is not enabled in this build.",
             )
             .into_any_element(),
-            #[cfg(feature = "panel-mcp")]
-            RightPanelTab::Mcp => self.ensure_mcp(window, cx).into_any_element(),
-            #[cfg(not(feature = "panel-mcp"))]
-            RightPanelTab::Mcp => {
-                chrome::empty_state(&self.tokens, "The MCP panel is not enabled in this build.")
-                    .into_any_element()
-            }
+            RightPanelTab::Mcp => match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
+                Some(host) => host.into_any_element(),
+                None => chrome::empty_state(&self.tokens, "The MCP panel add-on is not installed.")
+                    .into_any_element(),
+            },
             RightPanelTab::Tasks => self.tasks.clone().into_any_element(),
             RightPanelTab::PullRequests => self.ensure_pull_requests(window, cx).into_any_element(),
             RightPanelTab::PullRequest => self.pull_request.clone().into_any_element(),
@@ -3115,9 +3032,9 @@ impl Render for RightPanel {
 }
 
 impl RightPanel {
-    /// Renders a trusted local-only recovery banner above the MCP surface (both packaged
-    /// `mcp-addon` and native `McpPanel`) when unassigned legacy raw-key servers exist for the
-    /// shown project. Shows only a neutral count and destination; never reachable by agents.
+    /// Renders a trusted local-only recovery banner above the packaged `mcp-addon` surface when
+    /// unassigned legacy raw-key servers exist for the shown project. Shows only a neutral count
+    /// and destination; never reachable by agents.
     fn render_mcp_legacy_recovery_banner(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
         #[cfg(not(feature = "panel-mcp"))]
         {
@@ -3126,19 +3043,19 @@ impl RightPanel {
         }
         #[cfg(feature = "panel-mcp")]
         {
-            let is_mcp_surface = self.tab == RightPanelTab::Mcp
-                || (matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID)
-                    && matches!(
-                        addons::current_mcp_addon_route(&self.addons),
-                        addons::McpAddonRoute::Official(_)
-                    ));
+            let is_mcp_surface = (self.tab == RightPanelTab::Mcp
+                || matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID))
+                && matches!(
+                    addons::current_mcp_addon_route(&self.addons),
+                    addons::McpAddonRoute::Official(_)
+                );
             if !is_mcp_surface {
                 return None;
             }
             let owner = self.owner.clone()?;
             let raw_pid = self.project_id.clone()?;
             let scoped_key = self.mcp_project_key.clone()?;
-            let count = conn_panel_mcp::unclaimed_legacy_server_count(
+            let count = conn_mcp_client::disk::unclaimed_legacy_server_count(
                 &owner.environment,
                 &raw_pid,
                 &scoped_key,
@@ -3179,7 +3096,7 @@ impl RightPanel {
                                     cx.notify();
                                     return;
                                 }
-                                match conn_panel_mcp::assign_legacy_project_on_disk(
+                                match conn_mcp_client::disk::assign_legacy_project_on_disk(
                                     &expected_owner.environment,
                                     &expected_raw,
                                     &expected_scoped,
@@ -3187,11 +3104,6 @@ impl RightPanel {
                                     Ok(true) => {
                                         this.mcp_legacy_confirm = None;
                                         this.mcp_legacy_error = None;
-                                        if let Some(mcp) = this.mcp.clone() {
-                                            mcp.update(cx, |panel, cx| {
-                                                panel.reload_store_from_disk(cx);
-                                            });
-                                        }
                                         if let Some(host) =
                                             this.addon_hosts.get(addons::MCP_ADDON_ID).cloned()
                                         {
@@ -3354,4 +3266,22 @@ fn for_each_project_panel(
     panel.tasks.update(cx, |p, cx| {
         p.set_project(project_key, workspace_root, cx);
     });
+}
+
+#[cfg(feature = "panel-mcp")]
+fn agent_mcp_server(
+    spec: conn_contract::AgentPanelMcpServer,
+) -> conn_mcp_client::servers::AgentMcpServer {
+    use conn_mcp_client::servers::{McpPairs, McpTransport};
+    conn_mcp_client::servers::AgentMcpServer {
+        name: spec.name,
+        url: spec.url,
+        transport: spec.transport.map(|t| match t {
+            conn_contract::AgentPanelMcpServerTransport::Http => McpTransport::Http,
+            conn_contract::AgentPanelMcpServerTransport::Sse => McpTransport::Sse,
+        }),
+        command: spec.command,
+        headers: spec.headers.map(|m| McpPairs(m.into_iter().collect())),
+        env: spec.env.map(|m| McpPairs(m.into_iter().collect())),
+    }
 }

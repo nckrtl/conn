@@ -1,6 +1,6 @@
 //! Shared GPUI → Chromium (CEF / CDP) keyboard event mapping.
 //!
-//! Used by both [`crate::browser`] and [`crate::chat::embedded_document`] so embedded
+//! Used by both [`crate::browser`] and [`crate::isolated_surface`] so embedded
 //! Chromium views on macOS receive real DOM `key`/`code`, Carbon `nativeVirtualKeyCode` values,
 //! layout-translated text, and Blink macOS editing commands (`DeleteBackward`,
 //! `DeleteWordBackward`, `DeleteToBeginningOfLine`, arrow movement/selection, etc.).

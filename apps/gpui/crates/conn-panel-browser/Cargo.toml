@@ -10,7 +10,6 @@ rust-version.workspace = true
 [dependencies]
 conn-annotations.workspace = true
 conn-api-client = { workspace = true, optional = true }
-conn-assets.workspace = true
 conn-client.workspace = true
 conn-contract.workspace = true
 conn-desktop.workspace = true
@@ -28,12 +27,11 @@ gpui-kit.workspace = true
 image.workspace = true
 log = "0.4"
 raw-window-handle.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 tokio.workspace = true
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"], optional = true }
 url.workspace = true
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
@@ -42,9 +40,11 @@ core-graphics = "0.24"
 objc2 = "0.6"
 
 [dev-dependencies]
+conn-assets.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
+reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -53,12 +53,9 @@ gpui-pre-apple = "0.3.11"
 
 [features]
 default = []
-panel-api = ["dep:conn-api-client"]
+panel-api = ["dep:conn-api-client", "dep:sha2", "dep:tokio-tungstenite"]
 panel-mcp = ["dep:conn-mcp-client"]
-panel-web-toolbar = [
-    "dep:conn-api-client",
-    "dep:conn-panel-web-toolbar",
-]
+panel-web-toolbar = ["dep:conn-panel-web-toolbar"]
 automation = ["gpui-kit/test-support"]
 test-support = ["gpui-kit/test-support", "conn-ui/test-support"]
 

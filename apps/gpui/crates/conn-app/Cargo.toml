@@ -28,7 +28,6 @@ conn-panel-database = { workspace = true, optional = true }
 conn-panel-device.workspace = true
 conn-panel-diff.workspace = true
 conn-panel-files.workspace = true
-conn-panel-proto.workspace = true
 conn-panel-terminal.workspace = true
 conn-panel-web-toolbar = { workspace = true, optional = true }
 conn-preview-driver.workspace = true
@@ -53,8 +52,6 @@ tempfile.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Tag each window's CAMetalLayer as sRGB (`colour_space.rs`), matching
@@ -76,11 +73,14 @@ libc = "0.2"
 conn-markdown = { workspace = true, features = ["test-support"] }
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-panel-browser = { workspace = true, features = ["test-support"] }
+conn-panel-proto.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 # The `#[ignore]`d screenshot tests build their own text system: libtest runs a test off the main
 # thread, and `current_platform(true)` needs the main thread on macOS.
@@ -98,7 +98,6 @@ panel-api = ["dep:conn-api-client", "conn-panel-browser/panel-api"]
 panel-database = ["dep:conn-database", "dep:conn-panel-database"]
 panel-mcp = ["dep:conn-mcp-client", "conn-panel-browser/panel-mcp"]
 panel-web-toolbar = [
-    "dep:conn-api-client",
     "dep:conn-panel-web-toolbar",
     "conn-panel-browser/panel-web-toolbar",
 ]

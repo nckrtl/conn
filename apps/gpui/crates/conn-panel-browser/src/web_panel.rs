@@ -1787,8 +1787,6 @@ impl WebPanelHost {
         }
     }
 
-    /// Remove agent control immediately. Only an API page with a saved-request store
-    /// keeps its surface and bridge until the page acknowledges its last write.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_page(&mut self, page: Arc<dyn Cdp>) {
         self.test_page = Some(page);
@@ -1804,6 +1802,8 @@ impl WebPanelHost {
         self.bridge.as_ref().and_then(|b| b.nodes.clone())
     }
 
+    /// Remove agent control immediately. Only an API page with a saved-request store
+    /// keeps its surface and bridge until the page acknowledges its last write.
     pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
         self.detach_preview();
         let Some(bridge) = self.bridge.take() else {

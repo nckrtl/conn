@@ -17,7 +17,9 @@ use laravel::model::{create, update};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
-use crate::{laravel_app::AppHandle, models::SecretRequest, services::clock::Clock};
+use conn_app_db::{AppHandle, models::SecretRequest};
+
+use crate::clock::Clock;
 
 /// T3 expires saved answers and shell files after 24 hours.
 pub const TTL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -867,41 +869,21 @@ fn remove_swept(path: &Path) -> Result<(), SecretError> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::{path::PathBuf, sync::Arc};
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
+    use std::sync::Arc;
 
+    use conn_app_db::AppHandle;
     use conn_contract::{SecretRequestAnswerInput, ThreadId, from_json};
     use conn_engine::{BoxFuture, Engine, EngineError};
-    use conn_mcp::SecretsPort;
     use serde_json::{Value, json};
 
-    use super::{SecretError, SecretRequests, TTL_MS};
-    use crate::{laravel_app::AppHandle, services::clock::TestClock};
+    use super::{SecretError, SecretRequests};
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "conn-secrets-{label}-{}-{}",
-                std::process::id(),
-                conn_support::uuid_v4()
-            ));
-            std::fs::create_dir_all(&path).expect("create temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct TestEngine {
-        records: std::sync::Mutex<Value>,
-        fail_record: bool,
+    #[derive(Debug)]
+    pub(super) struct TestEngine {
+        pub(super) records: std::sync::Mutex<Value>,
+        pub(super) fail_record: bool,
     }
 
     impl Engine for TestEngine {
@@ -972,7 +954,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn pending_projection(project: &str, delivery: &str) -> std::sync::Mutex<Value> {
+    pub(super) fn pending_projection(project: &str, delivery: &str) -> std::sync::Mutex<Value> {
         std::sync::Mutex::new(json!({
             "thread": {"projectId": project},
             "runs": [{"id": "run", "status": "running"}],
@@ -991,21 +973,22 @@ pub(crate) mod tests {
     }
 
     /// A test-only answered `secretRef` saved in `app.sqlite` for `project`.
-    pub(crate) struct Answered {
-        pub(crate) service: SecretRequests,
-        pub(crate) reference: String,
+    #[derive(Debug)]
+    pub struct Answered {
+        pub service: SecretRequests,
+        pub reference: String,
         engine: Arc<TestEngine>,
     }
 
     impl Answered {
-        pub(crate) async fn answer_again(&self, secret: &str) -> Result<(), SecretError> {
+        pub async fn answer_again(&self, secret: &str) -> Result<(), SecretError> {
             self.engine.records.lock().expect("lock")["turnItems"][0]["secretStatus"] =
                 json!("pending");
             self.service.answer(save_answer(secret)).await
         }
     }
 
-    pub(crate) async fn answered_reference(
+    pub async fn answered_reference(
         app: AppHandle,
         dir: &std::path::Path,
         project: &str,
@@ -1019,7 +1002,7 @@ pub(crate) mod tests {
             app,
             dir,
             engine.clone(),
-            Arc::new(crate::services::clock::SystemClock),
+            Arc::new(crate::clock::SystemClock),
         );
         service.answer(save_answer(secret)).await.expect("answer");
         let reference = service
@@ -1034,13 +1017,48 @@ pub(crate) mod tests {
         }
     }
 
-    fn save_answer(secret: &str) -> SecretRequestAnswerInput {
+    pub(super) fn save_answer(secret: &str) -> SecretRequestAnswerInput {
         from_json(json!({
             "threadId": "thread",
             "turnItemId": "item",
             "answer": {"type": "save", "secret": secret}
         }))
         .expect("save answer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use conn_app_db::AppHandle;
+    use conn_mcp::SecretsPort;
+    use serde_json::json;
+
+    use super::{
+        SecretError, SecretRequests, TTL_MS,
+        test_util::{TestEngine, pending_projection, save_answer},
+    };
+    use crate::clock::TestClock;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "conn-secrets-{label}-{}-{}",
+                std::process::id(),
+                conn_support::uuid_v4()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

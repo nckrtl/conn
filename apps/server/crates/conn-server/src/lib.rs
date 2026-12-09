@@ -7,7 +7,7 @@ pub mod cli;
 pub mod console;
 pub mod diagnostics;
 pub mod environment;
-pub mod events;
+pub use conn_app_services::events;
 pub mod feature_ports;
 pub mod home;
 pub mod host;

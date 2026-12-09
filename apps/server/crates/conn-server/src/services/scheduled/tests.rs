@@ -1281,7 +1281,7 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
         ..Fake::default()
     };
     let app = env.app().await;
-    let answered = crate::services::secrets::tests::answered_reference(
+    let answered = crate::services::secrets::test_util::answered_reference(
         app,
         &env.dir,
         "project:test",
@@ -1423,7 +1423,7 @@ async fn signed_service(
 ) -> (
     Env,
     ScheduledTasks,
-    crate::services::secrets::tests::Answered,
+    crate::services::secrets::test_util::Answered,
 ) {
     let env = Env::new(name, "2026-07-01T09:00:00.000Z");
     let fake = Fake {
@@ -1437,7 +1437,7 @@ async fn signed_service(
         ..Fake::default()
     };
     let app = env.app().await;
-    let answered = crate::services::secrets::tests::answered_reference(
+    let answered = crate::services::secrets::test_util::answered_reference(
         app,
         &env.dir,
         "project:test",
@@ -1461,7 +1461,7 @@ fn signed_save(reference: &str, id: &str) -> UpsertInput {
 /// spends the reference, once.
 async fn retry_spends_it_once(
     service: &ScheduledTasks,
-    answered: &crate::services::secrets::tests::Answered,
+    answered: &crate::services::secrets::test_util::Answered,
 ) {
     let unspent = async || {
         answered

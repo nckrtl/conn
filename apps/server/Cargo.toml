@@ -13,6 +13,7 @@ rust-version = "1.99"
 [workspace.dependencies]
 conn-ws = { path = "crates/conn-ws" }
 conn-app-db = { path = "crates/conn-app-db" }
+conn-app-services = { path = "crates/conn-app-services" }
 conn-contract = { path = "crates/conn-contract" }
 conn-engine = { path = "crates/conn-engine" }
 conn-provider = { path = "crates/conn-provider" }

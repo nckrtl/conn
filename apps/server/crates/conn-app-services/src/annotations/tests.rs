@@ -7,14 +7,13 @@ use conn_engine::BoxFuture;
 use conn_mcp::AnnotationsPort;
 use serde_json::{Value, json};
 
+use conn_app_db::AppHandle;
+
 use super::{
     AnnotationError, Annotations, MAX_SCREENSHOT_BYTES, MAX_TOMBSTONES, ProjectLookup,
     is_annotation_id,
 };
-use crate::{
-    laravel_app::AppHandle,
-    services::clock::{SystemClock, TestClock},
-};
+use crate::clock::{SystemClock, TestClock};
 
 const PROJECT: &str = "project:annotations";
 const OTHER: &str = "project:other";

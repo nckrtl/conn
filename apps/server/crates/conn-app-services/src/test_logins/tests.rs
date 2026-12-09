@@ -6,8 +6,9 @@ use conn_contract::{
 use conn_mcp::TestLoginsPort;
 use serde_json::json;
 
+use conn_app_db::{AppHandle, models::TestLogin};
+
 use super::{MAX_LEGACY_BYTES, MAX_LOGINS, TestLoginError, TestLogins, origin, totp};
-use crate::{laravel_app::AppHandle, models::TestLogin};
 
 struct TempDir(PathBuf);
 

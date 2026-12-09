@@ -216,6 +216,11 @@ pub(crate) enum RightPanelEvent {
         url: String,
         background: bool,
     },
+    /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface its tab.
+    FocusAddonPanel {
+        owner: Option<conn_state::PanelOwner>,
+        addon_id: String,
+    },
     OpenBrowserTab {
         url: String,
         background: bool,
@@ -1494,6 +1499,36 @@ impl RightPanel {
         Some((url, origin, format!("{} (panel)", addon.manifest.name)))
     }
 
+    /// Returns live WebMCP tools reported by mounted web-panel add-on hosts for `owner` (or the
+    /// active owner when `None`).
+    #[must_use]
+    pub(crate) fn live_addon_tools(
+        &self,
+        owner: Option<&conn_state::PanelOwner>,
+        cx: &App,
+    ) -> HashMap<String, Vec<addons::PanelAddonTool>> {
+        let mut out = HashMap::new();
+        let use_active = owner.is_none() || owner == self.owner.as_ref();
+        if use_active {
+            for (id, host) in &self.addon_hosts {
+                if let Some(tools) = host.read(cx).live_tools() {
+                    out.insert(id.clone(), tools.to_vec());
+                }
+            }
+        } else if let Some(owner) = owner
+            && let Some(pages) = self.parked_web_panels.get(owner)
+        {
+            for (tab, host) in pages {
+                if let RightPanelTab::Addon(id) = tab
+                    && let Some(tools) = host.read(cx).live_tools()
+                {
+                    out.insert(id.clone(), tools.to_vec());
+                }
+            }
+        }
+        out
+    }
+
     /// Lazily mounts a [`web_panel::WebPanelHost`] for discovered add-on `id` on first activation.
     fn ensure_addon_host(
         &mut self,
@@ -1531,7 +1566,7 @@ impl RightPanel {
             panel.set_visible(visible, cx);
             panel.set_serving_tab(serving, cx);
         });
-        self.subscribe_panel_events(&host, self.owner.clone(), cx);
+        self.subscribe_panel_events(&host, self.owner.clone(), id.to_owned(), cx);
         self.addon_hosts.insert(id.to_owned(), host.clone());
         self.attach_addon_preview(id, cx);
         Some(host)
@@ -1541,6 +1576,7 @@ impl RightPanel {
         &self,
         host: &Entity<web_panel::WebPanelHost>,
         owner: Option<conn_state::PanelOwner>,
+        addon_id: String,
         cx: &mut Context<'_, Self>,
     ) {
         cx.subscribe(
@@ -1549,6 +1585,12 @@ impl RightPanel {
                 web_panel::WebPanelEvent::CallsFinished => this.trim_parked_web_panels(cx),
                 web_panel::WebPanelEvent::PageChanged => {
                     cx.emit(RightPanelEvent::BrowserNavChanged)
+                }
+                web_panel::WebPanelEvent::FocusRequested => {
+                    cx.emit(RightPanelEvent::FocusAddonPanel {
+                        owner: owner.clone(),
+                        addon_id: addon_id.clone(),
+                    });
                 }
                 web_panel::WebPanelEvent::OpenTab { url, background } => {
                     cx.emit(RightPanelEvent::OpenPanelBrowserTab {
@@ -1730,7 +1772,11 @@ impl RightPanel {
                     page.set_serving_tab(Some(crate::preview_host::panel_tab_id(owner, id)), cx);
                 }
             });
-            self.subscribe_panel_events(&host, Some(owner.clone()), cx);
+            let addon_id = match tab {
+                RightPanelTab::Addon(id) => id.clone(),
+                _ => String::new(),
+            };
+            self.subscribe_panel_events(&host, Some(owner.clone()), addon_id, cx);
             self.parked_web_panels
                 .entry(owner.clone())
                 .or_default()

@@ -25,7 +25,8 @@ pub(crate) const LEGACY_API_PANEL_ID: &str = "api";
 /// Default superheroicon used when an add-on omits `icon` or names an unknown icon.
 pub(crate) const DEFAULT_ADDON_ICON: &str = "superhero/apps.svg";
 
-/// Tool schema exposed by a web-panel add-on for live agent dispatch (`handleToolCall`).
+/// Tool schema exposed by a web-panel add-on for live agent dispatch (`navigator.modelContext`
+/// or `window.__connPanel.handleToolCall`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PanelAddonTool {
@@ -34,6 +35,8 @@ pub(crate) struct PanelAddonTool {
     pub(crate) description: String,
     #[serde(default)]
     pub(crate) input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) annotations: Option<serde_json::Value>,
 }
 
 /// On-disk `conn-panel.json` manifest for an installable or remote web-panel add-on.
@@ -64,6 +67,10 @@ pub(crate) struct PanelAddonManifest {
     pub(crate) order: Option<i64>,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
+    /// When true, the panel registers tools dynamically via WebMCP (`navigator.modelContext`)
+    /// and may be booted lazily on `panel_list_tools(panelId)` or cold `panel_call_tool`.
+    #[serde(default)]
+    pub(crate) webmcp: bool,
     #[serde(default)]
     pub(crate) tools: Vec<PanelAddonTool>,
 }
@@ -618,6 +625,7 @@ pub(crate) fn addon_from_orbit_panel(
                 name: tool_name.to_owned(),
                 description: tool.description.trim().to_owned(),
                 input_schema: tool.input_schema.clone(),
+                annotations: None,
             })
         })
         .collect();
@@ -636,6 +644,7 @@ pub(crate) fn addon_from_orbit_panel(
             settings: None,
             order: None,
             capabilities: descriptor.capabilities.clone(),
+            webmcp: false,
             tools,
         },
         root_dir: None,
@@ -949,10 +958,21 @@ pub(crate) struct PanelToolCatalogEntry {
     pub(crate) tools: Vec<PanelAddonTool>,
 }
 
-/// Returns the effective add-on catalog in profile order.
+/// Returns the effective add-on catalog in profile order using static manifests only.
+#[cfg(test)]
 pub(crate) fn build_tool_catalog(
     addons: &[PanelAddon],
     filter_id: Option<&str>,
+) -> Vec<PanelToolCatalogEntry> {
+    build_tool_catalog_with_live(addons, filter_id, &HashMap::new())
+}
+
+/// Returns the effective add-on catalog in profile order, overlaying live WebMCP tools reported
+/// by already-mounted panels over their static `conn-panel.json` declarations.
+pub(crate) fn build_tool_catalog_with_live(
+    addons: &[PanelAddon],
+    filter_id: Option<&str>,
+    live_tools: &HashMap<String, Vec<PanelAddonTool>>,
 ) -> Vec<PanelToolCatalogEntry> {
     let filter = filter_id.map(|id| resolve_addon_id(id, addons));
     let mut entries = Vec::new();
@@ -960,6 +980,10 @@ pub(crate) fn build_tool_catalog(
         .iter()
         .filter(|addon| filter.is_none_or(|id| addon.manifest.id == id))
     {
+        let tools = live_tools
+            .get(&addon.manifest.id)
+            .cloned()
+            .unwrap_or_else(|| addon.manifest.tools.clone());
         entries.push(PanelToolCatalogEntry {
             source: if addon.bundled {
                 "builtin"
@@ -976,7 +1000,7 @@ pub(crate) fn build_tool_catalog(
             default_url: addon.default_url(),
             preview_url: addon.preview_url().map(str::to_owned),
             orbit_project: addon.orbit_project().map(str::to_owned),
-            tools: addon.manifest.tools.clone(),
+            tools,
         });
     }
     entries
@@ -1547,6 +1571,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: url.is_none().then(|| PathBuf::from("/tmp/orbit-addon")),
@@ -1566,6 +1591,7 @@ mod tests {
                 name: (*name).to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
+                annotations: None,
             })
             .collect();
         addon

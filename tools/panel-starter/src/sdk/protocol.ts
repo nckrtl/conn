@@ -36,10 +36,43 @@ export type ConnPanelPendingCall =
   | { readonly type: "theme"; readonly payload: ConnPanelTheme }
   | { readonly type: "bridge"; readonly payload: ConnPanelBridgeConfig };
 
+/** Standard WebMCP tool annotations (aligned with MCP tool annotations). */
+export interface ModelContextToolAnnotations {
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
+/** Client handle passed to a WebMCP tool's `execute(input, client)` handler. */
+export interface ModelContextClient {
+  requestUserInteraction<T>(callback: () => T | Promise<T>): Promise<T>;
+}
+
+/** Tool descriptor accepted by `navigator.modelContext.registerTool` / `provideContext`. */
+export interface ModelContextTool {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema?: Readonly<Record<string, unknown>>;
+  readonly annotations?: ModelContextToolAnnotations;
+  execute(input: unknown, client: ModelContextClient): unknown | Promise<unknown>;
+}
+
+/** Standard WebMCP browser API exposed on `navigator.modelContext`. */
+export interface ModelContext {
+  registerTool(tool: ModelContextTool, options?: { readonly signal?: AbortSignal }): void;
+  unregisterTool(name: string): void;
+  provideContext(options: { readonly tools?: readonly ModelContextTool[] }): void;
+  clearContext(): void;
+}
+
 declare global {
   interface Window {
     __connPanel?: ConnPanelApi;
     __connPanelPending?: ConnPanelPendingCall[];
+  }
+  interface Navigator {
+    readonly modelContext?: ModelContext;
   }
 }
 

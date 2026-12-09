@@ -1249,6 +1249,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: Some(PathBuf::from("/tmp/panel-addon")),

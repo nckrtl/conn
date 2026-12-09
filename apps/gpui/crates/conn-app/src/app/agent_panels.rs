@@ -173,14 +173,74 @@ impl ConnApp {
         };
 
         // `panel_list_tools` inspects installed add-ons live without focusing the window or
-        // opening any tab, so it answers regardless of which thread the user is viewing.
+        // opening any tab, overlaying live WebMCP tools for already-mounted panels. When
+        // `panelId` targets an unmounted `webmcp: true` panel, lazily boots it hidden once to
+        // discover its dynamic tools.
         if request.panel == AgentPanelKind::Addon
             && request.addon_action.as_deref() == Some("list_tools")
         {
+            let filter_id = request.addon_id.clone();
+            let window_handle = this
+                .read_with(cx, |app, _| app.preview_window)
+                .ok()
+                .flatten();
+            let boot_wait = if let (Some(addon_id), Some(window_handle)) =
+                (filter_id.as_deref(), window_handle)
+            {
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |app, cx| {
+                            let addons = app.reload_panel_addons(cx);
+                            let live = app.right_panel.read(cx).live_addon_tools(Some(&owner), cx);
+                            let resolved =
+                                crate::panels::addons::resolve_addon_id(addon_id, &addons)
+                                    .to_owned();
+                            let addon = crate::panels::addons::find_addon(&resolved, &addons)?;
+                            if !addon.manifest.webmcp || live.contains_key(&resolved) {
+                                return None;
+                            }
+                            let target = app.owner_panel_target(&owner, &resolved).ok()?;
+                            if addon.manifest.needs_project && !target.has_project {
+                                return None;
+                            }
+                            let tab = conn_state::RightPanelTab::Addon(resolved);
+                            app.right_panel.update(cx, |panel, cx| {
+                                let host = panel
+                                    .ensure_owner_web_panel(
+                                        &owner,
+                                        &tab,
+                                        target.context,
+                                        window,
+                                        cx,
+                                    )
+                                    .ok()?;
+                                Some(host.update(cx, |host, cx| {
+                                    host.make_page_for_agent(cx);
+                                    host.wait_for_tools(
+                                        crate::panels::web_panel::WEBMCP_LIST_WAIT_TIMEOUT,
+                                        cx,
+                                    )
+                                }))
+                            })
+                        })
+                    })
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(rx) = boot_wait {
+                let _ = rx.await;
+            }
             let catalog = this.update(cx, |app, cx| {
                 let addons = app.reload_panel_addons(cx);
-                let panels =
-                    crate::panels::addons::build_tool_catalog(&addons, request.addon_id.as_deref());
+                let live_tools = app.right_panel.read(cx).live_addon_tools(Some(&owner), cx);
+                let panels = crate::panels::addons::build_tool_catalog_with_live(
+                    &addons,
+                    filter_id.as_deref(),
+                    &live_tools,
+                );
                 let version = app
                     .orbit
                     .snapshot
@@ -489,8 +549,13 @@ impl ConnApp {
         let started = window_handle.update(cx, |_, window, cx| {
             this.update(cx, |app, cx| {
                 let target = app.owner_panel_target(&owner, &addon_id)?;
-                let tab =
-                    app.validate_addon_for_tool(&addon_id, &tool_name, target.has_project, cx)?;
+                let tab = app.validate_addon_for_tool(
+                    &owner,
+                    &addon_id,
+                    &tool_name,
+                    target.has_project,
+                    cx,
+                )?;
                 let shown = app.thread_panels.owner() == Some(&owner);
                 #[cfg(feature = "panel-mcp")]
                 if !shown && addon_id == crate::panels::addons::MCP_ADDON_ID {
@@ -859,6 +924,7 @@ impl ConnApp {
 
     fn validate_addon_for_tool(
         &mut self,
+        owner: &conn_state::PanelOwner,
         addon_id: &str,
         tool_name: &str,
         has_project: bool,
@@ -876,11 +942,18 @@ impl ConnApp {
             ));
         }
 
-        if !addon.manifest.tools.iter().any(|t| t.name == tool_name) {
+        let live_tools = self
+            .right_panel
+            .read(cx)
+            .live_addon_tools(Some(owner), cx)
+            .remove(&addon.manifest.id);
+        let declared_tools = live_tools.as_deref().unwrap_or(&addon.manifest.tools);
+        let allowed_cold_webmcp = addon.manifest.webmcp && live_tools.is_none();
+        if !allowed_cold_webmcp && !declared_tools.iter().any(|t| t.name == tool_name) {
             return Err(format_unknown_addon_tool(
                 &addon.manifest.id,
                 tool_name,
-                &addon.manifest.tools,
+                declared_tools,
             ));
         }
 

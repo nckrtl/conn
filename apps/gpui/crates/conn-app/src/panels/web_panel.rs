@@ -22,7 +22,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
-use super::addons::PanelAddon;
+use super::addons::{PanelAddon, PanelAddonTool};
 #[cfg(feature = "panel-api")]
 use super::web_bridge::CAPABILITY_API_SEND;
 use super::web_bridge::{CAPABILITY_ORBIT_GATEWAY, StaticAddonRoot, WebBridge, WebBridgeConfig};
@@ -35,6 +35,17 @@ pub(crate) const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time to wait for a newly mounted web panel's initial `PageLoaded` before failing a
 /// queued `invoke_tool` call.
 const PAGE_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Maximum time `panel_list_tools(panelId)` waits for an unmounted WebMCP panel to boot and
+/// register its live tools.
+pub(crate) const WEBMCP_LIST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of live WebMCP tools accepted from one web panel document.
+const MAX_WEBMCP_TOOLS: usize = 64;
+
+/// Maximum serialized byte size of a single WebMCP tool catalog payload emitted over the console
+/// channel.
+const MAX_WEBMCP_CATALOG_BYTES: usize = 64 * 1024;
 
 /// Configuration for launching a [`WebPanelHost`].
 #[derive(Clone, Debug)]
@@ -457,9 +468,192 @@ fn build_local_tool_error_js(
     Some(format!("if(location.origin==={origin_json}){{{call}}}"))
 }
 
-/// Builds an async JS expression invoking `window.__connPanel.handleToolCall(tool, args)`,
-/// briefly waiting for the page's module script to register `window.__connPanel` on cold boot.
-fn build_tool_call_js(tool: &str, args: &Value) -> Result<String, String> {
+/// Builds the document-start WebMCP (`navigator.modelContext`) adapter script injected into a
+/// web panel's main frame before page scripts run.
+///
+/// Security invariants:
+/// - Pinned to `expected_origin` when present (cross-origin documents never install the bridge).
+/// - Keeps registered tool handlers inside a closure-private `Map`, reachable from CDP
+///   `Runtime.evaluate` only via the per-host random `invoke_key`.
+/// - Reports tool catalog updates and `requestUserInteraction` focus hints exclusively through
+///   the per-host random `console_prefix`, capped at [`MAX_WEBMCP_TOOLS`] tools and
+///   [`MAX_WEBMCP_CATALOG_BYTES`] bytes.
+fn build_webmcp_bootstrap_js(
+    expected_origin: Option<&str>,
+    console_prefix: &str,
+    invoke_key: &str,
+) -> String {
+    let origin_json = match expected_origin {
+        Some(origin) => serde_json::to_string(origin).unwrap_or_else(|_| "null".to_owned()),
+        None => "null".to_owned(),
+    };
+    let prefix_json = serde_json::to_string(console_prefix).unwrap_or_else(|_| "\"\"".to_owned());
+    let invoke_key_json = serde_json::to_string(invoke_key).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "(function(expectedOrigin, prefix, invokeKey, maxTools, maxBytes) {{\
+            if (expectedOrigin && location.origin !== expectedOrigin) return;\
+            if (typeof window[invokeKey] === \"function\") return;\
+            const registry = new Map();\
+            const emit = (payload) => {{\
+                try {{\
+                    const encoded = JSON.stringify(payload);\
+                    if (encoded.length <= maxBytes) console.debug(prefix + encoded);\
+                }} catch (_) {{}}\
+            }};\
+            const snapshotTools = () => Array.from(registry.values(), (entry) => {{\
+                const out = {{\
+                    name: entry.name,\
+                    description: entry.description,\
+                    inputSchema: entry.inputSchema,\
+                }};\
+                if (entry.annotations !== undefined) out.annotations = entry.annotations;\
+                return out;\
+            }});\
+            const notifyTools = () => emit({{ type: \"webmcp:tools_changed\", tools: snapshotTools() }});\
+            const normalizeTool = (tool) => {{\
+                if (!tool || typeof tool !== \"object\") throw new TypeError(\"WebMCP tool must be an object\");\
+                const name = typeof tool.name === \"string\" ? tool.name.trim() : \"\";\
+                if (!name) throw new TypeError(\"WebMCP tool name must be a non-empty string\");\
+                if (typeof tool.execute !== \"function\") throw new TypeError(\"WebMCP tool execute must be a function\");\
+                const description = typeof tool.description === \"string\" ? tool.description : \"\";\
+                const inputSchema = tool.inputSchema && typeof tool.inputSchema === \"object\" && !Array.isArray(tool.inputSchema)\
+                    ? tool.inputSchema\
+                    : {{ type: \"object\", properties: {{}} }};\
+                const annotations = tool.annotations && typeof tool.annotations === \"object\" && !Array.isArray(tool.annotations)\
+                    ? tool.annotations\
+                    : undefined;\
+                return {{ name, description, inputSchema, annotations, execute: tool.execute }};\
+            }};\
+            const nativeMc = navigator.modelContext;\
+            const adapter = {{\
+                registerTool(tool, options) {{\
+                    const entry = normalizeTool(tool);\
+                    if (!registry.has(entry.name) && registry.size >= maxTools) {{\
+                        throw new RangeError(\"WebMCP tool limit exceeded\");\
+                    }}\
+                    registry.set(entry.name, entry);\
+                    const signal = options && options.signal;\
+                    if (signal && typeof signal.addEventListener === \"function\") {{\
+                        const onAbort = () => {{\
+                            if (registry.get(entry.name) === entry) {{\
+                                registry.delete(entry.name);\
+                                notifyTools();\
+                            }}\
+                        }};\
+                        if (signal.aborted) {{ onAbort(); return; }}\
+                        signal.addEventListener(\"abort\", onAbort, {{ once: true }});\
+                    }}\
+                    if (nativeMc && typeof nativeMc.registerTool === \"function\") {{\
+                        try {{ nativeMc.registerTool(tool, options); }} catch (_) {{}}\
+                    }}\
+                    notifyTools();\
+                }},\
+                unregisterTool(name) {{\
+                    if (typeof name === \"string\") registry.delete(name.trim());\
+                    if (nativeMc && typeof nativeMc.unregisterTool === \"function\") {{\
+                        try {{ nativeMc.unregisterTool(name); }} catch (_) {{}}\
+                    }}\
+                    notifyTools();\
+                }},\
+                provideContext(options) {{\
+                    registry.clear();\
+                    const list = options && Array.isArray(options.tools) ? options.tools : [];\
+                    for (const item of list) {{\
+                        if (registry.size >= maxTools) break;\
+                        const entry = normalizeTool(item);\
+                        registry.set(entry.name, entry);\
+                    }}\
+                    if (nativeMc && typeof nativeMc.provideContext === \"function\") {{\
+                        try {{ nativeMc.provideContext(options); }} catch (_) {{}}\
+                    }}\
+                    notifyTools();\
+                }},\
+                clearContext() {{\
+                    registry.clear();\
+                    if (nativeMc && typeof nativeMc.clearContext === \"function\") {{\
+                        try {{ nativeMc.clearContext(); }} catch (_) {{}}\
+                    }}\
+                    notifyTools();\
+                }},\
+            }};\
+            try {{\
+                Object.defineProperty(navigator, \"modelContext\", {{\
+                    value: adapter,\
+                    configurable: true,\
+                    enumerable: true,\
+                    writable: false,\
+                }});\
+            }} catch (_) {{}}\
+            const client = {{\
+                async requestUserInteraction(callback) {{\
+                    emit({{ type: \"webmcp:focus_requested\" }});\
+                    if (typeof callback === \"function\") return await callback();\
+                    return undefined;\
+                }},\
+            }};\
+            Object.defineProperty(window, invokeKey, {{\
+                value: async function(toolName, args) {{\
+                    const entry = registry.get(toolName);\
+                    if (!entry) return {{ handled: false }};\
+                    const value = await entry.execute(args, client);\
+                    return {{ handled: true, value }};\
+                }},\
+                configurable: false,\
+                enumerable: false,\
+                writable: false,\
+            }});\
+            emit({{ type: \"webmcp:reset\" }});\
+        }})({origin_json}, {prefix_json}, {invoke_key_json}, {MAX_WEBMCP_TOOLS}, {MAX_WEBMCP_CATALOG_BYTES});"
+    )
+}
+
+/// Validates and parses a `webmcp:tools_changed` console message payload from a panel surface.
+fn parse_webmcp_tools_message(value: &Value) -> Option<Vec<PanelAddonTool>> {
+    let raw_tools = value.get("tools")?.as_array()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw_tools.len().min(MAX_WEBMCP_TOOLS));
+    for item in raw_tools.iter().take(MAX_WEBMCP_TOOLS) {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let input_schema = item
+            .get("inputSchema")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let annotations = item.get("annotations").filter(|v| v.is_object()).cloned();
+        out.push(PanelAddonTool {
+            name: name.to_owned(),
+            description,
+            input_schema,
+            annotations,
+        });
+    }
+    Some(out)
+}
+
+/// Builds an async JS expression invoking a panel tool via WebMCP (`navigator.modelContext`) first,
+/// falling back seamlessly to `window.__connPanel.handleToolCall(tool, args)`. Briefly waits on
+/// cold boot for either registration path to appear.
+fn build_tool_call_js(
+    tool: &str,
+    args: &Value,
+    webmcp_invoke_key: Option<&str>,
+) -> Result<String, String> {
     let tool_json = escape_js_json(
         serde_json::to_string(tool)
             .map_err(|err| format!("failed to serialize tool name: {err}"))?,
@@ -468,17 +662,30 @@ fn build_tool_call_js(tool: &str, args: &Value) -> Result<String, String> {
         serde_json::to_string(args)
             .map_err(|err| format!("failed to serialize tool args: {err}"))?,
     );
+    let invoke_key_json = match webmcp_invoke_key {
+        Some(key) => escape_js_json(
+            serde_json::to_string(key)
+                .map_err(|err| format!("failed to serialize invoke key: {err}"))?,
+        ),
+        None => "null".to_owned(),
+    };
     Ok(format!(
-        "(async function(tool, args) {{\
+        "(async function(tool, args, invokeKey) {{\
             const deadline = Date.now() + 5000;\
-            while ((!window.__connPanel || typeof window.__connPanel.handleToolCall !== \"function\") && Date.now() < deadline) {{\
+            while (true) {{\
+                if (invokeKey && typeof window[invokeKey] === \"function\") {{\
+                    const webmcp = await window[invokeKey](tool, args);\
+                    if (webmcp && webmcp.handled) return webmcp.value;\
+                }}\
+                if (window.__connPanel && typeof window.__connPanel.handleToolCall === \"function\") {{\
+                    return await window.__connPanel.handleToolCall(tool, args);\
+                }}\
+                if (Date.now() >= deadline) {{\
+                    throw new Error(\"Panel does not implement navigator.modelContext or window.__connPanel.handleToolCall\");\
+                }}\
                 await new Promise((resolve) => setTimeout(resolve, 50));\
             }}\
-            if (!window.__connPanel || typeof window.__connPanel.handleToolCall !== \"function\") {{\
-                throw new Error(\"Panel does not implement window.__connPanel.handleToolCall\");\
-            }}\
-            return await window.__connPanel.handleToolCall(tool, args);\
-        }})({tool_json}, {args_json})"
+        }})({tool_json}, {args_json}, {invoke_key_json})"
     ))
 }
 
@@ -503,10 +710,11 @@ fn evaluate_tool_call_on_cdp(
     cdp: Arc<dyn Cdp>,
     tool: &str,
     args: &Value,
+    webmcp_invoke_key: Option<&str>,
     timeout: Duration,
 ) -> oneshot::Receiver<Result<Value, String>> {
     let (result_tx, result_rx) = oneshot::channel();
-    let expression = match build_tool_call_js(tool, args) {
+    let expression = match build_tool_call_js(tool, args, webmcp_invoke_key) {
         Ok(expr) => expr,
         Err(err) => {
             let _ = result_tx.send(Err(err));
@@ -568,6 +776,8 @@ pub(crate) enum WebPanelEvent {
     CallsFinished,
     /// The panel loaded a page; the preview host reports its address.
     PageChanged,
+    /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
+    FocusRequested,
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
     OpenTab {
@@ -649,6 +859,14 @@ pub(crate) struct WebPanelHost {
     /// The desktop tab whose thread the shared page shows now. Agents of other threads holding
     /// this panel are refused while it shows someone else's.
     serving: tokio::sync::watch::Sender<Option<BrowserTabId>>,
+    /// Per-host secret window property name used by CDP `Runtime.evaluate` to dispatch WebMCP
+    /// tools stored in the bootstrap script's private closure registry.
+    webmcp_invoke_key: String,
+    /// Live WebMCP tools reported by this panel via `navigator.modelContext`, when any mutation
+    /// has occurred in the active document.
+    live_tools: Option<Vec<PanelAddonTool>>,
+    /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
+    pending_tools_waiters: Vec<oneshot::Sender<Option<Vec<PanelAddonTool>>>>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
@@ -714,6 +932,12 @@ impl WebPanelHost {
         let preview_title = format!("{label} (panel)");
         let surface_url = target_url.clone();
         let surface_url_origin = target_url.clone();
+        let webmcp_console_prefix = format!("__conn_webmcp_{}:", uuid::Uuid::new_v4().simple());
+        let webmcp_invoke_key = format!("__connWebMcpInvoke_{}", uuid::Uuid::new_v4().simple());
+        let expected_origin = super::addons::origin_of_url(&surface_url_origin);
+        let bootstrap_origin = expected_origin.clone();
+        let bootstrap_prefix = webmcp_console_prefix.clone();
+        let bootstrap_invoke_key = webmcp_invoke_key.clone();
         let surface = cx.new(|cx| {
             let mut surface = IsolatedSurface::new_url(
                 surface_url,
@@ -726,7 +950,20 @@ impl WebPanelHost {
             );
             surface.set_annotator_surface(annotator_id, label);
             // The panel never leaves the origin it was made with, whatever it clicks or follows.
-            surface.set_navigation_origin(super::addons::origin_of_url(&surface_url_origin));
+            surface.set_navigation_origin(expected_origin);
+            surface.set_console_prefix(webmcp_console_prefix);
+            surface.set_document_start_script(move |url| {
+                if let Some(origin) = bootstrap_origin.as_deref()
+                    && super::addons::origin_of_url(url).as_deref() != Some(origin)
+                {
+                    return None;
+                }
+                Some(build_webmcp_bootstrap_js(
+                    bootstrap_origin.as_deref(),
+                    &bootstrap_prefix,
+                    &bootstrap_invoke_key,
+                ))
+            });
             surface
         });
         let surface_sub = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
@@ -748,6 +985,7 @@ impl WebPanelHost {
                     this.flush_pending_tool_calls(cx);
                     this.flush_pending_notices(cx);
                     this.sync_preview_handles(cx);
+                    this.schedule_tools_waiter_flush(cx);
                     cx.emit(WebPanelEvent::PageChanged);
                 }
                 SurfaceEvent::AddressChanged { url } => this.address_changed(url, cx),
@@ -755,7 +993,8 @@ impl WebPanelHost {
                     url: request.url.clone(),
                     background: request.background,
                 }),
-                SurfaceEvent::Message(_) | SurfaceEvent::UserInput => {}
+                SurfaceEvent::Message(value) => this.handle_surface_message(value, cx),
+                SurfaceEvent::UserInput => {}
             }
         });
 
@@ -790,7 +1029,91 @@ impl WebPanelHost {
             preview_handles: Vec::new(),
             control_attached: false,
             serving: tokio::sync::watch::Sender::new(None),
+            webmcp_invoke_key,
+            live_tools: None,
+            pending_tools_waiters: Vec::new(),
         }
+    }
+
+    /// Returns the live WebMCP tools reported by this panel's active document, if any.
+    #[must_use]
+    pub(crate) fn live_tools(&self) -> Option<&[PanelAddonTool]> {
+        self.live_tools.as_deref()
+    }
+
+    /// Waits for live WebMCP tools to be reported by a newly booted panel, or until `timeout`
+    /// elapses after load.
+    pub(crate) fn wait_for_tools(
+        &mut self,
+        timeout: Duration,
+        cx: &mut Context<'_, Self>,
+    ) -> oneshot::Receiver<Option<Vec<PanelAddonTool>>> {
+        let (tx, rx) = oneshot::channel();
+        if self.live_tools.is_some() {
+            let _ = tx.send(self.live_tools.clone());
+            return rx;
+        }
+        if self.page_loaded || self.page_unavailable_reason(cx).is_some() {
+            let _ = tx.send(self.live_tools.clone());
+            return rx;
+        }
+        self.pending_tools_waiters.push(tx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timeout).await;
+            let _ = this.update(cx, |host, _| {
+                host.flush_tools_waiters();
+            });
+        })
+        .detach();
+        rx
+    }
+
+    fn handle_surface_message(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("webmcp:reset") => {
+                self.live_tools = None;
+            }
+            Some("webmcp:tools_changed") => {
+                if let Some(tools) = parse_webmcp_tools_message(value) {
+                    self.live_tools = Some(tools);
+                    self.flush_tools_waiters();
+                }
+            }
+            Some("webmcp:focus_requested") => {
+                cx.emit(WebPanelEvent::FocusRequested);
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_tools_waiters(&mut self) {
+        if self.pending_tools_waiters.is_empty() {
+            return;
+        }
+        let snapshot = self.live_tools.clone();
+        for waiter in std::mem::take(&mut self.pending_tools_waiters) {
+            let _ = waiter.send(snapshot.clone());
+        }
+    }
+
+    fn schedule_tools_waiter_flush(&mut self, cx: &mut Context<'_, Self>) {
+        if self.pending_tools_waiters.is_empty() {
+            return;
+        }
+        if self.live_tools.is_some() {
+            self.flush_tools_waiters();
+            return;
+        }
+        // Give module scripts a brief settle window after `load` to register WebMCP tools.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = this.update(cx, |host, _| {
+                host.flush_tools_waiters();
+            });
+        })
+        .detach();
     }
 
     /// Records whose thread the shared page shows now: `tab` is that thread's desktop tab for
@@ -1107,7 +1430,13 @@ impl WebPanelHost {
     ) -> oneshot::Receiver<Result<Value, String>> {
         if self.page_loaded {
             if let Some(cdp) = self.tool_cdp(cx) {
-                return evaluate_tool_call_on_cdp(cdp, tool, &args, timeout);
+                return evaluate_tool_call_on_cdp(
+                    cdp,
+                    tool,
+                    &args,
+                    Some(&self.webmcp_invoke_key),
+                    timeout,
+                );
             }
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Err("Web panel surface is not ready yet.".to_owned()));
@@ -1237,7 +1566,13 @@ impl WebPanelHost {
                 let _ = call.reply.send(Err(error));
                 continue;
             }
-            let eval_rx = evaluate_tool_call_on_cdp(cdp, &call.tool, &call.args, call.timeout);
+            let eval_rx = evaluate_tool_call_on_cdp(
+                cdp,
+                &call.tool,
+                &call.args,
+                Some(&self.webmcp_invoke_key),
+                call.timeout,
+            );
             let reply = call.reply;
             crate::live::RT.spawn(async move {
                 let outcome = match eval_rx.await {
@@ -1636,15 +1971,82 @@ mod tests {
     }
 
     #[test]
-    fn build_tool_call_js_invokes_handle_tool_call_safely() {
+    fn build_tool_call_js_invokes_webmcp_first_and_falls_back_to_handle_tool_call() {
         let js = build_tool_call_js(
             "api_request",
             &json!({ "url": "http://127.0.0.1:8080/health", "method": "GET" }),
+            Some("__connWebMcpInvoke_test"),
         )
         .expect("tool call JS should build");
+        assert!(js.contains("__connWebMcpInvoke_test"));
         assert!(js.contains("window.__connPanel.handleToolCall"));
         assert!(js.contains("\"api_request\""));
         assert!(js.contains("http://127.0.0.1:8080/health"));
+    }
+
+    #[test]
+    fn webmcp_bootstrap_pins_origin_and_installs_model_context() {
+        let js = build_webmcp_bootstrap_js(
+            Some("http://127.0.0.1:43210"),
+            "__conn_webmcp_abc:",
+            "__connWebMcpInvoke_xyz",
+        );
+        assert!(js.contains("location.origin !== expectedOrigin"));
+        assert!(js.contains("http://127.0.0.1:43210"));
+        assert!(js.contains("\"modelContext\""));
+        assert!(js.contains("registerTool"));
+        assert!(js.contains("unregisterTool"));
+        assert!(js.contains("provideContext"));
+        assert!(js.contains("clearContext"));
+        assert!(js.contains("requestUserInteraction"));
+        assert!(js.contains("webmcp:tools_changed"));
+        assert!(js.contains("webmcp:focus_requested"));
+        assert!(js.contains("webmcp:reset"));
+    }
+
+    #[test]
+    fn parse_webmcp_tools_message_validates_dedupes_and_caps_tools() {
+        let parsed = parse_webmcp_tools_message(&json!({
+            "type": "webmcp:tools_changed",
+            "tools": [
+                {
+                    "name": " list_tasks ",
+                    "description": " List all tasks ",
+                    "inputSchema": { "type": "object", "properties": {} },
+                    "annotations": { "readOnlyHint": true }
+                },
+                {
+                    "name": "list_tasks",
+                    "description": "Duplicate ignored"
+                },
+                {
+                    "name": "   ",
+                    "description": "Empty name ignored"
+                },
+                {
+                    "name": "open_task",
+                    "inputSchema": "not-an-object"
+                }
+            ]
+        }))
+        .expect("valid tools payload");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "list_tasks");
+        assert_eq!(parsed[0].description, "List all tasks");
+        assert_eq!(parsed[0].annotations, Some(json!({ "readOnlyHint": true })));
+        assert_eq!(parsed[1].name, "open_task");
+        assert_eq!(
+            parsed[1].input_schema,
+            json!({ "type": "object", "properties": {} })
+        );
+        assert_eq!(parsed[1].annotations, None);
+
+        let too_many: Vec<Value> = (0..100)
+            .map(|idx| json!({ "name": format!("tool_{idx}") }))
+            .collect();
+        let capped = parse_webmcp_tools_message(&json!({ "tools": too_many }))
+            .expect("capped tools payload");
+        assert_eq!(capped.len(), MAX_WEBMCP_TOOLS);
     }
 
     #[test]
@@ -1686,6 +2088,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: None,
@@ -1736,6 +2139,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned(), "api.send".to_owned()],
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: None,
@@ -1979,6 +2383,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: vec!["api.send".to_owned()],
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: Some(std::path::PathBuf::from("/tmp/api-addon")),

@@ -5,6 +5,8 @@ import type {
   ConnPanelContext,
   ConnPanelPendingCall,
   ConnPanelTheme,
+  ModelContextClient,
+  ModelContextTool,
 } from "./protocol";
 
 export const STANDALONE_OWNER_KEY = "standalone";
@@ -79,11 +81,27 @@ export function connectConnPanel<T extends Record<string, AnyTool>>(
     });
   }
 
-  const env = (source: ToolCallEnv["source"]): ToolCallEnv => ({
+  const env = (source: ToolCallEnv["source"], client?: ModelContextClient): ToolCallEnv => ({
     context: state.context,
     bridge: state.bridge,
     source,
+    ...(client ? { client } : {}),
   });
+
+  // Register every tool with standard WebMCP (`navigator.modelContext`) when available so Conn's
+  // host adapter dispatches through WebMCP first while keeping `window.__connPanel.handleToolCall`
+  // as a backwards-compatible fallback.
+  const modelContext = win.navigator?.modelContext;
+  if (modelContext && typeof modelContext.provideContext === "function") {
+    const webMcpTools: ModelContextTool[] = panel.manifest.tools.map((spec) => ({
+      name: spec.name,
+      description: spec.description,
+      inputSchema: spec.inputSchema as Readonly<Record<string, unknown>>,
+      ...(spec.annotations ? { annotations: spec.annotations } : {}),
+      execute: (args, client) => panel.run(spec.name, args, env("agent", client)),
+    }));
+    modelContext.provideContext({ tools: webMcpTools });
+  }
 
   const api: ConnPanelApi = {
     setContext(context) {

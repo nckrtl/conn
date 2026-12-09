@@ -168,4 +168,40 @@ describe("host tool calls", () => {
     await expect(runHostJs<Promise<unknown>>(hostToolCallJs(tool, args))).rejects.toThrow(message);
     expect(notesStore.list(STANDALONE_OWNER_KEY)).toHaveLength(0);
   });
+
+  test("registers tools on navigator.modelContext when WebMCP is available", async () => {
+    const { win } = installWindow();
+    let registered: Array<{
+      name: string;
+      description: string;
+      inputSchema?: Readonly<Record<string, unknown>>;
+      execute: (input: unknown, client: { requestUserInteraction: <T>(cb: () => T | Promise<T>) => Promise<T> }) => Promise<unknown>;
+    }> = [];
+    (win as unknown as { navigator?: unknown }).navigator = {
+      modelContext: {
+        registerTool() {},
+        unregisterTool() {},
+        clearContext() {
+          registered = [];
+        },
+        provideContext({ tools }: { tools?: typeof registered }) {
+          registered = [...(tools ?? [])];
+        },
+      },
+    };
+
+    connectConnPanel(panel, { window: win });
+    runHostJs(hostPanelCallJs("context", THREAD_CONTEXT));
+
+    expect(registered.map((tool) => tool.name)).toEqual(["add_note"]);
+    const result = await registered[0]!.execute(
+      { text: "Via WebMCP", tone: "warning" },
+      { requestUserInteraction: async (cb) => cb() },
+    );
+    expect(result).toEqual({
+      note: { id: 1, text: "Via WebMCP", tone: "warning" },
+      ownerKey: THREAD_CONTEXT.ownerKey,
+      count: 1,
+    });
+  });
 });

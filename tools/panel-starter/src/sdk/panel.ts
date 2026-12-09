@@ -1,4 +1,9 @@
-import type { ConnPanelBridgeConfig, ConnPanelContext } from "./protocol";
+import type {
+  ConnPanelBridgeConfig,
+  ConnPanelContext,
+  ModelContextClient,
+  ModelContextToolAnnotations,
+} from "./protocol";
 import type { InferShape, InferShapeInput, JsonSchema, ObjectSchema, Schema } from "./schema";
 import { ToolArgumentError } from "./schema";
 
@@ -18,11 +23,14 @@ export interface ToolCallEnv {
   readonly context: ConnPanelContext;
   readonly bridge: ConnPanelBridgeConfig | null;
   readonly source: "ui" | "agent";
+  /** Present when invoked through WebMCP (`navigator.modelContext`). */
+  readonly client?: ModelContextClient;
 }
 
 export interface ToolDefinition<S extends AnyShape, R extends JsonValue | void> {
   readonly description: string;
   readonly input: ObjectSchema<S>;
+  readonly annotations?: ModelContextToolAnnotations;
   readonly handler: (args: InferShape<S>, env: ToolCallEnv) => R | Promise<R>;
 }
 
@@ -64,6 +72,7 @@ export interface ConnPanelManifestTool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonSchema;
+  readonly annotations?: ModelContextToolAnnotations;
 }
 
 /** The `conn-panel.json` shape Conn reads (`PanelAddonManifest` in panels/addons.rs). */
@@ -175,6 +184,7 @@ function buildManifest<Tools extends Record<string, AnyTool>>(
       name,
       description: tool.description,
       inputSchema: tool.input.json,
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),
   };
 }

@@ -609,8 +609,9 @@ impl OrbitFleetClient {
         Self { transport }
     }
 
-    /// Lists connectable targets from the core fleet registries. A Node without a Conn
-    /// endpoint is represented in the node registry only.
+    /// Lists connectable targets from the core fleet registries. A Node with a registered host
+    /// Conn Server (`conn` object) appears in `fleet.nodes`; every Node appears in
+    /// `fleet.registry_nodes`.
     pub async fn list_fleet(&self, local_node_name: Option<&str>) -> ProfileResult<OrbitFleet> {
         let (nodes, instances, projects) = tokio::try_join!(
             list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()),
@@ -624,15 +625,14 @@ impl OrbitFleetClient {
             .iter()
             .filter_map(|row| Some((row["id"].as_i64()?, row["name"].as_str()?)))
             .collect();
-        let targets = instances
-            .iter()
-            .filter_map(|row| {
-                let project_name = row["project_id"]
-                    .as_i64()
-                    .and_then(|id| project_names.get(&id).copied());
-                decode_instance_target(row, project_name)
-            })
-            .collect();
+        let mut targets: Vec<OrbitServerTarget> =
+            nodes.iter().filter_map(decode_node_target).collect();
+        targets.extend(instances.iter().filter_map(|row| {
+            let project_name = row["project_id"]
+                .as_i64()
+                .and_then(|id| project_names.get(&id).copied());
+            decode_instance_target(row, project_name)
+        }));
         let mut fleet = OrbitFleet::from_targets(targets, local_node_name);
         fleet.instance_environment_ids = Some(
             instances
@@ -834,6 +834,56 @@ fn decode_held_session(data: &Value, id: &str) -> Option<OrbitHeldSession> {
         url: server_url(data["url"].as_str()?)?,
         access_token: access_token.to_owned(),
         expires_at: data["expires_at"].as_str().map(str::to_owned),
+    })
+}
+
+pub(crate) fn decode_node_target(row: &Value) -> Option<OrbitServerTarget> {
+    // Core Node records are keyed by `name` + `host` (unlike Instance rows, which carry numeric `id`).
+    if row.get("id").is_some() || row.get("host").and_then(Value::as_str).is_none() {
+        return None;
+    }
+    let conn = row.get("conn")?.as_object()?;
+    let server_id = conn.get("environment_id")?.as_str()?.trim().to_owned();
+    if server_id.is_empty() {
+        return None;
+    }
+    let url = server_url(conn.get("url")?.as_str()?)?.to_string();
+    let node_name = row.get("name")?.as_str()?.to_owned();
+    let label = conn
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&node_name)
+        .to_owned();
+    let is_primary_agent = conn
+        .get("is_primary_agent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let roles = row
+        .get("roles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["status"] == "active")
+                .filter_map(|item| item["role"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(OrbitServerTarget {
+        server_id,
+        label,
+        url,
+        server_version: None,
+        registered_by: Some(node_name.clone()),
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Node {
+            node_name,
+            roles,
+            is_primary_agent,
+        },
     })
 }
 
@@ -1228,6 +1278,93 @@ mod tests {
                 .map(|n| n.server_id.as_str()),
             Some("node-beast"),
             "OrbitFleet::select_primary_agent_node delegates consistently"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_fleet_decodes_granted_host_nodes_and_instances() {
+        let transport = MockGateway::new(|request| {
+            let data = match request.path.as_str() {
+                "/nodes" => serde_json::json!([
+                    {
+                        "name": "agent",
+                        "host": "10.44.0.17",
+                        "wireguard_ip": "10.44.0.17",
+                        "online": false,
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-agent",
+                            "label": "agent",
+                            "url": "http://10.44.0.17:3773",
+                            "is_primary_agent": true
+                        }
+                    },
+                    {
+                        "name": "nick",
+                        "host": "10.44.0.6",
+                        "wireguard_ip": "10.44.0.6",
+                        "online": false,
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-nick",
+                            "label": "nick",
+                            "url": "http://10.44.0.6:3773",
+                            "is_primary_agent": false
+                        }
+                    },
+                    {
+                        "name": "vpn",
+                        "host": "10.44.0.1",
+                        "wireguard_ip": "10.44.0.1",
+                        "online": true,
+                        "roles": [{"role": "vpn", "status": "active"}],
+                        "conn": null
+                    }
+                ]),
+                "/instances" => serde_json::json!([
+                    {
+                        "id": 42,
+                        "project_id": 7,
+                        "project": "orbit",
+                        "node": "beast",
+                        "name": "default",
+                        "status": "active",
+                        "power": "awake",
+                        "conn": {
+                            "environment_id": "env-inst-42",
+                            "url": "http://10.44.0.7:3800"
+                        }
+                    }
+                ]),
+                "/projects" => serde_json::json!([{"id": 7, "name": "Orbit"}]),
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: serde_json::json!({"data": data}).to_string(),
+            })
+        });
+        let fleet = OrbitFleetClient::new(transport)
+            .list_fleet(None)
+            .await
+            .expect("fleet");
+        assert_eq!(fleet.nodes.len(), 2);
+        assert_eq!(fleet.instances.len(), 1);
+        assert_eq!(
+            fleet
+                .select_primary_agent_node(None)
+                .map(|n| n.server_id.as_str()),
+            Some("env-agent")
+        );
+        assert!(
+            fleet
+                .find_by_server_id("env-nick")
+                .is_some_and(|t| t.is_node())
+        );
+        assert!(
+            fleet
+                .find_by_server_id("env-inst-42")
+                .is_some_and(|t| t.is_instance())
         );
     }
 }

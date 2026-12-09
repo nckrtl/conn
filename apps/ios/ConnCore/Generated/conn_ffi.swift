@@ -680,6 +680,13 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func uploadStatus(id: String)  -> FfiUploadStatus?
     
     /**
+     * Orbit environment IDs of remote subagents still at work (`pending`, `running`, or
+     * `waiting`) belonging to open (unsettled, unarchived, undeleted) parent threads on this
+     * connection — matching Desktop's work-driven Instance demand.
+     */
+    func activeRemoteChildEnvironments() async  -> [String]
+    
+    /**
      * Saves or declines a pending secret request (`secrets.answerRequest`).
      *
      * Pass `Some(secret)` to save (trimmed; blank strings are rejected) or `None` to decline.
@@ -1174,6 +1181,28 @@ open func uploadStatus(id: String) -> FfiUploadStatus?  {
         FfiConverterString.lower(id),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Orbit environment IDs of remote subagents still at work (`pending`, `running`, or
+     * `waiting`) belonging to open (unsettled, unarchived, undeleted) parent threads on this
+     * connection — matching Desktop's work-driven Instance demand.
+     */
+open func activeRemoteChildEnvironments()async  -> [String]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_conncore_active_remote_child_environments(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: nil
+            
+        )
 }
     
     /**
@@ -2179,6 +2208,12 @@ public func FfiConverterTypeConnCore_lower(_ value: ConnCore) -> UInt64 {
 public protocol ConnSessionProtocol: AnyObject, Sendable {
     
     /**
+     * Orbit environment IDs of remote subagents currently running under open threads on this
+     * connection, used to drive work-driven on-demand Instance connections.
+     */
+    func activeRemoteChildEnvironments() async  -> [String]
+    
+    /**
      * The app went to the background: save the thread list now, for the next launch.
      */
     func background() 
@@ -2218,7 +2253,7 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func launchView(identity: String, threadId: String?) async  -> FfiLaunchView
     
-    func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String]) async throws  -> FfiLinkedDiscovery
+    func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String], demand: [String], instanceOptIn: [String]) async throws  -> FfiLinkedDiscovery
     
     /**
      * The current connection's offline thread cache, once open.
@@ -2237,6 +2272,11 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      * this session's connections.
      */
     func openThread(threadId: String) 
+    
+    /**
+     * Reads this device's Orbit node name from `GET /api/v1/conn/me` (if reachable on WireGuard).
+     */
+    func orbitNodeName() async  -> String?
     
     func pairManual(serverUrl: String, pairingCode: String) 
     
@@ -2338,6 +2378,27 @@ public convenience init(gatewayUrl: String?, cacheDirectory: String?, listener: 
 
     
 
+    
+    /**
+     * Orbit environment IDs of remote subagents currently running under open threads on this
+     * connection, used to drive work-driven on-demand Instance connections.
+     */
+open func activeRemoteChildEnvironments()async  -> [String]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_connsession_active_remote_child_environments(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: nil
+            
+        )
+}
     
     /**
      * The app went to the background: save the thread list now, for the next launch.
@@ -2454,12 +2515,12 @@ open func launchView(identity: String, threadId: String?)async  -> FfiLaunchView
         )
 }
     
-open func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String])async throws  -> FfiLinkedDiscovery  {
+open func linkedNodes(primaryId: String, savedSessions: [FfiSavedSession], disabled: [String], demand: [String], instanceOptIn: [String])async throws  -> FfiLinkedDiscovery  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_conn_ffi_fn_method_connsession_linked_nodes(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(primaryId),FfiConverterSequenceTypeFfiSavedSession.lower(savedSessions),FfiConverterSequenceString.lower(disabled)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(primaryId),FfiConverterSequenceTypeFfiSavedSession.lower(savedSessions),FfiConverterSequenceString.lower(disabled),FfiConverterSequenceString.lower(demand),FfiConverterSequenceString.lower(instanceOptIn)
                 )
             },
             pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
@@ -2508,6 +2569,26 @@ open func openThread(threadId: String)  {try! rustCall() {
         FfiConverterString.lower(threadId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Reads this device's Orbit node name from `GET /api/v1/conn/me` (if reachable on WireGuard).
+     */
+open func orbitNodeName()async  -> String?  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_connsession_orbit_node_name(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionString.lift,
+            errorHandler: nil
+            
+        )
 }
     
 open func pairManual(serverUrl: String, pairingCode: String)  {try! rustCall() {
@@ -3988,18 +4069,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func checkInstanceName(projectId: Int64, name: String) async throws  -> FfiOrbitInstanceNameCheck
     
     /**
-     * Connects a [`ConnCore`] to Orbit environment `server_id` (steps 2–5 of the documented
-     * Orbit connect flow):
-     * - Reuses `cached_bearer` when supplied and accepted by `GET /api/auth/session`.
-     * - Otherwise (no cached bearer, or auth failure on the cached bearer) mints a fresh pairing
-     * link once (`mint_pairing`), extracts the base URL + `#token=` pairing code, and starts
-     * [`ConnCore`] with [`FfiCredential::PairingCode`]; [`CoreListener::on_bearer_issued`]
-     * delivers the resulting bearer token to store per `server_id` in Keychain.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Orbit`] if the environment is not found or pairing fails, or any
-     * [`FfiError`] returned by [`ConnCore::connect`].
+     * Connects with a valid saved bearer or retrieves the environment's held session.
      */
     func connectEnvironment(serverId: String, cachedBearer: String?, listener: CoreListener) async throws  -> ConnCore
     
@@ -4012,7 +4082,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener) async  -> FfiOrbitConnectOutcome
     
     /**
-     * Lists all Orbit Nodes and Instances registered on the Gateway (`GET /api/v1/conn/environments`).
+     * Lists Conn Servers reported by the Orbit fleet.
      *
      * # Errors
      *
@@ -4021,8 +4091,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func fleet() async throws  -> [FfiOrbitEnvironment]
     
     /**
-     * Polls a reservation (`GET /api/v1/conn/reservations/{reservation_id}`) and caches any
-     * one-time pairing ticket returned once `state == Ready` for use by [`Self::start_project_thread`].
+     * Compatibility entry point for older clients that hold an Instance reservation ID.
      *
      * # Errors
      *
@@ -4097,7 +4166,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func projectsIncludingUnavailable() async throws  -> [FfiOrbitProject]
     
     /**
-     * Releases an unused pre-warmed reservation (`DELETE /api/v1/conn/reservations/{reservation_id}`).
+     * Clears a pre-cutover reservation reference.
      *
      * # Errors
      *
@@ -4106,8 +4175,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func releaseReservation(reservationId: String) async throws  -> Int64?
     
     /**
-     * Pre-warms a clone reservation while the New Orbit Thread screen is open
-     * (`POST /api/v1/conn/projects/{project_id}/reservations`).
+     * Compatibility entry point for older clients that asked Orbit to pre-warm an Instance.
      *
      * # Errors
      *
@@ -4129,13 +4197,7 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func startGeneralThread(text: String, cachedBearer: String?, listener: CoreListener) async throws  -> FfiStartedOrbitThread
     
     /**
-     * Starts a thread inside an Orbit Project (mirroring `OrbitThreadStartScreen`,
-     * `orbitThreadStarts.ts`, and `orbitReservations.ts`):
-     * - `NewInstance`: finalizes a ready `reservation_id` (falling back to creating a new clone
-     * Instance if the reservation expired/disappeared), pairs with the clone's `conn-server`,
-     * waits for its `/srv/workspace` project, and launches the thread.
-     * - `ExistingInstance`: wakes the instance if stopped, connects (reusing `cached_bearer` or
-     * minting a pairing once), waits for its `/srv/workspace` project, and launches the thread.
+     * Starts a thread in an existing or newly created Orbit Instance through a held session.
      *
      * # Errors
      *
@@ -4323,18 +4385,7 @@ open func checkInstanceName(projectId: Int64, name: String)async throws  -> FfiO
 }
     
     /**
-     * Connects a [`ConnCore`] to Orbit environment `server_id` (steps 2–5 of the documented
-     * Orbit connect flow):
-     * - Reuses `cached_bearer` when supplied and accepted by `GET /api/auth/session`.
-     * - Otherwise (no cached bearer, or auth failure on the cached bearer) mints a fresh pairing
-     * link once (`mint_pairing`), extracts the base URL + `#token=` pairing code, and starts
-     * [`ConnCore`] with [`FfiCredential::PairingCode`]; [`CoreListener::on_bearer_issued`]
-     * delivers the resulting bearer token to store per `server_id` in Keychain.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Orbit`] if the environment is not found or pairing fails, or any
-     * [`FfiError`] returned by [`ConnCore::connect`].
+     * Connects with a valid saved bearer or retrieves the environment's held session.
      */
 open func connectEnvironment(serverId: String, cachedBearer: String?, listener: CoreListener)async throws  -> ConnCore  {
     return
@@ -4376,7 +4427,7 @@ open func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener)as
 }
     
     /**
-     * Lists all Orbit Nodes and Instances registered on the Gateway (`GET /api/v1/conn/environments`).
+     * Lists Conn Servers reported by the Orbit fleet.
      *
      * # Errors
      *
@@ -4399,8 +4450,7 @@ open func fleet()async throws  -> [FfiOrbitEnvironment]  {
 }
     
     /**
-     * Polls a reservation (`GET /api/v1/conn/reservations/{reservation_id}`) and caches any
-     * one-time pairing ticket returned once `state == Ready` for use by [`Self::start_project_thread`].
+     * Compatibility entry point for older clients that hold an Instance reservation ID.
      *
      * # Errors
      *
@@ -4587,7 +4637,7 @@ open func projectsIncludingUnavailable()async throws  -> [FfiOrbitProject]  {
 }
     
     /**
-     * Releases an unused pre-warmed reservation (`DELETE /api/v1/conn/reservations/{reservation_id}`).
+     * Clears a pre-cutover reservation reference.
      *
      * # Errors
      *
@@ -4610,8 +4660,7 @@ open func releaseReservation(reservationId: String)async throws  -> Int64?  {
 }
     
     /**
-     * Pre-warms a clone reservation while the New Orbit Thread screen is open
-     * (`POST /api/v1/conn/projects/{project_id}/reservations`).
+     * Compatibility entry point for older clients that asked Orbit to pre-warm an Instance.
      *
      * # Errors
      *
@@ -4661,13 +4710,7 @@ open func startGeneralThread(text: String, cachedBearer: String?, listener: Core
 }
     
     /**
-     * Starts a thread inside an Orbit Project (mirroring `OrbitThreadStartScreen`,
-     * `orbitThreadStarts.ts`, and `orbitReservations.ts`):
-     * - `NewInstance`: finalizes a ready `reservation_id` (falling back to creating a new clone
-     * Instance if the reservation expired/disappeared), pairs with the clone's `conn-server`,
-     * waits for its `/srv/workspace` project, and launches the thread.
-     * - `ExistingInstance`: wakes the instance if stopped, connects (reusing `cached_bearer` or
-     * minting a pairing once), waits for its `/srv/workspace` project, and launches the thread.
+     * Starts a thread in an existing or newly created Orbit Instance through a held session.
      *
      * # Errors
      *
@@ -6947,6 +6990,14 @@ public func FfiConverterTypeFfiLaunchView_lower(_ value: FfiLaunchView) -> RustB
 
 
 public struct FfiLinkedDiscovery: Equatable, Hashable {
+    /**
+     * This device's Orbit node name (e.g. `polar`), from `GET /api/v1/conn/me`.
+     */
+    public var orbitNodeName: String?
+    /**
+     * Display label of the primary connected server in Orbit (e.g. `agent`), if listed.
+     */
+    public var primaryLabel: String?
     public var targets: [FfiOrbitEnvironment]
     public var unresolvedEndpoints: [String]
     public var unresolvedServerIds: [String]
@@ -6957,10 +7008,18 @@ public struct FfiLinkedDiscovery: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(targets: [FfiOrbitEnvironment], unresolvedEndpoints: [String], unresolvedServerIds: [String],
+    public init(
+        /**
+         * This device's Orbit node name (e.g. `polar`), from `GET /api/v1/conn/me`.
+         */orbitNodeName: String?, 
+        /**
+         * Display label of the primary connected server in Orbit (e.g. `agent`), if listed.
+         */primaryLabel: String?, targets: [FfiOrbitEnvironment], unresolvedEndpoints: [String], unresolvedServerIds: [String], 
         /**
          * Saved Instance sessions absent from the complete inventory.
          */goneServerIds: [String]) {
+        self.orbitNodeName = orbitNodeName
+        self.primaryLabel = primaryLabel
         self.targets = targets
         self.unresolvedEndpoints = unresolvedEndpoints
         self.unresolvedServerIds = unresolvedServerIds
@@ -6983,14 +7042,18 @@ public struct FfiConverterTypeFfiLinkedDiscovery: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLinkedDiscovery {
         return
             try FfiLinkedDiscovery(
+                orbitNodeName: FfiConverterOptionString.read(from: &buf), 
+                primaryLabel: FfiConverterOptionString.read(from: &buf), 
                 targets: FfiConverterSequenceTypeFfiOrbitEnvironment.read(from: &buf), 
                 unresolvedEndpoints: FfiConverterSequenceString.read(from: &buf), 
-                unresolvedServerIds: FfiConverterSequenceString.read(from: &buf),
+                unresolvedServerIds: FfiConverterSequenceString.read(from: &buf), 
                 goneServerIds: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiLinkedDiscovery, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.orbitNodeName, into: &buf)
+        FfiConverterOptionString.write(value.primaryLabel, into: &buf)
         FfiConverterSequenceTypeFfiOrbitEnvironment.write(value.targets, into: &buf)
         FfiConverterSequenceString.write(value.unresolvedEndpoints, into: &buf)
         FfiConverterSequenceString.write(value.unresolvedServerIds, into: &buf)
@@ -10201,7 +10264,7 @@ public struct FfiSavedSession: Equatable, Hashable {
          */orbitServerId: String?, 
         /**
          * The Instance record known when this Orbit session was saved.
-         */orbitInstanceId: Int64?,
+         */orbitInstanceId: Int64?, 
         /**
          * Which server this is: the Orbit server id, or a manual server's environment id once
          * known. The offline cache belongs to it.
@@ -10232,7 +10295,7 @@ public struct FfiConverterTypeFfiSavedSession: FfiConverterRustBuffer {
                 serverUrl: FfiConverterString.read(from: &buf), 
                 bearer: FfiConverterString.read(from: &buf), 
                 orbitServerId: FfiConverterOptionString.read(from: &buf), 
-                orbitInstanceId: FfiConverterOptionInt64.read(from: &buf),
+                orbitInstanceId: FfiConverterOptionInt64.read(from: &buf), 
                 environmentId: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -21644,6 +21707,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_upload_status() != 48305) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_active_remote_child_environments() != 6467) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_answer_secret_request() != 53478) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21920,6 +21986,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_ffitextfits_fits() != 56087) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_connsession_active_remote_child_environments() != 63492) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_connsession_background() != 57913) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21950,7 +22019,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_launch_view() != 22571) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_linked_nodes() != 51373) {
+    if (uniffi_conn_ffi_checksum_method_connsession_linked_nodes() != 135) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_offline_reader() != 43115) {
@@ -21960,6 +22029,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_open_thread() != 19746) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_orbit_node_name() != 53982) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_pair_manual() != 12047) {

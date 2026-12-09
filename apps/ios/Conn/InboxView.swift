@@ -311,8 +311,11 @@ struct InboxFilterMenu: View {
         Menu {
             Picker("Environments", selection: $environmentFilter) {
                 Text("All environments").tag(nil as String?)
-                Text(store.serverURL.flatMap { URL(string: $0)?.host } ?? "Local").tag(Optional(""))
-                ForEach(store.linked.keys.sorted(), id: \.self) { scope in
+                Text(store.displayName.isEmpty ? "Local" : store.displayName).tag(Optional(""))
+                ForEach(
+                    store.linked.keys.sorted().filter { store.linked[$0]?.isUnlistedInstance == false },
+                    id: \.self
+                ) { scope in
                     Text(store.linked[scope]?.displayName ?? scope).tag(Optional(scope))
                         .accessibilityIdentifier("inbox.environment." + (store.linked[scope]?.fleetID ?? store.linked[scope]?.environmentId ?? scope))
                 }

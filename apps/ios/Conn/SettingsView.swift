@@ -134,30 +134,53 @@ private struct SettingsEnvironmentsDetailView: View {
     @Bindable var store: CoreStore
     @Environment(\.connTheme) private var theme
 
+    #if DEBUG && targetEnvironment(simulator)
     @State private var adding = false
     @State private var pairingURL = ""
+    private var allowsTestManualPairing: Bool {
+        ProcessInfo.processInfo.arguments.contains("--manual-pairing")
+    }
+    #endif
+
+    private var linkedNodeScopes: [String] {
+        store.linked.keys.sorted {
+            (store.linked[$0]?.displayName.lowercased() ?? $0) < (store.linked[$1]?.displayName.lowercased() ?? $1)
+        }.filter { store.linked[$0]?.isOrbitInstance == false }
+    }
+
+    private var activeInstanceScopes: [String] {
+        store.linked.keys.sorted {
+            (store.linked[$0]?.displayName.lowercased() ?? $0) < (store.linked[$1]?.displayName.lowercased() ?? $1)
+        }.filter { store.linked[$0]?.isOrbitInstance == true }
+    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
-                SettingsSection("Connected environment") {
-                    if let serverURL = store.serverURL {
-                        SettingsValueRow(title: "Server", value: URL(string: serverURL)?.host ?? serverURL)
+                SettingsSection("Orbit") {
+                    if let nodeName = store.orbitNodeName {
+                        SettingsValueRow(title: "Device", value: nodeName)
                     }
-                    SettingsValueRow(title: "Status", value: store.isPaired ? connectionStatusText(store) : "Disconnected")
-                    if let error = store.olderError { SettingsNoteRow(text: error) }
-                    if let error = store.lastError { SettingsNoteRow(text: error) }
-                    if store.isPaired {
-                        SettingsActionRow(title: "Reconnect") { store.reconnect() }
-                        SettingsActionRow(title: "Disconnect") { store.disconnect() }
-                    }
-                }
-                SettingsSection("Linked environments") {
                     if let error = store.discoveryError {
                         SettingsNoteRow(text: error)
-                        SettingsActionRow(title: "Retry discovery") { Task { await store.discoverLinked() } }
                     }
-                    ForEach(store.linked.keys.sorted(), id: \.self) { id in
+                    SettingsActionRow(title: store.discovering ? "Refreshing…" : "Refresh environments") {
+                        Task { await store.discoverLinked() }
+                    }
+                }
+                SettingsSection("Nodes") {
+                    SettingsValueRow(
+                        title: store.displayName.isEmpty ? "Primary" : store.displayName,
+                        value: store.isPaired ? connectionStatusText(store) : "Disconnected"
+                    )
+                    if let error = store.olderError { SettingsNoteRow(text: error) }
+                    if let error = store.lastError { SettingsNoteRow(text: error) }
+                    if store.showsOffline || store.lastError != nil {
+                        SettingsActionRow(title: "Retry " + (store.displayName.isEmpty ? "Primary" : store.displayName)) {
+                            store.reconnect()
+                        }
+                    }
+                    ForEach(linkedNodeScopes, id: \.self) { id in
                         if let child = store.linked[id] {
                             SettingsValueRow(title: child.displayName, value: connectionStatusText(child))
                             if let error = child.olderError { SettingsNoteRow(text: error) }
@@ -165,29 +188,45 @@ private struct SettingsEnvironmentsDetailView: View {
                                 if case let .failed(message, detail, _) = child.state?.phase {
                                     SettingsNoteRow(text: [message, detail].compactMap { $0 }.joined(separator: " "))
                                 } else if let message = child.lastError { SettingsNoteRow(text: message) }
-                                // A sleeping machine's retries are suspended until it wakes.
                                 if child.state?.phase != .suspended {
                                     SettingsActionRow(title: "Retry " + child.displayName) { child.reconnect() }
                                 }
                             }
-                            SettingsActionRow(title: "Disconnect") { store.removeLinked(id) }
+                            SettingsActionRow(title: "Disconnect " + child.displayName) { store.removeLinked(id) }
                                 .accessibilityLabel("Disconnect " + child.displayName)
                         }
                     }
                     ForEach(store.disabledOrbitLinks, id: \.self) { id in
                         SettingsActionRow(title: "Reconnect " + id) { store.enableOrbitLink(id) }
                     }
-                    SettingsActionRow(title: "Link environment") { pairingURL = ""; adding = true }
+                    #if DEBUG && targetEnvironment(simulator)
+                    if allowsTestManualPairing {
+                        SettingsActionRow(title: "Link environment") { pairingURL = ""; adding = true }
+                    }
+                    #endif
+                }
+                SettingsSection("Active instances") {
+                    if activeInstanceScopes.isEmpty {
+                        SettingsNoteRow(text: "Orbit instances connect automatically when a subagent runs in them.")
+                    } else {
+                        ForEach(activeInstanceScopes, id: \.self) { id in
+                            if let child = store.linked[id] {
+                                SettingsValueRow(title: child.displayName, value: connectionStatusText(child))
+                            }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 32)
         }
         .background(theme.background.ignoresSafeArea())
+        #if DEBUG && targetEnvironment(simulator)
         .alert("Link environment", isPresented: $adding) {
             TextField("Pairing URL", text: $pairingURL).textInputAutocapitalization(.never)
             Button("Cancel", role: .cancel) {}
             Button("Connect") { store.addLinked(pairingURL) }
         }
+        #endif
         .settingsSheetTitle("Environments")
     }
 }

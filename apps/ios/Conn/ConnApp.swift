@@ -60,7 +60,15 @@ struct ConnApp: App {
                     } else if let orbitConnect = store.orbitConnect {
                         OrbitConnectView(store: store, state: orbitConnect)
                     } else {
-                        PairingView(store: store)
+                        #if DEBUG && targetEnvironment(simulator)
+                        if ProcessInfo.processInfo.arguments.contains("--manual-pairing") {
+                            PairingView(store: store)
+                        } else {
+                            OrbitConnectView(store: store, state: .connecting("Checking connection"))
+                        }
+                        #else
+                        OrbitConnectView(store: store, state: .connecting("Checking connection"))
+                        #endif
                     }
                 }
             }

@@ -103,10 +103,20 @@ final class CoreStore {
 
     private(set) var fleetID: String?
     private(set) var fleetLabel: String?
+    private(set) var orbitNodeName: String?
+    /// True when this store serves an Orbit dev Instance rather than a host Node.
+    var isOrbitInstance = false
+    /// An Instance connected dynamically for active subagent work or a quick look never lists
+    /// rows in the inbox (matching Desktop's `apply_unlisted_environments`).
+    var isUnlistedInstance: Bool { isOrbitInstance }
     private(set) var discoveryError: String?
     private(set) var discovering = false
     private(set) var discoveredPrimary: String?
     private var lastFleetAttempt: Date?
+    @ObservationIgnored private var viewedLinkedScope: String?
+    @ObservationIgnored private var lastWorkDemand: Set<String> = []
+    @ObservationIgnored private var demandRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var onThreadActivity: (() -> Void)?
     private(set) var loadingOlder = false
     private(set) var olderError: String?
     var showsOffline: Bool { state?.showsOffline == true }
@@ -147,7 +157,11 @@ final class CoreStore {
     let scope: String
     private(set) var linked: [String: CoreStore] = [:]
     private var linkedOrder: [String] = []
-    var inboxOwners: [CoreStore] { [self] + linkedOrder.compactMap { linked[$0] } }
+    /// Primary store plus every connected linked store (host Nodes and on-demand Instances),
+    /// used for attention roll-up and navigation.
+    var allOwners: [CoreStore] { [self] + linkedOrder.compactMap { linked[$0] } }
+    /// Stores whose threads appear in the inbox: host Nodes only (excluding on-demand Instances).
+    var inboxOwners: [CoreStore] { allOwners.filter { !$0.isUnlistedInstance } }
 
     /// Threads a child's request needs the user on once every environment is merged, so a task
     /// on another machine flags the thread that delegated it. Read on the main store.
@@ -160,16 +174,18 @@ final class CoreStore {
 
     /// Runs after each inbox commit, and after a machine is linked, forgotten, connects or drops.
     private func refreshRolledUpAttention() {
-        let listed = inboxOwners.filter { $0.shell != nil }
+        let listed = allOwners.filter { $0.shell != nil }
         let keys = Set(inboxAttention(sessions: listed.compactMap(\.session)))
         if keys != rolledUpAttention { rolledUpAttention = keys }
     }
 
-    private func registerLinked(_ child: CoreStore) {
+    func registerLinked(_ child: CoreStore) {
         linked[child.scope] = child
         if !linkedOrder.contains(child.scope) {
             linkedOrder.append(child.scope)
-            UserDefaults.standard.set(linkedOrder, forKey: "linkedSessions")
+            if scope.isEmpty {
+                UserDefaults.standard.set(linkedOrder, forKey: "linkedSessions")
+            }
         }
         publications.invalidate()
     }
@@ -240,7 +256,10 @@ final class CoreStore {
         self.publications = publications
         self.scope = scope
         if scope.isEmpty {
-            publications.onCommit = { [weak self] in self?.refreshRolledUpAttention() }
+            publications.onCommit = { [weak self] in
+                self?.refreshRolledUpAttention()
+                self?.scheduleDemandRefresh()
+            }
         }
         let arguments = ProcessInfo.processInfo.arguments
         if scope.isEmpty && arguments.contains("--reset-session") {
@@ -281,8 +300,12 @@ final class CoreStore {
             guard !arguments.contains("--manual-pairing") else { return }
             session?.launch(saved: saved)
             linkedOrder = UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? []
-            for id in linkedOrder where KeychainStore.loadSession(scope: id) != nil {
-                linked[id] = CoreStore(scope: id, deferOrbit: true, publications: publications)
+            for id in linkedOrder {
+                guard let savedChild = KeychainStore.loadSession(scope: id) else { continue }
+                let child = CoreStore(scope: id, deferOrbit: true, publications: publications)
+                child.isOrbitInstance = savedChild.orbitInstanceId != nil
+                child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
+                linked[id] = child
             }
         } else {
             // A saved linked machine reconnects at once with its saved credentials, beside the
@@ -330,11 +353,71 @@ final class CoreStore {
         openThread(threadId)
     }
 
+    /// Records which linked scope (if any) is currently pushed on screen so an on-demand Instance
+    /// stays connected while its thread is open and disconnects cleanly once the user leaves.
+    func setViewedLinkedScope(_ scope: String?) {
+        guard self.scope.isEmpty, viewedLinkedScope != scope else { return }
+        viewedLinkedScope = scope
+        scheduleDemandRefresh()
+    }
+
+    /// Computes every Orbit environment ID currently needed on demand: live remote subagents
+    /// running under open host threads, a pending link tap, and any linked thread currently open.
+    private func collectWorkDemand() async -> Set<String> {
+        guard scope.isEmpty else { return [] }
+        let primary = environmentId
+        let hostSessions: [ConnSession] = allOwners
+            .filter { !$0.isOrbitInstance }
+            .compactMap(\.session)
+        var demand = Set<String>()
+        await withTaskGroup(of: [String].self) { group in
+            for hostSession in hostSessions {
+                group.addTask { await hostSession.activeRemoteChildEnvironments() }
+            }
+            for await envs in group {
+                demand.formUnion(envs)
+            }
+        }
+        if let linkEnv = pendingLink?.environmentId {
+            demand.insert(linkEnv)
+        }
+        if let viewed = viewedLinkedScope, !viewed.isEmpty {
+            if let child = linked[viewed] {
+                if let env = child.fleetID ?? child.environmentId {
+                    demand.insert(env)
+                }
+            } else {
+                demand.insert(viewed)
+            }
+        }
+        if let primary {
+            demand.remove(primary)
+        }
+        return demand
+    }
+
+    /// Re-evaluates work demand after a short debounce (matching Desktop's 300ms delay) and only
+    /// contacts Orbit when the needed Instance set changed.
+    func scheduleDemandRefresh() {
+        guard scope.isEmpty, status == .connected, environmentId != nil else { return }
+        demandRefreshTask?.cancel()
+        demandRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, status == .connected else { return }
+            let next = await collectWorkDemand()
+            guard !Task.isCancelled, next != lastWorkDemand else { return }
+            await discoverLinked()
+        }
+    }
+
     func discoverLinked() async {
         guard scope.isEmpty, !discovering, let session, status == .connected, let primary = environmentId else { return }
         let generation = identityEpoch
         discovering = true
         defer { discovering = false }
+        let demand = await collectWorkDemand()
+        guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
+        lastWorkDemand = demand
         let savedScopes = UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? []
         let credentials = Dictionary(uniqueKeysWithValues: Set(savedScopes).compactMap { key in
             KeychainStore.loadSession(scope: key).map { (key, $0) }
@@ -348,8 +431,16 @@ final class CoreStore {
         let disabled = UserDefaults.standard.stringArray(forKey: "disabledOrbitLinks") ?? []
         let previousLinks = linked
         do {
-            let discovery = try await session.linkedNodes(primaryId: primary, savedSessions: saved, disabled: disabled)
+            let discovery = try await session.linkedNodes(
+                primaryId: primary,
+                savedSessions: saved,
+                disabled: disabled,
+                demand: Array(demand).sorted(),
+                instanceOptIn: []
+            )
             guard !Task.isCancelled, generation == identityEpoch, environmentId == primary else { return }
+            if let nodeName = discovery.orbitNodeName { orbitNodeName = nodeName }
+            if let primaryLabel = discovery.primaryLabel { fleetLabel = primaryLabel }
             let targets = discovery.targets
             discoveryError = discovery.unresolvedEndpoints.isEmpty ? nil :
                 "Could not verify the server identity at " + discovery.unresolvedEndpoints.joined(separator: ", ")
@@ -376,6 +467,8 @@ final class CoreStore {
                 let child = existing ?? CoreStore(scope: key, deferOrbit: true, publications: publications)
                 child.fleetID = id
                 child.fleetLabel = target.displayTitle
+                child.isOrbitInstance = !target.isNode
+                child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
                 registerLinked(child)
                 if let instanceId = target.instanceId {
                     KeychainStore.markOrbitInstance(instanceId, serverId: id, scope: key)
@@ -890,8 +983,11 @@ final class CoreStore {
         guard scope.isEmpty else { return }
         let child = CoreStore(scope: link.environmentId, publications: publications)
         child.fleetID = link.environmentId
+        child.isOrbitInstance = true
+        child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
         registerLinked(child)
         child.session?.connectEnvironment(environmentId: link.environmentId)
+        scheduleDemandRefresh()
     }
 
     private func linkedStore(for environmentId: String) -> CoreStore? {
@@ -1047,6 +1143,11 @@ final class CoreStore {
             logFirstSnapshot(snapshot, source: "core")
             BodyCount.tick("store.thread")
             openThread = snapshot
+            if scope.isEmpty {
+                scheduleDemandRefresh()
+            } else {
+                onThreadActivity?()
+            }
         }
     }
 

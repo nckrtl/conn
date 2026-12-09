@@ -552,6 +552,11 @@ void uniffi_conn_ffi_fn_method_conncore_set_upload_handlers(uint64_t ptr, uint64
 RustBuffer uniffi_conn_ffi_fn_method_conncore_upload_status(uint64_t ptr, RustBuffer id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+uint64_t uniffi_conn_ffi_fn_method_conncore_active_remote_child_environments(uint64_t ptr
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ANSWER_SECRET_REQUEST
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ANSWER_SECRET_REQUEST
 uint64_t uniffi_conn_ffi_fn_method_conncore_answer_secret_request(uint64_t ptr, RustBuffer thread_id, RustBuffer turn_item_id, RustBuffer secret
@@ -1117,6 +1122,11 @@ void uniffi_conn_ffi_fn_free_connsession(uint64_t handle, RustCallStatus *_Nonnu
 uint64_t uniffi_conn_ffi_fn_constructor_connsession_new(RustBuffer gateway_url, RustBuffer cache_directory, uint64_t listener, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+uint64_t uniffi_conn_ffi_fn_method_connsession_active_remote_child_environments(uint64_t ptr
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_BACKGROUND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_BACKGROUND
 void uniffi_conn_ffi_fn_method_connsession_background(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -1169,7 +1179,7 @@ uint64_t uniffi_conn_ffi_fn_method_connsession_launch_view(uint64_t ptr, RustBuf
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_LINKED_NODES
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_LINKED_NODES
-uint64_t uniffi_conn_ffi_fn_method_connsession_linked_nodes(uint64_t ptr, RustBuffer primary_id, RustBuffer saved_sessions, RustBuffer disabled
+uint64_t uniffi_conn_ffi_fn_method_connsession_linked_nodes(uint64_t ptr, RustBuffer primary_id, RustBuffer saved_sessions, RustBuffer disabled, RustBuffer demand, RustBuffer instance_opt_in
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OFFLINE_READER
@@ -1185,6 +1195,11 @@ RustBuffer uniffi_conn_ffi_fn_method_connsession_open_link(uint64_t ptr, RustBuf
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OPEN_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OPEN_THREAD
 void uniffi_conn_ffi_fn_method_connsession_open_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ORBIT_NODE_NAME
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ORBIT_NODE_NAME
+uint64_t uniffi_conn_ffi_fn_method_connsession_orbit_node_name(uint64_t ptr
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_PAIR_MANUAL
@@ -1828,6 +1843,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_upload_status(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+uint16_t uniffi_conn_ffi_checksum_method_conncore_active_remote_child_environments(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ANSWER_SECRET_REQUEST
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ANSWER_SECRET_REQUEST
 uint16_t uniffi_conn_ffi_checksum_method_conncore_answer_secret_request(void
@@ -2380,6 +2401,12 @@ uint16_t uniffi_conn_ffi_checksum_method_ffitextfits_fits(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ACTIVE_REMOTE_CHILD_ENVIRONMENTS
+uint16_t uniffi_conn_ffi_checksum_method_connsession_active_remote_child_environments(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_BACKGROUND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_BACKGROUND
 uint16_t uniffi_conn_ffi_checksum_method_connsession_background(void
@@ -2461,6 +2488,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_open_link(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OPEN_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OPEN_THREAD
 uint16_t uniffi_conn_ffi_checksum_method_connsession_open_thread(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ORBIT_NODE_NAME
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ORBIT_NODE_NAME
+uint16_t uniffi_conn_ffi_checksum_method_connsession_orbit_node_name(void
     
 );
 #endif

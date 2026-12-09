@@ -1374,7 +1374,7 @@ final class ConnSpikeUITests: XCTestCase {
     }
 
     /// With no saved session the app connects through Orbit. A simulator is no Orbit Node, so it
-    /// shows why it failed, then "Connect manually" opens the pairing form.
+    /// shows why it failed with "Try again" and never exposes a manual pairing URL option.
     func testOrbitLaunchFailureFallsBackToManualPairing() throws {
         let env = ProcessInfo.processInfo.environment
         let screensDir = env["CONN_SCREENS_DIR"]
@@ -1386,13 +1386,10 @@ final class ConnSpikeUITests: XCTestCase {
         let error = app.staticTexts["orbit.errorText"]
         XCTAssertTrue(error.waitForExistence(timeout: 60), "the Orbit failure shows")
         XCTAssertTrue(app.buttons["orbit.retryButton"].exists, "Try again shows")
+        XCTAssertFalse(app.buttons["orbit.manualButton"].exists, "manual pairing is removed")
         app.buttons["orbit.retryButton"].tap()
         XCTAssertTrue(error.waitForExistence(timeout: 15))
         saveScreenshot(named: "orbit-failed\(suffix)", dir: screensDir)
-
-        app.buttons["orbit.manualButton"].tap()
-        XCTAssertTrue(app.textFields["pairing.urlField"].waitForExistence(timeout: 5), "the pairing form shows")
-        saveScreenshot(named: "orbit-manual\(suffix)", dir: screensDir)
     }
 
     /// Pairing's "Paste from Clipboard" takes a URL item ("Copy Link"), a string item, and says so

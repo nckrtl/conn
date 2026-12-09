@@ -1,4 +1,9 @@
-import type { ConnPanelBridgeConfig, ConnPanelContext } from "./protocol";
+import type {
+  ConnPanelBridgeConfig,
+  ConnPanelContext,
+  ModelContextClient,
+  ModelContextToolAnnotations,
+} from "./protocol";
 import type { InferShape, InferShapeInput, JsonSchema, ObjectSchema, Schema } from "./schema";
 import { ToolArgumentError } from "./schema";
 
@@ -18,11 +23,14 @@ export interface ToolCallEnv {
   readonly context: ConnPanelContext;
   readonly bridge: ConnPanelBridgeConfig | null;
   readonly source: "ui" | "agent";
+  /** Present when invoked through WebMCP (`navigator.modelContext`). */
+  readonly client?: ModelContextClient;
 }
 
 export interface ToolDefinition<S extends AnyShape, R extends JsonValue | void> {
   readonly description: string;
   readonly input: ObjectSchema<S>;
+  readonly annotations?: ModelContextToolAnnotations;
   readonly handler: (args: InferShape<S>, env: ToolCallEnv) => R | Promise<R>;
 }
 
@@ -46,6 +54,7 @@ export interface PanelDefinition<Tools extends Record<string, AnyTool>> {
   readonly previewUrl?: string;
   readonly orbitProject?: string;
   readonly capabilities?: readonly string[];
+  readonly webmcp?: boolean;
   readonly tools: Tools;
 }
 
@@ -64,6 +73,7 @@ export interface ConnPanelManifestTool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonSchema;
+  readonly annotations?: ModelContextToolAnnotations;
 }
 
 /** The `conn-panel.json` shape Conn reads (`PanelAddonManifest` in panels/addons.rs). */
@@ -175,6 +185,7 @@ function buildManifest<Tools extends Record<string, AnyTool>>(
       name,
       description: tool.description,
       inputSchema: tool.input.json,
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
     })),
   };
 }
@@ -263,6 +274,9 @@ export function validateManifest(value: unknown): string[] {
   if (manifest.needsProject !== undefined && typeof manifest.needsProject !== "boolean") {
     problems.push("needsProject must be a boolean");
   }
+  if (manifest.webmcp !== undefined && typeof manifest.webmcp !== "boolean") {
+    problems.push("webmcp must be a boolean");
+  }
   const caps = manifest.capabilities;
   if (caps !== undefined && (!Array.isArray(caps) || caps.some((c) => typeof c !== "string"))) {
     problems.push("capabilities must be an array of strings");
@@ -303,6 +317,13 @@ export function validateManifest(value: unknown): string[] {
           problems.push(`tools[${index}].name must be a string`);
         } else if (!optionalString(tool.description)) {
           problems.push(`tools[${index}].description must be a string`);
+        } else if (
+          tool.annotations !== undefined &&
+          (tool.annotations === null ||
+            typeof tool.annotations !== "object" ||
+            Array.isArray(tool.annotations))
+        ) {
+          problems.push(`tools[${index}].annotations must be an object`);
         }
       }
     }

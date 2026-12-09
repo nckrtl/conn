@@ -25,7 +25,8 @@ pub(crate) const LEGACY_API_PANEL_ID: &str = "api";
 /// Default superheroicon used when an add-on omits `icon` or names an unknown icon.
 pub(crate) const DEFAULT_ADDON_ICON: &str = "superhero/apps.svg";
 
-/// Tool schema exposed by a web-panel add-on for live agent dispatch (`handleToolCall`).
+/// Tool schema exposed by a web-panel add-on for live agent dispatch (`navigator.modelContext`
+/// or `window.__connPanel.handleToolCall`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PanelAddonTool {
@@ -34,6 +35,8 @@ pub(crate) struct PanelAddonTool {
     pub(crate) description: String,
     #[serde(default)]
     pub(crate) input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) annotations: Option<serde_json::Value>,
 }
 
 /// On-disk `conn-panel.json` manifest for an installable or remote web-panel add-on.
@@ -64,6 +67,10 @@ pub(crate) struct PanelAddonManifest {
     pub(crate) order: Option<i64>,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
+    /// When true, the panel registers tools dynamically via WebMCP (`navigator.modelContext`)
+    /// and may be booted lazily on `panel_list_tools(panelId)` or cold `panel_call_tool`.
+    #[serde(default)]
+    pub(crate) webmcp: bool,
     #[serde(default)]
     pub(crate) tools: Vec<PanelAddonTool>,
 }
@@ -618,6 +625,7 @@ pub(crate) fn addon_from_orbit_panel(
                 name: tool_name.to_owned(),
                 description: tool.description.trim().to_owned(),
                 input_schema: tool.input_schema.clone(),
+                annotations: None,
             })
         })
         .collect();
@@ -636,6 +644,7 @@ pub(crate) fn addon_from_orbit_panel(
             settings: None,
             order: None,
             capabilities: descriptor.capabilities.clone(),
+            webmcp: false,
             tools,
         },
         root_dir: None,
@@ -743,15 +752,16 @@ pub(crate) fn find_addon<'a>(id: &str, addons: &'a [PanelAddon]) -> Option<&'a P
     addons.iter().find(|addon| addon.manifest.id == id)
 }
 
-/// Whether a cached lookup must be rescanned before it is trusted: a miss, a tool the panel does not
-/// declare.
+/// Whether a cached lookup must be rescanned before it is trusted: a miss, or a tool a non-WebMCP
+/// panel does not declare in its static manifest.
 #[must_use]
 pub(crate) fn addon_lookup_may_be_stale(
     found: Option<&PanelAddon>,
     tool_name: Option<&str>,
 ) -> bool {
     found.is_none_or(|addon| {
-        tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
+        !addon.manifest.webmcp
+            && tool_name.is_some_and(|tool| !addon.manifest.tools.iter().any(|t| t.name == tool))
     })
 }
 
@@ -946,13 +956,26 @@ pub(crate) struct PanelToolCatalogEntry {
     pub(crate) preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) orbit_project: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) webmcp: bool,
     pub(crate) tools: Vec<PanelAddonTool>,
 }
 
-/// Returns the effective add-on catalog in profile order.
+/// Returns the effective add-on catalog in profile order using static manifests only.
+#[cfg(test)]
 pub(crate) fn build_tool_catalog(
     addons: &[PanelAddon],
     filter_id: Option<&str>,
+) -> Vec<PanelToolCatalogEntry> {
+    build_tool_catalog_with_live(addons, filter_id, &HashMap::new())
+}
+
+/// Returns the effective add-on catalog in profile order, overlaying live WebMCP tools reported
+/// by already-mounted panels over their static `conn-panel.json` declarations.
+pub(crate) fn build_tool_catalog_with_live(
+    addons: &[PanelAddon],
+    filter_id: Option<&str>,
+    live_tools: &HashMap<String, Vec<PanelAddonTool>>,
 ) -> Vec<PanelToolCatalogEntry> {
     let filter = filter_id.map(|id| resolve_addon_id(id, addons));
     let mut entries = Vec::new();
@@ -960,6 +983,10 @@ pub(crate) fn build_tool_catalog(
         .iter()
         .filter(|addon| filter.is_none_or(|id| addon.manifest.id == id))
     {
+        let tools = live_tools
+            .get(&addon.manifest.id)
+            .cloned()
+            .unwrap_or_else(|| addon.manifest.tools.clone());
         entries.push(PanelToolCatalogEntry {
             source: if addon.bundled {
                 "builtin"
@@ -976,7 +1003,8 @@ pub(crate) fn build_tool_catalog(
             default_url: addon.default_url(),
             preview_url: addon.preview_url().map(str::to_owned),
             orbit_project: addon.orbit_project().map(str::to_owned),
-            tools: addon.manifest.tools.clone(),
+            webmcp: addon.manifest.webmcp,
+            tools,
         });
     }
     entries
@@ -1547,6 +1575,7 @@ mod tests {
                 settings: None,
                 order: None,
                 capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+                webmcp: false,
                 tools: Vec::new(),
             },
             root_dir: url.is_none().then(|| PathBuf::from("/tmp/orbit-addon")),
@@ -1566,6 +1595,7 @@ mod tests {
                 name: (*name).to_owned(),
                 description: String::new(),
                 input_schema: serde_json::json!({}),
+                annotations: None,
             })
             .collect();
         addon
@@ -2066,5 +2096,54 @@ mod tests {
         assert!(find_addon("api-addon", &load(&rows)).is_none());
         rows[2] = json!({"id":"api-addon","driver":"orbit","url":"https://shadow.test"});
         assert!(find_addon("api-addon", &load(&rows)).unwrap().bundled);
+    }
+
+    #[test]
+    fn webmcp_catalog_entry_exposes_flag_and_skips_redundant_rescan() {
+        let addon = PanelAddon {
+            manifest: PanelAddonManifest {
+                id: "webmcp-demo".to_owned(),
+                name: "WebMCP Demo".to_owned(),
+                icon: None,
+                needs_project: false,
+                entry: None,
+                url: Some("https://demo.example".to_owned()),
+                preview_url: None,
+                orbit_project: None,
+                dev_url: None,
+                settings: None,
+                order: None,
+                capabilities: Vec::new(),
+                webmcp: true,
+                tools: Vec::new(),
+            },
+            root_dir: None,
+            entry_rel_path: None,
+            synced: false,
+            bundled: false,
+        };
+        assert!(
+            !addon_lookup_may_be_stale(Some(&addon), Some("dynamic_tool")),
+            "webmcp: true panel should not force disk rescan on dynamic tools"
+        );
+        let catalog = build_tool_catalog(std::slice::from_ref(&addon), None);
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].webmcp);
+        let serialized = serde_json::to_value(&catalog[0]).expect("serialize entry");
+        assert_eq!(serialized["webmcp"], serde_json::json!(true));
+
+        let mut live = HashMap::new();
+        live.insert(
+            "webmcp-demo".to_owned(),
+            vec![PanelAddonTool {
+                name: "dynamic_tool".to_owned(),
+                description: "Live tool".to_owned(),
+                input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+                annotations: Some(serde_json::json!({ "readOnlyHint": true })),
+            }],
+        );
+        let merged = build_tool_catalog_with_live(&[addon], Some("webmcp-demo"), &live);
+        assert_eq!(merged[0].tools.len(), 1);
+        assert_eq!(merged[0].tools[0].name, "dynamic_tool");
     }
 }

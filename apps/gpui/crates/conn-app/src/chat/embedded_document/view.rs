@@ -88,12 +88,14 @@ pub(crate) enum SurfaceEvent {
     OpenTab(conn_web::NewTabRequest),
 }
 
+type DocumentStartHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub(crate) struct IsolatedSurface {
     tokens: Tokens,
     ax_id: SharedString,
     ax_label: SharedString,
     panel_clip: Option<crate::shell::CardClip>,
-    prefix: String,
+    prefix: Rc<RefCell<String>>,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
     page_url: String,
@@ -124,6 +126,8 @@ pub(crate) struct IsolatedSurface {
     view_while_hidden: Rc<Cell<bool>>,
     /// The only origin the page's main frame may load (a web panel's); `None` leaves it open.
     navigation_origin: Rc<RefCell<Option<String>>>,
+    /// Optional document-start script hook (used by web panels for the WebMCP bootstrap).
+    document_start_script: Rc<RefCell<Option<DocumentStartHook>>>,
     phase: SurfacePhase,
     polling_runtime: bool,
     wake_task: Option<Task<()>>,
@@ -222,7 +226,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: None,
-            prefix,
+            prefix: Rc::new(RefCell::new(prefix)),
             page_url,
             _page_server: page_server,
             focus_handle: cx.focus_handle(),
@@ -245,6 +249,7 @@ impl IsolatedSurface {
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
             navigation_origin: Rc::new(RefCell::new(None)),
+            document_start_script: Rc::new(RefCell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -286,7 +291,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: Some(card_clip),
-            prefix: String::new(),
+            prefix: Rc::new(RefCell::new(String::new())),
             page_url,
             _page_server: None,
             focus_handle: cx.focus_handle(),
@@ -309,6 +314,7 @@ impl IsolatedSurface {
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
             navigation_origin: Rc::new(RefCell::new(None)),
+            document_start_script: Rc::new(RefCell::new(None)),
             phase,
             polling_runtime: false,
             wake_task: None,
@@ -353,6 +359,25 @@ impl IsolatedSurface {
     #[must_use]
     pub(crate) fn control(&self) -> Option<conn_web::PageControl> {
         self.view.borrow().as_ref().and_then(BrowserView::control)
+    }
+
+    /// Sets the per-surface random console prefix used to receive JSON messages via
+    /// [`SurfaceEvent::Message`]. Call before the CEF view is created.
+    pub(crate) fn set_console_prefix(&mut self, prefix: String) {
+        *self.prefix.borrow_mut() = prefix;
+    }
+
+    /// Registers a document-start script hook invoked on each main-frame document boot.
+    pub(crate) fn set_document_start_script(
+        &mut self,
+        hook: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) {
+        let hook: DocumentStartHook = Arc::new(hook);
+        if let Some(view) = self.view.borrow().as_ref() {
+            let hook_clone = hook.clone();
+            view.on_document_start(move |url| hook_clone(url));
+        }
+        *self.document_start_script.borrow_mut() = Some(hook);
     }
 
     /// Holds the page's main frame to `origin`: Chromium cancels every navigation and redirect
@@ -545,6 +570,7 @@ impl IsolatedSurface {
         let view_while_hidden = self.view_while_hidden.clone();
         let applied_hidden = self.applied_hidden.clone();
         let navigation_origin = self.navigation_origin.clone();
+        let document_start_script = self.document_start_script.clone();
         let entity = cx.entity().downgrade();
 
         // Defer BrowserView creation until after GPUI finishes the current frame.
@@ -568,12 +594,13 @@ impl IsolatedSurface {
 
                     let (event_tx, mut event_rx) =
                         tokio::sync::mpsc::channel::<SurfaceEvent>(EVENT_QUEUE);
+                    let console_prefix = prefix.borrow().clone();
                     let console_tx = event_tx.clone();
                     browser_view.on_console_message(move |message| {
-                        if prefix.is_empty() {
+                        if console_prefix.is_empty() {
                             return false;
                         }
-                        let Some(rest) = message.strip_prefix(prefix.as_str()) else {
+                        let Some(rest) = message.strip_prefix(console_prefix.as_str()) else {
                             return false;
                         };
                         if rest.len() <= MAX_CONSOLE_BYTES
@@ -597,6 +624,9 @@ impl IsolatedSurface {
                                 url: url.to_owned(),
                             });
                         });
+                    }
+                    if let Some(hook) = document_start_script.borrow().clone() {
+                        browser_view.on_document_start(move |url| hook(url));
                     }
                     browser_view.on_load_end(move |url, _status| {
                         let _ = event_tx.try_send(SurfaceEvent::PageLoaded {

@@ -1549,6 +1549,7 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             settings: None,
             order: None,
             capabilities: vec!["api.send".to_owned()],
+            webmcp: false,
             tools: Vec::new(),
         },
         root_dir: Some(std::fs::canonicalize(addon_dir.path()).expect("canonical addon root")),
@@ -1864,11 +1865,10 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
     impl conn_preview_driver::Cdp for Page {
         fn send(&self, method: &str, params: serde_json::Value) -> conn_preview_driver::CdpFuture {
             assert_eq!(method, "Runtime.evaluate");
+            let expr = params["expression"].as_str().unwrap();
             assert!(
-                params["expression"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(r#")("ping", {})"#)
+                expr.contains(r#")("ping", {}, "#) && expr.ends_with(')'),
+                "unexpected tool-call script: {expr}"
             );
             let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             Box::pin(async move { Ok(json!({"result": {"value": {"calls": calls}}})) })
@@ -2100,11 +2100,10 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     impl conn_preview_driver::Cdp for Page {
         fn send(&self, method: &str, params: serde_json::Value) -> conn_preview_driver::CdpFuture {
             assert_eq!(method, "Runtime.evaluate");
+            let expr = params["expression"].as_str().unwrap();
             assert!(
-                params["expression"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(r#")("ping", {})"#)
+                expr.contains(r#")("ping", {}, "#) && expr.ends_with(')'),
+                "unexpected tool-call script: {expr}"
             );
             let count = self
                 .count

@@ -783,6 +783,13 @@ impl ConnApp {
                 } => {
                     app.open_browser_tab_for_owner(owner.as_ref(), url.clone(), *background, cx);
                 }
+                crate::panels::RightPanelEvent::FocusAddonPanel { owner, addon_id } => {
+                    if !addon_id.is_empty()
+                        && (owner.is_none() || app.thread_panels.owner() == owner.as_ref())
+                    {
+                        app.select_right_panel_tab(RightPanelTab::Addon(addon_id.clone()), cx);
+                    }
+                }
                 crate::panels::RightPanelEvent::OpenBrowserTab {
                     url,
                     background,

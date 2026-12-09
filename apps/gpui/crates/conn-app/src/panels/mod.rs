@@ -17,24 +17,15 @@ pub(crate) use self::declarative_browser::is_enabled as declarative_browser_enab
 pub(crate) use self::declarative_browser::set_test_enabled as set_test_declarative_browser_enabled;
 use conn_panel_device as device;
 use conn_panel_diff as diff;
-use conn_state::diff_parser;
 pub(crate) use conn_ui::chrome;
 use conn_ui::color;
-pub(crate) use conn_ui::empty_state;
 #[cfg(test)]
 pub(crate) mod shots {
-    use std::path::Path;
-
     use conn_theme::Tokens;
-    use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, Bounds, Context, Entity, HeadlessAppContext, Point,
         Render, Window, WindowBounds, WindowOptions, px, size,
     };
-
-    /// The two themes every screenshot is taken in: (theme id, file label).
-    pub(crate) const THEMES: [(&str, &str); 2] =
-        [("dark-ocean", "dark"), ("t3-code-light", "light")];
 
     pub(crate) fn tokens_for(theme: &str) -> Tokens {
         Tokens::derive(&conn_theme::theme_by_id(theme).expect("a built-in theme"))
@@ -78,25 +69,6 @@ pub(crate) mod shots {
             .expect("a window")
         })
     }
-
-    /// Renders the window to `<dir>/<name>-<label>.png`.
-    pub(crate) fn shoot(
-        ctx: &mut HeadlessAppContext,
-        window: AnyWindowHandle,
-        dir: &Path,
-        name: &str,
-        label: &str,
-    ) {
-        for _ in 0..3 {
-            ctx.update_window(window, |_, w, c| w.render_frame(c))
-                .expect("a frame");
-            ctx.run_until_parked();
-        }
-        let image = ctx.capture_screenshot(window).expect("a screenshot");
-        image
-            .save(dir.join(format!("{name}-{label}.png")))
-            .expect("a saved PNG");
-    }
 }
 use conn_panel_files as files;
 pub(crate) use conn_panel_files::file_path;
@@ -105,8 +77,6 @@ mod file_icon_shots;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
-use conn_theme::highlight;
-mod pull_request;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 #[cfg(feature = "panel-api")]
@@ -144,7 +114,6 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-use self::pull_request::PullRequestPanel;
 use self::task_agent_overlay::{
     TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
 };
@@ -376,8 +345,10 @@ pub struct RightPanel {
     selected_task_id: Option<i64>,
     /// Pending task id not yet sent to a mounted `tasks-addon` host.
     pending_open_task_id: Option<i64>,
-    pull_request: Entity<PullRequestPanel>,
-    pull_requests: Option<Entity<pull_request::inbox::PullRequestInbox>>,
+    /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
+    pull_requests_opened: bool,
+    /// Pending WebMCP command (`open_pull_request` or `open_inbox`) for `pull-request-addon`.
+    pending_pr_command: Option<(&'static str, serde_json::Value)>,
     device: Option<Entity<DevicePanel>>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
@@ -502,21 +473,6 @@ impl RightPanel {
         )
         .detach();
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
-        let pull_request =
-            cx.new(|cx| PullRequestPanel::new(tokens.clone(), connection.clone(), window, cx));
-        cx.subscribe(
-            &pull_request,
-            |this, _, event: &pull_request::PullRequestEvent, cx| match event {
-                pull_request::PullRequestEvent::OpenInbox => {
-                    this.set_tab(RightPanelTab::PullRequests, cx);
-                    cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
-                }
-                pull_request::PullRequestEvent::SendPrompt(prompt) => {
-                    cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
-                }
-            },
-        )
-        .detach();
 
         Self {
             card_clip: Default::default(),
@@ -572,8 +528,8 @@ impl RightPanel {
             task_agent_overlay: None,
             selected_task_id: None,
             pending_open_task_id: None,
-            pull_request,
-            pull_requests: None,
+            pull_requests_opened: false,
+            pending_pr_command: None,
             device: None,
             server_config: None,
             chrome: true,
@@ -1565,7 +1521,12 @@ impl RightPanel {
                 || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
                 || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
                 || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID)
-                || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID));
+                || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID)
+                || (id == addons::PULL_REQUEST_ADDON_ID
+                    && matches!(
+                        self.tab,
+                        RightPanelTab::PullRequest | RightPanelTab::PullRequests
+                    )));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -1994,44 +1955,6 @@ impl RightPanel {
         database
     }
 
-    /// Mounts the Pull Requests inbox on first use with the latest theme tokens and connection.
-    fn ensure_pull_requests(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Entity<pull_request::inbox::PullRequestInbox> {
-        if let Some(pull_requests) = &self.pull_requests {
-            return pull_requests.clone();
-        }
-        let tokens = self.tokens.clone();
-        let connection = self.connection.clone();
-        let pull_requests =
-            cx.new(|cx| pull_request::inbox::PullRequestInbox::new(tokens, connection, window, cx));
-        cx.subscribe(
-            &pull_requests,
-            |this, _, target: &pull_request::inbox::OpenRequest, cx| {
-                let entry = &target.0;
-                this.pull_request.update(cx, |panel, cx| {
-                    panel.open_pull_request(
-                        entry.project_id.clone(),
-                        Some(entry.host.clone()),
-                        entry.repository.clone(),
-                        entry.number,
-                        Some(entry.url.clone()),
-                        cx,
-                    )
-                });
-                this.set_tab(RightPanelTab::PullRequest, cx);
-                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
-            },
-        )
-        .detach();
-        let active = self.surface_visible && self.tab == RightPanelTab::PullRequests;
-        pull_requests.update(cx, |p, cx| p.set_active(active, cx));
-        self.pull_requests = Some(pull_requests.clone());
-        pull_requests
-    }
-
     /// Mounts the Diff panel on first use with the latest theme tokens, connection, workspace
     /// root, thread and visibility. It needs no window, so a turn-diff request can mount it.
     fn ensure_diff(&mut self, cx: &mut Context<'_, Self>) -> Entity<DiffPanel> {
@@ -2306,7 +2229,7 @@ impl RightPanel {
 
     #[cfg(test)]
     pub(crate) fn pull_requests_mounted_for_test(&self) -> bool {
-        self.pull_requests.is_some()
+        self.pull_requests_opened
     }
 
     #[cfg(test)]
@@ -2351,11 +2274,6 @@ impl RightPanel {
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        }
-        self.pull_request
-            .update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        if let Some(pull_requests) = &self.pull_requests {
-            pull_requests.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
         for (_, browser) in &self.browsers {
             browser.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
@@ -2405,11 +2323,6 @@ impl RightPanel {
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
             database.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        }
-        self.pull_request
-            .update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
-        if let Some(pull_requests) = &self.pull_requests {
-            pull_requests.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
         }
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| p.set_tokens(tokens.clone(), cx));
@@ -2681,11 +2594,7 @@ impl RightPanel {
         let shows = |tab: RightPanelTab| self.surface_visible && self.tab == tab;
         let (show_browser, show_device) =
             (shows(RightPanelTab::Browser), shows(RightPanelTab::Device));
-        let (show_diff, show_pr, show_pr_inbox) = (
-            shows(RightPanelTab::Diff),
-            shows(RightPanelTab::PullRequest),
-            shows(RightPanelTab::PullRequests),
-        );
+        let show_diff = shows(RightPanelTab::Diff);
         for (id, browser) in &self.browsers {
             let show = show_browser && self.active_browser == Some(*id);
             browser.update(cx, |b, cx| b.set_visible(show, cx));
@@ -2706,6 +2615,7 @@ impl RightPanel {
         }
         for (id, host) in &self.addon_hosts {
             let is_tasks = id == addons::TASKS_ADDON_ID;
+            let is_pull_request = id == addons::PULL_REQUEST_ADDON_ID;
             let show = self.surface_visible
                 && !(is_tasks && self.task_agent_overlay.is_some())
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
@@ -2713,19 +2623,17 @@ impl RightPanel {
                     || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
                     || (self.tab == RightPanelTab::LinkedItems
                         && id == addons::LINKED_ITEMS_ADDON_ID)
-                    || (is_tasks && self.tab == RightPanelTab::Tasks));
+                    || (is_tasks && self.tab == RightPanelTab::Tasks)
+                    || (is_pull_request
+                        && matches!(
+                            self.tab,
+                            RightPanelTab::PullRequest | RightPanelTab::PullRequests
+                        )));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
-        // Diff and Pull request load only while shown, as in Conn. Before, every thread switch
-        // fired their git and GitHub calls whether or not the right panel was open, competing
-        // with the thread snapshot.
+        // Diff loads only while shown, as in Conn.
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_active(show_diff, cx));
-        }
-        self.pull_request
-            .update(cx, |p, cx| p.set_active(show_pr, cx));
-        if let Some(pull_requests) = &self.pull_requests {
-            pull_requests.update(cx, |p, cx| p.set_active(show_pr_inbox, cx));
         }
     }
 
@@ -2762,7 +2670,16 @@ impl RightPanel {
             return;
         }
         let is_terminal = tab == RightPanelTab::Terminal;
-        self.tab = tab;
+        let prev_tab = std::mem::replace(&mut self.tab, tab.clone());
+        if tab == RightPanelTab::PullRequests && self.pending_pr_command.is_none() {
+            self.pending_pr_command = Some(("open_inbox", serde_json::json!({})));
+        } else if tab == RightPanelTab::PullRequest
+            && prev_tab == RightPanelTab::PullRequests
+            && self.pending_pr_command.is_none()
+        {
+            self.pending_pr_command =
+                Some(("switch_tab", serde_json::json!({ "tab": "description" })));
+        }
         self.sync_surface_visibility(cx);
         if is_terminal {
             self.terminal.update(cx, |p, cx| p.ensure_started(cx));
@@ -3100,8 +3017,8 @@ impl Render for RightPanel {
                     .into_any_element(),
             },
             RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
-            RightPanelTab::PullRequests => self.ensure_pull_requests(window, cx).into_any_element(),
-            RightPanelTab::PullRequest => self.pull_request.clone().into_any_element(),
+            RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
+            RightPanelTab::PullRequest => self.render_pull_request_surface(false, window, cx),
             RightPanelTab::LinkedItems => {
                 match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
@@ -3117,6 +3034,8 @@ impl Render for RightPanel {
                 let id = id.clone();
                 if id == addons::TASKS_ADDON_ID {
                     self.render_tasks_surface(window, cx)
+                } else if id == addons::PULL_REQUEST_ADDON_ID {
+                    self.render_pull_request_surface(false, window, cx)
                 } else {
                     match self.ensure_addon_host(&id, window, cx) {
                         Some(host) => host.into_any_element(),
@@ -3357,15 +3276,56 @@ impl RightPanel {
                     open_external(url);
                     return;
                 };
-                let (host, repository, number, url) =
-                    (host.clone(), repository.clone(), *number, url.clone());
-                self.pull_request.update(cx, |p, cx| {
-                    p.open_pull_request(project_id, Some(host), repository, number, Some(url), cx);
+                let args = serde_json::json!({
+                    "projectId": project_id,
+                    "host": host,
+                    "repository": repository,
+                    "number": number,
+                    "url": url,
                 });
+                if let Some(panel_host) =
+                    self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned()
+                {
+                    panel_host.update(cx, |panel, cx| {
+                        let rx = panel.invoke_tool_with(
+                            "open_pull_request",
+                            args,
+                            web_panel::TOOL_CALL_TIMEOUT,
+                            web_panel::ToolCallContextScope::Any,
+                            cx,
+                        );
+                        cx.spawn(async move |_, _| {
+                            let _ = rx.await;
+                        })
+                        .detach();
+                    });
+                } else {
+                    self.pending_pr_command = Some(("open_pull_request", args));
+                }
                 self.set_tab(RightPanelTab::PullRequest, cx);
                 cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
             }
             web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
+                let args = serde_json::json!({});
+                if let Some(panel_host) =
+                    self.addon_hosts.get(addons::PULL_REQUEST_ADDON_ID).cloned()
+                {
+                    panel_host.update(cx, |panel, cx| {
+                        let rx = panel.invoke_tool_with(
+                            "open_inbox",
+                            args,
+                            web_panel::TOOL_CALL_TIMEOUT,
+                            web_panel::ToolCallContextScope::Any,
+                            cx,
+                        );
+                        cx.spawn(async move |_, _| {
+                            let _ = rx.await;
+                        })
+                        .detach();
+                    });
+                } else {
+                    self.pending_pr_command = Some(("open_inbox", args));
+                }
                 self.set_tab(RightPanelTab::PullRequests, cx);
                 cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
             }
@@ -3481,6 +3441,46 @@ impl RightPanel {
                 .into_any_element(),
         }
     }
+
+    fn render_pull_request_surface(
+        &mut self,
+        inbox: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        if inbox {
+            self.pull_requests_opened = true;
+        }
+        match self.ensure_addon_host(addons::PULL_REQUEST_ADDON_ID, window, cx) {
+            Some(host) => {
+                if let Some((tool, args)) = self.pending_pr_command.take() {
+                    host.update(cx, |panel, cx| {
+                        let rx = panel.invoke_tool_with(
+                            tool,
+                            args,
+                            web_panel::TOOL_CALL_TIMEOUT,
+                            web_panel::ToolCallContextScope::Any,
+                            cx,
+                        );
+                        cx.spawn(async move |_, _| {
+                            let _ = rx.await;
+                        })
+                        .detach();
+                    });
+                }
+                host.into_any_element()
+            }
+            None => chrome::empty_state(
+                &self.tokens,
+                if inbox {
+                    "The Pull requests panel add-on is not installed."
+                } else {
+                    "The Pull request panel add-on is not installed."
+                },
+            )
+            .into_any_element(),
+        }
+    }
 }
 
 /// Opens `url` in the default browser.
@@ -3495,13 +3495,9 @@ fn for_each_thread_panel(
     panel: &RightPanel,
     workspace_root: Option<String>,
     thread_id: Option<String>,
-    thread_shell: Option<&conn_state::ThreadShell>,
+    _thread_shell: Option<&conn_state::ThreadShell>,
     cx: &mut Context<'_, RightPanel>,
 ) {
-    let pr_fields = thread_shell.map(pull_request::PrThreadFields::from);
-    panel.pull_request.update(cx, |p, cx| {
-        p.set_thread(workspace_root.clone(), thread_id.clone(), pr_fields, cx);
-    });
     if let Some(device) = &panel.device {
         device.update(cx, |p, cx| {
             p.set_thread(workspace_root, thread_id, cx);

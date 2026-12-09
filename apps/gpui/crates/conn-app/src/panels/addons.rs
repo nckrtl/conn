@@ -26,6 +26,8 @@ pub(crate) const API_CLIENT_ADDON_ID: &str = "api-addon";
 
 /// The Linked items add-on (`apps/gpui/panels/linked-items`) shipped in the app bundle.
 pub(crate) use super::web_host_bridge::LINKED_ITEMS_ADDON_ID;
+/// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`) shipped in the app bundle.
+pub(crate) use super::web_host_bridge::PULL_REQUEST_ADDON_ID;
 /// The Tasks add-on (`apps/gpui/panels/tasks`) shipped in the app bundle.
 pub(crate) use super::web_host_bridge::TASKS_ADDON_ID;
 
@@ -317,6 +319,7 @@ pub(crate) fn addon_icon_path(icon: Option<&str>) -> &'static str {
         "mail" => "superhero/mail.svg",
         "link" => "superhero/link.svg",
         "checklist" | "tasks" => "superhero/checklist.svg",
+        "pull-request" | "pr" => "superhero/pull-request.svg",
         "phone" | "device" => "superhero/phone.svg",
         "radar" => "superhero/radar.svg",
         _ => DEFAULT_ADDON_ICON,

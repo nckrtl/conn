@@ -286,8 +286,11 @@ pub(crate) fn panel_menu_items(
         let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
         let is_linked_items =
             linked_items.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        // `RightPanelTab::Tasks` already owns the Tasks row (`K` shortcut) and mounts `tasks-addon`.
-        if addon.manifest.id == super::addons::TASKS_ADDON_ID {
+        // `RightPanelTab::Tasks` (`K`) and `RightPanelTab::PullRequest` (`P`) already own their
+        // canonical menu slots and mount `tasks-addon` / `pull-request-addon`.
+        if addon.manifest.id == super::addons::TASKS_ADDON_ID
+            || addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID
+        {
             continue;
         }
         if (is_api || is_mcp || is_linked_items) && addons_in_native_slots {

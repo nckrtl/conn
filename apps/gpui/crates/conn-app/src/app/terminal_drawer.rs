@@ -8,10 +8,10 @@ use gpui_kit::{
     ParentElement as _, Stateful, Styled as _, div, px,
 };
 
-use super::color::to_hsla;
-use super::terminal::TerminalPanel;
+use super::ConnApp;
 use crate::a11y::ConnA11yExt as _;
-use crate::app::ConnApp;
+use crate::panels::terminal::TerminalPanel;
+use conn_ui::color::to_hsla;
 
 /// The drag handle straddles the drawer's top edge (`h-1.5` in Conn).
 const RESIZE_HANDLE_PX: f32 = 6.0;

@@ -2,7 +2,7 @@
 //! working indicator, empty state, and bottom composer.
 
 mod approval_state;
-mod artifact_template;
+pub(crate) use conn_markdown::artifact_template;
 mod attachment_thumb;
 mod background_command;
 #[cfg(test)]
@@ -11,7 +11,7 @@ mod background_work;
 #[cfg(all(test, target_os = "macos"))]
 mod bottom_gap_tests;
 mod cache;
-mod card_face;
+pub(crate) use conn_markdown::card_face;
 #[cfg(all(test, target_os = "macos"))]
 mod card_shots;
 #[cfg(all(test, target_os = "macos"))]
@@ -20,7 +20,7 @@ mod cards;
 pub(crate) use cards::{SubagentChild, subagent_children, subagent_model_text, subagent_provider};
 mod child_approvals;
 pub(crate) use self::child_approvals::ChildApprovalCard;
-mod color;
+pub(crate) use conn_markdown::color;
 mod command_label;
 mod composer;
 #[cfg(all(test, target_os = "macos"))]
@@ -42,14 +42,13 @@ pub(crate) mod image_store;
 pub(crate) mod image_viewer;
 #[cfg(test)]
 mod image_viewer_shots;
-mod inline_code;
+pub(crate) use conn_markdown::inline_code;
 #[cfg(test)]
 mod left_align_shots;
-mod link_glint;
 mod link_menu;
 pub(crate) use self::link_menu::LinkedPullRequest;
 mod link_preview;
-pub(crate) mod markdown;
+pub(crate) use conn_markdown::markdown;
 mod mcp_sign_in;
 mod navigation;
 mod notice_rows;
@@ -67,7 +66,7 @@ pub(crate) use self::queue_tray::PendingSendRow;
 mod queue_tray_shots;
 mod render;
 mod request_stack;
-pub(crate) mod selection;
+pub(crate) use conn_markdown::selection;
 #[cfg(test)]
 mod selection_menu_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -78,7 +77,7 @@ pub(crate) mod spinner;
 mod steer_thinking_tests;
 #[cfg(test)]
 mod test_hooks;
-pub(crate) mod thread_links;
+pub(crate) use conn_markdown::thread_links;
 mod thread_sync;
 mod thumb_cache;
 mod timeline_cards;

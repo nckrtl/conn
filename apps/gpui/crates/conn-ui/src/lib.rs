@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 pub mod a11y;
 pub mod chrome;
 pub mod color;
+pub mod controls;
 pub mod editors;
 pub mod empty_state;
 pub mod file_icons;

@@ -13,6 +13,7 @@ name = "conn-app"
 path = "src/main.rs"
 
 [dependencies]
+conn-assets.workspace = true
 conn-cache.workspace = true
 conn-image-cache.workspace = true
 conn-api-client = { workspace = true, optional = true }
@@ -20,6 +21,7 @@ conn-client.workspace = true
 conn-database = { workspace = true, optional = true }
 conn-desktop.workspace = true
 conn-laravel-toolbar = { workspace = true, optional = true }
+conn-markdown.workspace = true
 conn-mcp-client = { workspace = true, optional = true }
 conn-panel-api = { workspace = true, optional = true }
 conn-panel-database = { workspace = true, optional = true }
@@ -44,14 +46,11 @@ gpui-pre = { version = "=0.3.11", default-features = false, features = ["hot-rel
 futures.workspace = true
 image.workspace = true
 log = "0.4"
-markdown.workspace = true
 raw-window-handle.workspace = true
 reqwest.workspace = true
-rust-embed.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
-syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 tokio.workspace = true
 url.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
@@ -59,11 +58,8 @@ sha2.workspace = true
 uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Font weight axes and the weights a family has, read from CoreText (`fonts/axes.rs`). Already in
-# the build via GPUI's text system.
-core-foundation = "0.10"
+# Screen height lookup for popover placement (`screen_anchor.rs`). Already in the build via GPUI.
 core-graphics = "0.24"
-core-text = "21.0"
 # Tag each window's CAMetalLayer as sRGB (`colour_space.rs`), matching
 # `.refs/threadbear/desktop/gpui/Cargo.toml`. Already in the build via GPUI.
 objc2 = "0.6"
@@ -80,6 +76,7 @@ objc2-core-video = { version = "=0.3.2", default-features = false, features = ["
 libc = "0.2"
 
 [dev-dependencies]
+conn-markdown = { workspace = true, features = ["test-support"] }
 conn-panel-mcp = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 conn-state-testkit.workspace = true

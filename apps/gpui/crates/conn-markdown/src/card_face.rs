@@ -13,43 +13,43 @@ use super::color::{chat_page, hsla};
 use super::icons;
 
 /// The padding between a card's edge and its body.
-pub(super) const CARD_INSET_PX: f32 = 3.0;
+pub const CARD_INSET_PX: f32 = 3.0;
 /// A card's corner radius; its body's is this less the inset.
-pub(super) const CARD_RADIUS_PX: f32 = 14.0;
-pub(super) const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
-pub(super) const CARD_HEADER_HEIGHT_PX: f32 = 30.0;
+pub const CARD_RADIUS_PX: f32 = 14.0;
+pub const CARD_BODY_RADIUS_PX: f32 = CARD_RADIUS_PX - CARD_INSET_PX;
+pub const CARD_HEADER_HEIGHT_PX: f32 = 30.0;
 /// A header's side padding; the side that holds actions takes [`CARD_ACTIONS_PAD_PX`].
-pub(super) const CARD_HEADER_PAD_PX: f32 = 11.0;
-pub(super) const CARD_ACTIONS_PAD_PX: f32 = 5.0;
-pub(super) const CARD_BODY_PAD_X_PX: f32 = 11.0;
-pub(super) const CARD_BODY_PAD_Y_PX: f32 = 10.0;
+pub const CARD_HEADER_PAD_PX: f32 = 11.0;
+pub const CARD_ACTIONS_PAD_PX: f32 = 5.0;
+pub const CARD_BODY_PAD_X_PX: f32 = 11.0;
+pub const CARD_BODY_PAD_Y_PX: f32 = 10.0;
 /// A header glyph, and the gap from it to the text.
-pub(super) const CARD_ICON_PX: f32 = 14.0;
-pub(super) const CARD_ICON_GAP_PX: f32 = 8.0;
+pub const CARD_ICON_PX: f32 = 14.0;
+pub const CARD_ICON_GAP_PX: f32 = 8.0;
 /// Card text: 13px on a 1.625 line height, as the lab sets `.m-feed-card-title` and its preview.
-pub(super) const CARD_TEXT_PX: f32 = 13.0;
-pub(super) const CARD_LINE_PX: f32 = CARD_TEXT_PX * 1.625;
+pub const CARD_TEXT_PX: f32 = 13.0;
+pub const CARD_LINE_PX: f32 = CARD_TEXT_PX * 1.625;
 /// A header's metadata line.
-pub(super) const CARD_META_LINE_PX: f32 = 16.0;
+pub const CARD_META_LINE_PX: f32 = 16.0;
 /// An icon button in a header, and the glyph inside it.
-pub(super) const CARD_ACTION_BOX_PX: f32 = 24.0;
-pub(super) const CARD_ACTION_ICON_PX: f32 = 14.0;
+pub const CARD_ACTION_BOX_PX: f32 = 24.0;
+pub const CARD_ACTION_ICON_PX: f32 = 14.0;
 /// Where a collapsed card's text stops.
-pub(super) const CARD_PREVIEW_LINES: usize = 2;
+pub const CARD_PREVIEW_LINES: usize = 2;
 /// The room a title keeps for its chevron.
-pub(super) const CARD_CHEVRON_ROOM_PX: f32 = 22.0;
+pub const CARD_CHEVRON_ROOM_PX: f32 = 22.0;
 
 /// `chevron-up`, which the shared icon list has no constant for.
-pub(super) const CHEVRON_UP: &str = "superhero/chevron-up.svg";
-pub(super) const CHECKLIST: &str = "superhero/checklist.svg";
-pub(super) const DOWNLOAD: &str = "superhero/download.svg";
-pub(super) const BRANCH: &str = "superhero/branch.svg";
-pub(super) const PULL_REQUEST: &str = "superhero/pull-request.svg";
-pub(super) const MERGE: &str = "superhero/merge.svg";
+pub const CHEVRON_UP: &str = "superhero/chevron-up.svg";
+pub const CHECKLIST: &str = "superhero/checklist.svg";
+pub const DOWNLOAD: &str = "superhero/download.svg";
+pub const BRANCH: &str = "superhero/branch.svg";
+pub const PULL_REQUEST: &str = "superhero/pull-request.svg";
+pub const MERGE: &str = "superhero/merge.svg";
 
 /// Which surface a card wears in the light theme. Dark cards share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CardFace {
+pub enum CardFace {
     /// Agent, subagent, task and code cards: the page with 6% of the foreground in light.
     Tinted,
     /// Plan and worktree cards: the page itself in light.
@@ -58,24 +58,24 @@ pub(super) enum CardFace {
 
 /// The two surfaces of a card: its frame, and the lighter body inside it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CardColors {
-    pub(super) surface: Rgba,
-    pub(super) body: Rgba,
+pub struct CardColors {
+    pub surface: Rgba,
+    pub body: Rgba,
 }
 
 impl CardColors {
-    pub(super) fn surface(self) -> Hsla {
+    pub fn surface(self) -> Hsla {
         hsla(self.surface)
     }
 
-    pub(super) fn body(self) -> Hsla {
+    pub fn body(self) -> Hsla {
         hsla(self.body)
     }
 }
 
 /// Lab `--thread-card-surface` and the body's `color-mix(surface 94%, white)`: dark paints 5.6% of
 /// the foreground over the page and lightens the body a little; light paints the body white.
-pub(super) fn card_colors(tokens: &Tokens, face: CardFace) -> CardColors {
+pub fn card_colors(tokens: &Tokens, face: CardFace) -> CardColors {
     let page = chat_page(tokens);
     let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
     match (tokens.appearance, face) {
@@ -98,14 +98,14 @@ pub(super) fn card_colors(tokens: &Tokens, face: CardFace) -> CardColors {
 }
 
 /// The colour of a header button on a card's frame under the pointer: 6% of the foreground.
-pub(super) fn card_hover_surface(colors: CardColors, tokens: &Tokens) -> Hsla {
+pub fn card_hover_surface(colors: CardColors, tokens: &Tokens) -> Hsla {
     hsla(color_mix_srgb(colors.surface, 0.94, tokens.foreground))
 }
 
 /// The colour of a card's body under the pointer: 4% of the foreground over the body. Only the
 /// body takes it; the frame and its header keep the surface. In light it stays short of the
 /// frame's own 6%, so the body never melts into the frame.
-pub(super) fn card_body_hover(colors: CardColors, tokens: &Tokens) -> Hsla {
+pub fn card_body_hover(colors: CardColors, tokens: &Tokens) -> Hsla {
     hsla(color_mix_srgb(colors.body, 0.96, tokens.foreground))
 }
 
@@ -113,7 +113,7 @@ pub(super) fn card_body_hover(colors: CardColors, tokens: &Tokens) -> Hsla {
 /// of the text column by that inset on each side, so the body, not the frame, sits on the column
 /// and lines up with the paragraphs and dividers around it. Its width is the column plus both
 /// bleeds: an auto width between negative margins, so it needs a parent that stretches it.
-pub(super) fn card_shell(colors: CardColors) -> Div {
+pub fn card_shell(colors: CardColors) -> Div {
     div()
         .relative()
         .flex()
@@ -127,7 +127,7 @@ pub(super) fn card_shell(colors: CardColors) -> Div {
 }
 
 /// A header row above the body. `actions` takes the narrower padding on the side of the buttons.
-pub(super) fn card_header(actions: bool) -> Div {
+pub fn card_header(actions: bool) -> Div {
     div()
         .flex()
         .flex_row()
@@ -144,7 +144,7 @@ pub(super) fn card_header(actions: bool) -> Div {
 }
 
 /// The lighter panel inside a card that holds its text.
-pub(super) fn card_body(colors: CardColors) -> Div {
+pub fn card_body(colors: CardColors) -> Div {
     div()
         .relative()
         .min_w_0()
@@ -156,7 +156,7 @@ pub(super) fn card_body(colors: CardColors) -> Div {
 
 /// The status dot over a header glyph's top right corner: a 5px dot in a 9px ring that takes the
 /// card's surface colour, so it cuts into the glyph.
-pub(super) fn status_dot(core: Hsla, ring: Hsla) -> Div {
+pub fn status_dot(core: Hsla, ring: Hsla) -> Div {
     div()
         .absolute()
         .top(px(-4.0))
@@ -171,7 +171,7 @@ pub(super) fn status_dot(core: Hsla, ring: Hsla) -> Div {
 }
 
 /// A header glyph with an optional `(dot, ring)` status dot on its corner.
-pub(super) fn icon_with_dot(icon: AnyElement, dot: Option<(Hsla, Hsla)>) -> Div {
+pub fn icon_with_dot(icon: AnyElement, dot: Option<(Hsla, Hsla)>) -> Div {
     let mut host = div()
         .relative()
         .flex()
@@ -187,7 +187,7 @@ pub(super) fn icon_with_dot(icon: AnyElement, dot: Option<(Hsla, Hsla)>) -> Div 
 }
 
 /// The down/up chevron at a title's right end, as tall as one line of the title.
-pub(super) fn disclosure_chevron(expanded: bool, color: Hsla) -> Div {
+pub fn disclosure_chevron(expanded: bool, color: Hsla) -> Div {
     div()
         .absolute()
         .top_0()
@@ -207,7 +207,7 @@ pub(super) fn disclosure_chevron(expanded: bool, color: Hsla) -> Div {
 }
 
 /// Lab `markdownPreviewText(markdown).replace(/\s+/g, " ").trim()`: the Markdown as one line.
-pub(super) fn one_line_preview(markdown: &str) -> String {
+pub fn one_line_preview(markdown: &str) -> String {
     conn_state::markdown_preview_text(markdown)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -249,7 +249,7 @@ const FENCE_NAMES: &[(&str, &str)] = &[
 
 /// The language a fenced code header names: the full name where there is one, else the tag with a
 /// capital, and `Text` for no tag or a plain one.
-pub(super) fn fence_display_name(language: Option<&str>) -> String {
+pub fn fence_display_name(language: Option<&str>) -> String {
     let Some(lang) = language
         .map(|tag| tag.trim().to_ascii_lowercase())
         .filter(|tag| !tag.is_empty())

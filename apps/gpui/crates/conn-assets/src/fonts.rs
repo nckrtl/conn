@@ -14,11 +14,14 @@ use rust_embed::RustEmbed;
 #[include = "*.ttf"]
 struct JetBrainsMono;
 
-pub(crate) mod axes;
+pub mod axes;
+
+/// Bundled monospace font family name (matches `conn_ui::theme::MONO_FONT`).
+pub const MONO_FONT: &str = "JetBrains Mono";
 
 /// The embedded faces of `family` (JetBrains Mono only), as font files.
-pub(crate) fn bundled_faces(family: &str) -> Vec<Cow<'static, [u8]>> {
-    if !family.trim().eq_ignore_ascii_case(crate::theme::MONO_FONT) {
+pub fn bundled_faces(family: &str) -> Vec<Cow<'static, [u8]>> {
+    if !family.trim().eq_ignore_ascii_case(MONO_FONT) {
         return Vec::new();
     }
     JetBrainsMono::iter()
@@ -28,8 +31,8 @@ pub(crate) fn bundled_faces(family: &str) -> Vec<Cow<'static, [u8]>> {
 }
 
 /// Registers JetBrains Mono. Returns false when it could not (the app then shows fallback
-/// glyphs for [`crate::theme::MONO_FONT`]).
-pub(crate) fn register(cx: &mut App) -> bool {
+/// glyphs for [`MONO_FONT`]).
+pub fn register(cx: &mut App) -> bool {
     let fonts: Vec<Cow<'static, [u8]>> = JetBrainsMono::iter()
         .filter_map(|name| JetBrainsMono::get(&name))
         .map(|file| file.data)
@@ -46,7 +49,7 @@ pub(crate) fn register(cx: &mut App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::JetBrainsMono;
-    use crate::theme::MONO_FONT;
+    use conn_ui::theme::MONO_FONT;
 
     /// The headless test platform has no real text system, so check what the registration feeds
     /// it: every embedded face carries the family name `MONO_FONT` asks for.

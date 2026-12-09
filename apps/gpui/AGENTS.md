@@ -38,10 +38,12 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 | `crates/conn-theme` | Conn theme definitions (Dark Ocean, T3 Light/Dark, Grove, Ocean, Ember, Iris), `color-mix` shell token derivation, GPUI `Hsla` conversion | networking / app views |
 | `apps/gpui/crates/conn-web` | Embedded browser runtime (CEF-on-demand via `cef-rs`, DevTools/CDP, offscreen/host surfaces) | `conn-state` / app views |
 | `crates/conn-ffi` | UniFFI Swift/iOS bridge wrapping `conn-client` + `conn-state` + `conn-orbit` (Tokio runtime, event pump, snapshot coalescing, generated FFI bindings) | `gpui` / `gpui-kit` / `conn-app` / `conn-web` |
+| `apps/gpui/crates/conn-assets` | Embedded fonts (`JetBrains Mono`), superheroicons, brand marks, and Pierre file icons | `conn-ui` / `conn-state` / `conn-desktop` / app views |
+| `apps/gpui/crates/conn-markdown` | GPUI markdown renderer, inline code chips, card faces, link glint/hover, selection, artifact templates | `conn-app` / `conn-web` |
 | `apps/gpui/crates/conn-desktop` | Desktop-only native right-panel backends (API, Database/`sqlx`, MCP stdio/HTTP, Operator, Vault, desktop Orbit panel state & local Application Support storage re-exporting `conn-orbit`) | `gpui` / `gpui-kit` / `conn-app` |
 | `apps/gpui/crates/conn-app` | GPUI desktop binary: macOS window frame, workspace rail, thread sidebar, 44px header, chat timeline, composer, right panel (Files, Diff, Terminal, Browser, etc.), Settings modal, command palette, automation hook | direct raw WS protocol logic |
 
-- `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` stay `#![forbid(unsafe_code)]`.
+- `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, and `conn-markdown` stay `#![forbid(unsafe_code)]`.
 - `unsafe` is permitted only in `conn-app` (macOS AppKit/Metal window shims), `conn-web` (CEF FFI), and generated UniFFI scaffolding inside `conn-ffi` (hand-written code in `conn-ffi` must remain free of `unsafe`); every hand-written `unsafe` block must carry a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
 - Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` 100% GPUI-free so `cargo test --workspace` at the repo root runs them in seconds with no window server and so the same Rust core can be exposed to the pure SwiftUI iOS client via UniFFI.
 
@@ -50,7 +52,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 1. **Follow `docs/design-spec.md` and the desktop design lab.** Do not fall back to default `gpui-kit` colors, radii, or spacing.
 2. **Exact shell geometry:** 18px window radius, 4px shell inset, 14px concentric card corner (`--shell-corner`), 44px transparent glass header (`--shell-header-height`), macOS traffic lights centered on 44px (not 52px), 0.5px inner edge borders, 1px two-tone dividers switching at 44px, no top highlight.
 3. **Theme-driven tokens, never hardcoded hex in views:** Views read semantic tokens from `conn-theme` derived from the active theme's color roles (default dark verification theme: Dark Ocean; also verify Light).
-4. **Icons:** Every icon (chrome and thread timeline) is superheroicons 16/solid, copied from `~/apps/superheroicons/consumers/conn/final/` into `crates/conn-app/assets/icons/superhero/` (Nick, 2026-11-21; Conn decision `conn-icon-set-solid-v4`). `crates/conn-app/src/superhero.rs` maps gpui-kit Lucide names to concepts through the library manifest. Never redraw or patch glyphs here; fixes go to the superheroicons library, then re-copy.
+4. **Icons:** Every icon (chrome and thread timeline) is superheroicons 16/solid, copied from `~/apps/superheroicons/consumers/conn/final/` into `crates/conn-assets/assets/icons/superhero/` (Nick, 2026-11-21; Conn decision `conn-icon-set-solid-v4`). `crates/conn-assets/src/superhero.rs` maps gpui-kit Lucide names to concepts through the library manifest. Never redraw or patch glyphs here; fixes go to the superheroicons library, then re-copy.
 5. **Typography:** `13px` (`text-ui`, `20px` line height) for panel chrome, settings, tree items, status lines, and controls. Sans everywhere except code and terminal output; `tabular-nums` for aligned numbers; no uppercase section labels.
 6. **Prove visual parity with live side-by-side screenshots in `nick-vm`:** Every UI milestone or visual bug fix must be verified with the 3-layer harness:
    - **Layer 1 (`scripts/check.sh`):** Headless `#[gpui_kit::test]` GPUI render + pointer/keyboard interaction tests run in `cargo test` with debug assertions on.

@@ -15,12 +15,13 @@
 
 use std::path::{Path, PathBuf};
 
-/// The source files of `conn-app` and `conn-ui`, without test-only files.
+/// The source files of `conn-app`, `conn-ui`, and `conn-markdown`, without test-only files.
 fn sources() -> Vec<(PathBuf, String)> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-ui/src");
+    let markdown = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conn-markdown/src");
     let mut files = Vec::new();
-    for root in [app, ui] {
+    for root in [app, ui, markdown] {
         collect(&root, &mut files);
     }
     files

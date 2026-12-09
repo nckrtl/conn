@@ -1,0 +1,26 @@
+[package]
+name = "conn-assets"
+description = "Embedded fonts, superheroicons, brand marks, and Pierre file icons for Conn Desktop."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+rust-embed.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Font weight axes and the weights a family has, read from CoreText (`fonts/axes.rs`).
+core-foundation = "0.10"
+core-graphics = "0.24"
+core-text = "21.0"
+
+[dev-dependencies]
+conn-theme.workspace = true
+conn-ui.workspace = true
+
+[lints]
+workspace = true

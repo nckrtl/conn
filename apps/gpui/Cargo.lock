@@ -1268,6 +1268,7 @@ name = "conn-app"
 version = "0.1.0"
 dependencies = [
  "conn-api-client",
+ "conn-assets",
  "conn-cache",
  "conn-client",
  "conn-contract",
@@ -1275,6 +1276,7 @@ dependencies = [
  "conn-desktop",
  "conn-image-cache",
  "conn-laravel-toolbar",
+ "conn-markdown",
  "conn-mcp-client",
  "conn-panel-api",
  "conn-panel-database",
@@ -1292,9 +1294,7 @@ dependencies = [
  "conn-ui",
  "conn-web",
  "conn-ws",
- "core-foundation 0.10.0",
  "core-graphics 0.24.0",
- "core-text",
  "fancy-regex",
  "futures",
  "gpui-kit",
@@ -1303,7 +1303,6 @@ dependencies = [
  "image",
  "libc",
  "log",
- "markdown",
  "objc2 0.6.3",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -1312,16 +1311,28 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "raw-window-handle",
  "reqwest",
- "rust-embed",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "syntect",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "conn-assets"
+version = "0.1.0"
+dependencies = [
+ "conn-theme",
+ "conn-ui",
+ "core-foundation 0.10.0",
+ "core-graphics 0.24.0",
+ "core-text",
+ "gpui-kit",
+ "rust-embed",
+ "serde_json",
 ]
 
 [[package]]
@@ -1417,6 +1428,24 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "conn-markdown"
+version = "0.1.0"
+dependencies = [
+ "conn-assets",
+ "conn-contract",
+ "conn-desktop",
+ "conn-state",
+ "conn-theme",
+ "conn-ui",
+ "gpui-kit",
+ "gpui-pre-apple",
+ "log",
+ "markdown",
+ "syntect",
  "url",
 ]
 

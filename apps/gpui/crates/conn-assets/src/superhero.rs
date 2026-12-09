@@ -101,7 +101,7 @@ fn resolve(path: &str) -> Option<String> {
 
 /// The app's assets: superheroicons first, then gpui-kit's own (fonts, unmapped Lucide).
 #[derive(Debug)]
-pub(crate) struct AppAssets;
+pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

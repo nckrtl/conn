@@ -1,7 +1,7 @@
 # File-type icon provenance
 
 Solid SVGs for the file-type and folder icons Conn shows in the Files tree, header file tabs, the
-breadcrumb menu, and the code-card and attachment labels (`crates/conn-app/src/file_icons.rs`).
+breadcrumb menu, and the code-card and attachment labels (`crates/conn-ui/src/file_icons.rs`).
 
 ## Source
 

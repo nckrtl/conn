@@ -11,7 +11,7 @@
 //!   raised `SettingsGroup` cards (`shell_settings_card`, `shell_settings_card_border`,
 //!   `shell_divider_raised` between square rows, no trailing divider).
 
-pub(crate) mod controls;
+pub(crate) use conn_ui::controls;
 mod editor;
 pub(crate) mod passwords;
 pub(crate) mod projects;

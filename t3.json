@@ -1,5 +1,5 @@
 {
-  "iconPath": "apps/gpui/crates/conn-app/assets/icons/brand/conn-mark.svg",
+  "iconPath": "apps/gpui/crates/conn-assets/assets/icons/brand/conn-mark.svg",
   "scripts": [
     {
       "name": "Test shared core",

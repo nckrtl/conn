@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 
 use super::{MarkdownOptions, render_markdown};
-use crate::chat::color::{chat_page, hsla};
+use crate::color::{chat_page, hsla};
 
 const README: &str = "\
 # Orders
@@ -124,7 +124,7 @@ impl Render for Probe {
 /// Renders the preview offscreen to PNG in Dark Ocean and Light. It opens no window on screen and
 /// takes no focus: GPUI's headless renderer draws into a texture.
 ///
-/// `CONN_MD_SHOTS_DIR=<dir> cargo test -p conn-app render_markdown_preview_screenshots -- --ignored`
+/// `CONN_MD_SHOTS_DIR=<dir> cargo test -p conn-markdown render_markdown_preview_screenshots -- --ignored`
 #[test]
 #[ignore = "writes PNGs; set CONN_MD_SHOTS_DIR"]
 fn render_markdown_preview_screenshots() {
@@ -142,7 +142,7 @@ fn render_markdown_preview_screenshots() {
     // `current_platform(true)` needs the main thread, which libtest does not give a test.
     let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
         std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
-        std::sync::Arc::new(crate::superhero::AppAssets),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     let shots: [(&str, &'static str, f32, f32); 3] = [
@@ -157,8 +157,8 @@ fn render_markdown_preview_screenshots() {
             let probe_tokens = tokens.clone();
             let (window, _view) = ctx.update(|cx| {
                 gpui_kit::init(cx);
-                crate::fonts::register(cx);
-                crate::theme::apply_kit_theme(&tokens, cx);
+                conn_assets::fonts::register(cx);
+                conn_ui::theme::apply_kit_theme(&tokens, cx);
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(

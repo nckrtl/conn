@@ -5,7 +5,7 @@ Historical parity audit. Paths to the original clients refer to the [archived tr
 > **Source of truth:** T3 Conn (`/Users/nckrtl/apps/conn/apps/web/src/` and `/Users/nckrtl/apps/conn/apps/desktop/src/window/DesktopWindow.ts`)
 > **Target implementation:** `conn-gpui` (`/Users/nckrtl/apps/conn-gpui/crates/conn-app/src/{main.rs,vibrancy.rs,menus.rs,app.rs,shell/,sidebar/,header/,panels/header.rs,chat/mod.rs,orbit_sync.rs}`, `crates/conn-state/src/{shell.rs,layout.rs}`, `crates/conn-theme/src/{lib.rs,tokens.rs}`)
 > **Scope baseline:** [docs/scope.md](../scope.md) (locked v1 cutlist — items marked `Drop` or `Orbit`-only are classified `[-]`; everything else in T3 Conn is in scope and tracked here).
-> **Icon rule:** All icons ported to `conn-gpui` must use superheroicons 16/solid via `crates/conn-app/src/superhero.rs` (Conn decision `conn-icon-set-solid-v4`).
+> **Icon rule:** All icons ported to `conn-gpui` must use superheroicons 16/solid via `crates/conn-assets/src/superhero.rs` (Conn decision `conn-icon-set-solid-v4`).
 
 ## Legend
 

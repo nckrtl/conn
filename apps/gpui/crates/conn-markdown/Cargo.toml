@@ -1,0 +1,33 @@
+[package]
+name = "conn-markdown"
+description = "GPUI Markdown parser, syntect syntax highlighting, inline chips, and selectable prose flows for Conn."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-contract.workspace = true
+conn-desktop.workspace = true
+conn-state.workspace = true
+conn-theme.workspace = true
+conn-ui.workspace = true
+gpui-kit.workspace = true
+log = "0.4"
+markdown.workspace = true
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+url.workspace = true
+
+[dev-dependencies]
+conn-assets.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-pre-apple = "0.3.11"
+
+[features]
+test-support = []
+
+[lints]
+workspace = true

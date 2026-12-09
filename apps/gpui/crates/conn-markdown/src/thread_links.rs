@@ -8,21 +8,21 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-pub(crate) use conn_desktop::control::{ThreadLink, format_thread_link, parse_thread_link};
+pub use conn_desktop::control::{ThreadLink, format_thread_link, parse_thread_link};
 
 /// How much of a thread id the fallback label shows.
 const SHORT_ID_CHARS: usize = 8;
 
 /// The text of a chip whose thread has no title: `Thread 1a2b3c4d`.
 #[must_use]
-pub(crate) fn short_label(link: &ThreadLink) -> String {
+pub fn short_label(link: &ThreadLink) -> String {
     let short: String = link.thread_id.chars().take(SHORT_ID_CHARS).collect();
     format!("Thread {short}")
 }
 
 /// Every thread chat knows, for chip titles: the primary server's and the linked environments'.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ThreadDirectory {
+pub struct ThreadDirectory {
     by_thread_id: HashMap<String, Vec<DirectoryEntry>>,
     /// The ids the primary server goes by (its own environment id, its Orbit id).
     primary: Vec<String>,
@@ -37,17 +37,17 @@ struct DirectoryEntry {
 
 /// A thread a link points at, as the directory knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedThread {
-    pub(crate) thread_id: String,
+pub struct ResolvedThread {
+    pub thread_id: String,
     /// The linked environment it lives on; `None` is the primary server.
-    pub(crate) environment: Option<String>,
-    pub(crate) title: String,
+    pub environment: Option<String>,
+    pub title: String,
 }
 
 /// A fingerprint of the threads a directory is built from, to rebuild it only when they change.
 /// The rows' order does not count: the list reorders on activity, the directory does not.
 #[must_use]
-pub(crate) fn fingerprint<'a>(
+pub fn fingerprint<'a>(
     primary: &[String],
     threads: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
 ) -> u64 {
@@ -72,7 +72,7 @@ fn collapse_whitespace(text: &str) -> String {
 
 impl ThreadDirectory {
     /// The directory of `threads` as `(id, linked environment, title)`.
-    pub(crate) fn new<'a>(
+    pub fn new<'a>(
         primary: Vec<String>,
         threads: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
     ) -> Self {
@@ -96,7 +96,7 @@ impl ThreadDirectory {
     /// held once anywhere stands in, since ids are unique and a link may carry the id the server
     /// went by before it was linked (and a `v1` link names no environment at all).
     #[must_use]
-    pub(crate) fn resolve(&self, link: &ThreadLink) -> Option<ResolvedThread> {
+    pub fn resolve(&self, link: &ThreadLink) -> Option<ResolvedThread> {
         let entries = self.by_thread_id.get(&link.thread_id)?;
         let on_environment = link.environment_id.as_deref().and_then(|wanted| {
             entries.iter().find(|entry| match &entry.environment {
@@ -120,7 +120,7 @@ impl ThreadDirectory {
 /// What a chip says for `link`: the thread's current title; else the link's own text when it has
 /// one (`[Title](conn://thread/…)`, which is not the link spelled out); else `Thread <short id>`.
 #[must_use]
-pub(crate) fn chip_label(
+pub fn chip_label(
     directory: Option<&ThreadDirectory>,
     link: &ThreadLink,
     written: Option<&str>,
@@ -140,7 +140,7 @@ pub(crate) fn chip_label(
 
 /// A run of prose: plain text, or a thread link written out in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProsePart {
+pub enum ProsePart {
     Text(String),
     ThreadLink(String),
 }
@@ -151,7 +151,7 @@ const BARE_SCHEMES: [&str; 3] = ["conn://thread/", "t3-thread://v2/", "t3-thread
 /// ends where whitespace or a bracket does; a sentence's closing punctuation stays out of it.
 /// Text with no link comes back as one part.
 #[must_use]
-pub(crate) fn split_bare_links(text: &str) -> Vec<ProsePart> {
+pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
     let mut parts = Vec::new();
     let mut plain_from = 0;
     let mut at = 0;

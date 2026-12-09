@@ -16,9 +16,9 @@ use super::{
     InlineSpan, ListItem, MarkdownBlock, MarkdownOptions, ProseStyle, ax_preview, list_item_text,
     md_ax_id, md_element_id, render_block as render_shared_block, render_inline_spans,
 };
-use crate::a11y::ConnA11yExt as _;
-use crate::chat::color::{SyntaxRole, chat_page, hsla, hsla_alpha};
-use crate::chat::icons;
+use crate::color::{SyntaxRole, chat_page, hsla, hsla_alpha};
+use crate::icons;
+use conn_ui::a11y::ConnA11yExt as _;
 
 /// Body text: 14px on a 20px line.
 pub(super) const BODY_SIZE_PX: (f32, f32) = (14.0, 20.0);
@@ -537,7 +537,7 @@ fn cell_options<'a>(options: &MarkdownOptions<'a>, color: Hsla) -> MarkdownOptio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::markdown::parse_markdown;
+    use crate::markdown::parse_markdown;
 
     fn heading(level: u8) -> MarkdownBlock {
         MarkdownBlock::Heading {

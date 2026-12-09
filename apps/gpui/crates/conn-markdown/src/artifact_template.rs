@@ -17,7 +17,7 @@ use markdown::mdast::Node;
 
 use super::color::{changed_files_panel, changed_files_surface, hsla};
 use super::icons;
-use crate::a11y::ConnA11yExt as _;
+use conn_ui::a11y::ConnA11yExt as _;
 
 const DIRECTIVE_MARKER: &str = "::artifact-template";
 const SKILL_NAME_PREFIX: &str = "artifact-template-";
@@ -29,11 +29,11 @@ const UI_FONT_PX: f32 = 13.0;
 const UI_LINE_HEIGHT_PX: f32 = 20.0;
 
 /// Starts the "Use template" action: the chat appends the template's prompt to the draft.
-pub(crate) type UseArtifactTemplateCallback = Rc<dyn Fn(ArtifactTemplate, &mut Window, &mut App)>;
+pub type UseArtifactTemplateCallback = Rc<dyn Fn(ArtifactTemplate, &mut Window, &mut App)>;
 
 /// What a template makes (`CodexArtifactTemplateKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArtifactTemplateKind {
+pub enum ArtifactTemplateKind {
     Document,
     Presentation,
     Spreadsheet,
@@ -115,15 +115,15 @@ impl ArtifactTemplateKind {
 
 /// A resolved `::artifact-template` directive (`CodexArtifactTemplate`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ArtifactTemplate {
-    pub(crate) kind: ArtifactTemplateKind,
-    pub(crate) display_name: String,
-    pub(crate) skill_name: String,
+pub struct ArtifactTemplate {
+    pub kind: ArtifactTemplateKind,
+    pub display_name: String,
+    pub skill_name: String,
 }
 
 impl ArtifactTemplate {
     /// `codexArtifactTemplateUsePrompt`.
-    pub(crate) fn use_prompt(&self) -> String {
+    pub fn use_prompt(&self) -> String {
         self.kind.prompt(&format!("${}", self.skill_name))
     }
 }
@@ -131,7 +131,7 @@ impl ArtifactTemplate {
 /// `appendCodexArtifactTemplateUsePrompt`: `draft` with the template's prompt at the end, a
 /// space between when the draft does not end in whitespace, and unchanged when it already ends
 /// with the prompt.
-pub(crate) fn append_use_prompt(draft: &str, template: &ArtifactTemplate) -> String {
+pub fn append_use_prompt(draft: &str, template: &ArtifactTemplate) -> String {
     let prompt = template.use_prompt();
     let already_ends_with_prompt = draft
         .trim_end()
@@ -434,7 +434,7 @@ fn is_unc(value: &str) -> bool {
 
 /// A message cut at its top-level template directives (`splitCodexArtifactTemplateMarkdown`).
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Segment<'a> {
+pub enum Segment<'a> {
     Markdown(&'a str),
     Template(ArtifactTemplate),
     /// A directive with valid syntax but invalid attributes: its source line, shown as text.
@@ -449,7 +449,7 @@ struct Candidate {
     attributes: Attributes,
 }
 
-pub(super) fn split_segments(src: &str) -> Vec<Segment<'_>> {
+pub fn split_segments(src: &str) -> Vec<Segment<'_>> {
     let directives = top_level_directives(src);
     if directives.is_empty() {
         return vec![Segment::Markdown(src)];
@@ -473,7 +473,7 @@ pub(super) fn split_segments(src: &str) -> Vec<Segment<'_>> {
 }
 
 /// Copy the labels of rendered template cards and preserve all surrounding Markdown.
-pub(super) fn message_copy_text(src: &str) -> String {
+pub fn message_copy_text(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0;
     for candidate in top_level_directives(src) {
@@ -588,7 +588,7 @@ impl BlockSpans {
 
 /// The card for one template: kind icon and label in the header, the display name in the inset
 /// body, and a "Use template" action in the header when the chat can take the prompt.
-pub(super) fn render_card(
+pub fn render_card(
     block_id: &str,
     template: &ArtifactTemplate,
     tokens: &Tokens,
@@ -677,7 +677,7 @@ mod tests {
     use super::{
         ArtifactTemplate, ArtifactTemplateKind, Segment, append_use_prompt, split_segments,
     };
-    use crate::chat::markdown::{MarkdownBlock, parse_markdown};
+    use crate::markdown::{MarkdownBlock, parse_markdown};
 
     const VALID: &str = r#"::artifact-template{artifact_kind="document" display_name="Weekly report" skill_directory="/Users/me/.codex/skills/artifact-template-report" skill_name="artifact-template-report"}"#;
 

@@ -18,25 +18,25 @@ use markdown::mdast::Node;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-use super::artifact_template::{self, ArtifactTemplate, Segment, UseArtifactTemplateCallback};
-use super::card_face::{
+use crate::artifact_template::{self, ArtifactTemplate, Segment, UseArtifactTemplateCallback};
+use crate::card_face::{
     CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_RADIUS_PX, CARD_ICON_GAP_PX, CARD_ICON_PX,
     CARD_META_LINE_PX, CARD_TEXT_PX, CardFace, card_colors, card_header, card_shell,
     fence_display_name,
 };
-use super::color::{
+use crate::color::{
     SyntaxRole, file_chip_color, hsla, hsla_alpha, message_bubble_chip_color, prose_foreground,
     thread_chip_color,
 };
-use super::icons;
-use super::inline_code::{self, Built, ChipBackground, ChipIcon, ChipPlan, InlineCodeText};
-use super::link_glint;
-use super::link_preview::{LinkHoverEvent, Rect, is_previewable, link_anchor};
-use super::selection::{FlowInfo, FlowProbe, PressSlot, SelectableFlow, SelectionScope};
-use super::thread_links::{
+use crate::icons;
+use crate::inline_code::{self, Built, ChipBackground, ChipIcon, ChipPlan, InlineCodeText};
+use crate::link_glint;
+use crate::link_hover::{LinkHoverEvent, Rect, link_anchor};
+use crate::selection::{FlowInfo, FlowProbe, PressSlot, SelectableFlow, SelectionScope};
+use crate::thread_links::{
     ProsePart, ThreadDirectory, ThreadLink, chip_label, parse_thread_link, split_bare_links,
 };
-use crate::a11y::ConnA11yExt as _;
+use conn_ui::a11y::ConnA11yExt as _;
 
 /// Body text size matching Conn's `text-sm` (`14px`) with relaxed (`1.625`) leading.
 const BODY_FONT_PX: f32 = 14.0;
@@ -50,7 +50,7 @@ const CODE_WRAP_GLYPH_PX: f32 = 16.0;
 /// `--line-height-code` (1.625), so 21.125px.
 const CODE_FONT_PX: f32 = 13.0;
 const CODE_LINE_HEIGHT_PX: f32 = 13.0 * 1.625;
-const MONO_FONT_FAMILY: &str = crate::theme::MONO_FONT;
+const MONO_FONT_FAMILY: &str = conn_ui::theme::MONO_FONT;
 const SANS_FONT_FAMILY: &str = ".SystemUIFont";
 
 mod files;
@@ -61,38 +61,38 @@ static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_
 
 /// Inline text styling flags accumulated during AST traversal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct InlineStyle {
-    pub(super) bold: bool,
-    pub(super) italic: bool,
-    pub(super) code: bool,
-    pub(super) strikethrough: bool,
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strikethrough: bool,
 }
 
 /// A single styled span inside a paragraph, heading, list item, or table cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct InlineSpan {
-    pub(super) text: String,
-    pub(super) style: InlineStyle,
-    pub(super) link: Option<String>,
+pub struct InlineSpan {
+    pub text: String,
+    pub style: InlineStyle,
+    pub link: Option<String>,
 }
 
 /// A highlighted byte range inside a fenced code block.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SyntaxSpan {
-    pub(super) range: Range<usize>,
-    pub(super) role: SyntaxRole,
+pub struct SyntaxSpan {
+    pub range: Range<usize>,
+    pub role: SyntaxRole,
 }
 
 /// One item in an ordered or unordered list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ListItem {
-    pub(super) checked: Option<bool>,
-    pub(super) blocks: Vec<MarkdownBlock>,
+pub struct ListItem {
+    pub checked: Option<bool>,
+    pub blocks: Vec<MarkdownBlock>,
 }
 
 /// Heading size and weight treatment for a Markdown container.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum HeadingStyle {
+pub enum HeadingStyle {
     /// Standard `.chat-markdown` scale (`h1` 20px, `h2` 18px, `h3` 16px, `h4`–`h6` 14px, semibold).
     #[default]
     Scale,
@@ -104,17 +104,17 @@ pub(crate) enum HeadingStyle {
 /// A quieter body for one block of Markdown: the colour, and the size when set, of Conn's
 /// `**:text-muted-foreground` and `text-xs text-foreground/70` wrappers around `ChatMarkdown`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ProseStyle {
-    pub(crate) color: Hsla,
+pub struct ProseStyle {
+    pub color: Hsla,
     /// Font size and line height in px; the body's when `None`.
-    pub(crate) size: Option<(f32, f32)>,
+    pub size: Option<(f32, f32)>,
 }
 
 /// Where the Markdown is drawn. The chat and the Files preview share the parser, the code card,
 /// the inline text and the highlighter; the Files preview sets its own sizes and spacing
 /// (`files.rs`, from the lab's `.lf-markdown`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MarkdownSurface {
+pub enum MarkdownSurface {
     #[default]
     Chat,
     Files,
@@ -122,57 +122,58 @@ pub(crate) enum MarkdownSurface {
 
 /// Per-context rendering options for [`render_blocks`] and [`render_markdown`].
 #[derive(Clone, Default)]
-pub(crate) struct MarkdownOptions<'a> {
+pub struct MarkdownOptions<'a> {
     /// The place that shows the Markdown.
-    pub(crate) surface: MarkdownSurface,
+    pub surface: MarkdownSurface,
     /// Overrides the colour (and size) of prose, headings and inline code.
-    pub(crate) prose: Option<ProseStyle>,
+    pub prose: Option<ProseStyle>,
     /// Heading typography style.
-    pub(crate) heading_style: HeadingStyle,
+    pub heading_style: HeadingStyle,
     /// Code blocks currently showing copy feedback, each with its own reset timer.
-    pub(crate) copied_code_blocks:
-        Option<&'a std::collections::HashMap<String, gpui_kit::Task<()>>>,
+    pub copied_code_blocks: Option<&'a std::collections::HashMap<String, gpui_kit::Task<()>>>,
     /// Optional notification invoked after a code block's copy button writes to the clipboard.
-    pub(crate) on_copy_code: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    pub on_copy_code: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Set of code block ids currently toggled to soft-wrap lines.
-    pub(crate) wrapped_code_keys: Option<&'a HashSet<String>>,
+    pub wrapped_code_keys: Option<&'a HashSet<String>>,
     /// Optional callback invoked when a code block's wrap-lines toggle button is clicked.
-    pub(crate) on_toggle_wrap_code: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    pub on_toggle_wrap_code: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
     /// Active workspace root for resolving clicked `file://` links or inline-code file paths.
-    pub(crate) workspace_root: Option<&'a str>,
+    pub workspace_root: Option<&'a str>,
     /// Optional callback invoked when a user clicks a workspace file link or inline file path.
-    pub(crate) on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
+    pub on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
     /// Optional callback invoked with the link and the window position when a user right-clicks a
     /// web link or a workspace file link (Conn's link and file context menus).
-    pub(crate) on_link_menu: Option<LinkMenuCallback>,
+    pub on_link_menu: Option<LinkMenuCallback>,
+    /// Predicate deciding whether a web link URL supports a hover preview card.
+    pub is_previewable_link: Option<fn(&str) -> bool>,
     /// Optional callback invoked as the pointer moves on and off a pull request or issue link
     /// (the hover preview card).
-    pub(crate) on_link_hover: Option<LinkHoverCallback>,
+    pub on_link_hover: Option<LinkHoverCallback>,
     /// Optional callback invoked when an artifact template card's "Use template" button is
     /// clicked. Without it the card has no button.
-    pub(crate) on_use_artifact_template: Option<UseArtifactTemplateCallback>,
+    pub on_use_artifact_template: Option<UseArtifactTemplateCallback>,
     /// The threads a thread link chip looks its title up in. Without it a chip shows the link's
     /// own text, or a short id.
-    pub(crate) thread_directory: Option<Rc<ThreadDirectory>>,
+    pub thread_directory: Option<Rc<ThreadDirectory>>,
     /// Optional callback invoked when a thread link chip is clicked. Without it the chip does
     /// nothing.
-    pub(crate) on_open_thread: Option<OpenThreadCallback>,
+    pub on_open_thread: Option<OpenThreadCallback>,
     /// Makes the prose and code of the message selectable (drag, double and triple click, Cmd+C).
     /// The scope orders the message among the others in the window. Without it the text is not
     /// selectable, as in the panels that show Markdown.
-    pub(crate) selection: Option<SelectionScope>,
+    pub selection: Option<SelectionScope>,
 }
 
 /// Opens the thread a clicked thread link chip names.
-pub(crate) type OpenThreadCallback = Rc<dyn Fn(ThreadLink, &mut Window, &mut App)>;
+pub type OpenThreadCallback = Rc<dyn Fn(ThreadLink, &mut Window, &mut App)>;
 
 /// Tells the chat where the pointer is relative to the preview-able links of a paragraph.
-pub(crate) type LinkHoverCallback = Rc<dyn Fn(LinkHoverEvent, &mut Window, &mut App)>;
+pub type LinkHoverCallback = Rc<dyn Fn(LinkHoverEvent, &mut Window, &mut App)>;
 
 /// What a right-click landed on: a web link (its URL) or a workspace file link (its
 /// workspace-relative path, with a `:line` suffix when the link has one).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkMenuTarget {
+pub enum LinkMenuTarget {
     Web(String),
     File(String),
     /// A thread link chip (its link). It has no menu, but the right-click must not open it.
@@ -180,12 +181,12 @@ pub(crate) enum LinkMenuTarget {
 }
 
 /// Opens the context menu for `target` at the window position.
-pub(crate) type LinkMenuCallback =
+pub type LinkMenuCallback =
     Rc<dyn Fn(LinkMenuTarget, gpui_kit::Point<gpui_kit::Pixels>, &mut Window, &mut App)>;
 
 impl MarkdownOptions<'_> {
     /// The options of the Files panel's Markdown preview.
-    pub(crate) fn files_preview() -> Self {
+    pub fn files_preview() -> Self {
         Self {
             surface: MarkdownSurface::Files,
             ..Self::default()
@@ -234,6 +235,10 @@ impl fmt::Debug for MarkdownOptions<'_> {
             )
             .field("has_on_open_file", &self.on_open_file.is_some())
             .field("has_on_link_menu", &self.on_link_menu.is_some())
+            .field(
+                "has_is_previewable_link",
+                &self.is_previewable_link.is_some(),
+            )
             .field("has_on_link_hover", &self.on_link_hover.is_some())
             .field("selectable", &self.selection.is_some())
             .field(
@@ -248,7 +253,7 @@ impl fmt::Debug for MarkdownOptions<'_> {
 
 /// Block-level AST node ready for GPUI rendering and unit testing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum MarkdownBlock {
+pub enum MarkdownBlock {
     Paragraph(Vec<InlineSpan>),
     Heading {
         level: u8,
@@ -277,7 +282,7 @@ pub(super) enum MarkdownBlock {
 /// Parses GitHub-flavored Markdown into a list of render-ready [`MarkdownBlock`]s. Top-level
 /// `::artifact-template` directives become [`MarkdownBlock::ArtifactTemplate`]; one with invalid
 /// attributes stays a paragraph of its source line.
-pub(super) fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
+pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
     for segment in artifact_template::split_segments(src) {
         match segment {
@@ -558,7 +563,7 @@ fn push_span(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Op
 }
 
 /// Runs syntect over `code` for `language` and returns non-overlapping [`SyntaxSpan`]s.
-pub(super) fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
+pub fn highlight_code_spans(language: &str, code: &str) -> Vec<SyntaxSpan> {
     let Some(syntax) = find_syntax(language) else {
         return Vec::new();
     };
@@ -692,7 +697,7 @@ fn classify_scope(scope: Scope) -> SyntaxRole {
 
 /// Parses and renders GitHub-flavored Markdown into a GPUI element styled like Conn's
 /// `ChatMarkdown`.
-pub(crate) fn render_markdown(
+pub fn render_markdown(
     entry_id: &str,
     src: &str,
     tokens: &Tokens,
@@ -703,7 +708,7 @@ pub(crate) fn render_markdown(
 }
 
 /// Renders a slice of [`MarkdownBlock`]s styled like Conn's `ChatMarkdown`.
-pub(super) fn render_blocks(
+pub fn render_blocks(
     entry_id: &str,
     blocks: &[MarkdownBlock],
     tokens: &Tokens,
@@ -1130,7 +1135,7 @@ fn render_code_block(
 
     let lang_icon = language
         .and_then(language_sample_filename)
-        .map(|name| crate::file_icons::file_icon(name, tokens.appearance));
+        .map(|name| conn_ui::file_icons::file_icon(name, tokens.appearance));
     let mut lang_header = div()
         .flex()
         .flex_row()
@@ -1138,7 +1143,7 @@ fn render_code_block(
         .gap(px(CARD_ICON_GAP_PX))
         .min_w_0();
     if let Some(icon) = lang_icon {
-        lang_header = lang_header.child(crate::file_icons::icon_img(icon.asset, CARD_ICON_PX));
+        lang_header = lang_header.child(conn_ui::file_icons::icon_img(icon.asset, CARD_ICON_PX));
     }
     // The language is named in full, in the card's sans text, not in code type.
     lang_header = lang_header.child(
@@ -1213,7 +1218,7 @@ fn render_code_block(
                 .when(!is_wrapped, |el| el.overflow_x_scroll().whitespace_nowrap())
                 .child(code_body),
         );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let code_surface = gpui_kit::TestSupportExt::test_support(code_surface);
     // Lab `.m-code`: the card's frame around a header and the code on its own darker surface.
     let frame = card_shell(card)
@@ -1234,7 +1239,7 @@ fn render_code_block(
         )
         .child(code_surface);
     // Tests measure the frame by its label.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let frame = gpui_kit::TestSupportExt::test_support(frame);
     frame.into_any_element()
 }
@@ -1395,9 +1400,9 @@ fn render_table(
 /// folder. Only a relative link may be looked for elsewhere (`ConnApp::open_chat_file`); an
 /// absolute one names one file, even after it is shown workspace-relative.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileLink {
-    pub(crate) location: conn_contract::source::SourceLocation,
-    pub(crate) relative: bool,
+pub struct FileLink {
+    pub location: conn_contract::source::SourceLocation,
+    pub relative: bool,
 }
 
 /// Whether a link's destination or inline-code text was written as a relative path: not `/…`,
@@ -1422,7 +1427,7 @@ enum ClickTarget {
 
 /// Renders plain multi-line user text while turning embedded thread links (`conn://thread/...`,
 /// `t3-thread://...`), `file://...` URLs, and Markdown file/thread links into inline chips.
-pub(super) fn render_plain_with_inline_links(
+pub fn render_plain_with_inline_links(
     id: &str,
     text: &str,
     tokens: &Tokens,
@@ -1589,6 +1594,7 @@ fn render_inline_spans_with_look(
     let callbacks = LinkCallbacks {
         on_open_file: options.on_open_file.clone(),
         on_link_menu: options.on_link_menu.clone(),
+        is_previewable_link: options.is_previewable_link,
         on_link_hover: options.on_link_hover.clone(),
         on_open_thread: options.on_open_thread.clone(),
     };
@@ -1717,6 +1723,7 @@ fn render_inline_spans_with_look(
 struct LinkCallbacks {
     on_open_file: Option<Rc<dyn Fn(FileLink, &mut Window, &mut App)>>,
     on_link_menu: Option<LinkMenuCallback>,
+    is_previewable_link: Option<fn(&str) -> bool>,
     on_link_hover: Option<LinkHoverCallback>,
     on_open_thread: Option<OpenThreadCallback>,
 }
@@ -1749,15 +1756,20 @@ fn interactive_inline_text(
     let LinkCallbacks {
         on_open_file,
         on_link_menu,
+        is_previewable_link,
         on_link_hover,
         on_open_thread,
     } = callbacks;
     let menu_targets = menu_targets(&ranges, &targets);
-    let hover_links: Rc<Vec<(Range<usize>, String)>> = Rc::new(if on_link_hover.is_some() {
-        hover_targets(&ranges, &targets)
-    } else {
-        Vec::new()
-    });
+    let hover_links: Rc<Vec<(Range<usize>, String)>> = Rc::new(
+        if on_link_hover.is_some()
+            && let Some(is_previewable) = is_previewable_link
+        {
+            hover_targets(&ranges, &targets, is_previewable)
+        } else {
+            Vec::new()
+        },
+    );
     // `InteractiveText` calls a link clicked when the press and the release land inside the same
     // link, which a drag that selects part of a long link also does. `press` remembers where the
     // button went down, in state that outlives the frame, so a release far from its press is a
@@ -1962,7 +1974,11 @@ fn paint_link_glint(span_id: &str, link_text: &LinkText, window: &mut Window, cx
 
 /// The pull request and issue links that get a hover card: the click targets that are URLs
 /// `link_preview` can read.
-fn hover_targets(ranges: &[Range<usize>], targets: &[ClickTarget]) -> Vec<(Range<usize>, String)> {
+fn hover_targets(
+    ranges: &[Range<usize>],
+    targets: &[ClickTarget],
+    is_previewable: fn(&str) -> bool,
+) -> Vec<(Range<usize>, String)> {
     ranges
         .iter()
         .zip(targets)
@@ -2031,7 +2047,7 @@ struct InlineLook {
 
 /// Formats a workspace file location the way Conn's `fileLinkLabel` (`fileLinks.ts`) does:
 /// `<basename>` or `<basename> · L<start>` or `<basename> · L<start>–<end>`.
-pub(super) fn format_file_chip_label(location: &conn_contract::source::SourceLocation) -> String {
+pub fn format_file_chip_label(location: &conn_contract::source::SourceLocation) -> String {
     let raw = location.path.as_str();
     let trimmed = raw.trim_end_matches('/');
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -2051,11 +2067,11 @@ pub(super) fn format_file_chip_label(location: &conn_contract::source::SourceLoc
 }
 
 /// Returns the Pierre file/folder icon asset path for `path` in `appearance`.
-pub(super) fn file_chip_icon_asset(path: &str, appearance: Appearance) -> &'static str {
+pub fn file_chip_icon_asset(path: &str, appearance: Appearance) -> &'static str {
     if path.ends_with('/') {
-        crate::file_icons::folder_icon(false, appearance).asset
+        conn_ui::file_icons::folder_icon(false, appearance).asset
     } else {
-        crate::file_icons::file_icon(path, appearance).asset
+        conn_ui::file_icons::file_icon(path, appearance).asset
     }
 }
 
@@ -2462,7 +2478,7 @@ struct StyledFlow {
 /// An absolute path outside the workspace and an abbreviated path (`apps/.../lib.rs`) stay plain
 /// code. A relative path may name a file that is not there; the click checks that before the
 /// Files panel opens (`ConnApp::open_chat_file`), so nothing is checked while text lays out.
-pub(super) fn resolve_clickable_file_path(
+pub fn resolve_clickable_file_path(
     raw: &str,
     workspace_root: Option<&str>,
 ) -> Option<conn_contract::source::SourceLocation> {
@@ -2701,7 +2717,7 @@ fn looks_like_link_path(path: &str, has_position: bool) -> bool {
 /// fragment. A file in the workspace comes back workspace-relative; any other file keeps its host
 /// path, which the server reads on the thread's own machine. A folder ends in `/`. A web link
 /// (any other scheme) is `None`.
-pub(super) fn resolve_markdown_file_link(
+pub fn resolve_markdown_file_link(
     href: &str,
     workspace_root: Option<&str>,
 ) -> Option<conn_contract::source::SourceLocation> {

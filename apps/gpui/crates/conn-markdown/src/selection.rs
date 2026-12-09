@@ -38,17 +38,18 @@ const ORDER_SHIFT: u32 = 24;
 const ORDER_MASK: u64 = (1 << ORDER_SHIFT) - 1;
 
 /// What a right-click on a message's text asks the chat to open.
-pub(crate) struct MessageMenuRequest {
+#[derive(Debug)]
+pub struct MessageMenuRequest {
     /// Where the pointer is, in window coordinates.
-    pub(crate) position: Point<Pixels>,
+    pub position: Point<Pixels>,
     /// The message as its Copy action copies it.
-    pub(crate) message_text: String,
+    pub message_text: String,
     /// What Cmd+C copies now, when the message holds part of the selection.
-    pub(crate) selection_text: Option<String>,
+    pub selection_text: Option<String>,
 }
 
 /// Opens the message menu for a [`MessageMenuRequest`].
-pub(crate) type MessageMenuHook = Rc<dyn Fn(MessageMenuRequest, &mut Window, &mut App)>;
+pub type MessageMenuHook = Rc<dyn Fn(MessageMenuRequest, &mut Window, &mut App)>;
 
 /// A message's right-click menu: how to open it, and the text its `Copy message` row copies.
 #[derive(Clone)]
@@ -60,7 +61,7 @@ struct MessageMenu {
 /// Hands out document orders for the text of one timeline row, so that its flows sort in reading
 /// order and after every flow of the rows above it.
 #[derive(Clone)]
-pub(crate) struct SelectionScope {
+pub struct SelectionScope {
     base: u64,
     next: Rc<Cell<u64>>,
     menu: Option<MessageMenu>,
@@ -81,7 +82,7 @@ impl std::fmt::Debug for SelectionScope {
 impl SelectionScope {
     /// The scope of the timeline row at `row`. Create it once per render of the row: the orders
     /// count up in the order the row is built.
-    pub(crate) fn for_row(row: usize) -> Self {
+    pub fn for_row(row: usize) -> Self {
         Self {
             base: (row as u64 + 1) << ORDER_SHIFT,
             next: Rc::new(Cell::new(0)),
@@ -92,7 +93,7 @@ impl SelectionScope {
 
     /// Gives the row's text a right-click menu. `message_text` is what `Copy message` copies.
     #[must_use]
-    pub(crate) fn with_message_menu(
+    pub fn with_message_menu(
         mut self,
         message_text: impl Into<Rc<str>>,
         open: MessageMenuHook,
@@ -105,7 +106,7 @@ impl SelectionScope {
     }
 
     /// The order of the next flow in the row.
-    pub(crate) fn next_order(&self) -> u64 {
+    pub fn next_order(&self) -> u64 {
         let n = self.next.get();
         self.next.set(n + 1);
         self.base + n.min(ORDER_MASK)
@@ -121,23 +122,19 @@ impl SelectionScope {
 /// The mark lasts for one press; the window's selection layer clears it before each press. The
 /// surface stays hit-testable as before: drops, scrolling and the shell's own press handlers
 /// still reach it and what is behind it.
-pub(crate) fn owns_presses<E: gpui_kit::InteractiveElement>(element: E) -> E {
+pub fn owns_presses<E: gpui_kit::InteractiveElement>(element: E) -> E {
     element.on_any_mouse_down(|_, _, cx| gpui_kit::base::GlobalState::suppress_text_selection(cx))
 }
 
 /// Whether a surface or a text input took the current press (see [`owns_presses`]).
-pub(crate) fn press_is_owned(cx: &App) -> bool {
+pub fn press_is_owned(cx: &App) -> bool {
     cx.try_global::<gpui_kit::base::GlobalState>()
         .is_some_and(|_| gpui_kit::base::GlobalState::is_text_selection_suppressed(cx))
 }
 
 /// Clears the window's text selection when `event` is a plain Escape and a selection exists.
 /// Returns whether it did, so the key is not used twice.
-pub(crate) fn clear_on_escape(
-    event: &gpui_kit::KeyDownEvent,
-    window: &mut Window,
-    cx: &mut App,
-) -> bool {
+pub fn clear_on_escape(event: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
     let modifiers = event.keystroke.modifiers;
     if event.keystroke.key != "escape" || modifiers.control || modifiers.platform || modifiers.alt {
         return false;
@@ -152,11 +149,7 @@ pub(crate) fn clear_on_escape(
 /// Plain message text (a user's words) that takes part in the window's selection, as a
 /// [`SelectableFlow`] like the rest of the message. It copies as written, with no closing
 /// newline. Without a scope it is plain text, as before.
-pub(super) fn selectable_message_text(
-    id: &str,
-    text: &str,
-    scope: Option<&SelectionScope>,
-) -> AnyElement {
+pub fn selectable_message_text(id: &str, text: &str, scope: Option<&SelectionScope>) -> AnyElement {
     let text = SharedString::from(text.to_owned());
     let Some(scope) = scope else {
         return text.into_any_element();
@@ -181,26 +174,26 @@ pub(super) fn selectable_message_text(
 
 /// What a flow tells the selection about its text, known once it is laid out.
 #[derive(Clone)]
-pub(super) struct FlowInfo {
+pub(crate) struct FlowInfo {
     /// The text exactly as laid out.
-    pub(super) text: SharedString,
-    pub(super) layout: TextLayout,
+    pub text: SharedString,
+    pub layout: TextLayout,
     /// Byte ranges of `text` that stand for other text when copied: a chip's reserved room and the
     /// code it holds, in ascending order.
-    pub(super) chips: Vec<(Range<usize>, String)>,
+    pub chips: Vec<(Range<usize>, String)>,
 }
 
 /// Where a flow's [`FlowInfo`] shows up. A paragraph with chips is built on its first layout, so
 /// the slot is filled then; any other flow fills it up front.
 #[derive(Clone, Default)]
-pub(super) struct FlowProbe(Rc<RefCell<Option<FlowInfo>>>);
+pub(crate) struct FlowProbe(Rc<RefCell<Option<FlowInfo>>>);
 
 impl FlowProbe {
-    pub(super) fn with(info: FlowInfo) -> Self {
+    pub(crate) fn with(info: FlowInfo) -> Self {
         Self(Rc::new(RefCell::new(Some(info))))
     }
 
-    pub(super) fn set(&self, info: FlowInfo) {
+    pub(crate) fn set(&self, info: FlowInfo) {
         *self.0.borrow_mut() = Some(info);
     }
 
@@ -229,7 +222,7 @@ impl FlowCopy {
 
 /// `text[range]` with each chip the range touches copied as its code, and a closing newline after
 /// the last character of a block that is not `tight`.
-pub(super) fn copy_text(
+pub fn copy_text(
     text: &str,
     chips: &[(Range<usize>, String)],
     range: &Range<usize>,
@@ -261,7 +254,7 @@ pub(super) fn copy_text(
 const CLICK_SLOP_PX: f32 = 4.0;
 
 /// Whether the pointer moved far enough from `pressed` to `released` to be a drag.
-pub(super) fn was_dragged(pressed: Point<Pixels>, released: Point<Pixels>) -> bool {
+pub fn was_dragged(pressed: Point<Pixels>, released: Point<Pixels>) -> bool {
     let dx = f32::from(released.x) - f32::from(pressed.x);
     let dy = f32::from(released.y) - f32::from(pressed.y);
     dx.hypot(dy) > CLICK_SLOP_PX
@@ -274,7 +267,7 @@ pub(super) fn was_dragged(pressed: Point<Pixels>, released: Point<Pixels>) -> bo
 /// frames (the press and the release are different frames), and the link's click handler asks
 /// [`take_drag`](Self::take_drag) before it acts.
 #[derive(Default)]
-pub(super) struct LinkPress {
+pub(crate) struct LinkPress {
     pressed: Cell<Option<Point<Pixels>>>,
     dragged: Cell<bool>,
 }
@@ -283,7 +276,7 @@ pub(super) struct LinkPress {
 /// [`LinkPress`] through this slot, which the flow binds at layout. Without a flow (no selection)
 /// the slot stays empty and a link behaves as it always did.
 #[derive(Clone, Default)]
-pub(super) struct PressSlot(Rc<RefCell<Option<Rc<LinkPress>>>>);
+pub(crate) struct PressSlot(Rc<RefCell<Option<Rc<LinkPress>>>>);
 
 impl PressSlot {
     fn bind(&self, press: Rc<LinkPress>) {
@@ -291,7 +284,7 @@ impl PressSlot {
     }
 
     /// The left button went down at `at`.
-    pub(super) fn press(&self, at: Point<Pixels>) {
+    pub(crate) fn press(&self, at: Point<Pixels>) {
         if let Some(press) = self.0.borrow().as_ref() {
             press.pressed.set(Some(at));
             press.dragged.set(false);
@@ -299,7 +292,7 @@ impl PressSlot {
     }
 
     /// The left button came up at `at`.
-    pub(super) fn release(&self, at: Point<Pixels>) {
+    pub(crate) fn release(&self, at: Point<Pixels>) {
         if let Some(press) = self.0.borrow().as_ref()
             && let Some(pressed) = press.pressed.take()
         {
@@ -308,7 +301,7 @@ impl PressSlot {
     }
 
     /// Whether the release that is being handled ended a drag; the answer is read once.
-    pub(super) fn take_drag(&self) -> bool {
+    pub(crate) fn take_drag(&self) -> bool {
         self.0
             .borrow()
             .as_ref()
@@ -318,7 +311,7 @@ impl PressSlot {
 
 /// What a flow keeps from frame to frame.
 #[derive(Clone)]
-pub(super) struct FlowState {
+pub(crate) struct FlowState {
     handle: TextSelectionHandle,
     copy: Rc<RefCell<FlowCopy>>,
     press: Rc<LinkPress>,
@@ -329,7 +322,7 @@ pub(super) struct FlowState {
 /// Makes the text of `child` selectable: the window's selection reaches it, and it paints what
 /// the selection covers. `child` must paint the text `probe` describes, filling the probe no
 /// later than its own layout.
-pub(super) struct SelectableFlow {
+pub(crate) struct SelectableFlow {
     id: ElementId,
     order: u64,
     probe: FlowProbe,
@@ -341,7 +334,7 @@ pub(super) struct SelectableFlow {
 }
 
 impl SelectableFlow {
-    pub(super) fn new(
+    pub(crate) fn new(
         id: impl Into<ElementId>,
         order: u64,
         probe: FlowProbe,
@@ -363,7 +356,7 @@ impl SelectableFlow {
 
     /// Takes the row's right-click menu, and tells the row when this flow holds the selection.
     #[must_use]
-    pub(super) fn in_scope(mut self, scope: &SelectionScope) -> Self {
+    pub(crate) fn in_scope(mut self, scope: &SelectionScope) -> Self {
         self.menu = scope.menu.clone();
         self.holds_selection = Some(scope.holds_selection.clone());
         self
@@ -536,7 +529,7 @@ fn new_flow_state(window: &Window, cx: &mut App) -> FlowState {
 }
 
 /// The theme's selection background, as `gpui-base`'s own selectable text paints it.
-pub(super) fn selection_color(cx: &App) -> Hsla {
+pub fn selection_color(cx: &App) -> Hsla {
     gpui_kit::base::Theme::global(cx).tokens.colors.selection
 }
 
@@ -656,7 +649,7 @@ mod tests {
         StatefulInteractiveElement as _, Styled as _, TestAppContext, div, point, px,
     };
 
-    use crate::chat::markdown::{MarkdownOptions, render_markdown};
+    use crate::markdown::{MarkdownOptions, render_markdown};
 
     #[derive(Clone, Copy)]
     enum Body {
@@ -750,7 +743,7 @@ mod tests {
         let (window, harness) = cx.update(|cx| {
             gpui_kit::init(cx);
             let tokens = tokens("dark-ocean");
-            crate::theme::apply_kit_theme(&tokens, cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
             let Ok(opened_window) =
                 gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |_, cx| {
                     cx.new(|cx| Harness {
@@ -813,8 +806,7 @@ mod tests {
                 style: gpui_kit::FontStyle::Normal,
             };
             f32::from(
-                super::super::inline_code::shape(window, prefix, font, px(14.0), Hsla::default())
-                    .width(),
+                crate::inline_code::shape(window, prefix, font, px(14.0), Hsla::default()).width(),
             )
         })
         .unwrap_or(0.0)
@@ -992,7 +984,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_press_on_a_link_glints_it_unless_motion_is_reduced(cx: &mut TestAppContext) {
         let glinted = |cx: &mut TestAppContext| {
-            cx.read(|cx| super::super::link_glint::last(cx).map(|(_, range)| range))
+            cx.read(|cx| crate::link_glint::last(cx).map(|(_, range)| range))
         };
         let press = |cx: &mut TestAppContext, window, x: f32, button| {
             act(cx, window, |window, cx| {
@@ -1033,7 +1025,7 @@ mod tests {
         );
 
         cx.update(|cx| {
-            cx.remove_global::<super::super::link_glint::LinkGlint>();
+            cx.remove_global::<crate::link_glint::LinkGlint>();
             cx.set_reduce_motion(true);
         });
         let (window, _, _) = open(
@@ -1200,7 +1192,7 @@ mod tests {
             let tokens = tokens(id);
             let (selection, kit) = cx.update(|cx| {
                 gpui_kit::init(cx);
-                crate::theme::apply_kit_theme(&tokens, cx);
+                conn_ui::theme::apply_kit_theme(&tokens, cx);
                 (
                     selection_color(cx),
                     gpui_kit::component::Theme::global(cx).colors.selection,
@@ -1212,7 +1204,7 @@ mod tests {
             );
             assert_eq!(
                 selection,
-                crate::theme::selection_highlight(&tokens),
+                conn_ui::theme::selection_highlight(&tokens),
                 "{id}: the highlight is the theme's own focus colour"
             );
             assert!(selection.a > 0.0, "{id}: the highlight is visible");

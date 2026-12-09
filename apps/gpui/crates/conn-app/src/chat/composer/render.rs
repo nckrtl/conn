@@ -714,6 +714,7 @@ impl Render for Composer {
             .child(
                 div().px(px(12.0)).pt(px(14.0)).pb(px(6.0)).child(
                     Textarea::new(&self.textarea)
+                        .accessibility_id("composer.input")
                         .disabled(choice_only)
                         .with_size(Size::XSmall)
                         .appearance(false)

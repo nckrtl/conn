@@ -83,6 +83,7 @@ static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_UNARCHIVER_CLASS: *const AnyClass = ptr::null();
+static mut TEXT_INPUT_A11Y_ELEMENT_CLASS: *const AnyClass = ptr::null();
 
 // WindowLevel const value ref: https://docs.rs/core-graphics2/0.4.1/src/core_graphics2/window_level.rs.html
 #[allow(non_upper_case_globals)]
@@ -269,8 +270,14 @@ unsafe fn build_classes() {
                 sel!(characterIndexForPoint:),
                 character_index_for_point as extern "C" fn(_, Sel, NSPoint) -> NSUInteger,
             );
+            decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                text_input_a11y::view_accessibility_focused_ui_element
+                    as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
             decl.register()
         };
+        TEXT_INPUT_A11Y_ELEMENT_CLASS = text_input_a11y::build_element_class();
         BLURRED_VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"BlurredView", class!(NSVisualEffectView)).unwrap();
             decl.add_method(
@@ -531,6 +538,11 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             sel!(toggleTabBar:),
             toggle_tab_bar as extern "C" fn(_, Sel, *mut AnyObject),
         );
+        decl.add_method(
+            sel!(accessibilityFocusedUIElement),
+            text_input_a11y::window_accessibility_focused_ui_element
+                as extern "C" fn(_, Sel) -> *mut AnyObject,
+        );
 
         decl.register()
     }
@@ -718,6 +730,8 @@ struct MacWindowState {
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
+    text_input_a11y_element: Option<Retained<AnyObject>>,
+    focused_text_input: Option<text_input_a11y::FocusedTextInputMeta>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
 }
@@ -1187,6 +1201,8 @@ impl MacWindow {
                 activated_least_once: false,
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
+                text_input_a11y_element: None,
+                focused_text_input: None,
                 sheet_parent: None,
             }));
             let mut window = Self(state, marker, metal_frames);
@@ -1431,6 +1447,8 @@ impl Drop for MacWindow {
         // a cycle the delegate/`frame_source` teardown below cannot break. Drop
         // the adapter here so the native view, its `CAMetalLayer` and the
         // renderer's command queue are actually released with the window.
+        drop(this.text_input_a11y_element.take());
+        this.focused_text_input = None;
         drop(this.accesskit_adapter.take());
         this.renderer.destroy();
         let window = this.native_window;
@@ -2465,27 +2483,43 @@ impl PlatformWindow for MacWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let mut lock = self.0.lock();
+        let events = {
+            let mut lock = self.0.lock();
 
-        let activation_handler = A11yActivationHandler {
-            callback: callbacks.activation,
+            let activation_handler = A11yActivationHandler {
+                callback: callbacks.activation,
+            };
+            let action_handler = A11yActionHandler(callbacks.action);
+
+            let mut adapter = unsafe {
+                accesskit_macos::SubclassingAdapter::for_window(
+                    lock.native_window as *mut c_void,
+                    activation_handler,
+                    action_handler,
+                )
+            };
+
+            // `MacWindow::open` calls `makeKeyAndOrderFront:` before `a11y_init`, so sync the
+            // initial key-window state onto the adapter right away.
+            let events = if lock.native_window().isKeyWindow() {
+                adapter.update_view_focus_state(true)
+            } else {
+                None
+            };
+
+            lock.accesskit_adapter = Some(adapter);
+            events
         };
-        let action_handler = A11yActionHandler(callbacks.action);
-
-        let adapter = unsafe {
-            accesskit_macos::SubclassingAdapter::for_window(
-                lock.native_window as *mut c_void,
-                activation_handler,
-                action_handler,
-            )
-        };
-
-        lock.accesskit_adapter = Some(adapter);
+        if let Some(events) = events {
+            events.raise();
+        }
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        let focused_text_input = text_input_a11y::extract_focused_text_input(&tree_update);
         let events = {
             let mut lock = self.0.lock();
+            lock.focused_text_input = focused_text_input;
             lock.accesskit_adapter
                 .as_mut()
                 .and_then(|adapter| adapter.update_if_active(|| tree_update))
@@ -4484,6 +4518,720 @@ mod tests {
                 .instance_variable(c"deviceDescription")
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
+        }
+    }
+}
+
+/// Focused text-input macOS Accessibility bridge (`AXFocusedUIElement`, `AXSelectedTextRange`,
+/// `AXNumberOfCharacters`, `AXStringForRange`, `AXBoundsForRange`, `AXSelectedText`, `AXValue`).
+///
+/// `accesskit_macos::SubclassingAdapter` subclasses the window's `contentView` so Annotator and
+/// hit-testing continue to traverse AccessKit's tree untouched, while `GPUIView` (the window's
+/// `firstResponder`) implements `NSTextInputClient` backed by GPUI's live `PlatformInputHandler`.
+/// Returning a cached `GPUITextInputAccessibilityElement` (`NSAccessibilityElement` subclass) when
+/// a non-masked GPUI text input has keyboard focus lets macOS Accessibility clients read live caret
+/// offsets, surrounding text slices, and caret screen rects without breaking AccessKit hit-testing,
+/// embedded native/CEF web views, or password-field privacy.
+mod text_input_a11y {
+    use super::*;
+
+    const WEAK_WINDOW_STATE_IVAR: &CStr = c"weakWindowState";
+    /// Upper UTF-16 offset used to query total UTF-16 length in O(log N) via `text_for_range`
+    /// without allocating or slicing document text.
+    const MAX_UTF16_PROBE: usize = i32::MAX as usize;
+    /// Bound full `AXValue` reads so pathological multi-megabyte buffers never stall Accessibility.
+    const MAX_VALUE_UTF16_UNITS: usize = 100_000;
+
+    /// Metadata extracted from GPUI's latest AccessKit `TreeUpdate` when the focused node is an
+    /// unmasked text input. Masked/password inputs and non-text elements leave this as `None`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct FocusedTextInputMeta {
+        ax_role: &'static str,
+        identifier: Option<String>,
+        label: Option<String>,
+        placeholder: Option<String>,
+        /// Physical-pixel bounds in window content coordinates (`accesskit::Node::bounds`).
+        bounds: Option<accesskit::Rect>,
+        value_utf16_len: usize,
+    }
+
+    /// Extracts metadata for the focused AccessKit node iff it is a non-masked, non-password text
+    /// input. `gpui-base` omits `aria_value` (`node.value() == None`) for `.masked(true)` and
+    /// password inputs while always setting a string value (even `""`) on unmasked text inputs.
+    pub(super) fn extract_focused_text_input(
+        tree_update: &accesskit::TreeUpdate,
+    ) -> Option<FocusedTextInputMeta> {
+        let (_, node) = tree_update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tree_update.focus)?;
+        let ax_role = match node.role() {
+            accesskit::Role::MultilineTextInput => "AXTextArea",
+            accesskit::Role::TextInput
+            | accesskit::Role::SearchInput
+            | accesskit::Role::EmailInput
+            | accesskit::Role::UrlInput
+            | accesskit::Role::PhoneNumberInput
+            | accesskit::Role::NumberInput => "AXTextField",
+            _ => return None,
+        };
+        let value = node.value()?;
+        Some(FocusedTextInputMeta {
+            ax_role,
+            identifier: node.author_id().map(str::to_owned),
+            label: node.label().map(str::to_owned),
+            placeholder: node.placeholder().map(str::to_owned),
+            bounds: node.bounds(),
+            value_utf16_len: value.encode_utf16().count(),
+        })
+    }
+
+    /// Registers the `GPUITextInputAccessibilityElement` (`NSAccessibilityElement`) Objective-C class.
+    ///
+    /// # Safety
+    /// Must be called once during process initialization before any window is created.
+    pub(super) unsafe fn build_element_class() -> *const AnyClass {
+        let Some(superclass) = AnyClass::get(c"NSAccessibilityElement") else {
+            return ptr::null();
+        };
+        let Some(mut decl) = ClassBuilder::new(c"GPUITextInputAccessibilityElement", superclass)
+        else {
+            return ptr::null();
+        };
+        decl.add_ivar::<*mut c_void>(WEAK_WINDOW_STATE_IVAR);
+        // SAFETY: Each selector signature matches the corresponding AppKit `NSAccessibility`
+        // protocol method and `NSObject dealloc`.
+        unsafe {
+            decl.add_method(sel!(dealloc), dealloc_element as extern "C" fn(_, Sel));
+            decl.add_method(
+                sel!(isAccessibilityElement),
+                is_accessibility_element as extern "C" fn(_, Sel) -> Bool,
+            );
+            decl.add_method(
+                sel!(isAccessibilityEnabled),
+                is_accessibility_enabled as extern "C" fn(_, Sel) -> Bool,
+            );
+            decl.add_method(
+                sel!(isAccessibilityFocused),
+                is_accessibility_focused as extern "C" fn(_, Sel) -> Bool,
+            );
+            decl.add_method(
+                sel!(accessibilityRole),
+                accessibility_role as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilitySubrole),
+                accessibility_subrole as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityParent),
+                accessibility_parent as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityWindow),
+                accessibility_window as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityTopLevelUIElement),
+                accessibility_window as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityIdentifier),
+                accessibility_identifier as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityTitle),
+                accessibility_title as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityLabel),
+                accessibility_label as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityPlaceholderValue),
+                accessibility_placeholder_value as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityFrame),
+                accessibility_frame as extern "C" fn(_, Sel) -> NSRect,
+            );
+            decl.add_method(
+                sel!(accessibilityValue),
+                accessibility_value as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityNumberOfCharacters),
+                accessibility_number_of_characters as extern "C" fn(_, Sel) -> NSInteger,
+            );
+            decl.add_method(
+                sel!(accessibilitySelectedTextRange),
+                accessibility_selected_text_range as extern "C" fn(_, Sel) -> NSRange,
+            );
+            decl.add_method(
+                sel!(accessibilitySelectedText),
+                accessibility_selected_text as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityStringForRange:),
+                accessibility_string_for_range as extern "C" fn(_, Sel, NSRange) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityFrameForRange:),
+                accessibility_frame_for_range as extern "C" fn(_, Sel, NSRange) -> NSRect,
+            );
+            decl.add_method(
+                sel!(isAccessibilitySelectorAllowed:),
+                is_accessibility_selector_allowed as extern "C" fn(_, Sel, Sel) -> Bool,
+            );
+        }
+        decl.register()
+    }
+
+    pub(super) extern "C" fn window_accessibility_focused_ui_element(
+        this: &AnyObject,
+        _: Sel,
+    ) -> *mut AnyObject {
+        // SAFETY: `this` is a live `GPUIWindow` or `GPUIPanel` on the AppKit main thread.
+        unsafe {
+            let is_panel: Bool = msg_send![this, isKindOfClass: PANEL_CLASS];
+            let superclass = if is_panel.as_bool() {
+                class!(NSPanel)
+            } else {
+                class!(NSWindow)
+            };
+
+            let window_state = get_window_state(this);
+            let (closed, native_view) = {
+                let lock = window_state.lock();
+                (lock.closed.load(Ordering::Acquire), lock.native_view)
+            };
+            if closed {
+                return msg_send![super(this, superclass), accessibilityFocusedUIElement];
+            }
+
+            // Preserve native subview focus (such as embedded CEF web views).
+            let responder: *mut AnyObject = msg_send![this, firstResponder];
+            let content_view: *mut AnyObject = msg_send![this, contentView];
+            if !responder.is_null()
+                && !ptr::eq(responder, this as *const AnyObject as *mut AnyObject)
+                && !ptr::eq(responder, native_view.as_ptr())
+                && !ptr::eq(responder, content_view)
+            {
+                let is_view: Bool = msg_send![responder, isKindOfClass: class!(NSView)];
+                if is_view.as_bool() {
+                    return msg_send![super(this, superclass), accessibilityFocusedUIElement];
+                }
+            }
+
+            let focused: *mut AnyObject =
+                msg_send![native_view.as_ptr(), accessibilityFocusedUIElement];
+            if !focused.is_null() {
+                focused
+            } else {
+                msg_send![super(this, superclass), accessibilityFocusedUIElement]
+            }
+        }
+    }
+
+    pub(super) extern "C" fn view_accessibility_focused_ui_element(
+        this: &AnyObject,
+        _: Sel,
+    ) -> *mut AnyObject {
+        if another_view_has_the_keyboard(this) {
+            return ptr::null_mut();
+        }
+        // SAFETY: `this` is a live `GPUIView` on the AppKit main thread.
+        unsafe {
+            let window_state = get_window_state(this);
+            let (closed, native_window, has_handler, has_meta) = {
+                let lock = window_state.lock();
+                (
+                    lock.closed.load(Ordering::Acquire),
+                    lock.native_window,
+                    lock.input_handler.is_some(),
+                    lock.focused_text_input.is_some(),
+                )
+            };
+            if closed || native_window.is_null() {
+                return ptr::null_mut();
+            }
+
+            if has_handler
+                && has_meta
+                && with_input_handler_state(&window_state, |ih| ih.selected_text_range(false))
+                    .flatten()
+                    .is_some()
+                && let Some(element) = get_or_create_element(&window_state)
+            {
+                return Retained::autorelease_ptr(element);
+            }
+
+            // Wake AccessKit lazily if needed and return its focused element (buttons, tabs,
+            // password fields with `AXSecureTextField`, etc.).
+            let content_view: *mut AnyObject = msg_send![native_window, contentView];
+            if content_view.is_null() {
+                return ptr::null_mut();
+            }
+            msg_send![content_view, accessibilityFocusedUIElement]
+        }
+    }
+
+    fn get_or_create_element(
+        window_state: &Rc<Mutex<MacWindowState>>,
+    ) -> Option<Retained<AnyObject>> {
+        let mut lock = window_state.lock();
+        if lock.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(existing) = lock.text_input_a11y_element.as_ref() {
+            return Some(existing.clone());
+        }
+        // SAFETY: `TEXT_INPUT_A11Y_ELEMENT_CLASS` is initialized once in `build_classes` before
+        // any window opens; the weak `MacWindowState` pointer is released in `dealloc_element`.
+        unsafe {
+            let cls = TEXT_INPUT_A11Y_ELEMENT_CLASS;
+            if cls.is_null() {
+                return None;
+            }
+            let raw: *mut AnyObject = msg_send![cls, new];
+            let element = Retained::from_raw(raw)?;
+            let weak_ptr = Box::into_raw(Box::new(Rc::downgrade(window_state))).cast::<c_void>();
+            if let Some(ivar) = element.class().instance_variable(WEAK_WINDOW_STATE_IVAR) {
+                ivar.load_ptr::<*mut c_void>(&element).write(weak_ptr);
+            } else {
+                drop(Box::from_raw(
+                    weak_ptr.cast::<Weak<Mutex<MacWindowState>>>(),
+                ));
+                return None;
+            }
+            lock.text_input_a11y_element = Some(element.clone());
+            Some(element)
+        }
+    }
+
+    extern "C" fn dealloc_element(this: &AnyObject, _: Sel) {
+        // SAFETY: `WEAK_WINDOW_STATE_IVAR` was initialized by `Box::into_raw` in
+        // `get_or_create_element` (or left null if allocation failed before writing).
+        unsafe {
+            if let Some(ivar) = this.class().instance_variable(WEAK_WINDOW_STATE_IVAR) {
+                let slot = ivar.load_ptr::<*mut c_void>(this);
+                let raw = *slot;
+                if !raw.is_null() {
+                    slot.write(ptr::null_mut());
+                    drop(Box::from_raw(raw.cast::<Weak<Mutex<MacWindowState>>>()));
+                }
+            }
+            if let Some(superclass) = AnyClass::get(c"NSAccessibilityElement") {
+                let _: () = msg_send![super(this, superclass), dealloc];
+            }
+        }
+    }
+
+    fn upgrade_window_state(this: &AnyObject) -> Option<Rc<Mutex<MacWindowState>>> {
+        // SAFETY: `this` is a `GPUITextInputAccessibilityElement` on the main thread; the ivar
+        // holds either null or a valid `Box<Weak<Mutex<MacWindowState>>>` until `dealloc_element`.
+        unsafe {
+            let raw = *this
+                .class()
+                .instance_variable(WEAK_WINDOW_STATE_IVAR)?
+                .load::<*mut c_void>(this);
+            let weak = raw.cast::<Weak<Mutex<MacWindowState>>>().as_ref()?;
+            let state = weak.upgrade()?;
+            let closed = state.lock().closed.load(Ordering::Acquire);
+            (!closed).then_some(state)
+        }
+    }
+
+    fn with_input_handler_state<F, R>(window_state: &Rc<Mutex<MacWindowState>>, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut PlatformInputHandler) -> R,
+    {
+        let mut lock = window_state.lock();
+        if lock.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut input_handler = lock.input_handler.take()?;
+        drop(lock);
+        let result = f(&mut input_handler);
+        window_state.lock().input_handler = Some(input_handler);
+        Some(result)
+    }
+
+    /// Returns the focused unmasked text-input metadata only when `window_state` is live,
+    /// `GPUIView` owns the keyboard, and GPUI's latest AccessKit tree confirms an unmasked text
+    /// input is focused. Re-checked on every getter so a stale `AXUIElement` handle can never read
+    /// a later-focused password field.
+    fn active_meta(window_state: &Rc<Mutex<MacWindowState>>) -> Option<FocusedTextInputMeta> {
+        let (closed, native_view, has_handler, meta) = {
+            let lock = window_state.lock();
+            (
+                lock.closed.load(Ordering::Acquire),
+                lock.native_view,
+                lock.input_handler.is_some() && lock.accesskit_adapter.is_some(),
+                lock.focused_text_input.clone(),
+            )
+        };
+        if closed || !has_handler {
+            return None;
+        }
+        let meta = meta?;
+        // SAFETY: `native_view` is live while `!closed` on the AppKit main thread.
+        if unsafe { another_view_has_the_keyboard(native_view.as_ref()) } {
+            return None;
+        }
+        Some(meta)
+    }
+
+    fn autoreleased(object: *mut AnyObject) -> *mut AnyObject {
+        if object.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: Retaining and autoreleasing a live Objective-C object returns an owning `+0`
+        // pointer valid across the current autorelease pool.
+        unsafe {
+            let retained: *mut AnyObject = msg_send![object, retain];
+            msg_send![retained, autorelease]
+        }
+    }
+
+    fn clamped_utf16_range(range: NSRange) -> Option<Range<usize>> {
+        if !range.is_valid() {
+            return None;
+        }
+        let start = range.location.min(MAX_UTF16_PROBE);
+        let end = start.saturating_add(range.length).min(MAX_UTF16_PROBE);
+        Some(start..end)
+    }
+
+    fn total_utf16_len(
+        window_state: &Rc<Mutex<MacWindowState>>,
+        meta: &FocusedTextInputMeta,
+    ) -> usize {
+        let probed = with_input_handler_state(window_state, |ih| {
+            let mut adjusted: Option<Range<usize>> = None;
+            let _ = ih.text_for_range(MAX_UTF16_PROBE..MAX_UTF16_PROBE, &mut adjusted);
+            adjusted.map(|r| r.end)
+        })
+        .flatten();
+
+        probed.unwrap_or(meta.value_utf16_len)
+    }
+
+    extern "C" fn is_accessibility_element(this: &AnyObject, _: Sel) -> Bool {
+        let active = upgrade_window_state(this)
+            .and_then(|state| active_meta(&state))
+            .is_some();
+        Bool::new(active)
+    }
+
+    extern "C" fn is_accessibility_enabled(this: &AnyObject, _: Sel) -> Bool {
+        is_accessibility_element(this, sel!(isAccessibilityElement))
+    }
+
+    extern "C" fn is_accessibility_focused(this: &AnyObject, _: Sel) -> Bool {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return Bool::NO;
+        };
+        if active_meta(&window_state).is_none() {
+            return Bool::NO;
+        }
+        let is_key = window_state.lock().native_window().isKeyWindow();
+        Bool::new(is_key)
+    }
+
+    extern "C" fn accessibility_role(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let role = upgrade_window_state(this)
+            .and_then(|state| active_meta(&state))
+            .map_or("AXTextArea", |meta| meta.ax_role);
+        ns_string(role)
+    }
+
+    extern "C" fn accessibility_subrole(_: &AnyObject, _: Sel) -> *mut AnyObject {
+        ptr::null_mut()
+    }
+
+    extern "C" fn accessibility_parent(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return ptr::null_mut();
+        };
+        let native_window = window_state.lock().native_window;
+        autoreleased(native_window)
+    }
+
+    extern "C" fn accessibility_window(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        accessibility_parent(this, sel!(accessibilityParent))
+    }
+
+    extern "C" fn accessibility_identifier(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let id = upgrade_window_state(this)
+            .and_then(|state| active_meta(&state))
+            .and_then(|meta| meta.identifier);
+        id.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_title(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let title = upgrade_window_state(this)
+            .and_then(|state| active_meta(&state))
+            .and_then(|meta| meta.label);
+        title.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_label(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        accessibility_title(this, sel!(accessibilityTitle))
+    }
+
+    extern "C" fn accessibility_placeholder_value(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let placeholder = upgrade_window_state(this)
+            .and_then(|state| active_meta(&state))
+            .and_then(|meta| meta.placeholder);
+        placeholder.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_frame(this: &AnyObject, _: Sel) -> NSRect {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return NSRect::ZERO;
+        };
+        let Some(meta) = active_meta(&window_state) else {
+            return NSRect::ZERO;
+        };
+        let (native_view, scale) = {
+            let lock = window_state.lock();
+            let scale = lock.native_window().backingScaleFactor().max(1.0);
+            (lock.native_view, scale)
+        };
+        // SAFETY: `native_view` is live while `!closed`.
+        let frame = unsafe { get_frame(native_view.as_ref()) };
+        if let Some(rect) = meta.bounds {
+            let width = rect.width() / scale;
+            let height = rect.height() / scale;
+            if width > 0.0 && height > 0.0 {
+                let x = rect.x0 / scale;
+                let y = rect.y0 / scale;
+                return NSRect::new(
+                    NSPoint::new(
+                        frame.origin.x + x,
+                        frame.origin.y + frame.size.height - y - height,
+                    ),
+                    NSSize::new(width, height),
+                );
+            }
+        }
+        frame
+    }
+
+    extern "C" fn accessibility_number_of_characters(this: &AnyObject, _: Sel) -> NSInteger {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return 0;
+        };
+        let Some(meta) = active_meta(&window_state) else {
+            return 0;
+        };
+        total_utf16_len(&window_state, &meta).min(NSInteger::MAX as usize) as NSInteger
+    }
+
+    extern "C" fn accessibility_selected_text_range(this: &AnyObject, _: Sel) -> NSRange {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return NSRange::from(0..0);
+        };
+        if active_meta(&window_state).is_none() {
+            return NSRange::from(0..0);
+        }
+        with_input_handler_state(&window_state, |ih| ih.selected_text_range(false))
+            .flatten()
+            .map_or(NSRange::from(0..0), |sel| NSRange::from(sel.range))
+    }
+
+    extern "C" fn accessibility_selected_text(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return ptr::null_mut();
+        };
+        if active_meta(&window_state).is_none() {
+            return ptr::null_mut();
+        }
+        let selection =
+            with_input_handler_state(&window_state, |ih| ih.selected_text_range(false)).flatten();
+        let Some(selection) = selection else {
+            return ptr::null_mut();
+        };
+        if selection.range.is_empty() {
+            return ns_string("");
+        }
+        let text = with_input_handler_state(&window_state, |ih| {
+            let mut adjusted = None;
+            ih.text_for_range(selection.range, &mut adjusted)
+        })
+        .flatten();
+        text.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_value(this: &AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return ptr::null_mut();
+        };
+        let Some(meta) = active_meta(&window_state) else {
+            return ptr::null_mut();
+        };
+        let len = total_utf16_len(&window_state, &meta).min(MAX_VALUE_UTF16_UNITS);
+        if len == 0 {
+            return ns_string("");
+        }
+        let text = with_input_handler_state(&window_state, |ih| {
+            let mut adjusted = None;
+            ih.text_for_range(0..len, &mut adjusted)
+        })
+        .flatten();
+        text.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_string_for_range(
+        this: &AnyObject,
+        _: Sel,
+        range: NSRange,
+    ) -> *mut AnyObject {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return ptr::null_mut();
+        };
+        if active_meta(&window_state).is_none() {
+            return ptr::null_mut();
+        }
+        let Some(utf16_range) = clamped_utf16_range(range) else {
+            return ptr::null_mut();
+        };
+        if utf16_range.is_empty() {
+            return ns_string("");
+        }
+        let text = with_input_handler_state(&window_state, |ih| {
+            let mut adjusted = None;
+            ih.text_for_range(utf16_range, &mut adjusted)
+        })
+        .flatten();
+        text.map_or(ptr::null_mut(), |s| ns_string(&s))
+    }
+
+    extern "C" fn accessibility_frame_for_range(
+        this: &AnyObject,
+        _: Sel,
+        range: NSRange,
+    ) -> NSRect {
+        let Some(window_state) = upgrade_window_state(this) else {
+            return NSRect::ZERO;
+        };
+        if active_meta(&window_state).is_none() {
+            return NSRect::ZERO;
+        }
+        let Some(utf16_range) = clamped_utf16_range(range) else {
+            return NSRect::ZERO;
+        };
+        let native_view = window_state.lock().native_view;
+        // SAFETY: `native_view` is live while `!closed`.
+        let frame = unsafe { get_frame(native_view.as_ref()) };
+        let bounds = with_input_handler_state(&window_state, |ih| ih.bounds_for_range(utf16_range))
+            .flatten();
+        bounds.map_or(NSRect::ZERO, |bounds| {
+            let height = bounds.size.height.as_f32() as f64;
+            let width =
+                (bounds.size.width.as_f32() as f64).max(if height > 0.0 { 1.0 } else { 0.0 });
+            NSRect::new(
+                NSPoint::new(
+                    frame.origin.x + bounds.origin.x.as_f32() as f64,
+                    frame.origin.y + frame.size.height - bounds.origin.y.as_f32() as f64 - height,
+                ),
+                NSSize::new(width, height),
+            )
+        })
+    }
+
+    extern "C" fn is_accessibility_selector_allowed(_: &AnyObject, _: Sel, selector: Sel) -> Bool {
+        let allowed = selector == sel!(isAccessibilityElement)
+            || selector == sel!(isAccessibilityEnabled)
+            || selector == sel!(isAccessibilityFocused)
+            || selector == sel!(accessibilityRole)
+            || selector == sel!(accessibilityRoleDescription)
+            || selector == sel!(accessibilitySubrole)
+            || selector == sel!(accessibilityParent)
+            || selector == sel!(accessibilityWindow)
+            || selector == sel!(accessibilityTopLevelUIElement)
+            || selector == sel!(accessibilityIdentifier)
+            || selector == sel!(accessibilityTitle)
+            || selector == sel!(accessibilityLabel)
+            || selector == sel!(accessibilityPlaceholderValue)
+            || selector == sel!(accessibilityFrame)
+            || selector == sel!(accessibilityValue)
+            || selector == sel!(accessibilityNumberOfCharacters)
+            || selector == sel!(accessibilitySelectedTextRange)
+            || selector == sel!(accessibilitySelectedText)
+            || selector == sel!(accessibilityStringForRange:)
+            || selector == sel!(accessibilityFrameForRange:)
+            || selector == sel!(isAccessibilitySelectorAllowed:);
+        Bool::new(allowed)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn tree_with_focus(node: accesskit::Node) -> accesskit::TreeUpdate {
+            let id = accesskit::NodeId(42);
+            accesskit::TreeUpdate {
+                nodes: vec![
+                    (accesskit::NodeId(0), accesskit::Node::new(accesskit::Role::Window)),
+                    (id, node),
+                ],
+                tree: Some(accesskit::Tree::new(accesskit::NodeId(0))),
+                tree_id: accesskit::TreeId::ROOT,
+                focus: id,
+            }
+        }
+
+        #[test]
+        fn clamped_utf16_range_handles_invalid_and_overflow() {
+            assert_eq!(clamped_utf16_range(NSRange::invalid()), None);
+            assert_eq!(clamped_utf16_range(NSRange::from(3..8)), Some(3..8));
+            assert_eq!(
+                clamped_utf16_range(NSRange {
+                    location: usize::MAX - 5,
+                    length: 100,
+                }),
+                Some(MAX_UTF16_PROBE..MAX_UTF16_PROBE)
+            );
+        }
+
+        #[test]
+        fn extract_focused_text_input_accepts_unmasked_and_rejects_masked_or_non_text() {
+            let mut textarea = accesskit::Node::new(accesskit::Role::MultilineTextInput);
+            textarea.set_author_id("composer.input");
+            textarea.set_label("Message");
+            textarea.set_value("Hello 👋");
+            let meta = extract_focused_text_input(&tree_with_focus(textarea))
+                .expect("unmasked textarea accepted");
+            assert_eq!(meta.ax_role, "AXTextArea");
+            assert_eq!(meta.identifier.as_deref(), Some("composer.input"));
+            assert_eq!(meta.value_utf16_len, 8);
+
+            let mut field = accesskit::Node::new(accesskit::Role::TextInput);
+            field.set_value("");
+            let field_meta = extract_focused_text_input(&tree_with_focus(field))
+                .expect("empty unmasked text field accepted");
+            assert_eq!(field_meta.ax_role, "AXTextField");
+            assert_eq!(field_meta.value_utf16_len, 0);
+
+            // Masked input (`gpui-base` omits `aria_value`) -> rejected.
+            let masked = accesskit::Node::new(accesskit::Role::TextInput);
+            assert_eq!(extract_focused_text_input(&tree_with_focus(masked)), None);
+
+            // Explicit password role -> rejected even if a value were set.
+            let mut pw = accesskit::Node::new(accesskit::Role::PasswordInput);
+            pw.set_value("secret");
+            assert_eq!(extract_focused_text_input(&tree_with_focus(pw)), None);
+
+            // Non-text roles (`Button`, `Terminal`, `Window`) -> rejected.
+            let mut btn = accesskit::Node::new(accesskit::Role::Button);
+            btn.set_value("Send");
+            assert_eq!(extract_focused_text_input(&tree_with_focus(btn)), None);
+
+            let mut term = accesskit::Node::new(accesskit::Role::Terminal);
+            term.set_value("shell output");
+            assert_eq!(extract_focused_text_input(&tree_with_focus(term)), None);
         }
     }
 }

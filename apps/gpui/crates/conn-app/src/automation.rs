@@ -234,6 +234,19 @@ pub(crate) async fn run(
                 .map_err(|e| e.to_string())?
         }
         #[cfg(target_os = "macos")]
+        "ax-focused" => {
+            let raw_window = window
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    macos_window_ptr(window)
+                })
+                .map_err(|e| e.to_string())??;
+            // Run outside `window.update(...)` so `PlatformInputHandler` can re-enter the window
+            // slot cleanly, matching real AppKit / macOS Accessibility IPC on the main thread.
+            macos_ax_focused(raw_window)
+        }
+        #[cfg(target_os = "macos")]
         "query" => {
             let filter = AxFilter::from_cmd(cmd);
             let nodes = window
@@ -817,6 +830,262 @@ fn macos_ax_hit_test(
             "child_count": child_count,
             "query": { "x": x_from_left, "y": y_from_top },
             "hit": hit_json,
+        }))
+    }
+}
+
+/// Returns the live `NSWindow` pointer for `window` so `macos_ax_focused` can invoke AppKit's
+/// `NSAccessibility` bridge after `window.update(...)` releases the GPUI window slot.
+#[cfg(target_os = "macos")]
+fn macos_window_ptr(
+    window: &mut gpui_kit::Window,
+) -> Result<objc2::rc::Retained<objc2::runtime::AnyObject>, String> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    let handle = window
+        .window_handle()
+        .map_err(|e| format!("window_handle failed: {e}"))?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("not an AppKit window".to_owned());
+    };
+    // SAFETY: Runs on the AppKit main thread with a live `NSView` handle from `window`.
+    unsafe {
+        let view: &AnyObject = handle.ns_view.cast::<AnyObject>().as_ref();
+        let ns_window: Option<Retained<AnyObject>> = objc2::msg_send![view, window];
+        ns_window.ok_or_else(|| "no NSWindow".to_owned())
+    }
+}
+
+/// Exercises AppKit's real `NSAccessibility` attribute bridge (`accessibilityAttributeValue:` and
+/// `accessibilityAttributeValue:forParameter:`) on the window's focused UI element so tests verify
+/// the exact dispatch path macOS Accessibility IPC (`AXUIElement`) uses, even when the host screen
+/// is locked.
+#[cfg(target_os = "macos")]
+fn macos_ax_focused(
+    ns_window: objc2::rc::Retained<objc2::runtime::AnyObject>,
+) -> Result<Value, String> {
+    use std::ffi::CStr;
+
+    use objc2::encode::{Encode, Encoding, RefEncode};
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsRange {
+        location: usize,
+        length: usize,
+    }
+    // SAFETY: Matches Apple's `NSRange` struct layout (`NSUInteger location; NSUInteger length;`).
+    unsafe impl Encode for NsRange {
+        const ENCODING: Encoding =
+            Encoding::Struct("_NSRange", &[Encoding::ULongLong, Encoding::ULongLong]);
+    }
+    // SAFETY: `NsRange` matches `NSRange`'s pointer encoding.
+    unsafe impl RefEncode for NsRange {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsPoint {
+        x: f64,
+        y: f64,
+    }
+    // SAFETY: Matches `CGPoint` / `NSPoint` layout.
+    unsafe impl Encode for NsPoint {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]);
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsSize {
+        width: f64,
+        height: f64,
+    }
+    // SAFETY: Matches `CGSize` / `NSSize` layout.
+    unsafe impl Encode for NsSize {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]);
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsRect {
+        origin: NsPoint,
+        size: NsSize,
+    }
+    // SAFETY: Matches `CGRect` / `NSRect` layout.
+    unsafe impl Encode for NsRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[NsPoint::ENCODING, NsSize::ENCODING]);
+    }
+
+    // SAFETY: Runs on the GPUI / AppKit main thread with a retained `NSWindow`.
+    unsafe {
+        let make_ns_string = |s: &str| -> Retained<AnyObject> {
+            let bytes = s.as_ptr().cast::<std::ffi::c_void>();
+            let len = s.len();
+            let alloc: *mut AnyObject = objc2::msg_send![objc2::class!(NSString), alloc];
+            let raw: *mut AnyObject = objc2::msg_send![
+                alloc,
+                initWithBytes: bytes,
+                length: len,
+                encoding: 4usize
+            ];
+            Retained::from_raw(raw)
+                .unwrap_or_else(|| objc2::msg_send![objc2::class!(NSString), string])
+        };
+
+        let ns_str_to_rust = |obj: &AnyObject| -> Option<String> {
+            let is_str: bool = objc2::msg_send![obj, isKindOfClass: objc2::class!(NSString)];
+            if !is_str {
+                return None;
+            }
+            let utf8: *const std::ffi::c_char = objc2::msg_send![obj, UTF8String];
+            if utf8.is_null() {
+                return None;
+            }
+            Some(CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        };
+
+        let ax_attr = |el: &AnyObject, name: &str| -> Option<Retained<AnyObject>> {
+            let key = make_ns_string(name);
+            let mut client_error: i32 = 0;
+            let val: Option<Retained<AnyObject>> = objc2::msg_send![
+                el,
+                _accessibilityValueForAttribute: &*key,
+                clientError: &mut client_error
+            ];
+            if client_error != 0 {
+                return None;
+            }
+            val
+        };
+
+        let selector_allowed = |el: &AnyObject, sel: objc2::runtime::Sel| -> bool {
+            let responds: bool = objc2::msg_send![el, respondsToSelector: sel];
+            if !responds {
+                return false;
+            }
+            let has_gate: bool = objc2::msg_send![el, respondsToSelector: objc2::sel!(isAccessibilitySelectorAllowed:)];
+            if has_gate {
+                let allowed: bool = objc2::msg_send![el, isAccessibilitySelectorAllowed: sel];
+                allowed
+            } else {
+                true
+            }
+        };
+
+        let focused: Option<Retained<AnyObject>> =
+            objc2::msg_send![&*ns_window, accessibilityFocusedUIElement];
+        let Some(el) = focused else {
+            return Ok(json!({ "focused": Value::Null }));
+        };
+
+        let class_name = {
+            let cls: Retained<AnyObject> = objc2::msg_send![&*el, className];
+            ns_str_to_rust(&cls).unwrap_or_default()
+        };
+        let is_element: bool = objc2::msg_send![&*el, isAccessibilityElement];
+        let role = ax_attr(&el, "AXRole").and_then(|v| ns_str_to_rust(&v));
+        let subrole = ax_attr(&el, "AXSubrole").and_then(|v| ns_str_to_rust(&v));
+        let identifier = ax_attr(&el, "AXIdentifier").and_then(|v| ns_str_to_rust(&v));
+        let value = ax_attr(&el, "AXValue").and_then(|v| ns_str_to_rust(&v));
+        let selected_text = ax_attr(&el, "AXSelectedText").and_then(|v| ns_str_to_rust(&v));
+        let nchars = ax_attr(&el, "AXNumberOfCharacters").map(|v| {
+            let n: isize = objc2::msg_send![&*v, integerValue];
+            n
+        });
+
+        let attrs: Vec<String> = {
+            let mut client_error: i32 = 0;
+            let names: Option<Retained<AnyObject>> = objc2::msg_send![
+                &*el,
+                _accessibilityAttributeNamesClientError: &mut client_error
+            ];
+            names.map_or_else(Vec::new, |arr| {
+                let count: usize = objc2::msg_send![&*arr, count];
+                (0..count)
+                    .filter_map(|i| {
+                        let item: Option<Retained<AnyObject>> =
+                            objc2::msg_send![&*arr, objectAtIndex: i];
+                        item.and_then(|s| ns_str_to_rust(&s))
+                    })
+                    .collect()
+            })
+        };
+        let mut param_attrs: Vec<String> = Vec::new();
+        if selector_allowed(&el, objc2::sel!(accessibilityStringForRange:)) {
+            param_attrs.push("AXStringForRange".to_owned());
+        }
+        if selector_allowed(&el, objc2::sel!(accessibilityFrameForRange:)) {
+            param_attrs.push("AXBoundsForRange".to_owned());
+        }
+
+        let mut selected_range_json = Value::Null;
+        let mut slice_before = Value::Null;
+        let mut slice_after = Value::Null;
+        let mut caret_bounds = Value::Null;
+
+        if let Some(sel_val) = ax_attr(&el, "AXSelectedTextRange") {
+            let range: NsRange = objc2::msg_send![&*sel_val, rangeValue];
+            selected_range_json = json!({ "location": range.location, "length": range.length });
+
+            if selector_allowed(&el, objc2::sel!(accessibilityFrameForRange:)) {
+                let rect: NsRect = objc2::msg_send![&*el, accessibilityFrameForRange: range];
+                caret_bounds = json!({
+                    "x": rect.origin.x,
+                    "y": rect.origin.y,
+                    "width": rect.size.width,
+                    "height": rect.size.height,
+                });
+            }
+
+            if selector_allowed(&el, objc2::sel!(accessibilityStringForRange:)) {
+                let before_start = range.location.saturating_sub(80);
+                let before_len = range.location - before_start;
+                let before_range = NsRange {
+                    location: before_start,
+                    length: before_len,
+                };
+                let before_obj: Option<Retained<AnyObject>> =
+                    objc2::msg_send![&*el, accessibilityStringForRange: before_range];
+                if let Some(s) = before_obj.and_then(|v| ns_str_to_rust(&v)) {
+                    slice_before = json!(s);
+                }
+
+                let total = nchars.unwrap_or(0).max(0) as usize;
+                let end = range.location.saturating_add(range.length).min(total);
+                let after_len = total.saturating_sub(end).min(80);
+                let after_range = NsRange {
+                    location: end,
+                    length: after_len,
+                };
+                let after_obj: Option<Retained<AnyObject>> =
+                    objc2::msg_send![&*el, accessibilityStringForRange: after_range];
+                if let Some(s) = after_obj.and_then(|v| ns_str_to_rust(&v)) {
+                    slice_after = json!(s);
+                }
+            }
+        }
+
+        Ok(json!({
+            "class": class_name,
+            "isElement": is_element,
+            "role": role,
+            "subrole": subrole,
+            "identifier": identifier,
+            "nchars": nchars,
+            "selectedRange": selected_range_json,
+            "selectedText": selected_text,
+            "value": value,
+            "sliceBefore": slice_before,
+            "sliceAfter": slice_after,
+            "caretBounds": caret_bounds,
+            "attributes": attrs,
+            "parameterizedAttributes": param_attrs,
         }))
     }
 }

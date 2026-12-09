@@ -1049,25 +1049,25 @@ pub(crate) fn official_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
 /// Where legacy `mcp_connect` / `mcp_call` go.
 #[derive(Debug, PartialEq)]
 pub(crate) enum McpAddonRoute<'a> {
-    /// No MCP add-on is installed on this Mac: the native panel runs them.
+    /// No MCP add-on is installed on this Mac.
     Absent,
     Official(&'a PanelAddon),
-    /// The MCP add-on is installed but overridden or incomplete: nothing runs them.
+    /// The MCP add-on is overridden, replaced by a profile panel, or incomplete: nothing runs them.
     Ineligible(String),
 }
 
-/// `addons` is the merged list, where a profile panel with the MCP id shadows the packaged one
-/// after a damaged bundle fails to load. `package_on_disk` says whether a package is installed
-/// ([`mcp_package_on_disk`]). Only with neither is the route [`McpAddonRoute::Absent`]: an
-/// installed package that is shadowed, routed elsewhere or incomplete fails closed instead of
-/// falling back to the native panel.
+/// `addons` is the merged list, where a profile panel with the MCP id can appear when the
+/// packaged bundle is absent or failed to load. `package_on_disk` says whether a package is
+/// installed ([`mcp_package_on_disk`]). Only when no panel claims `MCP_ADDON_ID` and no package
+/// is on disk is the route [`McpAddonRoute::Absent`]; a profile panel claiming `MCP_ADDON_ID`, or
+/// a damaged/overridden package, fails closed as [`McpAddonRoute::Ineligible`].
 pub(crate) fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddonRoute<'_> {
     let entry = addons
         .iter()
         .find(|addon| addon.manifest.id == MCP_ADDON_ID);
     let addon = match entry {
         Some(addon) if !addon.synced => addon,
-        Some(_) if package_on_disk => {
+        Some(_) => {
             return McpAddonRoute::Ineligible(
                 "The installed MCP Client panel is replaced by a profile panel with its id, so Conn did not run this. Remove that profile panel."
                     .to_owned(),
@@ -1079,7 +1079,7 @@ pub(crate) fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> M
                     .to_owned(),
             );
         }
-        Some(_) | None => return McpAddonRoute::Absent,
+        None => return McpAddonRoute::Absent,
     };
     let missing_tool = [MCP_ADDON_CONNECT_TOOL, MCP_ADDON_CALL_TOOL]
         .into_iter()
@@ -1244,7 +1244,6 @@ mod tests {
         for name in [
             None,
             Some("globe"),
-            Some("orbit"),
             Some("mcp"),
             Some("plug"),
             Some("webhook"),
@@ -1657,14 +1656,16 @@ mod tests {
             "id alone decides nothing else"
         );
 
-        // Only a truly absent bundle keeps the native panel; an installed one that is
-        // overridden or incomplete fails closed.
+        // Only true absence returns Absent; a profile-synced panel claiming `mcp-addon` or an
+        // overridden/incomplete bundle fails closed as Ineligible.
         assert_eq!(mcp_addon_route(&[], false), McpAddonRoute::Absent);
         assert_eq!(mcp_addon_route(&[other], false), McpAddonRoute::Absent);
-        assert_eq!(
-            mcp_addon_route(&[mcp_addon(None, true)], false),
-            McpAddonRoute::Absent,
-            "a profile-synced page is not an installed bundle"
+        assert!(
+            matches!(
+                mcp_addon_route(&[mcp_addon(None, true)], false),
+                McpAddonRoute::Ineligible(ref err) if err.contains("replaced by a profile panel")
+            ),
+            "a profile-synced page claiming mcp-addon must fail closed even without a bundle on disk"
         );
         assert_eq!(
             mcp_addon_route(std::slice::from_ref(&packaged), true),
@@ -1728,10 +1729,14 @@ mod tests {
             }
         };
 
-        // No package anywhere: a profile panel alone is true absence (native panel).
+        // No package on disk: empty is Absent, while a profile panel claiming `mcp-addon` fails
+        // closed instead of running legacy MCP actions against an untrusted origin.
         {
             let _bundle = set_test_bundled_panels_dir(None);
-            assert_eq!(route(std::slice::from_ref(&profile)), "absent");
+            assert!(
+                route(std::slice::from_ref(&profile)).contains("replaced by a profile panel"),
+                "profile panel without a bundled package must fail closed"
+            );
             assert_eq!(route(&[]), "absent");
         }
         // The packaged panel alone is the official route.

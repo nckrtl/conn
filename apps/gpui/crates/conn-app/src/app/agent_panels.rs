@@ -533,7 +533,10 @@ impl ConnApp {
                         McpAddonRoute::Official(_) => {}
                         McpAddonRoute::Ineligible(error) => return Err(error),
                         McpAddonRoute::Absent => {
-                            return Err("Background MCP actions require the packaged MCP add-on; open the thread to use the native MCP panel.".into());
+                            return Err(format!(
+                                "Add-on panel '{}' is not installed.",
+                                crate::panels::addons::MCP_ADDON_ID
+                            ));
                         }
                     }
                 }
@@ -567,7 +570,11 @@ impl ConnApp {
                             ToolCallContextScope::Bound
                         };
                         Ok::<_, String>(host.invoke_tool_with(
-                            &tool_name, tool_args, TOOL_CALL_TIMEOUT, scope, cx,
+                            &tool_name,
+                            tool_args,
+                            TOOL_CALL_TIMEOUT,
+                            scope,
+                            cx,
                         ))
                     })
                 })
@@ -629,16 +636,13 @@ impl ConnApp {
             this.update(cx, |app, cx| {
                 let is_shown = app.thread_panels.owner() == Some(&owner);
                 let target = app.owner_panel_target(&owner, MCP_ADDON_ID)?;
-                if let McpAddonRoute::Ineligible(error) = current_mcp_addon_route(&app.panel_addons)
-                {
-                    return Err(error);
-                }
-                let addon = app
-                    .panel_addons
-                    .iter()
-                    .find(|addon| addon.manifest.id == MCP_ADDON_ID)
-                    .cloned()
-                    .ok_or_else(|| format!("Add-on panel '{MCP_ADDON_ID}' is not installed."))?;
+                let addon = match current_mcp_addon_route(&app.panel_addons) {
+                    McpAddonRoute::Official(addon) => addon.clone(),
+                    McpAddonRoute::Ineligible(error) => return Err(error),
+                    McpAddonRoute::Absent => {
+                        return Err(format!("Add-on panel '{MCP_ADDON_ID}' is not installed."));
+                    }
+                };
                 let tool = if request.mcp_call.is_some() {
                     MCP_ADDON_CALL_TOOL
                 } else {
@@ -655,16 +659,12 @@ impl ConnApp {
                         ));
                     }
                     let project_key = target.storage_project_key().to_owned();
-                    let prepared = app.right_panel.update(cx, |panel, cx| {
-                        panel.prepare_mcp_addon_action(
-                            Some(project_key.as_str()),
-                            conn_mcp_client::disk::AgentSelectionPolicy::Preserve,
-                            request.mcp_server,
-                            request.mcp_call,
-                            window,
-                            cx,
-                        )
-                    });
+                    let prepared = app.right_panel.read(cx).prepare_mcp_addon_action(
+                        Some(project_key.as_str()),
+                        conn_mcp_client::disk::AgentSelectionPolicy::Preserve,
+                        request.mcp_server,
+                        request.mcp_call,
+                    );
                     let action = match prepared {
                         Ok(action) => action,
                         Err(error) => {
@@ -709,16 +709,12 @@ impl ConnApp {
                     cx,
                 );
                 let project_key = target.storage_project_key().to_owned();
-                let prepared = app.right_panel.update(cx, |panel, cx| {
-                    panel.prepare_mcp_addon_action(
-                        Some(project_key.as_str()),
-                        conn_mcp_client::disk::AgentSelectionPolicy::Select,
-                        request.mcp_server,
-                        request.mcp_call,
-                        window,
-                        cx,
-                    )
-                });
+                let prepared = app.right_panel.read(cx).prepare_mcp_addon_action(
+                    Some(project_key.as_str()),
+                    conn_mcp_client::disk::AgentSelectionPolicy::Select,
+                    request.mcp_server,
+                    request.mcp_call,
+                );
                 let action = match prepared {
                     Ok(action) => action,
                     Err(error) => {

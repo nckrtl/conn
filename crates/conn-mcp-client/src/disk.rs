@@ -104,30 +104,6 @@ pub fn assign_legacy_project_on_disk(
     Ok(moved)
 }
 
-/// Atomically migrates an unambiguous pre-existing native raw-key entry (`raw_key`) to its
-/// permanent environment-scoped key (`scoped_key`) on disk, removing the raw duplicate so a
-/// newly arriving primary or second linked environment can never inherit it.
-///
-/// # Errors
-///
-/// Returns a user-facing refusal message if the store path is unavailable or cannot be updated.
-pub fn claim_legacy_project_on_disk(
-    env: &str,
-    raw_key: &str,
-    scoped_key: &str,
-) -> Result<bool, String> {
-    if raw_key == scoped_key {
-        return Ok(false);
-    }
-    let path = store_path()
-        .ok_or("Conn could not save servers: no home folder, so it did not run this.")?;
-    let (_, moved) = McpServerStore::transact_file(&path, scoped_key, |store, key| {
-        Ok(store.claim_legacy_project(env, raw_key, key))
-    })
-    .map_err(|error| format!("Conn {error}, so it did not run this."))?;
-    Ok(moved)
-}
-
 /// Prepares (upserts or selects) an agent's MCP server directly in `mcp.json` for `project_key`.
 ///
 /// # Errors
@@ -191,4 +167,188 @@ pub fn prepare_agent_call_server_on_disk(
         }
     })?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "conn-mcp-client-disk-{label}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn http_spec(name: &str, url: &str) -> AgentMcpServer {
+        AgentMcpServer {
+            name: Some(name.to_owned()),
+            url: Some(url.to_owned()),
+            transport: None,
+            command: None,
+            headers: None,
+            env: None,
+        }
+    }
+
+    #[test]
+    fn test_store_path_guard_nests_and_restores() {
+        let dir = TempDir::new("guard");
+        let outer_path = dir.join("outer.json");
+        let inner_path = dir.join("inner.json");
+        let original = store_path();
+        {
+            let _outer = set_test_store_path(outer_path.clone());
+            assert_eq!(store_path(), Some(outer_path.clone()));
+            {
+                let _inner = set_test_store_path(inner_path.clone());
+                assert_eq!(store_path(), Some(inner_path));
+            }
+            assert_eq!(store_path(), Some(outer_path));
+        }
+        assert_eq!(store_path(), original);
+    }
+
+    #[test]
+    fn verify_store_readable_handles_missing_valid_and_malformed() {
+        let dir = TempDir::new("readable");
+        let path = dir.join("mcp.json");
+        let _guard = set_test_store_path(path.clone());
+
+        verify_store_readable().expect("absent file is treated as empty valid store");
+
+        let valid_json =
+            serde_json::to_string(&McpServerStore::default()).expect("serialize empty store");
+        std::fs::write(&path, valid_json).expect("write valid json");
+        verify_store_readable().expect("valid store parses");
+
+        std::fs::write(&path, "{not-valid-json").expect("write malformed json");
+        let err = verify_store_readable().expect_err("malformed json must fail");
+        assert!(err.starts_with("Conn "), "{err}");
+        assert!(err.ends_with(", so it did not run this."), "{err}");
+    }
+
+    #[test]
+    fn prepare_agent_server_and_call_respect_selection_policy() {
+        let dir = TempDir::new("prepare");
+        let path = dir.join("mcp.json");
+        let _guard = set_test_store_path(path.clone());
+
+        let first_id = prepare_agent_server_on_disk(
+            "env-a:proj-1",
+            AgentSelectionPolicy::Select,
+            &http_spec("Alpha", "https://alpha.test/mcp"),
+        )
+        .expect("select alpha");
+        let second_id = prepare_agent_server_on_disk(
+            "env-a:proj-1",
+            AgentSelectionPolicy::Preserve,
+            &http_spec("Beta", "https://beta.test/mcp"),
+        )
+        .expect("preserve beta");
+        assert_ne!(first_id, second_id);
+
+        let store = McpServerStore::load_from_file(&path).expect("load store");
+        let project = store.project("env-a:proj-1").expect("project bucket");
+        assert_eq!(
+            project.selected().map(|s| s.id.as_str()),
+            Some(first_id.as_str()),
+            "Preserve must not overwrite the selected server"
+        );
+
+        // Preserve call resolves Beta without changing selection.
+        let preserved = prepare_agent_call_server_on_disk(
+            "env-a:proj-1",
+            AgentSelectionPolicy::Preserve,
+            Some("Beta"),
+        )
+        .expect("resolve beta");
+        assert_eq!(preserved, second_id);
+        let store = McpServerStore::load_from_file(&path).expect("load store");
+        assert_eq!(
+            store
+                .project("env-a:proj-1")
+                .and_then(|p| p.selected())
+                .map(|s| s.id.as_str()),
+            Some(first_id.as_str())
+        );
+
+        // Select call updates selection to Beta.
+        let selected = prepare_agent_call_server_on_disk(
+            "env-a:proj-1",
+            AgentSelectionPolicy::Select,
+            Some("Beta"),
+        )
+        .expect("select beta");
+        assert_eq!(selected, second_id);
+        let store = McpServerStore::load_from_file(&path).expect("load store");
+        assert_eq!(
+            store
+                .project("env-a:proj-1")
+                .and_then(|p| p.selected())
+                .map(|s| s.id.as_str()),
+            Some(second_id.as_str())
+        );
+
+        // Missing server name returns an error without wrapping it as an I/O failure.
+        let missing = prepare_agent_call_server_on_disk(
+            "env-a:proj-1",
+            AgentSelectionPolicy::Select,
+            Some("Nonexistent"),
+        )
+        .expect_err("unknown server must error");
+        assert!(!missing.is_empty());
+    }
+
+    #[test]
+    fn unclaimed_legacy_count_and_explicit_assignment_move_servers() {
+        let dir = TempDir::new("legacy");
+        let path = dir.join("mcp.json");
+        let _guard = set_test_store_path(path.clone());
+
+        prepare_agent_server_on_disk(
+            "proj-legacy",
+            AgentSelectionPolicy::Select,
+            &http_spec("Legacy", "https://legacy.test/mcp"),
+        )
+        .expect("seed raw-key bucket");
+
+        assert_eq!(
+            unclaimed_legacy_server_count("env-a", "proj-legacy", "env-a:proj-legacy"),
+            Some(1)
+        );
+        let moved = assign_legacy_project_on_disk("env-a", "proj-legacy", "env-a:proj-legacy")
+            .expect("assign legacy bucket");
+        assert!(moved);
+        assert_eq!(
+            unclaimed_legacy_server_count("env-a", "proj-legacy", "env-a:proj-legacy"),
+            None
+        );
+
+        let store = McpServerStore::load_from_file(&path).expect("load store");
+        assert!(store.project("proj-legacy").is_none());
+        let scoped = store.project("env-a:proj-legacy").expect("scoped bucket");
+        assert_eq!(scoped.servers.len(), 1);
+        assert_eq!(scoped.servers[0].name, "Legacy");
+    }
 }

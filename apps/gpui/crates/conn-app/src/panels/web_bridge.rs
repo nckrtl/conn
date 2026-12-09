@@ -372,7 +372,7 @@ impl Drop for WebBridge {
 }
 
 /// A host for the panel's MCP actions when it declares any `mcp.*` capability. Its sessions
-/// are its own; the saved servers are the native panel's, read on every action.
+/// are its own; saved servers are persisted in the shared `mcp.json` store and read on each action.
 #[cfg(feature = "panel-mcp")]
 fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::bridge::McpBridge> {
     use conn_mcp_client::bridge::{

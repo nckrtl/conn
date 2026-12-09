@@ -301,9 +301,10 @@ impl ConnApp {
     }
 
     /// An agent's `panel_open` for a thread the user is not looking at: its tab waits in that
-    /// thread's panel (`preparePanel`), and nothing reaches the shown thread's panel. SQL waits
-    /// in that thread's Database editor (`openDatabaseQuery`). Running it, or an MCP action,
-    /// needs the panel on screen, so it does not run and the agent hears why. Returns that.
+    /// thread's panel (`preparePanel`), and nothing reaches the shown thread's panel. Prepares a
+    /// background thread's Database SQL query (`openDatabaseQuery`); legacy MCP actions are
+    /// handled by `handle_mcp_via_addon` before reaching this fallback, which rejects them
+    /// defensively if invoked directly.
     pub(super) fn prepare_background_panel(
         &mut self,
         owner: &PanelOwner,
@@ -945,7 +946,7 @@ impl ConnApp {
         tabs
     }
 
-    /// The surface a menu letter opens; `R` opens the API add-on where it replaces API.
+    /// The surface a menu letter opens; `R` opens `api-addon` and `I` opens `mcp-addon`.
     fn menu_shortcut_tab(&self, key: &str) -> Option<RightPanelTab> {
         resolve_menu_shortcut_tab(key, &self.panel_addons)
     }

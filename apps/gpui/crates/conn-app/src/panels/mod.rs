@@ -1856,13 +1856,11 @@ impl RightPanel {
     /// A call that names no server leaves the panel's live choice alone.
     #[cfg(feature = "panel-mcp")]
     pub(crate) fn prepare_mcp_addon_action(
-        &mut self,
+        &self,
         project_key: Option<&str>,
         selection: conn_mcp_client::disk::AgentSelectionPolicy,
         server: Option<conn_contract::AgentPanelMcpServer>,
         call: Option<conn_contract::AgentPanelMcpCall>,
-        window: &mut Window,
-        _cx: &mut Context<'_, Self>,
     ) -> Result<addons::McpAddonAction, String> {
         let named = |name: Option<&String>| name.is_some_and(|name| !name.trim().is_empty());
         if let Some(call) = call.as_ref().filter(|call| !named(call.server.as_ref())) {
@@ -1872,7 +1870,6 @@ impl RightPanel {
                 call: call.clone(),
             });
         }
-        let _ = window;
         let resolved_key = project_key
             .map(str::to_owned)
             .or_else(|| self.mcp_project_key.clone())

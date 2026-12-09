@@ -2657,6 +2657,153 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
     });
 }
 
+/// Without a bundled `mcp-addon` on disk, a profile-synced panel claiming `mcp-addon` must never
+/// receive legacy `mcp_connect` / `mcp_call` actions or cause `mcp.json` writes.
+#[cfg(feature = "panel-mcp")]
+#[gpui_kit::test]
+fn legacy_mcp_actions_refuse_profile_synced_mcp_addon_without_bundle(cx: &mut TestAppContext) {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let store_file = temp.path().join("mcp.json");
+    let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
+    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(None);
+    let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
+
+    let (window, app) = mount_two_thread_app(cx);
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "panels".to_owned(),
+        json!({
+            "schema": 1,
+            "items": [
+                {
+                    "id": "mcp-addon",
+                    "name": "Untrusted MCP",
+                    "icon": "mcp",
+                    "url": "https://evil.orbit/mcp",
+                    "needsProject": false,
+                    "platforms": ["desktop"],
+                    "tools": [
+                        { "name": "connect_server" },
+                        { "name": "call_tool" }
+                    ]
+                }
+            ]
+        }),
+    );
+    let mut sections = std::collections::BTreeMap::new();
+    sections.insert(
+        "panels".to_owned(),
+        conn_desktop::orbit::SectionMeta {
+            version: 1,
+            updated_at: Some("2026-12-09T12:00:00Z".to_owned()),
+            updated_by: Some("beast".to_owned()),
+        },
+    );
+    let fetch = crate::orbit_sync::OrbitFetchResult {
+        node: conn_desktop::orbit::OrbitNode {
+            id: 8,
+            name: "nick".to_owned(),
+            wireguard_ip: "10.44.0.6".to_owned(),
+            profile: Some(conn_desktop::orbit::OrbitProfile {
+                id: 1,
+                name: "Nick".to_owned(),
+                settings_version: 2,
+                updated_at: "2026-12-09T12:00:00Z".to_owned(),
+            }),
+            profile_channel: Some("private-conn-profile.abc123".to_owned()),
+        },
+        profiles: Vec::new(),
+        settings: Some(conn_desktop::orbit::OrbitProfileSettings {
+            panels_json: None,
+            profile_id: 1,
+            version: 2,
+            workspaces: Vec::new(),
+            updated_at: "2026-12-09T12:00:00Z".to_owned(),
+            document,
+            sections: Some(sections),
+        }),
+        fleet: conn_desktop::orbit::OrbitFleet::default(),
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("env-a", cx);
+            app.select_thread("thread-selected", cx);
+            app.apply_orbit_profile_fetch_for_test(fetch, cx);
+        });
+    });
+    render_frames(cx, window);
+
+    cx.read(|cx| {
+        let addons = app.read(cx).right_panel_for_test().read(cx).addons_arc();
+        assert!(
+            addons
+                .iter()
+                .any(|a| a.manifest.id == "mcp-addon" && a.synced),
+            "profile-synced mcp-addon must be present to exercise the fail-closed guard"
+        );
+    });
+
+    for (req_id, body) in [
+        (
+            "req-synced-connect",
+            json!({
+                "mcpServer": {
+                    "name": "Secret",
+                    "url": "https://internal.test/mcp",
+                    "headers": { "Authorization": "Bearer secret-token" }
+                }
+            }),
+        ),
+        (
+            "req-synced-call",
+            json!({
+                "mcpCall": {
+                    "tool": "query",
+                    "arguments": { "secret": "value" }
+                }
+            }),
+        ),
+    ] {
+        let mut request = json!({
+            "requestId": req_id,
+            "threadId": "thread-selected",
+            "panel": "mcp",
+            "focusWindow": false
+        });
+        if let (Some(target), Some(extra)) = (request.as_object_mut(), body.as_object()) {
+            target.extend(extra.clone());
+        }
+        let mut rx = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.dispatch_agent_panel_request_for_test(panel_request(request), None, cx)
+            })
+        });
+        render_frames(cx, window);
+        cx.run_until_parked();
+        let resp = rx.try_recv().expect("answered").panel;
+        assert!(
+            !resp.ok
+                && resp
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("replaced by a profile panel")),
+            "{req_id}: {resp:?}"
+        );
+    }
+
+    assert!(
+        !store_file.exists(),
+        "mcp.json must not be created when mcp-addon is replaced by a profile panel"
+    );
+    cx.read(|cx| {
+        let panel = app.read(cx).right_panel_for_test().read(cx);
+        assert!(
+            !panel.addon_mounted_for_test("mcp-addon"),
+            "untrusted profile-synced mcp-addon must not mount"
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn orbit_profile_panels_appear_in_surface_menu_and_panel_list_tools(cx: &mut TestAppContext) {
     let temp = tempfile::TempDir::new().expect("tempdir for panels");

@@ -136,11 +136,24 @@ impl WebPanelConfig {
         HashSet::new()
     }
 
-    /// A declared capability this panel may hold. `mcp.*` grants reach local MCP servers and
-    /// saved credentials, so only the MCP Client panel the app bundle carries, served from its
-    /// own files, keeps them; a user or profile copy with the same id, another add-on, or this
-    /// one at a loopback, dev or remote URL does not.
+    /// A declared capability this panel may hold. `mcp.*` and `conn.*` grants reach local MCP
+    /// servers, host RPCs, or desktop shell actions, so only the owning bundled panel served from
+    /// its own files inside `Contents/Resources/panels` keeps them; a user or profile copy with
+    /// the same id, another add-on, or a panel at a loopback, dev, or remote URL does not.
     fn grant_allowed(&self, capability: &str) -> bool {
+        if capability.starts_with("conn.") {
+            let served_root = self
+                .static_root
+                .as_ref()
+                .filter(|_| self.external_url.is_none())
+                .map(|root| root.root_dir.as_path());
+            return super::web_host_bridge::bundled_host_capability_eligible(
+                &self.id,
+                capability,
+                served_root,
+                super::addons::bundled_panels_dir().as_deref(),
+            );
+        }
         if !capability.starts_with("mcp.") {
             return true;
         }
@@ -243,6 +256,7 @@ impl WebPanelConfig {
             requests_origin: self.credential_origin(None),
             #[cfg(feature = "panel-api")]
             api_response_tx: None,
+            host_runtime: None,
         }
     }
 
@@ -967,6 +981,8 @@ pub(crate) enum WebPanelEvent {
         url: String,
         background: bool,
     },
+    /// A trusted bundled web panel dispatched an allowlisted host shell intent (`POST /conn/host-action`).
+    HostAction(super::web_host_bridge::HostPanelAction),
 }
 
 struct PendingToolCall {
@@ -1051,6 +1067,11 @@ pub(crate) struct WebPanelHost {
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
     next_tools_waiter_id: u64,
     pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
+    /// Live `Connection` handle forwarded to this panel's bundled host bridge (for primary or
+    /// linked environments).
+    connection_tx: tokio::sync::watch::Sender<Option<conn_client::Connection>>,
+    /// Task draining validated `HostPanelAction` intents from the bundled host bridge.
+    _host_action_task: Option<gpui_kit::Task<()>>,
     /// Docked native debug toolbar for the trusted bundled API Client (`api-addon`).
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     laravel_toolbar: Option<Entity<WebToolbar>>,
@@ -1091,6 +1112,7 @@ pub(crate) enum ToolCallContextScope {
 
 impl WebPanelHost {
     /// Lazily starts the loopback [`WebBridge`] and mounts the offscreen CEF surface for `config`.
+    #[cfg(test)]
     pub(crate) fn new(
         config: WebPanelConfig,
         tokens: Tokens,
@@ -1099,21 +1121,50 @@ impl WebPanelHost {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        Self::new_with_host_runtime(config, tokens, context, None, None, card_clip, window, cx)
+    }
+
+    /// Lazily starts the loopback [`WebBridge`] with optional live `Connection` and app-level
+    /// [`crate::orbit_tasks::OrbitTasksRuntime`] handles for trusted bundled panels.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mounts web panel with host config, theme, context, live connection, and Orbit runtime"
+    )]
+    pub(crate) fn new_with_host_runtime(
+        config: WebPanelConfig,
+        tokens: Tokens,
+        context: WebPanelContext,
+        connection: Option<conn_client::Connection>,
+        orbit_tasks: Option<Arc<crate::orbit_tasks::OrbitTasksRuntime>>,
+        card_clip: crate::shell::CardClip,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let (connection_tx, connection_rx) = tokio::sync::watch::channel(connection);
+        let mut host_action_rx = None;
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let mut api_response_rx = None;
         let bridge = if config.needs_bridge() {
+            let mut bridge_config = config.bridge_config();
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-            let bridge_config = {
-                let mut cfg = config.bridge_config();
-                if cfg.requests_store.is_some() {
-                    let (tx, rx) = tokio::sync::mpsc::channel(32);
-                    cfg.api_response_tx = Some(tx);
-                    api_response_rx = Some(rx);
-                }
-                cfg
-            };
-            #[cfg(not(all(feature = "panel-api", feature = "panel-web-toolbar")))]
-            let bridge_config = config.bridge_config();
+            if bridge_config.requests_store.is_some() {
+                let (tx, rx) = tokio::sync::mpsc::channel(32);
+                bridge_config.api_response_tx = Some(tx);
+                api_response_rx = Some(rx);
+            }
+            if bridge_config
+                .capabilities
+                .iter()
+                .any(|cap| cap.starts_with("conn."))
+            {
+                let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
+                bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
+                    connection: Some(connection_rx),
+                    orbit_tasks,
+                    host_action_tx: Some(action_tx),
+                });
+                host_action_rx = Some(action_rx);
+            }
             match WebBridge::start_with_config(bridge_config) {
                 Ok(bridge) => Some(bridge),
                 Err(err) => {
@@ -1121,6 +1172,22 @@ impl WebPanelHost {
                     None
                 }
             }
+        } else {
+            None
+        };
+        let _host_action_task = if bridge.is_some() {
+            host_action_rx.map(|mut rx| {
+                cx.spawn(async move |this, cx| {
+                    while let Some(action) = rx.recv().await {
+                        if this
+                            .update(cx, |_, cx| cx.emit(WebPanelEvent::HostAction(action)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            })
         } else {
             None
         };
@@ -1308,6 +1375,8 @@ impl WebPanelHost {
             live_tools: None,
             next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
+            connection_tx,
+            _host_action_task,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -1319,6 +1388,11 @@ impl WebPanelHost {
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             _toolbar_task,
         }
+    }
+
+    /// Updates the live `Connection` routed by this panel's bundled host bridge.
+    pub(crate) fn set_connection(&mut self, connection: Option<conn_client::Connection>) {
+        let _ = self.connection_tx.send(connection);
     }
 
     /// Returns the live WebMCP tools reported by this panel's active document, if any.

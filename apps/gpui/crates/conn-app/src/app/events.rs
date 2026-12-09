@@ -216,7 +216,7 @@ impl ConnApp {
         let linked_pull_requests: Vec<crate::chat::LinkedPullRequest> = shell_thread
             .and_then(|t| t.pull_requests.as_deref())
             .map(|links| {
-                crate::panels::linked_items::pr_link::visible_thread_pull_requests(links)
+                crate::pr_link::visible_thread_pull_requests(links)
                     .iter()
                     .map(|link| {
                         crate::chat::LinkedPullRequest::new(

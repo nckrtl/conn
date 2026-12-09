@@ -21,6 +21,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::panels::color::to_hsla;
+pub(super) use crate::pr_link::{
+    ParsedPullRequestRef, format_relative_time, now_epoch_ms, parse_change_request_url,
+    visible_thread_pull_requests,
+};
 
 /// Category of an issue's workflow state (`packages/contracts/src/issue.ts`: `IssueStateCategory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
@@ -153,15 +157,6 @@ pub(super) struct GlyphSpec {
     pub(super) label: &'static str,
 }
 
-/// Parsed pull request reference ready for `thread.pull-request.link`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedPullRequestRef {
-    pub(crate) host: String,
-    pub(crate) repository: String,
-    pub(crate) number: i64,
-    pub(crate) url: String,
-}
-
 /// Result of resolving the user's input in the Link pull request dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LinkInputResolution {
@@ -210,18 +205,6 @@ pub(super) fn pull_request_key(link: &ThreadPullRequestLink) -> String {
         link.repository.trim().to_ascii_lowercase(),
         link.number
     )
-}
-
-/// Filters out `stack-dismissed` tombstones (`visibleThreadPullRequests`).
-#[must_use]
-pub(crate) fn visible_thread_pull_requests(
-    links: &[ThreadPullRequestLink],
-) -> Vec<ThreadPullRequestLink> {
-    links
-        .iter()
-        .filter(|link| link.source != ThreadPullRequestLinkSource::StackDismissed)
-        .cloned()
-        .collect()
 }
 
 /// Parses `capabilities` from a `server.getConfig` JSON response.
@@ -635,36 +618,6 @@ pub(super) fn format_diff_count(count: i64) -> String {
     out
 }
 
-/// Formats an ISO-8601 timestamp relative to `now_ms` matching Conn's `RelativeTime`
-/// (`timestampFormat.ts`: `just now`, `{m}m ago`, `{h}h ago`, `{d}d ago`).
-#[must_use]
-pub(crate) fn format_relative_time(iso: &str, now_ms: i64) -> Option<String> {
-    let at_ms = parse_date_ms(iso)?;
-    let elapsed_ms = (now_ms - at_ms).max(0);
-    let seconds = elapsed_ms / 1_000;
-    if seconds < 60 {
-        return Some("just now".to_owned());
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return Some(format!("{minutes}m ago"));
-    }
-    let hours = minutes / 60;
-    if hours < 24 {
-        return Some(format!("{hours}h ago"));
-    }
-    Some(format!("{}d ago", hours / 24))
-}
-
-/// Current Unix wall-clock time in milliseconds.
-#[must_use]
-pub(crate) fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 /// Middle-truncates a long repository or branch name while preserving the readable tail segment,
 /// matching `MiddleTruncate.tsx` (`splitForMiddleTruncate`).
 #[must_use]
@@ -859,98 +812,6 @@ pub(super) fn find_project_for_link(
     matched
         .map(|p| p.id.clone())
         .or_else(|| thread_project_id.map(str::to_owned))
-}
-
-/// Parses a pull request URL across GitHub/GHE/Forgejo/Gitea, GitLab, Bitbucket, and Azure DevOps.
-#[must_use]
-pub(crate) fn parse_change_request_url(raw: &str) -> Option<ParsedPullRequestRef> {
-    let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return None;
-    }
-    let host = match parsed.port() {
-        Some(port) => format!("{}:{port}", parsed.host_str()?.to_ascii_lowercase()),
-        None => parsed.host_str()?.to_ascii_lowercase(),
-    };
-    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-
-    // GitLab: /<group...>/<repo>/-/merge_requests/<n>
-    if let Some(pos) = segments
-        .windows(2)
-        .position(|w| w == ["-", "merge_requests"])
-        && pos >= 2
-        && let Some(number) = segments
-            .get(pos + 2)
-            .and_then(|n| n.parse::<i64>().ok())
-            .filter(|&n| n > 0)
-    {
-        let repository = segments[..pos].join("/");
-        let canonical = format!(
-            "{}://{}/{}/-/merge_requests/{number}",
-            parsed.scheme(),
-            host,
-            repository
-        );
-        return Some(ParsedPullRequestRef {
-            host,
-            repository,
-            number,
-            url: canonical,
-        });
-    }
-
-    // Azure DevOps: /<org>/<project>/_git/<repo>/pullrequest/<n>
-    if let Some(pos) = segments.iter().position(|&s| s == "pullrequest")
-        && pos >= 4
-        && segments.get(pos - 2) == Some(&"_git")
-        && let Some(number) = segments
-            .get(pos + 1)
-            .and_then(|n| n.parse::<i64>().ok())
-            .filter(|&n| n > 0)
-    {
-        let repository = segments[..pos].join("/");
-        let canonical = format!(
-            "{}://{}/{}/pullrequest/{number}",
-            parsed.scheme(),
-            host,
-            repository
-        );
-        return Some(ParsedPullRequestRef {
-            host,
-            repository,
-            number,
-            url: canonical,
-        });
-    }
-
-    // GitHub / Forgejo / Gitea: /<owner>/<repo>/pull/<n> or /pulls/<n>
-    // Bitbucket: /<workspace>/<repo>/pull-requests/<n>
-    for marker in ["pull", "pulls", "pull-requests"] {
-        if let Some(pos) = segments.iter().position(|&s| s == marker)
-            && pos >= 2
-            && let Some(number) = segments
-                .get(pos + 1)
-                .and_then(|n| n.parse::<i64>().ok())
-                .filter(|&n| n > 0)
-        {
-            let repository = segments[..pos].join("/");
-            let canonical = format!(
-                "{}://{}/{}/{marker}/{number}",
-                parsed.scheme(),
-                host,
-                repository
-            );
-            return Some(ParsedPullRequestRef {
-                host,
-                repository,
-                number,
-                url: canonical,
-            });
-        }
-    }
-
-    None
 }
 
 /// Resolves a user's input in the Link pull request dialog (full URL or `123` / `#123`)

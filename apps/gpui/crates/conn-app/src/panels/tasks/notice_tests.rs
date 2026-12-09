@@ -89,7 +89,16 @@ fn open_panel(
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| TasksPanel::new(tokens, window, cx)),
+            |window, cx| {
+                cx.new(|cx| {
+                    TasksPanel::new(
+                        tokens,
+                        std::sync::Arc::new(crate::orbit_tasks::OrbitTasksRuntime::start()),
+                        window,
+                        cx,
+                    )
+                })
+            },
         )
         .expect("a window")
     });
@@ -286,7 +295,12 @@ fn render_notice_screenshots() {
         for (name, state, dims) in states {
             let panel_tokens = tokens.clone();
             let (window, _panel) = shots::open(&mut ctx, &tokens, dims, move |window, cx| {
-                let mut panel = TasksPanel::new(panel_tokens, window, cx);
+                let mut panel = TasksPanel::new(
+                    panel_tokens,
+                    std::sync::Arc::new(crate::orbit_tasks::OrbitTasksRuntime::start()),
+                    window,
+                    cx,
+                );
                 set(&mut panel, &state);
                 panel
             });

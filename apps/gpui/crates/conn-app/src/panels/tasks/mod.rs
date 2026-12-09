@@ -22,12 +22,11 @@ use std::time::Duration;
 use conn_desktop::orbit::board::{ErrorNoticeKind, tasks_error_notice};
 use conn_desktop::orbit::client::{OrbitTasksClient, TasksError, TasksInvalidation};
 use conn_desktop::orbit::detail::TaskObserver;
-use conn_desktop::orbit::fixtures::{FixtureScenario, FixtureTransport};
 use conn_desktop::orbit::insights::InsightId;
 use conn_desktop::orbit::panel::{
     TasksBoardSettings, TasksDetailTab, TasksNavigation, TasksPanelState, TasksView,
 };
-use conn_desktop::orbit::realtime::{TasksFollower, TasksLiveStatus, follow_orbit_tasks};
+use conn_desktop::orbit::realtime::TasksLiveStatus;
 use conn_desktop::orbit::tasks::{
     InsightsPeriod, TaskInsights, TaskInsightsQuery, TaskLane, TasksListQuery, TasksPage,
 };
@@ -163,22 +162,6 @@ fn save_board_settings(settings: &TasksBoardSettings) {
     }
 }
 
-/// Builds the live client, or a `FixtureTransport` client when `CONN_GPUI_TASKS_FIXTURE` names a
-/// scenario (`default`, `empty`, `not-a-node`, `access-required`, `extension-disabled`, `unreachable`).
-fn build_client() -> Result<OrbitTasksClient, String> {
-    if let Ok(name) = std::env::var("CONN_GPUI_TASKS_FIXTURE")
-        && let Some(scenario) = FixtureScenario::from_name(name.trim())
-    {
-        return Ok(OrbitTasksClient::new(Arc::new(FixtureTransport::new(
-            scenario,
-        ))));
-    }
-    if cfg!(test) {
-        return Err("Orbit Tasks live client disabled in tests".to_owned());
-    }
-    OrbitTasksClient::live().map_err(|err| err.to_string())
-}
-
 /// The Tasks panel entity.
 /// What the Tasks panel asks of the shell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,9 +190,9 @@ pub(crate) struct TasksPanel {
     tokens: Tokens,
     project_key: Option<String>,
     workspace_root: Option<String>,
+    orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     client: Option<OrbitTasksClient>,
     unavailable_reason: Option<String>,
-    _follower: Option<TasksFollower>,
     live_status: TasksLiveStatus,
     list_state: ListLoadState,
     list_request: u64,
@@ -253,7 +236,12 @@ impl std::fmt::Debug for TasksPanel {
 }
 
 impl TasksPanel {
-    pub(crate) fn new(tokens: Tokens, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    pub(crate) fn new(
+        tokens: Tokens,
+        orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks"));
         let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -265,23 +253,20 @@ impl TasksPanel {
             }
         });
 
-        let (client, unavailable_reason) = match build_client() {
-            Ok(client) => (Some(client), None),
-            Err(reason) => (None, Some(reason)),
-        };
-
-        let follower = client
-            .as_ref()
-            .map(|c| follow_orbit_tasks(crate::live::RT.handle(), c.clone()));
+        let client = orbit_tasks.client();
+        let unavailable_reason = orbit_tasks.unavailable_reason().map(str::to_owned);
+        let initial_status = orbit_tasks
+            .live_status()
+            .map_or(TasksLiveStatus::Connecting, |rx| *rx.borrow());
 
         let mut panel = Self {
             tokens,
             project_key: None,
             workspace_root: None,
+            orbit_tasks,
             client,
             unavailable_reason,
-            _follower: follower,
-            live_status: TasksLiveStatus::Connecting,
+            live_status: initial_status,
             list_state: ListLoadState::Loading,
             list_request: 0,
             insights: None,
@@ -312,22 +297,6 @@ impl TasksPanel {
         panel.reload_tasks(false, cx);
         panel.reload_insights(cx);
         panel
-    }
-
-    /// Subscribes to app-wide Orbit Gateway NATS events (`FleetChanged`, `ProfileChanged`)
-    /// from this panel's shared `private-orbit` WebSocket follower.
-    pub(crate) fn subscribe_orbit_events(
-        &self,
-    ) -> Option<tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>> {
-        self._follower.as_ref().map(|f| f.subscribe_events())
-    }
-
-    /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
-    /// shared Orbit NATS follower so `PROFILE_NOTICES` broadcasts arrive live.
-    pub(crate) fn set_orbit_profile_channel(&self, channel: Option<String>) {
-        if let Some(follower) = &self._follower {
-            follower.set_profile_channel(channel);
-        }
     }
 
     pub(crate) fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -368,8 +337,7 @@ impl TasksPanel {
     }
 
     fn start_background_loops(&self, cx: &mut Context<'_, Self>) {
-        if let Some(follower) = &self._follower {
-            let mut status_rx = follower.status();
+        if let Some(mut status_rx) = self.orbit_tasks.live_status() {
             cx.spawn(async move |this, cx| {
                 loop {
                     let next = crate::live::RT

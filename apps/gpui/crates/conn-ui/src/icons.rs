@@ -12,7 +12,6 @@
 
 use std::sync::{Arc, LazyLock};
 
-use conn_state::RightPanelTab;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{
@@ -138,26 +137,6 @@ pub fn caret(expanded: bool, color: Hsla) -> Icon {
         IconName::ChevronRight
     };
     sized(name, CARET_ICON_PX, color)
-}
-
-/// Returns the icon for a right-panel tab.
-#[must_use]
-pub fn right_panel_tab_icon(tab: &RightPanelTab) -> IconName {
-    match tab {
-        RightPanelTab::Files => IconName::Folder,
-        RightPanelTab::Diff => IconName::GitPullRequest,
-        RightPanelTab::Terminal => IconName::Terminal,
-        RightPanelTab::Browser => IconName::Globe,
-        RightPanelTab::Api => IconName::Globe,
-        RightPanelTab::Database => IconName::Database,
-        RightPanelTab::Mcp => IconName::Plug,
-        RightPanelTab::Tasks => IconName::Check,
-        RightPanelTab::PullRequest | RightPanelTab::PullRequests => IconName::GitPullRequest,
-        RightPanelTab::LinkedItems => IconName::ExternalLink,
-        RightPanelTab::Device => IconName::Smartphone,
-        RightPanelTab::File => IconName::File,
-        RightPanelTab::Addon(_) => IconName::Plug,
-    }
 }
 
 /// A provider brand that has a mark of its own.

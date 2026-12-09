@@ -1003,8 +1003,8 @@ mod tests {
     #[test]
     #[ignore = "latency benchmark; run explicitly"]
     fn bench_row_cache_sync() {
-        use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
         use conn_state::{ThreadState, ThreadStreamItem};
+        use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
         use std::time::Instant;
         for mib in [1usize, 5, 20] {
             let raw = synthetic_thread_snapshot_json(SyntheticThread::sized(mib * 1024 * 1024));

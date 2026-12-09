@@ -457,6 +457,7 @@ dependencies = [
  "bytes",
  "conn-contract",
  "conn-state",
+ "conn-state-testkit",
  "conn-ws",
  "futures",
  "http-body",
@@ -504,6 +505,7 @@ dependencies = [
  "conn-contract",
  "conn-orbit",
  "conn-state",
+ "conn-state-testkit",
  "conn-theme",
  "conn-ws",
  "futures",
@@ -581,6 +583,13 @@ version = "0.1.0"
 dependencies = [
  "conn-contract",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "conn-state-testkit"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 

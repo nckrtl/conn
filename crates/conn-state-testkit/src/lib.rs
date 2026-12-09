@@ -1,4 +1,4 @@
-//! Deterministic synthetic thread snapshots for latency benchmarks (feature `testkit`).
+//! Deterministic synthetic thread snapshots for latency benchmarks and tests.
 //!
 //! Builds `orchestration.subscribeThread` snapshot items shaped exactly like `conn-server`
 //! sends them to a client that opted into `acceptDedupedBodies` + `acceptCompactTurnItems`:
@@ -7,9 +7,11 @@
 //! restored from `messages`. Item templates come from a recorded `conn-server` session, so the
 //! payload decodes through the real `conn-contract` types.
 
+#![forbid(unsafe_code)]
+
 use serde_json::{Value, json};
 
-const FIXTURE: &str = include_str!("../tests/fixtures/thread_permission_stream.json");
+const FIXTURE: &str = include_str!("../../conn-state/tests/fixtures/thread_permission_stream.json");
 
 /// Size knobs for [`synthetic_thread_snapshot_json`].
 #[derive(Clone, Copy, Debug)]

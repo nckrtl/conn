@@ -691,13 +691,25 @@ fn action_icon(action: &PaletteAction) -> IconName {
         PaletteAction::NewThread => IconName::SquarePen,
         PaletteAction::ToggleSidebar => IconName::PanelLeft,
         PaletteAction::ToggleRightPanel => IconName::PanelRight,
-        PaletteAction::OpenPanel(RightPanelTab::Files) => IconName::Folder,
-        PaletteAction::OpenPanel(RightPanelTab::Diff) => IconName::GitPullRequest,
-        PaletteAction::OpenPanel(RightPanelTab::Terminal) => IconName::Terminal,
-        PaletteAction::OpenPanel(RightPanelTab::Browser) => IconName::Globe,
-        PaletteAction::OpenPanel(tab) => icons::right_panel_tab_icon(tab),
+        PaletteAction::OpenPanel(tab) => right_panel_tab_icon(tab),
         PaletteAction::SelectProject(_) => IconName::Folder,
         PaletteAction::OpenSettings => IconName::Settings,
+    }
+}
+
+fn right_panel_tab_icon(tab: &RightPanelTab) -> IconName {
+    match tab {
+        RightPanelTab::Files => IconName::Folder,
+        RightPanelTab::Diff => IconName::GitPullRequest,
+        RightPanelTab::Terminal => IconName::Terminal,
+        RightPanelTab::Browser | RightPanelTab::Api => IconName::Globe,
+        RightPanelTab::Database => IconName::Database,
+        RightPanelTab::Mcp | RightPanelTab::Addon(_) => IconName::Plug,
+        RightPanelTab::Tasks => IconName::Check,
+        RightPanelTab::PullRequest | RightPanelTab::PullRequests => IconName::GitPullRequest,
+        RightPanelTab::LinkedItems => IconName::ExternalLink,
+        RightPanelTab::Device => IconName::Smartphone,
+        RightPanelTab::File => IconName::File,
     }
 }
 

@@ -1763,6 +1763,7 @@ dependencies = [
  "conn-preview-driver",
  "conn-process",
  "conn-state",
+ "conn-state-testkit",
  "conn-theme",
  "conn-ui",
  "conn-web",
@@ -2094,6 +2095,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-state-testkit"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "conn-theme"
 version = "0.1.0"
 dependencies = [
@@ -2107,8 +2115,6 @@ dependencies = [
 name = "conn-ui"
 version = "0.1.0"
 dependencies = [
- "conn-contract",
- "conn-state",
  "conn-theme",
  "gpui-kit",
  "image",

@@ -37,7 +37,7 @@ url.workspace = true
 
 [dev-dependencies]
 conn-orbit = { workspace = true, features = ["testkit"] }
-conn-state = { workspace = true, features = ["testkit"] }
+conn-state-testkit.workspace = true
 conn-ws.workspace = true
 futures.workspace = true
 orbit-nats.workspace = true

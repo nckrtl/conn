@@ -8,7 +8,6 @@
 
 use std::time::Duration;
 
-use conn_contract::IssueActor;
 use conn_theme::{Appearance, Tokens};
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
@@ -159,18 +158,25 @@ pub trait ConnTooltipExt: StatefulInteractiveElement + Sized {
 
 impl<E: StatefulInteractiveElement + Sized> ConnTooltipExt for E {}
 
+/// Borrowed actor identity for rendering avatars and tooltip labels without pulling in wire DTOs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvatarActor<'a> {
+    pub login: &'a str,
+    pub name: Option<&'a str>,
+    pub avatar_url: Option<&'a str>,
+}
+
 /// Formats an actor's tooltip label matching Conn's `IssueActorLabel`:
 /// `"Full Name (@login)"` when a distinct display name exists, otherwise `"login"` or `"ghost"`.
-pub fn actor_tooltip_label(actor: Option<&IssueActor>) -> SharedString {
+pub fn actor_tooltip_label(actor: Option<AvatarActor<'_>>) -> SharedString {
     match actor {
         Some(actor) => match actor
             .name
-            .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty() && *name != actor.login)
         {
             Some(name) => format!("{name} (@{})", actor.login).into(),
-            None => actor.login.clone().into(),
+            None => actor.login.to_owned().into(),
         },
         None => "ghost".into(),
     }
@@ -178,15 +184,15 @@ pub fn actor_tooltip_label(actor: Option<&IssueActor>) -> SharedString {
 
 /// First uppercase letter of an actor's login, falling back to `"G"` (`"ghost"`), matching
 /// Conn's `IssueActorAvatar`.
-pub fn actor_initial(actor: Option<&IssueActor>) -> String {
+pub fn actor_initial(actor: Option<AvatarActor<'_>>) -> String {
     actor
         .and_then(|a| a.login.trim().chars().next())
         .map_or_else(|| "G".to_owned(), |c| c.to_uppercase().to_string())
 }
 
 /// Returns a trimmed HTTP(S) URI for an actor's remote avatar, if valid.
-fn remote_avatar_uri(actor: Option<&IssueActor>) -> Option<SharedUri> {
-    let raw = actor?.avatar_url.as_deref()?.trim();
+fn remote_avatar_uri(actor: Option<AvatarActor<'_>>) -> Option<SharedUri> {
+    let raw = actor?.avatar_url?.trim();
     if raw.starts_with("https://") || raw.starts_with("http://") {
         Some(SharedUri::from(raw.to_owned()))
     } else {
@@ -202,7 +208,7 @@ fn remote_avatar_uri(actor: Option<&IssueActor>) -> Option<SharedUri> {
 /// `grayscale` desaturates muted/collapsed timeline avatars (`grayscale`).
 pub fn actor_avatar(
     tokens: &Tokens,
-    actor: Option<&IssueActor>,
+    actor: Option<AvatarActor<'_>>,
     size_px: f32,
     ring_color: Option<Hsla>,
     grayscale: bool,
@@ -754,16 +760,17 @@ pub const MODAL_LAYER_PRIORITY: usize = 9;
 
 #[cfg(test)]
 mod tests {
-    use conn_contract::IssueActor;
+    use super::{AvatarActor, actor_initial, actor_tooltip_label, remote_avatar_uri};
 
-    use super::{actor_initial, actor_tooltip_label, remote_avatar_uri};
-
-    fn sample_actor(login: &str, name: Option<&str>, avatar_url: Option<&str>) -> IssueActor {
-        IssueActor {
-            is_bot: None,
-            login: login.to_owned(),
-            name: name.map(ToOwned::to_owned),
-            avatar_url: avatar_url.map(ToOwned::to_owned),
+    fn sample_actor<'a>(
+        login: &'a str,
+        name: Option<&'a str>,
+        avatar_url: Option<&'a str>,
+    ) -> AvatarActor<'a> {
+        AvatarActor {
+            login,
+            name,
+            avatar_url,
         }
     }
 
@@ -776,7 +783,7 @@ mod tests {
         );
         let empty_login = sample_actor("   ", None, None);
         assert_eq!(
-            actor_initial(Some(&empty_login)),
+            actor_initial(Some(empty_login)),
             "G",
             "blank login falls back to G"
         );
@@ -786,25 +793,25 @@ mod tests {
             Some("Nick"),
             Some("https://avatars.githubusercontent.com/u/1?v=4"),
         );
-        assert_eq!(actor_initial(Some(&named)), "N", "uppercase initial");
+        assert_eq!(actor_initial(Some(named)), "N", "uppercase initial");
         assert_eq!(
-            actor_tooltip_label(Some(&named)).as_ref(),
+            actor_tooltip_label(Some(named)).as_ref(),
             "Nick (@nckrtl)",
             "tooltip includes full name and login"
         );
         assert!(
-            remote_avatar_uri(Some(&named)).is_some(),
+            remote_avatar_uri(Some(named)).is_some(),
             "https avatar URI should be accepted"
         );
 
         let same_name = sample_actor("octocat", Some("octocat"), Some("javascript:alert(1)"));
         assert_eq!(
-            actor_tooltip_label(Some(&same_name)).as_ref(),
+            actor_tooltip_label(Some(same_name)).as_ref(),
             "octocat",
             "duplicate display name is not repeated"
         );
         assert!(
-            remote_avatar_uri(Some(&same_name)).is_none(),
+            remote_avatar_uri(Some(same_name)).is_none(),
             "non-http(s) avatar URLs must be rejected"
         );
     }

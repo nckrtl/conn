@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
 use conn_contract::OrchestrationV2ThreadStreamItem as Item;
-use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
 use conn_ws::{FromClient, frame_parts};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;

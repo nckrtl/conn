@@ -253,7 +253,7 @@ pub fn thread_link(environment_id: String, thread_id: String) -> String {
 #[cfg(test)]
 mod tests {
     use conn_contract::{OrchestrationV2ShellStreamItem, OrchestrationV2ThreadStreamItem};
-    use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+    use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
     use serde_json::{Value, json};
 
     use super::*;

@@ -27,8 +27,8 @@ use super::super::diff_parser::DiffLineKind;
 use super::super::header::superhero_icon;
 use super::super::highlight::highlight_lines;
 use super::header::{
-    ConfirmableAction, diff_label, render_actor_avatar, render_diff_stat, small_ghost_button,
-    small_outline_button,
+    ConfirmableAction, avatar_actor, diff_label, render_actor_avatar, render_diff_stat,
+    small_ghost_button, small_outline_button,
 };
 use super::host_diff::{CodeFileEntry, FileDiffState};
 use super::logic::{
@@ -1194,8 +1194,13 @@ fn render_review_verdict_event(
     } else {
         to_hsla(base_outcome)
     };
-    let marker_child =
-        chrome::actor_avatar(tokens, event.actor.as_ref(), 24.0, Some(ring_color), false);
+    let marker_child = chrome::actor_avatar(
+        tokens,
+        event.actor.as_ref().map(avatar_actor),
+        24.0,
+        Some(ring_color),
+        false,
+    );
     let mut header = h_flex()
         .w_full()
         .min_w_0()
@@ -1313,7 +1318,7 @@ fn render_conversation_group(
     };
 
     let marker_child: AnyElement = if let Some(actor) = first.and_then(|e| e.actor.as_ref()) {
-        let avatar = chrome::actor_avatar(tokens, Some(actor), 24.0, None, !is_open);
+        let avatar = chrome::actor_avatar(tokens, Some(avatar_actor(actor)), 24.0, None, !is_open);
         if is_open {
             avatar
         } else {
@@ -1429,7 +1434,13 @@ fn render_review_thread_event(
         .to_owned();
 
     let marker_child: AnyElement = {
-        let avatar = chrome::actor_avatar(tokens, event.actor.as_ref(), 24.0, None, !is_expanded);
+        let avatar = chrome::actor_avatar(
+            tokens,
+            event.actor.as_ref().map(avatar_actor),
+            24.0,
+            None,
+            !is_expanded,
+        );
         if is_expanded {
             avatar
         } else {

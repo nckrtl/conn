@@ -330,7 +330,7 @@ mod tests {
     )]
     fn direct_thread_item_decode_matches_tagged_union_decode()
     -> Result<(), Box<dyn std::error::Error>> {
-        use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+        use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
         let snapshot = synthetic_thread_snapshot_json(SyntheticThread::sized(64 * 1024));
         let event = r#"{"kind":"event","sequence":9,"event":{"id":"e","occurredAt":"2026-11-13T13:37:10.370Z","type":"some.future-event","payload":{"x":1}}}"#;
         for raw in [snapshot.as_str(), r#"{"kind":"synchronized"}"#, event] {
@@ -356,7 +356,7 @@ mod tests {
     #[ignore = "latency benchmark; run explicitly in release mode"]
     fn bench_thread_snapshot_decode() -> Result<(), Box<dyn std::error::Error>> {
         use conn_state::ThreadState;
-        use conn_state::testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+        use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
         use std::time::Instant;
         for mib in [1usize, 5, 20] {
             let raw = synthetic_thread_snapshot_json(SyntheticThread::sized(mib * 1024 * 1024));

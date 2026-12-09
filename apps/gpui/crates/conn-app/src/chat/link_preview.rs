@@ -35,7 +35,7 @@ use gpui_kit::{
 use super::ChatView;
 use crate::a11y::ConnA11yExt as _;
 use crate::icons;
-use crate::panels::chrome::actor_avatar;
+use crate::panels::chrome::{AvatarActor, actor_avatar};
 use crate::panels::linked_items::pr_link::{
     format_relative_time, now_epoch_ms, parse_change_request_url,
 };
@@ -919,7 +919,11 @@ fn card_element(
         .text_color(muted)
         .child(actor_avatar(
             tokens,
-            model.author.as_ref(),
+            model.author.as_ref().map(|a| AvatarActor {
+                login: &a.login,
+                name: a.name.as_deref(),
+                avatar_url: a.avatar_url.as_deref(),
+            }),
             AVATAR_PX,
             None,
             false,

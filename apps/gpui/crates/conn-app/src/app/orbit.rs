@@ -198,9 +198,7 @@ impl ConnApp {
                 let effects =
                     self.orbit
                         .apply_fetch(result, self.tokens.appearance, allow_theme_adopt);
-                self.right_panel
-                    .read(cx)
-                    .set_orbit_profile_channel(profile_channel, cx);
+                self.orbit_tasks.set_orbit_profile_channel(profile_channel);
                 self.sync_linked_environments(cx);
                 if effects.panels_changed {
                     self.reload_panel_addons(cx);

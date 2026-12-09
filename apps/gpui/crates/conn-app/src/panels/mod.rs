@@ -113,6 +113,7 @@ pub(crate) use conn_panel_terminal as terminal;
 #[cfg(feature = "panel-api")]
 mod nodes_relay;
 mod web_bridge;
+mod web_host_bridge;
 #[cfg(feature = "panel-mcp")]
 pub(crate) use web_bridge::McpEditorScope;
 pub(crate) mod web_panel;
@@ -319,6 +320,12 @@ pub struct RightPanel {
     preview_handles: Option<Arc<crate::preview_host::Handles>>,
     /// What a new browser tab starts with.
     connection: Option<Connection>,
+    /// Live server connection for the shown thread's owning environment (`None` while a linked
+    /// thread's environment is disconnected), synced in [`Self::set_context`] after `set_owner`
+    /// so cross-environment switches never clobber parked web panels.
+    web_panel_connection: Option<Connection>,
+    /// Shared app-level Orbit Tasks client and NATS follower.
+    orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,
     linked_environment: Option<String>,
@@ -395,9 +402,27 @@ impl RightPanel {
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
     /// [`Connection`] to `conn-server`.
+    #[cfg(test)]
     pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::new_with_orbit_tasks(
+            tokens,
+            connection,
+            Arc::new(crate::orbit_tasks::OrbitTasksRuntime::start()),
+            window,
+            cx,
+        )
+    }
+
+    /// Creates a new [`RightPanel`] sharing the app-level [`crate::orbit_tasks::OrbitTasksRuntime`].
+    pub(crate) fn new_with_orbit_tasks(
+        tokens: Tokens,
+        connection: Option<Connection>,
+        orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -445,7 +470,8 @@ impl RightPanel {
         )
         .detach();
         let terminal = cx.new(|cx| TerminalPanel::new(tokens.clone(), cx));
-        let tasks = cx.new(|cx| TasksPanel::new(tokens.clone(), window, cx));
+        let tasks =
+            cx.new(|cx| TasksPanel::new(tokens.clone(), Arc::clone(&orbit_tasks), window, cx));
         cx.subscribe(
             &tasks,
             |_, _, event: &tasks::TasksPanelEvent, cx| match event {
@@ -506,7 +532,9 @@ impl RightPanel {
             browsers_by_use: Vec::new(),
             parked_titles: Vec::new(),
             preview_handles: None,
-            connection,
+            connection: connection.clone(),
+            web_panel_connection: connection,
+            orbit_tasks,
             environment_id: None,
             owner: None,
             linked_environment: None,
@@ -1278,6 +1306,23 @@ impl RightPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn addon_host_for_test(&self, id: &str) -> Option<Entity<web_panel::WebPanelHost>> {
+        self.addon_hosts.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_addon_host_for_test(
+        &self,
+        owner: &conn_state::PanelOwner,
+        id: &str,
+    ) -> Option<Entity<web_panel::WebPanelHost>> {
+        self.parked_web_panels
+            .get(owner)
+            .and_then(|pages| pages.get(&RightPanelTab::Addon(id.to_owned())))
+            .cloned()
+    }
+
+    #[cfg(test)]
     pub(crate) fn owner_addon_host_for_test(
         &self,
         owner: &conn_state::PanelOwner,
@@ -1487,11 +1532,15 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
+        let connection = self.web_panel_connection.clone();
+        let orbit_tasks = Arc::clone(&self.orbit_tasks);
         let host = cx.new(|cx| {
-            web_panel::WebPanelHost::new(
+            web_panel::WebPanelHost::new_with_host_runtime(
                 config,
                 tokens,
                 context,
+                connection,
+                Some(orbit_tasks),
                 self.card_clip.clone(),
                 window,
                 cx,
@@ -1555,6 +1604,10 @@ impl RightPanel {
                         url: url.clone(),
                         background: *background,
                     });
+                }
+                web_panel::WebPanelEvent::HostAction(action) => {
+                    let _ = window;
+                    this.handle_web_panel_host_action(owner.clone(), action, cx);
                 }
             },
         )
@@ -1713,11 +1766,16 @@ impl RightPanel {
             host.update(cx, |host, cx| host.set_context(context, cx));
             host.clone()
         } else {
+            // Parked hosts only receive their owning environment's connection when foregrounded
+            // via `set_context`, preventing cross-environment connection leaks.
+            let orbit_tasks = Arc::clone(&self.orbit_tasks);
             let host = cx.new(|cx| {
-                web_panel::WebPanelHost::new(
+                web_panel::WebPanelHost::new_with_host_runtime(
                     config,
                     self.tokens.clone(),
                     context,
+                    None,
+                    Some(orbit_tasks),
                     self.card_clip.clone(),
                     window,
                     cx,
@@ -2245,20 +2303,6 @@ impl RightPanel {
         self.device.is_some()
     }
 
-    /// Subscribes to app-wide Orbit Gateway NATS events from the shared realtime follower.
-    pub fn subscribe_orbit_events(
-        &self,
-        cx: &App,
-    ) -> Option<tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>> {
-        self.tasks.read(cx).subscribe_orbit_events()
-    }
-
-    /// Updates the private Conn profile channel (`private-conn-profile.<key>`) followed on the
-    /// shared Orbit NATS follower so `PROFILE_NOTICES` pushes arrive live.
-    pub fn set_orbit_profile_channel(&self, channel: Option<String>, cx: &App) {
-        self.tasks.read(cx).set_orbit_profile_channel(channel);
-    }
-
     /// The annotations the Browser and Device panels show.
     #[cfg(test)]
     pub(crate) fn annotations_for_test(&self) -> Vec<conn_state::AnnotationRecord> {
@@ -2285,9 +2329,9 @@ impl RightPanel {
     }
 
     /// Updates the live `conn-server` connection across every server-backed right-panel surface
-    /// but Files. Files takes its connection with its folder, in [`Self::set_context`]: a
-    /// connection set here, before the folder follows, would list the last thread's folder on
-    /// the new server.
+    /// except Files and bundled web panels. Both take their owning-environment connection in
+    /// [`Self::set_context`] (after `set_owner`), so cross-environment switches never clobber
+    /// parked web panels or list the last thread's folder on a new server.
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
@@ -2447,6 +2491,10 @@ impl RightPanel {
             for_each_project_panel(self, key, workspace_root.clone(), cx);
         }
         self.project_id = project_id;
+        self.web_panel_connection = files_connection.clone();
+        for host in self.addon_hosts.values() {
+            host.update(cx, |p, _| p.set_connection(files_connection.clone()));
+        }
         self.files.update(cx, |files, cx| {
             files.set_source(files_connection, workspace_root.clone(), cx);
         });
@@ -3199,7 +3247,12 @@ impl RightPanel {
                 number,
                 url,
             } => {
-                let Some(project_id) = project_id.clone().or_else(|| self.project_id.clone())
+                let Some(project_id) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.project_id.clone())
                 else {
                     open_external(url);
                     return;
@@ -3214,6 +3267,76 @@ impl RightPanel {
             }
             // Conn opens an Issue surface; until conn-gpui has one, the tracker's page.
             linked_items::LinkedItemsEvent::OpenIssue { url, .. } => open_external(url),
+        }
+    }
+
+    fn handle_web_panel_host_action(
+        &mut self,
+        owner: Option<conn_state::PanelOwner>,
+        action: &web_host_bridge::HostPanelAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let web_host_bridge::HostPanelAction::OpenTab { url, background } = action {
+            cx.emit(RightPanelEvent::OpenPanelBrowserTab {
+                owner,
+                url: url.clone(),
+                background: *background,
+            });
+            return;
+        }
+        // Ignore foreground shell actions coming from a background parked panel of another thread.
+        if owner.is_some() && self.owner != owner {
+            return;
+        }
+        match action {
+            web_host_bridge::HostPanelAction::OpenPullRequest {
+                project_id,
+                host,
+                repository,
+                number,
+                url,
+            } => {
+                let Some(project_id) = project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.project_id.clone())
+                else {
+                    open_external(url);
+                    return;
+                };
+                let (host, repository, number, url) =
+                    (host.clone(), repository.clone(), *number, url.clone());
+                self.pull_request.update(cx, |p, cx| {
+                    p.open_pull_request(project_id, Some(host), repository, number, Some(url), cx);
+                });
+                self.set_tab(RightPanelTab::PullRequest, cx);
+                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
+            }
+            web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
+                self.set_tab(RightPanelTab::PullRequests, cx);
+                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
+            }
+            web_host_bridge::HostPanelAction::OpenIssue { url, .. }
+            | web_host_bridge::HostPanelAction::OpenExternal { url } => open_external(url),
+            web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
+                cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
+            }
+            web_host_bridge::HostPanelAction::OpenTaskAgent {
+                environment_id,
+                thread_id,
+                ..
+            } => {
+                cx.emit(RightPanelEvent::OpenTaskAgent {
+                    environment_id: environment_id.clone(),
+                    thread_id: thread_id.clone(),
+                });
+            }
+            web_host_bridge::HostPanelAction::CloseTaskAgent => {
+                cx.emit(RightPanelEvent::CloseTaskAgent);
+            }
+            web_host_bridge::HostPanelAction::OpenTab { .. } => {}
         }
     }
 }

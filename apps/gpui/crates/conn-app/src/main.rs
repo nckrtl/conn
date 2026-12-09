@@ -18,10 +18,12 @@ pub(crate) use conn_ui::icons;
 mod live;
 mod menus;
 mod orbit_sync;
+mod orbit_tasks;
 #[cfg(test)]
 mod overlay_guard_tests;
 mod palette;
 mod panic_log;
+pub(crate) mod pr_link;
 mod preview_host;
 #[cfg(any(test, feature = "badge-bench"))]
 mod render_stats;

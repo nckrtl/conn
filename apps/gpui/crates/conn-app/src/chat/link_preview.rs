@@ -36,9 +36,7 @@ use super::ChatView;
 use crate::a11y::ConnA11yExt as _;
 use crate::icons;
 use crate::panels::chrome::{AvatarActor, actor_avatar};
-use crate::panels::linked_items::pr_link::{
-    format_relative_time, now_epoch_ms, parse_change_request_url,
-};
+use crate::pr_link::{format_relative_time, now_epoch_ms, parse_change_request_url};
 use crate::theme::hsla;
 #[cfg(test)]
 use conn_markdown::link_hover::link_anchor;

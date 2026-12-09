@@ -76,6 +76,9 @@ pub(crate) struct WebBridgeConfig {
     #[cfg(feature = "panel-api")]
     pub(crate) api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
+    /// Live host handles (thread `Connection`, Orbit Tasks NATS runtime, host-action channel)
+    /// wired strictly for trusted bundled panels holding `conn.*` capabilities.
+    pub(crate) host_runtime: Option<super::web_host_bridge::HostBridgeRuntime>,
 }
 
 /// A newly opened API page must read after pages already closing on the same store.
@@ -125,6 +128,7 @@ struct BridgeState {
     #[cfg(feature = "panel-api")]
     api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
+    host: Option<super::web_host_bridge::HostBridgeState>,
 }
 
 /// Authoritative MCP storage scope for the shown thread, distinguishing an explicit
@@ -197,6 +201,9 @@ impl WebBridge {
         let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_ORBIT_GATEWAY))
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
+        let host = config
+            .host_runtime
+            .map(|rt| super::web_host_bridge::HostBridgeState::new(own_origin.clone(), rt));
         let requests = config.requests_store.map(|path| RequestsAccess {
             #[cfg(feature = "panel-api")]
             preceding_closes: CLOSING_REQUESTS
@@ -226,6 +233,7 @@ impl WebBridge {
             requests,
             #[cfg(feature = "panel-api")]
             api_response_tx: config.api_response_tx,
+            host,
         });
 
         crate::live::RT.spawn(async move {
@@ -236,7 +244,8 @@ impl WebBridge {
                         match accepted {
                             Ok((stream, _peer)) => {
                                 let state = Arc::clone(&state);
-                                tokio::spawn(handle_connection(stream, state));
+                                let conn_shutdown = shutdown_rx.clone();
+                                tokio::spawn(handle_connection(stream, state, conn_shutdown));
                             }
                             Err(_) => {
                                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -340,6 +349,12 @@ impl WebBridge {
         if let Some(mcp) = &self.mcp {
             mcp.set_config_visible(visible);
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn port(&self) -> u16 {
+        self.port
     }
 
     /// Base URL of this bridge (`http://127.0.0.1:<port>`).
@@ -546,7 +561,7 @@ fn cors_headers(origin: Option<&str>, extra_allowed: &HashSet<String>) -> String
     }
 }
 
-fn build_http_response(
+pub(super) fn build_http_response(
     status_code: u16,
     reason: &str,
     content_type: Option<&str>,
@@ -572,7 +587,7 @@ fn build_http_response(
     out
 }
 
-fn json_error_body(message: &str) -> Vec<u8> {
+pub(super) fn json_error_body(message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "error": message }))
         .unwrap_or_else(|_| b"{\"error\":\"internal error\"}".to_vec())
 }
@@ -849,8 +864,7 @@ async fn read_request_head(stream: &mut TcpStream) -> Option<ParsedHead> {
     })
 }
 
-#[cfg(any(feature = "panel-api", feature = "panel-mcp"))]
-async fn read_exact_body(
+pub(super) async fn read_exact_body_bytes(
     stream: &mut TcpStream,
     prefix: Vec<u8>,
     content_length: usize,
@@ -878,6 +892,15 @@ async fn read_exact_body(
         body.extend_from_slice(&chunk[..read]);
     }
     Some(body)
+}
+
+#[cfg(any(feature = "panel-api", feature = "panel-mcp"))]
+async fn read_exact_body(
+    stream: &mut TcpStream,
+    prefix: Vec<u8>,
+    content_length: usize,
+) -> Option<Vec<u8>> {
+    read_exact_body_bytes(stream, prefix, content_length).await
 }
 
 /// `POST /mcp`: one [`conn_mcp_client::bridge::McpBridgeAction`], answered with its
@@ -947,7 +970,11 @@ async fn handle_mcp_action(
     build_http_response(200, "OK", json, cors, &body)
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<BridgeState>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
     let Some(head) = read_request_head(&mut stream).await else {
         return;
     };
@@ -1006,7 +1033,95 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<BridgeState>) {
         return;
     }
 
+    if head.method == "GET" && head.path == "/conn/events" {
+        if let Some(host) = state.host.as_ref() {
+            super::web_host_bridge::handle_conn_events_sse(
+                &mut stream,
+                head.origin.as_deref(),
+                &state.capabilities,
+                host,
+                shutdown_rx,
+                &cors,
+            )
+            .await;
+            return;
+        }
+        let response = build_http_response(
+            403,
+            "Forbidden",
+            Some("application/json; charset=utf-8"),
+            &cors,
+            &json_error_body("Missing conn.events.* capability"),
+        );
+        let _ = stream.write_all(&response).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     let response = match (head.method.as_str(), head.path.as_str()) {
+        ("POST", "/conn/rpc") => match state.host.as_ref() {
+            Some(host) => {
+                super::web_host_bridge::handle_conn_rpc(
+                    &mut stream,
+                    head.origin.as_deref(),
+                    head.body_prefix,
+                    head.content_length,
+                    &state.capabilities,
+                    host,
+                    &cors,
+                )
+                .await
+            }
+            None => build_http_response(
+                403,
+                "Forbidden",
+                Some("application/json; charset=utf-8"),
+                &cors,
+                &json_error_body("Missing conn.rpc.* capability"),
+            ),
+        },
+        ("POST", "/conn/pull-requests/diff") => match state.host.as_ref() {
+            Some(host) => {
+                super::web_host_bridge::handle_conn_pull_request_diff(
+                    &mut stream,
+                    head.origin.as_deref(),
+                    head.body_prefix,
+                    head.content_length,
+                    &state.capabilities,
+                    host,
+                    &cors,
+                )
+                .await
+            }
+            None => build_http_response(
+                403,
+                "Forbidden",
+                Some("application/json; charset=utf-8"),
+                &cors,
+                &json_error_body("Missing capability: conn.rpc.pull_requests"),
+            ),
+        },
+        ("POST", "/conn/host-action") => match state.host.as_ref() {
+            Some(host) => {
+                super::web_host_bridge::handle_conn_host_action(
+                    &mut stream,
+                    head.origin.as_deref(),
+                    head.body_prefix,
+                    head.content_length,
+                    &state.capabilities,
+                    host,
+                    &cors,
+                )
+                .await
+            }
+            None => build_http_response(
+                403,
+                "Forbidden",
+                Some("application/json; charset=utf-8"),
+                &cors,
+                &json_error_body("Missing capability: conn.host.actions"),
+            ),
+        },
         #[cfg(feature = "panel-api")]
         (method, path) if path.starts_with("/api/desktop-nodes/") => {
             let result = async {
@@ -1406,6 +1521,7 @@ mod tests {
             requests: None,
             #[cfg(feature = "panel-api")]
             api_response_tx: None,
+            host: None,
         };
         async fn post(state: &BridgeState, body: serde_json::Value) -> (u16, serde_json::Value) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1414,6 +1530,7 @@ mod tests {
             let addr = listener.local_addr().expect("listen address");
             let server = async {
                 let (stream, _) = listener.accept().await.expect("test connection");
+                let (_shutdown_tx, shutdown_rx) = watch::channel(false);
                 handle_connection(
                     stream,
                     Arc::new(BridgeState {
@@ -1427,7 +1544,9 @@ mod tests {
                         requests: None,
                         #[cfg(feature = "panel-api")]
                         api_response_tx: None,
+                        host: None,
                     }),
+                    shutdown_rx,
                 )
                 .await;
             };

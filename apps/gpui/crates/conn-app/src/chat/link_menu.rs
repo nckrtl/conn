@@ -22,7 +22,7 @@ use super::{ChatEvent, ChatView};
 use crate::a11y::ConnA11yExt as _;
 use crate::header::details_card::EditorTarget;
 use crate::panels::file_path;
-use crate::panels::linked_items::pr_link::{now_epoch_ms, parse_change_request_url};
+use crate::pr_link::{now_epoch_ms, parse_change_request_url};
 use crate::sidebar::thread_menu::{
     MENU_FONT_PX, MENU_LINE_PX, MENU_ROW_HEIGHT_PX, MENU_ROW_RADIUS_PX, MenuHighlight, menu_surface,
 };

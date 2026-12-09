@@ -378,6 +378,9 @@ pub(crate) struct ConnApp {
     /// The connected primary confirmed `primary_environment` since it (re)connected. Until
     /// then an agent's panel request is refused: its thread could be another server's.
     primary_confirmed: bool,
+    /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
+    /// independent of whether the Tasks panel is mounted.
+    orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     right_panel_add_menu_open: bool,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
@@ -738,9 +741,15 @@ impl ConnApp {
         if let Some(path) = crate::live::theme_file_from_env() {
             Self::watch_theme_file(path, cx);
         }
+        let orbit_tasks = std::sync::Arc::new(crate::orbit_tasks::OrbitTasksRuntime::start());
         let right_panel = cx.new(|cx| {
-            let mut panel =
-                crate::panels::RightPanel::new(tokens.clone(), connection.clone(), window, cx);
+            let mut panel = crate::panels::RightPanel::new_with_orbit_tasks(
+                tokens.clone(),
+                connection.clone(),
+                std::sync::Arc::clone(&orbit_tasks),
+                window,
+                cx,
+            );
             panel.set_embedded(true, cx);
             panel
         });
@@ -922,6 +931,7 @@ impl ConnApp {
             browser_unusable: false,
             primary_environment: None,
             primary_confirmed: false,
+            orbit_tasks,
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
             terminal_drawer_open: false,
@@ -1006,7 +1016,7 @@ impl ConnApp {
         }
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
             app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
-            if let Some(rx) = app.right_panel.read(cx).subscribe_orbit_events(cx) {
+            if let Some(rx) = app.orbit_tasks.subscribe_orbit_events() {
                 Self::pump_orbit_realtime(rx, cx);
             }
             Self::start_orbit_profile_channel_renewal(cx);

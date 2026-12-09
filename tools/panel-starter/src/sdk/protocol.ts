@@ -62,7 +62,7 @@ export interface ModelContextTool {
 export interface ModelContext {
   registerTool(tool: ModelContextTool, options?: { readonly signal?: AbortSignal }): void;
   unregisterTool(name: string): void;
-  provideContext(options: { readonly tools?: readonly ModelContextTool[] }): void;
+  provideContext(options?: { readonly tools?: readonly ModelContextTool[] }): void;
   clearContext(): void;
 }
 

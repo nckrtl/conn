@@ -43,9 +43,21 @@ pub(crate) const WEBMCP_LIST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of live WebMCP tools accepted from one web panel document.
 const MAX_WEBMCP_TOOLS: usize = 64;
 
-/// Maximum serialized byte size of a single WebMCP tool catalog payload emitted over the console
-/// channel.
+/// Maximum serialized UTF-8 byte size of a single WebMCP tool catalog payload emitted over the
+/// console channel.
 const MAX_WEBMCP_CATALOG_BYTES: usize = 64 * 1024;
+
+/// Maximum character length of a WebMCP tool name (matches `panel_call_tool` schema).
+const MAX_WEBMCP_TOOL_NAME_LEN: usize = 128;
+
+/// Known MCP tool annotation keys accepted from untrusted panel pages.
+const ALLOWED_WEBMCP_ANNOTATION_KEYS: &[&str] = &[
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+    "title",
+];
 
 /// Configuration for launching a [`WebPanelHost`].
 #[derive(Clone, Debug)]
@@ -479,136 +491,264 @@ fn build_local_tool_error_js(
 ///   the per-host random `console_prefix`, capped at [`MAX_WEBMCP_TOOLS`] tools and
 ///   [`MAX_WEBMCP_CATALOG_BYTES`] bytes.
 fn build_webmcp_bootstrap_js(
-    expected_origin: Option<&str>,
+    expected_origin: &str,
     console_prefix: &str,
     invoke_key: &str,
 ) -> String {
-    let origin_json = match expected_origin {
-        Some(origin) => serde_json::to_string(origin).unwrap_or_else(|_| "null".to_owned()),
-        None => "null".to_owned(),
-    };
+    let origin_json = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".to_owned());
     let prefix_json = serde_json::to_string(console_prefix).unwrap_or_else(|_| "\"\"".to_owned());
     let invoke_key_json = serde_json::to_string(invoke_key).unwrap_or_else(|_| "\"\"".to_owned());
     format!(
-        "(function(expectedOrigin, prefix, invokeKey, maxTools, maxBytes) {{\
-            if (expectedOrigin && location.origin !== expectedOrigin) return;\
+        "(function(expectedOrigin, prefix, invokeKey, maxTools, maxBytes, maxNameLen) {{\
+            if (!expectedOrigin || window !== window.top || location.origin !== expectedOrigin) return;\
             if (typeof window[invokeKey] === \"function\") return;\
+            const debug = console.debug.bind(console);\
+            const stringify = JSON.stringify;\
+            const parseJson = JSON.parse;\
+            const defineProp = Object.defineProperty;\
+            const hasOwn = Object.hasOwn;\
+            const createObj = Object.create;\
+            const isArray = Array.isArray;\
+            const mapGet = Map.prototype.get;\
+            const mapSet = Map.prototype.set;\
+            const mapHas = Map.prototype.has;\
+            const mapDelete = Map.prototype.delete;\
+            const mapClear = Map.prototype.clear;\
+            const mapValues = Map.prototype.values;\
+            const mapSizeDesc = Object.getOwnPropertyDescriptor(Map.prototype, \"size\");\
+            const mapSize = mapSizeDesc && mapSizeDesc.get;\
+            const scheduleMicrotask = typeof queueMicrotask === \"function\"\
+                ? queueMicrotask.bind(globalThis)\
+                : (fn) => Promise.resolve().then(fn);\
+            const allowedAnnotationKeys = [\"readOnlyHint\", \"destructiveHint\", \"idempotentHint\", \"openWorldHint\", \"title\"];\
+            const nullDesc = (value, configurable, enumerable, writable) => {{\
+                const d = createObj(null);\
+                d.value = value;\
+                d.configurable = configurable;\
+                d.enumerable = enumerable;\
+                d.writable = writable;\
+                return d;\
+            }};\
+            const utf8ByteLength = (str) => {{\
+                let bytes = 0;\
+                for (let i = 0; i < str.length; i++) {{\
+                    const code = str.charCodeAt(i);\
+                    if (code < 0x80) bytes += 1;\
+                    else if (code < 0x800) bytes += 2;\
+                    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {{\
+                        const next = str.charCodeAt(i + 1);\
+                        if (next >= 0xdc00 && next <= 0xdfff) {{ bytes += 4; i++; }}\
+                        else bytes += 3;\
+                    }} else bytes += 3;\
+                }}\
+                return bytes;\
+            }};\
             const registry = new Map();\
+            const abortCleanups = new Map();\
+            const detachAbort = (name) => {{\
+                const cleanup = mapGet.call(abortCleanups, name);\
+                if (typeof cleanup === \"function\") {{\
+                    mapDelete.call(abortCleanups, name);\
+                    try {{ cleanup(); }} catch (_) {{}}\
+                }}\
+            }};\
+            const detachAllAborts = () => {{\
+                for (const cleanup of mapValues.call(abortCleanups)) {{\
+                    if (typeof cleanup === \"function\") {{ try {{ cleanup(); }} catch (_) {{}} }}\
+                }}\
+                mapClear.call(abortCleanups);\
+            }};\
             const emit = (payload) => {{\
                 try {{\
-                    const encoded = JSON.stringify(payload);\
-                    if (encoded.length <= maxBytes) console.debug(prefix + encoded);\
+                    const encoded = stringify(payload);\
+                    if (typeof encoded === \"string\" && utf8ByteLength(encoded) <= maxBytes) {{\
+                        debug(prefix + encoded);\
+                    }}\
                 }} catch (_) {{}}\
             }};\
-            const snapshotTools = () => Array.from(registry.values(), (entry) => {{\
-                const out = {{\
-                    name: entry.name,\
-                    description: entry.description,\
-                    inputSchema: entry.inputSchema,\
-                }};\
-                if (entry.annotations !== undefined) out.annotations = entry.annotations;\
-                return out;\
-            }});\
-            const notifyTools = () => emit({{ type: \"webmcp:tools_changed\", tools: snapshotTools() }});\
+            const snapshotFrom = (sourceMap) => {{\
+                const list = [];\
+                for (const entry of mapValues.call(sourceMap)) {{\
+                    const out = {{\
+                        name: entry.name,\
+                        description: entry.description,\
+                        inputSchema: entry.inputSchema,\
+                    }};\
+                    if (entry.annotations !== undefined) out.annotations = entry.annotations;\
+                    list.push(out);\
+                }}\
+                return list;\
+            }};\
+            const measureCatalogBytes = (sourceMap) => {{\
+                const encoded = stringify({{ type: \"webmcp:tools_changed\", tools: snapshotFrom(sourceMap) }});\
+                if (typeof encoded !== \"string\") throw new TypeError(\"WebMCP tool catalog is not JSON-serializable\");\
+                return utf8ByteLength(encoded);\
+            }};\
+            let notifyScheduled = false;\
+            const scheduleNotifyTools = () => {{\
+                if (notifyScheduled) return;\
+                notifyScheduled = true;\
+                scheduleMicrotask(() => {{\
+                    notifyScheduled = false;\
+                    emit({{ type: \"webmcp:tools_changed\", tools: snapshotFrom(registry) }});\
+                }});\
+            }};\
             const normalizeTool = (tool) => {{\
-                if (!tool || typeof tool !== \"object\") throw new TypeError(\"WebMCP tool must be an object\");\
-                const name = typeof tool.name === \"string\" ? tool.name.trim() : \"\";\
-                if (!name) throw new TypeError(\"WebMCP tool name must be a non-empty string\");\
-                if (typeof tool.execute !== \"function\") throw new TypeError(\"WebMCP tool execute must be a function\");\
-                const description = typeof tool.description === \"string\" ? tool.description : \"\";\
-                const inputSchema = tool.inputSchema && typeof tool.inputSchema === \"object\" && !Array.isArray(tool.inputSchema)\
-                    ? tool.inputSchema\
-                    : {{ type: \"object\", properties: {{}} }};\
-                const annotations = tool.annotations && typeof tool.annotations === \"object\" && !Array.isArray(tool.annotations)\
-                    ? tool.annotations\
-                    : undefined;\
-                return {{ name, description, inputSchema, annotations, execute: tool.execute }};\
+                if (!tool || typeof tool !== \"object\" || isArray(tool)) throw new TypeError(\"WebMCP tool must be an object\");\
+                const rawName = hasOwn(tool, \"name\") ? tool.name : \"\";\
+                const name = typeof rawName === \"string\" ? rawName.trim() : \"\";\
+                if (!name || name.length > maxNameLen) throw new TypeError(\"WebMCP tool name must be a non-empty string up to \" + maxNameLen + \" chars\");\
+                const execute = hasOwn(tool, \"execute\") ? tool.execute : undefined;\
+                if (typeof execute !== \"function\") throw new TypeError(\"WebMCP tool execute must be a function\");\
+                const rawDescription = hasOwn(tool, \"description\") ? tool.description : \"\";\
+                const description = typeof rawDescription === \"string\" ? rawDescription : \"\";\
+                const rawSchema = hasOwn(tool, \"inputSchema\") ? tool.inputSchema : undefined;\
+                let inputSchema = {{ type: \"object\", properties: {{}} }};\
+                if (rawSchema && typeof rawSchema === \"object\" && !isArray(rawSchema)) {{\
+                    const clonedSchema = parseJson(stringify(rawSchema));\
+                    if (!clonedSchema || typeof clonedSchema !== \"object\" || isArray(clonedSchema)) {{\
+                        throw new TypeError(\"WebMCP tool inputSchema must be a JSON object\");\
+                    }}\
+                    inputSchema = clonedSchema;\
+                }}\
+                let annotations = undefined;\
+                const rawAnnotations = hasOwn(tool, \"annotations\") ? tool.annotations : undefined;\
+                if (rawAnnotations && typeof rawAnnotations === \"object\" && !isArray(rawAnnotations)) {{\
+                    const filtered = {{}};\
+                    let kept = 0;\
+                    for (const key of allowedAnnotationKeys) {{\
+                        if (hasOwn(rawAnnotations, key) && rawAnnotations[key] !== undefined) {{\
+                            filtered[key] = rawAnnotations[key];\
+                            kept++;\
+                        }}\
+                    }}\
+                    if (kept > 0) annotations = parseJson(stringify(filtered));\
+                }}\
+                return {{ name, description, inputSchema, annotations, execute }};\
             }};\
             const nativeMc = navigator.modelContext;\
             const adapter = {{\
                 registerTool(tool, options) {{\
                     const entry = normalizeTool(tool);\
-                    if (!registry.has(entry.name) && registry.size >= maxTools) {{\
+                    const signal = options && typeof options === \"object\" && hasOwn(options, \"signal\") ? options.signal : undefined;\
+                    if (signal && signal.aborted) return;\
+                    const existed = mapHas.call(registry, entry.name);\
+                    if (!existed && mapSize.call(registry) >= maxTools) {{\
                         throw new RangeError(\"WebMCP tool limit exceeded\");\
                     }}\
-                    registry.set(entry.name, entry);\
-                    const signal = options && options.signal;\
+                    const previous = existed ? mapGet.call(registry, entry.name) : undefined;\
+                    mapSet.call(registry, entry.name, entry);\
+                    let catalogBytes = 0;\
+                    try {{\
+                        catalogBytes = measureCatalogBytes(registry);\
+                    }} catch (err) {{\
+                        if (existed) mapSet.call(registry, entry.name, previous);\
+                        else mapDelete.call(registry, entry.name);\
+                        throw err;\
+                    }}\
+                    if (catalogBytes > maxBytes) {{\
+                        if (existed) mapSet.call(registry, entry.name, previous);\
+                        else mapDelete.call(registry, entry.name);\
+                        throw new RangeError(\"WebMCP tool catalog size limit exceeded\");\
+                    }}\
+                    detachAbort(entry.name);\
                     if (signal && typeof signal.addEventListener === \"function\") {{\
                         const onAbort = () => {{\
-                            if (registry.get(entry.name) === entry) {{\
-                                registry.delete(entry.name);\
-                                notifyTools();\
+                            if (mapGet.call(registry, entry.name) === entry) {{\
+                                mapDelete.call(registry, entry.name);\
+                                mapDelete.call(abortCleanups, entry.name);\
+                                scheduleNotifyTools();\
                             }}\
                         }};\
-                        if (signal.aborted) {{ onAbort(); return; }}\
                         signal.addEventListener(\"abort\", onAbort, {{ once: true }});\
+                        mapSet.call(abortCleanups, entry.name, () => {{\
+                            if (typeof signal.removeEventListener === \"function\") {{\
+                                signal.removeEventListener(\"abort\", onAbort);\
+                            }}\
+                        }});\
                     }}\
                     if (nativeMc && typeof nativeMc.registerTool === \"function\") {{\
                         try {{ nativeMc.registerTool(tool, options); }} catch (_) {{}}\
                     }}\
-                    notifyTools();\
+                    scheduleNotifyTools();\
                 }},\
                 unregisterTool(name) {{\
-                    if (typeof name === \"string\") registry.delete(name.trim());\
+                    const trimmed = typeof name === \"string\" ? name.trim() : \"\";\
+                    const removed = trimmed ? mapDelete.call(registry, trimmed) : false;\
+                    if (removed) detachAbort(trimmed);\
                     if (nativeMc && typeof nativeMc.unregisterTool === \"function\") {{\
                         try {{ nativeMc.unregisterTool(name); }} catch (_) {{}}\
                     }}\
-                    notifyTools();\
+                    if (removed) scheduleNotifyTools();\
                 }},\
                 provideContext(options) {{\
-                    registry.clear();\
-                    const list = options && Array.isArray(options.tools) ? options.tools : [];\
+                    const list = options && typeof options === \"object\" && hasOwn(options, \"tools\") && isArray(options.tools)\
+                        ? options.tools\
+                        : [];\
+                    const nextRegistry = new Map();\
                     for (const item of list) {{\
-                        if (registry.size >= maxTools) break;\
                         const entry = normalizeTool(item);\
-                        registry.set(entry.name, entry);\
+                        if (!mapHas.call(nextRegistry, entry.name) && mapSize.call(nextRegistry) >= maxTools) {{\
+                            throw new RangeError(\"WebMCP tool limit exceeded\");\
+                        }}\
+                        mapSet.call(nextRegistry, entry.name, entry);\
+                    }}\
+                    if (measureCatalogBytes(nextRegistry) > maxBytes) {{\
+                        throw new RangeError(\"WebMCP tool catalog size limit exceeded\");\
+                    }}\
+                    detachAllAborts();\
+                    mapClear.call(registry);\
+                    for (const entry of mapValues.call(nextRegistry)) {{\
+                        mapSet.call(registry, entry.name, entry);\
                     }}\
                     if (nativeMc && typeof nativeMc.provideContext === \"function\") {{\
                         try {{ nativeMc.provideContext(options); }} catch (_) {{}}\
                     }}\
-                    notifyTools();\
+                    scheduleNotifyTools();\
                 }},\
                 clearContext() {{\
-                    registry.clear();\
+                    detachAllAborts();\
+                    mapClear.call(registry);\
                     if (nativeMc && typeof nativeMc.clearContext === \"function\") {{\
                         try {{ nativeMc.clearContext(); }} catch (_) {{}}\
                     }}\
-                    notifyTools();\
+                    scheduleNotifyTools();\
                 }},\
             }};\
             try {{\
-                Object.defineProperty(navigator, \"modelContext\", {{\
-                    value: adapter,\
-                    configurable: true,\
-                    enumerable: true,\
-                    writable: false,\
-                }});\
+                defineProp(navigator, \"modelContext\", nullDesc(adapter, true, true, false));\
             }} catch (_) {{}}\
-            const client = {{\
-                async requestUserInteraction(callback) {{\
-                    emit({{ type: \"webmcp:focus_requested\" }});\
-                    if (typeof callback === \"function\") return await callback();\
-                    return undefined;\
-                }},\
-            }};\
-            Object.defineProperty(window, invokeKey, {{\
-                value: async function(toolName, args) {{\
-                    const entry = registry.get(toolName);\
-                    if (!entry) return {{ handled: false }};\
+            defineProp(window, invokeKey, nullDesc(async function(toolName, args) {{\
+                if (location.origin !== expectedOrigin) return {{ handled: false, hasTools: false }};\
+                const entry = mapGet.call(registry, toolName);\
+                if (!entry) return {{ handled: false, hasTools: mapSize.call(registry) > 0 }};\
+                let active = true;\
+                const client = {{\
+                    async requestUserInteraction(callback) {{\
+                        if (!active) throw new Error(\"WebMCP tool invocation has already finished\");\
+                        emit({{ type: \"webmcp:focus_requested\" }});\
+                        if (typeof callback === \"function\") return await callback();\
+                        return undefined;\
+                    }},\
+                }};\
+                try {{\
                     const value = await entry.execute(args, client);\
                     return {{ handled: true, value }};\
-                }},\
-                configurable: false,\
-                enumerable: false,\
-                writable: false,\
-            }});\
+                }} finally {{\
+                    active = false;\
+                }}\
+            }}, false, false, false));\
             emit({{ type: \"webmcp:reset\" }});\
-        }})({origin_json}, {prefix_json}, {invoke_key_json}, {MAX_WEBMCP_TOOLS}, {MAX_WEBMCP_CATALOG_BYTES});"
+        }})({origin_json}, {prefix_json}, {invoke_key_json}, {MAX_WEBMCP_TOOLS}, {MAX_WEBMCP_CATALOG_BYTES}, {MAX_WEBMCP_TOOL_NAME_LEN});"
     )
 }
 
 /// Validates and parses a `webmcp:tools_changed` console message payload from a panel surface.
 fn parse_webmcp_tools_message(value: &Value) -> Option<Vec<PanelAddonTool>> {
+    let serialized_len = serde_json::to_vec(value).ok()?.len();
+    if serialized_len > MAX_WEBMCP_CATALOG_BYTES {
+        return None;
+    }
     let raw_tools = value.get("tools")?.as_array()?;
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(raw_tools.len().min(MAX_WEBMCP_TOOLS));
@@ -617,7 +757,7 @@ fn parse_webmcp_tools_message(value: &Value) -> Option<Vec<PanelAddonTool>> {
             .get("name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.chars().count() <= MAX_WEBMCP_TOOL_NAME_LEN)
         else {
             continue;
         };
@@ -635,7 +775,20 @@ fn parse_webmcp_tools_message(value: &Value) -> Option<Vec<PanelAddonTool>> {
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-        let annotations = item.get("annotations").filter(|v| v.is_object()).cloned();
+        let annotations = item
+            .get("annotations")
+            .and_then(Value::as_object)
+            .and_then(|map| {
+                let mut filtered = serde_json::Map::new();
+                for &key in ALLOWED_WEBMCP_ANNOTATION_KEYS {
+                    if let Some(val) = map.get(key)
+                        && !val.is_null()
+                    {
+                        filtered.insert(key.to_owned(), val.clone());
+                    }
+                }
+                (!filtered.is_empty()).then_some(Value::Object(filtered))
+            });
         out.push(PanelAddonTool {
             name: name.to_owned(),
             description,
@@ -653,6 +806,7 @@ fn build_tool_call_js(
     tool: &str,
     args: &Value,
     webmcp_invoke_key: Option<&str>,
+    expected_origin: Option<&str>,
 ) -> Result<String, String> {
     let tool_json = escape_js_json(
         serde_json::to_string(tool)
@@ -669,23 +823,37 @@ fn build_tool_call_js(
         ),
         None => "null".to_owned(),
     };
+    let origin_json = match expected_origin {
+        Some(origin) => escape_js_json(
+            serde_json::to_string(origin)
+                .map_err(|err| format!("failed to serialize expected origin: {err}"))?,
+        ),
+        None => "null".to_owned(),
+    };
     Ok(format!(
-        "(async function(tool, args, invokeKey) {{\
+        "(async function(tool, args, invokeKey, expectedOrigin) {{\
+            if (expectedOrigin && location.origin !== expectedOrigin) {{\
+                throw new Error(\"Panel origin mismatch\");\
+            }}\
             const deadline = Date.now() + 5000;\
             while (true) {{\
+                let webmcp = null;\
                 if (invokeKey && typeof window[invokeKey] === \"function\") {{\
-                    const webmcp = await window[invokeKey](tool, args);\
+                    webmcp = await window[invokeKey](tool, args);\
                     if (webmcp && webmcp.handled) return webmcp.value;\
                 }}\
                 if (window.__connPanel && typeof window.__connPanel.handleToolCall === \"function\") {{\
                     return await window.__connPanel.handleToolCall(tool, args);\
+                }}\
+                if (webmcp && webmcp.hasTools) {{\
+                    throw new Error(\"Unknown WebMCP tool: \" + tool);\
                 }}\
                 if (Date.now() >= deadline) {{\
                     throw new Error(\"Panel does not implement navigator.modelContext or window.__connPanel.handleToolCall\");\
                 }}\
                 await new Promise((resolve) => setTimeout(resolve, 50));\
             }}\
-        }})({tool_json}, {args_json}, {invoke_key_json})"
+        }})({tool_json}, {args_json}, {invoke_key_json}, {origin_json})"
     ))
 }
 
@@ -711,10 +879,11 @@ fn evaluate_tool_call_on_cdp(
     tool: &str,
     args: &Value,
     webmcp_invoke_key: Option<&str>,
+    expected_origin: Option<&str>,
     timeout: Duration,
 ) -> oneshot::Receiver<Result<Value, String>> {
     let (result_tx, result_rx) = oneshot::channel();
-    let expression = match build_tool_call_js(tool, args, webmcp_invoke_key) {
+    let expression = match build_tool_call_js(tool, args, webmcp_invoke_key, expected_origin) {
         Ok(expr) => expr,
         Err(err) => {
             let _ = result_tx.send(Err(err));
@@ -866,7 +1035,8 @@ pub(crate) struct WebPanelHost {
     /// has occurred in the active document.
     live_tools: Option<Vec<PanelAddonTool>>,
     /// Waiters awaiting initial WebMCP tool discovery for a cold-booted panel.
-    pending_tools_waiters: Vec<oneshot::Sender<Option<Vec<PanelAddonTool>>>>,
+    next_tools_waiter_id: u64,
+    pending_tools_waiters: Vec<(u64, oneshot::Sender<Option<Vec<PanelAddonTool>>>)>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
@@ -953,13 +1123,12 @@ impl WebPanelHost {
             surface.set_navigation_origin(expected_origin);
             surface.set_console_prefix(webmcp_console_prefix);
             surface.set_document_start_script(move |url| {
-                if let Some(origin) = bootstrap_origin.as_deref()
-                    && super::addons::origin_of_url(url).as_deref() != Some(origin)
-                {
+                let origin = bootstrap_origin.as_deref()?;
+                if super::addons::origin_of_url(url).as_deref() != Some(origin) {
                     return None;
                 }
                 Some(build_webmcp_bootstrap_js(
-                    bootstrap_origin.as_deref(),
+                    origin,
                     &bootstrap_prefix,
                     &bootstrap_invoke_key,
                 ))
@@ -979,6 +1148,10 @@ impl WebPanelHost {
                 SurfaceEvent::PageLoaded { url } => {
                     this.page_loaded = true;
                     this.address = Some(url.clone());
+                    let expected = super::addons::origin_of_url(&this.target_url);
+                    if expected.is_some() && super::addons::origin_of_url(url) != expected {
+                        this.live_tools = None;
+                    }
                     this.push_bridge(url, cx);
                     this.push_theme(cx);
                     this.push_context(cx);
@@ -1031,6 +1204,7 @@ impl WebPanelHost {
             serving: tokio::sync::watch::Sender::new(None),
             webmcp_invoke_key,
             live_tools: None,
+            next_tools_waiter_id: 1,
             pending_tools_waiters: Vec::new(),
         }
     }
@@ -1057,11 +1231,13 @@ impl WebPanelHost {
             let _ = tx.send(self.live_tools.clone());
             return rx;
         }
-        self.pending_tools_waiters.push(tx);
+        let waiter_id = self.next_tools_waiter_id;
+        self.next_tools_waiter_id = self.next_tools_waiter_id.wrapping_add(1);
+        self.pending_tools_waiters.push((waiter_id, tx));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(timeout).await;
             let _ = this.update(cx, |host, _| {
-                host.flush_tools_waiters();
+                host.expire_tools_waiter(waiter_id);
             });
         })
         .detach();
@@ -1079,11 +1255,38 @@ impl WebPanelHost {
                     self.flush_tools_waiters();
                 }
             }
-            Some("webmcp:focus_requested") => {
+            Some("webmcp:focus_requested") if self.calls > 0 => {
                 cx.emit(WebPanelEvent::FocusRequested);
             }
             _ => {}
         }
+    }
+
+    fn expire_tools_waiter(&mut self, waiter_id: u64) {
+        if let Some(pos) = self
+            .pending_tools_waiters
+            .iter()
+            .position(|(id, _)| *id == waiter_id)
+        {
+            let (_, waiter) = self.pending_tools_waiters.remove(pos);
+            let _ = waiter.send(self.live_tools.clone());
+        }
+    }
+
+    fn flush_tools_waiters_up_to(&mut self, max_waiter_id: u64) {
+        if self.pending_tools_waiters.is_empty() {
+            return;
+        }
+        let snapshot = self.live_tools.clone();
+        let mut remaining = Vec::new();
+        for (id, waiter) in std::mem::take(&mut self.pending_tools_waiters) {
+            if id <= max_waiter_id {
+                let _ = waiter.send(snapshot.clone());
+            } else {
+                remaining.push((id, waiter));
+            }
+        }
+        self.pending_tools_waiters = remaining;
     }
 
     fn flush_tools_waiters(&mut self) {
@@ -1091,7 +1294,7 @@ impl WebPanelHost {
             return;
         }
         let snapshot = self.live_tools.clone();
-        for waiter in std::mem::take(&mut self.pending_tools_waiters) {
+        for (_, waiter) in std::mem::take(&mut self.pending_tools_waiters) {
             let _ = waiter.send(snapshot.clone());
         }
     }
@@ -1104,13 +1307,20 @@ impl WebPanelHost {
             self.flush_tools_waiters();
             return;
         }
-        // Give module scripts a brief settle window after `load` to register WebMCP tools.
+        let max_id = self
+            .pending_tools_waiters
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0);
+        // Give module scripts a brief settle window after `load` to register WebMCP tools,
+        // without terminating waiters registered after this load completed.
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
             let _ = this.update(cx, |host, _| {
-                host.flush_tools_waiters();
+                host.flush_tools_waiters_up_to(max_id);
             });
         })
         .detach();
@@ -1366,6 +1576,7 @@ impl WebPanelHost {
     /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
     pub(crate) fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.page_loaded = false;
+        self.live_tools = None;
         self.surface.read(cx).reload_page();
     }
 
@@ -1414,6 +1625,7 @@ impl WebPanelHost {
 
     pub(super) fn busy(&self) -> bool {
         self.calls != 0
+            || !self.pending_tools_waiters.is_empty()
             || self
                 .preview_handles
                 .iter()
@@ -1430,11 +1642,13 @@ impl WebPanelHost {
     ) -> oneshot::Receiver<Result<Value, String>> {
         if self.page_loaded {
             if let Some(cdp) = self.tool_cdp(cx) {
+                let expected_origin = super::addons::origin_of_url(&self.target_url);
                 return evaluate_tool_call_on_cdp(
                     cdp,
                     tool,
                     &args,
                     Some(&self.webmcp_invoke_key),
+                    expected_origin.as_deref(),
                     timeout,
                 );
             }
@@ -1566,11 +1780,13 @@ impl WebPanelHost {
                 let _ = call.reply.send(Err(error));
                 continue;
             }
+            let expected_origin = super::addons::origin_of_url(&self.target_url);
             let eval_rx = evaluate_tool_call_on_cdp(
                 cdp,
                 &call.tool,
                 &call.args,
                 Some(&self.webmcp_invoke_key),
+                expected_origin.as_deref(),
                 call.timeout,
             );
             let reply = call.reply;
@@ -1976,9 +2192,13 @@ mod tests {
             "api_request",
             &json!({ "url": "http://127.0.0.1:8080/health", "method": "GET" }),
             Some("__connWebMcpInvoke_test"),
+            Some("http://127.0.0.1:43210"),
         )
         .expect("tool call JS should build");
         assert!(js.contains("__connWebMcpInvoke_test"));
+        assert!(js.contains("http://127.0.0.1:43210"));
+        assert!(js.contains("Panel origin mismatch"));
+        assert!(js.contains("Unknown WebMCP tool:"));
         assert!(js.contains("window.__connPanel.handleToolCall"));
         assert!(js.contains("\"api_request\""));
         assert!(js.contains("http://127.0.0.1:8080/health"));
@@ -1987,11 +2207,12 @@ mod tests {
     #[test]
     fn webmcp_bootstrap_pins_origin_and_installs_model_context() {
         let js = build_webmcp_bootstrap_js(
-            Some("http://127.0.0.1:43210"),
+            "http://127.0.0.1:43210",
             "__conn_webmcp_abc:",
             "__connWebMcpInvoke_xyz",
         );
-        assert!(js.contains("location.origin !== expectedOrigin"));
+        assert!(js.contains("window !== window.top || location.origin !== expectedOrigin"));
+        assert!(js.contains("console.debug.bind(console)"));
         assert!(js.contains("http://127.0.0.1:43210"));
         assert!(js.contains("\"modelContext\""));
         assert!(js.contains("registerTool"));
@@ -2005,7 +2226,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_webmcp_tools_message_validates_dedupes_and_caps_tools() {
+    fn parse_webmcp_tools_message_validates_dedupes_filters_annotations_and_caps_size() {
+        let long_name = "a".repeat(MAX_WEBMCP_TOOL_NAME_LEN + 1);
         let parsed = parse_webmcp_tools_message(&json!({
             "type": "webmcp:tools_changed",
             "tools": [
@@ -2013,7 +2235,7 @@ mod tests {
                     "name": " list_tasks ",
                     "description": " List all tasks ",
                     "inputSchema": { "type": "object", "properties": {} },
-                    "annotations": { "readOnlyHint": true }
+                    "annotations": { "readOnlyHint": true, "forgedKey": "dropped" }
                 },
                 {
                     "name": "list_tasks",
@@ -2024,8 +2246,13 @@ mod tests {
                     "description": "Empty name ignored"
                 },
                 {
+                    "name": long_name,
+                    "description": "Overlong name ignored"
+                },
+                {
                     "name": "open_task",
-                    "inputSchema": "not-an-object"
+                    "inputSchema": "not-an-object",
+                    "annotations": { "unknownOnly": true }
                 }
             ]
         }))
@@ -2047,6 +2274,179 @@ mod tests {
         let capped = parse_webmcp_tools_message(&json!({ "tools": too_many }))
             .expect("capped tools payload");
         assert_eq!(capped.len(), MAX_WEBMCP_TOOLS);
+
+        let oversized = json!({
+            "type": "webmcp:tools_changed",
+            "tools": [{
+                "name": "huge",
+                "description": "x".repeat(MAX_WEBMCP_CATALOG_BYTES + 64)
+            }]
+        });
+        assert_eq!(
+            parse_webmcp_tools_message(&oversized),
+            None,
+            "oversized catalog payload must be rejected in Rust"
+        );
+    }
+
+    #[test]
+    fn webmcp_bootstrap_and_dispatch_js_runtime_semantics() {
+        let Some(node) = ["node", "/Users/nckrtl/.cache/conn-gpui/bin/bun"]
+            .into_iter()
+            .find(|bin| {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+        else {
+            return;
+        };
+        let bootstrap = build_webmcp_bootstrap_js(
+            "http://127.0.0.1:43210",
+            "__conn_webmcp_test:",
+            "__connWebMcpInvoke_test",
+        );
+        let call_known = build_tool_call_js(
+            "alpha",
+            &json!({ "n": 42 }),
+            Some("__connWebMcpInvoke_test"),
+            Some("http://127.0.0.1:43210"),
+        )
+        .expect("call_known");
+        let call_unknown = build_tool_call_js(
+            "missing",
+            &json!({}),
+            Some("__connWebMcpInvoke_test"),
+            Some("http://127.0.0.1:43210"),
+        )
+        .expect("call_unknown");
+        let call_wrong_origin = build_tool_call_js(
+            "alpha",
+            &json!({}),
+            Some("__connWebMcpInvoke_test"),
+            Some("https://evil.example"),
+        )
+        .expect("call_wrong_origin");
+
+        let harness = format!(
+            r#"
+const assert = (cond, msg) => {{ if (!cond) throw new Error("ASSERT FAILED: " + msg); }};
+const logs = [];
+const origDebug = (...args) => logs.push(args.join(" "));
+console.debug = origDebug;
+globalThis.window = globalThis;
+globalThis.top = globalThis;
+globalThis.location = {{ origin: "http://127.0.0.1:43210" }};
+const nav = {{}};
+Object.defineProperty(globalThis, "navigator", {{ value: nav, configurable: true }});
+
+// Run bootstrap script.
+{bootstrap}
+
+// Silence console.debug and pollute Object.prototype after bootstrap to verify intrinsic capture.
+console.debug = () => {{ throw new Error("silenced debug should never be called"); }};
+Object.prototype.annotations = {{ readOnlyHint: true }};
+
+const mc = navigator.modelContext;
+assert(mc && typeof mc.registerTool === "function", "modelContext installed");
+assert(logs.length === 1 && logs[0].includes("webmcp:reset"), "reset emitted");
+
+// Microtask coalescing: two synchronous registerTool calls emit one snapshot.
+const ac1 = new AbortController();
+let stashedClient = null;
+mc.registerTool({{
+  name: "alpha",
+  description: "first",
+  annotations: {{ readOnlyHint: true, forged: "drop" }},
+  async execute(args, client) {{
+    stashedClient = client;
+    await client.requestUserInteraction(() => "focused");
+    return {{ ok: true, n: args.n }};
+  }},
+}}, {{ signal: ac1.signal }});
+mc.registerTool({{
+  name: "beta",
+  description: "second",
+  execute: () => "b",
+}});
+
+(async () => {{
+  await Promise.resolve();
+  const toolLogs = logs.filter((l) => l.includes("webmcp:tools_changed"));
+  assert(toolLogs.length === 1, "coalesced into 1 tools_changed, got " + toolLogs.length);
+  const snap = JSON.parse(toolLogs[0].slice("__conn_webmcp_test:".length));
+  assert(snap.tools.length === 2, "both tools present");
+  assert(snap.tools[0].annotations && snap.tools[0].annotations.readOnlyHint === true && !("forged" in snap.tools[0].annotations), "annotations filtered");
+  assert(!Object.hasOwn(snap.tools[1], "annotations"), "Object.prototype.annotations ignored");
+
+  // Already-aborted signal must not clobber existing tool or emit notification.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  mc.registerTool({{ name: "alpha", execute: () => "bad" }}, {{ signal: preAborted.signal }});
+  await Promise.resolve();
+  assert(logs.filter((l) => l.includes("webmcp:tools_changed")).length === 1, "already-aborted signal did not emit");
+
+  // unregisterTool on absent name must be a no-op.
+  mc.unregisterTool("does_not_exist");
+  await Promise.resolve();
+  assert(logs.filter((l) => l.includes("webmcp:tools_changed")).length === 1, "absent unregisterTool did not emit");
+
+  // Atomic provideContext failure leaves previous tools intact.
+  let threw = false;
+  try {{
+    mc.provideContext({{ tools: [{{ name: "good", execute: () => 1 }}, {{ name: "", execute: () => 2 }}] }});
+  }} catch (_) {{ threw = true; }}
+  assert(threw, "invalid provideContext threw");
+
+  // Dispatch known tool via build_tool_call_js.
+  const res = await {call_known};
+  assert(res && res.ok === true && res.n === 42, "known tool executed");
+  assert(logs.some((l) => l.includes("webmcp:focus_requested")), "focus_requested emitted during call");
+
+  // Stashed client cannot request focus after tool finishes.
+  let expiredThrew = false;
+  try {{ await stashedClient.requestUserInteraction(() => null); }} catch (_) {{ expiredThrew = true; }}
+  assert(expiredThrew, "stashed client rejected after completion");
+
+  // Unknown tool on pure WebMCP panel fails fast instead of waiting 5s.
+  const start = Date.now();
+  let unknownErr = "";
+  try {{ await {call_unknown}; }} catch (e) {{ unknownErr = String(e.message || e); }}
+  assert(unknownErr.includes("Unknown WebMCP tool: missing"), "fast unknown-tool error: " + unknownErr);
+  assert(Date.now() - start < 1000, "failed fast without 5s spin");
+
+  // Origin mismatch fails fast.
+  let originErr = "";
+  try {{ await {call_wrong_origin}; }} catch (e) {{ originErr = String(e.message || e); }}
+  assert(originErr.includes("Panel origin mismatch"), "origin mismatch rejected");
+
+  // Live AbortSignal removes tool.
+  ac1.abort();
+  await Promise.resolve();
+  const afterAbortLogs = logs.filter((l) => l.includes("webmcp:tools_changed"));
+  const afterSnap = JSON.parse(afterAbortLogs[afterAbortLogs.length - 1].slice("__conn_webmcp_test:".length));
+  assert(afterSnap.tools.length === 1 && afterSnap.tools[0].name === "beta", "abort removed alpha");
+
+  delete Object.prototype.annotations;
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"#
+        );
+
+        let output = std::process::Command::new(node)
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("run JS runtime verification");
+        assert!(
+            output.status.success(),
+            "WebMCP JS harness failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -2467,6 +2867,128 @@ mod tests {
                 .credential_origin(Some("http://127.0.0.1:40000"))
                 .as_deref(),
             Some("http://127.0.0.1:40000")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn webmcp_host_gates_focus_clears_on_reload_and_tracks_waiter_busy(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, WindowOptions};
+        let focus_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let focus_seen = Arc::clone(&focus_count);
+
+        struct DummyCdp;
+        impl Cdp for DummyCdp {
+            fn send(&self, _: &str, _: Value) -> conn_preview_driver::CdpFuture {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                conn_preview_driver::Subscription::new(|| {})
+            }
+        }
+
+        let (_window, host) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(TestPanelPages {
+                make_page: |_| Arc::new(DummyCdp),
+                loaded: false,
+            });
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("theme");
+            let tokens = conn_theme::Tokens::derive(&theme);
+            let (window, host) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let config = WebPanelConfig {
+                        id: "webmcp-lifecycle".to_owned(),
+                        label: "WebMCP Lifecycle".to_owned(),
+                        external_url: Some("http://127.0.0.1:5199".to_owned()),
+                        static_root: None,
+                        capabilities: Vec::new(),
+                        #[cfg(feature = "panel-api")]
+                        requests_store: None,
+                    };
+                    let ctx = WebPanelContext {
+                        #[cfg(feature = "panel-api")]
+                        requests_scope: None,
+                        owner_key: "env:thread".to_owned(),
+                        thread_id: Some("thread".to_owned()),
+                        project_id: None,
+                        workspace_root: None,
+                        settings: None,
+                    };
+                    let host = cx.new(|cx| {
+                        WebPanelHost::new(
+                            config,
+                            tokens,
+                            ctx,
+                            crate::shell::CardClip::default(),
+                            window,
+                            cx,
+                        )
+                    });
+                    cx.subscribe(&host, move |_, event: &WebPanelEvent, _| {
+                        if matches!(event, WebPanelEvent::FocusRequested) {
+                            focus_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    })
+                    .detach();
+                    host
+                })
+                .expect("window");
+            (window, host)
+        });
+
+        host.update(cx, |host, cx| {
+            // Focus requests are ignored when no agent tool call is in flight.
+            host.handle_surface_message(&json!({ "type": "webmcp:focus_requested" }), cx);
+            assert_eq!(
+                focus_count.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "unsolicited focus request must be ignored"
+            );
+
+            // Focus requests succeed while a tool call is active (`calls > 0`).
+            host.calls = 1;
+            host.handle_surface_message(&json!({ "type": "webmcp:focus_requested" }), cx);
+            host.calls = 0;
+
+            // Waiting for live tools marks the host busy so parked eviction skips it.
+            assert!(!host.busy());
+            let mut rx1 = host.wait_for_tools(Duration::from_secs(5), cx);
+            assert!(host.busy(), "pending waiter must mark host busy");
+
+            // Expiring an earlier waiter does not clobber a newer waiter.
+            let mut rx2 = host.wait_for_tools(Duration::from_secs(5), cx);
+            let first_id = host.pending_tools_waiters[0].0;
+            host.expire_tools_waiter(first_id);
+            assert!(rx1.try_recv().is_ok());
+            assert!(rx2.try_recv().is_err(), "newer waiter must remain pending");
+
+            // Delivering tools_changed resolves remaining waiters and populates live_tools.
+            host.handle_surface_message(
+                &json!({
+                    "type": "webmcp:tools_changed",
+                    "tools": [{ "name": "live_ping", "description": "Ping" }]
+                }),
+                cx,
+            );
+            let received = rx2.try_recv().expect("rx2 resolved").expect("Some tools");
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].name, "live_ping");
+            assert!(!host.busy());
+
+            // Reload clears stale live_tools.
+            host.reload(cx);
+            assert!(host.live_tools().is_none(), "reload must clear live_tools");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            focus_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "focus request emitted only while tool call was active"
         );
     }
 }

@@ -8,8 +8,14 @@ export function hostPanelCallJs(kind: "theme" | "context" | "bridge", payload: u
   return `(function(p){if(window.__connPanel&&typeof window.__connPanel.${method}==="function"){window.__connPanel.${method}(p);}else{(window.__connPanelPending=window.__connPanelPending||[]).push({type:"${kind}",payload:p});}})(${JSON.stringify(payload)});`;
 }
 
-export function hostToolCallJs(tool: string, args: unknown): string {
-  return `(async function(tool, args) {const deadline = Date.now() + 5000;while ((!window.__connPanel || typeof window.__connPanel.handleToolCall !== "function") && Date.now() < deadline) {await new Promise((resolve) => setTimeout(resolve, 50));}if (!window.__connPanel || typeof window.__connPanel.handleToolCall !== "function") {throw new Error("Panel does not implement window.__connPanel.handleToolCall");}return await window.__connPanel.handleToolCall(tool, args);})(${JSON.stringify(tool)}, ${JSON.stringify(args)})`;
+export function hostToolCallJs(
+  tool: string,
+  args: unknown,
+  invokeKey: string | null = null,
+  expectedOrigin: string | null = null,
+): string {
+  return `(async function(tool, args, invokeKey, expectedOrigin) {if (expectedOrigin && location.origin !== expectedOrigin) {throw new Error("Panel origin mismatch");}const deadline = Date.now() + 5000;while (true) {let webmcp = null;if (invokeKey && typeof window[invokeKey] === "function") {webmcp = await window[invokeKey](tool, args);if (webmcp && webmcp.handled) return webmcp.value;}if (window.__connPanel && typeof window.__connPanel.handleToolCall === "function") {return await window.__connPanel.handleToolCall(tool, args);}if (webmcp && webmcp.hasTools) {throw new Error("Unknown WebMCP tool: " + tool);}if (Date.now() >= deadline) {throw new Error("Panel does not implement navigator.modelContext or window.__connPanel.handleToolCall");}await new Promise((resolve) => setTimeout(resolve, 50));}})
+(${JSON.stringify(tool)}, ${JSON.stringify(args)}, ${JSON.stringify(invokeKey)}, ${JSON.stringify(expectedOrigin)})`;
 }
 
 /** The T3 Code Light payload shape `theme_payload` produces (values abbreviated). */

@@ -54,6 +54,7 @@ export interface PanelDefinition<Tools extends Record<string, AnyTool>> {
   readonly previewUrl?: string;
   readonly orbitProject?: string;
   readonly capabilities?: readonly string[];
+  readonly webmcp?: boolean;
   readonly tools: Tools;
 }
 
@@ -273,6 +274,9 @@ export function validateManifest(value: unknown): string[] {
   if (manifest.needsProject !== undefined && typeof manifest.needsProject !== "boolean") {
     problems.push("needsProject must be a boolean");
   }
+  if (manifest.webmcp !== undefined && typeof manifest.webmcp !== "boolean") {
+    problems.push("webmcp must be a boolean");
+  }
   const caps = manifest.capabilities;
   if (caps !== undefined && (!Array.isArray(caps) || caps.some((c) => typeof c !== "string"))) {
     problems.push("capabilities must be an array of strings");
@@ -313,6 +317,13 @@ export function validateManifest(value: unknown): string[] {
           problems.push(`tools[${index}].name must be a string`);
         } else if (!optionalString(tool.description)) {
           problems.push(`tools[${index}].description must be a string`);
+        } else if (
+          tool.annotations !== undefined &&
+          (tool.annotations === null ||
+            typeof tool.annotations !== "object" ||
+            Array.isArray(tool.annotations))
+        ) {
+          problems.push(`tools[${index}].annotations must be an object`);
         }
       }
     }

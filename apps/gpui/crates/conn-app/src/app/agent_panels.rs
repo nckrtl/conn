@@ -930,7 +930,17 @@ impl ConnApp {
         has_project: bool,
         cx: &mut Context<'_, Self>,
     ) -> Result<conn_state::RightPanelTab, String> {
-        let addon = self.resolve_panel_addon(addon_id, Some(tool_name), cx);
+        let mut live_tools_map = self.right_panel.read(cx).live_addon_tools(Some(owner), cx);
+        let resolved_cached_id =
+            crate::panels::addons::resolve_addon_id(addon_id, &self.panel_addons);
+        let has_live_tool = live_tools_map
+            .get(resolved_cached_id)
+            .is_some_and(|tools| tools.iter().any(|t| t.name == tool_name));
+        let addon = self.resolve_panel_addon(
+            addon_id,
+            if has_live_tool { None } else { Some(tool_name) },
+            cx,
+        );
         let Some(addon) = addon else {
             return Err(format!("Add-on panel '{addon_id}' is not installed."));
         };
@@ -942,11 +952,7 @@ impl ConnApp {
             ));
         }
 
-        let live_tools = self
-            .right_panel
-            .read(cx)
-            .live_addon_tools(Some(owner), cx)
-            .remove(&addon.manifest.id);
+        let live_tools = live_tools_map.remove(&addon.manifest.id);
         let declared_tools = live_tools.as_deref().unwrap_or(&addon.manifest.tools);
         let allowed_cold_webmcp = addon.manifest.webmcp && live_tools.is_none();
         if !allowed_cold_webmcp && !declared_tools.iter().any(|t| t.name == tool_name) {

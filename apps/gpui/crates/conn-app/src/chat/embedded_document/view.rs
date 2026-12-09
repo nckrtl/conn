@@ -95,7 +95,7 @@ pub(crate) struct IsolatedSurface {
     ax_id: SharedString,
     ax_label: SharedString,
     panel_clip: Option<crate::shell::CardClip>,
-    prefix: String,
+    prefix: Rc<RefCell<String>>,
     /// The loopback URL of the host page. Its path is a random token, so it stays out of logs;
     /// the page holds no signed URL.
     page_url: String,
@@ -226,7 +226,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: None,
-            prefix,
+            prefix: Rc::new(RefCell::new(prefix)),
             page_url,
             _page_server: page_server,
             focus_handle: cx.focus_handle(),
@@ -291,7 +291,7 @@ impl IsolatedSurface {
             ax_id: ax_id.into(),
             ax_label: ax_label.into(),
             panel_clip: Some(card_clip),
-            prefix: String::new(),
+            prefix: Rc::new(RefCell::new(String::new())),
             page_url,
             _page_server: None,
             focus_handle: cx.focus_handle(),
@@ -364,7 +364,7 @@ impl IsolatedSurface {
     /// Sets the per-surface random console prefix used to receive JSON messages via
     /// [`SurfaceEvent::Message`]. Call before the CEF view is created.
     pub(crate) fn set_console_prefix(&mut self, prefix: String) {
-        self.prefix = prefix;
+        *self.prefix.borrow_mut() = prefix;
     }
 
     /// Registers a document-start script hook invoked on each main-frame document boot.
@@ -594,12 +594,13 @@ impl IsolatedSurface {
 
                     let (event_tx, mut event_rx) =
                         tokio::sync::mpsc::channel::<SurfaceEvent>(EVENT_QUEUE);
+                    let console_prefix = prefix.borrow().clone();
                     let console_tx = event_tx.clone();
                     browser_view.on_console_message(move |message| {
-                        if prefix.is_empty() {
+                        if console_prefix.is_empty() {
                             return false;
                         }
-                        let Some(rest) = message.strip_prefix(prefix.as_str()) else {
+                        let Some(rest) = message.strip_prefix(console_prefix.as_str()) else {
                             return false;
                         };
                         if rest.len() <= MAX_CONSOLE_BYTES

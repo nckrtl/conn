@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
   CircleDot,
@@ -25,10 +26,12 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bootstrapConnPanel, connRpc, dispatchHostAction, subscribeConnEvents } from "@/bridge";
 import {
+  buildChangeRequestUrl,
   findProjectForLink,
   formatDiffCount,
   formatFooterSummary,
   formatRelativeTime,
+  isSafeHttpUrl,
   parseProjectRepoInfo,
   parseServerCapabilities,
   parseThreadLinkedData,
@@ -69,6 +72,60 @@ const DEFAULT_CAPABILITIES: ServerCapabilities = {
   issues: true,
 };
 
+function normalizeOptionalId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isValidIssueDetailSummary(detail: unknown): detail is IssueDetailSummary {
+  if (!detail || typeof detail !== "object") return false;
+  const obj = detail as Record<string, unknown>;
+  if (typeof obj.title !== "string") return false;
+  const state = obj.state;
+  if (!state || typeof state !== "object") return false;
+  const stateObj = state as Record<string, unknown>;
+  return (
+    (stateObj.category === "open" || stateObj.category === "closed") &&
+    typeof stateObj.name === "string"
+  );
+}
+
+function breakdownFingerprint(link: ThreadPullRequestLink): string {
+  const snap = link.snapshot;
+  return `${snap?.syncedAt ?? ""}|${snap?.additions ?? ""}|${snap?.deletions ?? ""}|${snap?.changedFiles ?? ""}`;
+}
+
+function parsePrRefArgs(input: Record<string, unknown>): {
+  host: string;
+  repository: string;
+  number: number;
+} {
+  const host = normalizeOptionalId(input.host);
+  if (!host) {
+    throw new Error("host must be a non-empty string.");
+  }
+  const repository = normalizeOptionalId(input.repository);
+  if (!repository) {
+    throw new Error("repository must be a non-empty string.");
+  }
+  const number = input.number;
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) {
+    throw new Error("number must be an integer >= 1.");
+  }
+  return { host, repository, number };
+}
+
+function contextsEqual(a: ConnPanelContext | null, b: ConnPanelContext): boolean {
+  return (
+    a !== null &&
+    a.ownerKey === b.ownerKey &&
+    a.threadId === b.threadId &&
+    a.projectId === b.projectId &&
+    a.workspaceRoot === b.workspaceRoot
+  );
+}
+
 function PullRequestStateIcon({ link }: { link: ThreadPullRequestLink }) {
   const snap = link.snapshot;
   if (!snap) return <GitPullRequest className="h-4 w-4 text-muted-foreground shrink-0" />;
@@ -84,16 +141,33 @@ function PullRequestStateIcon({ link }: { link: ThreadPullRequestLink }) {
   return <GitPullRequest className="h-4 w-4 text-success shrink-0" />;
 }
 
-function ChecksBadge({ state }: { state: NonNullable<ThreadPullRequestLink["snapshot"]>["checksState"] }) {
+function IssueStateIcon({ detail }: { detail: IssueDetailSummary | undefined }) {
+  if (!detail) {
+    return <CircleDot className="h-4 w-4 shrink-0 text-muted-foreground" />;
+  }
+  if (detail.state.category === "closed") {
+    if (detail.state.closeReason === "completed") {
+      return <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--merged)" }} />;
+    }
+    return <Ban className="h-4 w-4 shrink-0 text-muted-foreground" />;
+  }
+  return <CircleDot className="h-4 w-4 shrink-0 text-success" />;
+}
+
+function ChecksBadge({
+  state,
+}: {
+  state: NonNullable<ThreadPullRequestLink["snapshot"]>["checksState"];
+}) {
   if (!state) return null;
-  if (state === "success") {
+  if (state === "passing") {
     return (
       <span title="Checks passed" className="inline-flex items-center text-success">
         <CheckCircle2 className="h-3.5 w-3.5" />
       </span>
     );
   }
-  if (state === "failure") {
+  if (state === "failing") {
     return (
       <span title="Checks failed" className="inline-flex items-center text-destructive">
         <XCircle className="h-3.5 w-3.5" />
@@ -123,18 +197,21 @@ function ReviewBadge({
       </span>
     );
   }
-  if (decision === "changes_requested") {
+  if (decision === "changes-requested") {
     return (
       <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] bg-destructive/15 text-destructive">
         Changes requested
       </span>
     );
   }
-  return (
-    <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] bg-muted text-muted-foreground">
-      Review required
-    </span>
-  );
+  if (decision === "review-required") {
+    return (
+      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] bg-muted text-muted-foreground">
+        Review required
+      </span>
+    );
+  }
+  return null;
 }
 
 export function App() {
@@ -161,6 +238,11 @@ export function App() {
 
   const loadGenRef = useRef(0);
   const commandSeqRef = useRef(0);
+  const issueDetailsRef = useRef<Record<string, IssueDetailSummary>>({});
+  const inFlightIssuesRef = useRef<Set<string>>(new Set());
+  const breakdownMetaRef = useRef<Record<string, string>>({});
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const stateRef = useRef({
     bridge,
     context,
@@ -169,7 +251,39 @@ export function App() {
     loadState,
     nowMs,
   });
-  stateRef.current = { bridge, context, capabilities, projects, loadState, nowMs };
+  stateRef.current.capabilities = capabilities;
+  stateRef.current.nowMs = nowMs;
+
+  const setBridgeSynced = useCallback((next: ConnPanelBridgeConfig) => {
+    const cur = stateRef.current.bridge;
+    if (cur && cur.url === next.url && cur.token === next.token) {
+      return;
+    }
+    stateRef.current.bridge = next;
+    setBridge(next);
+  }, []);
+
+  const setContextSynced = useCallback((next: ConnPanelContext) => {
+    if (contextsEqual(stateRef.current.context, next)) {
+      return;
+    }
+    stateRef.current.context = next;
+    setContext(next);
+  }, []);
+
+  const setLoadStateSynced = useCallback((next: LoadState) => {
+    stateRef.current.loadState = next;
+    setLoadState(next);
+  }, []);
+
+  const setProjectsSynced = useCallback(
+    (updater: (prev: Record<string, ProjectRepoInfo>) => Record<string, ProjectRepoInfo>) => {
+      const next = updater(stateRef.current.projects);
+      stateRef.current.projects = next;
+      setProjects(next);
+    },
+    [],
+  );
 
   const nextCommandId = useCallback((verb: string): string => {
     commandSeqRef.current += 1;
@@ -178,7 +292,8 @@ export function App() {
 
   const currentProject = useMemo((): ProjectRepoInfo | null => {
     const pid =
-      (loadState.kind === "ready" ? loadState.data.projectId : null) ?? context?.projectId ?? null;
+      normalizeOptionalId(loadState.kind === "ready" ? loadState.data.projectId : null) ??
+      normalizeOptionalId(context?.projectId);
     if (pid && projects[pid]) return projects[pid];
     if (context?.workspaceRoot) {
       return Object.values(projects).find((p) => p.workspaceRoot === context.workspaceRoot) ?? null;
@@ -194,42 +309,111 @@ export function App() {
       caps: ServerCapabilities,
     ) => {
       if (!caps.issues || issues.length === 0) return;
+      const missing: Array<{ key: string; issue: ThreadIssueLink }> = [];
       for (const issue of issues) {
         const key = threadIssueKey(issue);
-        try {
-          const detail = await connRpc<IssueDetailSummary>(activeBridge, "issues.detail", {
-            projectId: issue.projectId,
-            tracker: issue.tracker,
-            host: issue.host,
-            scope: issue.scope,
-            key: issue.key,
-          });
-          if (loadGenRef.current !== generation) return;
-          if (detail && typeof detail === "object" && "title" in detail) {
-            setIssueDetails((prev) => ({ ...prev, [key]: detail }));
-          }
-        } catch {
-          // Issue enrichment is best-effort.
+        if (issueDetailsRef.current[key] || inFlightIssuesRef.current.has(key)) {
+          continue;
         }
+        inFlightIssuesRef.current.add(key);
+        missing.push({ key, issue });
+      }
+      if (missing.length === 0) return;
+
+      const results = await Promise.allSettled(
+        missing.map(async ({ key, issue }) => {
+          try {
+            const detail = await connRpc<unknown>(activeBridge, "issues.detail", {
+              projectId: issue.projectId,
+              tracker: issue.tracker,
+              host: issue.host,
+              scope: issue.scope,
+              key: issue.key,
+            });
+            return { key, detail };
+          } finally {
+            inFlightIssuesRef.current.delete(key);
+          }
+        }),
+      );
+
+      if (loadGenRef.current !== generation) return;
+      const updates: Record<string, IssueDetailSummary> = {};
+      let hasUpdates = false;
+      for (const settled of results) {
+        if (settled.status !== "fulfilled") continue;
+        const { key, detail } = settled.value;
+        if (isValidIssueDetailSummary(detail)) {
+          issueDetailsRef.current[key] = detail;
+          updates[key] = detail;
+          hasUpdates = true;
+        }
+      }
+      if (hasUpdates) {
+        setIssueDetails((prev) => ({ ...prev, ...updates }));
       }
     },
     [],
   );
 
+  const invalidateStaleBreakdowns = useCallback((prs: readonly ThreadPullRequestLink[]) => {
+    const fingerprints = new Map<string, string>();
+    for (const pr of prs) {
+      fingerprints.set(pullRequestKey(pr), breakdownFingerprint(pr));
+    }
+    const staleKeys: string[] = [];
+    for (const [key, cachedFp] of Object.entries(breakdownMetaRef.current)) {
+      if (fingerprints.get(key) !== cachedFp) {
+        staleKeys.push(key);
+      }
+    }
+    if (staleKeys.length === 0) return;
+    for (const key of staleKeys) {
+      delete breakdownMetaRef.current[key];
+    }
+    setBreakdowns((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const key of staleKeys) {
+        if (key in next) {
+          delete next[key];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setOpenBreakdownKey((prev) => (prev && !fingerprints.has(prev) ? null : prev));
+  }, []);
+
+  const applyThreadData = useCallback(
+    (data: ThreadLinkedData, activeBridge: ConnPanelBridgeConfig, generation: number) => {
+      setNowMs(Date.now());
+      setLoadStateSynced({ kind: "ready", data });
+      invalidateStaleBreakdowns(data.pullRequests);
+      void fetchIssueDetails(activeBridge, data.issues, generation, stateRef.current.capabilities);
+    },
+    [fetchIssueDetails, invalidateStaleBreakdowns, setLoadStateSynced],
+  );
+
   const reloadThread = useCallback(
-    async (quiet: boolean) => {
+    async (quiet: boolean): Promise<ThreadLinkedData | null> => {
       const activeBridge = stateRef.current.bridge;
       const threadId = stateRef.current.context?.threadId;
-      if (!activeBridge || !threadId) {
-        setLoadState({
-          kind: "ready",
-          data: { projectId: stateRef.current.context?.projectId ?? null, pullRequests: [], issues: [] },
-        });
-        return;
+      if (!activeBridge) {
+        return null;
+      }
+      if (!threadId) {
+        const emptyData: ThreadLinkedData = {
+          projectId: normalizeOptionalId(stateRef.current.context?.projectId),
+          pullRequests: [],
+          issues: [],
+        };
+        setLoadStateSynced({ kind: "ready", data: emptyData });
+        return emptyData;
       }
       const generation = ++loadGenRef.current;
       if (!quiet) {
-        setLoadState({ kind: "loading" });
+        setLoadStateSynced({ kind: "loading" });
       }
       try {
         const projection = await connRpc<Record<string, unknown>>(
@@ -237,67 +421,114 @@ export function App() {
           "orchestration.getThreadProjection",
           { threadId },
         );
-        if (loadGenRef.current !== generation) return;
+        if (loadGenRef.current !== generation) {
+          return stateRef.current.loadState.kind === "ready"
+            ? stateRef.current.loadState.data
+            : null;
+        }
         const threadJson =
           projection && typeof projection === "object" && "thread" in projection
             ? projection.thread
             : projection;
         const data = parseThreadLinkedData(threadJson);
-        setNowMs(Date.now());
-        setLoadState({ kind: "ready", data });
-        void fetchIssueDetails(activeBridge, data.issues, generation, stateRef.current.capabilities);
+        applyThreadData(data, activeBridge, generation);
+        return data;
       } catch (err) {
-        if (loadGenRef.current !== generation) return;
+        if (loadGenRef.current !== generation) {
+          return stateRef.current.loadState.kind === "ready"
+            ? stateRef.current.loadState.data
+            : null;
+        }
         if (!quiet || stateRef.current.loadState.kind !== "ready") {
-          setLoadState({
+          setLoadStateSynced({
             kind: "error",
             message: err instanceof Error ? err.message : String(err),
           });
         }
+        return stateRef.current.loadState.kind === "ready"
+          ? stateRef.current.loadState.data
+          : null;
       }
     },
-    [fetchIssueDetails],
+    [applyThreadData, setLoadStateSynced],
   );
 
   const openPullRequest = useCallback(async (link: ThreadPullRequestLink) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
     setOpenMenuKey(null);
+    const safeUrl = isSafeHttpUrl(link.url);
+    if (!safeUrl) {
+      setActionNotice("Pull request has an invalid URL.");
+      return;
+    }
     const threadProjectId =
-      (stateRef.current.loadState.kind === "ready"
-        ? stateRef.current.loadState.data.projectId
-        : null) ??
-      stateRef.current.context?.projectId ??
-      null;
+      normalizeOptionalId(
+        stateRef.current.loadState.kind === "ready" ? stateRef.current.loadState.data.projectId : null,
+      ) ?? normalizeOptionalId(stateRef.current.context?.projectId);
     const projectId = findProjectForLink(
       Object.values(stateRef.current.projects),
       threadProjectId,
       link,
     );
-    await dispatchHostAction(activeBridge, {
-      action: "openPullRequest",
-      projectId,
-      host: link.host,
-      repository: link.repository,
-      number: link.number,
-      url: link.url,
-    });
+    try {
+      setActionNotice(null);
+      await dispatchHostAction(activeBridge, {
+        action: "openPullRequest",
+        ...(projectId ? { projectId } : {}),
+        host: link.host,
+        repository: link.repository,
+        number: link.number,
+        url: safeUrl,
+      });
+    } catch (err) {
+      setActionNotice(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   const openIssue = useCallback(async (issue: ThreadIssueLink) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
     setOpenMenuKey(null);
-    await dispatchHostAction(activeBridge, {
-      action: "openIssue",
-      projectId: issue.projectId,
-      tracker: issue.tracker,
-      host: issue.host,
-      scope: issue.scope,
-      key: issue.key,
-      displayKey: issue.displayKey,
-      url: issue.url,
-    });
+    const safeUrl = isSafeHttpUrl(issue.url);
+    if (!safeUrl) {
+      setActionNotice("Issue has an invalid URL.");
+      return;
+    }
+    try {
+      setActionNotice(null);
+      await dispatchHostAction(activeBridge, {
+        action: "openIssue",
+        projectId: issue.projectId,
+        tracker: issue.tracker,
+        host: issue.host,
+        scope: issue.scope,
+        key: issue.key,
+        displayKey: issue.displayKey,
+        url: safeUrl,
+      });
+    } catch (err) {
+      setActionNotice(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const openExternalUrl = useCallback(async (rawUrl: string) => {
+    const activeBridge = stateRef.current.bridge;
+    if (!activeBridge) return;
+    const safeUrl = isSafeHttpUrl(rawUrl);
+    if (!safeUrl) {
+      setActionNotice("Cannot open invalid URL.");
+      return;
+    }
+    try {
+      setActionNotice(null);
+      await dispatchHostAction(activeBridge, {
+        action: "openExternal",
+        url: safeUrl,
+      });
+    } catch (err) {
+      setActionNotice(err instanceof Error ? err.message : String(err));
+    }
   }, []);
 
   const setWatching = useCallback(
@@ -360,11 +591,11 @@ export function App() {
         throw new Error("The thread's environment is not available.");
       }
       const pid =
-        (stateRef.current.loadState.kind === "ready"
-          ? stateRef.current.loadState.data.projectId
-          : null) ??
-        stateRef.current.context?.projectId ??
-        null;
+        normalizeOptionalId(
+          stateRef.current.loadState.kind === "ready"
+            ? stateRef.current.loadState.data.projectId
+            : null,
+        ) ?? normalizeOptionalId(stateRef.current.context?.projectId);
       const proj =
         (pid && stateRef.current.projects[pid]) ||
         (stateRef.current.context?.workspaceRoot
@@ -396,57 +627,71 @@ export function App() {
     [nextCommandId, reloadThread],
   );
 
-  const toggleBreakdown = useCallback(async (key: string, link: ThreadPullRequestLink) => {
-    setOpenMenuKey(null);
-    if (openBreakdownKey === key) {
-      setOpenBreakdownKey(null);
-      return;
-    }
-    setOpenBreakdownKey(key);
-    if (breakdowns[key]) return;
-    const activeBridge = stateRef.current.bridge;
-    if (!activeBridge) return;
-    const threadProjectId =
-      (stateRef.current.loadState.kind === "ready"
-        ? stateRef.current.loadState.data.projectId
-        : null) ??
-      stateRef.current.context?.projectId ??
-      null;
-    const projectId = findProjectForLink(
-      Object.values(stateRef.current.projects),
-      threadProjectId,
-      link,
-    );
-    if (!projectId) {
-      setBreakdowns((prev) => ({
-        ...prev,
-        [key]: { kind: "error", message: "Project not found for pull request." },
-      }));
-      return;
-    }
-    setBreakdowns((prev) => ({ ...prev, [key]: { kind: "loading" } }));
-    try {
-      const result = await connRpc<ChangeBreakdown | null>(
-        activeBridge,
-        "pullRequests.changeBreakdown",
-        {
-          projectId,
-          host: link.host,
-          repository: link.repository,
-          number: link.number,
-        },
+  const toggleBreakdown = useCallback(
+    async (key: string, link: ThreadPullRequestLink) => {
+      setOpenMenuKey(null);
+      if (openBreakdownKey === key) {
+        setOpenBreakdownKey(null);
+        return;
+      }
+      setOpenBreakdownKey(key);
+      const existing = breakdowns[key];
+      if (existing && existing.kind !== "error") return;
+      const activeBridge = stateRef.current.bridge;
+      if (!activeBridge) return;
+      const generation = loadGenRef.current;
+      const threadId = stateRef.current.context?.threadId;
+      const fp = breakdownFingerprint(link);
+      const threadProjectId =
+        normalizeOptionalId(
+          stateRef.current.loadState.kind === "ready"
+            ? stateRef.current.loadState.data.projectId
+            : null,
+        ) ?? normalizeOptionalId(stateRef.current.context?.projectId);
+      const projectId = findProjectForLink(
+        Object.values(stateRef.current.projects),
+        threadProjectId,
+        link,
       );
-      setBreakdowns((prev) => ({ ...prev, [key]: { kind: "ready", data: result } }));
-    } catch (err) {
-      setBreakdowns((prev) => ({
-        ...prev,
-        [key]: {
-          kind: "error",
-          message: err instanceof Error ? err.message : String(err),
-        },
-      }));
-    }
-  }, [breakdowns, openBreakdownKey]);
+      if (!projectId) {
+        setBreakdowns((prev) => ({
+          ...prev,
+          [key]: { kind: "error", message: "Project not found for pull request." },
+        }));
+        return;
+      }
+      setBreakdowns((prev) => ({ ...prev, [key]: { kind: "loading" } }));
+      try {
+        const result = await connRpc<ChangeBreakdown | null>(
+          activeBridge,
+          "pullRequests.changeBreakdown",
+          {
+            projectId,
+            host: link.host,
+            repository: link.repository,
+            number: link.number,
+          },
+        );
+        if (loadGenRef.current !== generation || stateRef.current.context?.threadId !== threadId) {
+          return;
+        }
+        breakdownMetaRef.current[key] = fp;
+        setBreakdowns((prev) => ({ ...prev, [key]: { kind: "ready", data: result } }));
+      } catch (err) {
+        if (loadGenRef.current !== generation || stateRef.current.context?.threadId !== threadId) {
+          return;
+        }
+        setBreakdowns((prev) => ({
+          ...prev,
+          [key]: {
+            kind: "error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }));
+      }
+    },
+    [breakdowns, openBreakdownKey],
+  );
 
   const buildTools = useCallback((): WebMcpTool[] => {
     return [
@@ -457,19 +702,24 @@ export function App() {
         annotations: { readOnlyHint: true, idempotentHint: true },
         inputSchema: { type: "object", properties: {} },
         execute: async () => {
-          if (stateRef.current.loadState.kind !== "ready") {
-            await reloadThread(true);
+          let data: ThreadLinkedData | null =
+            stateRef.current.loadState.kind === "ready" ? stateRef.current.loadState.data : null;
+          if (!data) {
+            data = await reloadThread(true);
           }
           const cur = stateRef.current;
-          const data = cur.loadState.kind === "ready" ? cur.loadState.data : null;
-          const visible = data ? visibleThreadPullRequests(data.pullRequests) : [];
+          const resolvedData =
+            data ?? (cur.loadState.kind === "ready" ? cur.loadState.data : null);
+          const visible = resolvedData ? visibleThreadPullRequests(resolvedData.pullRequests) : [];
           return {
             threadId: cur.context?.threadId ?? null,
-            projectId: data?.projectId ?? cur.context?.projectId ?? null,
+            projectId:
+              normalizeOptionalId(resolvedData?.projectId) ??
+              normalizeOptionalId(cur.context?.projectId),
             capabilities: cur.capabilities,
             pullRequests: visible,
             chains: resolveThreadPullRequestChains(visible),
-            issues: data?.issues ?? [],
+            issues: resolvedData?.issues ?? [],
           };
         },
       },
@@ -478,11 +728,19 @@ export function App() {
         description: "Link a pull request to the active thread by URL or PR number (e.g. '#123').",
         inputSchema: {
           type: "object",
-          properties: { input: { type: "string" } },
+          properties: {
+            input: {
+              type: "string",
+              description: "Full pull request URL or PR number such as '#123'.",
+            },
+          },
           required: ["input"],
         },
         execute: async (input) => {
-          const parsed = await linkPullRequestByInput(String(input.input ?? ""));
+          if (typeof input.input !== "string" || !input.input.trim()) {
+            throw new Error("input must be a non-empty pull request URL or number.");
+          }
+          const parsed = await linkPullRequestByInput(input.input);
           return { ok: true, linked: parsed };
         },
       },
@@ -500,11 +758,8 @@ export function App() {
           required: ["host", "repository", "number"],
         },
         execute: async (input) => {
-          await unlinkPullRequest({
-            host: String(input.host ?? ""),
-            repository: String(input.repository ?? ""),
-            number: Number(input.number ?? 0),
-          });
+          const ref = parsePrRefArgs(input);
+          await unlinkPullRequest(ref);
           return { ok: true };
         },
       },
@@ -523,17 +778,18 @@ export function App() {
           required: ["host", "repository", "number", "enabled"],
         },
         execute: async (input) => {
-          const until =
-            input.until === "checks" || input.until === "merged" ? input.until : undefined;
-          await setWatching(
-            {
-              host: String(input.host ?? ""),
-              repository: String(input.repository ?? ""),
-              number: Number(input.number ?? 0),
-            },
-            Boolean(input.enabled),
-            until,
-          );
+          const ref = parsePrRefArgs(input);
+          if (typeof input.enabled !== "boolean") {
+            throw new Error("enabled must be a boolean.");
+          }
+          let until: "checks" | "merged" | undefined;
+          if (input.until !== undefined && input.until !== null) {
+            if (input.until !== "checks" && input.until !== "merged") {
+              throw new Error('until must be "checks" or "merged".');
+            }
+            until = input.until;
+          }
+          await setWatching(ref, input.enabled, until);
           return { ok: true };
         },
       },
@@ -554,24 +810,62 @@ export function App() {
         execute: async (input) => {
           const activeBridge = stateRef.current.bridge;
           if (!activeBridge) throw new Error("Bridge unavailable");
-          const host = String(input.host ?? "");
-          const repository = String(input.repository ?? "");
-          const number = Number(input.number ?? 0);
-          const url =
-            typeof input.url === "string" && input.url.trim()
-              ? input.url.trim()
-              : `https://${host}/${repository}/pull/${number}`;
+          const { host, repository, number } = parsePrRefArgs(input);
+          const allProjects = Object.values(stateRef.current.projects);
+          const threadProjectId =
+            normalizeOptionalId(
+              stateRef.current.loadState.kind === "ready"
+                ? stateRef.current.loadState.data.projectId
+                : null,
+            ) ?? normalizeOptionalId(stateRef.current.context?.projectId);
+
+          let explicitProjectId: string | null = null;
+          if (input.projectId !== undefined && input.projectId !== null) {
+            if (typeof input.projectId !== "string") {
+              throw new Error("projectId must be a string.");
+            }
+            explicitProjectId = normalizeOptionalId(input.projectId);
+          }
           const projectId =
-            typeof input.projectId === "string" && input.projectId.trim()
-              ? input.projectId.trim()
-              : findProjectForLink(
-                  Object.values(stateRef.current.projects),
-                  stateRef.current.context?.projectId ?? null,
-                  { host, repository },
-                );
+            explicitProjectId ??
+            findProjectForLink(allProjects, threadProjectId, { host, repository });
+
+          let url: string | null = null;
+          if (input.url !== undefined && input.url !== null) {
+            url = isSafeHttpUrl(input.url);
+            if (!url) {
+              throw new Error("url must be a valid http(s) URL.");
+            }
+          } else {
+            const targetKey = pullRequestKey({ host, repository, number });
+            const linkedPr =
+              stateRef.current.loadState.kind === "ready"
+                ? stateRef.current.loadState.data.pullRequests.find(
+                    (pr) => pullRequestKey(pr) === targetKey,
+                  )
+                : undefined;
+            const existingUrl = linkedPr ? isSafeHttpUrl(linkedPr.url) : null;
+            if (existingUrl) {
+              url = existingUrl;
+            } else {
+              const matchedProject =
+                (projectId ? stateRef.current.projects[projectId] : null) ??
+                allProjects.find(
+                  (p) =>
+                    p.host?.trim().toLowerCase() === host.toLowerCase() &&
+                    p.repository?.trim().toLowerCase() === repository.toLowerCase(),
+                ) ??
+                null;
+              url = isSafeHttpUrl(buildChangeRequestUrl(matchedProject, host, repository, number));
+            }
+          }
+          if (!url) {
+            throw new Error("Could not resolve a valid http(s) URL for the pull request.");
+          }
+
           await dispatchHostAction(activeBridge, {
             action: "openPullRequest",
-            projectId,
+            ...(projectId ? { projectId } : {}),
             host,
             repository,
             number,
@@ -585,12 +879,23 @@ export function App() {
 
   // Bootstrap host protocol & WebMCP tools once on mount.
   useEffect(() => {
-    bootstrapConnPanel({
-      onBridge: (next) => setBridge(next),
-      onContext: (next) => setContext(next),
+    return bootstrapConnPanel({
+      onBridge: setBridgeSynced,
+      onContext: setContextSynced,
       tools: buildTools,
+      hasContext: () => stateRef.current.context !== null,
     });
-  }, [buildTools]);
+  }, [buildTools, setBridgeSynced, setContextSynced]);
+
+  // Clean up clipboard feedback timer on unmount.
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Minute clock for relative timestamps.
   useEffect(() => {
@@ -607,7 +912,9 @@ export function App() {
       try {
         const cfg = await connRpc(bridge, "server.getConfig", {});
         if (!cancelled) {
-          setCapabilities(parseServerCapabilities(cfg));
+          const parsedCaps = parseServerCapabilities(cfg);
+          stateRef.current.capabilities = parsedCaps;
+          setCapabilities(parsedCaps);
         }
       } catch {
         // Keep defaults if config lags.
@@ -642,7 +949,7 @@ export function App() {
                 if (parsed) nextProjects[parsed.id] = parsed;
               }
             }
-            setProjects(nextProjects);
+            setProjectsSynced(() => nextProjects);
           }
           const activeThreadId = stateRef.current.context?.threadId;
           if (activeThreadId && Array.isArray(snap.threads)) {
@@ -650,16 +957,37 @@ export function App() {
               (t) => t && typeof t === "object" && (t as { id?: unknown }).id === activeThreadId,
             );
             if (found) {
+              const generation = ++loadGenRef.current;
               const parsed = parseThreadLinkedData(found);
-              setLoadState({ kind: "ready", data: parsed });
-              void fetchIssueDetails(bridge, parsed.issues, loadGenRef.current, stateRef.current.capabilities);
+              applyThreadData(parsed, bridge, generation);
             }
           }
-        } else if (
-          item.kind === "threadUpdated" ||
-          item.kind === "threadUpsert" ||
-          item.kind === "patch"
-        ) {
+        } else if (item.kind === "project.updated" && item.project && typeof item.project === "object") {
+          const parsed = parseProjectRepoInfo(item.project as Record<string, unknown>);
+          if (parsed) {
+            setProjectsSynced((prev) => ({ ...prev, [parsed.id]: parsed }));
+          }
+        } else if (item.kind === "project.removed" && typeof item.projectId === "string") {
+          const removedId = item.projectId;
+          setProjectsSynced((prev) => {
+            if (!(removedId in prev)) return prev;
+            const next = { ...prev };
+            delete next[removedId];
+            return next;
+          });
+        } else if (item.kind === "thread.updated" && item.thread && typeof item.thread === "object") {
+          const activeThreadId = stateRef.current.context?.threadId;
+          if (activeThreadId && (item.thread as { id?: unknown }).id === activeThreadId) {
+            const generation = ++loadGenRef.current;
+            const parsed = parseThreadLinkedData(item.thread);
+            applyThreadData(parsed, bridge, generation);
+          }
+        } else if (item.kind === "thread.removed") {
+          const activeThreadId = stateRef.current.context?.threadId;
+          if (activeThreadId && item.threadId === activeThreadId) {
+            void reloadThread(true);
+          }
+        } else if (item.kind === "snapshot-required") {
           void reloadThread(true);
         }
       }
@@ -669,14 +997,17 @@ export function App() {
       cancelled = true;
       stopSse();
     };
-  }, [bridge, fetchIssueDetails, reloadThread]);
+  }, [applyThreadData, bridge, reloadThread, setProjectsSynced]);
 
-  // Reload whenever active thread changes.
+  // Reload whenever active thread or bridge changes.
   useEffect(() => {
     setOpenBreakdownKey(null);
     setOpenMenuKey(null);
     setBreakdowns({});
+    breakdownMetaRef.current = {};
     setIssueDetails({});
+    issueDetailsRef.current = {};
+    inFlightIssuesRef.current.clear();
     setActionNotice(null);
     if (bridge) {
       void reloadThread(false);
@@ -712,7 +1043,7 @@ export function App() {
   }, [loadState]);
 
   const openPrCount = useMemo(
-    () => lines.filter((l) => l.link.snapshot?.state === "open").length,
+    () => lines.filter((l) => !l.link.snapshot || l.link.snapshot.state === "open").length,
     [lines],
   );
 
@@ -886,6 +1217,7 @@ export function App() {
               const { link, depth, stack } = line;
               const key = pullRequestKey(link);
               const snap = link.snapshot;
+              const isOpen = !snap || snap.state === "open";
               const watching = Boolean(link.watch);
               const breakdown = breakdowns[key];
               const isBreakdownOpen = openBreakdownKey === key;
@@ -894,7 +1226,22 @@ export function App() {
                 snap?.updatedAt ?? snap?.syncedAt ?? link.linkedAt,
                 nowMs,
               );
-              const hasConflict = snap?.mergeability === "conflicting" || snap?.rebaseRequired;
+              const hasConflict =
+                snap?.state === "open" &&
+                !snap.isDraft &&
+                (snap.mergeability === "conflicting" || Boolean(snap.rebaseRequired));
+              const nonZeroBreakdownSlices =
+                breakdown?.kind === "ready" && breakdown.data
+                  ? (
+                      [
+                        ["Code", breakdown.data.code],
+                        ["Tests", breakdown.data.tests],
+                        ["Mocks", breakdown.data.mocks],
+                        ["Generated", breakdown.data.generated],
+                        ...(breakdown.data.docs ? [["Docs", breakdown.data.docs] as const] : []),
+                      ] as const
+                    ).filter(([, slice]) => slice.additions > 0 || slice.deletions > 0)
+                  : [];
 
               return (
                 <div
@@ -934,7 +1281,14 @@ export function App() {
                         className="flex items-center gap-1 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {capabilities.threadPullRequestWatch && (
+                        {copiedKey === key && (
+                          <span className="inline-flex items-center gap-0.5 rounded bg-success/15 px-1.5 py-0.5 text-[11px] text-success">
+                            <Check className="h-3 w-3" />
+                            Copied
+                          </span>
+                        )}
+
+                        {capabilities.threadPullRequestWatch && isOpen && (
                           <button
                             type="button"
                             title={watching ? "Stop watching pull request" : "Watch pull request"}
@@ -952,7 +1306,7 @@ export function App() {
                             {watching ? (
                               <>
                                 <Eye className="h-3.5 w-3.5" />
-                                <span>{link.watch?.until === "merged" ? "Watching" : "Checks"}</span>
+                                <span>{link.watch?.until === "checks" ? "Checks" : "Watching"}</span>
                               </>
                             ) : (
                               <EyeOff className="h-3.5 w-3.5" />
@@ -975,12 +1329,7 @@ export function App() {
                                 type="button"
                                 onClick={() => {
                                   setOpenMenuKey(null);
-                                  if (bridge) {
-                                    void dispatchHostAction(bridge, {
-                                      action: "openExternal",
-                                      url: link.url,
-                                    });
-                                  }
+                                  void openExternalUrl(link.url);
                                 }}
                                 className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
                               >
@@ -993,12 +1342,18 @@ export function App() {
                                   setOpenMenuKey(null);
                                   void navigator.clipboard?.writeText(link.url);
                                   setCopiedKey(key);
-                                  setTimeout(() => setCopiedKey(null), 1500);
+                                  if (copyTimerRef.current !== null) {
+                                    clearTimeout(copyTimerRef.current);
+                                  }
+                                  copyTimerRef.current = setTimeout(() => {
+                                    copyTimerRef.current = null;
+                                    setCopiedKey(null);
+                                  }, 1500);
                                 }}
                                 className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
                               >
                                 <Copy className="h-3.5 w-3.5" />
-                                {copiedKey === key ? "Copied!" : "Copy URL"}
+                                Copy URL
                               </button>
                               {capabilities.threadPullRequestLinking && (
                                 <button
@@ -1013,7 +1368,9 @@ export function App() {
                                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
                                 >
                                   <Unlink className="h-3.5 w-3.5" />
-                                  Unlink pull request
+                                  {link.source === "stack"
+                                    ? "Dismiss from thread"
+                                    : "Unlink pull request"}
                                 </button>
                               )}
                             </div>
@@ -1068,17 +1425,9 @@ export function App() {
                         {breakdown?.kind === "error" && (
                           <span className="text-destructive">{breakdown.message}</span>
                         )}
-                        {breakdown?.kind === "ready" && breakdown.data && (
+                        {breakdown?.kind === "ready" && nonZeroBreakdownSlices.length > 0 && (
                           <div className="grid grid-cols-2 gap-x-4 gap-y-1">
-                            {(
-                              [
-                                ["Code", breakdown.data.code],
-                                ["Tests", breakdown.data.tests],
-                                ["Mocks", breakdown.data.mocks],
-                                ["Generated", breakdown.data.generated],
-                                ...(breakdown.data.docs ? [["Docs", breakdown.data.docs] as const] : []),
-                              ] as const
-                            ).map(([label, slice]) => (
+                            {nonZeroBreakdownSlices.map(([label, slice]) => (
                               <div key={label} className="flex items-center justify-between">
                                 <span className="text-muted-foreground">{label}</span>
                                 <span className="font-mono text-[11px]">
@@ -1089,7 +1438,7 @@ export function App() {
                             ))}
                           </div>
                         )}
-                        {breakdown?.kind === "ready" && !breakdown.data && (
+                        {breakdown?.kind === "ready" && nonZeroBreakdownSlices.length === 0 && (
                           <span className="text-muted-foreground">No breakdown available.</span>
                         )}
                       </div>
@@ -1111,7 +1460,6 @@ export function App() {
               {issues.map((issue) => {
                 const key = threadIssueKey(issue);
                 const detail = issueDetails[key];
-                const isClosed = detail?.state.category === "closed";
                 const updatedRel = formatRelativeTime(detail?.updatedAt ?? issue.linkedAt, nowMs);
                 return (
                   <div
@@ -1120,9 +1468,7 @@ export function App() {
                     className="flex flex-col gap-1 rounded-lg border border-transparent px-2.5 py-2 cursor-pointer hover:bg-muted/70 hover:border-border/60"
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      <CircleDot
-                        className={`h-4 w-4 shrink-0 ${isClosed ? "text-muted-foreground" : "text-success"}`}
-                      />
+                      <IssueStateIcon detail={detail} />
                       <span className="font-mono text-xs text-muted-foreground shrink-0">
                         {issue.displayKey}
                       </span>
@@ -1196,7 +1542,11 @@ export function App() {
                 setLinkInput(e.target.value);
                 setLinkError(null);
               }}
-              placeholder={currentProject?.repository ? "https://… or #123" : "https://github.com/owner/repo/pull/123"}
+              placeholder={
+                currentProject?.repository
+                  ? "https://… or #123"
+                  : "https://github.com/owner/repo/pull/123"
+              }
               className="w-full rounded-md border border-border bg-shell-field px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
             />
             {linkResolution.kind === "resolved" && (

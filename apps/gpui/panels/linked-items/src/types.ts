@@ -64,11 +64,11 @@ declare global {
 
 export type PullRequestState = "open" | "closed" | "merged";
 export type PullRequestMergeability = "mergeable" | "conflicting" | "unknown";
-export type PullRequestSummaryChecksState = "pending" | "success" | "failure" | "neutral";
+export type PullRequestSummaryChecksState = "pending" | "passing" | "failing";
 export type PullRequestSummaryReviewDecision =
   | "approved"
-  | "changes_requested"
-  | "review_required";
+  | "changes-requested"
+  | "review-required";
 
 export type ThreadPullRequestLinkSource =
   | "manual"

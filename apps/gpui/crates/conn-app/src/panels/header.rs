@@ -1656,9 +1656,25 @@ mod tests {
 
     #[test]
     fn bundled_linked_items_addon_owns_menu_slot_and_l_shortcut() {
-        let shipped_linked =
-            sample_addon("linked-items-addon", "Linked items", Some("link"), false);
-        let addons = vec![shipped_linked];
+        let manifest: super::super::addons::PanelAddonManifest = serde_json::from_str(
+            include_str!("../../../../panels/linked-items/conn-panel.json"),
+        )
+        .expect("shipped linked-items conn-panel.json should parse");
+        assert_eq!(manifest.id, "linked-items-addon");
+        assert_eq!(manifest.name, "Linked items");
+        assert_eq!(manifest.icon.as_deref(), Some("link"));
+        assert!(!manifest.needs_project);
+
+        let shipped_linked = PanelAddon {
+            manifest,
+            root_dir: None,
+            entry_rel_path: Some("dist/index.html".to_owned()),
+            synced: false,
+            bundled: true,
+        };
+        assert_eq!(shipped_linked.icon_path(), "superhero/link.svg");
+
+        let addons = vec![shipped_linked.clone()];
         let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
         available.push(RightPanelTab::Addon("linked-items-addon".to_owned()));
 
@@ -1686,7 +1702,36 @@ mod tests {
                 .collect();
             assert_eq!(rows.len(), 1, "has_project={has_project}");
             assert_eq!(rows[0].shortcut, RightPanelTab::LinkedItems.menu_shortcut());
+            assert_eq!(rows[0].icon, "superhero/link.svg");
         }
+
+        // With explicit profile ordering, `linked-items-addon` moves into the ordered add-on
+        // section while keeping its `L` shortcut.
+        let mut ordered_linked = shipped_linked;
+        ordered_linked.manifest.order = Some(2);
+        let mut other = sample_addon("radar", "Radar", Some("globe"), false);
+        other.manifest.order = Some(1);
+        let ordered_addons = vec![other, ordered_linked];
+        let mut ordered_available = available;
+        ordered_available.push(RightPanelTab::Addon("radar".to_owned()));
+        let ordered_items = panel_menu_items(&ordered_available, &ordered_addons, true);
+        let addon_rows: Vec<_> = ordered_items
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.tab,
+                    RightPanelTab::LinkedItems | RightPanelTab::Addon(_)
+                )
+            })
+            .map(|row| (row.label.as_str(), row.shortcut))
+            .collect();
+        assert_eq!(
+            addon_rows,
+            [
+                ("Radar", ""),
+                ("Linked items", RightPanelTab::LinkedItems.menu_shortcut())
+            ]
+        );
     }
 
     #[test]

@@ -10,7 +10,40 @@ import type {
   ThreadPullRequestLink,
 } from "@/types";
 
-export function pullRequestKey(link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">): string {
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function isSafeHttpUrl(raw: unknown): string | null {
+  const trimmed = nonEmptyString(raw);
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname) return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function hostFromUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.hostname) return null;
+    return parsed.port
+      ? `${parsed.hostname.toLowerCase()}:${parsed.port}`
+      : parsed.hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function pullRequestKey(
+  link: Pick<ThreadPullRequestLink, "host" | "repository" | "number">,
+): string {
   return `${link.host.trim().toLowerCase()}/${link.repository.trim().toLowerCase()}#${link.number}`;
 }
 
@@ -41,8 +74,8 @@ export function parseServerCapabilities(configJson: unknown): ServerCapabilities
 }
 
 export function parseProjectRepoInfo(raw: Record<string, unknown>): ProjectRepoInfo | null {
-  const id = typeof raw.id === "string" ? raw.id : null;
-  const workspaceRoot = typeof raw.workspaceRoot === "string" ? raw.workspaceRoot : null;
+  const id = nonEmptyString(raw.id);
+  const workspaceRoot = nonEmptyString(raw.workspaceRoot);
   if (!id || !workspaceRoot) return null;
   const identity = raw.repositoryIdentity as Record<string, unknown> | null | undefined;
   let host: string | null = null;
@@ -50,19 +83,40 @@ export function parseProjectRepoInfo(raw: Record<string, unknown>): ProjectRepoI
   let webUrl: string | null = null;
   let provider: string | null = null;
   if (identity && typeof identity === "object") {
-    const canonicalKey =
-      typeof identity.canonicalKey === "string" ? identity.canonicalKey : null;
+    webUrl = isSafeHttpUrl(identity.webUrl);
+    provider = nonEmptyString(identity.provider);
+
+    const canonicalKey = nonEmptyString(identity.canonicalKey);
     if (canonicalKey) {
       const slash = canonicalKey.indexOf("/");
       if (slash > 0) {
-        host = canonicalKey.slice(0, slash);
-        repository = canonicalKey.slice(slash + 1);
+        host = nonEmptyString(canonicalKey.slice(0, slash))?.toLowerCase() ?? null;
+        repository = nonEmptyString(canonicalKey.slice(slash + 1));
       } else {
-        host = canonicalKey;
+        host = canonicalKey.toLowerCase();
       }
     }
-    if (typeof identity.webUrl === "string") webUrl = identity.webUrl;
-    if (typeof identity.provider === "string") provider = identity.provider;
+
+    if (!host && webUrl) {
+      host = hostFromUrl(webUrl);
+    }
+
+    if (!repository) {
+      const owner = nonEmptyString(identity.owner);
+      const name = nonEmptyString(identity.name);
+      if (owner && name) {
+        repository = `${owner}/${name}`;
+      } else {
+        const displayName = nonEmptyString(identity.displayName);
+        if (displayName) {
+          if (host && displayName.toLowerCase().startsWith(`${host}/`)) {
+            repository = nonEmptyString(displayName.slice(host.length + 1));
+          } else {
+            repository = displayName;
+          }
+        }
+      }
+    }
   }
   return { id, workspaceRoot, host, repository, webUrl, provider };
 }
@@ -71,52 +125,80 @@ export function parseThreadLinkedData(threadJson: unknown): ThreadLinkedData {
   const obj = (threadJson && typeof threadJson === "object"
     ? threadJson
     : {}) as Record<string, unknown>;
-  const projectId = typeof obj.projectId === "string" ? obj.projectId : null;
+  const projectId = nonEmptyString(obj.projectId);
   let pullRequests: ThreadPullRequestLink[] = [];
   if (Array.isArray(obj.pullRequests)) {
-    pullRequests = obj.pullRequests.filter(
-      (item): item is ThreadPullRequestLink =>
-        Boolean(
-          item &&
-            typeof item === "object" &&
-            typeof (item as Record<string, unknown>).host === "string" &&
-            typeof (item as Record<string, unknown>).repository === "string" &&
-            typeof (item as Record<string, unknown>).number === "number",
-        ),
-    );
-  } else if (obj.pullRequest && typeof obj.pullRequest === "object") {
-    const legacy = obj.pullRequest as Record<string, unknown>;
-    if (
-      typeof legacy.host === "string" &&
-      typeof legacy.repository === "string" &&
-      typeof legacy.number === "number" &&
-      typeof legacy.url === "string"
-    ) {
-      pullRequests = [
-        {
-          host: legacy.host,
-          repository: legacy.repository,
-          number: legacy.number,
-          url: legacy.url,
-          source: "manual",
-          linkedAt: typeof legacy.linkedAt === "string" ? legacy.linkedAt : "",
-          snapshot: (legacy.snapshot as ThreadPullRequestLink["snapshot"]) ?? null,
-        },
-      ];
+    pullRequests = obj.pullRequests.filter((item): item is ThreadPullRequestLink => {
+      if (!item || typeof item !== "object") return false;
+      const row = item as Record<string, unknown>;
+      return Boolean(
+        nonEmptyString(row.host) &&
+          nonEmptyString(row.repository) &&
+          typeof row.number === "number" &&
+          Number.isSafeInteger(row.number) &&
+          row.number >= 1 &&
+          isSafeHttpUrl(row.url),
+      );
+    });
+  } else if (obj.linkedPullRequest && typeof obj.linkedPullRequest === "object") {
+    const legacy = obj.linkedPullRequest as Record<string, unknown>;
+    const url = isSafeHttpUrl(legacy.url);
+    const repository = nonEmptyString(legacy.repository);
+    const number =
+      typeof legacy.number === "number" && Number.isSafeInteger(legacy.number) && legacy.number >= 1
+        ? legacy.number
+        : null;
+    if (url && repository && number !== null) {
+      const host =
+        parseChangeRequestUrl(url)?.host ??
+        hostFromUrl(url) ??
+        nonEmptyString(legacy.host)?.toLowerCase() ??
+        null;
+      if (host) {
+        pullRequests = [
+          {
+            host,
+            repository,
+            number,
+            url,
+            source: "manual",
+            linkedAt: typeof legacy.linkedAt === "string" ? legacy.linkedAt : "",
+            snapshot: null,
+          },
+        ];
+      }
     }
   }
 
-  const issues: ThreadIssueLink[] = Array.isArray(obj.issues)
-    ? obj.issues.filter(
-        (item): item is ThreadIssueLink =>
-          Boolean(
-            item &&
-              typeof item === "object" &&
-              typeof (item as Record<string, unknown>).key === "string" &&
-              typeof (item as Record<string, unknown>).url === "string",
-          ),
-      )
-    : [];
+  const issues: ThreadIssueLink[] = [];
+  if (Array.isArray(obj.issues)) {
+    for (const item of obj.issues) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const tracker = nonEmptyString(row.tracker);
+      const host = nonEmptyString(row.host);
+      const scope = nonEmptyString(row.scope);
+      const key = nonEmptyString(row.key);
+      const issueProjectId = nonEmptyString(row.projectId);
+      const url = isSafeHttpUrl(row.url);
+      const displayKey = nonEmptyString(row.displayKey);
+      const title = nonEmptyString(row.title);
+      if (tracker && host && scope && key && issueProjectId && url && displayKey && title) {
+        issues.push({
+          tracker,
+          host,
+          scope,
+          key,
+          projectId: issueProjectId,
+          url,
+          source: nonEmptyString(row.source) ?? "manual",
+          linkedAt: typeof row.linkedAt === "string" ? row.linkedAt : "",
+          displayKey,
+          title,
+        });
+      }
+    }
+  }
 
   return { projectId, pullRequests, issues };
 }
@@ -163,10 +245,37 @@ export function resolveThreadPullRequestChains(
 
   for (const group of nativeGroups.values()) {
     if (group.length < 2) continue;
+    const groupNumbers = new Set(group.map((link) => link.number));
+    let bestMember = group[0];
+    let bestCoverage = -1;
+    let bestLayerLen = -1;
+    for (const member of group) {
+      const layers = member.stack?.layers ?? [];
+      const covered = new Set<number>();
+      for (const layer of layers) {
+        if (groupNumbers.has(layer.number)) {
+          covered.add(layer.number);
+        }
+      }
+      if (
+        covered.size > bestCoverage ||
+        (covered.size === bestCoverage && layers.length > bestLayerLen) ||
+        (covered.size === bestCoverage &&
+          layers.length === bestLayerLen &&
+          bestMember &&
+          member.number < bestMember.number)
+      ) {
+        bestMember = member;
+        bestCoverage = covered.size;
+        bestLayerLen = layers.length;
+      }
+    }
+
     const orderMap = new Map<number, number>();
-    const refStack = group[0]?.stack;
-    refStack?.layers.forEach((layer, idx) => {
-      orderMap.set(layer.number, idx);
+    bestMember?.stack?.layers.forEach((layer, idx) => {
+      if (!orderMap.has(layer.number)) {
+        orderMap.set(layer.number, idx);
+      }
     });
     const sorted = [...group].sort((a, b) => {
       const oa = orderMap.get(a.number) ?? Number.MAX_SAFE_INTEGER;
@@ -193,10 +302,16 @@ export function resolveThreadPullRequestChains(
   }
 
   for (const repoLinks of byRepo.values()) {
-    const byHead = new Map<string, ThreadPullRequestLink>();
+    // Mark duplicate headBranches as ambiguous (`null`) so children never attach to an arbitrary PR.
+    const byHead = new Map<string, ThreadPullRequestLink | null>();
     for (const link of repoLinks) {
       const head = link.snapshot?.headBranch?.trim();
-      if (head) byHead.set(head, link);
+      if (!head) continue;
+      if (byHead.has(head)) {
+        byHead.set(head, null);
+      } else {
+        byHead.set(head, link);
+      }
     }
 
     const childrenByParent = new Map<string, ThreadPullRequestLink[]>();
@@ -316,7 +431,7 @@ export function findProjectForLink(
       p.host?.trim().toLowerCase() === targetHost &&
       p.repository?.trim().toLowerCase() === targetRepo,
   );
-  return match?.id ?? threadProjectId;
+  return nonEmptyString(match?.id) ?? nonEmptyString(threadProjectId);
 }
 
 export function parseChangeRequestUrl(raw: string): ParsedPullRequestRef | null {
@@ -388,14 +503,15 @@ export function parseChangeRequestUrl(raw: string): ParsedPullRequestRef | null 
   return null;
 }
 
-function buildChangeRequestUrl(
-  project: ProjectRepoInfo,
+export function buildChangeRequestUrl(
+  project: ProjectRepoInfo | null,
   host: string,
   repository: string,
   number: number,
 ): string {
-  const base = (project.webUrl ?? `https://${host}/${repository}`).replace(/\/+$/, "");
-  switch (project.provider) {
+  const safeWebUrl = isSafeHttpUrl(project?.webUrl);
+  const base = (safeWebUrl ?? `https://${host}/${repository}`).replace(/\/+$/, "");
+  switch (project?.provider?.toLowerCase()) {
     case "gitlab":
       return `${base}/-/merge_requests/${number}`;
     case "bitbucket":

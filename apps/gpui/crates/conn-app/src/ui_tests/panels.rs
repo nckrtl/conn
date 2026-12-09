@@ -1410,8 +1410,10 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
     // Optional and inbox panels start unmounted.
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
-        #[cfg(feature = "panel-api")]
-        assert!(panel.api_for_test().is_none(), "api starts unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
+            "api-addon starts unmounted"
+        );
         #[cfg(feature = "panel-database")]
         assert!(
             panel.database_for_test().is_none(),
@@ -1463,31 +1465,32 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         );
     });
 
-    // Opening the API tab mounts only API.
-    #[cfg(feature = "panel-api")]
-    {
-        cx.update(|cx| {
-            app.update(cx, |app, cx| {
-                app.select_right_panel_tab(RightPanelTab::Api, cx);
-            })
-        });
-        render_frames(cx, window);
-        cx.read(|cx| {
-            let panel = app.read(cx).right_panel_for_test().read(cx);
-            assert!(panel.api_for_test().is_some(), "api mounted on tab open");
-            #[cfg(feature = "panel-database")]
-            assert!(
-                panel.database_for_test().is_none(),
-                "database stays unmounted"
-            );
-            #[cfg(feature = "panel-mcp")]
-            assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
-            assert!(
-                !panel.pull_requests_mounted_for_test(),
-                "pull requests inbox stays unmounted"
-            );
-        });
-    }
+    // Opening the legacy API tab normalizes to `api-addon` without mounting other optional panels.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Api, cx);
+        })
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let panel = app.read(cx).right_panel_for_test().read(cx);
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned()),
+            "legacy API tab normalizes to api-addon"
+        );
+        #[cfg(feature = "panel-database")]
+        assert!(
+            panel.database_for_test().is_none(),
+            "database stays unmounted"
+        );
+        #[cfg(feature = "panel-mcp")]
+        assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
+        assert!(
+            !panel.pull_requests_mounted_for_test(),
+            "pull requests inbox stays unmounted"
+        );
+    });
 
     // Opening PullRequests mounts only PullRequests.
     cx.update(|cx| {
@@ -1622,8 +1625,7 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
     // All lazy panels start unmounted.
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
-        #[cfg(feature = "panel-api")]
-        assert!(panel.api_for_test().is_none());
+        assert!(!panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID));
         assert!(panel.database_for_test().is_none());
         #[cfg(feature = "panel-mcp")]
         assert!(panel.mcp_for_test().is_none());
@@ -1656,8 +1658,10 @@ fn agent_panel_dispatch_mounts_only_target_lazy_panel_with_context(cx: &mut Test
     let other_owner = cx.read(|cx| app.read(cx).panel_owner_for_test("thread-other"));
     cx.read(|cx| {
         let panel = app.read(cx).right_panel_for_test().read(cx);
-        #[cfg(feature = "panel-api")]
-        assert!(panel.api_for_test().is_none(), "api stays unmounted");
+        assert!(
+            !panel.addon_mounted_for_test(crate::panels::addons::API_CLIENT_ADDON_ID),
+            "api-addon stays unmounted"
+        );
         #[cfg(feature = "panel-mcp")]
         assert!(panel.mcp_for_test().is_none(), "mcp stays unmounted");
         assert!(

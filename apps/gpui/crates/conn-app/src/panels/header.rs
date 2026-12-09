@@ -234,13 +234,12 @@ pub(crate) fn panel_menu_items(
     let api_in_native_slot = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
-        .filter(super::is_tab_enabled)
         .filter_map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // The API add-on takes the native API row's place and shortcut.
-            if tab == RightPanelTab::Api
-                && let Some(addon) = api_client
-            {
+            // The API add-on owns the API menu slot and shortcut (native conn-panel-api was
+            // retired in favor of the bundled `api-addon` web panel).
+            if tab == RightPanelTab::Api {
+                let addon = api_client?;
                 if !api_in_native_slot || (!has_project && addon.manifest.needs_project) {
                     return None;
                 }
@@ -253,6 +252,9 @@ pub(crate) fn panel_menu_items(
                     shortcut,
                     available,
                 });
+            }
+            if !super::is_tab_enabled(&tab) {
+                return None;
             }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
@@ -272,7 +274,7 @@ pub(crate) fn panel_menu_items(
             continue;
         }
         let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        if is_api && api_in_native_slot && super::is_tab_enabled(&RightPanelTab::Api) {
+        if is_api && api_in_native_slot {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());

@@ -13,6 +13,11 @@ use url::Host;
 /// Environment variable overriding the default `~/.conn/panels` scan root.
 pub(crate) const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
 
+/// Optional environment variable pointing directly at staged bundled panels during local dev
+/// or automation runs outside a macOS `.app` bundle.
+#[cfg(any(debug_assertions, feature = "automation"))]
+pub(crate) const BUNDLED_PANELS_DIR_ENV: &str = "CONN_BUNDLED_PANELS_DIR";
+
 /// Manifest filename expected inside each add-on folder.
 pub(crate) const MANIFEST_FILENAME: &str = "conn-panel.json";
 
@@ -678,8 +683,22 @@ pub(crate) fn bundled_panels_dir() -> Option<PathBuf> {
     if let Some(dir) = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow().clone()) {
         return dir;
     }
-    let exe = std::env::current_exe().ok()?;
-    bundled_panels_dir_for_exe(&exe)
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = bundled_panels_dir_for_exe(&exe)
+    {
+        return Some(dir);
+    }
+    #[cfg(any(debug_assertions, feature = "automation"))]
+    if let Ok(raw) = std::env::var(BUNDLED_PANELS_DIR_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.
@@ -2083,7 +2102,7 @@ mod tests {
         assert_eq!(api.manifest.name, "Custom API");
         assert!(api.manifest.needs_project);
         assert_eq!(api.manifest.settings.as_ref().unwrap()["view"], "saved");
-        assert_eq!(api.manifest.icon.as_deref(), Some("plug"));
+        assert_eq!(api.manifest.icon.as_deref(), Some("webhook"));
         assert_eq!(api.manifest.capabilities, ["api.send"]);
         assert!(
             api.manifest

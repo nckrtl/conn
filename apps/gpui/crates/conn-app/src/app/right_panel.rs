@@ -683,10 +683,9 @@ impl ConnApp {
         surface: PanelSurface,
         cx: &mut Context<'_, Self>,
     ) {
-        let surface = if self.shown_thread_has_project() || !self.surface_needs_project(&surface) {
-            surface
-        } else {
-            PanelSurface::Kind(RightPanelTab::Tasks)
+        let surface = match surface {
+            PanelSurface::Kind(tab) => PanelSurface::Kind(self.tab_for_shown_thread(tab)),
+            other => other,
         };
         self.right_panel_tabs.activate(surface);
         self.show_right_panel_surface(cx);
@@ -741,8 +740,14 @@ impl ConnApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, or Tasks when the shown thread has no project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`), or Tasks when the shown
+    /// thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
+        let tab = if tab == RightPanelTab::Api {
+            RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned())
+        } else {
+            tab
+        };
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {
             tab
         } else {
@@ -843,6 +848,7 @@ impl ConnApp {
         tab: RightPanelTab,
         cx: &mut Context<'_, Self>,
     ) {
+        let tab = self.tab_for_shown_thread(tab);
         if self.layout.right_panel_open && self.layout.right_panel_tab == tab {
             self.layout.right_panel_open = false;
             self.right_panel_maximized = false;
@@ -1000,17 +1006,16 @@ impl ConnApp {
     }
 }
 
-/// Resolves a menu letter to the surface it opens; `R` opens the API add-on where it replaces API.
+/// Resolves a menu letter to the surface it opens; `R` opens the API add-on (`api-addon`).
 #[must_use]
 pub(crate) fn resolve_menu_shortcut_tab(
     key: &str,
     addons: &[crate::panels::addons::PanelAddon],
 ) -> Option<RightPanelTab> {
     let tab = RightPanelTab::from_menu_shortcut(key)?;
-    if tab == RightPanelTab::Api
-        && let Some(addon) = crate::panels::api_client_addon(addons)
-    {
-        return Some(RightPanelTab::Addon(addon.manifest.id.clone()));
+    if tab == RightPanelTab::Api {
+        return crate::panels::api_client_addon(addons)
+            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
     }
     Some(tab)
 }

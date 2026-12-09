@@ -3357,25 +3357,14 @@ done
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );
         let head = "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
-        let app = auth.app_handle_for_test().unwrap().clone();
-        app.scope(async || {
-            laravel::db::query!(
-                "CREATE TRIGGER fail_http_auth_insert BEFORE INSERT ON auth_sessions
-                 BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END"
-            )
-            .statement()
-            .await
-        })
-        .await
+        auth.exec_sql_for_test(
+            "CREATE TRIGGER fail_http_auth_insert BEFORE INSERT ON auth_sessions
+             BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END",
+        )
         .unwrap();
         let (status, body) = call(addr, head, &form).await;
-        app.scope(async || {
-            laravel::db::query!("DROP TRIGGER fail_http_auth_insert")
-                .statement()
-                .await
-        })
-        .await
-        .unwrap();
+        auth.exec_sql_for_test("DROP TRIGGER fail_http_auth_insert")
+            .unwrap();
         assert_eq!(status, 500, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["reason"],
@@ -3658,14 +3647,8 @@ done
         );
 
         // Break `auth_meta` to force SQLite refresh errors on every authorization check.
-        let app = auth.app_handle_for_test().expect("app handle").clone();
-        app.scope(async || {
-            laravel::db::query!("DROP TABLE auth_meta")
-                .statement()
-                .await
-        })
-        .await
-        .expect("drop auth_meta");
+        auth.exec_sql_for_test("DROP TABLE auth_meta")
+            .expect("drop auth_meta");
 
         for (label, head) in [
             (

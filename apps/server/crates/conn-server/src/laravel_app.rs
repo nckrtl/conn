@@ -124,7 +124,7 @@ pub struct AppHandle {
     /// (empty in production; used by tests that mount extra Laravel probe routes).
     extra_routes: Arc<[String]>,
     /// Test-only: route DB operations through an unpaused helper runtime so `#[tokio::test(start_paused = true)]`
-    /// tests do not trip SQLx's `acquire_timeout` or Laravel's connection-parking sweep timer.
+    /// tests do not trip `laravel-rust`'s SQLite pool `connect`/`acquire` timeouts or connection-parking sweep timer.
     #[cfg(test)]
     use_test_runtime: bool,
 }
@@ -401,8 +401,12 @@ impl AppHandle {
         Ok(checkpointed)
     }
 
-    /// Gracefully closes the `app.sqlite` database pool during server shutdown.
+    /// Gracefully closes the `app.sqlite` database pool and any registered [`AuthStore`]
+    /// connection during server shutdown.
     pub async fn shutdown(&self) {
+        if let Some(auth) = self.auth_slot.get() {
+            auth.shutdown();
+        }
         #[cfg(test)]
         if self.use_test_runtime {
             run_on_test_runtime(async {
@@ -860,7 +864,7 @@ fn ensure_private_sqlite_file(db_path: &Path) -> io::Result<()> {
 }
 
 /// Tightens `<state-dir>/app.sqlite` and its live `-wal` / `-shm` sidecars to `0600` on Unix.
-fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
+pub(crate) fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

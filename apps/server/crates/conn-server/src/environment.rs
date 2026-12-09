@@ -96,7 +96,7 @@ impl Environment {
     }
 
     /// Same as [`Self::load`], reusing an already-booted [`crate::laravel_app::AppHandle`] for
-    /// `AuthStore` (`app.sqlite` + `laravel::cache`).
+    /// `AuthStore` (`app.sqlite`).
     pub fn load_with_app(
         state_dir: &Path,
         label: Option<String>,

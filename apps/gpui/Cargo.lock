@@ -6144,7 +6144,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "orbit-nats"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit?rev=47c0ccc0be4969cc8be485233dc0933660fa0cec#47c0ccc0be4969cc8be485233dc0933660fa0cec"
+source = "git+https://github.com/hardimpactdev/orbit-php?rev=47c0ccc0be4969cc8be485233dc0933660fa0cec#47c0ccc0be4969cc8be485233dc0933660fa0cec"
 dependencies = [
  "async-nats",
  "futures-util",

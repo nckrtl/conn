@@ -3432,6 +3432,23 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_legacy_thread_link_opens_in_the_app() {
+        let url = "conn://thread/team/task?environmentId=env";
+        assert_eq!(
+            click_targets(&format!("See {url} now.")),
+            vec![ClickTarget::DeepLink(url.to_owned())]
+        );
+        assert_eq!(
+            parse_deep_link(url),
+            Some(conn_desktop::control::DeepLink::Thread {
+                thread_id: "team/task".to_owned(),
+                environment_id: Some("env".to_owned()),
+            })
+        );
+        assert!(!opens_externally(url));
+    }
+
+    #[test]
     fn a_thread_link_in_inline_code_is_not_a_chip() {
         let spans = paragraph_spans("Run `conn://thread/env-1/thr-1` to see.");
         assert!(linked(&spans).is_empty());

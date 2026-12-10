@@ -145,11 +145,20 @@ pub enum ProsePart {
     ThreadLink(String),
 }
 
-const BARE_SCHEMES: [&str; 3] = ["conn://thread/", "t3-thread://v2/", "t3-thread://v1/"];
+const BARE_SCHEMES: [&str; 4] = [
+    "conn://thread/",
+    "conn-dev://thread/",
+    "t3-thread://v2/",
+    "t3-thread://v1/",
+];
 
 /// Splits `text` around the thread links written out in it (a bare `conn://thread/e/t`). A link
 /// ends where whitespace or a bracket does; a sentence's closing punctuation stays out of it.
 /// Text with no link comes back as one part.
+///
+/// A part is any link that names a thread and its environment: a thread link, or a deep link the
+/// app opens as one (`conn://thread/team/task?environmentId=env`), which a click hands to the
+/// app rather than the system. A bare `conn://thread/<id>` names no environment and stays text.
 #[must_use]
 pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
     let mut parts = Vec::new();
@@ -167,7 +176,7 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
             .find(conn_desktop::control::is_thread_link_terminator)
             .map_or(text.len(), |offset| start + offset);
         let candidate = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ']']);
-        if after_word && parse_thread_link(candidate).is_some() {
+        if after_word && names_a_thread(candidate) {
             if plain_from < start {
                 parts.push(ProsePart::Text(text[plain_from..start].to_owned()));
             }
@@ -182,6 +191,19 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
         parts.push(ProsePart::Text(text[plain_from..].to_owned()));
     }
     parts
+}
+
+/// Whether a whole link names a thread on an environment: a thread link, or a deep link that
+/// opens one.
+fn names_a_thread(link: &str) -> bool {
+    parse_thread_link(link).is_some()
+        || matches!(
+            conn_desktop::control::parse_deep_link(link),
+            Some(conn_desktop::control::DeepLink::Thread {
+                environment_id: Some(_),
+                ..
+            })
+        )
 }
 
 /// The byte offset of the first thread link scheme in `text` from `from`.
@@ -343,6 +365,19 @@ mod tests {
                 ProsePart::Text("(".to_owned()),
                 ProsePart::ThreadLink("conn://thread/e1/t1".to_owned()),
                 ProsePart::Text(") and conn://thread/only-one".to_owned()),
+            ]
+        );
+        // A link whose query names the environment is one too, up to the sentence's end.
+        assert_eq!(
+            split_bare_links(
+                "Open conn://thread/team/task?environmentId=env. Or conn-dev://thread/e1/t1!"
+            ),
+            vec![
+                ProsePart::Text("Open ".to_owned()),
+                ProsePart::ThreadLink("conn://thread/team/task?environmentId=env".to_owned()),
+                ProsePart::Text(". Or ".to_owned()),
+                ProsePart::ThreadLink("conn-dev://thread/e1/t1".to_owned()),
+                ProsePart::Text("!".to_owned()),
             ]
         );
         // Inside a longer URL it is not a link of its own.

@@ -99,13 +99,20 @@ pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
 /// not a thread link.
 #[must_use]
 pub fn parse_thread_link(raw: &str) -> Option<ThreadLink> {
+    read_thread_link(raw, is_thread_link_terminator)
+}
+
+/// [`parse_thread_link`] with `ends` naming the characters no id may hold. Prose needs every
+/// [`is_thread_link_terminator`]; a link that is already whole, such as a Markdown destination,
+/// only rules out whitespace, so an id may hold `)` or a quote.
+fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     let raw = raw.trim();
     let prefix = THREAD_LINK_PREFIXES.iter().find(|prefix| {
         raw.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })?;
     let rest = &raw[prefix.len()..];
-    if rest.chars().any(is_thread_link_terminator) {
+    if rest.chars().any(ends) {
         return None;
     }
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
@@ -128,13 +135,14 @@ pub fn parse_thread_link(raw: &str) -> Option<ThreadLink> {
 }
 
 /// Parses a `conn://`, `conn-dev://`, `t3code://`, or `t3code-dev://` URL, or a thread link
-/// ([`parse_thread_link`]).
+/// ([`parse_thread_link`], whose ids may here hold `)` or a quote, as the Conn Server writes
+/// them: taken as written, never decoded).
 ///
 /// Returns `None` for non-Conn URLs, malformed percent-encoding, or unrelated routes (such as
 /// sign-in callbacks like `conn://app/welcome`).
 #[must_use]
 pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
-    if let Some(link) = parse_thread_link(raw) {
+    if let Some(link) = read_thread_link(raw, char::is_whitespace) {
         return Some(DeepLink::Thread {
             thread_id: link.thread_id,
             environment_id: link.environment_id,
@@ -160,34 +168,19 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
             }
         }
         "thread" => {
-            // `thread/<threadId>`, or `thread/<environmentId>/<threadId>` with an id that
-            // `parse_thread_link` turned down for a character Markdown wraps links in, such as
-            // `)`. A deeper path names no thread.
             let trimmed = parsed.path().trim_matches('/');
-            let (path_environment, thread_id) = match trimmed.split_once('/') {
-                None => (None, trimmed),
-                Some((environment, thread)) if !thread.contains('/') => (Some(environment), thread),
-                Some(_) => return None,
-            };
-            let thread_id = percent_decode_utf8(thread_id)?;
+            if trimmed.is_empty() {
+                return None;
+            }
+            let thread_id = percent_decode_utf8(trimmed)?;
             let thread_id = thread_id.trim();
             if thread_id.is_empty() {
                 return None;
             }
-            let env = match path_environment {
-                Some(environment) => {
-                    let environment = percent_decode_utf8(environment)?;
-                    let environment = environment.trim();
-                    if environment.is_empty() {
-                        return None;
-                    }
-                    Some(environment.to_owned())
-                }
-                None => query_param(
-                    &parsed,
-                    &["environmentId", "environment", "node", "instance"],
-                ),
-            };
+            let env = query_param(
+                &parsed,
+                &["environmentId", "environment", "node", "instance"],
+            );
             Some(DeepLink::Thread {
                 thread_id: thread_id.to_owned(),
                 environment_id: env,
@@ -810,33 +803,51 @@ mod tests {
         assert_eq!(parse_deep_link("t3-thread://v2/env-1/thr-9"), expected);
     }
 
+    fn thread(environment_id: Option<&str>, thread_id: &str) -> Option<DeepLink> {
+        Some(DeepLink::Thread {
+            thread_id: thread_id.to_owned(),
+            environment_id: environment_id.map(str::to_owned),
+        })
+    }
+
     #[test]
-    fn deep_links_read_a_two_segment_thread_path_the_thread_link_turned_down() {
+    fn deep_links_take_a_thread_link_id_with_a_parenthesis_as_written() {
+        // The Conn Server writes ids verbatim (`conn-mcp` `links.rs`), in `<…>` when they hold a
+        // parenthesis; Markdown hands the link on without the brackets.
         assert_eq!(
             parse_deep_link("conn://thread/env-1/thr(1)"),
-            Some(DeepLink::Thread {
-                thread_id: "thr(1)".to_owned(),
-                environment_id: Some("env-1".to_owned()),
-            })
+            thread(Some("env-1"), "thr(1)")
         );
         assert_eq!(
-            parse_deep_link("t3code://thread/env-1/thr-9"),
-            Some(DeepLink::Thread {
-                thread_id: "thr-9".to_owned(),
-                environment_id: Some("env-1".to_owned()),
-            })
+            parse_deep_link("conn://thread/env-1/thread%2F(1)"),
+            thread(Some("env-1"), "thread%2F(1)")
         );
+        assert_eq!(
+            parse_deep_link("conn://thread/env:one/it's\"x\"?a=1"),
+            thread(Some("env:one"), "it's\"x\"")
+        );
+        assert_eq!(
+            parse_deep_link("t3-thread://v1/thr(1)"),
+            thread(None, "thr(1)")
+        );
+        // Prose still ends a link at the parenthesis.
+        assert_eq!(parse_thread_link("conn://thread/env-1/thr(1)"), None);
+    }
+
+    #[test]
+    fn deep_links_keep_reading_older_thread_paths() {
         assert_eq!(
             parse_deep_link("conn://thread/thr-9"),
-            Some(DeepLink::Thread {
-                thread_id: "thr-9".to_owned(),
-                environment_id: None,
-            })
+            thread(None, "thr-9")
         );
-        assert_eq!(parse_deep_link("conn://thread/env-1/a/b"), None);
-        assert_eq!(parse_deep_link("conn://thread/env-1/a/b(1)"), None);
-        assert_eq!(parse_deep_link("conn://thread/%E0%A4%A/thr(1)"), None);
-        assert_eq!(parse_deep_link("conn://thread/%20/thr(1)"), None);
+        assert_eq!(
+            parse_deep_link("conn://thread/org/team/task?environmentId=env"),
+            thread(Some("env"), "org/team/task")
+        );
+        assert_eq!(
+            parse_deep_link("t3code://thread/a%20b?node=nick"),
+            thread(Some("nick"), "a b")
+        );
     }
 
     #[test]

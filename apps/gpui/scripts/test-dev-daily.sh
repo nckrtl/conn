@@ -247,6 +247,7 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   cp -R "$schemes" "$repo/schemes-before.app"
   for bad in "CONN_URL_SCHEMES=" "CONN_URL_SCHEMES=Conn" "CONN_URL_SCHEMES=conn://" \
     "CONN_URL_SCHEMES=conn https" "CONN_URL_SCHEMES=1conn" "CONN_URL_SCHEMES=conn</string>" \
+    $'CONN_URL_SCHEMES=conn\nconn-dev' $'CONN_URL_SCHEMES=conn\nhttp' $'CONN_URL_SCHEMES=conn\r' \
     "CONN_CLAIM_URL_SCHEMES=yes"; do
     calls="$(wc -l < "$repo/cargo.log")"
     if run_daily "$repo" "$schemes" "$bad"; then

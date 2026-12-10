@@ -92,6 +92,10 @@ done
 
 # The URL schemes the bundle declares, and whether the install makes it their default handler.
 # Naming schemes says which app should own them, so it claims them unless told not to.
+# `read` stops at the first line break, so a second line would go unread and unchecked.
+case "${CONN_URL_SCHEMES-}" in
+  *$'\n'* | *$'\r'*) die "CONN_URL_SCHEMES must be one line; separate the schemes with spaces" ;;
+esac
 read -r -a URL_SCHEMES <<< "${CONN_URL_SCHEMES-conn-dev}"
 (( ${#URL_SCHEMES[@]} > 0 )) || die "CONN_URL_SCHEMES is empty; name at least one URL scheme"
 SCHEME_PATTERN='^[a-z][a-z0-9.+-]*$'

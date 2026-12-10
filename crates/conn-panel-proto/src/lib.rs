@@ -102,14 +102,48 @@ impl ColorScheme {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BrowserCmd {
-    Navigate { url: String },
+    Navigate {
+        url: String,
+    },
     Back,
     Forward,
     Reload,
     Stop,
-    SetAppearance { scheme: ColorScheme },
+    SetAppearance {
+        scheme: ColorScheme,
+    },
     OpenDevTools,
-    OpenExternal { url: String },
+    /// Open the page in the system browser. Only a URL [`opens_in_system_browser`] accepts.
+    OpenExternal {
+        url: String,
+    },
+}
+
+/// Whether a browser panel page may go to the system browser ([`BrowserCmd::OpenExternal`]): an
+/// `http(s)` page, or a local HTML file (`file:///…/page.html`) opened from the address bar. The
+/// panel offers "Open in system browser" only for these and the host opens only these, so the
+/// system is never handed a `conn://`, `javascript:` or `data:` URL, or a local app.
+#[must_use]
+pub fn opens_in_system_browser(url: &str) -> bool {
+    let url = url.trim();
+    if url.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|authority| !authority.is_empty());
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        let path = rest.split(['?', '#']).next().unwrap_or_default();
+        let lower = path.to_ascii_lowercase();
+        return path.starts_with('/') && (lower.ends_with(".html") || lower.ends_with(".htm"));
+    }
+    false
 }
 
 /// Closed set of superheroicons glyphs available to declarative panel children.
@@ -268,6 +302,38 @@ pub fn decode_line<T: DeserializeOwned>(line: &str) -> Result<T, serde_json::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_pages_and_local_html_files_go_to_the_system_browser() {
+        for url in [
+            "https://example.com/a?b#c",
+            "HTTP://localhost:3000",
+            "file:///Users/me/report.html",
+            "file:///tmp/Page.HTM#top",
+        ] {
+            assert!(opens_in_system_browser(url), "{url}");
+        }
+        for url in [
+            "conn://thread/env-1/thr-1",
+            "conn-dev://workspace/",
+            "t3code://workspace/x",
+            "t3-thread://v2/env-1/thr-1",
+            "javascript://%0Aalert(1)",
+            "data:text/html,<p>x</p>",
+            "about:blank",
+            "blob:https://example.com/1",
+            "file:///Applications/Calculator.app",
+            "file:///tmp/notes.txt",
+            "file://server/share/a.html",
+            "file:///tmp/a.html.app",
+            "https://",
+            "https:///path",
+            "https://exa mple.com",
+            "",
+        ] {
+            assert!(!opens_in_system_browser(url), "{url}");
+        }
+    }
 
     #[test]
     fn outbound_render_tree_roundtrips_as_ndjson() {

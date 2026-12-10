@@ -1578,9 +1578,10 @@ impl DeclarativeBrowserPanel {
     ) {
         match command {
             BrowserCmd::OpenExternal { url } => {
-                // A page names any scheme; only a web page goes to the system browser.
+                // The panel offers the row for these URLs only; the host checks again, so no other
+                // scheme reaches the system.
                 #[cfg(not(any(test, feature = "test-support")))]
-                if conn_desktop::control::is_web_url(&url) {
+                if conn_panel_proto::opens_in_system_browser(&url) {
                     cx.open_url(&url);
                 }
                 #[cfg(any(test, feature = "test-support"))]

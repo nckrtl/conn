@@ -3438,12 +3438,29 @@ mod tests {
         .to_string()
     }
 
+    /// A `GET /api/v1/nodes` row: a host Node whose Conn server is `id` at `url`.
     fn orbit_row(id: &str, label: &str, url: &str) -> Value {
-        json!({"environment_id": id, "label": label, "url": url, "server_version": "0.6.0",
-            "registered_by": null, "registered_at": "2026-12-01T00:00:00Z",
-            "admin_session_expires_at": "2027-12-01T00:00:00.000Z", "status": "registered",
-            "cleanup_pending": false, "cleanup_version": 1, "instance_id": null,
-            "power_state": null, "roles": [], "is_primary_agent": false})
+        json!({"name": label, "host": "10.44.0.9", "roles": [], "online": true,
+            "conn": {"environment_id": id, "label": label, "url": url,
+                "is_primary_agent": false}})
+    }
+
+    /// Whether `path` is one of Orbit's two environment lists.
+    fn is_listing(path: &str) -> bool {
+        path.starts_with("/api/v1/nodes?") || path.starts_with("/api/v1/instances?")
+    }
+
+    /// Orbit's answer to a list: `nodes` on the Node list, `instances` on the Instance list.
+    fn listing(path: &str, nodes: Vec<Value>, instances: Vec<Value>) -> (u16, String) {
+        let rows = if path.starts_with("/api/v1/nodes?") {
+            nodes
+        } else {
+            instances
+        };
+        (
+            200,
+            json!({"data": rows, "meta": {"next_cursor": null}}).to_string(),
+        )
     }
 
     /// Peer links on a fresh state folder, with `settings` when given and `orbit`.
@@ -3554,20 +3571,23 @@ mod tests {
         let own_id = own.clone();
         let listed_url = url.clone();
         let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-            assert_eq!(path, "/api/v1/conn/environments");
-            let mut asleep = orbit_row("environment:asleep", "Asleep", &dead);
-            asleep["power_state"] = json!("stopped");
-            asleep["instance_id"] = json!(9);
+            assert!(is_listing(path), "{path}");
+            let asleep = json!({"id": 9, "name": "Asleep", "status": "active",
+                "power": "asleep", "project": "conn",
+                "conn": {"environment_id": "environment:asleep", "url": dead}});
             let own = own_id.lock().unwrap().clone();
-            Ok((
-                200,
-                json!({"data": [
+            Ok(listing(
+                path,
+                vec![
                     orbit_row(PEER, "Peer from Orbit", &listed_url),
                     orbit_row(&own, "Here", "https://here.test"),
+                    json!({"name": "no-server", "conn": null}),
+                    json!({"environment_id": "environment:odd"}),
+                ],
+                vec![
                     asleep,
-                    {"environment_id": "environment:odd"},
-                ], "meta": {}})
-                .to_string(),
+                    json!({"id": 10, "name": "off", "status": "active", "conn": null}),
+                ],
             ))
         });
         let peers = links_with_orbit(
@@ -3689,11 +3709,11 @@ mod tests {
             let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
             let asked: Asked = Arc::default();
             let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-                if path == "/api/v1/conn/environments" {
+                if is_listing(path) {
                     return if gateway_fails {
                         Err("connection refused".into())
                     } else {
-                        Ok((200, json!({"data": [], "meta": {}}).to_string()))
+                        Ok(listing(path, vec![], vec![]))
                     };
                 }
                 assert_eq!(path, session_path());
@@ -3721,7 +3741,13 @@ mod tests {
                 probes.load(std::sync::atomic::Ordering::SeqCst) > probes_before,
                 "environment listing must probe the held URL"
             );
-            assert_eq!(*asked.lock().unwrap(), ["/api/v1/conn/environments"]);
+            // Only Orbit's lists are read; a failed one ends the listing early.
+            let asked = asked.lock().unwrap().clone();
+            assert!(asked.contains(&"/api/v1/nodes?limit=200".to_owned()));
+            assert!(asked.iter().all(|p| is_listing(p)), "{asked:?}");
+            if !gateway_fails {
+                assert_eq!(asked.len(), 2, "{asked:?}");
+            }
             let stored = peers.read_rows().await.unwrap();
             assert_eq!(stored[0].access, "auto");
             assert!(stored[0].expired(now_ms()));
@@ -3920,6 +3946,50 @@ mod tests {
             peers.cached_held(PEER).unwrap().token,
             Secret::new("held-2")
         );
+    }
+
+    /// Orbit may hand out a held session without an end (`"expires_at": null`). It is kept
+    /// and reused without another Gateway read, shown with the latest end the wire allows,
+    /// and read again once the environment refuses its bearer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_session_without_an_end_is_kept_until_refused() {
+        let accepted = accepting(&["held-1"]);
+        let url = orbit_peer(accepted.clone(), Arc::default()).await;
+        let asked: Asked = Arc::default();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
+            if is_listing(path) {
+                return Ok(listing(path, vec![], vec![]));
+            }
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok((
+                200,
+                json!({"data": {"environment_id": PEER, "url": url, "token_type": "Bearer",
+                    "access_token": format!("held-{n}"), "expires_at": null}})
+                .to_string(),
+            ))
+        });
+        let peers = links_with_orbit(
+            "orbit-open-ended",
+            None,
+            Some(OrbitAccess::with_transport(transport)),
+        );
+        peers.call(workflow_stop()).await.unwrap();
+        peers.call(workflow_stop()).await.unwrap();
+        assert_eq!(session_reads(&asked), 1, "the open-ended session is reused");
+        let held = peers.cached_held(PEER).unwrap();
+        assert_eq!(held.expires_at_ms, crate::orbit_link::NO_EXPIRY_MS);
+        *accepted.lock().unwrap() = ["held-2".to_owned()].into();
+        peers.call(workflow_stop()).await.unwrap();
+        assert_eq!(session_reads(&asked), 2, "a refused bearer is read again");
+        assert_eq!(
+            peers.cached_held(PEER).unwrap().token,
+            Secret::new("held-2")
+        );
+        store_link(&peers, dead_url(), now_ms() - 1).await;
+        let links = peers.list().await.unwrap();
+        assert_eq!(links[0]["expiresAt"], "+275760-09-13T00:00:00.000Z");
+        assert_eq!(links[0]["status"], "reachable");
     }
 
     /// Callers for one environment with no session in memory share one Gateway read.
@@ -4273,8 +4343,8 @@ mod tests {
         let url = orbit_peer(accepting(&["held-1"]), sent).await;
         let held_url = url.clone();
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-            if path == "/api/v1/conn/environments" {
-                return Ok((200, json!({"data": [], "meta": {}}).to_string()));
+            if is_listing(path) {
+                return Ok(listing(path, vec![], vec![]));
             }
             Ok((200, held_json(&held_url, "held-1")))
         });
@@ -4459,11 +4529,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_skips_a_link_without_its_token() {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, |path| {
-            assert_eq!(path, "/api/v1/conn/environments");
-            Ok((
-                200,
-                json!({"data": [orbit_row(PEER, "Peer", "https://peer.test")], "meta": {}})
-                    .to_string(),
+            assert!(is_listing(path), "{path}");
+            Ok(listing(
+                path,
+                vec![orbit_row(PEER, "Peer", "https://peer.test")],
+                vec![],
             ))
         });
         let peers = links_with_orbit(
@@ -4492,7 +4562,7 @@ mod tests {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let held_url = url.clone();
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-            if path == "/api/v1/conn/environments" {
+            if is_listing(path) {
                 return Err("down".into());
             }
             Ok((200, held_json(&held_url, "held-1")))
@@ -4591,12 +4661,12 @@ mod tests {
     /// environment out, `/mcp`'s preflight knows nothing of it, never the link's narrow access.
     #[tokio::test(flavor = "current_thread")]
     async fn preflight_knows_nothing_of_a_tokenless_link_orbit_misses() {
-        for listing in [None, Some(json!([]))] {
+        for rows in [None, Some(Vec::<Value>::new())] {
             let transport = fake_gateway(Arc::default(), Duration::ZERO, move |path| {
-                assert_eq!(path, "/api/v1/conn/environments");
-                match &listing {
+                assert!(is_listing(path), "{path}");
+                match &rows {
                     None => Err("down".into()),
-                    Some(rows) => Ok((200, json!({"data": rows, "meta": {}}).to_string())),
+                    Some(rows) => Ok(listing(path, rows.clone(), vec![])),
                 }
             });
             let peers = links_with_orbit(

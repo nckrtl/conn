@@ -2420,6 +2420,7 @@ impl PumpState {
                 // Only an open thread's header is drawn.
                 let open = self.open_threads.contains(&thread_id);
                 let meta_before = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
+                let agents_before = self.agent_records(&thread_id);
                 let applying = Instant::now();
                 let changed = self
                     .engine
@@ -2432,8 +2433,9 @@ impl PumpState {
                     }
                     self.update_thread_run_meta(&thread_id, state);
                 }
-                // A parent's record carries its subagents' state, which the thread list shows.
-                if changed && self.lists_agents_of(&thread_id) {
+                // A parent's record carries its subagents' state, which the thread list shows:
+                // only a change to those records reaches the list, not every streamed event.
+                if changed && self.agent_records(&thread_id) != agents_before {
                     self.mark_shell();
                     self.sync_agent_watch();
                 }
@@ -2582,19 +2584,18 @@ impl PumpState {
         self.mark_shell();
     }
 
-    /// Whether `thread_id` has a child in the shell whose state the thread list reads from this
-    /// thread's record: a native subagent with no run of its own, or a child waiting on work on
-    /// another machine.
-    fn lists_agents_of(&self, thread_id: &str) -> bool {
-        let is_child = self
-            .shell
-            .thread(thread_id)
-            .is_some_and(|thread| thread.lineage.parent_thread_id.is_some());
-        is_child
-            || self
-                .shell
-                .every_thread()
-                .any(|child| child.lineage.parent_thread_id.as_deref() == Some(thread_id))
+    /// What the thread list reads from `thread_id`'s record: each subagent record's id, status and
+    /// remote child. Empty for a thread with none or not in memory, so it costs nothing for most.
+    fn agent_records(
+        &self,
+        thread_id: &str,
+    ) -> Vec<(String, conn_state::TurnItemStatus, Option<(String, String)>)> {
+        self.thread(thread_id).map_or_else(Vec::new, |thread| {
+            thread
+                .current_subagents()
+                .map(|r| (r.id.clone(), r.status, r.remote_child.clone()))
+                .collect()
+        })
     }
 
     /// The thread as the engine holds it in memory.

@@ -239,6 +239,52 @@ fn open_in_database_emits_the_query_with_its_bindings(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_source_link_asks_for_the_files_panel_only_inside_the_project(cx: &mut TestAppContext) {
+    let (_window, bar) = mount(cx);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|cx| {
+        cx.subscribe(&bar, move |_, event: &WebToolbarEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+        bar.update(cx, |bar, cx| {
+            // No project root yet: nothing opens and no link is clickable.
+            assert!(!bar.can_open_source());
+            assert_eq!(bar.source_link_target("app/X.php", Some(4)), None);
+            bar.open_source("app/X.php:4", cx);
+            // A root on another machine (an Orbit container) need not exist on this Mac.
+            bar.set_project_root(Some("/home/orbit/workspaces/app".into()), cx);
+            assert!(bar.can_open_source());
+            assert_eq!(
+                bar.source_link_target("/home/orbit/workspaces/app/app/X.php", Some(4))
+                    .as_deref(),
+                Some("/home/orbit/workspaces/app/app/X.php:4")
+            );
+            assert_eq!(bar.source_link_target("/etc/passwd", Some(1)), None);
+            assert_eq!(bar.source_link_target("../secret.php", None), None);
+            bar.open_source("/home/orbit/workspaces/app/app/X.php:4", cx);
+            bar.open_source("resources/js/Pages/Home.vue", cx);
+            bar.open_source("/etc/passwd:1", cx);
+            bar.open_source("../../etc/passwd", cx);
+        });
+    });
+    assert_eq!(
+        &*seen.borrow(),
+        &[
+            WebToolbarEvent::OpenSource {
+                file: "app/X.php".to_owned(),
+                line: Some(4),
+            },
+            WebToolbarEvent::OpenSource {
+                file: "resources/js/Pages/Home.vue".to_owned(),
+                line: None,
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn the_orbit_panel_renders_every_tab_for_a_known_instance(cx: &mut TestAppContext) {
     use conn_web_toolbar::orbit::{
         Dependency, OrbitDependencies, OrbitPage, OrbitProcess, ProcessStatus,

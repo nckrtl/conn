@@ -21,7 +21,6 @@ use gpui_kit::{
 use super::selection::MessageMenuRequest;
 use super::{ChatEvent, ChatView};
 use crate::a11y::ConnA11yExt as _;
-use crate::header::details_card::EditorTarget;
 use crate::panels::file_path;
 use crate::pr_link::{now_epoch_ms, parse_change_request_url};
 use crate::sidebar::thread_menu::{
@@ -42,8 +41,6 @@ pub(crate) enum LinkMenuAction {
     CopyLink,
     /// File link: `Preview media` (`preview-media`).
     PreviewMedia,
-    /// File link: `Open in <editor>` (`open`).
-    OpenInEditor(EditorTarget),
     /// File link: `Open in integrated browser` for an HTML page or a PDF (`open-in-browser`).
     OpenFileInBrowser,
     /// File link: `Reveal in Finder` (`reveal`).
@@ -75,11 +72,6 @@ impl LinkMenuAction {
             Self::OpenInApp => "Open",
             Self::CopyLink => "Copy Link",
             Self::PreviewMedia => "Preview media",
-            // `openInEditorMenuLabel`: the editor's name, or `Open in editor` for none.
-            Self::OpenInEditor(EditorTarget::Cursor) => "Open in Cursor",
-            Self::OpenInEditor(EditorTarget::VsCode) => "Open in VS Code",
-            Self::OpenInEditor(EditorTarget::Zed) => "Open in Zed",
-            Self::OpenInEditor(EditorTarget::Finder) => "Open in editor",
             Self::RevealInFinder => "Reveal in Finder",
             Self::CopyRelativePath => "Copy relative path",
             Self::CopyFullPath => "Copy full path",
@@ -95,7 +87,6 @@ impl LinkMenuAction {
             Self::OpenInApp => "chat.link-menu.open-in-app",
             Self::CopyLink => "chat.link-menu.copy-link",
             Self::PreviewMedia => "chat.file-menu.preview-media",
-            Self::OpenInEditor(_) => "chat.file-menu.open",
             Self::OpenFileInBrowser => "chat.file-menu.open-in-browser",
             Self::RevealInFinder => "chat.file-menu.reveal",
             Self::CopyRelativePath => "chat.file-menu.copy-relative",
@@ -114,10 +105,8 @@ pub(crate) struct FileMenuFacts {
     pub(crate) has_thread: bool,
     /// The thread's server can sign a URL for the Browser panel (`isPreviewAvailableFor`).
     pub(crate) browser_ready: bool,
-    /// The file is on this Mac, so the shell can open and reveal it (`canUseShellActions`).
+    /// The file is on this Mac, so Finder can reveal it (`canUseShellActions`).
     pub(crate) local: bool,
-    /// The editor `Open in` uses (`usePreferredEditor`).
-    pub(crate) editor: EditorTarget,
 }
 
 /// Image and video extensions `mediaMimeTypeFromExtension` knows (`canPreviewMedia`).
@@ -146,18 +135,15 @@ fn is_browser_preview_path(path: &str) -> bool {
 }
 
 /// The rows of a workspace file link's menu, in `showFileContextMenu`'s order: `Preview media`
-/// (a media file in an open thread), `Open in <editor>` (a file on this Mac), `Open in integrated
-/// browser` (an HTML page or PDF in a thread whose browser is ready), `Reveal in Finder` (a file
-/// on this Mac), then `Copy relative path` and `Copy full path`. A workspace file link always has
+/// (a media file in an open thread), `Open in integrated browser` (an HTML page or PDF in a thread
+/// whose browser is ready), `Reveal in Finder` (a file on this Mac), then `Copy relative path` and
+/// `Copy full path`. A left-click opens the file in Conn's Files panel. A workspace file link always has
 /// a workspace-relative path, so web's `workspaceRelativePath !== null` check always holds.
 #[must_use]
 pub(crate) fn file_menu_items(path: &str, facts: FileMenuFacts) -> Vec<LinkMenuAction> {
-    let mut items = Vec::with_capacity(6);
+    let mut items = Vec::with_capacity(5);
     if facts.has_thread && is_media_path(path) {
         items.push(LinkMenuAction::PreviewMedia);
-    }
-    if facts.local {
-        items.push(LinkMenuAction::OpenInEditor(facts.editor));
     }
     if facts.browser_ready && is_browser_preview_path(path) {
         items.push(LinkMenuAction::OpenFileInBrowser);
@@ -168,22 +154,6 @@ pub(crate) fn file_menu_items(path: &str, facts: FileMenuFacts) -> Vec<LinkMenuA
     items.push(LinkMenuAction::CopyRelativePath);
     items.push(LinkMenuAction::CopyFullPath);
     items
-}
-
-/// The `open` arguments that open `absolute` in `editor` (`open -a <App> <path>`, or in its default
-/// application for Finder).
-fn open_args(editor: EditorTarget, absolute: &str) -> Vec<String> {
-    match editor.app_name() {
-        Some(app) => vec!["-a".to_owned(), app.to_owned(), absolute.to_owned()],
-        None => vec![absolute.to_owned()],
-    }
-}
-
-/// Runs `open` with `args` on this Mac.
-fn run_open(args: &[String]) {
-    if let Err(error) = std::process::Command::new("open").args(args).spawn() {
-        eprintln!("open {args:?}: {error}");
-    }
 }
 
 /// Whether a pull request link can be tied to, or cut from, the open thread.
@@ -372,7 +342,6 @@ impl ChatView {
             has_thread,
             browser_ready: has_thread && self.connection.is_some(),
             local,
-            editor: EditorTarget::resolve(self.preferred_editor),
         };
         let items = file_menu_items(path, facts);
         self.show_menu(path.to_owned(), items, position, window, cx);
@@ -545,11 +514,8 @@ impl ChatView {
                     relative: false,
                 }))
             }
-            LinkMenuAction::OpenInEditor(editor) => {
-                run_open(&open_args(editor, &self.absolute_file_path(&href, false)));
-            }
             LinkMenuAction::RevealInFinder => {
-                run_open(&["-R".to_owned(), self.absolute_file_path(&href, false)]);
+                conn_ui::finder::reveal_in_finder(&self.absolute_file_path(&href, false));
             }
             LinkMenuAction::OpenFileInBrowser => self.open_file_in_browser(&href, cx),
             LinkMenuAction::CopyRelativePath => {
@@ -924,7 +890,6 @@ mod tests {
             has_thread,
             browser_ready,
             local,
-            editor: EditorTarget::Cursor,
         }
     }
 
@@ -936,15 +901,10 @@ mod tests {
     }
 
     #[test]
-    fn a_source_file_on_this_mac_gets_open_reveal_and_both_copies() {
+    fn a_source_file_on_this_mac_gets_reveal_and_both_copies() {
         assert_eq!(
             file_labels("src/foo.rs:42", facts(true, true, true)),
-            vec![
-                "Open in Cursor",
-                "Reveal in Finder",
-                "Copy relative path",
-                "Copy full path",
-            ]
+            vec!["Reveal in Finder", "Copy relative path", "Copy full path",]
         );
     }
 
@@ -962,7 +922,6 @@ mod tests {
             file_labels("docs/shot.PNG", facts(true, false, true)),
             vec![
                 "Preview media",
-                "Open in Cursor",
                 "Reveal in Finder",
                 "Copy relative path",
                 "Copy full path",
@@ -970,23 +929,17 @@ mod tests {
         );
         assert_eq!(
             file_labels("docs/clip.mp4:3", facts(false, false, true)),
-            vec![
-                "Open in Cursor",
-                "Reveal in Finder",
-                "Copy relative path",
-                "Copy full path",
-            ],
+            vec!["Reveal in Finder", "Copy relative path", "Copy full path",],
             "without a thread there is no panel to preview in"
         );
     }
 
     #[test]
-    fn an_html_page_or_pdf_offers_the_integrated_browser_between_open_and_reveal() {
+    fn an_html_page_or_pdf_offers_the_integrated_browser_before_reveal() {
         for path in ["site/index.html", "site/a.htm:7", "docs/spec.pdf"] {
             assert_eq!(
                 file_labels(path, facts(true, true, true)),
                 vec![
-                    "Open in Cursor",
                     "Open in integrated browser",
                     "Reveal in Finder",
                     "Copy relative path",
@@ -997,12 +950,7 @@ mod tests {
         }
         assert_eq!(
             file_labels("site/index.html", facts(true, false, true)),
-            vec![
-                "Open in Cursor",
-                "Reveal in Finder",
-                "Copy relative path",
-                "Copy full path",
-            ],
+            vec!["Reveal in Finder", "Copy relative path", "Copy full path",],
             "the server cannot sign the page for the browser yet"
         );
         assert!(
@@ -1012,29 +960,17 @@ mod tests {
     }
 
     #[test]
-    fn the_open_row_names_the_editor() {
-        let label = |editor| {
-            file_menu_items(
-                "a.rs",
-                FileMenuFacts {
-                    editor,
-                    ..facts(true, true, true)
-                },
-            )[0]
-            .label()
-        };
-        assert_eq!(label(EditorTarget::VsCode), "Open in VS Code");
-        assert_eq!(label(EditorTarget::Zed), "Open in Zed");
-        assert_eq!(label(EditorTarget::Finder), "Open in editor");
-    }
-
-    #[test]
-    fn an_editor_opens_the_file_with_its_app_and_finder_with_the_default() {
-        assert_eq!(
-            open_args(EditorTarget::VsCode, "/w/a.rs"),
-            vec!["-a", "Visual Studio Code", "/w/a.rs"]
-        );
-        assert_eq!(open_args(EditorTarget::Finder, "/w/a.rs"), vec!["/w/a.rs"]);
+    fn no_file_menu_offers_an_external_editor() {
+        for path in ["src/foo.rs", "docs/shot.png", "site/index.html"] {
+            for local in [true, false] {
+                let labels = file_labels(path, facts(true, true, local));
+                assert!(
+                    labels.iter().all(|label| !label.starts_with("Open in ")
+                        || *label == "Open in integrated browser"),
+                    "{path}: {labels:?}"
+                );
+            }
+        }
     }
 
     #[test]

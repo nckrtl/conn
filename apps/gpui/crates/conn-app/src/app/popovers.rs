@@ -546,8 +546,7 @@ impl ConnApp {
         let details = &mut self.thread_details;
         if details.copy_menu.take().is_some() {
             changed = true;
-        } else if details.open_in_menu_open || details.scripts_menu_open {
-            details.open_in_menu_open = false;
+        } else if details.scripts_menu_open {
             details.scripts_menu_open = false;
             changed = true;
         }

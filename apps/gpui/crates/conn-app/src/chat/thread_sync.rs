@@ -340,14 +340,6 @@ impl ChatView {
         self.workspace_root.as_deref()
     }
 
-    /// The editor the `Open in` card picked; `None` lets the file menu use the first installed.
-    pub(crate) fn set_preferred_editor(
-        &mut self,
-        editor: Option<crate::header::details_card::EditorTarget>,
-    ) {
-        self.preferred_editor = editor;
-    }
-
     /// `Read /private/tmp/x/src/main.rs` → `Read src/main.rs` under root `/tmp/x`.
     pub(super) fn relative_title(&self, title: &str) -> String {
         let Some(root) = self.workspace_root.as_deref() else {

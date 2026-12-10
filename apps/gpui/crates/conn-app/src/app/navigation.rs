@@ -48,7 +48,6 @@ impl ConnApp {
         }
         self.chat.update(cx, |chat, cx| chat.set_error(None, cx));
         self.sync_chat(cx);
-        self.thread_details.open_in_menu_open = false;
         self.thread_details.scripts_menu_open = false;
         self.thread_details.copy_menu = None;
         if self.thread_details.open {

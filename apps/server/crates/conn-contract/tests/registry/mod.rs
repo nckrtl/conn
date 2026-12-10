@@ -2518,15 +2518,6 @@ pub(crate) fn round_trip(
         "rpc::server::upsert_keybinding::Success" => {
             go::<conn_contract::rpc::server::upsert_keybinding::Success>(value)
         }
-        "rpc::shell::open_in_editor::Error" => {
-            go::<conn_contract::rpc::shell::open_in_editor::Error>(value)
-        }
-        "rpc::shell::open_in_editor::Payload" => {
-            go::<conn_contract::rpc::shell::open_in_editor::Payload>(value)
-        }
-        "rpc::shell::open_in_editor::Success" => {
-            go::<conn_contract::rpc::shell::open_in_editor::Success>(value)
-        }
         "rpc::source_control::app_access::Error" => {
             go::<conn_contract::rpc::source_control::app_access::Error>(value)
         }

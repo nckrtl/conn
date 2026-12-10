@@ -389,7 +389,9 @@ impl WebToolbar {
             .map(ToOwned::to_owned);
 
         let meta = summary.as_ref().map(|summary| {
-            let target = component_path.clone().filter(|_| self.can_open_source());
+            let target = component_path
+                .as_deref()
+                .and_then(|path| self.source_link_target(path, None));
             h_flex()
                 .min_w_0()
                 .items_center()
@@ -676,9 +678,7 @@ impl WebToolbar {
             aside = aside.child(badge(tokens, tone, prop_badge.label(), false));
         }
         if let Some(source) = &prop.source {
-            let target = self
-                .can_open_source()
-                .then(|| format!("{}:{}", source.file, source.line));
+            let target = self.source_link_target(&source.file, Some(source.line));
             aside = aside.child(source_link(
                 tokens,
                 format!("prop.{}", prop.name),

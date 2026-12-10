@@ -93,6 +93,12 @@ pub enum DeclarativeBrowserEvent {
     Annotation(AnnotationAction),
     #[cfg(feature = "panel-web-toolbar")]
     OpenDatabaseQuery(String),
+    /// A debug-bar source link: `file` is relative to the project root (Files panel).
+    #[cfg(feature = "panel-web-toolbar")]
+    OpenSource {
+        file: String,
+        line: Option<usize>,
+    },
 }
 
 impl EventEmitter<DeclarativeBrowserEvent> for DeclarativeBrowserPanel {}
@@ -700,6 +706,12 @@ impl DeclarativeBrowserPanel {
                 match event {
                     WebToolbarEvent::OpenQuery(sql) => {
                         cx.emit(DeclarativeBrowserEvent::OpenDatabaseQuery(sql.clone()));
+                    }
+                    WebToolbarEvent::OpenSource { file, line } => {
+                        cx.emit(DeclarativeBrowserEvent::OpenSource {
+                            file: file.clone(),
+                            line: *line,
+                        });
                     }
                 }
             }));
@@ -2993,6 +3005,8 @@ mod tests {
                     DeclarativeBrowserEvent::Annotation(_) => "annotation",
                     #[cfg(feature = "panel-web-toolbar")]
                     DeclarativeBrowserEvent::OpenDatabaseQuery(_) => "open_db_query",
+                    #[cfg(feature = "panel-web-toolbar")]
+                    DeclarativeBrowserEvent::OpenSource { .. } => "open_source",
                 };
                 events_sub.borrow_mut().push(tag);
             })

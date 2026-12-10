@@ -1961,15 +1961,6 @@
       "typed": true
     },
     {
-      "tag": "shell.openInEditor",
-      "stream": false,
-      "origin": "official",
-      "payload": "LaunchEditorInput",
-      "success": "()",
-      "error": "ShellOpenInEditorError",
-      "typed": true
-    },
-    {
       "tag": "sourceControl.appAccess",
       "stream": false,
       "origin": "official",

@@ -42,7 +42,6 @@ use self::tree::FileTreeState;
 use conn_contract::source::{SourceLines, SourceSelection};
 use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use conn_ui::color::to_hsla;
-use conn_ui::editors::EditorTarget;
 use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
 use gpui_kit::component::input::{
@@ -188,7 +187,6 @@ impl Render for MentionDragPreview {
 enum RowAction {
     Open,
     Reveal,
-    OpenWith(EditorTarget),
     CopyRelativePath,
     CopyFullPath,
     CopyMention,
@@ -2105,18 +2103,9 @@ impl FilesPanel {
         self.row_menu = None;
         let root = self.workspace_root.clone().unwrap_or_default();
         let absolute = file_path::absolute_path(&root, path);
-        let spawn = |args: &[&str]| {
-            if let Err(error) = std::process::Command::new("open").args(args).spawn() {
-                eprintln!("open {args:?}: {error}");
-            }
-        };
         match action {
-            RowAction::Open => spawn(&[&absolute]),
-            RowAction::Reveal => spawn(&["-R", &absolute]),
-            RowAction::OpenWith(editor) => match editor.app_name() {
-                Some(app) => spawn(&["-a", app, &absolute]),
-                None => spawn(&[&absolute]),
-            },
+            RowAction::Open => conn_ui::finder::open_with_default_app(&absolute),
+            RowAction::Reveal => conn_ui::finder::reveal_in_finder(&absolute),
             RowAction::CopyRelativePath => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
             }
@@ -2129,8 +2118,8 @@ impl FilesPanel {
         cx.notify();
     }
 
-    /// The context menu of a tree row, or the preview's `Open in` menu: Open, Reveal in Finder
-    /// and Open with an editor (these need the file on this Mac), then the copy actions.
+    /// The context menu of a tree row, or the preview's `Open in` menu: Open with the default
+    /// app and Reveal in Finder (these need the file on this Mac), then the copy actions.
     fn render_row_menu(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
         let menu = self.row_menu.as_ref()?;
         let tokens = &self.tokens;
@@ -2191,24 +2180,8 @@ impl FilesPanel {
                     "superhero/folder.svg",
                     RowAction::Reveal,
                     cx,
-                ));
-            for editor in EditorTarget::ALL {
-                // Files no longer offers Cursor (Nick dropped "Open in Cursor").
-                if editor.app_name().is_none() || editor == EditorTarget::Cursor {
-                    continue;
-                }
-                list = list.child(item(
-                    &format!(
-                        "open-with-{}",
-                        editor.label().to_ascii_lowercase().replace(' ', "-")
-                    ),
-                    format!("Open with {}", editor.label()),
-                    "superhero/code.svg",
-                    RowAction::OpenWith(editor),
-                    cx,
-                ));
-            }
-            list = list.child(separator());
+                ))
+                .child(separator());
         }
         list = list
             .child(item(
@@ -3541,9 +3514,9 @@ mod tests {
         let _ = std::fs::remove_file(&saved);
     }
 
-    /// "More actions" opens the file actions; Cursor is not among them.
+    /// "More actions" opens the file actions; no external editor is among them.
     #[gpui_kit::test]
-    fn more_actions_menu_has_no_cursor(cx: &mut TestAppContext) {
+    fn more_actions_menu_has_no_external_editors(cx: &mut TestAppContext) {
         use gpui_kit::test::TestQueryExt as _;
         let root = std::env::temp_dir().join(format!("conn-files-menu-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -3559,14 +3532,19 @@ mod tests {
             for label in [
                 "Open",
                 "Reveal in Finder",
-                "Open with VS Code",
                 "Copy relative path",
+                "Copy full path",
+                "Copy mention",
                 "Add to chat",
             ] {
                 assert!(window.try_find_by_label(label).is_some(), "{label}");
             }
-            assert!(window.try_find_by_label("Open with Cursor").is_none());
-            assert!(window.try_find_by_label("Open in Cursor").is_none());
+            for editor in ["Cursor", "VS Code", "Zed"] {
+                for verb in ["Open with", "Open in"] {
+                    let label = format!("{verb} {editor}");
+                    assert!(window.try_find_by_label(&label).is_none(), "{label}");
+                }
+            }
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&root);

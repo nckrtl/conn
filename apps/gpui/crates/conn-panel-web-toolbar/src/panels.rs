@@ -579,7 +579,6 @@ impl WebToolbar {
                     .flex_col()
                     .w_full()
                     .child(head_row(&tokens, head));
-                let can_open = self.can_open_source();
                 let hover = hsla_alpha(tokens.foreground, 0.04);
                 for (index, query) in visible.iter().enumerate() {
                     let marker = if query.is_slow {
@@ -597,12 +596,8 @@ impl WebToolbar {
                         .text_size(px(SMALL_PX))
                         .text_color(muted);
                     if let Some(location) = location {
-                        let target = (can_open && query.file.is_some()).then(|| {
-                            format!(
-                                "{}:{}",
-                                query.file.clone().unwrap_or_default(),
-                                query.line.unwrap_or(1)
-                            )
+                        let target = query.file.as_deref().and_then(|file| {
+                            self.source_link_target(file, Some(query.line.unwrap_or(1)))
                         });
                         meta_line = meta_line.child(source_link(
                             &tokens,

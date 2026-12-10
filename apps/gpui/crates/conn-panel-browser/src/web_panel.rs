@@ -975,6 +975,13 @@ pub enum WebPanelEvent {
     /// The docked debug toolbar on `api-addon` asked to run a SQL query in the Database panel.
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     OpenQuery(String),
+    /// The docked debug toolbar asked to open a source file (relative to the project root) in
+    /// the Files panel.
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+    OpenSource {
+        file: String,
+        line: Option<usize>,
+    },
     /// The user clicked a link off the panel's origin, or a new-tab link: it opens in a browser
     /// tab, and the panel stays where it is.
     OpenTab {
@@ -1247,6 +1254,12 @@ impl WebPanelHost {
                     cx.subscribe(&toolbar, |_, _, event: &WebToolbarEvent, cx| match event {
                         WebToolbarEvent::OpenQuery(sql) => {
                             cx.emit(WebPanelEvent::OpenQuery(sql.clone()));
+                        }
+                        WebToolbarEvent::OpenSource { file, line } => {
+                            cx.emit(WebPanelEvent::OpenSource {
+                                file: file.clone(),
+                                line: *line,
+                            });
                         }
                     });
                 let observe_sub = cx.observe(&toolbar, |host, toolbar, cx| {

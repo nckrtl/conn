@@ -2977,10 +2977,6 @@
 {"key":"rpc::server::upsert_keybinding::Success","value":{"keybindings":[],"issues":[]}}
 {"key":"rpc::server::upsert_keybinding::Error","value":{"_tag":"KeybindingsConfigParseError","configPath":"","detail":"","cause":false}}
 {"key":"rpc::server::upsert_keybinding::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"","requiredScope":"environment:maintain"}}
-{"key":"rpc::shell::open_in_editor::Payload","value":{"cwd":"0","editor":"cursor","projectRoot":"TK0","reveal":false}}
-{"key":"rpc::shell::open_in_editor::Success","value":null}
-{"key":"rpc::shell::open_in_editor::Error","value":{"_tag":"ExternalLauncherCommandNotFoundError","editor":"vscode","command":"-1"}}
-{"key":"rpc::shell::open_in_editor::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"-1","requiredScope":"access:read","requiredPermission":"�"}}
 {"key":"rpc::source_control::app_access::Payload","value":{"provider":"ofzb","host":"0","repository":"-1"}}
 {"key":"rpc::source_control::app_access::Success","value":{"status":"signed-out"}}
 {"key":"rpc::source_control::app_access::Error","value":{"_tag":"EnvironmentAuthorizationError","message":"","requiredScope":"filesystem:read"}}

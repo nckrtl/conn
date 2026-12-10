@@ -1,4 +1,4 @@
-//! `projects.*` file methods, `filesystem.*`, `assets.*`, `attachments.*`, `shell.openInEditor`.
+//! `projects.*` file methods, `filesystem.*`, `assets.*`, `attachments.*`.
 //! Owner: the files track. The work lives in `conn-files`; this file checks scopes, looks up
 //! thread and project folders in the engine, and runs the blocking work on `spawn_blocking`.
 
@@ -6,10 +6,9 @@ use std::sync::Arc;
 
 use conn_contract::{
     AssetCreateUrlInput, AssetResource, AttachmentCreateUploadUrlInput, AttachmentDeleteInput,
-    ExternalLauncherCommandNotFoundError, FilesystemBrowseInput, FilesystemGetMetadataInput,
-    LaunchEditorInput, PersistChatAttachmentsInput, PersistChatAttachmentsResult,
-    ProjectListEntriesInput, ProjectReadFileInput, ProjectSearchContentsInput,
-    ProjectSearchEntriesInput, ProjectWriteFileInput, ThreadId, lit,
+    FilesystemBrowseInput, FilesystemGetMetadataInput, PersistChatAttachmentsInput,
+    PersistChatAttachmentsResult, ProjectListEntriesInput, ProjectReadFileInput,
+    ProjectSearchContentsInput, ProjectSearchEntriesInput, ProjectWriteFileInput, ThreadId,
 };
 use conn_engine::Engine;
 use conn_files::{AssetContext, KnownWorkspaces, assets, attachments, entries, search, workspace};
@@ -320,23 +319,6 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                 }
                 blocking(move || workspace::browse(&input, f.home.as_deref()).map_err(fail)).await?
             }
-        },
-    );
-
-    // A container server has no desktop to open an editor on; `availableEditors` is empty, so
-    // clients do not offer it. A call anyway gets the "command not found" answer.
-    table.unary(
-        "shell.openInEditor",
-        |_, input: LaunchEditorInput| async move {
-            let command = conn_contract::to_json(&input.editor)
-                .as_str()
-                .unwrap_or("editor")
-                .to_owned();
-            Err::<(), _>(fail(ExternalLauncherCommandNotFoundError {
-                tag: lit::ExternalLauncherCommandNotFoundError,
-                editor: input.editor,
-                command,
-            }))
         },
     );
 

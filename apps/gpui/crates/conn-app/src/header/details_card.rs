@@ -4,7 +4,7 @@
 //! The far-right `SquareMenu` header toggle opens a `280px` glass card anchored under the
 //! header (Conn's popover placement). Sections, in Conn's order:
 //! - Workspace (no heading): environment + workspace path row (right-click `Copy full path`),
-//!   `Open in <Editor>` split row, project scripts.
+//!   `Open in Files` row, project scripts.
 //! - Version Control: branch row (right-click `Copy branch name`), linked PRs with
 //!   `Show N more` / `Show less`, `Initialize Git` or `Changes +ins -del`.
 //! - Automations: scheduled tasks bound to this thread.
@@ -57,8 +57,6 @@ const LINEAGE_INITIAL_COUNT: usize = 6;
 /// Linked PRs shown before `Show N more`.
 const PR_INITIAL_COUNT: usize = 1;
 
-pub(crate) use conn_ui::editors::EditorTarget;
-
 /// What a details-card right-click copies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DetailsCopyTarget {
@@ -94,18 +92,8 @@ pub(crate) struct ThreadDetailsState {
     pub(crate) git_init_pending: bool,
     pub(crate) prs_expanded: bool,
     pub(crate) previous_agents_expanded: bool,
-    pub(crate) open_in_menu_open: bool,
     pub(crate) scripts_menu_open: bool,
-    pub(crate) preferred_editor: Option<EditorTarget>,
     pub(crate) copy_menu: Option<(DetailsCopyTarget, Point<Pixels>)>,
-}
-
-impl ThreadDetailsState {
-    /// The preferred editor, else the first installed one (Finder last).
-    #[must_use]
-    pub(crate) fn editor(&self) -> EditorTarget {
-        EditorTarget::resolve(self.preferred_editor)
-    }
 }
 
 /// Where a child agent is in its run.
@@ -666,100 +654,6 @@ fn render_workspace_section(
                 .test_support(),
         );
     }
-
-    // `Open in <Editor>` split row (`OpenInPicker displayMode="panel"`).
-    let editor = props.state.editor();
-    let group = SharedString::from("details-open-in");
-    let menu_open = props.state.open_in_menu_open;
-    let mut split = div()
-        .id("thread-details-open-in")
-        .a11y_group("thread-details.open-in", "Open in editor")
-        .group(group.clone())
-        .relative()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .h(px(ROW_HEIGHT_PX))
-        .rounded(px(ROW_RADIUS_PX))
-        .hover(move |s| s.bg(highlight))
-        .when(menu_open, move |s| s.bg(highlight))
-        .child(
-            row_base("thread-details-open-in-primary", tokens)
-                .a11y_button(
-                    "thread-details.open-in.primary",
-                    format!("Open in {}", editor.label()),
-                )
-                .flex_1()
-                .rounded_r(px(0.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.open_thread_in_editor(editor, cx);
-                }))
-                .child(icons::concept(editor.icon(), ICON_PX, muted))
-                .child(label(format!("Open in {}", editor.label()))),
-        )
-        .child(split_separator(group, tokens))
-        .child(
-            div()
-                .id("thread-details-open-in-chevron")
-                .a11y_button("thread-details.open-in.menu-toggle", "Choose editor")
-                .aria_expanded(menu_open)
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(32.0))
-                .h_full()
-                .cursor_pointer()
-                .on_click(cx.listener(|app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.toggle_details_open_in_menu(cx);
-                }))
-                .child(icons::concept("superhero/chevron-down.svg", ICON_PX, muted)),
-        );
-    if menu_open {
-        let mut menu = small_menu(
-            "thread-details-open-in-menu",
-            "thread-details.open-in.menu",
-            "Editors",
-            tokens,
-        )
-        .w_full();
-        let installed: Vec<EditorTarget> = EditorTarget::ALL
-            .into_iter()
-            .filter(|e| e.installed())
-            .collect();
-        for target in installed {
-            let mut row = menu_row(
-                SharedString::from(format!("thread-details-editor-{}", target.label())),
-                format!(
-                    "thread-details.open-in.menu.{}",
-                    target.label().to_lowercase().replace(' ', "-")
-                ),
-                target.icon(),
-                target.label(),
-                tokens,
-            )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                cx.stop_propagation();
-                app.set_preferred_editor(target, cx);
-            }));
-            if target == editor {
-                row = row.child(icons::concept("superhero/check.svg", 14.0, muted));
-            }
-            menu = menu.child(row);
-        }
-        split = split.child(
-            div()
-                .absolute()
-                .top_full()
-                .left_0()
-                .right_0()
-                .mt(px(4.0))
-                .child(menu),
-        );
-    }
-    rows = rows.child(split);
 
     // Project scripts (`ProjectScriptsControl displayMode="panel"`).
     if let Some(project) = props
@@ -1702,17 +1596,6 @@ fn render_lineage_section(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn editor_labels_match_conn() {
-        let labels: Vec<&str> = EditorTarget::ALL.iter().map(|e| e.label()).collect();
-        assert_eq!(labels, vec!["Cursor", "VS Code", "Zed", "Finder"]);
-        assert!(
-            EditorTarget::Finder.installed(),
-            "Finder is always available"
-        );
-        assert_eq!(EditorTarget::Finder.app_name(), None);
-    }
 
     #[test]
     fn lineage_title_counts_running() {

@@ -1057,11 +1057,6 @@
       "origin": "official"
     },
     {
-      "tag": "shell.openInEditor",
-      "stream": false,
-      "origin": "official"
-    },
-    {
       "tag": "sourceControl.appAccess",
       "stream": false,
       "origin": "official"

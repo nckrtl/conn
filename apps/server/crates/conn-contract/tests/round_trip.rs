@@ -125,3 +125,30 @@ fn optional_nullable_project_cleanup_preserves_missing_null_and_value() {
         assert_eq!(serde_json::to_value(decoded).unwrap(), value);
     }
 }
+
+#[test]
+fn server_config_decodes_with_and_without_available_editors() {
+    let mut config = sampled()
+        .into_iter()
+        .find(|f| f.key == "rpc::server::get_config::Success")
+        .expect("a sampled ServerConfig")
+        .value;
+    let object = config.as_object_mut().expect("ServerConfig is an object");
+    // What installed servers send: an empty list.
+    object.insert("availableEditors".to_owned(), serde_json::json!([]));
+    let with: conn_contract::ServerConfig =
+        conn_contract::from_json(config.clone()).expect("decodes with availableEditors");
+    assert!(with.available_editors.is_empty());
+    assert_eq!(
+        conn_contract::to_json(&with)["availableEditors"],
+        serde_json::json!([])
+    );
+    // What a later server may send: no field at all.
+    config
+        .as_object_mut()
+        .expect("ServerConfig is an object")
+        .remove("availableEditors");
+    let without: conn_contract::ServerConfig =
+        conn_contract::from_json(config).expect("decodes without availableEditors");
+    assert!(without.available_editors.is_empty());
+}

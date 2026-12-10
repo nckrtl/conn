@@ -765,6 +765,9 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::Definition(location) => {
                     app.show_source_location(location, cx)
                 }
+                crate::panels::RightPanelEvent::OpenSource(location) => {
+                    app.open_toolbar_source(location.clone(), cx);
+                }
                 crate::panels::RightPanelEvent::AttachSource(source) => {
                     app.chat
                         .update(cx, |chat, cx| chat.attach_source(source, window, cx));

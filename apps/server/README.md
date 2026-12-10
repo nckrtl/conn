@@ -403,7 +403,8 @@ without a user action; the rest belong to the credentials, test-login and annota
 
 `ServerConfig` (`contracts/src/server.ts`) needs `environment`, `auth`, `cwd`,
 `keybindingsConfigPath`, `keybindings`, `issues`, `providers`, `availableEditors`,
-`observability` and `settings`. Advertise only capabilities the server really serves: an
+`observability` and `settings`. Conn opens no external editors: the server sends
+`availableEditors: []` for installed clients, and the contract decodes a config without it. Advertise only capabilities the server really serves: an
 absent capability hides its feature, and `shellThreadFamilies` or `shellOlderSettled` make the
 client send `omit*` shell flags and call methods we would then need.
 

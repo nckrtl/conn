@@ -57,6 +57,29 @@ const THREAD_LINK_PREFIXES: [&str; 4] = [
     "t3-thread://v1/",
 ];
 
+/// Every scheme Conn and T3 Code write their own links in, including ones no route parses.
+const CONN_SCHEMES: [&str; 5] = ["conn", "conn-dev", "t3code", "t3code-dev", "t3-thread"];
+
+/// Whether `url` uses a Conn or T3 Code scheme (`conn:`, `conn-dev:`, `t3code:`, `t3code-dev:`,
+/// `t3-thread:`), case-insensitively. Such a link opens in the app or nowhere: handing it to the
+/// system lets macOS start whichever app claims the scheme, such as an old Conn build.
+#[must_use]
+pub fn is_conn_scheme(url: &str) -> bool {
+    url.trim_start().split_once(':').is_some_and(|(scheme, _)| {
+        CONN_SCHEMES
+            .iter()
+            .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Whether `url` is an absolute `http://` or `https://` address, the only kind Conn hands to the
+/// system browser from a button or a menu row.
+#[must_use]
+pub fn is_web_url(url: &str) -> bool {
+    url::Url::parse(url.trim())
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+}
+
 /// Where a thread link written in text ends: whitespace, an angle bracket or a closing
 /// parenthesis, which Markdown puts around a link and no id holds.
 pub fn is_thread_link_terminator(ch: char) -> bool {
@@ -70,19 +93,36 @@ pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
     format!("conn://thread/{environment_id}/{thread_id}")
 }
 
+/// The query keys a `conn://thread/…` deep link names its environment by.
+const ENVIRONMENT_QUERY_KEYS: [&str; 4] = ["environmentId", "environment", "node", "instance"];
+
 /// Reads a whole string as a thread link of either scheme, or `None`. The ids are taken as
 /// written: a thread id can hold a percent escape of its own. A query or fragment is ignored,
 /// and a `conn://thread/<id>` link with one segment is a deep link (see [`parse_deep_link`]),
-/// not a thread link.
+/// not a thread link. So is a `conn://thread/…` link whose query names the environment
+/// (`?environmentId=<id>`): its whole path is the thread id, as it always was.
 #[must_use]
 pub fn parse_thread_link(raw: &str) -> Option<ThreadLink> {
+    read_thread_link(raw, is_thread_link_terminator)
+}
+
+/// [`parse_thread_link`] with `ends` naming the characters no id may hold. Prose needs every
+/// [`is_thread_link_terminator`]; a link that is already whole, such as a Markdown destination,
+/// only rules out whitespace, so an id may hold `)` or a quote.
+fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     let raw = raw.trim();
     let prefix = THREAD_LINK_PREFIXES.iter().find(|prefix| {
         raw.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })?;
     let rest = &raw[prefix.len()..];
-    if rest.chars().any(is_thread_link_terminator) {
+    if rest.chars().any(ends) {
+        return None;
+    }
+    if !prefix.starts_with("t3-thread:")
+        && url::Url::parse(raw)
+            .is_ok_and(|parsed| query_param(&parsed, &ENVIRONMENT_QUERY_KEYS).is_some())
+    {
         return None;
     }
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
@@ -105,13 +145,14 @@ pub fn parse_thread_link(raw: &str) -> Option<ThreadLink> {
 }
 
 /// Parses a `conn://`, `conn-dev://`, `t3code://`, or `t3code-dev://` URL, or a thread link
-/// ([`parse_thread_link`]).
+/// ([`parse_thread_link`], whose ids may here hold `)` or a quote, as the Conn Server writes
+/// them: taken as written, never decoded).
 ///
 /// Returns `None` for non-Conn URLs, malformed percent-encoding, or unrelated routes (such as
 /// sign-in callbacks like `conn://app/welcome`).
 #[must_use]
 pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
-    if let Some(link) = parse_thread_link(raw) {
+    if let Some(link) = read_thread_link(raw, char::is_whitespace) {
         return Some(DeepLink::Thread {
             thread_id: link.thread_id,
             environment_id: link.environment_id,
@@ -146,10 +187,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
             if thread_id.is_empty() {
                 return None;
             }
-            let env = query_param(
-                &parsed,
-                &["environmentId", "environment", "node", "instance"],
-            );
+            let env = query_param(&parsed, &ENVIRONMENT_QUERY_KEYS);
             Some(DeepLink::Thread {
                 thread_id: thread_id.to_owned(),
                 environment_id: env,
@@ -157,10 +195,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
         }
         "open-thread" => {
             let thread_id = query_param(&parsed, &["threadId", "thread", "id"])?;
-            let env = query_param(
-                &parsed,
-                &["environmentId", "environment", "node", "instance"],
-            );
+            let env = query_param(&parsed, &ENVIRONMENT_QUERY_KEYS);
             Some(DeepLink::Thread {
                 thread_id,
                 environment_id: env,
@@ -770,6 +805,145 @@ mod tests {
         });
         assert_eq!(parse_deep_link("conn://thread/env-1/thr-9"), expected);
         assert_eq!(parse_deep_link("t3-thread://v2/env-1/thr-9"), expected);
+    }
+
+    fn thread(environment_id: Option<&str>, thread_id: &str) -> Option<DeepLink> {
+        Some(DeepLink::Thread {
+            thread_id: thread_id.to_owned(),
+            environment_id: environment_id.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn deep_links_take_a_thread_link_id_with_a_parenthesis_as_written() {
+        // The Conn Server writes ids verbatim (`conn-mcp` `links.rs`), in `<…>` when they hold a
+        // parenthesis; Markdown hands the link on without the brackets.
+        assert_eq!(
+            parse_deep_link("conn://thread/env-1/thr(1)"),
+            thread(Some("env-1"), "thr(1)")
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/env-1/thread%2F(1)"),
+            thread(Some("env-1"), "thread%2F(1)")
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/env:one/it's\"x\"?a=1"),
+            thread(Some("env:one"), "it's\"x\"")
+        );
+        assert_eq!(
+            parse_deep_link("t3-thread://v1/thr(1)"),
+            thread(None, "thr(1)")
+        );
+        // Prose still ends a link at the parenthesis.
+        assert_eq!(parse_thread_link("conn://thread/env-1/thr(1)"), None);
+    }
+
+    #[test]
+    fn deep_links_keep_reading_older_thread_paths() {
+        assert_eq!(
+            parse_deep_link("conn://thread/thr-9"),
+            thread(None, "thr-9")
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/org/team/task?environmentId=env"),
+            thread(Some("env"), "org/team/task")
+        );
+        assert_eq!(
+            parse_deep_link("t3code://thread/a%20b?node=nick"),
+            thread(Some("nick"), "a b")
+        );
+    }
+
+    #[test]
+    fn an_environment_in_the_query_makes_the_whole_path_the_thread_id() {
+        for (raw, thread_id) in [
+            ("conn://thread/team/task?environmentId=env", "team/task"),
+            (
+                "conn://thread/team/task(1)?environmentId=env",
+                "team/task(1)",
+            ),
+            ("conn-dev://thread/team/task?environment=env", "team/task"),
+            ("CONN://thread/team/task?node=env", "team/task"),
+            ("conn://thread/team/task?x=1&instance=env#top", "team/task"),
+        ] {
+            assert_eq!(parse_thread_link(raw), None, "{raw}");
+            assert_eq!(
+                parse_deep_link(raw),
+                thread(Some("env"), thread_id),
+                "{raw}"
+            );
+        }
+        // Another key, or an empty environment, leaves the two segments as they are.
+        assert_eq!(
+            parse_thread_link("conn://thread/team/task?x=env"),
+            link(Some("team"), "task")
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/team/task?environmentId="),
+            thread(Some("team"), "task")
+        );
+        // The older scheme has no such query.
+        assert_eq!(
+            parse_thread_link("t3-thread://v2/team/task?environmentId=env"),
+            link(Some("team"), "task")
+        );
+    }
+
+    #[test]
+    fn knows_every_conn_and_t3_scheme_in_any_case() {
+        for url in [
+            "conn://thread/env-1/thr-9",
+            "conn-dev://workspace/",
+            "t3code://open-thread?threadId=t",
+            "t3code-dev://workspace/x",
+            "t3-thread://v2/env-1/thr-9",
+            "CONN://thread/x",
+            "Conn-Dev://x",
+            "T3CODE://x",
+            "  conn://app/welcome",
+            "conn:opaque",
+            "conn://",
+        ] {
+            assert!(is_conn_scheme(url), "{url}");
+        }
+        for url in [
+            "https://conn.example.com",
+            "http://localhost:3000/conn://thread/e/t",
+            "mailto:conn@example.com",
+            "connx://thread/e/t",
+            "xconn://thread/e/t",
+            "t3://x",
+            "conn",
+            "conn/thread/e/t",
+            "",
+        ] {
+            assert!(!is_conn_scheme(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_absolute_http_addresses_are_web_urls() {
+        for url in [
+            "https://a.test/x",
+            "HTTP://localhost:1455/cb",
+            " https://a.test ",
+        ] {
+            assert!(is_web_url(url), "{url}");
+        }
+        for url in [
+            "conn://thread/env-1/thr-9",
+            "conn-dev://workspace/",
+            "t3-thread://v1/thr-9",
+            "mailto:me@a.test",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "vscode://open",
+            "//a.test/x",
+            "/relative",
+            "",
+        ] {
+            assert!(!is_web_url(url), "{url}");
+        }
     }
 
     #[test]

@@ -41,7 +41,9 @@ CONN_APP_DEST=/tmp/ConnDailyTest.app scripts/dev-daily.sh   # try it without tou
 
 The bundle holds `conn-app`, `conn-browser-panel` and `conn-database-helper`, so the browser and
 Database panels work when the app starts from the Dock, and it declares the `conn-dev://` URL
-scheme. The two helpers are members of the repo-root workspace only, so they build there with the
+scheme. Set `CONN_URL_SCHEMES="conn conn-dev"` to declare other schemes as well; the install then
+makes the app their default handler, so `conn://` links no longer open an older app such as Conn
+Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the repo-root workspace only, so they build there with the
 `dev-daily` profile in the root `Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
 bundle id `com.nckrtl.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
 

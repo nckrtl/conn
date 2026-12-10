@@ -19,8 +19,17 @@
 # `icon.icns`, the web panels in `Contents/Resources/panels`, signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
 # `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
-# checkout to find them, and declares the `conn-dev://` URL scheme. CEF and its helper apps are
-# not bundled: the app installs them under Application Support on first use.
+# checkout to find them, and declares the URL schemes in CONN_URL_SCHEMES (`conn-dev://` by
+# default). CEF and its helper apps are not bundled: the app installs them under Application
+# Support on first use.
+#
+# After the install the bundle is registered with LaunchServices again (`lsregister -f`), so macOS
+# knows its schemes at once. With CONN_CLAIM_URL_SCHEMES=1 it also becomes the default handler of
+# each scheme (`LSSetDefaultHandlerForURLScheme`), so `conn://` reaches this app and not an older
+# one that declares the same scheme, such as Conn Legacy. Neither step stops the install when it
+# fails; the script says so.
+#
+#   CONN_URL_SCHEMES="conn conn-dev" scripts/dev-daily.sh   # declare and claim both
 #
 # Everything is built, signed and verified in a staging folder beside the destination, then
 # exchanged with it in one atomic rename. A failed run leaves the installed app as it was. Only
@@ -36,6 +45,15 @@
 #                             is there is replaced only when its Info.plist states this bundle id.
 #   CONN_DEV_SIGNING_IDENTITY signing identity; `-` signs ad hoc. Default: the team's Developer ID.
 #   CONN_DEV_ENTITLEMENTS     entitlements file to sign with (default: none, as dev-hot.sh).
+#   CONN_URL_SCHEMES          space-separated URL schemes the bundle declares (default
+#                             `conn-dev`). Each is a lower-case scheme name; `http`, `https` and
+#                             `file` are refused.
+#   CONN_CLAIM_URL_SCHEMES    1 makes the installed bundle the default handler of every scheme in
+#                             CONN_URL_SCHEMES, 0 only declares them. Default: 1 when
+#                             CONN_URL_SCHEMES is set, else 0.
+#   CONN_LSREGISTER           the lsregister binary (default: the system's). Tests point it at a
+#                             stub, as they put a stub `swift` on PATH, so a scratch bundle never
+#                             reaches LaunchServices.
 #   CONN_BUNDLE_ID, CONN_APPLE_TEAM_ID, CONN_BUN, CONN_GPUI_EXTRA_FEATURES
 #                             as in dev-hot.sh, bundle-app.sh and stage-panels.sh.
 #   CARGO_TARGET_DIR          a relative path is read against apps/gpui, not the caller's folder.
@@ -71,6 +89,31 @@ done
 [[ "$(uname -s)" == "Darwin" ]] || die "builds a macOS app bundle; run it on a Mac"
 [[ "$DEST" == /* && "$DEST" == *.app ]] || die "CONN_APP_DEST must be an absolute path ending in .app (got '$DEST')"
 [[ -n "$BUNDLE_ID" ]] || die "CONN_BUNDLE_ID is empty"
+
+# The URL schemes the bundle declares, and whether the install makes it their default handler.
+# Naming schemes says which app should own them, so it claims them unless told not to.
+# `read` stops at the first line break, so a second line would go unread and unchecked.
+case "${CONN_URL_SCHEMES-}" in
+  *$'\n'* | *$'\r'*) die "CONN_URL_SCHEMES must be one line; separate the schemes with spaces" ;;
+esac
+read -r -a URL_SCHEMES <<< "${CONN_URL_SCHEMES-conn-dev}"
+(( ${#URL_SCHEMES[@]} > 0 )) || die "CONN_URL_SCHEMES is empty; name at least one URL scheme"
+SCHEME_PATTERN='^[a-z][a-z0-9.+-]*$'
+for scheme in "${URL_SCHEMES[@]}"; do
+  [[ "$scheme" =~ $SCHEME_PATTERN ]] \
+    || die "CONN_URL_SCHEMES: '$scheme' is not a lower-case URL scheme name (letters, digits, '+', '.', '-')"
+  case "$scheme" in
+    http | https | file) die "CONN_URL_SCHEMES: '$scheme' belongs to the system; Conn never claims it" ;;
+  esac
+done
+if [[ -n "${CONN_URL_SCHEMES+set}" ]]; then
+  CLAIM_URL_SCHEMES="${CONN_CLAIM_URL_SCHEMES:-1}"
+else
+  CLAIM_URL_SCHEMES="${CONN_CLAIM_URL_SCHEMES:-0}"
+fi
+[[ "$CLAIM_URL_SCHEMES" == "0" || "$CLAIM_URL_SCHEMES" == "1" ]] \
+  || die "CONN_CLAIM_URL_SCHEMES must be 0 or 1 (got '$CLAIM_URL_SCHEMES')"
+LSREGISTER="${CONN_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 
 # Says why what is at $DEST must not be replaced; prints nothing for a real folder whose
 # Info.plist states exactly $BUNDLE_ID.
@@ -217,8 +260,14 @@ cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
 "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$APP/Contents/Resources/panels"
 # The keys and values of the bundle `dev-hot.sh` installs (dx's Info.plist after the codesign
-# wrapper's edits), so macOS, Vault and the Dock see the same app, plus the `conn-dev://` scheme
-# as `bundle-app.sh` declares it for this bundle id, so macOS hands those links to this app.
+# wrapper's edits), so macOS, Vault and the Dock see the same app, plus the URL schemes (by
+# default `conn-dev://`, as `bundle-app.sh` declares it for this bundle id), so macOS hands those
+# links to this app.
+SCHEME_LINES=""
+for scheme in "${URL_SCHEMES[@]}"; do
+  SCHEME_LINES+="        <string>${scheme}</string>"$'\n'
+done
+SCHEME_LINES="${SCHEME_LINES%$'\n'}"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -240,7 +289,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
       <key>CFBundleURLName</key><string>${BUNDLE_ID}</string>
       <key>CFBundleURLSchemes</key>
       <array>
-        <string>conn-dev</string>
+${SCHEME_LINES}
       </array>
     </dict>
   </array>
@@ -332,6 +381,49 @@ STAGING_IS_OURS=1
 trap - EXIT
 
 echo "dev-daily: installed $DEST (${GIT_SHA:-unknown commit})" >&2
+
+# Tells LaunchServices about the installed bundle and, when asked, makes it the default handler
+# of its URL schemes. The app is installed either way: a failure here only warns.
+register_url_schemes() {
+  if [[ ! -x "$LSREGISTER" ]]; then
+    echo "dev-daily: warning: no lsregister at $LSREGISTER; macOS learns of $DEST later" >&2
+  elif ! "$LSREGISTER" -f "$DEST"; then
+    echo "dev-daily: warning: lsregister could not register $DEST" >&2
+  fi
+  [[ "$CLAIM_URL_SCHEMES" == "1" ]] || return 0
+  # `swift` without the developer tools asks to install them; look for the tools first.
+  if ! xcode-select -p > /dev/null 2>&1 || ! command -v swift > /dev/null 2>&1; then
+    echo "dev-daily: warning: no Swift toolchain; ${URL_SCHEMES[*]} keep their current handler" >&2
+    return 0
+  fi
+  local dir
+  dir="$(mktemp -d)"
+  cat > "$dir/claim.swift" <<'SWIFT'
+import CoreServices
+import Foundation
+
+// claim.swift <bundle id> <scheme>...: makes the bundle the default handler of each scheme.
+let arguments = Array(CommandLine.arguments.dropFirst())
+guard let bundleID = arguments.first, arguments.count > 1 else { exit(2) }
+var failed = false
+for scheme in arguments.dropFirst() {
+  let status = LSSetDefaultHandlerForURLScheme(scheme as CFString, bundleID as CFString)
+  if status == noErr {
+    FileHandle.standardError.write(Data("dev-daily: \(scheme):// links open \(bundleID)\n".utf8))
+  } else {
+    FileHandle.standardError.write(
+      Data("dev-daily: warning: could not claim \(scheme):// for \(bundleID) (OSStatus \(status))\n".utf8))
+    failed = true
+  }
+}
+exit(failed ? 1 : 0)
+SWIFT
+  if ! swift "$dir/claim.swift" "$BUNDLE_ID" "${URL_SCHEMES[@]}" < /dev/null; then
+    echo "dev-daily: warning: not every URL scheme was claimed; see above" >&2
+  fi
+  rm -rf "$dir"
+}
+register_url_schemes
 if [[ "$RUN" == "1" ]]; then
   # The binary's real path, never a link. `exec` makes this process the app: its exit is the
   # app's exit and its stderr reaches the caller's log.

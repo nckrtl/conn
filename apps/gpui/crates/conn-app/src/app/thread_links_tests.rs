@@ -310,3 +310,45 @@ fn a_link_opens_by_server_id_target_id_or_primary_and_unknown_fails_cleanly(
     assert!(!open_link(cx, &app, "desc-mini", "thread-gone"));
     assert_eq!(selected(cx, &app).as_deref(), Some("thread-mini"));
 }
+
+/// A Conn link that is not a chip (link text in code, `conn://thread/<id>`,
+/// `conn://open-thread?…`) opens its thread exactly as a chip does: by either id of a linked
+/// environment, and the primary's thread with no environment named.
+#[gpui_kit::test]
+fn a_clicked_conn_deep_link_naming_a_thread_opens_it_as_a_chip_does(cx: &mut TestAppContext) {
+    let (_, app) = mount_with_linked_mini(cx);
+    let chat = cx.update(|cx| app.read(cx).chat_for_test());
+    let open = |cx: &mut TestAppContext, url: &str| {
+        cx.update(|cx| {
+            chat.update(cx, |_, cx| cx.emit(ChatEvent::OpenDeepLink(url.to_owned())));
+        });
+        selected(cx, &app)
+    };
+
+    // The linked server's own id, which only the chip opener maps to its Orbit target.
+    assert_eq!(
+        open(
+            cx,
+            "conn://open-thread?threadId=thread-mini&environmentId=desc-mini"
+        )
+        .as_deref(),
+        Some("thread-mini")
+    );
+    assert_eq!(
+        open(cx, "conn://thread/thread-pinned").as_deref(),
+        Some("thread-pinned")
+    );
+    assert_eq!(
+        open(cx, "conn-dev://thread/desc-mini/thread-mini").as_deref(),
+        Some("thread-mini")
+    );
+    // A thread nobody has leaves the selection as it is.
+    assert_eq!(
+        open(
+            cx,
+            "conn://open-thread?threadId=thread-gone&environmentId=desc-mini"
+        )
+        .as_deref(),
+        Some("thread-mini")
+    );
+}

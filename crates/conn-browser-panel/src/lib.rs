@@ -47,9 +47,9 @@ impl TabState {
         }
     }
 
+    /// Whether "Open in system browser" is offered: the host opens the same URLs and no others.
     fn has_openable_url(&self) -> bool {
-        let url = self.url.trim();
-        !url.is_empty() && !url.eq_ignore_ascii_case("about:blank")
+        conn_panel_proto::opens_in_system_browser(&self.url)
     }
 }
 
@@ -782,6 +782,77 @@ mod tests {
             matches!(&actions[2], UiNode::MenuButton { id, items, .. } if id == "browser.more" && items.len() == 2),
             "rightmost action must be overflow MenuButton with DevTools + Open in system browser"
         );
+    }
+
+    /// The "Open in system browser" row of a tab at `typed`: whether it is offered, and what a
+    /// click on it sends.
+    fn open_external_row(typed: &str) -> (bool, Vec<PanelOutbound>) {
+        fn external_item(node: &UiNode) -> Option<&MenuItem> {
+            match node {
+                UiNode::MenuButton { items, .. } => {
+                    items.iter().find(|item| item.id == "nav.external")
+                }
+                UiNode::Column { children, .. }
+                | UiNode::Row { children, .. }
+                | UiNode::PillGroup { children, .. } => children.iter().find_map(external_item),
+                _ => None,
+            }
+        }
+        let mut app = BrowserPanelApp::new();
+        let _ = app.handle(PanelInbound::Init {
+            owner_key: "thread-a".into(),
+            thread_id: Some("thread-a".into()),
+            project_id: None,
+            workspace_root: None,
+        });
+        let out = app.handle(PanelInbound::UiEvent {
+            id: URL_SUBMIT_ID.into(),
+            kind: UiEventKind::Submit {
+                value: typed.into(),
+            },
+        });
+        let tree = out
+            .iter()
+            .find_map(|message| match message {
+                PanelOutbound::Render { tree } => Some(tree),
+                _ => None,
+            })
+            .expect("a Render after the address is submitted");
+        let offered = !external_item(tree)
+            .expect("the row is in the menu")
+            .disabled;
+        let sent = app.handle(PanelInbound::UiEvent {
+            id: "nav.external".into(),
+            kind: UiEventKind::Click,
+        });
+        (offered, sent)
+    }
+
+    #[test]
+    fn open_in_system_browser_is_offered_and_sent_for_web_pages_and_local_html_only() {
+        for url in ["https://example.com/a", "file:///Users/me/report.html"] {
+            let (offered, sent) = open_external_row(url);
+            assert!(offered, "{url}");
+            assert_eq!(
+                sent,
+                vec![PanelOutbound::BrowserCommand {
+                    surface_id: "thread-a:tab-1".into(),
+                    command: BrowserCmd::OpenExternal { url: url.into() },
+                }],
+                "{url}"
+            );
+        }
+        for url in [
+            "conn://thread/env-1/thr-1",
+            "conn-dev://workspace/",
+            "data:text/html,<p>x</p>",
+            "file:///Applications/Calculator.app",
+            "about:blank",
+        ] {
+            let (offered, sent) = open_external_row(url);
+            assert!(!offered, "{url}");
+            assert!(sent.is_empty(), "{url}: {sent:?}");
+        }
     }
 
     #[test]

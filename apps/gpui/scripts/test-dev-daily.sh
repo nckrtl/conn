@@ -4,8 +4,11 @@
 # `__eh_frame` is too large, when the destination is a symlink, another app or a folder without
 # a bundle id, or when the install itself fails. What appears at the destination during the
 # build, or replaces the bundle that was checked, is never replaced or deleted. A relative
-# CARGO_TARGET_DIR is read against apps/gpui wherever the script is called from. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
-# stub bun's `-e` scripts run on the real pinned Bun); codesign is the real one, signing ad hoc.
+# CARGO_TARGET_DIR is read against apps/gpui wherever the script is called from. The bundle
+# declares the schemes in CONN_URL_SCHEMES, is registered with LaunchServices, and claims its
+# schemes only when asked. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
+# stub bun's `-e` scripts run on the real pinned Bun); stub `lsregister` and `swift` keep scratch
+# bundles out of LaunchServices; codesign is the real one, signing ad hoc.
 # Needs macOS and Bun 1.4.3 (set CONN_BUN).
 set -euo pipefail
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,6 +104,20 @@ if [[ "$*" == "run build" ]]; then
 fi
 STUB
   printf '#!/bin/sh\nexit 0\n' > "$repo/stubs/security"
+  # Stub lsregister and swift: record what LaunchServices would be told. STUB_LS_FAIL and
+  # STUB_SWIFT_FAIL make them fail.
+  cat > "$repo/stubs/lsregister" <<'STUB'
+#!/usr/bin/env bash
+echo "lsregister $*" >> "$STUB_LS_LOG"
+[[ "${STUB_LS_FAIL:-0}" != "1" ]]
+STUB
+  cat > "$repo/stubs/swift" <<'STUB'
+#!/usr/bin/env bash
+[[ -f "$1" ]] && grep -q LSSetDefaultHandlerForURLScheme "$1" || exit 3
+shift
+echo "claim $*" >> "$STUB_LS_LOG"
+[[ "${STUB_SWIFT_FAIL:-0}" != "1" ]]
+STUB
   chmod +x "$repo/stubs/"*
   echo "$repo"
 }
@@ -120,7 +137,9 @@ run_daily() {
   (
   cd "${RUN_CWD:-$PWD}"
   env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_DEV_ENTITLEMENTS \
-    -u CONN_GPUI_EXTRA_FEATURES PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+    -u CONN_GPUI_EXTRA_FEATURES -u CONN_URL_SCHEMES -u CONN_CLAIM_URL_SCHEMES \
+    CONN_LSREGISTER="$repo/stubs/lsregister" STUB_LS_LOG="$repo/ls.log" \
+    PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
     STUB_BUN_VERSION="$PINNED_BUN" STUB_EH_FRAME=1000 STUB_DEST="$dest" \
     CONN_DEV_SIGNING_IDENTITY=- CONN_APP_DEST="$dest" ${extra[@]+"${extra[@]}"} \
     "$repo/apps/gpui/scripts/dev-daily.sh" "$@" > "$repo/out.log" 2>&1
@@ -153,6 +172,11 @@ else
     || fail "install: Info.plist does not declare the conn-dev URL scheme"
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "com.nckrtl.conn.dev" ]] \
     || fail "install: wrong URL type name"
+  [[ -z "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:1)" ]] \
+    || fail "install: Info.plist declares more than conn-dev by default"
+  # The bundle is registered again, and claims no scheme unless asked.
+  [[ "$(cat "$repo/ls.log")" == "lsregister -f $dest" ]] \
+    || fail "install: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
   # Chromium's self-check hashes the canonical XML of the info dictionary (-67030 otherwise).
   plutil -convert xml1 -o - "$dest/Contents/Info.plist" | cmp -s - "$dest/Contents/Info.plist" \
     || fail "install: Info.plist is not in canonical XML form"
@@ -183,6 +207,58 @@ $repo|unset|unset|build --profile dev-daily -p conn-browser-panel -p conn-databa
   # `--run` ends as the installed binary (here a copy of /usr/bin/true).
   run_daily "$repo" "$dest" -- --run || fail "--run: the installed binary did not run: $(cat "$repo/out.log")"
   [[ "$(tail -n 1 "$repo/out.log")" != "$dest" ]] || fail "--run: printed the path instead of running the app"
+
+  # CONN_URL_SCHEMES names the schemes: the bundle declares each, in order, and claims them.
+  schemes="$repo/out/Schemes.app"
+  schemes_plist() { /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:$1" "$schemes/Contents/Info.plist" 2>/dev/null; }
+  : > "$repo/ls.log"
+  if ! run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=conn  conn-dev"; then
+    fail "schemes: dev-daily.sh failed: $(cat "$repo/out.log")"
+  else
+    [[ "$(schemes_plist 0)|$(schemes_plist 1)|$(schemes_plist 2)" == "conn|conn-dev|" ]] \
+      || fail "schemes: Info.plist declares '$(schemes_plist 0)|$(schemes_plist 1)|$(schemes_plist 2)'"
+    plutil -lint "$schemes/Contents/Info.plist" > /dev/null || fail "schemes: Info.plist is not valid"
+    codesign --verify --deep --strict "$schemes" 2> /dev/null || fail "schemes: the bundle does not verify"
+    [[ "$(cat "$repo/ls.log")" == "lsregister -f $schemes
+claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
+  fi
+  # CONN_CLAIM_URL_SCHEMES=0 only declares them.
+  : > "$repo/ls.log"
+  run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=conn" CONN_CLAIM_URL_SCHEMES=0 \
+    || fail "schemes without claim: dev-daily.sh failed: $(cat "$repo/out.log")"
+  [[ "$(schemes_plist 0)|$(schemes_plist 1)" == "conn|" ]] || fail "schemes without claim: wrong schemes"
+  [[ "$(cat "$repo/ls.log")" == "lsregister -f $schemes" ]] \
+    || fail "schemes without claim: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
+  # CONN_CLAIM_URL_SCHEMES=1 claims the default scheme.
+  : > "$repo/ls.log"
+  run_daily "$repo" "$schemes" CONN_CLAIM_URL_SCHEMES=1 \
+    || fail "claim default: dev-daily.sh failed: $(cat "$repo/out.log")"
+  grep -qx "claim com.nckrtl.conn.dev conn-dev" "$repo/ls.log" \
+    || fail "claim default: conn-dev was not claimed: $(cat "$repo/ls.log")"
+  # LaunchServices failing never undoes the install; the script warns.
+  run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=conn" STUB_LS_FAIL=1 STUB_SWIFT_FAIL=1 \
+    || fail "LaunchServices failures: dev-daily.sh failed: $(cat "$repo/out.log")"
+  grep -q "warning: lsregister could not register" "$repo/out.log" \
+    || fail "LaunchServices failures: no lsregister warning: $(cat "$repo/out.log")"
+  grep -q "warning: not every URL scheme was claimed" "$repo/out.log" \
+    || fail "LaunchServices failures: no claim warning: $(cat "$repo/out.log")"
+  [[ "$(tail -n 1 "$repo/out.log")" == "$schemes" ]] || fail "LaunchServices failures: last line is not the bundle path"
+  # A bad scheme list or claim flag is refused before anything builds.
+  cp -R "$schemes" "$repo/schemes-before.app"
+  for bad in "CONN_URL_SCHEMES=" "CONN_URL_SCHEMES=Conn" "CONN_URL_SCHEMES=conn://" \
+    "CONN_URL_SCHEMES=conn https" "CONN_URL_SCHEMES=1conn" "CONN_URL_SCHEMES=conn</string>" \
+    $'CONN_URL_SCHEMES=conn\nconn-dev' $'CONN_URL_SCHEMES=conn\nhttp' $'CONN_URL_SCHEMES=conn\r' \
+    "CONN_CLAIM_URL_SCHEMES=yes"; do
+    calls="$(wc -l < "$repo/cargo.log")"
+    if run_daily "$repo" "$schemes" "$bad"; then
+      fail "$bad: dev-daily.sh succeeded"
+    elif ! grep -q "CONN_URL_SCHEMES\|CONN_CLAIM_URL_SCHEMES" "$repo/out.log"; then
+      fail "$bad: no clear message: $(cat "$repo/out.log")"
+    fi
+    [[ "$(wc -l < "$repo/cargo.log")" == "$calls" ]] || fail "$bad: built before refusing"
+    diff -r "$repo/schemes-before.app" "$schemes" > "$repo/diff.log" 2>&1 \
+      || fail "$bad: the installed bundle changed: $(cat "$repo/diff.log")"
+  done
 
   # Each failure below must leave this installed bundle exactly as it is.
   cp -R "$dest" "$repo/before.app"

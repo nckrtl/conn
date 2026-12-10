@@ -150,4 +150,24 @@ impl ConnApp {
         }
         self.activate_thread(&link.thread_id, link.environment_id.as_deref(), cx)
     }
+
+    /// Opens a Conn link clicked in a message, or chosen from its menu: a link that names a
+    /// thread opens as a click on its chip does ([`Self::open_thread_link`]), any other as the
+    /// system's URL handler would hand it over ([`Self::handle_deep_link`]).
+    pub(crate) fn open_chat_deep_link(&mut self, url: &str, cx: &mut Context<'_, Self>) -> bool {
+        match conn_desktop::control::parse_deep_link(url) {
+            Some(conn_desktop::control::DeepLink::Thread {
+                thread_id,
+                environment_id,
+            }) => self.open_thread_link(
+                &ThreadLink {
+                    environment_id,
+                    thread_id,
+                },
+                cx,
+            ),
+            Some(_) => self.handle_deep_link(url, cx),
+            None => false,
+        }
+    }
 }

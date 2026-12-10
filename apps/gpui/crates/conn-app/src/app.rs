@@ -672,6 +672,9 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenThreadLink(link) => {
                     app.open_thread_link(link, cx);
                 }
+                crate::chat::ChatEvent::OpenDeepLink(url) => {
+                    app.open_chat_deep_link(url, cx);
+                }
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }

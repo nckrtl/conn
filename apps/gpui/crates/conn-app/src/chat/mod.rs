@@ -422,8 +422,7 @@ pub(crate) struct ChatView {
     /// The threads a thread link chip looks its title up in, and the fingerprint it was built from.
     thread_directory: Option<Rc<thread_links::ThreadDirectory>>,
     thread_directory_fingerprint: u64,
-    /// The editor picked in the `Open in` card, for `Open in <editor>` on a file link.
-    preferred_editor: Option<crate::header::details_card::EditorTarget>,
+    /// Counts the link commands sent, so each one gets a distinct id.
     link_command_seq: u64,
     /// The thread's project, which routes the reads behind a link's hover card.
     project_id: Option<String>,
@@ -746,7 +745,6 @@ impl ChatView {
             linked_pull_requests: Vec::new(),
             thread_directory: None,
             thread_directory_fingerprint: 0,
-            preferred_editor: None,
             link_command_seq: 0,
             project_id: None,
             link_preview: link_preview::LinkPreview::default(),

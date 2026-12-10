@@ -116,6 +116,26 @@ impl ConnApp {
         .detach();
     }
 
+    /// Opens a debug-bar source link (a path relative to the thread's folder) in the Files
+    /// panel, the way a chat file link opens: the thread's server checks the file first, which
+    /// works for a thread on this Mac and one in an Orbit container alike.
+    pub(crate) fn open_toolbar_source(
+        &mut self,
+        location: conn_contract::source::SourceLocation,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !conn_contract::source::workspace_relative(&location.path) {
+            return;
+        }
+        self.open_chat_file(
+            FileLink {
+                location,
+                relative: true,
+            },
+            cx,
+        );
+    }
+
     /// The workspace root of the selected thread's project, which differs from the thread's own
     /// folder when the thread works in a worktree.
     fn selected_project_root(&self) -> Option<String> {

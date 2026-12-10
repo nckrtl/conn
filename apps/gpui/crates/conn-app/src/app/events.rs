@@ -233,7 +233,6 @@ impl ConnApp {
         let branch_context = self.branch_context(shell_thread, &branch);
         let has_projects = self.shell.projects.iter().any(|p| p.archived_at.is_none());
         let connected = self.connection.is_some();
-        let preferred_editor = self.thread_details.preferred_editor;
         self.chat.update(cx, |chat, cx| {
             if let Some((perf_thread, opened_at)) = perf_open {
                 chat.set_perf_open(perf_thread, opened_at);
@@ -253,7 +252,6 @@ impl ConnApp {
             );
             chat.set_linked_pull_requests(linked_pull_requests, cx);
             chat.set_goal(goal, cx);
-            chat.set_preferred_editor(preferred_editor);
             chat.set_outline(outline, cx);
             if thread_connected {
                 chat.clear_offline_prompt_notice(cx);

@@ -97,6 +97,9 @@ impl PanelId {
 pub enum WebToolbarEvent {
     /// A query's SQL for the Database panel (`openDatabaseQuery`).
     OpenQuery(String),
+    /// A source link for Conn's Files panel: `file` is relative to the project root, and `line`
+    /// is one-based, like `SourceLines`.
+    OpenSource { file: String, line: Option<usize> },
 }
 
 impl EventEmitter<WebToolbarEvent> for WebToolbar {}
@@ -482,19 +485,16 @@ impl WebToolbar {
 
     // ─── Actions ────────────────────────────────────────────────────────────
 
-    /// Opens `file[:line]` in the editor, only inside the project root.
+    /// Asks the app to open `file[:line]` in its Files panel, only for a file inside the project
+    /// root. The root may be on another machine (an Orbit container), so this checks the path as
+    /// text; the thread's server resolves it and refuses a link that leaves the workspace.
     pub fn open_source(&mut self, target: &str, cx: &mut Context<'_, Self>) {
-        let Some(root) = self.project_root.as_deref() else {
-            return;
-        };
-        if let Some(command) = source_open_command(root, target) {
-            std::thread::spawn(move || {
-                let _ = std::process::Command::new(&command.0)
-                    .args(&command.1)
-                    .status();
-            });
+        if let Some((file, line)) = self
+            .project_root_str()
+            .and_then(|root| source_target(root, target))
+        {
+            cx.emit(WebToolbarEvent::OpenSource { file, line });
         }
-        cx.notify();
     }
 
     /// "Open in Database": the query goes to the Database panel with its bindings inlined.
@@ -502,8 +502,27 @@ impl WebToolbar {
         cx.emit(WebToolbarEvent::OpenQuery(sql));
     }
 
+    /// Whether source links can open: the bar knows the project's root.
     pub fn can_open_source(&self) -> bool {
-        self.project_root.is_some()
+        self.project_root_str().is_some()
+    }
+
+    /// The `file:line` target of a source link, or `None` when it cannot open (no project root, or
+    /// a file outside it).
+    pub fn source_link_target(&self, file: &str, line: Option<u32>) -> Option<String> {
+        let root = self.project_root_str()?;
+        workspace_path(root, file)?;
+        Some(match line {
+            Some(line) => format!("{file}:{line}"),
+            None => file.to_owned(),
+        })
+    }
+
+    fn project_root_str(&self) -> Option<&str> {
+        self.project_root
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|root| !root.trim().is_empty())
     }
 
     // ─── Render ─────────────────────────────────────────────────────────────
@@ -1112,53 +1131,38 @@ pub fn host_script() -> String {
     )
 }
 
-/// The `open` command for `file[:line]`, only for a file inside `root`.
-fn source_open_command(root: &Path, target: &str) -> Option<(String, Vec<String>)> {
+/// `file[:line]` as a path relative to `root` and a one-based line, or `None` for a file outside
+/// `root`.
+fn source_target(root: &str, target: &str) -> Option<(String, Option<usize>)> {
     let (file, line) = split_location(target);
-    let path = Path::new(file);
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    Some((workspace_path(root, file)?, line.filter(|&line| line > 0)))
+}
+
+/// `file` relative to `root`. An absolute `file` must sit under `root`; a relative one is already
+/// relative to it. Empty, `.` and `..` parts, backslashes and NULs are refused, so the path never
+/// leaves `root`. This works on the text alone: `root` may be a folder on another machine.
+fn workspace_path(root: &str, file: &str) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let relative = if file.starts_with('/') {
+        file.strip_prefix(root)?.strip_prefix('/')?
     } else {
-        root.join(path)
+        let mut rest = file;
+        while let Some(stripped) = rest.strip_prefix("./") {
+            rest = stripped;
+        }
+        rest
     };
-    let canonical = absolute.canonicalize().ok()?;
-    let root = root.canonicalize().ok()?;
-    if !canonical.starts_with(&root) {
-        return None;
-    }
-    let scheme = [
-        ("cursor", "Cursor"),
-        ("vscode", "Visual Studio Code"),
-        ("zed", "Zed"),
-    ]
-    .into_iter()
-    .find_map(|(scheme, app_name)| {
-        let app_dir = format!("{app_name}.app");
-        let in_system = Path::new("/Applications").join(&app_dir).exists();
-        let in_user = std::env::var_os("HOME").is_some_and(|home| {
-            Path::new(&home)
-                .join("Applications")
-                .join(&app_dir)
-                .exists()
-        });
-        (in_system || in_user).then_some(scheme)
-    });
-    let Some(scheme) = scheme else {
-        return Some((
-            "open".to_owned(),
-            vec!["-R".to_owned(), canonical.display().to_string()],
-        ));
-    };
-    let url = format!(
-        "{scheme}://file{}:{}",
-        canonical.display(),
-        line.unwrap_or(1)
-    );
-    Some(("open".to_owned(), vec![url]))
+    let safe = !relative.is_empty()
+        && !relative.starts_with('~')
+        && !relative.contains(['\0', '\\'])
+        && relative
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".."));
+    safe.then(|| relative.to_owned())
 }
 
 /// `path/to/file.php:42` as a file and a line.
-fn split_location(target: &str) -> (&str, Option<u32>) {
+fn split_location(target: &str) -> (&str, Option<usize>) {
     match target.rsplit_once(':') {
         Some((file, line)) if line.chars().all(|c| c.is_ascii_digit()) && !line.is_empty() => {
             (file, line.parse().ok())
@@ -1179,13 +1183,64 @@ mod tests {
         );
         assert_eq!(split_location("app/Http/X.php"), ("app/Http/X.php", None));
         assert_eq!(split_location("C:foo"), ("C:foo", None));
+        assert_eq!(split_location("a.php:"), ("a.php:", None));
+        assert_eq!(split_location("a:b.php:7"), ("a:b.php", Some(7)));
+        assert_eq!(split_location("a.php:x7"), ("a.php:x7", None));
+    }
+
+    #[test]
+    fn an_absolute_path_under_the_root_becomes_relative() {
+        for root in ["/srv/app", "/srv/app/"] {
+            assert_eq!(
+                workspace_path(root, "/srv/app/app/Http/X.php").as_deref(),
+                Some("app/Http/X.php"),
+                "{root}"
+            );
+        }
+        assert_eq!(
+            source_target("/srv/app", "/srv/app/routes/web.php:12"),
+            Some(("routes/web.php".to_owned(), Some(12)))
+        );
+    }
+
+    #[test]
+    fn a_relative_path_stays_relative() {
+        assert_eq!(
+            source_target("/srv/app", "app/Models/User.php:3"),
+            Some(("app/Models/User.php".to_owned(), Some(3)))
+        );
+        assert_eq!(
+            workspace_path("/srv/app", "./resources/js/Pages/Home.vue").as_deref(),
+            Some("resources/js/Pages/Home.vue")
+        );
+        assert_eq!(
+            source_target("/srv/app", "a.php:0"),
+            Some(("a.php".to_owned(), None)),
+            "line 0 is no line"
+        );
     }
 
     #[test]
     fn a_file_outside_the_project_does_not_open() {
-        let root = std::env::temp_dir();
-        assert!(source_open_command(&root, "/etc/hosts:1").is_none());
-        assert!(source_open_command(&root, "../../etc/hosts").is_none());
+        let root = "/srv/app";
+        for target in [
+            "/etc/hosts:1",
+            "/srv/application/x.php",
+            "/srv/app",
+            "/srv/app/",
+            "/srv/app/../secret.php",
+            "/srv/app/a/../../secret.php",
+            "../../etc/hosts",
+            "a/../../b.php",
+            "a//b.php",
+            "./",
+            "",
+            "~/x.php",
+            "a\\..\\b.php",
+            "a\0b.php",
+        ] {
+            assert_eq!(source_target(root, target), None, "{target:?}");
+        }
     }
 
     #[test]

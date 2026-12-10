@@ -1,9 +1,9 @@
-//! The thread details card: its menus, editors, git setup and scheduled tasks.
+//! The thread details card: its menus, git setup and scheduled tasks.
 
 use conn_state::RightPanelTab;
 use gpui_kit::{Context, Window};
 
-use crate::header::details_card::{DetailsCopyTarget, EditorTarget, thread_cwd};
+use crate::header::details_card::{DetailsCopyTarget, thread_cwd};
 
 use super::ConnApp;
 
@@ -21,7 +21,6 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.thread_details.open = !self.thread_details.open;
-        self.thread_details.open_in_menu_open = false;
         self.thread_details.scripts_menu_open = false;
         self.thread_details.copy_menu = None;
         if self.thread_details.open {
@@ -91,15 +90,8 @@ impl ConnApp {
         }
     }
 
-    pub(crate) fn toggle_details_open_in_menu(&mut self, cx: &mut Context<'_, Self>) {
-        self.thread_details.open_in_menu_open = !self.thread_details.open_in_menu_open;
-        self.thread_details.scripts_menu_open = false;
-        cx.notify();
-    }
-
     pub(crate) fn toggle_details_scripts_menu(&mut self, cx: &mut Context<'_, Self>) {
         self.thread_details.scripts_menu_open = !self.thread_details.scripts_menu_open;
-        self.thread_details.open_in_menu_open = false;
         cx.notify();
     }
 
@@ -111,41 +103,6 @@ impl ConnApp {
     pub(crate) fn toggle_details_previous_agents(&mut self, cx: &mut Context<'_, Self>) {
         self.thread_details.previous_agents_expanded =
             !self.thread_details.previous_agents_expanded;
-        cx.notify();
-    }
-
-    /// Picks the `Open in` editor (Conn persists the preferred editor).
-    pub(crate) fn set_preferred_editor(
-        &mut self,
-        editor: EditorTarget,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.thread_details.preferred_editor = Some(editor);
-        self.thread_details.open_in_menu_open = false;
-        self.chat
-            .update(cx, |chat, _| chat.set_preferred_editor(Some(editor)));
-        cx.notify();
-    }
-
-    /// Opens the thread's workspace in `editor` (`open -a <App> <path>`, or Finder).
-    pub(crate) fn open_thread_in_editor(
-        &mut self,
-        editor: EditorTarget,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(path) = self
-            .selected_thread_record()
-            .and_then(|t| thread_cwd(&self.shell, t))
-        else {
-            return;
-        };
-        let mut command = std::process::Command::new("open");
-        if let Some(app) = editor.app_name() {
-            command.arg("-a").arg(app);
-        }
-        if let Err(e) = command.arg(&path).spawn() {
-            eprintln!("open in {}: {e}", editor.label());
-        }
         cx.notify();
     }
 

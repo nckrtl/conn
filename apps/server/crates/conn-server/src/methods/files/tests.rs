@@ -75,7 +75,6 @@ async fn registers_the_area_and_checks_scopes() {
         "projects.searchContents",
         "filesystem.browse",
         "filesystem.getMetadata",
-        "shell.openInEditor",
         "assets.createUrl",
         "assets.persistChatAttachments",
         "attachments.createUploadUrl",
@@ -134,18 +133,8 @@ async fn registers_the_area_and_checks_scopes() {
         Err(Failure::Die(_))
     ));
 
-    // No editor on a server host.
-    let Err(Failure::Fail(error)) = call(
-        &s.table,
-        CallContext::default(),
-        "shell.openInEditor",
-        json!({"cwd": cwd, "editor": "cursor"}),
-    )
-    .await
-    else {
-        panic!()
-    };
-    assert_eq!(error["_tag"], "ExternalLauncherCommandNotFoundError");
+    // Conn opens no external editors: the method is not registered.
+    assert!(s.table.get("shell.openInEditor").is_none());
 
     // Without an engine no project is known, so writes are refused.
     let Err(Failure::Fail(error)) = call(

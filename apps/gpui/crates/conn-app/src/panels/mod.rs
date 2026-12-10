@@ -162,6 +162,8 @@ pub(crate) enum RightPanelEvent {
     /// The Files tree asked to open a file as its own tab.
     OpenFile(String),
     Definition(conn_contract::source::SourceLocation),
+    /// A debug-bar source link asked for a file in Conn's Files panel.
+    OpenSource(conn_contract::source::SourceLocation),
     AttachSource(conn_contract::source::SourceSelection),
     /// A surface asked to show another surface (e.g. Linked items opening a pull request).
     OpenTab(RightPanelTab),
@@ -210,6 +212,75 @@ pub(crate) enum RightPanelEvent {
 }
 
 impl gpui_kit::EventEmitter<RightPanelEvent> for RightPanel {}
+
+/// The Files panel location of a debug-bar source link, or `None` for a path that is not
+/// workspace-relative (the bar sends only those; this keeps the panel safe if it ever does not).
+#[cfg(any(test, feature = "panel-web-toolbar"))]
+fn toolbar_source_location(
+    file: &str,
+    line: Option<usize>,
+) -> Option<conn_contract::source::SourceLocation> {
+    conn_contract::source::workspace_relative(file).then(|| conn_contract::source::SourceLocation {
+        path: file.to_owned(),
+        lines: line
+            .filter(|&line| line > 0)
+            .map(|line| conn_contract::source::SourceLines {
+                start_line: line,
+                end_line: line,
+            }),
+    })
+}
+
+/// Hands a debug-bar source link to the app, which opens it in the Files panel.
+#[cfg(feature = "panel-web-toolbar")]
+fn emit_open_source(file: &str, line: Option<usize>, cx: &mut Context<'_, RightPanel>) {
+    if let Some(location) = toolbar_source_location(file, line) {
+        cx.emit(RightPanelEvent::OpenSource(location));
+    }
+}
+
+#[cfg(test)]
+mod toolbar_source_tests {
+    use super::toolbar_source_location;
+    use conn_contract::source::SourceLines;
+
+    #[test]
+    fn a_relative_link_opens_at_its_line() {
+        let location = toolbar_source_location("app/Http/X.php", Some(42)).unwrap();
+        assert_eq!(location.path, "app/Http/X.php");
+        assert_eq!(
+            location.lines,
+            Some(SourceLines {
+                start_line: 42,
+                end_line: 42
+            })
+        );
+        assert_eq!(
+            toolbar_source_location("routes/web.php", None)
+                .unwrap()
+                .lines,
+            None
+        );
+        assert_eq!(
+            toolbar_source_location("a.php", Some(0)).unwrap().lines,
+            None
+        );
+    }
+
+    #[test]
+    fn a_link_that_leaves_the_workspace_is_dropped() {
+        for path in [
+            "/etc/passwd",
+            "../x.php",
+            "a/../../x.php",
+            "",
+            "~/x.php",
+            "a//b.php",
+        ] {
+            assert!(toolbar_source_location(path, Some(1)).is_none(), "{path:?}");
+        }
+    }
+}
 
 /// Hidden browsers kept live, across all threads. Each keeps a Chromium renderer (often a few
 /// hundred MB) and its last frame in the sprite atlas. Six covers a few threads with a tab or
@@ -662,6 +733,10 @@ impl RightPanel {
                     declarative_browser::DeclarativeBrowserEvent::OpenDatabaseQuery(sql) => {
                         this.open_database_query(sql.clone(), window, cx);
                     }
+                    #[cfg(feature = "panel-web-toolbar")]
+                    declarative_browser::DeclarativeBrowserEvent::OpenSource { file, line } => {
+                        emit_open_source(file, *line, cx);
+                    }
                 }
             },
         )
@@ -840,6 +915,9 @@ impl RightPanel {
                 |this, _, event: &WebToolbarEvent, window, cx| match event {
                     WebToolbarEvent::OpenQuery(sql) => {
                         this.open_database_query(sql.clone(), window, cx);
+                    }
+                    WebToolbarEvent::OpenSource { file, line } => {
+                        emit_open_source(file, *line, cx);
                     }
                 },
             )
@@ -1691,6 +1769,10 @@ impl RightPanel {
                 #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
                 web_panel::WebPanelEvent::OpenQuery(sql) => {
                     this.open_database_query(sql.clone(), window, cx);
+                }
+                #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+                web_panel::WebPanelEvent::OpenSource { file, line } => {
+                    emit_open_source(file, *line, cx);
                 }
                 web_panel::WebPanelEvent::OpenTab { url, background } => {
                     let _ = window;

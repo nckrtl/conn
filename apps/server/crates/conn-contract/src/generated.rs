@@ -158,12 +158,6 @@ pub mod lit {
     literal!(Exists = "exists");
     literal!(Exited = "exited");
     literal!(ExpectOutbound = "expect_outbound");
-    literal!(ExternalLauncherBrowserSpawnError = "ExternalLauncherBrowserSpawnError");
-    literal!(ExternalLauncherCommandNotFoundError = "ExternalLauncherCommandNotFoundError");
-    literal!(ExternalLauncherEditorSpawnError = "ExternalLauncherEditorSpawnError");
-    literal!(ExternalLauncherUnknownEditorError = "ExternalLauncherUnknownEditorError");
-    literal!(ExternalLauncherUnsupportedEditorError = "ExternalLauncherUnsupportedEditorError");
-    literal!(ExternalLauncherUnsupportedTargetError = "ExternalLauncherUnsupportedTargetError");
     literal!(Failed = "failed");
     literal!(Failed2 = "Failed");
     literal!(File = "file");
@@ -20683,6 +20677,9 @@ pub struct ServerConfig {
     pub keybindings: ResolvedKeybindingsConfig,
     pub issues: Vec<Option<ServerConfigIssuesItem>>,
     pub providers: ServerProviders,
+    /// Always empty: Conn opens no external editors. Optional on decode so a client keeps reading
+    /// a server that drops the field; servers still send `[]` for installed clients.
+    #[serde(default)]
     pub available_editors: Vec<Option<EditorId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_open_targets: Option<Vec<Option<ServerConfigRemoteOpenTargetsItem>>>,
@@ -23283,99 +23280,6 @@ pub enum EditorId {
     Webstorm,
     #[serde(rename = "file-manager")]
     FileManager,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LaunchEditorInputPosition {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LaunchEditorInput {
-    pub cwd: String,
-    pub editor: EditorId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub position: Option<LaunchEditorInputPosition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reveal: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherUnknownEditorError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherUnknownEditorError,
-    pub editor: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherUnsupportedEditorError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherUnsupportedEditorError,
-    pub editor: EditorId,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherCommandNotFoundError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherCommandNotFoundError,
-    pub editor: EditorId,
-    pub command: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherUnsupportedTargetError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherUnsupportedTargetError,
-    pub editor: EditorId,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherBrowserSpawnError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherBrowserSpawnError,
-    pub command: String,
-    pub args: Vec<String>,
-    pub cause: Json,
-    pub target: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalLauncherEditorSpawnError {
-    #[serde(rename = "_tag")]
-    pub tag: lit::ExternalLauncherEditorSpawnError,
-    pub command: String,
-    pub args: Vec<String>,
-    pub cause: Json,
-    pub editor: EditorId,
-    pub target: String,
-}
-
-tagged_union! {
-    ShellOpenInEditorError, "_tag",
-    variants { ExternalLauncherUnknownEditorError(ExternalLauncherUnknownEditorError), ExternalLauncherUnsupportedEditorError(ExternalLauncherUnsupportedEditorError), ExternalLauncherCommandNotFoundError(ExternalLauncherCommandNotFoundError), ExternalLauncherUnsupportedTargetError(ExternalLauncherUnsupportedTargetError), ExternalLauncherBrowserSpawnError(ExternalLauncherBrowserSpawnError), ExternalLauncherEditorSpawnError(ExternalLauncherEditorSpawnError), EnvironmentAuthorizationError(EnvironmentAuthorizationError) },
-    dispatch {
-        "ExternalLauncherUnknownEditorError" => [ExternalLauncherUnknownEditorError(ExternalLauncherUnknownEditorError)],
-        "ExternalLauncherUnsupportedEditorError" => [ExternalLauncherUnsupportedEditorError(ExternalLauncherUnsupportedEditorError)],
-        "ExternalLauncherCommandNotFoundError" => [ExternalLauncherCommandNotFoundError(ExternalLauncherCommandNotFoundError)],
-        "ExternalLauncherUnsupportedTargetError" => [ExternalLauncherUnsupportedTargetError(ExternalLauncherUnsupportedTargetError)],
-        "ExternalLauncherBrowserSpawnError" => [ExternalLauncherBrowserSpawnError(ExternalLauncherBrowserSpawnError)],
-        "ExternalLauncherEditorSpawnError" => [ExternalLauncherEditorSpawnError(ExternalLauncherEditorSpawnError)],
-        "EnvironmentAuthorizationError" => [EnvironmentAuthorizationError(EnvironmentAuthorizationError)],
-    },
-    fallback []
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -26581,15 +26485,6 @@ pub mod rpc {
             pub type Payload = ServerUpsertKeybindingInput;
             pub type Success = ServerRemoveKeybindingResult;
             pub type Error = ServerRemoveKeybindingError;
-        }
-    }
-    pub mod shell {
-        /// `shell.openInEditor`
-        pub mod open_in_editor {
-            use crate::{support::*, *};
-            pub type Payload = LaunchEditorInput;
-            pub type Success = ();
-            pub type Error = ShellOpenInEditorError;
         }
     }
     pub mod source_control {

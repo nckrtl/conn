@@ -233,7 +233,6 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("server.updateServerWithProgress", "environment:maintain"),
     ("server.updateSettings", "settings:write"),
     ("server.upsertKeybinding", "settings:write"),
-    ("shell.openInEditor", "orchestration:operate"),
     ("sourceControl.appAccess", "orchestration:read"),
     ("sourceControl.cloneRepository", "source-control:write"),
     ("sourceControl.lookupRepository", "orchestration:read"),

@@ -182,7 +182,7 @@ fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
         });
     });
 
-    // 1. Open Thread Details panel and its transient "Open in" sub-menu.
+    // 1. Open Thread Details panel and its transient scripts sub-menu.
     let details_btn = match cx.update_window(window, |_, window, cx| {
         center_by_label(window, cx, "Toggle thread details panel")
     }) {
@@ -201,7 +201,7 @@ fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
     });
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.toggle_details_open_in_menu(cx);
+            app.toggle_details_scripts_menu(cx);
         });
     });
     let _ = cx.update_window(window, |_, window, cx| {

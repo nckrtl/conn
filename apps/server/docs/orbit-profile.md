@@ -84,7 +84,7 @@ a reference scan of all 236 tags].
 | Changed files and diffs | `review.getDiffPreview`, `getDiffFileContents`, `getBranchCommits` (`state/review.ts:36-116`), `orchestration.getTurnDiff`, `getFullThreadDiff`, `subscribeVcsStatus` |
 | Review guides | `pullRequests.reviewGuide`, `generateReviewGuide` (`state/pullRequests.ts:619,1032`) |
 | Terminals | `terminal.open/write/resize/clear/close/attach/observe` (`state/terminal.ts:58-119`), `subscribeTerminalMetadata` |
-| Files and search | `projects.searchEntries/listEntries/readFile/writeFile/listIgnoredFiles/searchContents`, `filesystem.browse`, `filesystem.getMetadata`, `shell.openInEditor` |
+| Files and search | `projects.searchEntries/listEntries/readFile/writeFile/listIgnoredFiles/searchContents`, `filesystem.browse`, `filesystem.getMetadata` |
 | Checkpoints, rollback, fork | `dispatchCommand` with `checkpoint.rollback`, `thread.fork`, `thread.merge_back` (`commands.ts:1004-1102`) |
 | Settings | `server.updateSettings`, `upsertKeybinding`, `removeKeybinding`, `listTextGeneratorModels`, `checkSecretSource`, `checkOtlpEndpoint`, the 11 ACP registry methods |
 | Provider and model pickers | `providers` on `subscribeServerConfig`, `server.refreshProviders`, `server.updateProvider`, `provider.consumeResetCredit`, `server.getUsageSummary`, `refreshUsageRates` |
@@ -1149,7 +1149,6 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `server.updateServerWithProgress` | no | X | U | M | self-update; a native app ships the binary |
 | `server.updateSettings` | yes | N | N |  | connection and settings |
 | `server.upsertKeybinding` | yes | U | N |  | keybindings |
-| `shell.openInEditor` | yes | X | N |  | open in the host's editor |
 | `sourceControl.appAccess` | yes | X | N |  | GitHub sign-in; no GitHub credential in a container |
 | `sourceControl.cloneRepository` | yes | O | U |  | repository create/clone; Orbit does it |
 | `sourceControl.lookupRepository` | yes | O | U |  | repository create/clone; Orbit does it |

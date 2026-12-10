@@ -93,10 +93,14 @@ pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
     format!("conn://thread/{environment_id}/{thread_id}")
 }
 
+/// The query keys a `conn://thread/…` deep link names its environment by.
+const ENVIRONMENT_QUERY_KEYS: [&str; 4] = ["environmentId", "environment", "node", "instance"];
+
 /// Reads a whole string as a thread link of either scheme, or `None`. The ids are taken as
 /// written: a thread id can hold a percent escape of its own. A query or fragment is ignored,
 /// and a `conn://thread/<id>` link with one segment is a deep link (see [`parse_deep_link`]),
-/// not a thread link.
+/// not a thread link. So is a `conn://thread/…` link whose query names the environment
+/// (`?environmentId=<id>`): its whole path is the thread id, as it always was.
 #[must_use]
 pub fn parse_thread_link(raw: &str) -> Option<ThreadLink> {
     read_thread_link(raw, is_thread_link_terminator)
@@ -113,6 +117,12 @@ fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     })?;
     let rest = &raw[prefix.len()..];
     if rest.chars().any(ends) {
+        return None;
+    }
+    if !prefix.starts_with("t3-thread:")
+        && url::Url::parse(raw)
+            .is_ok_and(|parsed| query_param(&parsed, &ENVIRONMENT_QUERY_KEYS).is_some())
+    {
         return None;
     }
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
@@ -177,10 +187,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
             if thread_id.is_empty() {
                 return None;
             }
-            let env = query_param(
-                &parsed,
-                &["environmentId", "environment", "node", "instance"],
-            );
+            let env = query_param(&parsed, &ENVIRONMENT_QUERY_KEYS);
             Some(DeepLink::Thread {
                 thread_id: thread_id.to_owned(),
                 environment_id: env,
@@ -188,10 +195,7 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
         }
         "open-thread" => {
             let thread_id = query_param(&parsed, &["threadId", "thread", "id"])?;
-            let env = query_param(
-                &parsed,
-                &["environmentId", "environment", "node", "instance"],
-            );
+            let env = query_param(&parsed, &ENVIRONMENT_QUERY_KEYS);
             Some(DeepLink::Thread {
                 thread_id,
                 environment_id: env,
@@ -847,6 +851,41 @@ mod tests {
         assert_eq!(
             parse_deep_link("t3code://thread/a%20b?node=nick"),
             thread(Some("nick"), "a b")
+        );
+    }
+
+    #[test]
+    fn an_environment_in_the_query_makes_the_whole_path_the_thread_id() {
+        for (raw, thread_id) in [
+            ("conn://thread/team/task?environmentId=env", "team/task"),
+            (
+                "conn://thread/team/task(1)?environmentId=env",
+                "team/task(1)",
+            ),
+            ("conn-dev://thread/team/task?environment=env", "team/task"),
+            ("CONN://thread/team/task?node=env", "team/task"),
+            ("conn://thread/team/task?x=1&instance=env#top", "team/task"),
+        ] {
+            assert_eq!(parse_thread_link(raw), None, "{raw}");
+            assert_eq!(
+                parse_deep_link(raw),
+                thread(Some("env"), thread_id),
+                "{raw}"
+            );
+        }
+        // Another key, or an empty environment, leaves the two segments as they are.
+        assert_eq!(
+            parse_thread_link("conn://thread/team/task?x=env"),
+            link(Some("team"), "task")
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/team/task?environmentId="),
+            thread(Some("team"), "task")
+        );
+        // The older scheme has no such query.
+        assert_eq!(
+            parse_thread_link("t3-thread://v2/team/task?environmentId=env"),
+            link(Some("team"), "task")
         );
     }
 

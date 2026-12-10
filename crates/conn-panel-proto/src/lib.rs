@@ -120,9 +120,10 @@ pub enum BrowserCmd {
 }
 
 /// Whether a browser panel page may go to the system browser ([`BrowserCmd::OpenExternal`]): an
-/// `http(s)` page, or a local HTML file (`file:///…/page.html`) opened from the address bar. The
-/// panel offers "Open in system browser" only for these and the host opens only these, so the
-/// system is never handed a `conn://`, `javascript:` or `data:` URL, or a local app.
+/// `http(s)` page, or a local HTML file (`file:///…/page.html`, also with the host `localhost` or
+/// a percent-escaped name) opened from the address bar. The panel offers "Open in system browser"
+/// only for these and the host opens only these, so the system is never handed a `conn://`,
+/// `javascript:` or `data:` URL, another machine's file, or a local app.
 #[must_use]
 pub fn opens_in_system_browser(url: &str) -> bool {
     let url = url.trim();
@@ -138,12 +139,53 @@ pub fn opens_in_system_browser(url: &str) -> bool {
             .next()
             .is_some_and(|authority| !authority.is_empty());
     }
-    if scheme.eq_ignore_ascii_case("file") {
-        let path = rest.split(['?', '#']).next().unwrap_or_default();
-        let lower = path.to_ascii_lowercase();
-        return path.starts_with('/') && (lower.ends_with(".html") || lower.ends_with(".htm"));
+    scheme.eq_ignore_ascii_case("file") && local_html_file(rest)
+}
+
+/// Whether the part of a `file://` URL after `file://` names an HTML file on this machine: no
+/// host or `localhost`, and a path that decodes to a name ending in `.html` or `.htm`.
+fn local_html_file(rest: &str) -> bool {
+    let Some(path_start) = rest.find('/') else {
+        return false;
+    };
+    let (host, path) = rest.split_at(path_start);
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return false;
     }
-    false
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let Some(path) = percent_decode_path(path) else {
+        return false;
+    };
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.ends_with(".html") || name.ends_with(".htm")
+}
+
+/// A URL path with its `%XX` escapes decoded, or `None` for a bad escape, a NUL byte or text
+/// that is not UTF-8.
+fn percent_decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hex = path
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    if decoded.contains(&0) {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Closed set of superheroicons glyphs available to declarative panel children.
@@ -310,6 +352,10 @@ mod tests {
             "HTTP://localhost:3000",
             "file:///Users/me/report.html",
             "file:///tmp/Page.HTM#top",
+            "file://localhost/Users/me/site/index.html",
+            "file://LOCALHOST/tmp/a.htm",
+            "file:///Users/me/site/index%2Ehtml",
+            "file:///Users/me/My%20Site/index.html?x=1",
         ] {
             assert!(opens_in_system_browser(url), "{url}");
         }
@@ -325,7 +371,19 @@ mod tests {
             "file:///Applications/Calculator.app",
             "file:///tmp/notes.txt",
             "file://server/share/a.html",
+            "file://evil.example/index.html",
+            "file://localhost.evil.example/index.html",
+            "file:///Applications/Foo.app",
+            "file:///Applications/Foo%2Eapp",
             "file:///tmp/a.html.app",
+            "file:///tmp/a.html/",
+            "file:///tmp/a.html%00.app",
+            "file:///tmp/a%2.html",
+            "file:///tmp/a%G1.html",
+            "file:///tmp/a%+1.html",
+            "file:///tmp/%FF.html",
+            "file://",
+            "file:/tmp/a.html",
             "https://",
             "https:///path",
             "https://exa mple.com",

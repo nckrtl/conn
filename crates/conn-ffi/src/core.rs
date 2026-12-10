@@ -1691,6 +1691,9 @@ struct PumpState {
     /// Workspace scan history by `(instance_id, cwd)`.
     workspace_scans: HashMap<(String, String), WorkspaceScanState>,
     open_threads: HashSet<String>,
+    /// Threads held open in the engine, unseen, because the thread list reads their subagents'
+    /// state from their record ([`crate::types::agent_parents`]).
+    agent_watch: HashSet<String>,
     /// When the engine's kept set follows the shell again; `kept_once` after the first time.
     kept_due: Option<Instant>,
     kept_once: bool,
@@ -1761,6 +1764,7 @@ impl PumpState {
             server_config: ServerConfigState::new(),
             workspace_scans: HashMap::new(),
             open_threads: HashSet::new(),
+            agent_watch: HashSet::new(),
             kept_due: None,
             kept_once: false,
             ended_threads: HashSet::new(),
@@ -1997,10 +2001,13 @@ impl PumpState {
                     if let Some(id) = self.shell.server_environment_id() {
                         saved.name_environment(id);
                     }
-                    self.publish_saved_shell(build_shell_snapshot(&saved));
+                    self.publish_saved_shell(build_shell_snapshot(&saved, |_| None));
                 }
                 self.kept_once = false;
                 self.schedule_kept();
+                // A new engine holds nothing yet: watch again from scratch.
+                self.agent_watch.clear();
+                self.sync_agent_watch();
                 let open: Vec<String> = self.open_threads.iter().cloned().collect();
                 for thread_id in open {
                     self.open_in_engine(&thread_id);
@@ -2037,6 +2044,9 @@ impl PumpState {
                         self.update_thread_run_meta(&thread_id, state);
                     }
                     let shown = self.show_if_open(&thread_id);
+                    if self.agent_watch.contains(&thread_id) {
+                        self.mark_shell();
+                    }
                     conn_client::perf_log!(
                         "ffi.open_local thread={thread_id} read_ms={read_ms:.1} local={local} shown={shown}"
                     );
@@ -2054,7 +2064,10 @@ impl PumpState {
                 self.earlier_chain.remove(&thread_id);
                 self.coalescer.cancel_thread(&thread_id);
                 self.published.remove(&thread_id);
-                if let Some(engine) = &mut self.engine {
+                // The thread list still reads a watched thread's record.
+                if !self.agent_watch.contains(&thread_id)
+                    && let Some(engine) = &mut self.engine
+                {
                     engine.close_thread(&thread_id);
                 }
                 true
@@ -2354,6 +2367,7 @@ impl PumpState {
                     self.mark_shell();
                     self.schedule_kept();
                     self.save_shell(false);
+                    self.sync_agent_watch();
                 }
                 if !change.threads_changed.is_empty() {
                     self.resubscribe_ended_threads();
@@ -2406,6 +2420,7 @@ impl PumpState {
                 // Only an open thread's header is drawn.
                 let open = self.open_threads.contains(&thread_id);
                 let meta_before = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
+                let agents_before = self.agent_records(&thread_id);
                 let applying = Instant::now();
                 let changed = self
                     .engine
@@ -2417,6 +2432,12 @@ impl PumpState {
                         reader.bind_picks(state);
                     }
                     self.update_thread_run_meta(&thread_id, state);
+                }
+                // A parent's record carries its subagents' state, which the thread list shows:
+                // only a change to those records reaches the list, not every streamed event.
+                if changed && self.agent_records(&thread_id) != agents_before {
+                    self.mark_shell();
+                    self.sync_agent_watch();
                 }
                 // A thread-level event (model, title, ...) changes the header, not the timeline.
                 let meta = open.then(|| self.resolve_thread_meta(&thread_id)).flatten();
@@ -2526,6 +2547,55 @@ impl PumpState {
             }
             ClientEvent::PanelRequest(_) => {}
         }
+    }
+
+    /// Holds open, unseen, the threads whose record the thread list reads, and lets go of the rest
+    /// (desktop `sync_open_threads` with `sidebar_agent_parents`). A thread the reader has open
+    /// stays open either way.
+    fn sync_agent_watch(&mut self) {
+        if self.engine.is_none() || !self.shell.synchronized {
+            return;
+        }
+        let want = crate::types::agent_parents(&self.shell, |id| self.thread(id));
+        if want == self.agent_watch {
+            return;
+        }
+        let gone: Vec<String> = self.agent_watch.difference(&want).cloned().collect();
+        let new: Vec<String> = want.difference(&self.agent_watch).cloned().collect();
+        self.agent_watch = want;
+        for id in gone {
+            if !self.open_threads.contains(&id)
+                && let Some(engine) = &mut self.engine
+            {
+                engine.close_thread(&id);
+            }
+        }
+        for id in new {
+            if self.open_threads.contains(&id) {
+                continue;
+            }
+            let Some(engine) = &mut self.engine else {
+                return;
+            };
+            if let Some(pending) = engine.open_thread(&id) {
+                self.finish_open_later(id, pending);
+            }
+        }
+        self.mark_shell();
+    }
+
+    /// What the thread list reads from `thread_id`'s record: each subagent record's id, status and
+    /// remote child. Empty for a thread with none or not in memory, so it costs nothing for most.
+    fn agent_records(
+        &self,
+        thread_id: &str,
+    ) -> Vec<(String, conn_state::TurnItemStatus, Option<(String, String)>)> {
+        self.thread(thread_id).map_or_else(Vec::new, |thread| {
+            thread
+                .current_subagents()
+                .map(|r| (r.id.clone(), r.status, r.remote_child.clone()))
+                .collect()
+        })
     }
 
     /// The thread as the engine holds it in memory.
@@ -2693,7 +2763,8 @@ impl PumpState {
             return;
         }
         self.sync_shell_run_meta();
-        self.publish_shell(build_shell_snapshot(&self.shell));
+        let snapshot = build_shell_snapshot(&self.shell, |id| self.thread(id));
+        self.publish_shell(snapshot);
     }
 
     /// Opens `thread_id`: on its newest turns, or, when `resume`, on the turns it drew when it

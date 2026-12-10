@@ -40,13 +40,26 @@ struct ConnApp: App {
         perfMark(stage: "swift.app_init")
     }
 
+    /// Debug builds: `-inboxBranchFixture` shows fixture inbox rows instead of the app.
+    private static var showsBranchFixture: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-inboxBranchFixture")
+        #else
+        false
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
             ConnThemeProvider {
                 Group {
                     // Rust's state decides: the full Orbit or pairing screen only until this
                     // scope has connected; after that a reconnect shows inline in the workspace.
-                    if store.showsWorkspace {
+                    if Self.showsBranchFixture {
+                        #if DEBUG
+                        InboxBranchFixture()
+                        #endif
+                    } else if store.showsWorkspace {
                         WorkspaceRootView(store: store)
                             .alert("Couldn’t reach the Orbit server", isPresented: Binding(
                                 get: { store.showsSavedConnectionAlert },

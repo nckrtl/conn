@@ -193,6 +193,59 @@ pub struct FfiThreadSummary {
     /// The thread's model and effort labels (`Opus 5.5`, `high`), for agent message cards.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The badge on the row's icon: what the thread itself or a child asks of the user, its
+    /// goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+    /// A lost connection is no property of the thread; the client puts it first.
+    pub row_status: Option<FfiRowStatus>,
+    /// Direct subagents that work or wait on a subagent of their own, in shell order, listed
+    /// under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
+    pub agents: Vec<FfiActiveAgent>,
+}
+
+/// A thread row's status badge, highest priority first (Nick, 2026-12-06): Approval, Question,
+/// the goal's state, then Failed, Waiting, Working and an unseen Done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiRowStatus {
+    Approval,
+    Question,
+    /// A run works toward the goal: pink, turning.
+    GoalChecking,
+    /// The goal is set and no run works on it: pink, still.
+    GoalActive,
+    GoalPaused,
+    /// The provider stopped on its usage or token budget.
+    GoalLimited,
+    /// Met and not seen since; it goes once the thread is opened.
+    GoalMet,
+    GoalBlocked,
+    GoalRunFailed,
+    Failed,
+    Waiting,
+    Working,
+    /// Completed after the last visit.
+    Done,
+}
+
+impl FfiRowStatus {
+    /// Whether the row keeps this status while a subagent works; otherwise it reads Waiting.
+    fn beats_working_agents(self) -> bool {
+        !matches!(self, Self::Waiting | Self::Working | Self::Done)
+    }
+}
+
+/// A subagent listed under its parent's row.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiActiveAgent {
+    pub id: String,
+    pub title: String,
+    /// The provider driver, as [`FfiThreadSummary::provider`].
+    pub provider: Option<String>,
+    /// The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
+    /// failure of its own that beats both.
+    pub status: FfiRowStatus,
+    /// Its own subagents that work now, here or on another machine; the list folds them into
+    /// one deeper "N subagents" row.
+    pub active_subagents: u32,
 }
 
 /// Point-in-time shell snapshot emitted to [`crate::CoreListener::on_shell`].
@@ -751,7 +804,10 @@ fn non_empty_str(raw: &str) -> Option<String> {
 ///
 /// Child summaries support scoped navigation. Their IDs remain hidden from the merged inbox.
 #[must_use]
-pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
+pub(crate) fn build_shell_snapshot<'p>(
+    shell: &ShellState,
+    projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+) -> FfiShellSnapshot {
     let projects = shell
         .projects
         .iter()
@@ -769,15 +825,16 @@ pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
         })
         .collect();
 
+    let agents = ActiveAgents::new(shell, projection);
     let active = shell
         .top_level_active_threads()
         .filter(|t| t.archived_at.as_deref().is_none_or(str::is_empty))
-        .map(|thread| map_thread_summary(shell, thread, false));
+        .map(|thread| map_thread_summary(shell, &agents, thread, false));
     let settled = shell
         .top_level_settled_threads()
         .into_iter()
         .filter(|t| t.archived_at.as_deref().is_none_or(str::is_empty))
-        .map(|thread| map_thread_summary(shell, thread, true));
+        .map(|thread| map_thread_summary(shell, &agents, thread, true));
     let mut threads: Vec<_> = active.chain(settled).collect();
     let listed: std::collections::HashSet<_> = threads.iter().map(|t| t.id.as_str()).collect();
     let hidden_thread_ids = shell
@@ -798,7 +855,7 @@ pub(crate) fn build_shell_snapshot(shell: &ShellState) -> FfiShellSnapshot {
                     && t.archived_at.as_deref().is_none_or(str::is_empty)
                     && !shell.is_listed(t)
             })
-            .map(|t| map_thread_summary(shell, t, ShellState::is_settled(t))),
+            .map(|t| map_thread_summary(shell, &agents, t, ShellState::is_settled(t))),
     );
 
     FfiShellSnapshot {
@@ -832,7 +889,12 @@ fn has_unseen_completion(thread: &ThreadShell) -> bool {
     parse_iso8601_epoch_ms(visited).is_none_or(|v| completed > v)
 }
 
-fn map_thread_summary(shell: &ShellState, thread: &ThreadShell, settled: bool) -> FfiThreadSummary {
+fn map_thread_summary(
+    shell: &ShellState,
+    agents: &ActiveAgents<'_>,
+    thread: &ThreadShell,
+    settled: bool,
+) -> FfiThreadSummary {
     let updated_at = if !thread.updated_at.is_empty() {
         Some(thread.updated_at.clone())
     } else if !thread.created_at.is_empty() {
@@ -872,6 +934,239 @@ fn map_thread_summary(shell: &ShellState, thread: &ThreadShell, settled: bool) -
         provider: thread_provider(thread),
         model: model_label.as_ref().map(|l| l.model.clone()),
         effort: model_label.and_then(|l| l.effort),
+        row_status: agents.thread_status(shell, thread),
+        agents: agents
+            .children(&thread.id)
+            .iter()
+            .map(|(child, status, active)| FfiActiveAgent {
+                active_subagents: *active,
+                id: child.id.clone(),
+                title: child.title.clone(),
+                provider: thread_provider(child),
+                status: *status,
+            })
+            .collect(),
+    }
+}
+
+/// Port of desktop's `resolve_listed_row_status` (`sidebar/row_status.rs`): the thread's own
+/// request or a child's, its goal, a failure, a wait, its work or an unseen completion.
+fn listed_row_status(shell: &ShellState, thread: &ThreadShell) -> Option<FfiRowStatus> {
+    use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    use conn_state::PendingSubagentRequest as Child;
+    let child = shell.subagent_request(&thread.id);
+    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
+    if child == Some(Child::Approval)
+        || own.is_some_and(|kind| !matches!(kind, Kind::UserInput | Kind::AuthRefresh))
+    {
+        return Some(FfiRowStatus::Approval);
+    }
+    if child == Some(Child::UserInput) || own == Some(Kind::UserInput) {
+        return Some(FfiRowStatus::Question);
+    }
+    if let Some(goal) = goal_status(thread) {
+        return Some(goal);
+    }
+    if conn_state::sidebar_rows::parks_at_idle(thread) {
+        return Some(FfiRowStatus::Waiting);
+    }
+    if thread.status == Status::Failed {
+        return Some(FfiRowStatus::Failed);
+    }
+    if thread.status == Status::Waiting
+        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
+    {
+        return Some(FfiRowStatus::Waiting);
+    }
+    if conn_state::thread_details::shell_thread_live(thread) {
+        return Some(FfiRowStatus::Working);
+    }
+    has_unseen_completion(thread).then_some(FfiRowStatus::Done)
+}
+
+/// The goal's state on the row (desktop `goal_badge`): `None` without a goal with an objective,
+/// and for a met goal once the thread was seen.
+fn goal_status(thread: &ThreadShell) -> Option<FfiRowStatus> {
+    use conn_contract::OrchestrationV2ProviderGoalStatus as Goal;
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+    let goal = thread
+        .goal
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|goal| !goal.objective.trim().is_empty())?;
+    Some(match goal.status {
+        Goal::Active if conn_state::thread_details::shell_thread_live(thread) => {
+            FfiRowStatus::GoalChecking
+        }
+        Goal::Active if thread.status == Status::Failed => FfiRowStatus::GoalRunFailed,
+        Goal::Active => FfiRowStatus::GoalActive,
+        Goal::Paused => FfiRowStatus::GoalPaused,
+        Goal::Blocked => FfiRowStatus::GoalBlocked,
+        Goal::UsageLimited | Goal::BudgetLimited => FfiRowStatus::GoalLimited,
+        Goal::Complete => return has_unseen_completion(thread).then_some(FfiRowStatus::GoalMet),
+    })
+}
+
+/// The threads whose record the thread list needs in memory (desktop `sidebar_agent_parents`):
+/// a child that runs subagents now, and a parent whose native subagent has no run of its own,
+/// so its state lives on the parent's record.
+pub(crate) fn agent_parents<'p>(
+    shell: &ShellState,
+    projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+) -> std::collections::HashSet<String> {
+    use conn_contract::OrchestrationV2PendingBackgroundTask as BackgroundTask;
+    use conn_state::thread_details::ThreadAgentState;
+    let parents: std::collections::HashSet<&str> = shell
+        .every_thread()
+        .filter(|t| {
+            t.deleted_at.is_none()
+                && t.archived_at.is_none()
+                && ThreadAgentState::needs_parent_record(t)
+        })
+        .filter_map(|t| shell.agent_parent_id(t))
+        .collect();
+    shell
+        .every_thread()
+        .filter(|&t| {
+            if t.archived_at.is_some() || t.deleted_at.is_some() {
+                return false;
+            }
+            let parent = shell.agent_parent_id(t);
+            let live =
+                t.active_run_id.is_some() || conn_state::thread_details::shell_thread_live(t);
+            if parent.is_some()
+                && ((t.subagent_count.unwrap_or_default() > 0 && live)
+                    || t.pending_background_tasks
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|tasks| {
+                            tasks
+                                .iter()
+                                .any(|task| matches!(task, BackgroundTask::Subagent(_)))
+                        }))
+            {
+                return true;
+            }
+            parents.contains(t.id.as_str())
+                && (live
+                    || parent.is_some_and(|parent| {
+                        ThreadAgentState::for_child(t, projection(parent)).is_live()
+                    })
+                    || projection(&t.id).is_some_and(|thread| {
+                        thread
+                            .current_subagents()
+                            .any(|r| r.remote_child.is_none() && r.live())
+                    }))
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+/// Active direct agents per parent, in shell order (desktop `SidebarAgents`). `projection` gives
+/// the threads the core holds in memory: a native subagent runs inside its parent's turn, so its
+/// state lives on the parent's record, and a child's record shows work on another machine.
+pub(crate) struct ActiveAgents<'a> {
+    agents: std::collections::HashMap<&'a str, Vec<(&'a ThreadShell, FfiRowStatus, u32)>>,
+}
+
+impl<'a> ActiveAgents<'a> {
+    pub(crate) fn new<'p>(
+        shell: &'a ShellState,
+        projection: impl Fn(&str) -> Option<&'p conn_state::ThreadState>,
+    ) -> Self {
+        use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
+        use conn_state::thread_details::ThreadAgentState;
+        let children: Vec<_> = shell
+            .every_thread()
+            .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
+            .filter_map(|child| {
+                let parent = shell.agent_parent_id(child)?;
+                let state = ThreadAgentState::for_child(child, projection(parent));
+                let working = (state == ThreadAgentState::Running
+                    || (state == ThreadAgentState::Idle
+                        && matches!(child.activity_run_status, Some(Some(_)))))
+                    && child
+                        .pending_runtime_request
+                        .as_ref()
+                        .is_none_or(|r| r.kind == RequestKind::AuthRefresh);
+                Some((parent, child, state, working))
+            })
+            .collect();
+        let mut working_for: std::collections::HashMap<&str, u32> =
+            std::collections::HashMap::new();
+        for (parent, _, _, working) in &children {
+            if *working {
+                *working_for.entry(*parent).or_default() += 1;
+            }
+        }
+        let mut agents: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
+        for (parent, child, state, working) in children {
+            let can_wait = match state {
+                ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
+                ThreadAgentState::Done => conn_state::sidebar_rows::parks_at_idle(child),
+                _ => true,
+            };
+            // A child waits on work of its own: working children here, and ones on another
+            // machine that its record shows running.
+            let remote = projection(&child.id).map_or(0, |thread| {
+                thread
+                    .current_subagents()
+                    .filter(|record| {
+                        ThreadAgentState::from_item(record.status) == ThreadAgentState::Running
+                            && record
+                                .remote_child
+                                .as_ref()
+                                .is_some_and(|(_, remote)| shell.find_thread(remote).is_none())
+                    })
+                    .count()
+            });
+            let active = working_for
+                .get(child.id.as_str())
+                .copied()
+                .unwrap_or_default()
+                + u32::try_from(remote).unwrap_or(u32::MAX);
+            let mut status = if can_wait && active > 0 {
+                FfiRowStatus::Waiting
+            } else if working {
+                FfiRowStatus::Working
+            } else {
+                continue;
+            };
+            // The agent's own request or goal wins over what its work says.
+            if let Some(own) = listed_row_status(shell, child)
+                .filter(|own| own.beats_working_agents() && *own != FfiRowStatus::Failed)
+            {
+                status = own;
+            }
+            agents
+                .entry(parent)
+                .or_default()
+                .push((child, status, active));
+        }
+        Self { agents }
+    }
+
+    fn children(&self, id: &str) -> &[(&'a ThreadShell, FfiRowStatus, u32)] {
+        self.agents.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A request, the goal's state or a failure beats a working agent, which otherwise turns
+    /// the row Waiting.
+    fn thread_status(&self, shell: &ShellState, thread: &ThreadShell) -> Option<FfiRowStatus> {
+        let status = listed_row_status(shell, thread);
+        if status.is_some_and(FfiRowStatus::beats_working_agents) {
+            return status;
+        }
+        if self
+            .children(&thread.id)
+            .iter()
+            .any(|(_, s, _)| *s == FfiRowStatus::Working)
+        {
+            Some(FfiRowStatus::Waiting)
+        } else {
+            status
+        }
     }
 }
 
@@ -2652,7 +2947,7 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         let row = |id: &str| {
             snap.threads
                 .iter()
@@ -2686,6 +2981,77 @@ mod tests {
             row("t-blank").failure_message,
             None,
             "a blank error shows nothing"
+        );
+    }
+
+    /// A native subagent has no run of its own: its parent's record holds its state, so the
+    /// core holds a working parent open for the thread list (desktop `sidebar_agent_parents`).
+    #[test]
+    fn a_working_parent_of_a_native_subagent_is_held_for_its_record() {
+        let mut parent = thread_shell_json(
+            "t-parent",
+            "p-active",
+            "Parent",
+            "2026-11-22T12:00:00Z",
+            "running",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        parent["activeRunId"] = json!("run:t-parent:1");
+        parent["latestRunId"] = json!("run:t-parent:1");
+        let native = thread_shell_json(
+            "t-native",
+            "p-active",
+            "Native",
+            "2026-11-22T12:00:00Z",
+            "idle",
+            None,
+            Some("t-parent"),
+            None,
+            None,
+            None,
+        );
+        let quiet = thread_shell_json(
+            "t-quiet",
+            "p-active",
+            "Quiet",
+            "2026-11-22T11:00:00Z",
+            "completed",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let item: OrchestrationV2ShellStreamItem = serde_json::from_value(json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "schemaVersion": 1,
+                "snapshotSequence": 1,
+                "projects": [{
+                    "id": "p-active",
+                    "title": "Conn",
+                    "workspaceRoot": "/tmp/conn",
+                    "defaultModelSelection": null,
+                    "scripts": [],
+                    "createdAt": "2026-11-20T00:00:00Z",
+                    "updatedAt": "2026-11-20T00:00:00Z",
+                    "archivedAt": null
+                }],
+                "threads": [parent, native, quiet],
+                "archivedThreads": []
+            }
+        }))
+        .unwrap_or_else(|e| panic!("deserialize shell snapshot: {e}"));
+        let mut shell = ShellState::default();
+        shell.apply(item);
+        let held = agent_parents(&shell, |_| None);
+        assert_eq!(
+            held,
+            std::collections::HashSet::from(["t-parent".to_owned()])
         );
     }
 
@@ -2738,7 +3104,7 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         let provider = |id: &str| {
             snap.threads
                 .iter()
@@ -2897,12 +3263,12 @@ mod tests {
         let mut shell = ShellState::default();
         shell.apply(item);
         assert!(
-            !build_shell_snapshot(&shell).synchronized,
+            !build_shell_snapshot(&shell, |_| None).synchronized,
             "synchronized is false before Synchronized item"
         );
         shell.apply(sync_item);
 
-        let snap = build_shell_snapshot(&shell);
+        let snap = build_shell_snapshot(&shell, |_| None);
         assert!(snap.synchronized, "synchronized must be true after marker");
         assert_eq!(snap.projects.len(), 1, "archived projects must be filtered");
         assert_eq!(snap.projects[0].id, "p-active");
@@ -2933,6 +3299,28 @@ mod tests {
         // A delegated task stays under its parent, wherever that parent lives.
         assert!(snap.threads.iter().any(|t| t.id == "t-task"));
         assert_eq!(snap.hidden_thread_ids, ["t-task", "t-sub"]);
+        // The running subagent lists under its parent, which then reads Waiting, as on desktop.
+        let parent = snap.threads.iter().find(|t| t.id == "t-new").unwrap();
+        assert_eq!(
+            parent
+                .agents
+                .iter()
+                .map(|a| (a.id.as_str(), a.title.as_str(), a.status))
+                .collect::<Vec<_>>(),
+            [("t-sub", "Child subagent", FfiRowStatus::Working)]
+        );
+        assert_eq!(parent.row_status, Some(FfiRowStatus::Waiting));
+        assert_eq!(child.row_status, Some(FfiRowStatus::Working));
+        let quiet = snap.threads.iter().find(|t| t.id == "t-old").unwrap();
+        assert!(quiet.agents.is_empty());
+        assert_eq!(
+            snap.threads
+                .iter()
+                .find(|t| t.id == "t-settled-new")
+                .unwrap()
+                .row_status,
+            Some(FfiRowStatus::Failed)
+        );
         assert!(!snap.threads[0].settled);
         assert!(!snap.threads[0].pinned);
         assert!(

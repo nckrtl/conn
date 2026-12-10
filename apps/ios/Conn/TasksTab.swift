@@ -285,7 +285,7 @@ struct TaskRowView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ProjectListRow(project: project, status: StatusDotState(row.dot), title: row.title, titleWeight: row.recede ? .regular : .medium) {
+        ProjectListRow(project: project, status: .badge(RowBadge(task: row.dot)), title: row.title, titleWeight: row.recede ? .regular : .medium) {
             EmptyView()
         } meta: {
             Text(row.pullRequest == nil ? row.detail : row.detail + " · ")
@@ -321,7 +321,7 @@ struct TaskRowView: View {
 /// project favicon (status dot on its corner) and title on line 1, 13/17 details under the title.
 struct ProjectListRow<Trailing: View, Meta: View>: View {
     let project: String?
-    let status: StatusDotState
+    let status: ProjectListStatus
     let title: String
     var titleWeight: Font.Weight = .medium
     @ViewBuilder let trailing: Trailing
@@ -331,10 +331,15 @@ struct ProjectListRow<Trailing: View, Meta: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 12) {
-                ProjectFaviconView(title: project, size: 20)
-                    .overlay(alignment: .topTrailing) {
-                        StatusDot(state: status).offset(x: 4, y: -4)
-                    }
+                switch status {
+                case let .dot(state):
+                    ProjectFaviconView(title: project, size: 20)
+                        .overlay(alignment: .topTrailing) {
+                            StatusDot(state: state).offset(x: 4, y: -4)
+                        }
+                case let .badge(badge):
+                    ProjectFaviconView(title: project, size: 20).rowStatusBadge(badge)
+                }
                 Text(title)
                     .font(.system(size: 16, weight: titleWeight))
                     .foregroundStyle(theme.foreground)
@@ -352,6 +357,25 @@ struct ProjectListRow<Trailing: View, Meta: View>: View {
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal, 8)
         .padding(.bottom, 4)
+    }
+}
+
+/// A list row's corner mark: the thread list's badge (Tasks), or the older dot (Pull requests).
+enum ProjectListStatus {
+    case dot(StatusDotState)
+    case badge(RowBadge?)
+}
+
+extension RowBadge {
+    /// A task wears the thread list's badges (lab `TasksScreen`): blue turning work, grey wait,
+    /// red failure; done shows none.
+    init?(task dot: FfiTaskDot) {
+        switch dot {
+        case .working: self = .row(.working)
+        case .waiting: self = .row(.waiting)
+        case .failed: self = .row(.failed)
+        case .done: return nil
+        }
     }
 }
 

@@ -49,7 +49,7 @@
   flex-shrink: 0;
   color: var(--muted);
 }
-.thread-inspector .inspector-row > span:not(.icon):not(.inspector-project) {
+.thread-inspector .inspector-row > span:not(.icon):not(.inspector-project):not(.inspector-badge-host) {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -205,4 +205,28 @@
 .inspector-switch[aria-checked="true"] {
   justify-content: flex-end;
   background: color-mix(in oklab, var(--native-messageAction) 70%, var(--ink));
+}
+
+/* A subagent's status badge, the thread list's (`.status-badge`): 10px on the 16px provider
+   icon's corner, its ring in the card's surface. */
+.thread-inspector .inspector-badge-host {
+  --badge: 10px;
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  /* The row's spans clip their text; the badge hangs past the icon's corner. */
+  overflow: visible;
+}
+.inspector-badge-host .status-badge {
+  background:
+    linear-gradient(var(--ring), var(--ring)) border-box,
+    var(--raised) border-box;
+}
+.desktop[data-theme="light"] .inspector-badge-host .status-badge {
+  background:
+    linear-gradient(var(--ring), var(--ring)) border-box,
+    var(--pop) border-box;
+}
+.inspector-row:hover .inspector-badge-host .status-badge {
+  --ring: var(--hover);
 }

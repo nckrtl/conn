@@ -5,6 +5,8 @@ import { requests } from "./desktopPullRequests";
 import { prKey } from "../../../lab-ios/src/data/pullRequests";
 import { backgroundThread, defaultThread, tasks, type Thread } from "./fixtures";
 import { Icon } from "./Icon";
+import { useLabChoice } from "./labState";
+import { RowStatusBadge, type BadgeStatus } from "./RowStatusBadge";
 import "./ThreadDetails.css";
 
 // GPUI `header/details_card.rs` sections the lab shows on the background commands thread, with the
@@ -67,10 +69,18 @@ function WithDot({ icon, state }: { icon: string; state: DotState }) {
   );
 }
 
+/** A subagent's badge, as its row in the thread list draws it (`RowStatusBadge`): the turning
+ *  blue glyph while it works, red when it failed, nothing once done. */
+const agentBadge: Partial<Record<DotState, BadgeStatus>> = { running: "working", failed: "failed" };
+
 function AgentRow({ agent }: { agent: ChildAgent }) {
+  const badge = agentBadge[agent.state];
   return (
     <button className="inspector-row inspector-agent" data-tip={agent.title}>
-      <WithDot icon={agent.provider} state={agent.state} />
+      <span className="inspector-badge-host">
+        <Icon name={agent.provider} />
+        {badge && <RowStatusBadge status={badge} />}
+      </span>
       <span className="inspector-two-line">
         <span>{agent.title}</span>
         <small>{agent.meta}</small>
@@ -118,6 +128,20 @@ export function ThreadDetails({
   );
   const agents = entries.filter((entry) => entry.kind === "subagent");
   const scheduled = thread.id === backgroundThread.id;
+  // Lab state: enough running agents to pass GPUI's old 216px list cap (Nick, 2026-12-08).
+  const runningCount = Number(
+    useLabChoice("Thread details", "running", "Running agents", ["1", "4", "8"]),
+  );
+  const shownRunning = Array.from({ length: runningCount }, (_, i) =>
+    i === 0
+      ? runningAgents[0]!
+      : {
+          ...runningAgents[0]!,
+          title: ["Omega reset Wave 1A", "Omega reset Wave 1B", "Omega reset Wave 1C", "Omega orchestrator: slice 3", "Omega orchestrator: slice 4", "Omega orchestrator: epic", "Omega orchestrator: slice 5"][i - 1]!,
+          meta: "on beast · Opus 5.5 · medium",
+          trailing: `${10 + i}m`,
+        },
+  );
   const [enabled, setEnabled] = useState(() => automations.map((task) => task.enabled));
   const [previousOpen, setPreviousOpen] = useState(false);
   const running = agents.filter((agent) => agent.status === "running");
@@ -286,8 +310,8 @@ export function ThreadDetails({
         )}
         {scheduled && (
           <section aria-label="Subagents">
-            <h3>Subagents · {runningAgents.length} running</h3>
-            {runningAgents.map((agent) => (
+            <h3>Subagents · {shownRunning.length} running</h3>
+            {shownRunning.map((agent) => (
               <AgentRow key={agent.title} agent={agent} />
             ))}
             <button

@@ -167,10 +167,105 @@
   pointer-events: none;
 }
 .m-row + .m-subagent::after {
-  top: -5px;
-  height: 27px;
+  top: -9px;
+  height: 31px;
 }
-/* Thread list titles are 14 (native `ThreadListV2RowView`); tasks and PR rows keep 16. */
+
+/* Thread rows are one line, as on desktop: project mark and title, no details line. 44pt, the
+   same height as a subagent row, and the title at the subagent title's size. */
+.m-thread-list .m-row {
+  height: 44px;
+  padding: 0 8px 0 4px;
+  justify-content: center;
+}
+.m-thread-list .m-row-head {
+  align-items: center;
+}
+.m-thread-list .m-row-head > :first-child {
+  align-self: center;
+  margin-top: 0;
+}
 .m-thread-list .m-row-title {
-  font-size: 14px;
+  flex: 0 1 auto;
+  font-size: 16px;
+  line-height: 20px;
+}
+.m-thread-list .m-row:active {
+  background: var(--m-hl6);
+}
+/* Option B: the 12pt pin at the row's trailing edge, muted. */
+.m-row-pin {
+  flex: none;
+  margin-left: auto;
+  width: 12px;
+  height: 12px;
+  color: color-mix(in srgb, var(--color-foreground-muted) 65%, transparent);
+}
+.m-row-pin svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+/* Pinned divider: a light 1px line, 16pt above and below, inset to the rows' text edge. */
+.m-pinned-divider {
+  height: 1px;
+  margin: 12px 16px 16px;
+  background: color-mix(in srgb, var(--color-border) 45%, transparent);
+}
+/* Option A: "PINNED" in small caps, then a hairline to the edge, above the pinned threads. The
+   divider below them is the same hairline. */
+.m-pinned-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Label starts on the project icons' left edge (8 inset + 4 padding); the count ends on the
+     rows' text edge (8 inset + 8 padding). */
+  margin: 12px 16px 12px 12px;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-foreground-muted);
+}
+.m-thread-group + .m-pinned-heading {
+  margin-top: 24px;
+}
+.m-pinned-heading-count {
+  font-variant-numeric: tabular-nums;
+}
+.m-pinned-heading-rule {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--color-border) 45%, transparent);
+}
+
+/* A subagent's own working subagents: one row a level deeper (title column 68pt in), its branch
+   from the subagent's icon (centre 46pt in), the agent glyph and "N subagents". */
+.m-subagent-nested {
+  padding-left: 68px;
+}
+/* Same gaps as the main branch: the trunk starts 5pt below the subagent's icon and the elbow
+   stops 10.5pt before the agent icon. */
+.m-subagent-nested::after {
+  left: 45.5px;
+  /* The provider glyph is 18pt in a 20pt box: start 5pt below the glyph itself. */
+  top: -10px;
+  height: 32px;
+}
+/* The parent trunk runs on past a nested row to the next subagent. */
+.m-subagent-nested + .m-subagent:not(.m-subagent-nested)::after {
+  top: -78px;
+  height: 100px;
+}
+/* 18pt, the size of the provider icons, so the gap to the elbow reads the same. */
+.m-nested-agent-icon {
+  display: flex;
+  width: 18px;
+  height: 18px;
+  color: var(--color-foreground-muted);
+}
+.m-nested-agent-icon svg {
+  width: 100%;
+  height: 100%;
 }

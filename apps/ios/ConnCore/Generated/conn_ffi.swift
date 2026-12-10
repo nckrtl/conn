@@ -5976,6 +5976,97 @@ public func FfiConverterTypeWorktreeSetupFeed_lower(_ value: WorktreeSetupFeed) 
 
 
 /**
+ * A subagent listed under its parent's row.
+ */
+public struct FfiActiveAgent: Equatable, Hashable {
+    public var id: String
+    public var title: String
+    /**
+     * The provider driver, as [`FfiThreadSummary::provider`].
+     */
+    public var provider: String?
+    /**
+     * The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
+     * failure of its own that beats both.
+     */
+    public var status: FfiRowStatus
+    /**
+     * Its own subagents that work now, here or on another machine; the list folds them into
+     * one deeper "N subagents" row.
+     */
+    public var activeSubagents: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, title: String, 
+        /**
+         * The provider driver, as [`FfiThreadSummary::provider`].
+         */provider: String?, 
+        /**
+         * The agent's own badge: Working, Waiting (on a subagent of its own), or a request or
+         * failure of its own that beats both.
+         */status: FfiRowStatus, 
+        /**
+         * Its own subagents that work now, here or on another machine; the list folds them into
+         * one deeper "N subagents" row.
+         */activeSubagents: UInt32) {
+        self.id = id
+        self.title = title
+        self.provider = provider
+        self.status = status
+        self.activeSubagents = activeSubagents
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiActiveAgent: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiActiveAgent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiActiveAgent {
+        return
+            try FfiActiveAgent(
+                id: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                status: FfiConverterTypeFfiRowStatus.read(from: &buf), 
+                activeSubagents: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiActiveAgent, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterTypeFfiRowStatus.write(value.status, into: &buf)
+        FfiConverterUInt32.write(value.activeSubagents, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiActiveAgent_lift(_ buf: RustBuffer) throws -> FfiActiveAgent {
+    return try FfiConverterTypeFfiActiveAgent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiActiveAgent_lower(_ value: FfiActiveAgent) -> RustBuffer {
+    return FfiConverterTypeFfiActiveAgent.lower(value)
+}
+
+
+/**
  * One answer button on the approval card.
  */
 public struct FfiApprovalOption: Equatable, Hashable {
@@ -12878,6 +12969,17 @@ public struct FfiThreadSummary: Equatable, Hashable {
      */
     public var model: String?
     public var effort: String?
+    /**
+     * The badge on the row's icon: what the thread itself or a child asks of the user, its
+     * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+     * A lost connection is no property of the thread; the client puts it first.
+     */
+    public var rowStatus: FfiRowStatus?
+    /**
+     * Direct subagents that work or wait on a subagent of their own, in shell order, listed
+     * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
+     */
+    public var agents: [FfiActiveAgent]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -12896,7 +12998,16 @@ public struct FfiThreadSummary: Equatable, Hashable {
          */provider: String?, 
         /**
          * The thread's model and effort labels (`Opus 5.5`, `high`), for agent message cards.
-         */model: String?, effort: String?) {
+         */model: String?, effort: String?, 
+        /**
+         * The badge on the row's icon: what the thread itself or a child asks of the user, its
+         * goal's state, a failure or its work (desktop `sidebar/row_status.rs`). `None` draws none.
+         * A lost connection is no property of the thread; the client puts it first.
+         */rowStatus: FfiRowStatus?, 
+        /**
+         * Direct subagents that work or wait on a subagent of their own, in shell order, listed
+         * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
+         */agents: [FfiActiveAgent]) {
         self.orderGroup = orderGroup
         self.orderKey = orderKey
         self.orderTimeMs = orderTimeMs
@@ -12916,6 +13027,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
         self.provider = provider
         self.model = model
         self.effort = effort
+        self.rowStatus = rowStatus
+        self.agents = agents
     }
 
     
@@ -12952,7 +13065,9 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
                 usageLimited: FfiConverterBool.read(from: &buf), 
                 provider: FfiConverterOptionString.read(from: &buf), 
                 model: FfiConverterOptionString.read(from: &buf), 
-                effort: FfiConverterOptionString.read(from: &buf)
+                effort: FfiConverterOptionString.read(from: &buf), 
+                rowStatus: FfiConverterOptionTypeFfiRowStatus.read(from: &buf), 
+                agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf)
         )
     }
 
@@ -12976,6 +13091,8 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.provider, into: &buf)
         FfiConverterOptionString.write(value.model, into: &buf)
         FfiConverterOptionString.write(value.effort, into: &buf)
+        FfiConverterOptionTypeFfiRowStatus.write(value.rowStatus, into: &buf)
+        FfiConverterSequenceTypeFfiActiveAgent.write(value.agents, into: &buf)
     }
 }
 
@@ -16812,6 +16929,168 @@ public func FfiConverterTypeFfiQueueRowKind_lower(_ value: FfiQueueRowKind) -> R
 
 
 /**
+ * A thread row's status badge, highest priority first (Nick, 2026-12-06): Approval, Question,
+ * the goal's state, then Failed, Waiting, Working and an unseen Done.
+ */
+
+public enum FfiRowStatus: Equatable, Hashable {
+    
+    case approval
+    case question
+    /**
+     * A run works toward the goal: pink, turning.
+     */
+    case goalChecking
+    /**
+     * The goal is set and no run works on it: pink, still.
+     */
+    case goalActive
+    case goalPaused
+    /**
+     * The provider stopped on its usage or token budget.
+     */
+    case goalLimited
+    /**
+     * Met and not seen since; it goes once the thread is opened.
+     */
+    case goalMet
+    case goalBlocked
+    case goalRunFailed
+    case failed
+    case waiting
+    case working
+    /**
+     * Completed after the last visit.
+     */
+    case done
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiRowStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiRowStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiRowStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRowStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .approval
+        
+        case 2: return .question
+        
+        case 3: return .goalChecking
+        
+        case 4: return .goalActive
+        
+        case 5: return .goalPaused
+        
+        case 6: return .goalLimited
+        
+        case 7: return .goalMet
+        
+        case 8: return .goalBlocked
+        
+        case 9: return .goalRunFailed
+        
+        case 10: return .failed
+        
+        case 11: return .waiting
+        
+        case 12: return .working
+        
+        case 13: return .done
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiRowStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .approval:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .question:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .goalChecking:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .goalActive:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .goalPaused:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .goalLimited:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .goalMet:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .goalBlocked:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .goalRunFailed:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(10))
+        
+        
+        case .waiting:
+            writeInt(&buf, Int32(11))
+        
+        
+        case .working:
+            writeInt(&buf, Int32(12))
+        
+        
+        case .done:
+            writeInt(&buf, Int32(13))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRowStatus_lift(_ buf: RustBuffer) throws -> FfiRowStatus {
+    return try FfiConverterTypeFfiRowStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRowStatus_lower(_ value: FfiRowStatus) -> RustBuffer {
+    return FfiConverterTypeFfiRowStatus.lower(value)
+}
+
+
+
+/**
  * Status of a secret request timeline card (mirrors [`conn_state::SecretRequestStatus`]).
  */
 
@@ -19743,6 +20022,30 @@ fileprivate struct FfiConverterOptionTypeFfiPullRequestState: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiRowStatus: FfiConverterRustBuffer {
+    typealias SwiftType = FfiRowStatus?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiRowStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiRowStatus.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiTaskLabelTone: FfiConverterRustBuffer {
     typealias SwiftType = FfiTaskLabelTone?
 
@@ -19930,6 +20233,31 @@ fileprivate struct FfiConverterSequenceTypeConnSession: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeConnSession.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiActiveAgent: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiActiveAgent]
+
+    public static func write(_ value: [FfiActiveAgent], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiActiveAgent.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiActiveAgent] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiActiveAgent]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiActiveAgent.read(from: &buf))
         }
         return seq
     }

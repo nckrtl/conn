@@ -71,7 +71,7 @@ struct PullRequestsTabView: View {
                 }
                 ForEach(selected) { row in
                     NavigationLink(value: WorkspaceRoute.pullRequest(row)) {
-                        ProjectListRow(project: row.projectTitle, status: statusDot(row), title: row.title) {
+                        ProjectListRow(project: row.projectTitle, status: .dot(statusDot(row)), title: row.title) {
                             if let stat = model.stats[row.id] {
                                 HStack(spacing: 4) {
                                     Text("+\(stat.additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))

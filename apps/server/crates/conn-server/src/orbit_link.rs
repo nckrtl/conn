@@ -4,9 +4,10 @@
 //! link, takes the code from it and links with [`PeerLinks`]. The code and the link never
 //! reach the result, an error, a log or storage.
 //!
-//! The same Gateway client serves [`PeerLinks`] on demand: `GET /environments` lists the
-//! environments this Node may reach, and `GET /environments/{id}/session` hands out this
-//! Node's held session there ([`Gateway::held_session`]). Its bearer stays in memory.
+//! The same Gateway client serves [`PeerLinks`] on demand: `GET /api/v1/nodes` and
+//! `GET /api/v1/instances` list the host and container environments this Node may reach, and
+//! `GET /api/v1/conn/environments/{id}/session` hands out this Node's held session there
+//! ([`Gateway::held_session`]). Its bearer stays in memory.
 //!
 //! Orbit knows callers by their WireGuard address, so the request carries no credential. It
 //! goes through `crate::services::http_client` (`laravel::http::client::Client`), which
@@ -32,6 +33,13 @@ const MIN_POLL: Duration = Duration::from_millis(500);
 const MAX_POLL: Duration = Duration::from_secs(15);
 /// The largest Gateway answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Rows asked per page of a Gateway list, and the most pages read of one list.
+const LIST_PAGE_LIMIT: u32 = 200;
+const MAX_LIST_PAGES: usize = 50;
+/// The end of a held session Orbit gives without one (`"expires_at": null`): the latest time
+/// a JavaScript `Date` holds, so the wire form stays valid. Such a session lasts until the
+/// environment refuses it; then it is read again.
+pub(crate) const NO_EXPIRY_MS: u64 = 8_640_000_000_000_000;
 
 /// `OrbitEnvironmentLinkError`: a code scripts branch on and a message that says what to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,13 +70,15 @@ fn gateway_error(code: &str) -> GatewayError {
     }
 }
 
-/// One environment of `GET /environments` (`ConnEnvironment`).
+/// One environment Orbit lists: a host Node's server (`GET /api/v1/nodes`) or a container
+/// Instance's (`GET /api/v1/instances`), each with a `conn` object.
 #[derive(Clone, Debug)]
 pub(crate) struct OrbitEnvironment {
     pub(crate) environment_id: String,
     pub(crate) label: String,
     pub(crate) url: String,
-    /// `registered`, or `session_expired` when the server must register again.
+    /// `registered`, or `session_expired` when the server must register again. The Node and
+    /// Instance lists carry no session state, so their rows are `registered`.
     pub(crate) status: String,
     /// `stopped` when a container Instance sleeps; `None` for a host server.
     pub(crate) power_state: Option<String>,
@@ -81,6 +91,7 @@ pub(crate) struct OrbitEnvironment {
 pub(crate) struct HeldSession {
     pub(crate) url: String,
     pub(crate) token: Secret,
+    /// When the session ends; [`NO_EXPIRY_MS`] when Orbit names no end.
     pub(crate) expires_at_ms: u64,
 }
 
@@ -198,6 +209,16 @@ impl Gateway {
 
     /// One call: the envelope's `data`, or the Gateway's error.
     async fn call(&self, method: &'static str, path: String) -> Result<Value, GatewayError> {
+        let mut envelope = self.call_envelope(method, path).await?;
+        Ok(envelope["data"].take())
+    }
+
+    /// One call: the whole envelope, which holds `data`, or the Gateway's error.
+    async fn call_envelope(
+        &self,
+        method: &'static str,
+        path: String,
+    ) -> Result<Value, GatewayError> {
         let (status, body) = (self.transport)(method, path)
             .await
             .map_err(|_| gateway_error("gateway.unreachable"))?;
@@ -216,36 +237,52 @@ impl Gateway {
                     .unwrap_or_else(|| json!({})),
             });
         }
-        match parsed.get("data") {
-            Some(data) if parsed.is_object() => Ok(data.clone()),
-            _ => Err(gateway_error("gateway.response_invalid")),
+        if parsed.is_object() && parsed.get("data").is_some() {
+            Ok(parsed)
+        } else {
+            Err(gateway_error("gateway.response_invalid"))
         }
     }
 
-    /// Every environment this Node may reach. A row this version cannot read is left out, so
-    /// one odd row hides only itself.
+    /// Every row of the list at `path`, following `meta.next_cursor`.
+    async fn list(&self, path: &str) -> Result<Vec<Value>, GatewayError> {
+        let mut rows = Vec::new();
+        let mut cursors = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_LIST_PAGES {
+            let page = match &cursor {
+                Some(c) => format!(
+                    "{path}?limit={LIST_PAGE_LIMIT}&cursor={}",
+                    conn_support::ids::encode_component(c)
+                ),
+                None => format!("{path}?limit={LIST_PAGE_LIMIT}"),
+            };
+            let mut envelope = self.call_envelope("GET", page).await?;
+            let Value::Array(data) = envelope["data"].take() else {
+                return Err(gateway_error("gateway.response_invalid"));
+            };
+            rows.extend(data);
+            match envelope.get("meta").and_then(|m| m.get("next_cursor")) {
+                None | Some(Value::Null) => return Ok(rows),
+                Some(Value::String(next)) if cursors.insert(next.clone()) => {
+                    cursor = Some(next.clone());
+                }
+                Some(_) => return Err(gateway_error("gateway.response_invalid")),
+            }
+        }
+        Err(gateway_error("gateway.response_invalid"))
+    }
+
+    /// Every environment this Node may reach: host Nodes and container Instances that run a
+    /// Conn server. A row this version cannot read, or one without a server (`conn: null`), is
+    /// left out, so one odd row hides only itself.
     pub(crate) async fn environments(&self) -> Result<Vec<OrbitEnvironment>, GatewayError> {
-        let data = self
-            .call("GET", "/api/v1/conn/environments".to_owned())
-            .await?;
-        let Some(rows) = data.as_array() else {
-            return Err(gateway_error("gateway.response_invalid"));
-        };
-        Ok(rows
-            .iter()
-            .filter_map(|row| {
-                let text = |key: &str| row[key].as_str().map(str::to_owned);
-                Some(OrbitEnvironment {
-                    environment_id: text("environment_id")?,
-                    label: text("label")?,
-                    url: text("url")?,
-                    status: text("status")
-                        .filter(|s| s == "registered" || s == "session_expired")?,
-                    power_state: text("power_state"),
-                    admin_session_expires_at: text("admin_session_expires_at"),
-                })
-            })
-            .collect())
+        let (nodes, instances) =
+            tokio::try_join!(self.list("/api/v1/nodes"), self.list("/api/v1/instances"))?;
+        let mut environments: Vec<OrbitEnvironment> =
+            nodes.iter().filter_map(node_environment).collect();
+        environments.extend(instances.iter().filter_map(instance_environment));
+        Ok(environments)
     }
 
     /// This Node's held session on `environment_id`. Without one the Gateway opens it in an
@@ -270,14 +307,19 @@ impl Gateway {
         let token_type_ok = data["token_type"]
             .as_str()
             .is_none_or(|t| t.eq_ignore_ascii_case("bearer"));
+        // `null` is a session without an end; an end this version cannot read is refused.
+        let expires_at_ms = match data.get("expires_at") {
+            Some(Value::Null) => Some(NO_EXPIRY_MS),
+            Some(Value::String(at)) => conn_support::time::millis_from_iso(at)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(|ms| ms.min(NO_EXPIRY_MS)),
+            _ => None,
+        };
         match (
             data["environment_id"].as_str(),
             data["url"].as_str(),
             data["access_token"].as_str().and_then(Secret::non_empty),
-            data["expires_at"]
-                .as_str()
-                .and_then(conn_support::time::millis_from_iso)
-                .and_then(|ms| u64::try_from(ms).ok()),
+            expires_at_ms,
         ) {
             (Some(id), Some(url), Some(token), Some(expires_at_ms))
                 if id == environment_id && token_type_ok =>
@@ -323,8 +365,10 @@ impl Gateway {
         let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
         let mut operation = started;
         loop {
-            let (Some(id), Some(status)) = (operation["id"].as_u64(), operation["status"].as_str())
-            else {
+            let (Some(id), Some(status)) = (
+                operation_ref(&operation["id"]),
+                operation["status"].as_str(),
+            ) else {
                 return Err(gateway_error("gateway.response_invalid"));
             };
             if status == "succeeded" {
@@ -354,9 +398,77 @@ impl Gateway {
                 });
             let wait = asked.clamp(MIN_POLL, MAX_POLL).min(deadline - now);
             tokio::time::sleep(wait).await;
-            operation = self.call("GET", format!("/api/v1/operations/{id}")).await?;
+            operation = self
+                .call(
+                    "GET",
+                    format!(
+                        "/api/v1/operations/{}",
+                        conn_support::ids::encode_component(&id)
+                    ),
+                )
+                .await?;
         }
     }
+}
+
+/// An Operation's id: a UUID string, or a whole number from an older Gateway. Only digits,
+/// ASCII letters and `-` are kept, so the id is safe in a path and in our own text.
+fn operation_ref(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+        Value::String(s)
+            if !s.is_empty()
+                && s.len() <= 64
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+        {
+            Some(s.clone())
+        }
+        _ => None,
+    }
+}
+
+/// A host Node's Conn server, from a `GET /api/v1/nodes` row.
+fn node_environment(row: &Value) -> Option<OrbitEnvironment> {
+    let conn = row.get("conn")?.as_object()?;
+    let environment_id = conn.get("environment_id")?.as_str()?.trim();
+    if environment_id.is_empty() {
+        return None;
+    }
+    let label = conn
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .or_else(|| row["name"].as_str())?;
+    Some(OrbitEnvironment {
+        environment_id: environment_id.to_owned(),
+        label: label.to_owned(),
+        url: conn.get("url")?.as_str()?.to_owned(),
+        status: "registered".to_owned(),
+        power_state: None,
+        admin_session_expires_at: None,
+    })
+}
+
+/// A container Instance's Conn server, from a `GET /api/v1/instances` row. Only active
+/// Instances count; an asleep one is listed as `stopped`.
+fn instance_environment(row: &Value) -> Option<OrbitEnvironment> {
+    if row["status"] != "active" {
+        return None;
+    }
+    let conn = row.get("conn")?.as_object()?;
+    let environment_id = conn.get("environment_id")?.as_str()?.trim();
+    if environment_id.is_empty() {
+        return None;
+    }
+    Some(OrbitEnvironment {
+        environment_id: environment_id.to_owned(),
+        label: row["name"].as_str()?.to_owned(),
+        url: conn.get("url")?.as_str()?.to_owned(),
+        status: "registered".to_owned(),
+        power_state: (row["power"] == "asleep").then(|| "stopped".to_owned()),
+        admin_session_expires_at: None,
+    })
 }
 
 /// A Gateway failure in words an agent can act on: only codes and our own text, never the
@@ -458,11 +570,10 @@ pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> Pee
     }
 }
 
-/// The Operation an error names: a whole number, else `unknown`. Never other text from outside.
+/// The Operation an error names: a UUID or a whole number, else `unknown`. Never other text
+/// from outside.
 fn operation_id(error: &GatewayError) -> String {
-    error.details["operation_id"]
-        .as_u64()
-        .map_or_else(|| "unknown".to_owned(), |id| id.to_string())
+    operation_ref(&error.details["operation_id"]).unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// The Orbit Gateway as this server's [`PeerLinks`] uses it.
@@ -869,16 +980,16 @@ mod tests {
             .scope(async || {
                 let http = laravel::http::client::fake()
                     .with(
-                        "gateway.orbit/api/v1/conn/environments",
+                        "gateway.orbit/api/v1/nodes",
                         json!({"data": [{"environment_id": "env-1", "label": "Box", "url": "https://box.orbit", "status": "registered"}]}),
                     )
                     .prevent_stray_requests();
                 let transport = http_transport("https://gateway.orbit/");
-                let answer = transport("GET", "/api/v1/conn/environments".to_owned())
+                let answer = transport("GET", "/api/v1/nodes".to_owned())
                     .await
                     .expect("faked transport call");
                 http.assert_sent(|request| {
-                    request.url() == "https://gateway.orbit/api/v1/conn/environments"
+                    request.url() == "https://gateway.orbit/api/v1/nodes"
                         && request.has_header("accept", "application/json")
                 });
                 answer
@@ -887,5 +998,200 @@ mod tests {
         assert_eq!(status, 200, "gateway status");
         let parsed: Value = serde_json::from_str(&body).expect("valid json");
         assert_eq!(parsed["data"][0]["environment_id"], "env-1");
+    }
+
+    /// A Gateway that answers each path from `answer`, recording the paths asked.
+    fn canned(
+        answer: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    ) -> (Gateway, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let answer = Arc::new(answer);
+        let transport: Transport = Arc::new(move |_method, path| {
+            seen.lock().unwrap().push(path.clone());
+            let (status, body) = answer(&path);
+            Box::pin(async move { Ok((status, body.to_string())) })
+        });
+        (Gateway::new(transport), asked)
+    }
+
+    fn session(expires_at: Value) -> Value {
+        json!({"data": {"environment_id": "env-1", "url": "http://10.44.0.7:3800",
+            "token_type": "Bearer", "access_token": "test", "expires_at": expires_at}})
+    }
+
+    /// Orbit 0.1.0 hands out held sessions with `"expires_at": null`: one without an end.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_session_may_have_no_end() {
+        let (gateway, _) = canned(|_| (200, session(Value::Null)));
+        let held = gateway.held_session("env-1").await.unwrap();
+        assert_eq!(held.expires_at_ms, NO_EXPIRY_MS);
+        assert_eq!(held.url, "http://10.44.0.7:3800");
+        assert_eq!(
+            conn_support::time::iso_from_ms(held.expires_at_ms),
+            "+275760-09-13T00:00:00.000Z"
+        );
+
+        let (gateway, _) = canned(|_| (200, session(json!("2099-01-01T00:00:00.000Z"))));
+        let held = gateway.held_session("env-1").await.unwrap();
+        assert_eq!(
+            conn_support::time::iso_from_ms(held.expires_at_ms),
+            "2099-01-01T00:00:00.000Z"
+        );
+
+        for odd in [json!("soon"), json!(5)] {
+            let (gateway, _) = canned(move |_| (200, session(odd.clone())));
+            let error = gateway.held_session("env-1").await.unwrap_err();
+            assert_eq!(error.code, "gateway.response_invalid");
+        }
+    }
+
+    /// Environments come from the Node and Instance lists, every page of each. A row without
+    /// a server, an inactive Instance or a malformed row hides only itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn environments_come_from_nodes_and_instances() {
+        let (gateway, asked) = canned(|path| match path {
+            "/api/v1/nodes?limit=200" => (
+                200,
+                json!({"data": [
+                    {"name": "beast", "host": "10.44.0.7", "conn": {
+                        "environment_id": "env-beast", "label": "beast",
+                        "url": "http://10.44.0.7:3773", "is_primary_agent": false}},
+                    {"name": "app-prod", "host": "10.44.0.4", "conn": null},
+                ], "meta": {"next_cursor": "6265617374"}}),
+            ),
+            "/api/v1/nodes?limit=200&cursor=6265617374" => (
+                200,
+                json!({"data": [
+                    {"name": "mac", "host": "10.44.0.2", "conn": {
+                        "environment_id": "env-mac", "label": "",
+                        "url": "http://10.44.0.2:3773"}},
+                    {"name": "odd", "conn": {"environment_id": 5}},
+                ], "meta": {"next_cursor": null}}),
+            ),
+            "/api/v1/instances?limit=200" => (
+                200,
+                json!({"data": [
+                    {"id": 11, "project": "nckrtl", "name": "default", "status": "active",
+                        "power": "awake", "domain": "nckrtl.test",
+                        "conn": {"environment_id": "env-11", "url": "http://10.44.0.7:3800"}},
+                    {"id": 14, "project": "nckrtl", "name": "feature", "status": "active",
+                        "power": "asleep",
+                        "conn": {"environment_id": "env-14", "url": "http://10.44.0.7:3801"}},
+                    {"id": 15, "name": "new", "status": "active", "conn": null},
+                    {"id": 16, "name": "going", "status": "removing",
+                        "conn": {"environment_id": "env-16", "url": "http://10.44.0.7:3802"}},
+                ], "meta": {"next_cursor": null}}),
+            ),
+            other => panic!("unexpected path {other}"),
+        });
+        let environments = gateway.environments().await.unwrap();
+        let shown: Vec<_> = environments
+            .iter()
+            .map(|e| {
+                (
+                    e.environment_id.as_str(),
+                    e.label.as_str(),
+                    e.url.as_str(),
+                    e.status.as_str(),
+                    e.power_state.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "env-beast",
+                    "beast",
+                    "http://10.44.0.7:3773",
+                    "registered",
+                    None
+                ),
+                (
+                    "env-mac",
+                    "mac",
+                    "http://10.44.0.2:3773",
+                    "registered",
+                    None
+                ),
+                (
+                    "env-11",
+                    "default",
+                    "http://10.44.0.7:3800",
+                    "registered",
+                    None
+                ),
+                (
+                    "env-14",
+                    "feature",
+                    "http://10.44.0.7:3801",
+                    "registered",
+                    Some("stopped")
+                ),
+            ]
+        );
+        assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
+    /// A cursor seen before ends the list as unreadable rather than looping.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_cursor_is_refused() {
+        let (gateway, _) = canned(|_| (200, json!({"data": [], "meta": {"next_cursor": "a"}})));
+        let error = gateway.environments().await.unwrap_err();
+        assert_eq!(error.code, "gateway.response_invalid");
+    }
+
+    /// Orbit Operations carry UUID ids now; older Gateways used whole numbers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn operations_with_uuid_ids_are_followed() {
+        const ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gateway, asked) = canned(move |path| {
+            if path == format!("/api/v1/operations/{ID}") {
+                return (200, json!({"data": {"id": ID, "status": "succeeded"}}));
+            }
+            assert_eq!(path, "/api/v1/conn/environments/env-1/session");
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (
+                    202,
+                    json!({"data": {"id": ID, "status": "running", "poll_after_seconds": 0}}),
+                );
+            }
+            (200, session(Value::Null))
+        });
+        gateway.held_session("env-1").await.unwrap();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "/api/v1/conn/environments/env-1/session".to_owned(),
+                format!("/api/v1/operations/{ID}"),
+                "/api/v1/conn/environments/env-1/session".to_owned(),
+            ]
+        );
+
+        let (gateway, _) = canned(|_| (200, json!({"data": {"id": "a/b", "status": "running"}})));
+        let error = gateway
+            .settle(json!({"id": "a/b", "status": "running"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "gateway.response_invalid");
+
+        let failed = session_failure(
+            &GatewayError {
+                code: "operation.timeout".into(),
+                details: json!({"operation_id": ID}),
+            },
+            "env-1",
+        );
+        assert!(failed.message.contains(ID), "{}", failed.message);
+        let numeric = gateway_failure(
+            &GatewayError {
+                code: "operation.timeout".into(),
+                details: json!({"operation_id": 7}),
+            },
+            "env-1",
+        );
+        assert!(numeric.message.contains("Operation 7"));
     }
 }

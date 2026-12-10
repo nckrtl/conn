@@ -37,6 +37,7 @@ impl ChatView {
         let entity_hover = cx.entity().downgrade();
         let entity_template = cx.entity().downgrade();
         let entity_thread = cx.entity().downgrade();
+        let entity_deep_link = cx.entity().downgrade();
         markdown::MarkdownOptions {
             surface: markdown::MarkdownSurface::Chat,
             heading_style: markdown::HeadingStyle::Scale,
@@ -80,6 +81,11 @@ impl ChatView {
             on_open_thread: Some(Rc::new(move |link, _window, cx| {
                 let _ = entity_thread.update(cx, |_view, cx| {
                     cx.emit(ChatEvent::OpenThreadLink(link));
+                });
+            })),
+            on_open_deep_link: Some(Rc::new(move |url, _window, cx| {
+                let _ = entity_deep_link.update(cx, |_view, cx| {
+                    cx.emit(ChatEvent::OpenDeepLink(url));
                 });
             })),
             prose: None,

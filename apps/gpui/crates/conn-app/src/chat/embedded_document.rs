@@ -376,6 +376,10 @@ async fn perform_call(
                 .await
         }
         GuestCall::OpenLink { url } => {
+            // A guest names any scheme; only a web page goes to the system browser.
+            if !conn_desktop::control::is_web_url(&url) {
+                return Err("Only http:// and https:// links open.".to_owned());
+            }
             let opened = this
                 .update(cx, |card, cx| {
                     let allowed = card.recent_input();
@@ -855,7 +859,10 @@ impl EmbeddedDocumentCard {
                 cx.notify();
             }
             // A page can ask at any time; only a reader's recent click or key opens a link.
-            Some(HtmlGuestMessage::OpenLink { id, url }) if self.recent_input() => {
+            // Only a web page goes to the system browser, whatever scheme the page names.
+            Some(HtmlGuestMessage::OpenLink { id, url })
+                if self.recent_input() && conn_desktop::control::is_web_url(&url) =>
+            {
                 cx.open_url(&url);
                 self.post_to_guest(&empty_result(&id), cx);
             }

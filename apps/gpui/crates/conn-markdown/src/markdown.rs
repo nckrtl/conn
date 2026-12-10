@@ -36,6 +36,7 @@ use crate::selection::{FlowInfo, FlowProbe, PressSlot, SelectableFlow, Selection
 use crate::thread_links::{
     ProsePart, ThreadDirectory, ThreadLink, chip_label, parse_thread_link, split_bare_links,
 };
+use conn_desktop::control::{is_conn_scheme, parse_deep_link};
 use conn_ui::a11y::ConnA11yExt as _;
 
 /// Body text size matching Conn's `text-sm` (`14px`) with relaxed (`1.625`) leading.
@@ -158,6 +159,10 @@ pub struct MarkdownOptions<'a> {
     /// Optional callback invoked when a thread link chip is clicked. Without it the chip does
     /// nothing.
     pub on_open_thread: Option<OpenThreadCallback>,
+    /// Optional callback invoked with the URL when a user clicks any other Conn deep link
+    /// (`conn://workspace/...`, `conn://thread/<id>`, `conn://open-thread?...`). Without it the
+    /// link does nothing: a Conn link never goes to the system's URL handler.
+    pub on_open_deep_link: Option<OpenDeepLinkCallback>,
     /// Makes the prose and code of the message selectable (drag, double and triple click, Cmd+C).
     /// The scope orders the message among the others in the window. Without it the text is not
     /// selectable, as in the panels that show Markdown.
@@ -166,6 +171,9 @@ pub struct MarkdownOptions<'a> {
 
 /// Opens the thread a clicked thread link chip names.
 pub type OpenThreadCallback = Rc<dyn Fn(ThreadLink, &mut Window, &mut App)>;
+
+/// Opens a clicked Conn deep link (its URL, which [`parse_deep_link`] accepts) in the app.
+pub type OpenDeepLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Tells the chat where the pointer is relative to the preview-able links of a paragraph.
 pub type LinkHoverCallback = Rc<dyn Fn(LinkHoverEvent, &mut Window, &mut App)>;
@@ -247,6 +255,7 @@ impl fmt::Debug for MarkdownOptions<'_> {
             )
             .field("has_thread_directory", &self.thread_directory.is_some())
             .field("has_on_open_thread", &self.on_open_thread.is_some())
+            .field("has_on_open_deep_link", &self.on_open_deep_link.is_some())
             .finish()
     }
 }
@@ -1421,8 +1430,10 @@ fn written_relative(raw: &str) -> bool {
 enum ClickTarget {
     Url(String),
     WorkspaceFile(FileLink),
-    /// A thread link chip: clicking opens the thread.
+    /// A thread link chip, or a thread link written as code: clicking opens the thread.
     Thread(ThreadLink),
+    /// Any other Conn deep link [`parse_deep_link`] accepts: clicking opens it in the app.
+    DeepLink(String),
 }
 
 /// Renders plain multi-line user text while turning embedded thread links (`conn://thread/...`,
@@ -1597,6 +1608,7 @@ fn render_inline_spans_with_look(
         is_previewable_link: options.is_previewable_link,
         on_link_hover: options.on_link_hover.clone(),
         on_open_thread: options.on_open_thread.clone(),
+        on_open_deep_link: options.on_open_deep_link.clone(),
     };
     let selectable = options.selection.as_ref().map(|scope| {
         (
@@ -1726,6 +1738,7 @@ struct LinkCallbacks {
     is_previewable_link: Option<fn(&str) -> bool>,
     on_link_hover: Option<LinkHoverCallback>,
     on_open_thread: Option<OpenThreadCallback>,
+    on_open_deep_link: Option<OpenDeepLinkCallback>,
 }
 
 /// A paragraph's text, runs and layout: where its links are, and what to paint a pressed link
@@ -1759,6 +1772,7 @@ fn interactive_inline_text(
         is_previewable_link,
         on_link_hover,
         on_open_thread,
+        on_open_deep_link,
     } = callbacks;
     let menu_targets = menu_targets(&ranges, &targets);
     let hover_links: Rc<Vec<(Range<usize>, String)>> = Rc::new(
@@ -1800,6 +1814,11 @@ fn interactive_inline_text(
                 ClickTarget::Thread(link) => {
                     if let Some(cb) = &on_open_thread {
                         cb(link.clone(), window, cx);
+                    }
+                }
+                ClickTarget::DeepLink(url) => {
+                    if let Some(cb) = &on_open_deep_link {
+                        cb(url.clone(), window, cx);
                     }
                 }
             }
@@ -1984,7 +2003,10 @@ fn hover_targets(
         .zip(targets)
         .filter_map(|(range, target)| match target {
             ClickTarget::Url(url) if is_previewable(url) => Some((range.clone(), url.clone())),
-            ClickTarget::Url(_) | ClickTarget::WorkspaceFile(_) | ClickTarget::Thread(_) => None,
+            ClickTarget::Url(_)
+            | ClickTarget::WorkspaceFile(_)
+            | ClickTarget::Thread(_)
+            | ClickTarget::DeepLink(_) => None,
         })
         .collect()
 }
@@ -2008,7 +2030,9 @@ fn menu_targets(
         .zip(targets)
         .map(|(range, target)| {
             let target = match target {
-                ClickTarget::Url(url) => LinkMenuTarget::Web(url.clone()),
+                ClickTarget::Url(url) | ClickTarget::DeepLink(url) => {
+                    LinkMenuTarget::Web(url.clone())
+                }
                 ClickTarget::Thread(link) => {
                     LinkMenuTarget::Thread(link.environment_id.as_deref().map_or_else(
                         || link.thread_id.clone(),
@@ -2184,16 +2208,7 @@ fn build_styled_text_with_targets(
         let target = if let Some(link) = &thread {
             Some(ClickTarget::Thread(link.clone()))
         } else if let Some(url) = &span.link {
-            if file_links_enabled
-                && let Some(location) = resolve_markdown_file_link(url, workspace_root)
-            {
-                Some(ClickTarget::WorkspaceFile(FileLink {
-                    location,
-                    relative: written_relative(url),
-                }))
-            } else {
-                Some(ClickTarget::Url(url.clone()))
-            }
+            Some(link_click_target(url, file_links_enabled, workspace_root))
         } else if span.style.code && file_links_enabled {
             resolve_clickable_file_path(&span.text, workspace_root).map(|location| {
                 ClickTarget::WorkspaceFile(FileLink {
@@ -2816,15 +2831,40 @@ pub fn resolve_markdown_file_link(
     Some(finish(absolute))
 }
 
+/// What a click on a link (not a thread chip) opens. A thread or other Conn deep link opens in
+/// the app whatever its text looks like, inline code included; a workspace file opens in the
+/// Files panel; anything else is a URL for [`opens_externally`] to judge.
+fn link_click_target(
+    url: &str,
+    file_links_enabled: bool,
+    workspace_root: Option<&str>,
+) -> ClickTarget {
+    if let Some(link) = parse_thread_link(url) {
+        return ClickTarget::Thread(link);
+    }
+    if parse_deep_link(url).is_some() {
+        return ClickTarget::DeepLink(url.to_owned());
+    }
+    if file_links_enabled && let Some(location) = resolve_markdown_file_link(url, workspace_root) {
+        return ClickTarget::WorkspaceFile(FileLink {
+            location,
+            relative: written_relative(url),
+        });
+    }
+    ClickTarget::Url(url.to_owned())
+}
+
 /// Whether a clicked link may go to the system's URL handler: it has a scheme, and that scheme
-/// is not `file:` or one that runs code. A bare path never does, or macOS answers with
-/// "The application can't be opened. -50".
+/// is not `file:`, one that runs code, or a Conn scheme. A bare path never does, or macOS
+/// answers with "The application can't be opened. -50". A Conn link the app cannot open does
+/// nothing rather than start whichever app claims the scheme.
 fn opens_externally(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url.trim()) else {
         return false;
     };
     parsed.scheme().len() > 1
         && !matches!(parsed.scheme(), "file" | "javascript" | "data" | "vbscript")
+        && !is_conn_scheme(url)
 }
 
 /// Like [`resolve_clickable_file_path`], but keeps where the link points: `path:line` when the
@@ -3597,6 +3637,110 @@ mod tests {
                 ClickTarget::Url("https://a.test/x.md".to_owned()),
                 file("e.md", None, false),
             ]
+        );
+    }
+
+    /// The click targets of one paragraph, with no workspace and no file links.
+    fn click_targets(markdown: &str) -> Vec<ClickTarget> {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
+        let spans = paragraph_spans(markdown);
+        build_styled_text_with_targets(
+            &spans,
+            &tokens,
+            None,
+            None,
+            false,
+            None,
+            None,
+            InlineLook::default(),
+        )
+        .targets
+    }
+
+    #[test]
+    fn a_thread_link_written_as_code_opens_its_thread_in_the_app() {
+        let spans = paragraph_spans("[`conn://thread/env-1/thr-1`](conn://thread/env-1/thr-1)");
+        assert!(
+            spans.iter().all(|span| !is_thread_span(span)),
+            "code, not a chip"
+        );
+        assert_eq!(
+            click_targets("[`conn://thread/env-1/thr-1`](conn://thread/env-1/thr-1)"),
+            vec![ClickTarget::Thread(thread_link("env-1", "thr-1"))]
+        );
+        assert_eq!(
+            click_targets("[`old`](t3-thread://v2/env-2/thr-2)"),
+            vec![ClickTarget::Thread(thread_link("env-2", "thr-2"))]
+        );
+    }
+
+    #[test]
+    fn other_conn_deep_links_open_in_the_app() {
+        for url in [
+            "conn://thread/thr-1",
+            "conn://workspace/orbit",
+            "conn://open-thread?threadId=thr-9&node=nick",
+            "conn-dev://workspace/",
+            "t3code://workspace/Desktop%20apps",
+            "conn://thread/env-1/thr(1)",
+        ] {
+            for markdown in [format!("[x]({url})"), format!("[`x`](<{url}>)")] {
+                assert_eq!(
+                    click_targets(&markdown),
+                    vec![ClickTarget::DeepLink(url.to_owned())],
+                    "{markdown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_conn_link_the_app_cannot_open_does_nothing() {
+        for url in [
+            "conn://app/welcome",
+            "conn-dev://nothing/here",
+            "t3-thread://v3/env-1/thr-1",
+            "T3CODE://x",
+        ] {
+            assert_eq!(
+                click_targets(&format!("[x]({url})")),
+                vec![ClickTarget::Url(url.to_owned())],
+                "{url}"
+            );
+            assert!(!opens_externally(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn no_conn_scheme_reaches_the_system() {
+        for url in [
+            "conn://thread/env-1/thr-1",
+            "conn://thread/thr-1",
+            "conn://workspace/orbit",
+            "conn://open-thread?threadId=t",
+            "conn://app/welcome",
+            "conn-dev://thread/env-1/thr-1",
+            "t3code://workspace/x",
+            "t3code-dev://workspace/x",
+            "t3-thread://v2/env-1/thr-1",
+            "t3-thread://v1/thr-1",
+            "CONN://THREAD/X",
+            "conn:opaque",
+        ] {
+            assert!(!opens_externally(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_right_click_on_a_conn_deep_link_gets_its_url() {
+        let ranges = [Range { start: 0, end: 4 }];
+        let targets = [ClickTarget::DeepLink("conn://workspace/orbit".to_owned())];
+        assert_eq!(
+            menu_targets(&ranges, &targets),
+            vec![(
+                0..4,
+                LinkMenuTarget::Web("conn://workspace/orbit".to_owned())
+            )]
         );
     }
 

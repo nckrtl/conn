@@ -1739,7 +1739,8 @@ impl ChatView {
 
         use gpui_kit::TestSupportExt as _;
         let mut actions = Self::request_actions();
-        if let Some(url) = url {
+        // Only a web page goes to the system browser; a request names any URL it likes.
+        if let Some(url) = url.filter(|url| conn_desktop::control::is_web_url(url)) {
             actions = actions.child(
                 self.ghost_button(&format!("secret-url-{id}"), "Open sign-in page", true, cx)
                     .child(icons::icon(icons::EXTERNAL_LINK, 12.0, muted))

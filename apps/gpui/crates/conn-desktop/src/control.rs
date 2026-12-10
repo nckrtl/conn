@@ -57,6 +57,29 @@ const THREAD_LINK_PREFIXES: [&str; 4] = [
     "t3-thread://v1/",
 ];
 
+/// Every scheme Conn and T3 Code write their own links in, including ones no route parses.
+const CONN_SCHEMES: [&str; 5] = ["conn", "conn-dev", "t3code", "t3code-dev", "t3-thread"];
+
+/// Whether `url` uses a Conn or T3 Code scheme (`conn:`, `conn-dev:`, `t3code:`, `t3code-dev:`,
+/// `t3-thread:`), case-insensitively. Such a link opens in the app or nowhere: handing it to the
+/// system lets macOS start whichever app claims the scheme, such as an old Conn build.
+#[must_use]
+pub fn is_conn_scheme(url: &str) -> bool {
+    url.trim_start().split_once(':').is_some_and(|(scheme, _)| {
+        CONN_SCHEMES
+            .iter()
+            .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Whether `url` is an absolute `http://` or `https://` address, the only kind Conn hands to the
+/// system browser from a button or a menu row.
+#[must_use]
+pub fn is_web_url(url: &str) -> bool {
+    url::Url::parse(url.trim())
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+}
+
 /// Where a thread link written in text ends: whitespace, an angle bracket or a closing
 /// parenthesis, which Markdown puts around a link and no id holds.
 pub fn is_thread_link_terminator(ch: char) -> bool {
@@ -137,19 +160,34 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
             }
         }
         "thread" => {
+            // `thread/<threadId>`, or `thread/<environmentId>/<threadId>` with an id that
+            // `parse_thread_link` turned down for a character Markdown wraps links in, such as
+            // `)`. A deeper path names no thread.
             let trimmed = parsed.path().trim_matches('/');
-            if trimmed.is_empty() {
-                return None;
-            }
-            let thread_id = percent_decode_utf8(trimmed)?;
+            let (path_environment, thread_id) = match trimmed.split_once('/') {
+                None => (None, trimmed),
+                Some((environment, thread)) if !thread.contains('/') => (Some(environment), thread),
+                Some(_) => return None,
+            };
+            let thread_id = percent_decode_utf8(thread_id)?;
             let thread_id = thread_id.trim();
             if thread_id.is_empty() {
                 return None;
             }
-            let env = query_param(
-                &parsed,
-                &["environmentId", "environment", "node", "instance"],
-            );
+            let env = match path_environment {
+                Some(environment) => {
+                    let environment = percent_decode_utf8(environment)?;
+                    let environment = environment.trim();
+                    if environment.is_empty() {
+                        return None;
+                    }
+                    Some(environment.to_owned())
+                }
+                None => query_param(
+                    &parsed,
+                    &["environmentId", "environment", "node", "instance"],
+                ),
+            };
             Some(DeepLink::Thread {
                 thread_id: thread_id.to_owned(),
                 environment_id: env,
@@ -770,6 +808,92 @@ mod tests {
         });
         assert_eq!(parse_deep_link("conn://thread/env-1/thr-9"), expected);
         assert_eq!(parse_deep_link("t3-thread://v2/env-1/thr-9"), expected);
+    }
+
+    #[test]
+    fn deep_links_read_a_two_segment_thread_path_the_thread_link_turned_down() {
+        assert_eq!(
+            parse_deep_link("conn://thread/env-1/thr(1)"),
+            Some(DeepLink::Thread {
+                thread_id: "thr(1)".to_owned(),
+                environment_id: Some("env-1".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_deep_link("t3code://thread/env-1/thr-9"),
+            Some(DeepLink::Thread {
+                thread_id: "thr-9".to_owned(),
+                environment_id: Some("env-1".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_deep_link("conn://thread/thr-9"),
+            Some(DeepLink::Thread {
+                thread_id: "thr-9".to_owned(),
+                environment_id: None,
+            })
+        );
+        assert_eq!(parse_deep_link("conn://thread/env-1/a/b"), None);
+        assert_eq!(parse_deep_link("conn://thread/env-1/a/b(1)"), None);
+        assert_eq!(parse_deep_link("conn://thread/%E0%A4%A/thr(1)"), None);
+        assert_eq!(parse_deep_link("conn://thread/%20/thr(1)"), None);
+    }
+
+    #[test]
+    fn knows_every_conn_and_t3_scheme_in_any_case() {
+        for url in [
+            "conn://thread/env-1/thr-9",
+            "conn-dev://workspace/",
+            "t3code://open-thread?threadId=t",
+            "t3code-dev://workspace/x",
+            "t3-thread://v2/env-1/thr-9",
+            "CONN://thread/x",
+            "Conn-Dev://x",
+            "T3CODE://x",
+            "  conn://app/welcome",
+            "conn:opaque",
+            "conn://",
+        ] {
+            assert!(is_conn_scheme(url), "{url}");
+        }
+        for url in [
+            "https://conn.example.com",
+            "http://localhost:3000/conn://thread/e/t",
+            "mailto:conn@example.com",
+            "connx://thread/e/t",
+            "xconn://thread/e/t",
+            "t3://x",
+            "conn",
+            "conn/thread/e/t",
+            "",
+        ] {
+            assert!(!is_conn_scheme(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_absolute_http_addresses_are_web_urls() {
+        for url in [
+            "https://a.test/x",
+            "HTTP://localhost:1455/cb",
+            " https://a.test ",
+        ] {
+            assert!(is_web_url(url), "{url}");
+        }
+        for url in [
+            "conn://thread/env-1/thr-9",
+            "conn-dev://workspace/",
+            "t3-thread://v1/thr-9",
+            "mailto:me@a.test",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "vscode://open",
+            "//a.test/x",
+            "/relative",
+            "",
+        ] {
+            assert!(!is_web_url(url), "{url}");
+        }
     }
 
     #[test]

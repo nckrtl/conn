@@ -9,6 +9,7 @@ use conn_contract::{
     OrchestrationV2Command, OrchestrationV2CommandThreadPullRequestLink,
     OrchestrationV2CommandThreadPullRequestUnlink, ThreadPullRequestLinkSource, lit,
 };
+use conn_desktop::control::{is_conn_scheme, is_web_url, parse_deep_link};
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -36,6 +37,8 @@ pub(crate) enum LinkMenuAction {
     UnlinkFromThread,
     OpenInPreview,
     OpenExternal,
+    /// A Conn link (`conn://...`): open it in this app.
+    OpenInApp,
     CopyLink,
     /// File link: `Preview media` (`preview-media`).
     PreviewMedia,
@@ -69,6 +72,7 @@ impl LinkMenuAction {
             Self::UnlinkFromThread => "Unlink from thread",
             Self::OpenInPreview | Self::OpenFileInBrowser => "Open in integrated browser",
             Self::OpenExternal => "Open in system browser",
+            Self::OpenInApp => "Open",
             Self::CopyLink => "Copy Link",
             Self::PreviewMedia => "Preview media",
             // `openInEditorMenuLabel`: the editor's name, or `Open in editor` for none.
@@ -88,6 +92,7 @@ impl LinkMenuAction {
             Self::UnlinkFromThread => "chat.link-menu.unlink-from-thread",
             Self::OpenInPreview => "chat.link-menu.open-in-preview",
             Self::OpenExternal => "chat.link-menu.open-external",
+            Self::OpenInApp => "chat.link-menu.open-in-app",
             Self::CopyLink => "chat.link-menu.copy-link",
             Self::PreviewMedia => "chat.file-menu.preview-media",
             Self::OpenInEditor(_) => "chat.file-menu.open",
@@ -274,6 +279,19 @@ pub(crate) fn link_menu_items(
     items
 }
 
+/// The rows of a Conn link's menu (`conn://`, `t3code://` and the rest): `Open` when the app can
+/// open the link, then `Copy Link`. A Conn link never gets `Open in system browser`, which would
+/// let macOS start whichever app claims the scheme.
+#[must_use]
+pub(crate) fn conn_link_menu_items(href: &str) -> Vec<LinkMenuAction> {
+    let mut items = Vec::with_capacity(2);
+    if parse_deep_link(href).is_some() {
+        items.push(LinkMenuAction::OpenInApp);
+    }
+    items.push(LinkMenuAction::CopyLink);
+    items
+}
+
 /// Moves the highlight one row down (`forward`) or up, wrapping at the ends.
 #[must_use]
 fn step_cursor(cursor: Option<usize>, len: usize, forward: bool) -> Option<usize> {
@@ -312,8 +330,8 @@ fn selected_text(window: &mut Window, cx: &mut gpui_kit::App) -> Option<String> 
 }
 
 impl ChatView {
-    /// Opens the menu for the link `href` at the window position `position`. A link the menu does
-    /// not cover (not `http(s)`) opens nothing.
+    /// Opens the menu for the link `href` at the window position `position`: the Conn link menu
+    /// for a Conn link, the web link menu for an `http(s)` link, and nothing for any other link.
     pub(super) fn open_link_menu(
         &mut self,
         href: &str,
@@ -321,6 +339,12 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if is_conn_scheme(href) {
+            let href = href.trim().to_owned();
+            let items = conn_link_menu_items(&href);
+            self.show_menu(href, items, position, window, cx);
+            return;
+        }
         let Some(href) = resolve_external_web_link(href) else {
             return;
         };
@@ -500,7 +524,13 @@ impl ChatView {
                 }
             }
             LinkMenuAction::OpenInPreview => cx.emit(ChatEvent::OpenInBrowser(href)),
-            LinkMenuAction::OpenExternal => cx.open_url(&href),
+            // Only a web link has this row; the check keeps any other scheme from the system.
+            LinkMenuAction::OpenExternal => {
+                if is_web_url(&href) {
+                    cx.open_url(&href);
+                }
+            }
+            LinkMenuAction::OpenInApp => cx.emit(ChatEvent::OpenDeepLink(href)),
             LinkMenuAction::CopyLink => cx.write_to_clipboard(ClipboardItem::new_string(href)),
             LinkMenuAction::LinkToThread => self.update_thread_pull_request_link(&href, true, cx),
             LinkMenuAction::UnlinkFromThread => {
@@ -845,9 +875,47 @@ mod tests {
             "mailto:hello@example.com",
             "/relative/path",
             "not a URL",
+            "conn://thread/env-1/thr-1",
+            "conn-dev://workspace/",
+            "t3code://workspace/x",
+            "t3-thread://v2/env-1/thr-1",
             "",
         ] {
             assert_eq!(resolve_external_web_link(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn a_conn_link_opens_in_the_app_and_never_in_the_system_browser() {
+        for href in [
+            "conn://thread/env-1/thr-1",
+            "conn://thread/thr-1",
+            "conn://workspace/orbit",
+            "conn://open-thread?threadId=thr-9&node=nick",
+            "conn-dev://workspace/",
+            "t3code-dev://workspace/x",
+            "t3-thread://v1/thr-1",
+        ] {
+            assert_eq!(
+                conn_link_menu_items(href),
+                vec![LinkMenuAction::OpenInApp, LinkMenuAction::CopyLink],
+                "{href}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_conn_link_the_app_cannot_open_can_only_be_copied() {
+        for href in [
+            "conn://app/welcome",
+            "conn-dev://nothing",
+            "t3-thread://v3/x",
+        ] {
+            assert_eq!(
+                conn_link_menu_items(href),
+                vec![LinkMenuAction::CopyLink],
+                "{href}"
+            );
         }
     }
 

@@ -443,7 +443,7 @@ pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> Pee
         code if code == "resource.not_found" || code.ends_with(".not_found") => fail(
             "unknown_link",
             format!(
-                "Neither a link here nor Orbit knows {environment_id}. Use conn_environment_links to list the environments this machine reaches."
+                "Neither a link here nor Orbit knows {environment_id}. Use conn_environment_links to list the remote Conn servers this server can forward Conn MCP calls to (Orbit nodes and services are reached directly via Orbit)."
             ),
         ),
         // The Gateway's own code is not shown: an unknown one is text from outside.
@@ -562,7 +562,7 @@ pub async fn link(
         return Err(link_error(
             "environment_not_found",
             format!(
-                "Orbit lists no environment {environment_id}. Use an environment_id from conn-environment-list."
+                "Orbit lists no Conn environment {environment_id}. Check that the remote Conn server is registered with Orbit."
             ),
         ));
     };

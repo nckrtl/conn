@@ -58,7 +58,7 @@ pub(crate) fn failure_code(code: &str) -> &'static str {
 }
 
 /// `linkedEnvironmentsOff` in `PeerForwarding.ts`.
-pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For an external machine the user explicitly requests, enable Linked environments in Settings → Labs.";
+pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. Orbit nodes and services are reached directly via Orbit (no Conn environment link needed). To forward Conn MCP calls to an external machine the user explicitly requests, enable Linked environments in Settings → Labs.";
 
 /// `LINKED_ENVIRONMENTS_OFF` in `PeerLinks.ts`.
 pub const LINKS_OFF_HERE: &str =
@@ -76,10 +76,9 @@ pub(crate) fn native_scope(tool: &str) -> Option<&'static str> {
 }
 
 /// What `threadNotFound` adds while links are on, for a caller that may use them.
-pub(crate) const THREAD_IDS_HINT: &str = " Thread ids belong to one environment: for a thread on a linked one, find it with `conn_environment_links` and pass its `environmentId` to a tool that takes one.";
+pub(crate) const THREAD_IDS_HINT: &str = " Thread ids belong to one Conn server: for a thread on a remote Conn server, find it with `conn_environment_links` and pass its `environmentId` to a Conn tool that takes one.";
 
-const NOT_LISTED: &str =
-    "An Orbit environment missing here needs node access for this machine's Node in Orbit.";
+const NOT_LISTED: &str = "This list only covers remote Conn servers for Conn MCP forwarding. Orbit nodes and services do not need to appear here and are reached directly via Orbit; an Orbit Conn server missing here needs node access for this machine's Node in Orbit.";
 
 fn full_access(limits: &crate::tools::Limits) -> Result<(), ToolError> {
     if limits.runtime_mode == "full-access" && limits.interaction_mode == "default" {
@@ -447,7 +446,7 @@ pub(crate) async fn unlink(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let Some(peers) = cx.peers() else {
         return Err(fail(
             "orchestration_error",
-            "This environment cannot reach linked environments.",
+            "This Conn server cannot forward calls to remote Conn servers.",
         ));
     };
     let removed = peers

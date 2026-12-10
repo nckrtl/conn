@@ -43,8 +43,9 @@ fn an_environment_chip_does_not_offer_the_removed_link_tool() {
         &[record],
     );
     assert!(
-        projected.contains("conn-environment-session"),
+        projected.contains("no Conn environment link needed"),
         "{projected}"
     );
+    assert!(!projected.contains("conn-environment-session"), "{projected}");
     assert!(!projected.contains("conn_environment_link"), "{projected}");
 }

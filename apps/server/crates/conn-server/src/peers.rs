@@ -1480,7 +1480,7 @@ impl PeerLinks {
             PeerLinkError::new(
                 "unknown_link",
                 format!(
-                    "This environment is not linked to {environment_id}. For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For a linked external machine, use conn_environment_links."
+                    "This Conn server is not linked to {environment_id} for Conn MCP forwarding. Orbit nodes and services are reached directly via Orbit (no Conn environment link needed). For remote Conn servers this server can forward Conn MCP calls to, use conn_environment_links."
                 ),
             )
         };

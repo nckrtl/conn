@@ -4350,7 +4350,7 @@
       },
       {
         "name": "conn_project_list",
-        "description": "List projects, or a linked environment's with environmentId. Pages can shift.",
+        "description": "List projects on this Conn server, or on another Conn server from conn_environment_links with environmentId. Pages can shift.",
         "inputSchema": {
           "type": "object",
           "properties": {

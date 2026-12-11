@@ -525,3 +525,65 @@ async fn slow_attachment_reads_allow_native_controls_on_the_same_runtime() {
     );
     f.finish().await;
 }
+
+#[tokio::test]
+async fn stray_non_json_stdout_line_does_not_kill_pending_request() {
+    let cases = r#"    *'"method":"turn/start"'*)
+      emit "warning: codex shim update available"
+      emit '{"unexpected":true}'
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"t-stray\"}}}"
+      emit '{"method":"turn/started","params":{"threadId":"th1","turn":{"id":"t-stray"}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"t-stray","status":"completed"}}}' ;;"#;
+    let mut f = Fixture::open(
+        "stray-stdout",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    f.session.start_turn(turn(&f.thread, 1, "hello")).await.unwrap();
+    let _ = f.until_terminal().await;
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn unloading_a_thread_also_unloads_its_idle_native_subagents() {
+    let cases = r#"    *'"method":"turn/start"'*)
+      emit "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"parent-turn\"}}}"
+      emit '{"method":"turn/started","params":{"threadId":"th1","turn":{"id":"parent-turn"}}}'
+      emit '{"method":"item/started","params":{"threadId":"th1","turnId":"parent-turn","item":{"type":"subAgentActivity","id":"a1","kind":"started","agentThreadId":"sub1","agentPath":"/root/helper"}}}'
+      emit '{"method":"turn/started","params":{"threadId":"sub1","turn":{"id":"sub-turn"}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"sub1","turn":{"id":"sub-turn","status":"completed"}}}'
+      emit '{"method":"turn/completed","params":{"threadId":"th1","turn":{"id":"parent-turn","status":"completed"}}}' ;;
+    *'"method":"thread/unsubscribe"'*) emit "{\"id\":$id,\"result\":{}}" ;;"#;
+    let mut f = Fixture::open(
+        "unload-subagents",
+        &script_with("null", &[], cases),
+        Duration::from_secs(1),
+    )
+    .await;
+    // A second session keeps the shared app-server alive when `f.session` closes.
+    let witness = f.second_session().await;
+    f.session.start_turn(turn(&f.thread, 1, "hello")).await.unwrap();
+    let parent_turn_id = ids::provider_turn_id(DRIVER, "parent-turn");
+    loop {
+        let events = f.until_terminal().await;
+        if events.iter().any(|e| {
+            e["type"] == "turn.terminal" && e["providerTurnId"] == parent_turn_id
+        }) {
+            break;
+        }
+    }
+    f.session.close().await;
+    let frames = all_frames(&f);
+    let unsubscribed: Vec<&str> = frames
+        .iter()
+        .filter(|v| v["method"] == "thread/unsubscribe")
+        .filter_map(|v| v["params"]["threadId"].as_str())
+        .collect();
+    assert!(
+        unsubscribed.contains(&"th1") && unsubscribed.contains(&"sub1"),
+        "expected both parent and idle subagent to be unsubscribed, got: {unsubscribed:?}"
+    );
+    witness.close().await;
+    let _ = std::fs::remove_dir_all(&f.dir);
+}

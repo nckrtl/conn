@@ -207,6 +207,16 @@ fn env_set(config: &CodexConfig) -> Vec<(String, String)> {
 }
 
 /// The `codex exec` argv after the binary.
+/// A user's `daybreak=true` fails models without Daybreak. Strict config rejects the key
+/// before Codex 0.161. Unknown versions leave the key unset under `--strict-config`.
+pub(crate) fn disable_daybreak_for_exec(strict_config: bool, cli_version: Option<&str>) -> bool {
+    !strict_config
+        || cli_version.is_some_and(|v| {
+            crate::status::parse_semver(v).is_some()
+                && crate::status::compare_versions(v, "0.161.0") != std::cmp::Ordering::Less
+        })
+}
+
 #[expect(clippy::too_many_arguments, reason = "every input of T3's argv")]
 pub fn exec_args(
     launch_args: &str,
@@ -214,6 +224,34 @@ pub fn exec_args(
     model: &str,
     effort: &str,
     service_tier: Option<&str>,
+    schema_path: &Path,
+    output_path: &Path,
+    image_paths: &[PathBuf],
+) -> Vec<String> {
+    let strict_config = exec_launch_args(launch_args)
+        .iter()
+        .any(|arg| arg == "--strict-config");
+    exec_args_with_daybreak(
+        launch_args,
+        enabled_mcp,
+        model,
+        effort,
+        service_tier,
+        !strict_config,
+        schema_path,
+        output_path,
+        image_paths,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "every input of T3's argv")]
+pub(crate) fn exec_args_with_daybreak(
+    launch_args: &str,
+    enabled_mcp: &[String],
+    model: &str,
+    effort: &str,
+    service_tier: Option<&str>,
+    disable_daybreak: bool,
     schema_path: &Path,
     output_path: &Path,
     image_paths: &[PathBuf],
@@ -263,6 +301,10 @@ pub fn exec_args(
         ]
         .map(str::to_owned),
     );
+    if disable_daybreak {
+        args.push("--config".to_owned());
+        args.push("daybreak=false".to_owned());
+    }
     if let Some(tier) = service_tier {
         args.push("--config".to_owned());
         args.push(format!("service_tier=\"{tier}\""));
@@ -540,12 +582,29 @@ async fn run_exec(
         launch::expand_home(&config.binary)
     };
     let enabled = enabled_mcp_servers(&binary, &launch_args, &env, &request.cwd).await;
-    let args = exec_args(
+    let strict_config = exec_launch_args(&launch_args)
+        .iter()
+        .any(|arg| arg == "--strict-config");
+    let strict_config_version = if strict_config {
+        crate::status::cli_version(
+            &binary.to_string_lossy(),
+            &env,
+            Path::new(&request.cwd),
+            MCP_LIST_TIMEOUT,
+        )
+        .await
+    } else {
+        None
+    };
+    let disable_daybreak =
+        disable_daybreak_for_exec(strict_config, strict_config_version.as_deref());
+    let args = exec_args_with_daybreak(
         &launch_args,
         &enabled,
         &model,
         &effort,
         tier.as_deref(),
+        disable_daybreak,
         schema_path,
         output_path,
         &request.image_paths,
@@ -687,5 +746,49 @@ mod tests {
         );
         assert_eq!(exec_model("other", &models), ("gpt-6-luna".into(), true));
         assert_eq!(exec_model("other", &[]), ("other".into(), false));
+    }
+
+    #[test]
+    fn daybreak_is_disabled_unless_strict_config_uses_an_older_or_unknown_cli() {
+        assert!(disable_daybreak_for_exec(false, None));
+        assert!(disable_daybreak_for_exec(false, Some("0.160.0")));
+        assert!(!disable_daybreak_for_exec(true, Some("0.160.0")));
+        assert!(disable_daybreak_for_exec(true, Some("0.161.0")));
+        assert!(disable_daybreak_for_exec(true, Some("0.174.0")));
+        assert!(!disable_daybreak_for_exec(true, None));
+
+        let with_daybreak_off = exec_args_with_daybreak(
+            "",
+            &[],
+            "gpt-6-luna",
+            "low",
+            None,
+            true,
+            Path::new("/tmp/schema.json"),
+            Path::new("/tmp/out.json"),
+            &[],
+        );
+        assert!(
+            with_daybreak_off
+                .windows(2)
+                .any(|w| w == ["--config", "daybreak=false"])
+        );
+
+        let without_daybreak_off = exec_args_with_daybreak(
+            "--strict-config",
+            &[],
+            "gpt-6-luna",
+            "low",
+            None,
+            false,
+            Path::new("/tmp/schema.json"),
+            Path::new("/tmp/out.json"),
+            &[],
+        );
+        assert!(
+            !without_daybreak_off
+                .windows(2)
+                .any(|w| w == ["--config", "daybreak=false"])
+        );
     }
 }

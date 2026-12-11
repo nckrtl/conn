@@ -341,30 +341,6 @@ fn exited(info: &ExitInfo) -> ProbeError {
 
 // ---- Models ----
 
-/// `formatCodexModelName`.
-fn format_model_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let rest = match name.get(..3) {
-        Some(head) if head.eq_ignore_ascii_case("gpt") => {
-            out.push_str("GPT");
-            name.get(3..).unwrap_or("")
-        }
-        _ => name,
-    };
-    let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        if c == '-'
-            && let Some(next) = chars.peek().copied()
-            && next.is_ascii_lowercase()
-        {
-            out.push(next.to_ascii_uppercase());
-            chars.next();
-        }
-    }
-    out
-}
-
 fn effort_label(effort: &str) -> &str {
     match effort {
         "none" => "None",
@@ -530,9 +506,7 @@ fn parse_models(response: &Value) -> Vec<Value> {
             entry.insert("slug".into(), model["model"].clone());
             entry.insert(
                 "name".into(),
-                json!(format_model_name(
-                    model["displayName"].as_str().unwrap_or("")
-                )),
+                json!(model["displayName"].as_str().unwrap_or("")),
             );
             entry.insert("isCustom".into(), json!(false));
             if model["isDefault"] == true {
@@ -746,7 +720,7 @@ fn apply_cyber_access(models: Vec<Value>, daybreak: Option<bool>, unavailable: b
 // ---- Model catalog ----
 
 /// `parseSemver`: (major, minor, patch, has a prerelease, prerelease parts).
-fn parse_semver(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+pub(crate) fn parse_semver(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
     let without_build = value.trim().split('+').next().unwrap_or("");
     let (main, pre) = without_build.split_once('-').unwrap_or((without_build, ""));
     let mut segments: Vec<&str> = main
@@ -780,7 +754,7 @@ fn parse_semver(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
 }
 
 /// `compareSemverVersions` for two versions that parse.
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (Some(l), Some(r)) = (parse_semver(left), parse_semver(right)) else {
         return left.cmp(right);
@@ -1608,7 +1582,7 @@ fn parse_cli_version(stdout: &str) -> Option<String> {
 }
 
 /// `probeCodexCliVersion`.
-async fn cli_version(
+pub(crate) async fn cli_version(
     binary: &str,
     env: &[(String, String)],
     cwd: &Path,
@@ -1739,7 +1713,7 @@ pub fn pending_entry(
     build_entry(
         &input,
         append_custom_models(vec![], &settings.custom_models),
-        vec![],
+        slash_commands(),
         vec![],
         probe,
     )
@@ -1768,6 +1742,7 @@ fn account_status(
     let label = match account["type"].as_str() {
         Some("apiKey") => Some("OpenAI API Key"),
         Some("amazonBedrock") => Some("Amazon Bedrock"),
+        Some("gcp") => Some("Google Cloud Vertex AI"),
         Some("chatgpt") => {
             let usage = if usage_plan == Some("unknown") {
                 None
@@ -1894,7 +1869,13 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
                 message: Some("Timed out while checking Codex app-server provider status.".into()),
                 usage_limits: None,
             };
-            return build_entry(&entry_input, custom_only(), vec![], vec![], probe);
+            return build_entry(
+                &entry_input,
+                custom_only(),
+                slash_commands(),
+                vec![],
+                probe,
+            );
         }
         Some(Err(ProbeError::Spawn)) => {
             let hint = if binary == "codex" {
@@ -1908,7 +1889,7 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
             return build_entry(
                 &entry_input,
                 custom_only(),
-                vec![],
+                slash_commands(),
                 vec![],
                 failed(message, false, None),
             );
@@ -1924,7 +1905,7 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
             return build_entry(
                 &entry_input,
                 custom_only(),
-                vec![],
+                slash_commands(),
                 vec![],
                 failed(message, true, version),
             );
@@ -1984,10 +1965,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_names_and_versions() {
-        assert_eq!(format_model_name("gpt-6-luna"), "GPT-6-Luna");
-        assert_eq!(format_model_name("GPT-6.1 Sol"), "GPT-6.1 Sol");
-        assert_eq!(format_model_name("o3-mini"), "o3-Mini");
+    fn cli_versions() {
         assert_eq!(
             parse_cli_version("codex-cli 0.166.0\n").as_deref(),
             Some("0.166.0")
@@ -2088,5 +2066,55 @@ mod tests {
         let mut invalid = entry();
         apply_model_catalog(&mut invalid, &live, 0);
         assert_eq!(invalid["models"][0]["isDefault"], true);
+    }
+
+    #[test]
+    fn preserves_codex_model_display_names_verbatim() {
+        let models = parse_models(&json!({
+            "data": [{
+                "model": "custom-model",
+                "displayName": "custom-model",
+                "isDefault": false,
+                "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": []
+            }]
+        }));
+        assert_eq!(models[0]["name"], "custom-model");
+    }
+
+    #[test]
+    fn pending_status_keeps_builtin_slash_commands() {
+        let entry = pending_entry(
+            "codex",
+            &CodexConfig::default(),
+            &StatusSettings::default(),
+            &[],
+            "2026-12-11T00:00:00Z",
+        );
+        let names: Vec<&str> = entry["slashCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert_eq!(names, ["compact", "goal", "feedback"]);
+    }
+
+    #[test]
+    fn recognizes_gcp_account_label() {
+        let snapshot = Snapshot {
+            version: Some("0.174.0".into()),
+            account: json!({"account": {"type": "gcp"}, "requiresOpenaiAuth": false}),
+            models: None,
+            skills: vec![],
+            rate_limits: None,
+            service_tier: None,
+            daybreak: None,
+            cyber_unavailable: false,
+            endpoint: None,
+            native_usage: false,
+        };
+        let (_status, auth, _message) = account_status(&snapshot, None);
+        assert_eq!(auth["label"], "Google Cloud Vertex AI");
     }
 }

@@ -66,6 +66,7 @@ impl Fixture {
                     annotations: Some(annotations.clone()),
                     ..Default::default()
                 },
+                engine: Some(engine.clone()),
                 ..Deps::default()
             },
         );
@@ -188,6 +189,8 @@ async fn creating_an_annotation_queues_no_engine_run() {
 #[tokio::test(flavor = "current_thread")]
 async fn client_claim_complete_and_force_release() {
     let f = Fixture::new("client").await;
+    f.thread("worker").await;
+    f.thread("other").await;
     for id in ["a", "b"] {
         f.create(id, "Fix it").await;
     }
@@ -278,6 +281,50 @@ async fn client_claim_complete_and_force_release() {
         .await,
         Err(Failure::Die(_))
     ));
+    f.close().await;
+}
+
+/// A desktop claim needs a live thread of the annotation's project as its holder.
+#[tokio::test(flavor = "current_thread")]
+async fn client_claim_needs_a_live_thread_of_the_project() {
+    let f = Fixture::new("holder").await;
+    f.thread("t1").await;
+    f.create("a", "Fix it").await;
+    let missing = failure(
+        f.call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "a", "threadId": "nope"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        missing,
+        json!({"_tag": "AnnotationInvalidError",
+            "reason": "Thread nope is not a thread of this project."})
+    );
+    f.dispatch(json!({"type": "thread.delete", "commandId": "delete-t1", "threadId": "t1"}))
+        .await;
+    let deleted = failure(
+        f.call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "a", "threadId": "t1"}),
+        )
+        .await,
+    );
+    assert_eq!(deleted["_tag"], "AnnotationInvalidError");
+    assert!(
+        matches!(
+            f.call(
+                "annotations.claim",
+                json!({"projectId": f.project, "id": "a"})
+            )
+            .await,
+            Err(Failure::Die(_))
+        ),
+        "threadId is required"
+    );
+    let record = f.record("a").await;
+    assert_eq!(record["status"], "todo", "nothing was claimed");
     f.close().await;
 }
 

@@ -10449,15 +10449,14 @@ pub struct AnnotationEnqueueResult {
     pub run_ids: Vec<String>,
 }
 
-/// Conn: `annotations.claim`. Claims a `todo` annotation for `threadId`, which then holds it.
-/// Without `threadId` the claim has no holder.
+/// Conn: `annotations.claim`. Claims a `todo` annotation for `threadId`, a live thread of the
+/// project, which then holds it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationClaimInput {
     pub project_id: String,
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
+    pub thread_id: String,
 }
 
 /// Conn: `annotations.complete`. The user marks an `in_progress` annotation done, whoever

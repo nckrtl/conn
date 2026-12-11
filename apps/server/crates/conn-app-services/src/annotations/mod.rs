@@ -2186,7 +2186,7 @@ impl Annotations {
     /// `app.scope(...)`. By id only from `todo` (claiming a question clears `question` and its
     /// question `summary`); without an id, claims the oldest `todo` that is not a question.
     /// Any thread claims any `todo` annotation; `caller` holds the claim
-    /// (`claimed_by_thread_id`). A client's claim without a thread has no holder.
+    /// (`claimed_by_thread_id`). A claim made before claims recorded their thread has none.
     pub async fn claim(
         &self,
         project_id: &str,

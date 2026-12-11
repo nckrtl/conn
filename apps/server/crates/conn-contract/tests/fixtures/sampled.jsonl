@@ -1720,7 +1720,6 @@
 {"key":"rpc::annotations::update::Success","value":{"annotation":{"id":"a-1","comment":"Tighter padding","projectId":"p","number":3,"revision":7,"status":"todo","hasScreenshot":false,"createdAt":"2026-12-06T10:00:00.000Z"}}}
 {"key":"rpc::annotations::update::Error","value":{"_tag":"AnnotationProjectNotFoundError","projectId":"p"}}
 {"key":"rpc::annotations::claim::Payload","value":{"projectId":"p","id":"a-1","threadId":"t"}}
-{"key":"rpc::annotations::claim::Payload","value":{"projectId":"p","id":"a-1"}}
 {"key":"rpc::annotations::claim::Success","value":{"annotation":{"id":"a-1","comment":"Pin","projectId":"p","number":3,"revision":8,"status":"in_progress","hasScreenshot":false,"createdAt":"2026-12-11T10:00:00.000Z","claimedAt":"2026-12-11T10:01:00.000Z","claimedByThreadId":"t"}}}
 {"key":"rpc::annotations::claim::Error","value":{"_tag":"AnnotationInvalidError","reason":"Annotation a-1 is in_progress; it must be todo. Read the list again."}}
 {"key":"rpc::annotations::complete::Payload","value":{"projectId":"p","id":"a-1","summary":"Done"}}

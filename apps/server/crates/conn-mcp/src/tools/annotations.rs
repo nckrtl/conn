@@ -121,7 +121,8 @@ fn caller_id(cx: &Cx<'_>) -> Result<String, ToolError> {
 }
 
 /// The claim `caller` may finish on annotation `id`: one it holds, one held by a thread whose
-/// parent it is, or one with no holder. The store refuses the write when the claim changed
+/// parent it is, or one with no holder (claimed before claims recorded their thread; every
+/// claim since names one). The store refuses the write when the claim changed
 /// since. An annotation that is not in progress gets the caller's own check: the store returns
 /// a done or todo one unchanged, and reports a missing one.
 async fn claim_check(

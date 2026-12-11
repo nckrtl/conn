@@ -41,6 +41,31 @@ fn require_ids<'a>(mut ids: impl Iterator<Item = &'a String>) -> Result<(), Fail
     }
 }
 
+/// Fails unless `thread_id` is a live thread of `project_id` on this server.
+async fn require_project_thread(
+    engine: Option<&dyn conn_engine::Engine>,
+    project_id: &str,
+    thread_id: &str,
+) -> Result<(), Failure> {
+    let refused = || {
+        fail_rpc(&AnnotationError::Invalid {
+            reason: format!("Thread {thread_id} is not a thread of this project."),
+        })
+    };
+    let Some(engine) = engine else {
+        return Err(refused());
+    };
+    match engine.get_thread_projection(thread_id.into()).await {
+        Ok(projection)
+            if projection["thread"]["deletedAt"].is_null()
+                && projection["thread"]["projectId"] == project_id =>
+        {
+            Ok(())
+        }
+        _ => Err(refused()),
+    }
+}
+
 pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
     let Some(store) = deps.features.annotations.clone() else {
         return;
@@ -112,15 +137,21 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
 
+    // The holder must be a live thread of the project: a claim held by a thread that is gone
+    // would stay in progress, since only that thread's deletion releases it.
     let annotations = store.clone();
+    let engine = deps.engine.clone();
     table.unary(
         "annotations.claim",
         move |_, input: AnnotationClaimInput| {
             let annotations = annotations.clone();
+            let engine = engine.clone();
             async move {
                 require_ids(std::iter::once(&input.id))?;
+                require_project_thread(engine.as_deref(), &input.project_id, &input.thread_id)
+                    .await?;
                 annotations
-                    .claim(&input.project_id, Some(input.id), input.thread_id)
+                    .claim(&input.project_id, Some(input.id), Some(input.thread_id))
                     .await
                     .map(|annotation| json!({ "annotation": annotation }))
                     .map_err(|e| fail_rpc(&e))

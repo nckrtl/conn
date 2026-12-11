@@ -31,6 +31,9 @@ mod steer_fallback;
 #[path = "engine_tests/membership.rs"]
 mod membership;
 
+#[path = "engine_tests/legacy_annotation_runs.rs"]
+mod legacy_annotation_runs;
+
 #[path = "engine_tests/request_order.rs"]
 mod request_order;
 

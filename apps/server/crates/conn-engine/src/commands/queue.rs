@@ -391,6 +391,11 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             run_id: c.queued_run_id.clone(),
         },
     )?;
+    if super::run::is_legacy_annotation_run(&queued) {
+        let run_id = queued["id"].as_str().unwrap_or_default().to_owned();
+        finish_run(tx, &c.thread_id, &run_id, "cancelled", None)?;
+        return Ok(vec![]);
+    }
     let Some(target) = tx
         .entity(&c.thread_id, "runs", &c.target_run_id)?
         .filter(is_active)

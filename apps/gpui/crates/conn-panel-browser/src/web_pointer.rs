@@ -7,7 +7,11 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, WeakEntity, Window,
 };
 
-fn contains(bounds: Bounds<Pixels>, corners: Corners<Pixels>, at: Point<Pixels>) -> bool {
+pub(super) fn contains(
+    bounds: Bounds<Pixels>,
+    corners: Corners<Pixels>,
+    at: Point<Pixels>,
+) -> bool {
     if !bounds.contains(&at) {
         return false;
     }

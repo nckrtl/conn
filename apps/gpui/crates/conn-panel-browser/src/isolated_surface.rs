@@ -118,6 +118,7 @@ pub struct IsolatedSurface {
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
     /// Sub-pixel trackpad scroll carried between wheel events.
     wheel: conn_web::WheelAccumulator,
+    pinch_wheel: Option<conn_web::WheelAccumulator>,
     last_bounds: Rc<Cell<Option<WebRect>>>,
     last_scale: Rc<Cell<f32>>,
     applied_size: Rc<Cell<Option<(i32, i32, u32)>>>,
@@ -195,6 +196,12 @@ fn apply_hidden(
 }
 
 impl IsolatedSurface {
+    /// Deliver macOS magnification to a canvas page as precise Ctrl-wheel input.
+    pub fn with_pinch_zoom(mut self) -> Self {
+        self.pinch_wheel = Some(conn_web::WheelAccumulator::default());
+        self
+    }
+
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
     pub fn new(
@@ -243,6 +250,7 @@ impl IsolatedSurface {
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
             wheel: conn_web::WheelAccumulator::default(),
+            pinch_wheel: None,
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -308,6 +316,7 @@ impl IsolatedSurface {
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
             wheel: conn_web::WheelAccumulator::default(),
+            pinch_wheel: None,
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -744,6 +753,14 @@ impl IsolatedSurface {
     }
 }
 
+fn wheel_phase(phase: TouchPhase) -> conn_web::WheelPhase {
+    match phase {
+        TouchPhase::Started => conn_web::WheelPhase::Began,
+        TouchPhase::Moved => conn_web::WheelPhase::Changed,
+        TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
+    }
+}
+
 impl crate::web_pointer::WebPointer for IsolatedSurface {
     fn handle_mouse_down(
         &mut self,
@@ -823,11 +840,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
         // A trackpad's fractions carry to the next event instead of rounding away.
         let (dx, dy, precise) = match event.delta {
             ScrollDelta::Pixels(p) => {
-                let phase = match event.touch_phase {
-                    TouchPhase::Started => conn_web::WheelPhase::Began,
-                    TouchPhase::Moved => conn_web::WheelPhase::Changed,
-                    TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
-                };
+                let phase = wheel_phase(event.touch_phase);
                 let now = std::time::Instant::now();
                 let (dx, dy) = self
                     .wheel
@@ -858,6 +871,30 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
 }
 
 impl IsolatedSurface {
+    fn handle_pinch(&mut self, event: &gpui_kit::PinchEvent) {
+        let Some((x, y)) = self.local_coords(event.position) else {
+            return;
+        };
+        let Some(wheel) = &mut self.pinch_wheel else {
+            return;
+        };
+        // CEF wheel Y points up. The canvas maps DOM deltaY back to scale with exp(-dy / 100).
+        let pixels = 100.0 * event.delta.ln_1p();
+        let (_, dy) = wheel.accumulate(
+            0.0,
+            pixels,
+            wheel_phase(event.phase),
+            std::time::Instant::now(),
+        );
+        if dy != 0
+            && let Some(view) = self.view.borrow().as_ref()
+        {
+            let mut modifiers = map_modifiers(event.modifiers, None, false);
+            modifiers.control = true;
+            view.send_precise_mouse_wheel(x, y, 0, dy, modifiers);
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -939,6 +976,7 @@ impl Render for IsolatedSurface {
         let panel_clip = self.panel_clip.clone();
 
         let pointer_target = cx.entity().downgrade();
+        let pinch_target = self.pinch_wheel.is_some().then(|| pointer_target.clone());
         let page_canvas = canvas(
             move |bounds, window, cx| {
                 let scale = window.scale_factor().max(1.0);
@@ -1000,6 +1038,22 @@ impl Render for IsolatedSurface {
                     || Corners::all(px(conn_ui::chrome::CARD_BODY_RADIUS_PX)),
                     |clip| clip.frame_corners(bounds),
                 );
+                if let Some(target) = pinch_target {
+                    let id = hitbox.id;
+                    // GPUI's on_pinch tests hover, which is suppressed after a key press.
+                    // Hit-test like wheel input so a pinch immediately after Cmd+0 still arrives.
+                    window.on_mouse_event(
+                        move |event: &gpui_kit::PinchEvent, phase, window, cx| {
+                            if phase.bubble()
+                                && id.should_handle_scroll(window)
+                                && crate::web_pointer::contains(bounds, corners, event.position)
+                            {
+                                let _ = target.update(cx, |surface, _| surface.handle_pinch(event));
+                                cx.stop_propagation();
+                            }
+                        },
+                    );
+                }
                 crate::web_pointer::listen(
                     pointer_target,
                     hitbox,
@@ -1059,6 +1113,45 @@ mod tests {
     use conn_ui::chrome::{CardClip, CardJoin};
     use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
     use gpui_kit::{Bounds, MouseButton, point};
+
+    #[test]
+    fn canvas_pinch_still_reaches_the_surface_after_a_keyboard_shortcut() {
+        use gpui_kit::{InputEvent as _, PinchEvent};
+        let mut ctx = shots::context();
+        let tokens = shots::tokens_for("dark-ocean");
+        let (window, _) = shots::open(&mut ctx, &tokens.clone(), (480.0, 320.0), move |w, cx| {
+            IsolatedSurface::new_url(
+                String::new(),
+                "test.page",
+                "Page",
+                CardClip::default(),
+                tokens,
+                w,
+                cx,
+            )
+            .with_pinch_zoom()
+        });
+        ctx.update_window(window, |_, w, cx| {
+            let at = point(px(120.0), px(100.0));
+            w.pointer_down(at, MouseButton::Left, cx);
+            w.pointer_up(at, MouseButton::Left, cx);
+            w.press("cmd-0", cx);
+            assert!(
+                w.last_input_was_keyboard(),
+                "shortcut sets keyboard modality"
+            );
+            let pinch = PinchEvent {
+                position: at,
+                delta: 0.1,
+                ..Default::default()
+            };
+            assert!(
+                !w.dispatch_event(pinch.to_platform_input(), cx).propagate,
+                "the canvas must handle pinch without requiring a mouse move"
+            );
+        })
+        .unwrap();
+    }
 
     #[test]
     fn clipped_corner_rejects_input_and_focus_but_finishes_an_inside_drag() {

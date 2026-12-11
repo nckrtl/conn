@@ -41,8 +41,8 @@ mod worktrees;
 pub use credentials::ThreadCredentialRequest;
 pub use peers::{LINKS_OFF_HERE, LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
-    AnnotationsPort, PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
-    ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
+    AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
+    ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
 };
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;

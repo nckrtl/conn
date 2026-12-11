@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ports::{
-    AnnotationsPort, PanelPortError, PanelsPort, ScheduledTaskRunOutcome, ScheduledTaskUpsertError,
-    ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
+    AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
+    ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
 };
 
 // ---- FakePanelsPort -----------------------------------------------------------------------
@@ -499,6 +499,7 @@ struct FakeAnnotation {
     summary: Option<String>,
     question: bool,
     screenshot_path: Option<PathBuf>,
+    claimed_by: Option<String>,
 }
 
 impl FakeAnnotation {
@@ -517,6 +518,9 @@ impl FakeAnnotation {
         if let Some(summary) = &self.summary {
             obj["summary"] = json!(summary);
         }
+        if let Some(thread) = &self.claimed_by {
+            obj["claimedByThreadId"] = json!(thread);
+        }
         obj
     }
 }
@@ -525,8 +529,10 @@ impl FakeAnnotation {
 pub(super) struct FakeAnnotationsPort {
     dir: PathBuf,
     items: Arc<Mutex<Vec<FakeAnnotation>>>,
-    /// The caller thread of each `claim_as`.
+    /// The caller thread of each `claim`.
     pub(super) claim_callers: Arc<Mutex<Vec<String>>>,
+    /// The check of each `complete` and `release`.
+    pub(super) checks: Arc<Mutex<Vec<ClaimCheck>>>,
 }
 
 impl FakeAnnotationsPort {
@@ -535,6 +541,7 @@ impl FakeAnnotationsPort {
             dir: dir.to_path_buf(),
             items: Arc::new(Mutex::new(Vec::new())),
             claim_callers: Arc::new(Mutex::new(Vec::new())),
+            checks: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -570,6 +577,7 @@ impl FakeAnnotationsPort {
             summary: None,
             question: false,
             screenshot_path,
+            claimed_by: None,
         };
         let out = entry.to_json();
         items.push(entry);
@@ -597,8 +605,12 @@ impl AnnotationsPort for FakeAnnotationsPort {
         &self,
         project_id: &str,
         id: Option<String>,
+        caller_thread_id: Option<String>,
     ) -> BoxFuture<'_, Result<Option<Value>, String>> {
         let project_id = project_id.to_owned();
+        if let Some(caller) = &caller_thread_id {
+            self.claim_callers.lock().unwrap().push(caller.clone());
+        }
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
             let found = match id {
@@ -614,21 +626,9 @@ impl AnnotationsPort for FakeAnnotationsPort {
             };
             entry.status = "in_progress".into();
             entry.question = false;
+            entry.claimed_by = caller_thread_id;
             Ok(Some(entry.to_json()))
         })
-    }
-
-    fn claim_as(
-        &self,
-        project_id: &str,
-        id: Option<String>,
-        caller_thread_id: &str,
-    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
-        self.claim_callers
-            .lock()
-            .unwrap()
-            .push(caller_thread_id.to_owned());
-        self.claim(project_id, id)
     }
 
     fn screenshot_path(
@@ -653,8 +653,10 @@ impl AnnotationsPort for FakeAnnotationsPort {
         project_id: &str,
         id: String,
         summary: Option<String>,
+        check: ClaimCheck,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        self.checks.lock().unwrap().push(check.clone());
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
             let Some(entry) = items
@@ -669,8 +671,14 @@ impl AnnotationsPort for FakeAnnotationsPort {
                     entry.status
                 ));
             }
+            if let ClaimCheck::HeldBy(holder) = &check
+                && *holder != entry.claimed_by
+            {
+                return Err(format!("Annotation {id} is claimed by another thread."));
+            }
             entry.status = "done".into();
             entry.summary = summary;
+            entry.claimed_by = None;
             Ok(entry.to_json())
         })
     }
@@ -681,8 +689,10 @@ impl AnnotationsPort for FakeAnnotationsPort {
         id: String,
         summary: Option<String>,
         question: bool,
+        check: ClaimCheck,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        self.checks.lock().unwrap().push(check.clone());
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
             let Some(entry) = items
@@ -691,9 +701,15 @@ impl AnnotationsPort for FakeAnnotationsPort {
             else {
                 return Err(format!("Annotation {id} not found."));
             };
+            if let ClaimCheck::HeldBy(holder) = &check
+                && *holder != entry.claimed_by
+            {
+                return Err(format!("Annotation {id} is claimed by another thread."));
+            }
             entry.status = "todo".into();
             entry.summary = summary;
             entry.question = question;
+            entry.claimed_by = None;
             Ok(entry.to_json())
         })
     }

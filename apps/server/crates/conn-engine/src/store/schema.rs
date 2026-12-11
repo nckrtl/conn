@@ -77,11 +77,8 @@ WHERE kind = 'turnItems'
 -- Threads that own a task in a linked environment (`has_remote_tasks`), for the shell trim.
 CREATE INDEX IF NOT EXISTS remote_task_owners ON entities(thread_id)
 WHERE kind = 'subagents' AND json_type(body, '$.remoteChild') = 'object';
--- Queued annotation runs by project (`store/annotation_runs.rs`).
-CREATE INDEX IF NOT EXISTS queued_annotation_runs
-ON entities(json_extract(body, '$.annotationProjectId'), thread_id)
-WHERE kind = 'runs' AND json_valid(body) AND json_extract(body, '$.kind') = 'annotation'
-  AND json_extract(body, '$.status') = 'queued';
+-- Annotation runs are gone: annotations are claimed, not queued.
+DROP INDEX IF EXISTS queued_annotation_runs;
 -- A thread's rows changed after a sequence (`thread_changes_after`).
 CREATE INDEX IF NOT EXISTS entities_by_seq ON entities(thread_id, seq);
 CREATE TABLE IF NOT EXISTS projects (

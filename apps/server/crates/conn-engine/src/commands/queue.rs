@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 use crate::store::{Draft, StoreResult, Tx};
 
-use super::annotations::{is_annotation_run, prepare_start};
 use super::message::{
     DispatchMode, MessageDispatch, goal_stops_run, message_dispatch, native_goal, steer_into,
 };
@@ -264,9 +263,6 @@ pub(super) fn queued_run_edit(tx: &mut Tx<'_>, command: Value) -> Outcome {
             run_id: c.run_id.clone(),
         },
     )?;
-    if is_annotation_run(&run) {
-        return reject("An annotation run sends its annotations: edit the annotation instead.");
-    }
     let message_id = run["userMessageId"].as_str().unwrap_or_default();
     let Some(mut message) = tx.entity(&c.thread_id, "messages", message_id)? else {
         return reject(format!("Message {message_id} does not exist."));
@@ -395,16 +391,6 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             run_id: c.queued_run_id.clone(),
         },
     )?;
-    // Sending one annotation row now sends only its annotations, with their prompt; one whose
-    // annotations are all done is dropped instead.
-    let queued = if is_annotation_run(&queued) {
-        match prepare_start(tx, &c.thread_id, queued, false)? {
-            Some(queued) => queued,
-            None => return Ok(vec![]),
-        }
-    } else {
-        queued
-    };
     let Some(target) = tx
         .entity(&c.thread_id, "runs", &c.target_run_id)?
         .filter(is_active)
@@ -461,8 +447,6 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             "senderThreadId",
             "linkedSender",
             "delegatedCompletion",
-            // An annotation run stays one (`commands::annotations`).
-            "annotationRun",
         ] {
             if message[field].is_object() || message[field].is_string() {
                 command[field] = message[field].clone();
@@ -513,10 +497,6 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         scheduled_task_id: message["scheduledTaskId"].as_str().map(str::to_owned),
         fresh_context: None,
         idle_compaction: None,
-        annotation_run: message
-            .get("annotationRun")
-            .filter(|v| v.is_object())
-            .cloned(),
     };
     let mut effects = steer_into(tx, &dispatch, &target)?;
     // The item records that it came from the queue.

@@ -70,18 +70,17 @@ lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushe
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
 
-**Annotations as queued runs (2026-12-06):** an annotation is a queued message. A run of
-kind `annotation` carries `annotationProjectId`, `annotationIds` and a snapshot of each
-annotation, and sits in its thread's queue like any message: reorder, cancel, send now and
-restart use the queue's own commands. `annotations.create` with `threadId` queues the new pin
-in that thread in the same call, and `annotations.enqueue` queues existing ids (recovery, a new
-thread's draft pins). When an annotation run starts, the annotation runs of the same project
-right behind it join it, done annotations drop out, and the server builds one orchestrator
-prompt (ids named, claims by id only). A run with only done annotations is skipped. Every
-annotation change refreshes the queued runs under the project lock, and the server refreshes
-them once at start. `annotations.update` edits a comment; `annotations.remove` cancels an
-emptied run. `queuedThreadId` on the record scopes a claim without an id; deleting the thread
-clears it. Not done yet: the GPUI and iPhone clients still build their own prompt.
+**Annotations are claimed, not queued (2026-12-11):** an annotation no longer queues a run in
+a thread. Any thread claims any `todo` annotation (`annotations_claim`), and the claim records
+its thread as `claimedByThreadId` (migration `2026_12_11_000010`). Only that thread, or its
+parent orchestrator, completes or releases it, so a worker sub-agent reports back and its
+parent finishes the claim. A native sub-agent shares its parent's MCP credential and so calls
+as the parent. Deleting a thread releases its claims; the end of a turn does not. The desktop
+gets `annotations.claim`, `annotations.complete` and `annotations.release`: the user's own
+actions, which act on any claim, so a stuck claim can be freed. `annotations.create` ignores
+`threadId`, and `annotations.enqueue` is retired: it queues nothing and returns no runs, for
+installed clients. The `queued_thread_id` column stays, unused. This replaces annotations as
+queued runs (2026-12-06, #661).
 
 **Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
 Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.

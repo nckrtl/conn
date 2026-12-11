@@ -15,7 +15,6 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-mod annotation_runs;
 mod changes;
 mod lease;
 mod projects;

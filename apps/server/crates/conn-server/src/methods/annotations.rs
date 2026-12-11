@@ -2,43 +2,33 @@
 //! (`apps/server/src/wsFork.ts`). Owner: the Conn-only areas track.
 //!
 //! Scopes: `scopes.rs` (subscribe needs `orchestration:read`, the writes `preview:operate`,
-//! `enqueue` `orchestration:operate`). A `create` with `threadId` also needs
-//! `orchestration:operate`: it queues, and may start, an agent turn.
+//! `enqueue` `orchestration:operate`).
+//!
+//! Annotations do not queue in threads: agents claim them (`annotations_claim` on `/mcp`).
+//! `claim`, `complete` and `release` here are the user's own actions, so they act on any claim:
+//! `release` frees a claim that is stuck.
 
 use conn_contract::{
-    AnnotationCreateInput, AnnotationEnqueueInput, AnnotationProjectInput, AnnotationRemoveInput,
-    AnnotationUpdateInput,
+    AnnotationClaimInput, AnnotationCompleteInput, AnnotationCreateInput, AnnotationEnqueueInput,
+    AnnotationProjectInput, AnnotationReleaseInput, AnnotationRemoveInput, AnnotationUpdateInput,
 };
+use conn_mcp::ClaimCheck;
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::Deps;
 use crate::{
     services::annotations::{AnnotationError, Annotations, is_annotation_id},
-    table::{CallContext, Failure, MethodTable},
+    table::{Failure, MethodTable},
 };
 
 fn fail(error: &AnnotationError) -> Failure {
     Failure::Fail(error.to_contract())
 }
 
-/// For `enqueue` and `update`, whose union has no not-found or conflict error.
+/// For the methods whose union (`AnnotationsCreateError`) has no not-found or conflict error.
 fn fail_rpc(error: &AnnotationError) -> Failure {
     Failure::Fail(error.to_rpc_contract())
-}
-
-/// Fails with `EnvironmentAuthorizationError` unless the call's session holds `scope`. A call
-/// without a session (tests, fixtures) passes.
-fn require_scope(ctx: &CallContext, scope: &str) -> Result<(), Failure> {
-    match &ctx.principal {
-        Some(principal) if !principal.has_scope(scope) => Err(Failure::Fail(json!({
-            "_tag": "EnvironmentAuthorizationError",
-            "message": format!("The authenticated token is missing required scope: {scope}."),
-            "requiredScope": crate::auth::legacy_parent(scope),
-            "requiredPermission": scope,
-        }))),
-        _ => Ok(()),
-    }
 }
 
 /// `AnnotationId`'s pattern is part of the schema: an id outside it does not decode.
@@ -79,36 +69,17 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
 
+    // A `threadId` is ignored: annotations no longer queue in threads.
     let annotations = store.clone();
     table.unary(
         "annotations.create",
-        move |ctx, input: AnnotationCreateInput| {
+        move |_, input: AnnotationCreateInput| {
             let annotations = annotations.clone();
-            // A pin with a thread queues a run there, which can start an agent turn: that
-            // takes `orchestration:operate`, as `annotations.enqueue` does, not only the
-            // table's `preview:operate`.
-            let allowed = if input.thread_id.is_some() {
-                require_scope(&ctx, "orchestration:operate")
-            } else {
-                Ok(())
-            };
             async move {
-                allowed?;
                 require_ids(std::iter::once(&input.annotation.id))?;
-                // With a thread, the new pin queues there in the same call.
-                let created = match input.thread_id {
-                    Some(thread_id) => {
-                        annotations
-                            .create_in_thread(&input.project_id, input.annotation, thread_id)
-                            .await
-                    }
-                    None => {
-                        annotations
-                            .create(&input.project_id, input.annotation)
-                            .await
-                    }
-                };
-                created
+                annotations
+                    .create(&input.project_id, input.annotation)
+                    .await
                     .map(|annotation| json!({ "annotation": annotation }))
                     .map_err(|e| fail_rpc(&e))
             }
@@ -131,18 +102,65 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
 
-    // An annotation is a queued message: one run per id in the thread's queue on this server.
-    let annotations = store.clone();
+    // Retired: annotations no longer queue in threads. Older clients still call it, so it
+    // stays and queues nothing.
     table.unary(
         "annotations.enqueue",
-        move |_, input: AnnotationEnqueueInput| {
+        move |_, input: AnnotationEnqueueInput| async move {
+            require_ids(input.annotation_ids.iter())?;
+            Ok(json!({ "runIds": [] }))
+        },
+    );
+
+    let annotations = store.clone();
+    table.unary(
+        "annotations.claim",
+        move |_, input: AnnotationClaimInput| {
             let annotations = annotations.clone();
             async move {
-                require_ids(input.annotation_ids.iter())?;
+                require_ids(std::iter::once(&input.id))?;
                 annotations
-                    .enqueue(&input.project_id, input.thread_id, input.annotation_ids)
+                    .claim(&input.project_id, Some(input.id), input.thread_id)
                     .await
-                    .map(|run_ids| json!({ "runIds": run_ids }))
+                    .map(|annotation| json!({ "annotation": annotation }))
+                    .map_err(|e| fail_rpc(&e))
+            }
+        },
+    );
+
+    let annotations = store.clone();
+    table.unary(
+        "annotations.complete",
+        move |_, input: AnnotationCompleteInput| {
+            let annotations = annotations.clone();
+            async move {
+                require_ids(std::iter::once(&input.id))?;
+                annotations
+                    .complete(&input.project_id, input.id, input.summary, ClaimCheck::Any)
+                    .await
+                    .map(|annotation| json!({ "annotation": annotation }))
+                    .map_err(|e| fail_rpc(&e))
+            }
+        },
+    );
+
+    let annotations = store.clone();
+    table.unary(
+        "annotations.release",
+        move |_, input: AnnotationReleaseInput| {
+            let annotations = annotations.clone();
+            async move {
+                require_ids(std::iter::once(&input.id))?;
+                annotations
+                    .release(
+                        &input.project_id,
+                        input.id,
+                        input.summary,
+                        input.question == Some(true),
+                        ClaimCheck::Any,
+                    )
+                    .await
+                    .map(|annotation| json!({ "annotation": annotation }))
                     .map_err(|e| fail_rpc(&e))
             }
         },
@@ -166,8 +184,8 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
 }
 
 #[cfg(test)]
-#[path = "annotations_queue_tests.rs"]
-mod queue_tests;
+#[path = "annotations_claim_tests.rs"]
+mod claim_tests;
 
 #[cfg(test)]
 mod tests {

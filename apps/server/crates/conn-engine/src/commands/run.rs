@@ -255,15 +255,6 @@ pub(super) fn start_next_queued_as(
             }
             continue;
         }
-        // An annotation run takes the annotation runs behind it (not when sent alone) and
-        // starts with their prompt; one whose annotations are all done is skipped.
-        if super::annotations::is_annotation_run(&run) {
-            match super::annotations::prepare_start(tx, thread_id, run, only.is_none())? {
-                Some(run) => break run,
-                None if only.is_some() => return Ok(None),
-                None => continue,
-            }
-        }
         let Some(message) = message.filter(|m| m["notification"]["source"]["kind"] == "monitor")
         else {
             break run;

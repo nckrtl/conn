@@ -14,24 +14,27 @@ use conn_contract::{
 use conn_engine::BoxFuture;
 use serde_json::Value;
 
+/// Which claim [`AnnotationsPort::complete`] or [`AnnotationsPort::release`] may finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimCheck {
+    /// Any claim: the user's own action from a client.
+    Any,
+    /// Only a claim still held by this thread, or with `None`, a claim with no holder (made
+    /// before claims recorded one). A claim held by another thread, or released and claimed
+    /// again in between, is refused.
+    HeldBy(Option<String>),
+}
+
 /// Annotation store operations used by `/mcp` tools (`annotations_*`).
 pub trait AnnotationsPort: Send + Sync {
     fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>>;
+    /// Claims a `todo` annotation, by id or the oldest waiting one, for `caller_thread_id`.
     fn claim(
         &self,
         project_id: &str,
         id: Option<String>,
+        caller_thread_id: Option<String>,
     ) -> BoxFuture<'_, Result<Option<Value>, String>>;
-    /// [`Self::claim`] for the agent of `caller_thread_id`: without an id it skips annotations
-    /// queued in another thread.
-    fn claim_as(
-        &self,
-        project_id: &str,
-        id: Option<String>,
-        _caller_thread_id: &str,
-    ) -> BoxFuture<'_, Result<Option<Value>, String>> {
-        self.claim(project_id, id)
-    }
     fn screenshot_path(
         &self,
         project_id: &str,
@@ -42,6 +45,7 @@ pub trait AnnotationsPort: Send + Sync {
         project_id: &str,
         id: String,
         summary: Option<String>,
+        check: ClaimCheck,
     ) -> BoxFuture<'_, Result<Value, String>>;
     fn release(
         &self,
@@ -49,6 +53,7 @@ pub trait AnnotationsPort: Send + Sync {
         id: String,
         summary: Option<String>,
         question: bool,
+        check: ClaimCheck,
     ) -> BoxFuture<'_, Result<Value, String>>;
 }
 

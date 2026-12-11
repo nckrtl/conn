@@ -137,6 +137,7 @@ fn record(id: &str, url: Option<&str>, pathname: Option<&str>, element: &str) ->
         claimed_at: None,
         completed_at: None,
         queued_thread_id: Some(THREAD.to_owned()),
+        claimed_by_thread_id: None,
     }
 }
 

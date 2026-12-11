@@ -9,8 +9,11 @@
 pub(super) const SCOPES: &[(&str, &str)] = &[
     ("agentSessions.import", "orchestration:operate"),
     ("agentSessions.scan", "orchestration:read"),
+    ("annotations.claim", "preview:operate"),
+    ("annotations.complete", "preview:operate"),
     ("annotations.create", "preview:operate"),
     ("annotations.enqueue", "orchestration:operate"),
+    ("annotations.release", "preview:operate"),
     ("annotations.remove", "preview:operate"),
     ("annotations.subscribe", "orchestration:read"),
     ("annotations.update", "preview:operate"),

@@ -2,10 +2,15 @@
 //! `apps/server/src/mcp/toolkits/annotations/handlers.ts`. Annotations belong to the calling
 //! thread's project. Every failure reaches the agent as its plain message, as Effect's
 //! `McpServer` renders this toolkit's declared errors.
+//!
+//! A claim is held by the calling thread (`claimedByThreadId`). A delegated worker calls as its
+//! own thread; a native sub-agent shares its parent's credential, so it calls as the parent.
+//! Complete and release take a claim held by the caller, or by a thread whose parent is the
+//! caller, so an orchestrator finishes its workers' claims.
 
 use serde_json::{Value, json};
 
-use crate::ports::AnnotationsPort;
+use crate::ports::{AnnotationsPort, ClaimCheck};
 
 use super::{Args, Cx, ToolError, ToolResult, bool_arg, str_arg};
 
@@ -81,21 +86,16 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     Ok(list)
 }
 
-/// `annotations_claim`: the oldest waiting one that no other thread queued, or one by id, with
-/// its screenshot's path.
+/// `annotations_claim`: the oldest waiting one, or one by id, with its screenshot's path. Any
+/// thread claims any `todo` annotation; the claim is held by the calling thread.
 pub(super) async fn claim(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?;
     acting_caller(cx).await?;
     let project = caller_project(cx).await?;
-    let caller = cx
-        .require_thread("Annotations")
-        .map_err(plain)?
-        .thread_id
-        .clone();
+    let caller = caller_id(cx)?;
     let store = store(cx)?;
-    // Without an id, only annotations no other thread queued.
     let Some(mut claimed) = store
-        .claim_as(&project, id, &caller)
+        .claim(&project, id, Some(caller))
         .await
         .map_err(tagged)?
     else {
@@ -112,13 +112,64 @@ pub(super) async fn claim(cx: &Cx<'_>, args: &Args) -> ToolResult {
     Ok(json!({ "annotation": claimed }))
 }
 
+fn caller_id(cx: &Cx<'_>) -> Result<String, ToolError> {
+    Ok(cx
+        .require_thread("Annotations")
+        .map_err(plain)?
+        .thread_id
+        .clone())
+}
+
+/// The claim `caller` may finish on annotation `id`: one it holds, one held by a thread whose
+/// parent it is, or one with no holder. The store refuses the write when the claim changed
+/// since. An annotation that is not in progress gets the caller's own check: the store returns
+/// a done or todo one unchanged, and reports a missing one.
+async fn claim_check(
+    cx: &Cx<'_>,
+    store: &dyn AnnotationsPort,
+    project: &str,
+    id: &str,
+    caller: &str,
+) -> Result<ClaimCheck, ToolError> {
+    let list = store.list(project).await.map_err(tagged)?;
+    let record = list["annotations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["id"] == id);
+    let Some(record) = record.filter(|a| a["status"] == "in_progress") else {
+        return Ok(ClaimCheck::HeldBy(Some(caller.to_owned())));
+    };
+    let Some(holder) = record["claimedByThreadId"].as_str() else {
+        return Ok(ClaimCheck::HeldBy(None));
+    };
+    if holder == caller {
+        return Ok(ClaimCheck::HeldBy(Some(holder.to_owned())));
+    }
+    let parent = match cx.projection(holder).await {
+        Ok(projection) => projection["thread"]["lineage"]["parentThreadId"]
+            .as_str()
+            .map(str::to_owned),
+        Err(_) => None,
+    };
+    if parent.as_deref() == Some(caller) {
+        return Ok(ClaimCheck::HeldBy(Some(holder.to_owned())));
+    }
+    Err(ToolError::Message(format!(
+        "Annotation {id} is claimed by thread {holder}. Only that thread or its parent can complete or release it."
+    )))
+}
+
 pub(super) async fn complete(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?.unwrap_or_default();
     acting_caller(cx).await?;
     let project = caller_project(cx).await?;
+    let caller = caller_id(cx)?;
     let summary = str_arg(args, "summary").map(str::to_owned);
-    let annotation = store(cx)?
-        .complete(&project, id, summary)
+    let store = store(cx)?;
+    let check = claim_check(cx, store, &project, &id, &caller).await?;
+    let annotation = store
+        .complete(&project, id, summary, check)
         .await
         .map_err(tagged)?;
     Ok(json!({ "annotation": annotation }))
@@ -128,10 +179,13 @@ pub(super) async fn release(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?.unwrap_or_default();
     acting_caller(cx).await?;
     let project = caller_project(cx).await?;
+    let caller = caller_id(cx)?;
     let summary = str_arg(args, "summary").map(str::to_owned);
     let question = bool_arg(args, "question") == Some(true);
-    let annotation = store(cx)?
-        .release(&project, id, summary, question)
+    let store = store(cx)?;
+    let check = claim_check(cx, store, &project, &id, &caller).await?;
+    let annotation = store
+        .release(&project, id, summary, question, check)
         .await
         .map_err(tagged)?;
     Ok(json!({ "annotation": annotation }))

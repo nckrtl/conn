@@ -1610,8 +1610,6 @@ impl Inner {
             Some(crate::membership::promote as commands::Handler)
         } else if command_type == "delegated_task.cancel" {
             Some(crate::families::cancel_task as commands::Handler)
-        } else if command_type == "annotation.enqueue" {
-            Some(commands::annotation_enqueue as commands::Handler)
         } else if command_type == "thread.pull-request-watch.sync" {
             Some(commands::pull_request_watch_sync as commands::Handler)
         } else if command_type == "thread.pull-request-watch.checks-reopen" {
@@ -2650,77 +2648,6 @@ impl Engine for SqliteEngine {
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
-        })
-    }
-
-    fn enqueue_annotations(
-        &self,
-        thread_id: String,
-        project_id: String,
-        annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<Vec<crate::QueuedAnnotation>, EngineError<String>>> {
-        Box::pin(async move {
-            let command_id = format!("annotation-enqueue:{}", conn_support::uuid_v4());
-            let command = json!({
-                "type": "annotation.enqueue",
-                "commandId": command_id,
-                "threadId": thread_id,
-                "projectId": project_id,
-                "annotations": annotations,
-            });
-            match self.inner.dispatch_value(command).await {
-                Ok(_) => {}
-                Err(DispatchError::Rejected(message) | DispatchError::ThreadArchived(message)) => {
-                    return Err(EngineError::Rejected(message));
-                }
-                Err(e) => return Err(EngineError::Internal(e.to_string())),
-            }
-            self.inner
-                .read(move |store| store.created_annotation_runs(&command_id))
-                .await
-                .map(|runs| {
-                    runs.into_iter()
-                        .map(|(run_id, annotation_id)| crate::QueuedAnnotation {
-                            run_id,
-                            annotation_id,
-                        })
-                        .collect()
-                })
-                .map_err(EngineError::Internal)
-        })
-    }
-
-    fn refresh_annotation_runs(
-        &self,
-        project_id: String,
-        annotations: Vec<Value>,
-    ) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            let project = project_id.clone();
-            let threads = self
-                .inner
-                .read(move |store| store.annotation_run_threads(&project))
-                .await?;
-            let annotations = Arc::new(annotations);
-            for thread_id in threads {
-                // As a command would: the thread's runs change under its lock.
-                let _gate = self.inner.lock_thread(&thread_id).await;
-                let (project, current) = (project_id.clone(), annotations.clone());
-                self.inner
-                    .write(move |tx| {
-                        commands::annotation_refresh(tx, &thread_id, &project, &current)
-                    })
-                    .await?;
-            }
-            Ok(())
-        })
-    }
-
-    fn annotation_run_projects(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
-        Box::pin(async move {
-            self.inner
-                .read(|store| store.annotation_run_projects())
-                .await
         })
     }
 

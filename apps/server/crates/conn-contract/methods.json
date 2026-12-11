@@ -12,12 +12,27 @@
       "origin": "official"
     },
     {
+      "tag": "annotations.claim",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
+      "tag": "annotations.complete",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
       "tag": "annotations.create",
       "stream": false,
       "origin": "fork"
     },
     {
       "tag": "annotations.enqueue",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
+      "tag": "annotations.release",
       "stream": false,
       "origin": "fork"
     },

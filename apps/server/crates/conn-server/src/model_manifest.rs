@@ -131,9 +131,9 @@ mod tests {
         );
     }
 
-    /// The compatibility rows of upstream `1068d8a6c6`: version patterns, and Antigravity
-    /// 1.5.12 or newer recommended for T3 0.1.10 and later, below 1.5 broken. Fable 5.2 keeps
-    /// its Fast Mode.
+    /// The compatibility rows of upstream `1068d8a6c6` plus Antigravity manifest updates:
+    /// version patterns, and Antigravity 1.5.22 or newer recommended for T3 0.1.10 and later,
+    /// below 1.5.1 broken. Fable 5.2 keeps its Fast Mode.
     #[test]
     fn the_bundled_compatibility_follows_upstream() {
         let bundled: Value = serde_json::from_str(BUNDLED).unwrap();
@@ -142,11 +142,11 @@ mod tests {
             .iter()
             .find(|r| r["driver"] == "antigravity" && r["t3CodeRange"] == ">=0.1.10")
             .unwrap();
-        assert_eq!(antigravity["recommendedRange"], ">=1.5.12 <2");
+        assert_eq!(antigravity["recommendedRange"], ">=1.5.22 <2");
         assert_eq!(
             antigravity["ranges"],
-            serde_json::json!([{"range": ">=1.5.0 <2", "status": "supported"},
-                {"range": "<1.5.0", "status": "broken"}])
+            serde_json::json!([{"range": ">=1.5.1 <2", "status": "supported"},
+                {"range": "<1.5.1", "status": "broken"}])
         );
         assert_eq!(
             antigravity["versionPattern"],

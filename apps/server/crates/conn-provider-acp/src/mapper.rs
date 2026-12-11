@@ -74,6 +74,12 @@ struct Segment {
     text: String,
     emitted: bool,
     dirty: bool,
+    final_answer: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingPromptSteer {
+    message_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +136,14 @@ struct Turn {
     model_selection: Value,
     /// Conn MCP results this turn's calls claimed or drained ([`crate::mcp_recovery`]).
     mcp: crate::mcp_recovery::TurnRecovery,
+    /// Most recently closed assistant segment, for `PromptSteerBoundary` pre-steer anchoring.
+    last_assistant_segment: Option<Segment>,
+    /// Per-turn Antigravity prompt-steer boundary classifier (T3 #49057).
+    steer_boundary: Option<crate::antigravity::PromptSteerBoundary>,
+    /// Deferred prompt-steers waiting for the prior reply to finish and post-boundary work to begin.
+    pending_prompt_steers: Vec<PendingPromptSteer>,
+    /// Assistant reply anchored by `steer_boundary` while deferred steers are pending.
+    completed_pre_steer_reply: Option<Segment>,
 }
 
 /// How many compaction ids a session remembers (`completedCompactionIds`); older ones fall out.
@@ -545,6 +559,11 @@ impl<E: Env> Mapper<E> {
             app_thread: to_json(&input.app_thread),
             model_selection: to_json(&input.model_selection),
             mcp: Default::default(),
+            last_assistant_segment: None,
+            steer_boundary: (self.driver() == crate::antigravity::DRIVER)
+                .then(crate::antigravity::PromptSteerBoundary::default),
+            pending_prompt_steers: Vec::new(),
+            completed_pre_steer_reply: None,
         };
         let running = self.provider_turn_payload(&turn, "running", None);
         self.event(
@@ -771,7 +790,7 @@ impl<E: Env> Mapper<E> {
                 "attachments": [],
             })
         } else {
-            json!({
+            let mut assistant_item = json!({
                 "id": turn_item_id,
                 "threadId": turn.thread_id,
                 "runId": turn.run_id,
@@ -790,7 +809,11 @@ impl<E: Env> Mapper<E> {
                 "messageId": message_id,
                 "text": segment.text,
                 "streaming": !completed,
-            })
+            });
+            if segment.final_answer {
+                assistant_item["phase"] = json!("final_answer");
+            }
+            assistant_item
         };
         self.event(json!({"type": "turn_item.updated", "turnItem": item}), out);
         self.turn = Some(turn);
@@ -843,12 +866,14 @@ impl<E: Env> Mapper<E> {
                     .as_ref()
                     .is_some_and(|segment| segment.text.trim() == warning);
             }
-            let stream = Self::stream(turn, kind);
-            if let Some(segment) = stream.current.take()
-                && let Some(source) = segment.source_message_id.clone()
-            {
-                // Bounded by the agent's message ids within one turn; dropped with the turn.
-                stream.closed_named.insert(source, segment);
+            if let Some(segment) = Self::stream(turn, kind).current.take() {
+                if kind == TextKind::Assistant {
+                    turn.last_assistant_segment = Some(segment.clone());
+                }
+                if let Some(source) = segment.source_message_id.clone() {
+                    // Bounded by the agent's message ids within one turn; dropped with the turn.
+                    Self::stream(turn, kind).closed_named.insert(source, segment);
+                }
             }
         }
     }
@@ -857,6 +882,274 @@ impl<E: Env> Mapper<E> {
         self.close_text(TextKind::User, out);
         self.close_text(TextKind::Reasoning, out);
         self.close_text(TextKind::Assistant, out);
+    }
+
+    fn emit_steer_updated(
+        &mut self,
+        message_id: &str,
+        status: &str,
+        at_prompt_start: bool,
+        out: &mut Vec<Out>,
+    ) {
+        let Some(turn) = self.turn.as_ref() else {
+            return;
+        };
+        let mut payload = json!({
+            "type": "steer.updated",
+            "threadId": turn.thread_id,
+            "runId": turn.run_id,
+            "messageId": message_id,
+            "status": status,
+        });
+        if at_prompt_start {
+            payload["atPromptStart"] = json!(true);
+        }
+        self.event(payload, out);
+    }
+
+    fn mark_assistant_segment_final(&mut self, segment: &mut Segment, out: &mut Vec<Out>) {
+        if segment.final_answer {
+            return;
+        }
+        segment.final_answer = true;
+        let now = self.env.now();
+        let Some(mut turn) = self.turn.take() else {
+            return;
+        };
+        let ordinal = Self::resolve_ordinal(&mut turn, &segment.native_item_id);
+        let node_id = self.node_id(&segment.native_item_id);
+        let turn_item_id = self.turn_item_id(&segment.native_item_id);
+        let message_id = self.message_id(&segment.native_item_id);
+        let native_ref = json!({
+            "driver": self.driver(),
+            "nativeId": segment.native_item_id,
+            "strength": "weak",
+        });
+        self.event(
+            json!({"type": "node.updated", "node": {
+                "id": node_id,
+                "threadId": turn.thread_id,
+                "runId": turn.run_id,
+                "parentNodeId": turn.root_node_id,
+                "rootNodeId": turn.root_node_id,
+                "kind": "assistant_message",
+                "status": "completed",
+                "countsForRun": false,
+                "providerThreadId": turn.provider_thread["id"],
+                "providerTurnId": turn.provider_turn_id,
+                "nativeItemRef": native_ref,
+                "runtimeRequestId": null,
+                "checkpointScopeId": null,
+                "startedAt": segment.started_at,
+                "completedAt": now,
+            }}),
+            out,
+        );
+        self.event(
+            json!({"type": "message.updated", "message": {
+                "createdBy": "agent",
+                "creationSource": "provider",
+                "id": message_id,
+                "threadId": turn.thread_id,
+                "runId": turn.run_id,
+                "nodeId": node_id,
+                "role": "assistant",
+                "text": segment.text,
+                "attachments": [],
+                "streaming": false,
+                "createdAt": segment.started_at,
+                "updatedAt": now,
+            }}),
+            out,
+        );
+        self.event(
+            json!({"type": "turn_item.updated", "turnItem": {
+                "id": turn_item_id,
+                "threadId": turn.thread_id,
+                "runId": turn.run_id,
+                "nodeId": node_id,
+                "providerThreadId": turn.provider_thread["id"],
+                "providerTurnId": turn.provider_turn_id,
+                "nativeItemRef": native_ref,
+                "parentItemId": null,
+                "ordinal": ordinal,
+                "status": "completed",
+                "title": null,
+                "startedAt": segment.started_at,
+                "completedAt": now,
+                "updatedAt": now,
+                "type": "assistant_message",
+                "messageId": message_id,
+                "text": segment.text,
+                "streaming": false,
+                "phase": "final_answer",
+            }}),
+            out,
+        );
+        if let Some(last) = turn.last_assistant_segment.as_mut()
+            && last.native_item_id == segment.native_item_id
+        {
+            last.final_answer = true;
+        }
+        self.turn = Some(turn);
+    }
+
+    fn release_deferred_steers(&mut self, out: &mut Vec<Out>) {
+        self.close_texts(out);
+        let pre_steer = self
+            .turn
+            .as_mut()
+            .and_then(|t| t.completed_pre_steer_reply.take());
+        if let Some(mut seg) = pre_steer {
+            self.mark_assistant_segment_final(&mut seg, out);
+        }
+        let steers: Vec<PendingPromptSteer> = self
+            .turn
+            .as_mut()
+            .map(|t| std::mem::take(&mut t.pending_prompt_steers))
+            .unwrap_or_default();
+        for steer in steers {
+            self.emit_steer_updated(&steer.message_id, "completed", true, out);
+        }
+    }
+
+    /// Called synchronously when a prompt-steer is dispatched on an active turn.
+    pub(crate) fn on_steer_dispatched(&mut self, message_id: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        let action = {
+            let Some(turn) = self.turn.as_ref() else {
+                return out;
+            };
+            let Some(boundary) = turn.steer_boundary.as_ref() else {
+                return out;
+            };
+            let has_assistant_reply =
+                turn.assistant.current.is_some() || turn.last_assistant_segment.is_some();
+            boundary.on_steer_queued(
+                turn.bg.prompt_settled,
+                !turn.pending_prompt_steers.is_empty(),
+                has_assistant_reply,
+            )
+        };
+        match action {
+            crate::antigravity::SteerQueuedAction::FinalizePriorReply => {
+                self.close_texts(&mut out);
+                let last = self
+                    .turn
+                    .as_ref()
+                    .and_then(|t| t.last_assistant_segment.clone());
+                if let Some(mut seg) = last {
+                    self.mark_assistant_segment_final(&mut seg, &mut out);
+                }
+                self.emit_steer_updated(message_id, "completed", true, &mut out);
+            }
+            crate::antigravity::SteerQueuedAction::Defer => {
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.pending_prompt_steers.push(PendingPromptSteer {
+                        message_id: message_id.to_owned(),
+                    });
+                }
+                self.emit_steer_updated(message_id, "pending", false, &mut out);
+            }
+            crate::antigravity::SteerQueuedAction::None => {}
+        }
+        out
+    }
+
+    /// Called when a deferred steer is rejected/cancelled without being consumed.
+    pub(crate) fn on_steer_rejected(&mut self, message_id: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        if let Some(turn) = self.turn.as_mut() {
+            let before = turn.pending_prompt_steers.len();
+            turn.pending_prompt_steers
+                .retain(|s| s.message_id != message_id);
+            if turn.pending_prompt_steers.is_empty() && before > 0 {
+                turn.completed_pre_steer_reply = None;
+            }
+        }
+        let _ = &mut out;
+        out
+    }
+
+    fn apply_steer_boundary_on_update(&mut self, kind: &str, update: &Value, out: &mut Vec<Out>) {
+        let ingests_output = matches!(
+            kind,
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        );
+        let action = {
+            let Some(turn) = self.turn.as_mut() else {
+                return;
+            };
+            let has_pending = !turn.pending_prompt_steers.is_empty();
+            let has_completed = turn.completed_pre_steer_reply.is_some();
+            let is_known_tool = matches!(kind, "tool_call" | "tool_call_update")
+                && update["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| turn.tools.contains_key(id));
+            let Some(boundary) = turn.steer_boundary.as_mut() else {
+                return;
+            };
+            boundary.on_session_update(
+                kind,
+                ingests_output,
+                has_pending,
+                has_completed,
+                is_known_tool,
+            )
+        };
+        match action {
+            crate::antigravity::SteerUpdateAction::MarkReplyComplete => {
+                self.close_texts(out);
+                if let Some(turn) = self.turn.as_mut() {
+                    if turn.completed_pre_steer_reply.is_none() {
+                        turn.completed_pre_steer_reply = turn.last_assistant_segment.clone();
+                    }
+                }
+            }
+            crate::antigravity::SteerUpdateAction::ReleaseDeferred => {
+                self.release_deferred_steers(out);
+            }
+            crate::antigravity::SteerUpdateAction::None => {}
+        }
+    }
+
+    fn apply_steer_boundary_on_permission(&mut self, tool_call_id: &str, out: &mut Vec<Out>) {
+        let action = {
+            let Some(turn) = self.turn.as_mut() else {
+                return;
+            };
+            let has_pending = !turn.pending_prompt_steers.is_empty();
+            let has_completed = turn.completed_pre_steer_reply.is_some();
+            let is_known_tool = !tool_call_id.is_empty() && turn.tools.contains_key(tool_call_id);
+            let Some(boundary) = turn.steer_boundary.as_mut() else {
+                return;
+            };
+            boundary.on_permission_request(has_pending, has_completed, is_known_tool)
+        };
+        if action == crate::antigravity::SteerUpdateAction::ReleaseDeferred {
+            self.release_deferred_steers(out);
+        }
+    }
+
+    fn apply_steer_boundary_on_user_input(&mut self, out: &mut Vec<Out>) {
+        let action = {
+            let Some(turn) = self.turn.as_mut() else {
+                return;
+            };
+            let has_pending = !turn.pending_prompt_steers.is_empty();
+            let has_completed = turn.completed_pre_steer_reply.is_some();
+            let Some(boundary) = turn.steer_boundary.as_mut() else {
+                return;
+            };
+            boundary.on_user_input_request(has_pending, has_completed)
+        };
+        if action == crate::antigravity::SteerUpdateAction::ReleaseDeferred {
+            self.release_deferred_steers(out);
+        }
     }
 
     pub(super) fn close_text_streams_for_new_tool(&mut self, out: &mut Vec<Out>) {
@@ -930,6 +1223,7 @@ impl<E: Env> Mapper<E> {
                             text: String::new(),
                             emitted: false,
                             dirty: false,
+                            final_answer: false,
                         }
                     }
                 };
@@ -1035,6 +1329,7 @@ impl<E: Env> Mapper<E> {
             } else if kind == "usage_update" {
                 self.buffer_usage_after_wake(params);
             }
+            self.apply_steer_boundary_on_update(kind, update, &mut out);
         }
         // A steer sent after the prompt settled into deferred background work resumes the
         // turn: its execution is the only evidence agy accepted it when there is no echo.
@@ -1756,6 +2051,11 @@ impl<E: Env> Mapper<E> {
             });
             return out;
         }
+        let tool_call_id_for_boundary = params["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        self.apply_steer_boundary_on_permission(&tool_call_id_for_boundary, &mut out);
         self.close_texts(&mut out);
         let uuid = self.env.uuid();
         let now = self.env.now();
@@ -1923,6 +2223,7 @@ impl<E: Env> Mapper<E> {
             self.skip("a question with no turn running");
             return out;
         }
+        self.apply_steer_boundary_on_user_input(&mut out);
         self.close_texts(&mut out);
         let uuid = self.env.uuid();
         let now = self.env.now();

@@ -960,6 +960,8 @@ pub enum ProviderEvent {
         run_id: RunId,
         message_id: MessageId,
         status: SteerStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_prompt_start: Option<bool>,
     },
     /// Not in `ProviderAdapterV2Event` (TS uses a separate service): the provider produced
     /// output with no turn running and asks the engine for a turn. The engine queues an agent

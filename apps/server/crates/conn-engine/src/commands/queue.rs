@@ -432,12 +432,12 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
             vec![]
         });
     }
-    finish_run(tx, &c.thread_id, &c.queued_run_id, "cancelled", None)?;
     // Queued on another instance: the message restarts there, as a direct steer does.
     let selection = &queued["modelSelection"];
     if selection["instanceId"].is_string()
         && selection["instanceId"] != target["providerInstanceId"]
     {
+        finish_run(tx, &c.thread_id, &c.queued_run_id, "cancelled", None)?;
         let mut command = json!({
             "type": "message.dispatch", "commandId": c.command_id, "threadId": c.thread_id,
             "messageId": message_id, "text": message["text"], "attachments": message["attachments"],
@@ -459,6 +459,23 @@ pub(super) fn queued_message_promote_to_steer(tx: &mut Tx<'_>, command: Value) -
         }
         return message_dispatch(tx, command);
     }
+    let turn_running = target["status"] == "running"
+        && tx
+            .entities_where(&c.thread_id, "providerTurns", "status", "running")?
+            .iter()
+            .any(|turn| turn["nodeId"] == target["rootNodeId"]);
+    if !turn_running {
+        let mut updated = queued.clone();
+        updated["steerWhenReadyRunId"] = target["id"].clone();
+        tx.append(
+            Draft::new(&c.thread_id, "run.updated", updated.clone())
+                .run(Some(&c.queued_run_id))
+                .command(Some(&c.command_id)),
+        )?;
+        queue_first(tx, &c.thread_id, &updated)?;
+        return Ok(vec![]);
+    }
+    finish_run(tx, &c.thread_id, &c.queued_run_id, "cancelled", None)?;
     let dispatch = MessageDispatch {
         command_id: c.command_id.clone(),
         thread_id: c.thread_id.clone(),

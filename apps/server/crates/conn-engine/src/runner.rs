@@ -2563,8 +2563,13 @@ impl Inner {
                     self.sync_subagent_thread_model(subagent, &live.instance)
                         .await;
                 }
-                Translated::Steer { message_id, status } => {
-                    self.steer_updated(&thread_id, message_id, status).await;
+                Translated::Steer {
+                    message_id,
+                    status,
+                    at_prompt_start,
+                } => {
+                    self.steer_updated(&thread_id, message_id, status, at_prompt_start)
+                        .await;
                 }
                 Translated::Continuation(detail, notification, delivery) => {
                     self.request_continuation(&thread_id, detail, notification, delivery)
@@ -2732,7 +2737,25 @@ impl Inner {
 
     /// `steer.updated`: the steered message's turn item takes the provider's status, as
     /// `ProviderEventIngestor` does; only a pending or completed item changes.
-    async fn steer_updated(&self, thread_id: &str, message_id: String, status: &'static str) {
+    #[cfg(test)]
+    pub(crate) async fn steer_updated_for_test(
+        &self,
+        thread_id: &str,
+        message_id: String,
+        status: &'static str,
+        at_prompt_start: bool,
+    ) {
+        self.steer_updated(thread_id, message_id, status, at_prompt_start)
+            .await;
+    }
+
+    async fn steer_updated(
+        &self,
+        thread_id: &str,
+        message_id: String,
+        status: &'static str,
+        at_prompt_start: bool,
+    ) {
         let tid = thread_id.to_owned();
         let result = self
             .write(move |tx| {
@@ -2741,8 +2764,8 @@ impl Inner {
                     return Ok(());
                 };
                 if item["type"] != "user_message"
-                    || item["status"] == status
                     || !(item["status"] == "pending" || item["status"] == "completed")
+                    || (item["status"] == status && !(at_prompt_start && status == "completed"))
                 {
                     return Ok(());
                 }
@@ -2759,7 +2782,8 @@ impl Inner {
                 tx.append(
                     Draft::new(&tid, "turn-item.updated", item)
                         .run(run.as_deref())
-                        .node(node.as_deref()),
+                        .node(node.as_deref())
+                        .reposition_ordinal(at_prompt_start && status == "completed"),
                 )?;
                 Ok(())
             })
@@ -4091,6 +4115,7 @@ enum Translated {
     Steer {
         message_id: String,
         status: &'static str,
+        at_prompt_start: bool,
     },
     /// The provider has output with no turn running and asks for one.
     Continuation(Option<String>, Option<Value>, Option<String>),
@@ -4340,7 +4365,10 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             create_only,
         } => Translated::CreateThread(to_json(&app_thread), create_only.unwrap_or(false)),
         ProviderEvent::SteerUpdated {
-            message_id, status, ..
+            message_id,
+            status,
+            at_prompt_start,
+            ..
         } => Translated::Steer {
             message_id: message_id.as_str().to_owned(),
             status: match status {
@@ -4348,6 +4376,7 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
                 SteerStatus::Completed => "completed",
                 SteerStatus::Cancelled => "cancelled",
             },
+            at_prompt_start: at_prompt_start.unwrap_or(false),
         },
         ProviderEvent::ContinuationRequested(request) => {
             Translated::Continuation(request.detail, request.notification, request.delivery)

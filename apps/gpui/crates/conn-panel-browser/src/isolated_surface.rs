@@ -461,6 +461,15 @@ impl IsolatedSurface {
         self.view.borrow().is_some()
     }
 
+    /// Gives the page keyboard focus, as a click in it does. An owner's control that acts on
+    /// the page calls it, so the page's own shortcuts work next.
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        window.focus(&self.focus_handle, cx);
+        if let Some(view) = self.view.borrow().as_ref() {
+            view.set_focus(true);
+        }
+    }
+
     /// Runs `code` in the host page. The owner builds it from trusted text and JSON only.
     pub fn run_js(&self, code: &str) {
         if let Some(view) = self.view.borrow().as_ref() {

@@ -22,6 +22,15 @@ fn failed(detail: impl Into<String>) -> ProviderError {
     }
 }
 
+fn call_failed(method: &str, error: &CallError) -> ProviderError {
+    let detail = conn_provider_support::redact::bounded(&error.detail(), 512);
+    if detail.is_empty() {
+        failed(format!("ACP {method} failed."))
+    } else {
+        failed(format!("ACP {method} failed: {detail}"))
+    }
+}
+
 pub(crate) struct Helper {
     pub cwd: String,
     pub spawner: Spawner,
@@ -159,7 +168,12 @@ impl Helper {
                         .await?;
                     peer.call("session/new", params, out).await?
                 }
-                _ => return Err(failed("ACP session/new failed.")),
+                session::AuthAfterRequired::Refuse(refused) => {
+                    return Err(call_failed("session/new", &refused));
+                }
+                _ => {
+                    return Err(call_failed("session/new", &error));
+                }
             },
         };
         if out.config_options.is_none() {
@@ -296,7 +310,7 @@ impl Peer<'_> {
     ) -> ProviderResult<Value> {
         self.call_reply(method, params, output, skip_invalid_option)
             .await?
-            .map_err(|_| failed(format!("ACP {method} failed.")))
+            .map_err(|error| call_failed(method, &error))
     }
 
     /// A call whose agent error comes back as it is (the outer error: the helper failed).
@@ -641,11 +655,14 @@ mod tests {
         assert_eq!(auth["params"], json!({"methodId": "grok.com"}));
     }
 
-    /// A plain browser method is never used: the generation fails without `authenticate`.
+    /// A plain browser method is never used: the generation fails without `authenticate`, and
+    /// includes the redacted failure detail instead of a generic message.
     #[tokio::test]
     async fn grok_text_generation_never_starts_a_browser_sign_in() {
         let (result, calls) = grok_needing_auth(false).await;
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("ACP session/new failed:"), "{error}");
+        assert!(error.contains("Authentication required"), "{error}");
         assert!(
             !calls.iter().any(|c| c["method"] == "authenticate"),
             "{calls:?}"

@@ -420,12 +420,7 @@ pub static GROK: Flavor = Flavor {
     terminal_warning: None,
     permission_override: grok_permission_override,
     normalize_tool: Some(crate::grok::normalize_tool),
-    // Protocol 1 sends the effort as `session/set_model` metadata; newer protocols are not
-    // built (Grok answers protocol 1), so there no effort goes.
-    select_model: |setup, initialize, model, effort| {
-        let effort = effort.filter(|_| initialize["protocolVersion"] == 1);
-        crate::grok::model_switch(setup, model, effort)
-    },
+    select_model: crate::grok::select_model,
     capabilities: grok_capabilities,
     supports_compaction: true,
     compact_via_advertised_command: false,

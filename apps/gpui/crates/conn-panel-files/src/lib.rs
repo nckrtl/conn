@@ -15,8 +15,9 @@ mod navigator;
 mod tree;
 mod view_prefs;
 
-use conn_panel_browser::isolated_surface::IsolatedSurface;
+use conn_panel_browser::isolated_surface::{IsolatedSurface, SurfaceEvent};
 use conn_ui::a11y::ConnA11yExt as _;
+use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -33,7 +34,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt as _, App, ClipboardItem, Context, Entity, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    Styled, Subscription, Task, Transformation, Window, anchored, deferred, div, percentage, px,
+    Styled, Subscription, Task, Transformation, Window, anchored, canvas, deferred, div,
+    percentage, px,
 };
 use gpui_kit::{Image, ImageFormat, ImageSource, ObjectFit, RenderImage, img};
 use std::sync::Arc;
@@ -76,6 +78,17 @@ const TOOLBAR_PAD_PX: f32 = 8.0;
 const TOOLBAR_HEIGHT_PX: f32 = 32.0;
 const TOOLBAR_INNER_PAD_PX: f32 = 3.0;
 const TOOLBAR_BTN_SIZE_PX: f32 = 25.0;
+/// Space between floating control groups.
+const CONTROL_GROUP_GAP_PX: f32 = 6.0;
+/// Space between the words and badges of a chart's title.
+const TITLE_GAP_PX: f32 = 8.0;
+/// Space before the word "Flow" in a chart's title.
+const TITLE_PAD_PX: f32 = 12.0;
+/// The narrowest title worth showing; a narrower pane drops it.
+const TITLE_MIN_PX: f32 = 72.0;
+/// A floating pill's left and right borders. A canvas that measures a pill spans only the
+/// space inside them.
+const PILL_BORDERS_PX: f32 = 2.0;
 /// Inset of the breadcrumb trail on the panel, which has no path pill around it.
 const PATH_INSET_PX: f32 = 4.0;
 /// Left padding of a tree status line: where a top-level row's name starts
@@ -195,6 +208,77 @@ enum RowAction {
     AddToChat,
 }
 
+/// A rendered Mermaid chart: its page, and what the panel draws over it.
+struct MermaidView {
+    surface: Entity<IsolatedSurface>,
+    chart: mermaid::Chart,
+    /// The zoom level the page last reported. `None` until the page draws the chart, so the
+    /// title and zoom control stay hidden while it loads and when it cannot draw the chart.
+    zoom: Option<u16>,
+    fit: Rc<ChromeFit>,
+    _events: Subscription,
+}
+
+/// What the floating row over a chart drops when the pane is too narrow for all of it: the
+/// title's review status, then the word "Flow", then the title, then the zoom group. The
+/// action group always stays whole. The space left beside the title, measured after each
+/// layout, decides; the next frame shows the result.
+struct ChromeFit {
+    /// How many parts are dropped, 0 to 4.
+    dropped: Cell<usize>,
+    /// The room each part needs to come back, in the order they go.
+    room: [Cell<Pixels>; 4],
+    /// The title's width in the last layout.
+    title_width: Cell<Pixels>,
+}
+
+impl Default for ChromeFit {
+    fn default() -> Self {
+        Self {
+            dropped: Cell::new(0),
+            room: [
+                Cell::default(),
+                Cell::default(),
+                Cell::new(px(TITLE_MIN_PX + CONTROL_GROUP_GAP_PX)),
+                Cell::default(),
+            ],
+            title_width: Cell::default(),
+        }
+    }
+}
+
+impl ChromeFit {
+    /// Takes the space left beside the title. Returns whether the row should change.
+    fn measure(&self, spare: Pixels) -> bool {
+        let dropped = self.dropped.get();
+        let crowded = spare < px(0.5);
+        let next = match dropped {
+            // The kind is cut short: drop the status, then "Flow".
+            0 | 1 if crowded => dropped + 1,
+            // The kind is too short to read: drop the title.
+            2 if crowded && self.title_width.get() < px(TITLE_MIN_PX) => 3,
+            // The groups still overflow: drop the zoom group.
+            3 if crowded => 4,
+            // A part comes back with a pixel to spare, so the row never flips back.
+            1.. if spare >= self.room[dropped - 1].get() + px(1.0) => dropped - 1,
+            _ => dropped,
+        };
+        self.dropped.replace(next) != next
+    }
+
+    /// Draws nothing; passes its parent's width inside any border to `record` after each
+    /// layout.
+    fn note(self: &Rc<Self>, record: impl Fn(&Self, Pixels) + 'static) -> impl IntoElement {
+        let fit = self.clone();
+        canvas(
+            move |bounds, _, _| record(&fit, bounds.size.width),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
 #[derive(Clone, Debug)]
 enum MenuLoad {
     Loading,
@@ -213,7 +297,7 @@ pub struct FilesPanel {
     tokens: Tokens,
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
-    mermaid: Option<Entity<IsolatedSurface>>,
+    mermaid: Option<MermaidView>,
     connection: Option<Connection>,
     workspace_root: Option<String>,
     thread: Option<String>,
@@ -1269,6 +1353,21 @@ impl FilesPanel {
         pressed: bool,
         on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.untitled_toolbar_button(id, ax_id, label, icon, pressed, on_press)
+            .conn_tooltip(label.to_owned(), &self.tokens)
+    }
+
+    /// [`Self::toolbar_button`] without its tooltip, for a button whose tooltip says more than
+    /// its label.
+    fn untitled_toolbar_button(
+        &self,
+        id: &'static str,
+        ax_id: &'static str,
+        label: &str,
+        icon: &'static str,
+        pressed: bool,
+        on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let hover_bg = to_hsla(self.tokens.shell_highlight);
         let color = if pressed {
             to_hsla(self.tokens.foreground)
@@ -1278,7 +1377,6 @@ impl FilesPanel {
         div()
             .id(id)
             .a11y_button(ax_id, label.to_owned())
-            .conn_tooltip(label.to_owned(), &self.tokens)
             .size(px(TOOLBAR_BTN_SIZE_PX))
             .rounded(px(9999.0))
             .flex()
@@ -1708,22 +1806,11 @@ impl FilesPanel {
         col
     }
 
-    /// The file's floating control group, over the editor's top-right corner like the
-    /// Terminal's action group (`absolute right-2 top-2`): it takes no row, so line 1 starts at
-    /// the same height as in any file. Round icon-only buttons: the rendered view (Markdown
-    /// preview, table), word wrap, copy, and an ellipsis with the other file actions.
-    fn render_file_controls(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
-        let loaded = matches!(self.preview, PreviewState::Loaded { .. });
-        let document = matches!(self.preview, PreviewState::Document { .. });
-        let path = self.preview.path().filter(|_| loaded || document)?;
-        let kind = file_kind::preview_kind(path);
-        let rendered = kind.has_rendered_view() && self.render_preview;
-        let mut group = h_flex()
-            .id("files-file-controls")
-            .test_support()
-            .absolute()
-            .top(px(8.0))
-            .right(px(8.0))
+    /// A floating pill of round icon buttons, like the Terminal's action group.
+    fn control_group(&self, id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+        h_flex()
+            .id(id)
+            .flex_none()
             .h(px(TOOLBAR_HEIGHT_PX))
             .px(px(TOOLBAR_INNER_PAD_PX))
             .gap(px(2.0))
@@ -1731,7 +1818,27 @@ impl FilesPanel {
             .rounded(px(9999.0))
             .bg(to_hsla(self.tokens.shell_control))
             .border_1()
-            .border_color(to_hsla(self.tokens.shell_divider_header));
+            .border_color(to_hsla(self.tokens.shell_divider_header))
+    }
+
+    /// The file's floating controls, over the editor's top edge like the Terminal's action
+    /// group (`absolute right-2 top-2`): they take no row, so line 1 starts at the same height
+    /// as in any file. The action group sits in the top-right corner with round icon-only
+    /// buttons: the rendered view (Markdown preview, table), word wrap, copy, and an ellipsis
+    /// with the other file actions. A drawn Mermaid chart adds its title in the top-left corner
+    /// and its zoom group beside the action group.
+    fn render_file_controls(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
+        let loaded = matches!(self.preview, PreviewState::Loaded { .. });
+        let document = matches!(self.preview, PreviewState::Document { .. });
+        let path = self.preview.path().filter(|_| loaded || document)?;
+        let kind = file_kind::preview_kind(path);
+        let rendered = kind.has_rendered_view() && self.render_preview;
+        let diagram = self
+            .mermaid
+            .as_ref()
+            .filter(|_| rendered && kind == PreviewKind::Mermaid)
+            .filter(|view| view.zoom.is_some());
+        let mut group = self.control_group("files-file-controls");
         if loaded {
             let switch = match kind {
                 PreviewKind::Markdown if !self.render_preview => {
@@ -1840,7 +1947,229 @@ impl FilesPanel {
             )
             .test_support(),
         );
-        Some(group)
+        Some(
+            h_flex()
+                .absolute()
+                .top(px(TOOLBAR_PAD_PX))
+                .left(px(TOOLBAR_PAD_PX))
+                .right(px(TOOLBAR_PAD_PX))
+                .gap(px(CONTROL_GROUP_GAP_PX))
+                .items_center()
+                .children(
+                    diagram
+                        .filter(|view| view.fit.dropped.get() < 3)
+                        .map(|view| self.render_mermaid_title(view)),
+                )
+                .child(match diagram {
+                    // Measures the space left beside the title.
+                    Some(view) => {
+                        let (fit, panel) = (view.fit.clone(), cx.entity().downgrade());
+                        let measure = move |bounds: gpui_kit::Bounds<Pixels>,
+                                            _: &mut Window,
+                                            cx: &mut App| {
+                            if fit.measure(bounds.size.width) {
+                                let _ = panel.update(cx, |_, cx| cx.notify());
+                            }
+                        };
+                        canvas(measure, |_, (), _, _| {})
+                            .flex_1()
+                            .into_any_element()
+                    }
+                    None => div().flex_1().into_any_element(),
+                })
+                .children(
+                    diagram
+                        .filter(|view| view.fit.dropped.get() < 4)
+                        .and_then(|view| Some(self.render_mermaid_zoom(&view.fit, view.zoom?, cx))),
+                )
+                // Over a chart, clicks between the buttons stay off it too.
+                .child(
+                    group
+                        .when(diagram.is_some(), |group| group.block_mouse_except_scroll())
+                        .test_support(),
+                ),
+        )
+    }
+
+    /// The chart's title in the top-left corner, as Orbit's own header shows it: "Flow", the
+    /// chart's kind and its review status. It gives way to the controls in a narrow pane.
+    fn render_mermaid_title(&self, view: &MermaidView) -> impl IntoElement {
+        let chart = &view.chart;
+        let fit = &view.fit;
+        let dropped = fit.dropped.get();
+        let muted = to_hsla(self.tokens.muted_foreground);
+        let badge = |text: SharedString, color: gpui_kit::Hsla| {
+            div()
+                .h(px(TOOLBAR_BTN_SIZE_PX))
+                .px(px(8.0))
+                .rounded(px(9999.0))
+                .bg(color.opacity(0.12))
+                .text_color(color)
+                .text_size(px(12.0))
+                .line_height(px(TOOLBAR_BTN_SIZE_PX))
+                .truncate()
+                .child(text)
+        };
+        let label = match chart.status {
+            Some(status) => format!("Flow {}, {status}", chart.kind),
+            None => format!("Flow {}", chart.kind),
+        };
+        h_flex()
+            .id("files-mermaid-title")
+            .test_support()
+            // A narrow pane can shorten the title, so its tooltip names the chart in full.
+            .conn_tooltip(format!("{label}. Click a step for details · ↑ ↓ move"), &self.tokens)
+            .a11y_group("panel.files.mermaid-title", label)
+            // Hover and clicks stay off the chart under it; scrolling still pans the chart.
+            .block_mouse_except_scroll()
+            .min_w_0()
+            .overflow_hidden()
+            .h(px(TOOLBAR_HEIGHT_PX))
+            .pl(px(if dropped < 2 {
+                TITLE_PAD_PX
+            } else {
+                TOOLBAR_INNER_PAD_PX
+            }))
+            .pr(px(TOOLBAR_INNER_PAD_PX))
+            .gap(px(TITLE_GAP_PX))
+            .items_center()
+            .rounded(px(9999.0))
+            .bg(to_hsla(self.tokens.shell_control))
+            .border_1()
+            .border_color(to_hsla(self.tokens.shell_divider_header))
+            .relative()
+            .child(fit.note(|fit, width| fit.title_width.set(width + px(PILL_BORDERS_PX))))
+            .when(dropped < 2, |title| {
+                title.child(
+                    div()
+                        .flex_none()
+                        .relative()
+                        .text_size(px(UI_TEXT_PX))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(to_hsla(self.tokens.foreground))
+                        .child("Flow")
+                        .child(fit.note(|fit, width| {
+                            // Its gap, and the title's wider padding before it.
+                            let extra = TITLE_GAP_PX + TITLE_PAD_PX - TOOLBAR_INNER_PAD_PX;
+                            fit.room[1].set(width + px(extra));
+                        })),
+                )
+            })
+            .child(
+                badge(chart.kind.clone().into(), muted)
+                    .min_w_0()
+                    .font_family(SharedString::from(conn_ui::theme::MONO_FONT)),
+            )
+            .children(chart.status.filter(|_| dropped == 0).map(|status| {
+                let color = if status == "reviewed" {
+                    self.tokens.success
+                } else {
+                    self.tokens.warning
+                };
+                badge(status.into(), to_hsla(color))
+                    .id("files-mermaid-status")
+                    .flex_none()
+                    .relative()
+                    .child(fit.note(|fit, width| fit.room[0].set(width + px(TITLE_GAP_PX))))
+                    .test_support()
+            }))
+    }
+
+    /// The chart's zoom group, beside the action group: zoom out, the level the page reports,
+    /// zoom in and fit.
+    fn render_mermaid_zoom(
+        &self,
+        fit: &Rc<ChromeFit>,
+        zoom: u16,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let button = |id, ax_id, label, tooltip, icon, command| {
+            self.untitled_toolbar_button(
+                id,
+                ax_id,
+                label,
+                icon,
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.mermaid_command(command, window, cx);
+                }),
+            )
+            .conn_tooltip(tooltip, &self.tokens)
+            .test_support()
+        };
+        self.control_group("files-mermaid-zoom")
+            .a11y_group("panel.files.mermaid-zoom", "Diagram zoom")
+            .block_mouse_except_scroll()
+            .relative()
+            .child(fit.note(|fit, width| {
+                fit.room[3].set(width + px(PILL_BORDERS_PX + CONTROL_GROUP_GAP_PX))
+            }))
+            .child(button(
+                "files-mermaid-zoom-out",
+                "panel.files.mermaid-zoom-out",
+                "Zoom out",
+                "Zoom out (⌘−)",
+                "superhero/remove.svg",
+                mermaid::Command::ZoomOut,
+            ))
+            .child(
+                div()
+                    .id("files-mermaid-zoom-level")
+                    .test_support()
+                    .a11y(
+                        gpui_kit::Role::Status,
+                        "panel.files.mermaid-zoom-level",
+                        format!("Zoom {zoom}%"),
+                    )
+                    .min_w(px(40.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(to_hsla(self.tokens.muted_foreground))
+                    .child(format!("{zoom}%")),
+            )
+            .child(button(
+                "files-mermaid-zoom-in",
+                "panel.files.mermaid-zoom-in",
+                "Zoom in",
+                "Zoom in (⌘+)",
+                "superhero/add.svg",
+                mermaid::Command::ZoomIn,
+            ))
+            .child(button(
+                "files-mermaid-fit",
+                "panel.files.mermaid-fit",
+                "Fit diagram",
+                "Fit diagram (⌘0)",
+                "superhero/fit-scan.svg",
+                mermaid::Command::Fit,
+            ))
+            .test_support()
+    }
+
+    /// Keeps the zoom group in step with the page: pinch, scroll, keys and the group's own
+    /// buttons all report the new level.
+    fn on_mermaid_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
+        let (SurfaceEvent::Message(message), Some(view)) = (event, self.mermaid.as_mut()) else {
+            return;
+        };
+        if let Some(zoom) = mermaid::zoom_percent(message)
+            && view.zoom != Some(zoom)
+        {
+            view.zoom = Some(zoom);
+            cx.notify();
+        }
+    }
+
+    /// Runs a zoom command in the page and focuses it, as a click in it would, so the page's
+    /// own zoom shortcuts work next.
+    fn mermaid_command(&self, command: mermaid::Command, window: &mut Window, cx: &mut App) {
+        if let Some(view) = &self.mermaid {
+            view.surface.update(cx, |surface, cx| {
+                surface.run_js(command.script());
+                surface.focus(window, cx);
+            });
+        }
     }
 
     /// Turns word wrap on or off for every file, now and after a restart.
@@ -1915,13 +2244,26 @@ impl FilesPanel {
                         "The file is too large to preview as a complete diagram.", muted,
                     )),
                     PreviewKind::Mermaid => {
-                        let surface = self.mermaid.get_or_insert_with(|| cx.new(|cx| {
-                            IsolatedSurface::new(
-                                |prefix| mermaid::page(path, raw_contents, &self.tokens, prefix),
-                                "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
-                            ).with_pinch_zoom()
-                        }));
-                        body.child(surface.clone())
+                        let view = self.mermaid.get_or_insert_with(|| {
+                            let chart = mermaid::Chart::read(path, raw_contents);
+                            let surface = cx.new(|cx| {
+                                IsolatedSurface::new(
+                                    |prefix| mermaid::page(&chart, raw_contents, &self.tokens, prefix),
+                                    "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
+                                ).with_pinch_zoom()
+                            });
+                            let events = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
+                                this.on_mermaid_event(event, cx);
+                            });
+                            MermaidView {
+                                surface,
+                                chart,
+                                zoom: None,
+                                fit: Rc::default(),
+                                _events: events,
+                            }
+                        });
+                        body.child(view.surface.clone())
                     }
                     PreviewKind::Delimited { delimiter } => self.render_table(
                         container,
@@ -3349,11 +3691,20 @@ mod tests {
         path: &str,
         contents: &str,
     ) -> (gpui_kit::AnyWindowHandle, Entity<FilesPanel>) {
+        open_panel_with(cx, path, contents, Default::default())
+    }
+
+    fn open_panel_with(
+        cx: &mut TestAppContext,
+        path: &str,
+        contents: &str,
+        options: gpui_kit::WindowOptions,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<FilesPanel>) {
         let (path, contents) = (path.to_owned(), contents.to_owned());
         cx.update(|cx| {
             gpui_kit::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").unwrap());
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut files = FilesPanel::new(tokens, None, window, cx);
                     files.showing_preview = true;
@@ -3513,6 +3864,232 @@ mod tests {
             assert!(window.try_find_by_label("Preview Mermaid").is_some());
         })
         .unwrap();
+    }
+
+    /// A drawn chart gets its title in the top-left corner and a zoom group beside the action
+    /// group, all in one row and one style. The zoom level follows the page; a narrow pane
+    /// shortens the title, not the controls; code mode shows neither.
+    #[gpui_kit::test]
+    fn mermaid_title_and_zoom_float_with_the_file_controls(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let source =
+            "sequenceDiagram\n%% kind: tool.sync\n%% status: draft\nparticipant A\nA->>A: hi";
+        // What the page reports. Its events reach the panel once the update that sent them ends.
+        let report = |cx: &mut TestAppContext, files: &Entity<FilesPanel>, message| {
+            cx.update(|cx| {
+                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
+                view.surface
+                    .clone()
+                    .update(cx, |_, cx| cx.emit(SurfaceEvent::Message(message)));
+            });
+        };
+        let (window, files) = open_panel(cx, "docs/flows/tool/sync.mmd", source);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            // Nothing shows before the page has drawn the chart.
+            assert!(window.try_find("files-mermaid-zoom").is_none());
+            assert!(window.try_find("files-mermaid-title").is_none());
+        })
+        .unwrap();
+
+        report(cx, &files, serde_json::json!({"zoom": 88}));
+        let (wide_title, wide_zoom) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let viewport = window.find("file-preview-viewport").bounds();
+                let title = window.find("files-mermaid-title").bounds();
+                let zoom = window.find("files-mermaid-zoom").bounds();
+                let actions = window.find("files-file-controls").bounds();
+                assert_eq!(actions.top(), viewport.top() + px(TOOLBAR_PAD_PX));
+                assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
+                assert_eq!(title.left(), viewport.left() + px(TOOLBAR_PAD_PX));
+                assert_eq!(zoom.right(), actions.left() - px(CONTROL_GROUP_GAP_PX));
+                for group in [title, zoom] {
+                    assert_eq!(group.top(), actions.top());
+                    assert_eq!(group.size.height, actions.size.height);
+                }
+                let more = window.find_by_label("More actions").bounds();
+                for label in ["Zoom out", "Zoom in", "Fit diagram"] {
+                    let button = window.find_by_label(label).bounds();
+                    assert_eq!(button.size, more.size, "{label}");
+                    assert!(zoom.contains(&button.origin), "{label}");
+                    assert_eq!(button.center().y, more.center().y, "{label}");
+                }
+                assert!(window.try_find_by_label("Flow tool.sync, draft").is_some());
+                assert!(window.try_find("files-mermaid-status").is_some());
+                assert!(window.try_find_by_label("Zoom 88%").is_some());
+                (title.size.width, zoom.size.width)
+            })
+            .unwrap();
+
+        // Pinch, scroll and keys zoom in the page; it reports each new level. Junk is ignored.
+        report(cx, &files, serde_json::json!({"zoom": 120}));
+        report(cx, &files, serde_json::json!({"zoom": "lots"}));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Zoom 120%").is_some());
+            // A zoom button leaves the preview and the file menu as they are.
+            window.click("files-mermaid-fit", cx);
+            assert!(files.read(cx).render_preview);
+            assert!(files.read(cx).row_menu.is_none());
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("files-mermaid-zoom").is_none());
+            assert!(window.try_find("files-mermaid-title").is_none());
+            assert!(window.try_find_by_label("Preview Mermaid").is_some());
+        })
+        .unwrap();
+
+        // A narrow pane drops parts of the title, then the title, then the zoom group. The
+        // action group always stays whole and in place.
+        let narrow = |cx: &mut TestAppContext, width: f32| {
+            let (window, files) = open_panel_with(
+                cx,
+                "docs/flows/tool/sync.mmd",
+                source,
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        gpui_kit::Point::default(),
+                        gpui_kit::size(px(width), px(400.0)),
+                    ))),
+                    ..Default::default()
+                },
+            );
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("files.preview-render", cx);
+            })
+            .unwrap();
+            report(cx, &files, serde_json::json!({"zoom": 30}));
+            window
+        };
+        let window = narrow(cx, 360.0);
+        cx.update_window(window, |_, window, cx| {
+            // Each frame measures the room; the row settles within a few.
+            for _ in 0..4 {
+                window.render_frame(cx);
+            }
+            let viewport = window.find("file-preview-viewport").bounds();
+            let title = window.find("files-mermaid-title").bounds();
+            let zoom = window.find("files-mermaid-zoom").bounds();
+            let actions = window.find("files-file-controls").bounds();
+            // The review status goes first, so the kind keeps its room.
+            assert!(window.try_find("files-mermaid-status").is_none());
+            assert!(window.try_find_by_label("Flow tool.sync, draft").is_some());
+            assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
+            assert_eq!(zoom.right(), actions.left() - px(CONTROL_GROUP_GAP_PX));
+            assert_eq!(zoom.size.width, wide_zoom);
+            assert_eq!(title.left(), viewport.left() + px(TOOLBAR_PAD_PX));
+            assert!(title.right() <= zoom.left() - px(CONTROL_GROUP_GAP_PX));
+            assert!(title.size.width < wide_title);
+            assert!(title.size.width >= px(TITLE_MIN_PX));
+        })
+        .unwrap();
+
+        // Beside the open file explorer the preview can be narrower than both groups.
+        let window = narrow(cx, 200.0);
+        cx.update_window(window, |_, window, cx| {
+            for _ in 0..6 {
+                window.render_frame(cx);
+            }
+            let viewport = window.find("file-preview-viewport").bounds();
+            let actions = window.find("files-file-controls").bounds();
+            assert!(window.try_find("files-mermaid-title").is_none());
+            assert!(window.try_find("files-mermaid-zoom").is_none());
+            assert_eq!(actions.right(), viewport.right() - px(TOOLBAR_PAD_PX));
+            assert!(actions.left() >= viewport.left() + px(TOOLBAR_PAD_PX));
+            assert!(window.find_by_label("More actions").bounds().right() <= viewport.right());
+        })
+        .unwrap();
+    }
+
+    /// The row settles at every width: no part comes back on one frame and goes the next.
+    #[gpui_kit::test]
+    fn mermaid_chrome_settles_at_every_narrow_width(cx: &mut TestAppContext) {
+        let source =
+            "sequenceDiagram\n%% kind: tool.sync\n%% status: draft\nparticipant A\nA->>A: hi";
+        for width in 200..=520 {
+            let (window, files) = open_panel_with(
+                cx,
+                "docs/flows/tool/sync.mmd",
+                source,
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        gpui_kit::Point::default(),
+                        gpui_kit::size(px(width as f32), px(300.0)),
+                    ))),
+                    ..Default::default()
+                },
+            );
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("files.preview-render", cx);
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
+                view.surface.clone().update(cx, |_, cx| {
+                    cx.emit(SurfaceEvent::Message(serde_json::json!({"zoom": 30})));
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                let dropped = |cx: &App| files.read(cx).mermaid.as_ref().unwrap().fit.dropped.get();
+                for _ in 0..6 {
+                    window.render_frame(cx);
+                }
+                let settled = dropped(cx);
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                    assert_eq!(dropped(cx), settled, "the row flips at {width}px");
+                }
+                window.remove_window();
+            })
+            .unwrap();
+        }
+    }
+
+    /// A narrow row drops the status, then "Flow", then a title too short to read, then the
+    /// zoom group, and takes each back only with room for it, so it never flips between frames.
+    #[test]
+    fn mermaid_chrome_drops_parts_in_order_and_takes_them_back_with_room() {
+        let fit = ChromeFit::default();
+        fit.room[0].set(px(58.0));
+        fit.room[1].set(px(50.0));
+        fit.room[3].set(px(135.0));
+        fit.title_width.set(px(120.0));
+        assert!(!fit.measure(px(20.0)), "room left: everything stays");
+        assert!(
+            fit.measure(px(0.0)),
+            "the kind is cut short: the status goes"
+        );
+        assert!(fit.measure(px(0.0)), "still short: \"Flow\" goes");
+        assert!(!fit.measure(px(0.0)), "a readable kind stays");
+        fit.title_width.set(px(TITLE_MIN_PX - 1.0));
+        assert!(fit.measure(px(0.0)), "too short to read: the title goes");
+        assert!(
+            fit.measure(px(0.0)),
+            "the groups overflow: the zoom group goes"
+        );
+        assert!(!fit.measure(px(0.0)), "the action group always stays");
+        assert_eq!(fit.dropped.get(), 4);
+        assert!(
+            !fit.measure(px(135.0)),
+            "the zoom group needs a pixel to spare"
+        );
+        assert!(fit.measure(px(136.0)));
+        assert!(
+            !fit.measure(px(TITLE_MIN_PX)),
+            "the title needs its readable width"
+        );
+        assert!(fit.measure(px(TITLE_MIN_PX + CONTROL_GROUP_GAP_PX + 1.0)));
+        fit.title_width.set(px(TITLE_MIN_PX + 1.0));
+        // Showing it leaves 1px, so the next frame keeps it.
+        assert!(!fit.measure(px(1.0)));
+        assert!(fit.measure(px(51.0)), "room for \"Flow\"");
+        assert!(fit.measure(px(60.0)), "room for the status");
+        assert_eq!(fit.dropped.get(), 0);
     }
 
     /// Word wrap and Markdown preview belong to the user, not to a file: they carry over to

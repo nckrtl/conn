@@ -143,13 +143,30 @@ fn text(value: &Value) -> Option<&str> {
     value.as_str()
 }
 
+const THINKING_LEVEL_SUFFIXES: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Some agents (e.g. Antigravity) report the model ID with its thinking level appended.
+fn reports_requested_model(requested_model: &str, executed_model: &str) -> bool {
+    if executed_model == requested_model {
+        return true;
+    }
+    executed_model
+        .strip_prefix(requested_model)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|suffix| THINKING_LEVEL_SUFFIXES.contains(&suffix))
+}
+
 /// `withExecutedModelNote`.
 fn with_executed_model_note(result: &str, requested: &Value, executed: &Value) -> String {
     match (text(executed), text(requested)) {
-        (Some(executed), requested) if Some(executed) != requested => format!(
-            "Requested model {}; the provider reported running {executed}.\n\n{result}",
-            requested.unwrap_or_default()
-        ),
+        (Some(executed), requested)
+            if !requested.is_some_and(|req| reports_requested_model(req, executed)) =>
+        {
+            format!(
+                "Requested model {}; the provider reported running {executed}.\n\n{result}",
+                requested.unwrap_or_default()
+            )
+        }
         _ => result.to_owned(),
     }
 }
@@ -1879,5 +1896,49 @@ impl McpService {
     /// The whole follower that [`Self::follow_remote_task`] spawns, awaited.
     pub(crate) async fn follow_for_test(self: &Arc<Self>, parent: &str, task: &str) {
         self.follow(parent, task).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::with_executed_model_note;
+
+    #[test]
+    fn no_note_when_executed_model_matches_or_adds_thinking_level_suffix() {
+        let requested = json!("gemini-4-neon");
+        assert_eq!(
+            with_executed_model_note("PONG", &requested, &json!("gemini-4-neon")),
+            "PONG"
+        );
+        for suffix in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            let executed = json!(format!("gemini-4-neon-{suffix}"));
+            assert_eq!(
+                with_executed_model_note("PONG", &requested, &executed),
+                "PONG",
+                "suffix {suffix} should not trigger mismatch note"
+            );
+        }
+        assert_eq!(
+            with_executed_model_note("PONG", &requested, &serde_json::Value::Null),
+            "PONG"
+        );
+    }
+
+    #[test]
+    fn adds_note_when_provider_reports_a_different_model() {
+        assert_eq!(
+            with_executed_model_note(
+                "All steps passed.",
+                &json!("gpt-5.4"),
+                &json!("gpt-5.4-mini")
+            ),
+            "Requested model gpt-5.4; the provider reported running gpt-5.4-mini.\n\nAll steps passed."
+        );
+        assert_eq!(
+            with_executed_model_note("PONG", &json!("gemini-4-neon"), &json!("gemini-4-carbon")),
+            "Requested model gemini-4-neon; the provider reported running gemini-4-carbon.\n\nPONG"
+        );
     }
 }

@@ -1,31 +1,35 @@
-// The viewport fills the available pane. Its center is in the chart's original SVG units.
+// The viewport fills the pane. Its center is in the chart's original SVG units.
+// The Files panel draws the title and zoom control over the viewport's top edge: fit keeps
+// `inset.top` clear, and every zoom change is reported so the native control shows it.
 const viewport = host.querySelector('.flow-inline');
 const svg = viewport.querySelector('svg');
 const {width, height} = svg.viewBox.baseVal;
-const controls = document.getElementById('controls');
-const level = controls.querySelector('output');
-viewport.append(controls);
-controls.hidden = false;
 let centerX = width / 2;
 let centerY = height / 2;
 let scale = 1;
 let fitted = true;
+let reported;
 
 function draw() {
   const w = viewport.clientWidth / scale;
   const h = viewport.clientHeight / scale;
   if (!w || !h) return;
   svg.setAttribute('viewBox', [centerX - w / 2, centerY - h / 2, w, h].join(' '));
-  level.value = Math.round(scale * 100) + '%';
+  const percent = Math.max(1, Math.round(scale * 100));
+  if (percent !== reported) {
+    reported = percent;
+    send({zoom: percent});
+  }
 }
 function fitScale() {
-  return Math.min(Math.max(1, viewport.clientWidth - 24) / width,
-                  Math.max(1, viewport.clientHeight - 24) / height, 1);
+  return Math.min(Math.max(1, viewport.clientWidth - 2 * inset.edge) / width,
+                  Math.max(1, viewport.clientHeight - inset.top - inset.edge) / height, 1);
 }
 function fit() {
   scale = fitScale();
   centerX = width / 2;
-  centerY = height / 2;
+  // Center the chart in the space under the panel's controls.
+  centerY = height / 2 - (inset.top - inset.edge) / 2 / scale;
   fitted = true;
   draw();
 }
@@ -46,6 +50,8 @@ function pan(dx, dy) {
 }
 new ResizeObserver(() => fitted ? fit() : draw()).observe(viewport);
 fit();
+// The panel's zoom control calls these.
+window.__connCanvas = {fit, zoomIn: () => zoom(1.25), zoomOut: () => zoom(1 / 1.25)};
 
 viewport.addEventListener('wheel', event => {
   event.preventDefault();
@@ -60,7 +66,7 @@ viewport.addEventListener('wheel', event => {
   }
 }, {passive: false});
 
-const empty = target => !target.closest('.step, #controls');
+const empty = target => !target.closest('.step');
 let drag;
 let dragged = false;
 viewport.addEventListener('pointerdown', event => {
@@ -84,16 +90,10 @@ viewport.addEventListener('lostpointercapture', () => {
   drag = undefined;
   viewport.classList.remove('dragging');
 });
-// Orbit clears the selected step on a background click. Keep it when panning or using controls.
+// Orbit clears the selected step on a background click. Keep it when panning.
 viewport.addEventListener('click', event => {
   if (dragged) event.stopImmediatePropagation();
 }, true);
-controls.addEventListener('click', event => {
-  event.stopPropagation();
-  if (event.target.id === 'fit') fit();
-  if (event.target.id === 'in') zoom(1.25);
-  if (event.target.id === 'out') zoom(1 / 1.25);
-});
 viewport.addEventListener('dblclick', event => {
   if (empty(event.target)) fit();
 });

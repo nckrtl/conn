@@ -10,9 +10,9 @@ body {
 .flow-at {
   box-sizing: border-box;
   height: 100%;
-  padding-top: 42px; /* Clear the native Files controls, including on render errors. */
 }
-.flow-at:not(:has(.flow-doc)) { padding-inline: 12px; }
+/* A render error is plain text: keep it clear of the native Files controls. */
+.flow-at:not(:has(.flow-doc)) { padding: 42px 12px 0; }
 .flow-doc {
   box-sizing: border-box;
   display: flex;
@@ -20,7 +20,8 @@ body {
   height: 100%;
   margin: 0;
 }
-.flow-head { margin: 0 12px 8px; }
+/* The Files panel draws the chart's title natively, over the canvas. */
+.flow-head { display: none; }
 .flow-inline {
   position: relative;
   flex: 1;
@@ -34,29 +35,3 @@ body {
 .flow-inline svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .flow-panel { max-height: 30%; overflow: auto; margin: 4px 12px 8px; }
 .flow-panel:has(> .flow-muted:only-child) { display: none; }
-#controls {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  display: flex;
-  align-items: center;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--card);
-  color: var(--text);
-  cursor: default;
-  font-variant-numeric: tabular-nums;
-}
-#controls[hidden] { display: none; }
-#controls button {
-  padding: 3px 7px;
-  border: 0;
-  border-radius: 5px;
-  color: inherit;
-  background: transparent;
-  cursor: pointer;
-  font: inherit;
-}
-#controls button:hover { background: var(--canvas); }
-#controls output { min-width: 4ch; text-align: center; }

@@ -540,7 +540,10 @@ async fn stray_non_json_stdout_line_does_not_kill_pending_request() {
         Duration::from_secs(1),
     )
     .await;
-    f.session.start_turn(turn(&f.thread, 1, "hello")).await.unwrap();
+    f.session
+        .start_turn(turn(&f.thread, 1, "hello"))
+        .await
+        .unwrap();
     let _ = f.until_terminal().await;
     f.finish().await;
 }
@@ -563,13 +566,17 @@ async fn unloading_a_thread_also_unloads_its_idle_native_subagents() {
     .await;
     // A second session keeps the shared app-server alive when `f.session` closes.
     let witness = f.second_session().await;
-    f.session.start_turn(turn(&f.thread, 1, "hello")).await.unwrap();
+    f.session
+        .start_turn(turn(&f.thread, 1, "hello"))
+        .await
+        .unwrap();
     let parent_turn_id = ids::provider_turn_id(DRIVER, "parent-turn");
     loop {
         let events = f.until_terminal().await;
-        if events.iter().any(|e| {
-            e["type"] == "turn.terminal" && e["providerTurnId"] == parent_turn_id
-        }) {
+        if events
+            .iter()
+            .any(|e| e["type"] == "turn.terminal" && e["providerTurnId"] == parent_turn_id)
+        {
             break;
         }
     }

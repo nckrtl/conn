@@ -1869,13 +1869,7 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
                 message: Some("Timed out while checking Codex app-server provider status.".into()),
                 usage_limits: None,
             };
-            return build_entry(
-                &entry_input,
-                custom_only(),
-                slash_commands(),
-                vec![],
-                probe,
-            );
+            return build_entry(&entry_input, custom_only(), slash_commands(), vec![], probe);
         }
         Some(Err(ProbeError::Spawn)) => {
             let hint = if binary == "codex" {

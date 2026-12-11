@@ -4028,9 +4028,7 @@ mod managed_requirements_tests {
         );
         assert!(!sandbox.contains("/private/secret"));
         assert_eq!(
-            codex_managed_requirements_rejection(
-                "unrelated internal codex error with secret=xyz"
-            ),
+            codex_managed_requirements_rejection("unrelated internal codex error with secret=xyz"),
             None
         );
     }

@@ -9,11 +9,13 @@ mod definition;
 pub mod editor_settings;
 mod file_kind;
 pub mod file_path;
+mod mermaid;
 mod navigation;
 mod navigator;
 mod tree;
 mod view_prefs;
 
+use conn_panel_browser::isolated_surface::IsolatedSurface;
 use conn_ui::a11y::ConnA11yExt as _;
 use std::fmt;
 use std::rc::Rc;
@@ -211,6 +213,7 @@ pub struct FilesPanel {
     tokens: Tokens,
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
+    mermaid: Option<Entity<IsolatedSurface>>,
     connection: Option<Connection>,
     workspace_root: Option<String>,
     thread: Option<String>,
@@ -220,7 +223,7 @@ pub struct FilesPanel {
     recent_text: std::collections::VecDeque<PreviewState>,
     pending_path: Option<String>,
     loading_hint: bool,
-    /// Markdown preview and word wrap: global, saved to `prefs_path`.
+    /// Preview modes and word wrap are saved to `prefs_path`.
     prefs: view_prefs::ViewPrefs,
     prefs_path: Option<std::path::PathBuf>,
     /// The Copy button shows a check for a moment after it copies (`useCopyToClipboard`).
@@ -262,7 +265,7 @@ pub struct FilesPanel {
     search_pending: bool,
     search_error: Option<String>,
     thread_id: Option<String>,
-    /// The open file shows its rendered view (Markdown or table) instead of its source.
+    /// The open file shows its rendered view (Markdown, diagram or table) instead of its source.
     render_preview: bool,
 }
 
@@ -310,6 +313,7 @@ impl FilesPanel {
             prefs_path,
             tokens,
             markdown: None,
+            mermaid: None,
             connection,
             workspace_root: None,
             thread: None,
@@ -488,6 +492,7 @@ impl FilesPanel {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let previous = std::mem::replace(&mut self.preview, PreviewState::Empty);
         release_preview_image(previous, cx);
+        self.mermaid = None;
         self.recent_text.clear();
         self.pending_path = None;
         self.editor = None;
@@ -524,6 +529,9 @@ impl FilesPanel {
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
+        if self.tokens != tokens {
+            self.mermaid = None;
+        }
         self.tokens = tokens;
         cx.notify();
     }
@@ -788,6 +796,7 @@ impl FilesPanel {
     /// Draws the Files tree.
     pub fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
         self.showing_preview = false;
+        self.mermaid = None;
         self.definition_press = None;
         self.definition_handled_on_down = false;
         self.suppress_right_click_definition = false;
@@ -974,6 +983,7 @@ impl FilesPanel {
             (PreviewState::Loaded {raw_contents: a, truncated: ta, ..}, PreviewState::Loaded {raw_contents: b, truncated: tb, ..})
             if !switched && a == b && ta == tb);
         if !unchanged {
+            self.mermaid = None;
             self.editor = None;
             self.editor_subscription = None;
             self.definition_lookup = None;
@@ -995,8 +1005,11 @@ impl FilesPanel {
             self.reload_prefs();
             self.render_preview = next.path().is_some_and(|path| {
                 let kind = file_kind::preview_kind(path);
-                kind.rendered_by_default()
-                    || (kind == PreviewKind::Markdown && self.prefs.markdown_preview)
+                match kind {
+                    PreviewKind::Markdown => self.prefs.markdown_preview,
+                    PreviewKind::Mermaid => self.prefs.mermaid_preview,
+                    _ => kind.rendered_by_default(),
+                }
             });
             self.crumb_menu = None;
         }
@@ -1724,6 +1737,9 @@ impl FilesPanel {
                 PreviewKind::Markdown if !self.render_preview => {
                     Some(("superhero/show.svg", "Preview Markdown"))
                 }
+                PreviewKind::Mermaid if !self.render_preview => {
+                    Some(("superhero/show.svg", "Preview Mermaid"))
+                }
                 PreviewKind::Delimited { .. } if !self.render_preview => {
                     Some(("superhero/table.svg", "Show table"))
                 }
@@ -1738,13 +1754,19 @@ impl FilesPanel {
                         label,
                         icon,
                         self.render_preview,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.render_preview = !this.render_preview;
-                            if this.preview.path().map(file_kind::preview_kind)
-                                == Some(PreviewKind::Markdown)
-                            {
-                                this.prefs.markdown_preview = this.render_preview;
+                            let preference = match kind {
+                                PreviewKind::Markdown => Some(&mut this.prefs.markdown_preview),
+                                PreviewKind::Mermaid => {
+                                    this.mermaid = None;
+                                    Some(&mut this.prefs.mermaid_preview)
+                                }
+                                _ => None,
+                            };
+                            if let Some(preference) = preference {
+                                *preference = this.render_preview;
                                 this.prefs.save(this.prefs_path.as_deref());
                             }
                             cx.notify();
@@ -1886,9 +1908,21 @@ impl FilesPanel {
             PreviewState::Loaded {
                 path,
                 raw_contents,
-                ..
+                truncated,
             } if self.render_preview && file_kind::preview_kind(path).has_rendered_view() => {
                 match file_kind::preview_kind(path) {
+                    PreviewKind::Mermaid if *truncated => container.p_4().child(muted_message(
+                        "The file is too large to preview as a complete diagram.", muted,
+                    )),
+                    PreviewKind::Mermaid => {
+                        let surface = self.mermaid.get_or_insert_with(|| cx.new(|cx| {
+                            IsolatedSurface::new(
+                                |prefix| mermaid::page(path, raw_contents, &self.tokens, prefix),
+                                "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
+                            )
+                        }));
+                        body.child(surface.clone())
+                    }
                     PreviewKind::Delimited { delimiter } => self.render_table(
                         container,
                         &file_kind::parse_delimited(raw_contents, delimiter, file_kind::MAX_TABLE_ROWS),
@@ -3449,6 +3483,34 @@ mod tests {
             window.click("files.preview-render", cx);
             assert!(!md_files.read(cx).render_preview);
             assert!(window.try_find_by_label("Preview Markdown").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn mermaid_mode_follows_other_diagrams_and_leaves_markdown_alone(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestQueryExt as _;
+        let source = "sequenceDiagram\nparticipant A\nA->>A: hello";
+        let (window, files) = open_panel(cx, "first.MMD", source);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Preview Mermaid").is_some());
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).mermaid.is_some());
+            files.update(cx, |files, cx| {
+                files.present(loaded("readme.md", "# hello"), cx)
+            });
+            window.render_frame(cx);
+            assert!(files.read(cx).mermaid.is_none());
+            assert!(window.try_find_by_label("Preview Markdown").is_some());
+            files.update(cx, |files, cx| {
+                files.present(loaded("next.MERMAID", source), cx)
+            });
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Show source").is_some());
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).mermaid.is_none());
+            assert!(window.try_find_by_label("Preview Mermaid").is_some());
         })
         .unwrap();
     }

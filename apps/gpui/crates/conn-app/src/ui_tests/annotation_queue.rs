@@ -1,5 +1,5 @@
-//! Annotations are queued messages: a pin made in a thread's Browser or Device panel is created
-//! queued in that thread, shows as a row of the queue pile with the message rows, and its row's
+//! Annotations are queued messages: a pin made in a thread's Browser, Device or Files panel (a
+//! drawn Mermaid chart) is created queued in that thread, shows as a row of the queue pile with the message rows, and its row's
 //! actions reach the annotation (`annotations.remove`, `annotations.update`). A new-thread
 //! draft's pins queue once the thread launches. There is no annotation strip and no Watch.
 
@@ -750,6 +750,74 @@ fn a_pin_in_a_threads_browser_tab_queues_in_that_thread(cx: &mut TestAppContext)
         vec!["Annotation 1 of 1: Then fix the footer".to_owned()]
     );
     assert_eq!(mounted.error(cx), None);
+}
+
+/// A pin on a drawn Mermaid chart in Files queues in the thread whose files the panel shows,
+/// keyed to the file, the way a browser pin queues in its tab's thread.
+#[gpui_kit::test]
+fn a_pin_on_a_files_diagram_queues_in_the_shown_thread(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    let mut log = Vec::new();
+    wait_for(cx, &seen, &mut log, |e| {
+        *e == Seen::Subscribe(PROJECT.to_owned())
+    });
+    cx.update(|cx| {
+        mounted.app.update(cx, |app, cx| {
+            app.select_thread(THREAD, cx);
+            app.add_right_panel_tab(conn_state::RightPanelTab::Files, cx);
+        });
+    });
+    render_frames(cx, mounted.window);
+    let files = cx.update(|cx| {
+        let app = mounted.app.read(cx);
+        app.right_panel_for_test().read(cx).files_for_test()
+    });
+    let replies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let capture: conn_contract::AnnotationCapture = conn_contract::from_json(json!({
+        "id": "diagram-ann-1", "comment": "Name the Nodes", "source": "browser",
+        "url": "conn-file:docs/flows/create.mmd", "pathname": "docs/flows/create.mmd",
+        "element": "Step 8 · Route active, free Nodes",
+        "elementPath": "docs/flows/create.mmd:70",
+        "metadata": {"connDiagram": {"v": 1, "x": 337.5, "y": 537.1}},
+    }))
+    .expect("a capture decodes");
+    cx.update(|cx| {
+        let replies = replies.clone();
+        let reply = CreateReply::new(move |result, _| {
+            replies.borrow_mut().push(result.map(|record| record.id));
+        });
+        files.update(cx, |_, cx| {
+            cx.emit(AnnotationAction::Create {
+                capture,
+                reply: Some(reply),
+            });
+        });
+    });
+    let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
+    assert_eq!(
+        created,
+        Seen::Create {
+            project: PROJECT.to_owned(),
+            thread: Some(THREAD.to_owned()),
+        },
+        "annotations.create carries the thread whose files the panel shows"
+    );
+    for _ in 0..40 {
+        render_frames(cx, mounted.window);
+        if !replies.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *replies.borrow(),
+        vec![Ok("diagram-ann-1".to_owned())],
+        "the panel gets the saved annotation"
+    );
 }
 
 /// A thread switch while a pin is on its way never moves it: the pin belongs to the thread

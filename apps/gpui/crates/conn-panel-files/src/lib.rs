@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod definition;
+mod diagram_annotations;
 pub mod editor_settings;
 mod file_kind;
 pub mod file_path;
@@ -298,6 +299,12 @@ pub struct FilesPanel {
     /// Renders Markdown previews; without one a Markdown file shows its source.
     markdown: Option<MarkdownRenderer>,
     mermaid: Option<MermaidView>,
+    /// Annotations on a drawn chart: the project's list, the mode and the pin being made.
+    annotations: conn_annotations::AnnotationUiState,
+    /// The pin being made on a drawn chart, and the save on its way.
+    diagram_pin: diagram_annotations::DiagramPin,
+    /// The drawn chart's pane, for the comment card.
+    diagram_bounds: Rc<Cell<Option<gpui_kit::Bounds<Pixels>>>>,
     connection: Option<Connection>,
     workspace_root: Option<String>,
     thread: Option<String>,
@@ -398,6 +405,14 @@ impl FilesPanel {
             tokens,
             markdown: None,
             mermaid: None,
+            annotations: conn_annotations::AnnotationUiState::new(
+                conn_annotations::AnnotationSubject::Diagram,
+                window,
+                cx,
+                |this: &mut Self, window, cx| this.submit_diagram_annotation(window, cx),
+            ),
+            diagram_pin: diagram_annotations::DiagramPin::default(),
+            diagram_bounds: Rc::default(),
             connection,
             workspace_root: None,
             thread: None,
@@ -1839,6 +1854,13 @@ impl FilesPanel {
             .filter(|_| rendered && kind == PreviewKind::Mermaid)
             .filter(|view| view.zoom.is_some());
         let mut group = self.control_group("files-file-controls");
+        // A file without a path from the project root takes no annotations.
+        if diagram.is_some() && self.diagram_file().is_some() {
+            group = group
+                .relative()
+                .child(self.render_diagram_annotations_button(cx))
+                .children(self.render_diagram_annotations_popover(cx));
+        }
         if loaded {
             let switch = match kind {
                 PreviewKind::Markdown if !self.render_preview => {
@@ -2149,16 +2171,27 @@ impl FilesPanel {
 
     /// Keeps the zoom group in step with the page: pinch, scroll, keys and the group's own
     /// buttons all report the new level.
-    fn on_mermaid_event(&mut self, event: &SurfaceEvent, cx: &mut Context<'_, Self>) {
+    fn on_mermaid_event(
+        &mut self,
+        event: &SurfaceEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let (SurfaceEvent::Message(message), Some(view)) = (event, self.mermaid.as_mut()) else {
             return;
         };
-        if let Some(zoom) = mermaid::zoom_percent(message)
-            && view.zoom != Some(zoom)
-        {
-            view.zoom = Some(zoom);
-            cx.notify();
+        if let Some(zoom) = mermaid::zoom_percent(message) {
+            if view.zoom != Some(zoom) {
+                let drawn = view.zoom.is_none();
+                view.zoom = Some(zoom);
+                if drawn {
+                    self.on_diagram_drawn(cx);
+                }
+                cx.notify();
+            }
+            return;
         }
+        self.on_diagram_annotation_message(message, window, cx);
     }
 
     /// Runs a zoom command in the page and focuses it, as a click in it would, so the page's
@@ -2244,6 +2277,9 @@ impl FilesPanel {
                         "The file is too large to preview as a complete diagram.", muted,
                     )),
                     PreviewKind::Mermaid => {
+                        if self.mermaid.is_none() {
+                            diagram_annotations::reset(&mut self.annotations, &mut self.diagram_pin);
+                        }
                         let view = self.mermaid.get_or_insert_with(|| {
                             let chart = mermaid::Chart::read(path, raw_contents);
                             let surface = cx.new(|cx| {
@@ -2252,8 +2288,8 @@ impl FilesPanel {
                                     "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
                                 ).with_pinch_zoom()
                             });
-                            let events = cx.subscribe(&surface, |this, _, event: &SurfaceEvent, cx| {
-                                this.on_mermaid_event(event, cx);
+                            let events = cx.subscribe_in(&surface, window, |this, _, event: &SurfaceEvent, window, cx| {
+                                this.on_mermaid_event(event, window, cx);
                             });
                             MermaidView {
                                 surface,
@@ -2759,7 +2795,11 @@ impl Render for FilesPanel {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
+                        .capture_key_down(cx.listener(|this, event, window, cx| {
+                            this.diagram_key_down(event, window, cx);
+                        }))
                         .child(self.render_preview_column(window, cx))
+                        .children(self.render_diagram_overlays(cx))
                         .children(self.render_file_controls(cx)),
                 )
                 .into_any_element();
@@ -3836,6 +3876,198 @@ mod tests {
             assert!(window.try_find_by_label("Preview Markdown").is_some());
         })
         .unwrap();
+    }
+
+    /// A drawn chart takes annotations as a browser page does: the Annotations button opens the
+    /// queue, its Annotate switch or Cmd+Shift+A turns the mode on, a click the page reports
+    /// opens the comment card for the step under it, and Enter saves a pin keyed to the file.
+    #[gpui_kit::test]
+    fn a_drawn_chart_takes_annotations_like_a_page(cx: &mut TestAppContext) {
+        use conn_annotations::AnnotationAction;
+        use std::cell::RefCell;
+        let path = "docs/flows/tool/sync.mmd";
+        let source = "sequenceDiagram\n%% kind: tool.sync\n%% command: tool:sync\n\
+                      participant A as CLI\nparticipant B as Gateway\nA->>B: Sync the tool\n\
+                      B-->>A: 200 OK";
+        let report = |cx: &mut TestAppContext, files: &Entity<FilesPanel>, message| {
+            cx.update(|cx| {
+                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
+                view.surface
+                    .clone()
+                    .update(cx, |_, cx| cx.emit(SurfaceEvent::Message(message)));
+            });
+        };
+        let (window, files) = open_panel(cx, path, source);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let actions = actions.clone();
+            cx.subscribe(&files, move |_, action: &AnnotationAction, _| {
+                actions.borrow_mut().push(action.clone());
+            })
+            .detach();
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("files-mermaid-annotations").is_none(),
+                "not drawn yet"
+            );
+        })
+        .unwrap();
+        report(cx, &files, serde_json::json!({"zoom": 88}));
+        let focus_chart = |window: &mut Window, cx: &mut App| {
+            let surface = files
+                .read(cx)
+                .mermaid
+                .as_ref()
+                .expect("a chart")
+                .surface
+                .clone();
+            surface.update(cx, |surface, cx| surface.focus(window, cx));
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Without a thread's project nothing can be saved, so the mode stays off.
+            focus_chart(window, cx);
+            window.press("cmd-shift-a", cx);
+            assert!(!files.read(cx).annotations.annotating, "no project yet");
+            files.update(cx, |files, cx| files.sync_annotations(Vec::new(), true, cx));
+            window.click("files-mermaid-annotations", cx);
+            assert!(
+                files.read(cx).annotations.queue_open,
+                "the button opens the queue"
+            );
+            window.render_frame(cx);
+            window.click("annotations-annotate-row", cx);
+            assert!(
+                files.read(cx).annotations.annotating,
+                "the switch turns the mode on"
+            );
+            window.render_frame(cx);
+            assert!(
+                window.try_find("files-mermaid-annotating").is_some(),
+                "the banner shows"
+            );
+        })
+        .unwrap();
+
+        report(
+            cx,
+            &files,
+            serde_json::json!({"annotate": {"x": 300, "y": 120, "sx": 140, "sy": 260,
+                "step": {"index": 1, "label": "200 OK"}, "lane": {"title": "Gateway"}}}),
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let card = window.find("annotation-pin-composer").bounds();
+            let viewport = window.find("file-preview-viewport").bounds();
+            assert!(
+                card.left() > viewport.left() + px(140.0),
+                "the card sits beside the pin"
+            );
+            let detected = files.read(cx).annotations.pending_pin.as_ref();
+            let detected = detected
+                .and_then(|pin| pin.detected.clone())
+                .expect("a step");
+            assert_eq!(detected.element, "Step 2 · 200 OK");
+            assert_eq!(
+                detected.element_path.as_deref(),
+                Some("docs/flows/tool/sync.mmd:7")
+            );
+            window.input("Name the tool", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let (capture, reply) = match actions.borrow_mut().pop() {
+            Some(AnnotationAction::Create { capture, reply }) => (capture, reply.expect("a reply")),
+            other => panic!("expected a pin, got {other:?}"),
+        };
+        assert_eq!(capture.comment, "Name the tool");
+        assert_eq!(
+            capture.url.as_deref(),
+            Some("conn-file:docs/flows/tool/sync.mmd")
+        );
+        assert_eq!(capture.element.as_deref(), Some("Step 2 · 200 OK"));
+        assert_eq!(
+            capture.element_path.as_deref(),
+            Some("docs/flows/tool/sync.mmd:7")
+        );
+        assert!(capture.id.starts_with("diagram-ann-"), "{}", capture.id);
+        let metadata = capture.metadata.clone().expect("metadata");
+        assert_eq!(metadata["connDiagram"]["command"], "tool:sync");
+        assert_eq!(metadata["connDiagram"]["step"]["source"], "B-->>A: 200 OK");
+
+        // The server saved it: the card closes and the pin joins the file's pins.
+        let saved: conn_state::AnnotationRecord = serde_json::from_value(serde_json::json!({
+            "id": capture.id, "comment": capture.comment, "url": capture.url,
+            "metadata": capture.metadata, "projectId": "p", "number": 1, "revision": 1,
+            "status": "todo", "hasScreenshot": false, "createdAt": "2026-12-11T12:00:00Z",
+        }))
+        .expect("a record");
+        // Another click starts the next pin before the server answers: the answer must not
+        // close that pin's card.
+        report(
+            cx,
+            &files,
+            serde_json::json!({"annotate": {"x": 10, "y": 20, "sx": 60, "sy": 300}}),
+        );
+        cx.update(|cx| reply.send(Ok(saved), cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("annotation-pin-composer").is_some(),
+                "the next pin keeps its card"
+            );
+            let files_ref = files.read(cx);
+            assert!(!files_ref.annotations.saving, "the next pin is not saving");
+            let (path, _) = files_ref.diagram_file().expect("a drawn chart");
+            let pins = mermaid::pins(&files_ref.annotations.annotations, path, true);
+            assert_eq!(pins.as_array().map(Vec::len), Some(1), "{pins}");
+            // Escape drops the next pin, then leaves the mode, and the page is told;
+            // Cmd+Shift+A turns it on again.
+            focus_chart(window, cx);
+            window.press("escape", cx);
+            assert!(
+                files.read(cx).annotations.pending_pin.is_none(),
+                "escape drops the pin"
+            );
+            assert!(files.read(cx).annotations.annotating, "the mode stays");
+            window.press("escape", cx);
+            assert!(
+                !files.read(cx).annotations.annotating,
+                "escape ends the mode"
+            );
+            window.press("cmd-shift-a", cx);
+            assert!(
+                files.read(cx).annotations.annotating,
+                "the shortcut turns it on"
+            );
+            // Showing the source leaves the chart, and with it annotation mode.
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            window.click("files.preview-render", cx);
+            window.render_frame(cx);
+            assert!(
+                !files.read(cx).annotations.annotating,
+                "a new page starts outside the mode"
+            );
+        })
+        .unwrap();
+        // A click reported outside annotation mode opens nothing.
+        report(cx, &files, serde_json::json!({"zoom": 90}));
+        report(
+            cx,
+            &files,
+            serde_json::json!({"annotate": {"x": 1, "y": 2, "sx": 3, "sy": 4}}),
+        );
+        cx.update(|cx| {
+            assert!(
+                files.read(cx).annotations.pending_pin.is_none(),
+                "mode is off"
+            )
+        });
     }
 
     #[gpui_kit::test]

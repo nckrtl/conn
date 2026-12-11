@@ -209,6 +209,28 @@ fn page_label_falls_back_to_path_then_device() {
 }
 
 #[test]
+fn page_label_of_a_pin_on_a_project_file_is_its_path() {
+    let url = crate::file_annotation_url("/docs/flows/sync #2.mmd");
+    assert_eq!(url, "conn-file:docs/flows/sync #2.mmd");
+    assert_eq!(
+        crate::file_annotation_path(&url),
+        Some("docs/flows/sync #2.mmd")
+    );
+    assert_eq!(crate::file_annotation_path("conn-file:"), None);
+    assert_eq!(crate::file_annotation_path("https://conn-file:x"), None);
+    assert_eq!(
+        annotation_page_label(&record(
+            "a",
+            Some(&url),
+            Some("docs/flows/sync #2.mmd"),
+            "Step 3"
+        ))
+        .as_deref(),
+        Some("docs/flows/sync #2.mmd")
+    );
+}
+
+#[test]
 fn bin_removes_an_annotation_or_cancels_a_message() {
     let rows = mixed_queue().queue_rows(&[]);
     let bin = rows[0].bin(THREAD);

@@ -42,6 +42,7 @@ function draw() {
   if (!w || !h) return;
   svg.setAttribute('viewBox', [centerX - w / 2, centerY - h / 2, w, h].join(' '));
   drawGrid(centerX - w / 2, centerY - h / 2);
+  drawPins(centerX - w / 2, centerY - h / 2);
   const percent = Math.max(1, Math.round(scale * 100));
   if (percent !== reported) {
     reported = percent;
@@ -77,10 +78,117 @@ function pan(dx, dy) {
   fitted = false;
   draw();
 }
+// Annotations. The Files panel turns annotation mode on and off and sends this file's pins.
+// A pin is a point in chart units; it is drawn with the chart, so it stays on that point. In
+// annotation mode a click reports its chart point, with the step and lane under it, and shows
+// a draft pin there until the panel saves or drops it.
+const PIN = 22;
+let annotating = false;
+let pins = [];
+let draft;
+let draftAt;
+const layer = document.createElement('div');
+layer.className = 'conn-pins';
+viewport.append(layer);
+function pinElement(label, state, comment) {
+  const pin = document.createElement('div');
+  pin.className = 'conn-pin';
+  pin.dataset.state = state;
+  pin.textContent = label;
+  if (comment) {
+    const note = document.createElement('div');
+    note.className = 'conn-pin-note';
+    note.textContent = comment;
+    pin.append(note);
+  }
+  return pin;
+}
+function drawPins(left, top) {
+  const place = (element, x, y) => {
+    const sx = (x - left) * scale;
+    const sy = (y - top) * scale;
+    const shown = sx > -PIN && sy > -PIN && sx < viewport.clientWidth + PIN
+      && sy < viewport.clientHeight + PIN;
+    element.hidden = !shown;
+    if (shown) element.style.transform = `translate(${sx - PIN / 2}px, ${sy - PIN / 2}px)`;
+    // Near the right edge the comment opens to the pin's left.
+    element.classList.toggle('flip', sx > viewport.clientWidth / 2);
+    return shown && [sx, sy];
+  };
+  for (const pin of pins) place(pin.element, pin.x, pin.y);
+  if (!draft) return;
+  // The panel keeps its comment card beside the draft pin.
+  const at = place(draft.element, draft.x, draft.y);
+  const rect = viewport.getBoundingClientRect();
+  const next = at ? [Math.round(rect.x + at[0]), Math.round(rect.y + at[1])] : null;
+  if (String(next) !== String(draftAt)) {
+    draftAt = next;
+    send({draftAt: next});
+  }
+}
+function setPins(list) {
+  for (const pin of pins) pin.element.remove();
+  pins = (Array.isArray(list) ? list : []).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+    .map(p => ({x: p.x, y: p.y, element: pinElement(String(p.number), p.state, p.comment)}));
+  for (const pin of pins) layer.append(pin.element);
+  draw();
+}
+function clearDraft() {
+  draft?.element.remove();
+  draft = undefined;
+  draftAt = undefined;
+}
+function setAnnotating(on) {
+  annotating = on === true;
+  viewport.classList.toggle('annotating', annotating);
+  if (!annotating) clearDraft();
+}
+const label = element => element?.textContent.trim() || undefined;
+// The step under a chart point, else the nearest one in its row.
+function stepAt(x, y, target) {
+  const direct = target?.closest?.('.step');
+  if (direct) return direct;
+  let best;
+  for (const step of svg.querySelectorAll('.step')) {
+    const box = step.getBBox();
+    if (y < box.y - 6 || y > box.y + box.height + 6) continue;
+    const distance = Math.max(box.x - x, 0, x - box.x - box.width);
+    if (distance <= 120 && (!best || distance < best.distance)) best = {step, distance};
+  }
+  return best?.step;
+}
+function laneAt(x) {
+  const lanes = [...svg.querySelectorAll('rect.lane')];
+  const index = lanes.findIndex(lane => x >= lane.x.baseVal.value
+    && x <= lane.x.baseVal.value + lane.width.baseVal.value);
+  if (index < 0) return undefined;
+  return {title: label(svg.querySelectorAll('text.ttl')[index]),
+          sub: label(svg.querySelectorAll('text.sub')[index])};
+}
+function annotate(event, target) {
+  const rect = viewport.getBoundingClientRect();
+  const w = viewport.clientWidth / scale;
+  const h = viewport.clientHeight / scale;
+  const x = centerX - w / 2 + (event.clientX - rect.x) / scale;
+  const y = centerY - h / 2 + (event.clientY - rect.y) / scale;
+  const step = stepAt(x, y, target);
+  clearDraft();
+  draft = {x, y, element: pinElement('+', 'draft')};
+  layer.append(draft.element);
+  draw();
+  send({annotate: {
+    x, y, sx: event.clientX, sy: event.clientY,
+    step: step && {index: Number(step.dataset.step), label: label(step.querySelector('.elbl, .lbl')),
+                   detail: label(step.querySelector('.mono'))},
+    lane: laneAt(x),
+  }});
+}
+
 new ResizeObserver(() => fitted ? fit() : draw()).observe(viewport);
 fit();
-// The panel's zoom control calls these.
-window.__connCanvas = {fit, zoomIn: () => zoom(1.25), zoomOut: () => zoom(1 / 1.25)};
+// The panel's zoom and annotation controls call these.
+window.__connCanvas = {fit, zoomIn: () => zoom(1.25), zoomOut: () => zoom(1 / 1.25),
+                       setPins, setAnnotating, clearDraft};
 
 viewport.addEventListener('wheel', event => {
   event.preventDefault();
@@ -100,7 +208,8 @@ let drag;
 let dragged = false;
 viewport.addEventListener('pointerdown', event => {
   dragged = false;
-  if (event.button !== 0 || !empty(event.target)) return;
+  // In annotation mode a drag pans from anywhere, a step too: a click there annotates it.
+  if (event.button !== 0 || (!annotating && !empty(event.target))) return;
   drag = {id: event.pointerId, x: event.clientX, y: event.clientY};
   viewport.setPointerCapture(event.pointerId);
 });
@@ -119,12 +228,42 @@ viewport.addEventListener('lostpointercapture', () => {
   drag = undefined;
   viewport.classList.remove('dragging');
 });
-// Orbit clears the selected step on a background click. Keep it when panning.
+// Orbit clears the selected step on a background click. Keep it when panning. In annotation
+// mode a click annotates instead of selecting a step.
+// Outside annotation mode a pin passes its click on to the step under it.
+let forwarding = false;
 viewport.addEventListener('click', event => {
-  if (dragged) event.stopImmediatePropagation();
+  if (forwarding) return;
+  if (dragged) {
+    event.stopImmediatePropagation();
+    return;
+  }
+  // A pan's pointer capture makes the viewport the click's target: look under the pointer.
+  const hit = document.elementFromPoint(event.clientX, event.clientY);
+  const onPin = hit?.closest('.conn-pin');
+  if (annotating && event.button === 0) {
+    event.stopImmediatePropagation();
+    if (!onPin) annotate(event, hit);
+  } else if (onPin) {
+    event.stopImmediatePropagation();
+    const under = document.elementsFromPoint(event.clientX, event.clientY)
+      .find(element => !element.closest('.conn-pins'));
+    forwarding = true;
+    try {
+      under?.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, cancelable: true, button: event.button,
+        clientX: event.clientX, clientY: event.clientY,
+      }));
+    } finally {
+      forwarding = false;
+    }
+  }
 }, true);
 viewport.addEventListener('dblclick', event => {
-  if (empty(event.target)) fit();
+  // A pan's pointer capture makes the viewport the target: look under the pointer, past pins.
+  const under = document.elementsFromPoint(event.clientX, event.clientY)
+    .find(element => !element.closest('.conn-pins'));
+  if (!annotating && (!under || empty(under))) fit();
 });
 document.addEventListener('keydown', event => {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return;

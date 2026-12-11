@@ -82,6 +82,8 @@ impl std::fmt::Debug for CreateReply {
 pub enum AnnotationSubject {
     Page,
     Device,
+    /// A diagram drawn from a project file (the Files panel's Mermaid view).
+    Diagram,
 }
 
 impl AnnotationSubject {
@@ -89,6 +91,7 @@ impl AnnotationSubject {
         match self {
             Self::Page => "page",
             Self::Device => "screen",
+            Self::Diagram => "diagram",
         }
     }
 
@@ -96,12 +99,13 @@ impl AnnotationSubject {
         match self {
             Self::Page => "browser-ann",
             Self::Device => "device-ann",
+            Self::Diagram => "diagram-ann",
         }
     }
 
     fn matches_record(self, record: &AnnotationRecord) -> bool {
         match self {
-            Self::Page => record.source != Some(AnnotationRecordSource::Device),
+            Self::Page | Self::Diagram => record.source != Some(AnnotationRecordSource::Device),
             Self::Device => record.source == Some(AnnotationRecordSource::Device),
         }
     }
@@ -326,25 +330,27 @@ impl AnnotationUiState {
     }
 }
 
-/// Starts or stops Operator voice dictation for a host entity's [`AnnotationUiState`].
+/// Starts or stops Operator voice dictation for a host entity's [`AnnotationUiState`]. The host
+/// calls it while it updates `view`, as a click handler does; the helper never updates the
+/// host entity again from inside that update.
 pub fn toggle_annotation_dictation<V: 'static>(
+    view: &mut V,
     window: &mut Window,
     cx: &mut Context<'_, V>,
     access: fn(&mut V) -> &mut AnnotationUiState,
 ) {
-    let entity = cx.entity();
-    let current = entity.update(cx, |view, _| access(view).dictation.clone());
+    let current = access(view).dictation.clone();
 
     match current {
         AnnotationDictation::Idle => {
-            let session_id = entity.update(cx, |view, cx| {
+            let session_id = {
                 let state = access(view);
                 let sid = state.next_dictation_session_id();
                 state.dictation = AnnotationDictation::Starting(sid.clone());
                 state.dictation_error = None;
                 cx.notify();
                 sid
-            });
+            };
             let sid_for_req = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let start_res = conn_ui::RT
@@ -440,10 +446,8 @@ pub fn toggle_annotation_dictation<V: 'static>(
             .detach();
         }
         AnnotationDictation::Recording(session_id) => {
-            entity.update(cx, |view, cx| {
-                access(view).dictation = AnnotationDictation::Transcribing(session_id.clone());
-                cx.notify();
-            });
+            access(view).dictation = AnnotationDictation::Transcribing(session_id.clone());
+            cx.notify();
             let sid_stop = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let stop_res = conn_ui::RT
@@ -470,12 +474,10 @@ pub fn toggle_annotation_dictation<V: 'static>(
         }
         AnnotationDictation::Starting(session_id)
         | AnnotationDictation::Transcribing(session_id) => {
-            entity.update(cx, |view, cx| {
-                let state = access(view);
-                state.dictation = AnnotationDictation::Idle;
-                state.dictation_error = None;
-                cx.notify();
-            });
+            let state = access(view);
+            state.dictation = AnnotationDictation::Idle;
+            state.dictation_error = None;
+            cx.notify();
             conn_ui::RT.spawn(async move {
                 if let Ok(client) = OperatorClient::from_config() {
                     let _ = client.cancel(&session_id).await;
@@ -882,7 +884,7 @@ pub fn render_queue_popover(
                 .or(record.pathname.as_deref())
                 .unwrap_or("")
                 .to_owned();
-            if state.subject == AnnotationSubject::Page
+            if state.subject != AnnotationSubject::Device
                 && record.source == Some(AnnotationRecordSource::Device)
             {
                 if subtitle.is_empty() {
@@ -1009,6 +1011,9 @@ pub fn render_queue_popover(
     let annotate_subline = match state.subject {
         AnnotationSubject::Page => "Click elements on the page to leave an annotation".to_owned(),
         AnnotationSubject::Device => "Click the screen to leave an annotation".to_owned(),
+        AnnotationSubject::Diagram => {
+            "Click a step in the diagram to leave an annotation".to_owned()
+        }
     };
     card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
         v_flex()
@@ -1330,6 +1335,7 @@ pub fn render_pin_composer(
 
     let mut card = v_flex()
         .id("annotation-pin-composer")
+        .test_support()
         .a11y_group("annotations.composer", "New annotation")
         .absolute()
         .left(px(left))

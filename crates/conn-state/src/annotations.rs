@@ -46,6 +46,24 @@ pub struct AnnotationQueueCounts {
     pub question: usize,
 }
 
+/// The `url` of a pin on a project file starts with this, then the file's path from the project
+/// root (`conn-file:docs/flows/sync.mmd`). The record's project and that path name the file in
+/// every checkout of the project. It is compared as text, never parsed as a URL.
+pub const FILE_ANNOTATION_SCHEME: &str = "conn-file:";
+
+/// The `url` for pins on the project file at `path` (from the project root).
+#[must_use]
+pub fn file_annotation_url(path: &str) -> String {
+    format!("{FILE_ANNOTATION_SCHEME}{}", path.trim_start_matches('/'))
+}
+
+/// The project file a pin's `url` names, if it names one.
+#[must_use]
+pub fn file_annotation_path(url: &str) -> Option<&str> {
+    url.strip_prefix(FILE_ANNOTATION_SCHEME)
+        .filter(|path| !path.is_empty())
+}
+
 /// Counts waiting, working, done, and question annotations.
 #[must_use]
 pub fn count_annotations(records: &[AnnotationRecord]) -> AnnotationQueueCounts {

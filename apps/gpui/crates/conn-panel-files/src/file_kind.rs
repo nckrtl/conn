@@ -9,6 +9,8 @@ pub(crate) enum PreviewKind {
     Text,
     /// `.md` and friends: source, or rendered Markdown.
     Markdown,
+    /// An Orbit flow diagram, or its Mermaid source.
+    Mermaid,
     /// `.csv` / `.tsv`: source, or a table.
     Delimited { delimiter: char },
     /// An image the client can paint, as bytes from the server.
@@ -25,6 +27,7 @@ pub(crate) fn preview_kind(path: &str) -> PreviewKind {
     let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
     match ext {
         "md" | "mdx" | "markdown" | "mdown" | "mkd" => PreviewKind::Markdown,
+        "mmd" | "mermaid" => PreviewKind::Mermaid,
         "csv" => PreviewKind::Delimited { delimiter: ',' },
         "tsv" => PreviewKind::Delimited { delimiter: '\t' },
         "html" | "htm" => PreviewKind::Html,
@@ -42,7 +45,10 @@ pub(crate) fn preview_kind(path: &str) -> PreviewKind {
 impl PreviewKind {
     /// Whether the file has a rendered view next to its source, which a toggle switches to.
     pub(crate) fn has_rendered_view(self) -> bool {
-        matches!(self, Self::Markdown | Self::Delimited { .. })
+        matches!(
+            self,
+            Self::Markdown | Self::Mermaid | Self::Delimited { .. }
+        )
     }
 
     /// Whether the rendered view is on when the file opens: a table is, Markdown is not

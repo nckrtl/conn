@@ -1568,6 +1568,7 @@ dependencies = [
  "conn-client",
  "conn-contract",
  "conn-image-cache",
+ "conn-panel-browser",
  "conn-theme",
  "conn-ui",
  "gpui-kit",

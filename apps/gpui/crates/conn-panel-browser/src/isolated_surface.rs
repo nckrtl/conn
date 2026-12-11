@@ -1055,7 +1055,9 @@ impl Render for IsolatedSurface {
                     // wheel Y points up, so ln(1 + magnification) gives a natural pinch.
                     let pixels = 100.0 * event.delta.ln_1p();
                     let (_, dy) = wheel.accumulate(0.0, pixels, phase, std::time::Instant::now());
-                    if dy != 0 && let Some(view) = this.view.borrow().as_ref() {
+                    if dy != 0
+                        && let Some(view) = this.view.borrow().as_ref()
+                    {
                         let mut modifiers = map_modifiers(event.modifiers, None, false);
                         modifiers.control = true;
                         view.send_precise_mouse_wheel(x, y, 0, dy, modifiers);

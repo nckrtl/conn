@@ -3594,14 +3594,18 @@
             "modelSelection": {
               "type": "object",
               "properties": {
-                "provider": {},
-                "instanceId": {},
-                "model": {},
+                "instanceId": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
                 "options": {
                   "type": "object"
                 }
               },
               "required": [
+                "instanceId",
                 "model"
               ]
             }
@@ -4098,14 +4102,18 @@
             "modelSelection": {
               "type": "object",
               "properties": {
-                "provider": {},
-                "instanceId": {},
-                "model": {},
+                "instanceId": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
                 "options": {
                   "type": "object"
                 }
               },
               "required": [
+                "instanceId",
                 "model"
               ]
             },
@@ -5376,14 +5384,18 @@
             "defaultModelSelection": {
               "type": "object",
               "properties": {
-                "provider": {},
-                "instanceId": {},
-                "model": {},
+                "instanceId": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
                 "options": {
                   "type": "object"
                 }
               },
               "required": [
+                "instanceId",
                 "model"
               ]
             },
@@ -5949,14 +5961,18 @@
             "defaultModelSelection": {
               "type": "object",
               "properties": {
-                "provider": {},
-                "instanceId": {},
-                "model": {},
+                "instanceId": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
                 "options": {
                   "type": "object"
                 }
               },
               "required": [
+                "instanceId",
                 "model"
               ]
             },

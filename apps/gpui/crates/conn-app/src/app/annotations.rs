@@ -203,11 +203,19 @@ impl ConnApp {
 
     /// The connection of the environment whose panel owners carry `environment`: the primary's
     /// once it confirmed who it is, or a linked one's.
+    /// Only a connected one: a report sent while offline would wait in the connection's queue,
+    /// and an older one could land after a newer one when it reconnects. The latest is sent once
+    /// it is connected again ([`Self::annotation_scope_connection_changed`]).
     fn scope_connection(&self, environment: &str) -> Option<Connection> {
         if let Some(connection) = self.linked_connection(environment) {
-            return Some(connection);
+            let connected = matches!(
+                self.linked.statuses.get(environment),
+                Some(conn_client::ConnectionStatus::Connected)
+            );
+            return connected.then_some(connection);
         }
-        (self.primary_confirmed && environment == self.primary_panel_environment())
+        let connected = matches!(self.status, Some(conn_client::ConnectionStatus::Connected));
+        (connected && self.primary_confirmed && environment == self.primary_panel_environment())
             .then(|| self.connection.clone())
             .flatten()
     }

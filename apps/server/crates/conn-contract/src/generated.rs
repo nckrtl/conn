@@ -10219,7 +10219,8 @@ pub struct AnnotationCapture {
 pub struct AnnotationCreateInput {
     pub project_id: String,
     pub annotation: AnnotationCapture,
-    /// Conn: queue the annotation in this thread in the same call (`annotations.enqueue`).
+    /// Conn: ignored. Annotations no longer queue in threads; agents claim them. Older clients
+    /// still send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
 }
@@ -10317,10 +10318,14 @@ pub struct AnnotationRecord {
     pub claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<String>,
-    /// Conn: the thread whose queue the annotation was last put in. A claim without an id
-    /// from another thread skips it. Cleared when that thread is deleted.
+    /// Conn: no longer set. Annotations no longer queue in threads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_thread_id: Option<String>,
+    /// Conn: the thread that holds the claim of an `in_progress` annotation. Only that thread
+    /// or its parent completes or releases it; a client's release frees any claim. Cleared when
+    /// the claim ends or that thread is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by_thread_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -10427,7 +10432,8 @@ pub struct AnnotationList {
     pub annotations: Vec<AnnotationRecord>,
 }
 
-/// Conn: `annotations.enqueue`. Queues one annotation run per id on `threadId`, in order.
+/// Conn: `annotations.enqueue`. Retired: annotations no longer queue in threads, so it queues
+/// nothing and returns no runs. Older clients still call it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationEnqueueInput {
@@ -10436,11 +10442,45 @@ pub struct AnnotationEnqueueInput {
     pub annotation_ids: Vec<String>,
 }
 
-/// Conn: the runs `annotations.enqueue` queued. An id already queued, or done, gets none.
+/// Conn: the runs `annotations.enqueue` queued. Always empty now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationEnqueueResult {
     pub run_ids: Vec<String>,
+}
+
+/// Conn: `annotations.claim`. Claims a `todo` annotation for `threadId`, a live thread of the
+/// project, which then holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationClaimInput {
+    pub project_id: String,
+    pub id: String,
+    pub thread_id: String,
+}
+
+/// Conn: `annotations.complete`. The user marks an `in_progress` annotation done, whoever
+/// holds its claim.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationCompleteInput {
+    pub project_id: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Conn: `annotations.release`. The user returns an `in_progress` annotation to `todo`,
+/// whoever holds its claim: it frees a stuck claim.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationReleaseInput {
+    pub project_id: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<bool>,
 }
 
 /// Conn: `annotations.update`. Replaces one annotation's comment.
@@ -24977,6 +25017,20 @@ pub mod rpc {
         }
     }
     pub mod annotations {
+        /// `annotations.claim` (Conn)
+        pub mod claim {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationClaimInput;
+            pub type Success = AnnotationCreateResult;
+            pub type Error = AnnotationsCreateError;
+        }
+        /// `annotations.complete` (Conn)
+        pub mod complete {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationCompleteInput;
+            pub type Success = AnnotationCreateResult;
+            pub type Error = AnnotationsCreateError;
+        }
         /// `annotations.create`
         pub mod create {
             use crate::{support::*, *};
@@ -24984,11 +25038,18 @@ pub mod rpc {
             pub type Success = AnnotationCreateResult;
             pub type Error = AnnotationsCreateError;
         }
-        /// `annotations.enqueue` (Conn)
+        /// `annotations.enqueue` (Conn, retired: queues nothing)
         pub mod enqueue {
             use crate::{support::*, *};
             pub type Payload = AnnotationEnqueueInput;
             pub type Success = AnnotationEnqueueResult;
+            pub type Error = AnnotationsCreateError;
+        }
+        /// `annotations.release` (Conn)
+        pub mod release {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationReleaseInput;
+            pub type Success = AnnotationCreateResult;
             pub type Error = AnnotationsCreateError;
         }
         /// `annotations.remove`

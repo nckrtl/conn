@@ -18,8 +18,10 @@ pub struct Annotation {
     pub claimed_at_iso: Option<String>,
     pub completed_at_iso: Option<String>,
     pub payload_json: String,
-    /// The thread whose queue the annotation was last put in.
+    /// Unused: annotations no longer queue in threads. Kept so older servers read the table.
     pub queued_thread_id: Option<String>,
+    /// The thread that holds the claim of an `in_progress` annotation.
+    pub claimed_by_thread_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

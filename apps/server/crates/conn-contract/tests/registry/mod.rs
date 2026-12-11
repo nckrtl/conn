@@ -745,6 +745,24 @@ pub(crate) fn round_trip(
         "rpc::agent_sessions::scan::Success" => {
             go::<conn_contract::rpc::agent_sessions::scan::Success>(value)
         }
+        "rpc::annotations::claim::Error" => {
+            go::<conn_contract::rpc::annotations::claim::Error>(value)
+        }
+        "rpc::annotations::claim::Payload" => {
+            go::<conn_contract::rpc::annotations::claim::Payload>(value)
+        }
+        "rpc::annotations::claim::Success" => {
+            go::<conn_contract::rpc::annotations::claim::Success>(value)
+        }
+        "rpc::annotations::complete::Error" => {
+            go::<conn_contract::rpc::annotations::complete::Error>(value)
+        }
+        "rpc::annotations::complete::Payload" => {
+            go::<conn_contract::rpc::annotations::complete::Payload>(value)
+        }
+        "rpc::annotations::complete::Success" => {
+            go::<conn_contract::rpc::annotations::complete::Success>(value)
+        }
         "rpc::annotations::create::Error" => {
             go::<conn_contract::rpc::annotations::create::Error>(value)
         }
@@ -762,6 +780,15 @@ pub(crate) fn round_trip(
         }
         "rpc::annotations::enqueue::Success" => {
             go::<conn_contract::rpc::annotations::enqueue::Success>(value)
+        }
+        "rpc::annotations::release::Error" => {
+            go::<conn_contract::rpc::annotations::release::Error>(value)
+        }
+        "rpc::annotations::release::Payload" => {
+            go::<conn_contract::rpc::annotations::release::Payload>(value)
+        }
+        "rpc::annotations::release::Success" => {
+            go::<conn_contract::rpc::annotations::release::Success>(value)
         }
         "rpc::annotations::remove::Error" => {
             go::<conn_contract::rpc::annotations::remove::Error>(value)

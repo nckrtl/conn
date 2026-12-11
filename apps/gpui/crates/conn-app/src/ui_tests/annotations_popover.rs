@@ -52,6 +52,7 @@ fn record(id: &str, number: i64, status: AnnotationStatus, question: bool) -> An
         claimed_at: None,
         completed_at: None,
         queued_thread_id: None,
+        claimed_by_thread_id: None,
     }
 }
 

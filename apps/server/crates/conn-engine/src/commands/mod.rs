@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use crate::shell::{ACTIVE_RUN_STATUSES, LIVE_RUN_STATUSES};
 use crate::store::{Draft, StoreResult, Tx};
 
-mod annotations;
 mod message;
 mod organize;
 mod preparation;
@@ -20,9 +19,6 @@ mod settings;
 mod stop;
 mod thread;
 
-#[cfg(test)]
-pub(crate) use annotations::prompt as annotation_prompt;
-pub(crate) use annotations::{enqueue as annotation_enqueue, refresh as annotation_refresh};
 pub(crate) use message::{admit_launch, is_native_maintenance};
 pub(crate) use organize::is_delegated_completion;
 pub(crate) use pull_requests::{pull_request_watch_checks_reopen, pull_request_watch_sync};

@@ -697,7 +697,8 @@ impl EngineHost for Host {
         let tasks = deleted
             .then(|| features.and_then(|f| f.scheduled_tasks.clone()))
             .flatten();
-        // A deleted thread holds no annotations: they stay, without its `queuedThreadId`.
+        // A deleted thread holds no claims: its annotations go back to `todo`. A turn's end
+        // keeps them: a worker reports back and its parent completes them.
         let annotations = deleted
             .then(|| features.and_then(|f| f.annotations.clone()))
             .flatten();

@@ -245,24 +245,20 @@ pub(super) fn start_next_queued_as(
         let message_id = run["userMessageId"].as_str().unwrap_or_default();
         let message = tx.entity(thread_id, "messages", message_id)?;
         let run_id = run["id"].as_str().unwrap_or_default().to_owned();
-        // So is a question wake whose question or task moved on (`cancelStaleQuestionWakes`).
-        if let Some(message) = &message
-            && crate::families::stale_question_wake(tx, thread_id, message)?
-        {
+        // So is a question wake whose question or task moved on (`cancelStaleQuestionWakes`),
+        // and an annotation run queued before annotations became claims: its saved prompt may
+        // name pins that are gone or claimed since.
+        let stale = is_legacy_annotation_run(&run)
+            || match &message {
+                Some(message) => crate::families::stale_question_wake(tx, thread_id, message)?,
+                None => false,
+            };
+        if stale {
             finish_run(tx, thread_id, &run_id, "cancelled", None)?;
             if only.is_some() {
                 return Ok(None);
             }
             continue;
-        }
-        // An annotation run takes the annotation runs behind it (not when sent alone) and
-        // starts with their prompt; one whose annotations are all done is skipped.
-        if super::annotations::is_annotation_run(&run) {
-            match super::annotations::prepare_start(tx, thread_id, run, only.is_none())? {
-                Some(run) => break run,
-                None if only.is_some() => return Ok(None),
-                None => continue,
-            }
         }
         let Some(message) = message.filter(|m| m["notification"]["source"]["kind"] == "monitor")
         else {
@@ -679,4 +675,10 @@ pub(crate) fn failure(class: &str, message: &str, code: Option<&str>) -> Value {
         "code": code,
         "retryable": null,
     })
+}
+
+/// A run of kind `annotation`, queued by a server from before annotations became claims. It is
+/// cancelled, never started.
+pub(super) fn is_legacy_annotation_run(run: &Value) -> bool {
+    run["kind"] == "annotation"
 }

@@ -335,6 +335,7 @@ mod tests {
             claimed_at: None,
             completed_at: None,
             queued_thread_id: None,
+            claimed_by_thread_id: None,
         }
     }
 

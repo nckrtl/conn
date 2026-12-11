@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use conn_contract::{AnnotationCapture, AnnotationRemoveInputScope, from_json};
 use conn_engine::BoxFuture;
-use conn_mcp::AnnotationsPort;
+use conn_mcp::{AnnotationsPort, ClaimCheck};
 use serde_json::{Value, json};
 
 use conn_app_db::AppHandle;
@@ -202,7 +202,10 @@ async fn atomic_claim_monotonic_numbering_question_release_and_screenshots() {
     let _ = sub.recv().await;
 
     // Concurrent auto-claims: each todo is claimed at most once.
-    let (c1, c2) = tokio::join!(store.claim("proj:one", None), store.claim("proj:one", None));
+    let (c1, c2) = tokio::join!(
+        store.claim("proj:one", None, None),
+        store.claim("proj:one", None, None)
+    );
     let c1 = c1.expect("claim 1").expect("some 1");
     let c2 = c2.expect("claim 2").expect("some 2");
     assert_ne!(
@@ -210,14 +213,17 @@ async fn atomic_claim_monotonic_numbering_question_release_and_screenshots() {
         "two concurrent claims get distinct rows"
     );
     assert_eq!(
-        store.claim("proj:one", None).await.expect("third claim"),
+        store
+            .claim("proj:one", None, None)
+            .await
+            .expect("third claim"),
         None,
         "no more todo rows left"
     );
 
     // Claiming an already in_progress row by id returns Conflict.
     let conflict = store
-        .claim("proj:one", Some("note-2".into()))
+        .claim("proj:one", Some("note-2".into()), None)
         .await
         .expect_err("duplicate claim must conflict");
     assert_eq!(
@@ -237,18 +243,22 @@ async fn atomic_claim_monotonic_numbering_question_release_and_screenshots() {
             "note-2".into(),
             Some("Which shade of blue?".into()),
             true,
+            ClaimCheck::Any,
         )
         .await
         .expect("release as question");
     assert_eq!(released["status"], "todo", "released back to todo");
     assert_eq!(released["question"], true, "question flag set");
     assert_eq!(
-        store.claim("proj:one", None).await.expect("auto claim"),
+        store
+            .claim("proj:one", None, None)
+            .await
+            .expect("auto claim"),
         None,
         "auto-claim must skip question annotations"
     );
     let answered = store
-        .claim("proj:one", Some("note-2".into()))
+        .claim("proj:one", Some("note-2".into()), None)
         .await
         .expect("claim by id")
         .expect("claimed");
@@ -261,7 +271,12 @@ async fn atomic_claim_monotonic_numbering_question_release_and_screenshots() {
 
     // Complete #2, then remove done scope leaves #3 (in_progress) intact.
     let done = store
-        .complete("proj:one", "note-2".into(), Some("Fixed".into()))
+        .complete(
+            "proj:one",
+            "note-2".into(),
+            Some("Fixed".into()),
+            ClaimCheck::Any,
+        )
         .await
         .expect("complete");
     assert_eq!(done["status"], "done", "marked done");
@@ -373,7 +388,10 @@ async fn numbers_new_annotations_and_keeps_the_number_when_one_is_edited() {
         second["revision"].as_u64() > first["revision"].as_u64(),
         "revision rises"
     );
-    store.claim(PROJECT, Some("a".into())).await.expect("claim");
+    store
+        .claim(PROJECT, Some("a".into()), None)
+        .await
+        .expect("claim");
     let edited = store
         .create(PROJECT, with_comment("a", "  Bigger  "))
         .await
@@ -435,17 +453,23 @@ async fn claims_the_oldest_todo_that_is_not_a_question_and_by_id_only_from_todo(
         store.create(PROJECT, capture(id)).await.expect("create");
     }
     let first = store
-        .claim(PROJECT, None)
+        .claim(PROJECT, None, None)
         .await
         .expect("claim")
         .expect("one");
     assert_eq!(first["id"], "a");
     store
-        .release(PROJECT, "a".into(), Some("Which colour?".into()), true)
+        .release(
+            PROJECT,
+            "a".into(),
+            Some("Which colour?".into()),
+            true,
+            ClaimCheck::Any,
+        )
         .await
         .expect("question");
     let second = store
-        .claim(PROJECT, None)
+        .claim(PROJECT, None, None)
         .await
         .expect("claim")
         .expect("one");
@@ -454,29 +478,29 @@ async fn claims_the_oldest_todo_that_is_not_a_question_and_by_id_only_from_todo(
         (json!("b"), json!("in_progress"))
     );
     assert!(second["claimedAt"].is_string());
-    let conflict = store.claim(PROJECT, Some("b".into())).await;
+    let conflict = store.claim(PROJECT, Some("b".into()), None).await;
     assert!(
         matches!(conflict, Err(AnnotationError::Conflict { .. })),
         "{conflict:?}"
     );
-    let missing = store.claim(PROJECT, Some("zzz".into())).await;
+    let missing = store.claim(PROJECT, Some("zzz".into()), None).await;
     assert!(
         matches!(missing, Err(AnnotationError::NotFound { .. })),
         "{missing:?}"
     );
     let third = store
-        .claim(PROJECT, None)
+        .claim(PROJECT, None, None)
         .await
         .expect("claim")
         .expect("one");
     assert_eq!(third["id"], "c");
     assert_eq!(
-        store.claim(PROJECT, None).await.expect("claim"),
+        store.claim(PROJECT, None, None).await.expect("claim"),
         None,
         "nothing waits"
     );
     let answered = store
-        .claim(PROJECT, Some("a".into()))
+        .claim(PROJECT, Some("a".into()), None)
         .await
         .expect("claim")
         .expect("one");
@@ -492,49 +516,76 @@ async fn completes_and_releases_idempotently_and_only_from_in_progress() {
     store.create(PROJECT, capture("a")).await.expect("a");
     store.create(PROJECT, capture("b")).await.expect("b");
     let early = store
-        .complete(PROJECT, "a".into(), Some("Done".into()))
+        .complete(PROJECT, "a".into(), Some("Done".into()), ClaimCheck::Any)
         .await;
     assert!(
         matches!(early, Err(AnnotationError::Conflict { .. })),
         "{early:?}"
     );
     let unchanged = store
-        .release(PROJECT, "a".into(), Some("Blocked".into()), false)
+        .release(
+            PROJECT,
+            "a".into(),
+            Some("Blocked".into()),
+            false,
+            ClaimCheck::Any,
+        )
         .await
         .expect("release");
     assert_eq!(unchanged["status"], "todo");
     assert!(unchanged.get("summary").is_none());
-    store.claim(PROJECT, Some("a".into())).await.expect("claim");
+    store
+        .claim(PROJECT, Some("a".into()), None)
+        .await
+        .expect("claim");
     let done = store
         .complete(
             PROJECT,
             "a".into(),
             Some("Made it bigger; lint passes.".into()),
+            ClaimCheck::Any,
         )
         .await
         .expect("done");
     assert_eq!(done["status"], "done");
     assert!(done["completedAt"].is_string());
     let again = store
-        .complete(PROJECT, "a".into(), Some("Other".into()))
+        .complete(PROJECT, "a".into(), Some("Other".into()), ClaimCheck::Any)
         .await
         .expect("again");
     assert_eq!(again, done, "unchanged");
-    let late = store.release(PROJECT, "a".into(), None, false).await;
+    let late = store
+        .release(PROJECT, "a".into(), None, false, ClaimCheck::Any)
+        .await;
     assert!(
         matches!(late, Err(AnnotationError::Conflict { .. })),
         "{late:?}"
     );
-    store.claim(PROJECT, Some("b".into())).await.expect("claim");
+    store
+        .claim(PROJECT, Some("b".into()), None)
+        .await
+        .expect("claim");
     let question = store
-        .release(PROJECT, "b".into(), Some("  ".into()), true)
+        .release(
+            PROJECT,
+            "b".into(),
+            Some("  ".into()),
+            true,
+            ClaimCheck::Any,
+        )
         .await;
     assert!(
         matches!(question, Err(AnnotationError::Invalid { .. })),
         "{question:?}"
     );
     let released = store
-        .release(PROJECT, "b".into(), Some("Tests are red.".into()), false)
+        .release(
+            PROJECT,
+            "b".into(),
+            Some("Tests are red.".into()),
+            false,
+            ClaimCheck::Any,
+        )
         .await
         .expect("released");
     assert_eq!(released["status"], "todo");
@@ -545,17 +596,160 @@ async fn completes_and_releases_idempotently_and_only_from_in_progress() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_claim_is_held_by_its_thread_and_only_its_holder_finishes_it() {
+    let (app, store, _dir) = store("claim-holder").await;
+    for id in ["a", "b", "c"] {
+        store.create(PROJECT, capture(id)).await.expect("create");
+    }
+    let held = |thread: &str| ClaimCheck::HeldBy(Some(thread.to_owned()));
+
+    // A claim, by id or the oldest waiting one, records its thread.
+    let claimed = store
+        .claim(PROJECT, Some("a".into()), Some("worker".into()))
+        .await
+        .expect("claim")
+        .expect("one");
+    assert_eq!(claimed["claimedByThreadId"], "worker");
+    let oldest = store
+        .claim(PROJECT, None, Some("other".into()))
+        .await
+        .expect("claim")
+        .expect("one");
+    assert_eq!(
+        (oldest["id"].clone(), oldest["claimedByThreadId"].clone()),
+        (json!("b"), json!("other"))
+    );
+
+    // Another thread's check is refused, and the claim stays.
+    for refused in [
+        store
+            .complete(PROJECT, "a".into(), Some("x".into()), held("other"))
+            .await,
+        store
+            .release(PROJECT, "a".into(), None, false, held("other"))
+            .await,
+        store
+            .release(PROJECT, "a".into(), None, false, ClaimCheck::HeldBy(None))
+            .await,
+    ] {
+        assert_eq!(
+            refused,
+            Err(AnnotationError::NotHolder {
+                id: "a".into(),
+                holder: Some("worker".into()),
+            })
+        );
+    }
+    let still = store.list(PROJECT).await.expect("list");
+    assert_eq!(still["annotations"][0]["status"], "in_progress");
+    assert_eq!(still["annotations"][0]["claimedByThreadId"], "worker");
+
+    // The holder's check completes it and clears the holder.
+    let done = store
+        .complete(PROJECT, "a".into(), Some("Done".into()), held("worker"))
+        .await
+        .expect("complete");
+    assert_eq!(done["status"], "done");
+    assert!(done.get("claimedByThreadId").is_none(), "{done}");
+
+    // A release by the holder clears it too.
+    let released = store
+        .release(PROJECT, "b".into(), None, false, held("other"))
+        .await
+        .expect("release");
+    assert_eq!(released["status"], "todo");
+    assert!(released.get("claimedByThreadId").is_none(), "{released}");
+
+    // A client's release frees any claim.
+    store
+        .claim(PROJECT, Some("c".into()), Some("stuck".into()))
+        .await
+        .expect("claim");
+    let forced = store
+        .release(PROJECT, "c".into(), None, false, ClaimCheck::Any)
+        .await
+        .expect("force release");
+    assert_eq!(forced["status"], "todo");
+    assert!(forced.get("claimedByThreadId").is_none(), "{forced}");
+
+    // A claim without a thread has no holder.
+    let anonymous = store
+        .claim(PROJECT, Some("c".into()), None)
+        .await
+        .expect("claim")
+        .expect("one");
+    assert!(anonymous.get("claimedByThreadId").is_none(), "{anonymous}");
+    store
+        .complete(PROJECT, "c".into(), None, ClaimCheck::HeldBy(None))
+        .await
+        .expect("complete a claim with no holder");
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deleting_a_thread_releases_the_claims_it_holds() {
+    let (app, store, _dir) = store("claim-deleted").await;
+    for id in ["a", "b", "c", "d"] {
+        store.create(PROJECT, capture(id)).await.expect("create");
+    }
+    for (id, thread) in [("a", "gone"), ("b", "gone"), ("c", "kept")] {
+        store
+            .claim(PROJECT, Some(id.into()), Some(thread.into()))
+            .await
+            .expect("claim");
+    }
+    store
+        .complete(
+            PROJECT,
+            "b".into(),
+            None,
+            ClaimCheck::HeldBy(Some("gone".into())),
+        )
+        .await
+        .expect("complete");
+
+    store.thread_deleted("gone").await.expect("thread deleted");
+
+    let list = store.list(PROJECT).await.expect("list");
+    let by_id = |id: &str| {
+        list["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let released = by_id("a");
+    assert_eq!(released["status"], "todo");
+    assert!(released.get("claimedByThreadId").is_none(), "{released}");
+    assert!(released.get("claimedAt").is_none(), "{released}");
+    assert_eq!(by_id("b")["status"], "done", "a done one stays done");
+    assert_eq!(by_id("c")["claimedByThreadId"], "kept");
+    assert_eq!(by_id("d")["status"], "todo");
+    // Nothing held: no change, no error.
+    store.thread_deleted("nobody").await.expect("no claims");
+    app.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn removes_done_ones_or_everything_not_in_progress() {
     let (app, store, _dir) = store("scopes").await;
     for id in ["a", "b", "c"] {
         store.create(PROJECT, capture(id)).await.expect("create");
     }
-    store.claim(PROJECT, Some("a".into())).await.expect("claim");
     store
-        .complete(PROJECT, "a".into(), None)
+        .claim(PROJECT, Some("a".into()), None)
+        .await
+        .expect("claim");
+    store
+        .complete(PROJECT, "a".into(), None, ClaimCheck::Any)
         .await
         .expect("complete");
-    store.claim(PROJECT, Some("b".into())).await.expect("claim");
+    store
+        .claim(PROJECT, Some("b".into()), None)
+        .await
+        .expect("claim");
     let done = store
         .remove(PROJECT, None, Some(AnnotationRemoveInputScope::Done))
         .await
@@ -575,7 +769,10 @@ async fn reloads_records_numbers_and_removals_from_disk() {
     let (app, store, dir) = store("reload").await;
     store.create(PROJECT, capture("a")).await.expect("a");
     store.create(PROJECT, capture("b")).await.expect("b");
-    store.claim(PROJECT, Some("b".into())).await.expect("claim");
+    store
+        .claim(PROJECT, Some("b".into()), None)
+        .await
+        .expect("claim");
     store
         .remove(PROJECT, Some(vec!["a".into()]), None)
         .await
@@ -641,7 +838,7 @@ async fn streams_the_list_on_subscribe_and_after_each_change_in_the_project() {
         .expect("other");
     store.create(PROJECT, capture("a")).await.expect("a");
     assert_eq!(next(&mut lists).await, ["a:todo"]);
-    store.claim(PROJECT, None).await.expect("claim");
+    store.claim(PROJECT, None, None).await.expect("claim");
     assert_eq!(next(&mut lists).await, ["a:in_progress"]);
     app.shutdown().await;
 }
@@ -867,7 +1064,7 @@ async fn no_project_id_leaves_the_annotations_root() {
                 assert_eq!(created["projectId"], id);
             }
             let _ = store.list(id).await;
-            let _ = store.claim(id, None).await;
+            let _ = store.claim(id, None, None).await;
             let _ = store.subscribe(id).await;
             let _ = store.screenshot_path(id, file.to_owned()).await;
             let _ = store.remove(id, Some(vec![file.into()]), None).await;
@@ -1513,16 +1710,22 @@ async fn concurrent_annotation_writes_across_two_pools_avoid_busy_snapshot() {
     let s2 = store2.clone();
     let t1 = tokio::spawn(async move {
         for _ in 0..8 {
-            if let Some(claimed) = s1.claim("p-a", None).await.expect("claim a") {
+            if let Some(claimed) = s1.claim("p-a", None, None).await.expect("claim a") {
                 let id = claimed["id"].as_str().unwrap().to_owned();
-                s1.release("p-a", id.clone(), Some("retry".into()), false)
-                    .await
-                    .expect("release a");
-                s1.claim("p-a", Some(id.clone()))
+                s1.release(
+                    "p-a",
+                    id.clone(),
+                    Some("retry".into()),
+                    false,
+                    ClaimCheck::Any,
+                )
+                .await
+                .expect("release a");
+                s1.claim("p-a", Some(id.clone()), None)
                     .await
                     .expect("reclaim a")
                     .expect("some");
-                s1.complete("p-a", id, Some("done".into()))
+                s1.complete("p-a", id, Some("done".into()), ClaimCheck::Any)
                     .await
                     .expect("complete a");
             }
@@ -1530,9 +1733,9 @@ async fn concurrent_annotation_writes_across_two_pools_avoid_busy_snapshot() {
     });
     let t2 = tokio::spawn(async move {
         for _ in 0..8 {
-            if let Some(claimed) = s2.claim("p-b", None).await.expect("claim b") {
+            if let Some(claimed) = s2.claim("p-b", None, None).await.expect("claim b") {
                 let id = claimed["id"].as_str().unwrap().to_owned();
-                s2.complete("p-b", id, Some("done".into()))
+                s2.complete("p-b", id, Some("done".into()), ClaimCheck::Any)
                     .await
                     .expect("complete b");
             }

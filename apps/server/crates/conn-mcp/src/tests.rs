@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Caller, ClientCaller, McpConfig, McpService, ThreadCaller, ThreadCredentialRequest, catalog,
-    ports::{AnnotationsPort as _, PanelsPort as _},
+    ports::{AnnotationsPort as _, ClaimCheck, PanelsPort as _},
     tools,
 };
 
@@ -2498,10 +2498,90 @@ async fn annotation_tools_claim_complete_and_release_the_callers_annotations() {
     assert_eq!(ids, ["second"]);
     let all = agent.ok("annotations_list", json!({"all": true})).await;
     assert_eq!(all["annotations"].as_array().unwrap().len(), 2);
-    // Each claim names its caller, so a claim without an id skips other threads' annotations.
+    // Each claim names its caller, which then holds the claim.
     assert_eq!(
         *store.claim_callers.lock().unwrap(),
         [thread.clone(), thread.clone(), thread]
+    );
+}
+
+/// A claim is held by the claiming thread. Another thread cannot complete or release it; the
+/// claiming worker's parent can.
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_claims_are_finished_by_their_holder_or_its_parent() {
+    let f = fixture_with_tasks("annotations-owner").await;
+    let store = f.annotations.clone().unwrap();
+    for id in ["one", "two"] {
+        store
+            .create(&project_id(), annotation(id, "Fix it"))
+            .await
+            .unwrap();
+    }
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "full-access", "default").await;
+    let stranger = launch_as_swamp(&mut swamp, "Other", "hang", "full-access", "default").await;
+    let mut orchestrator = Client::open(&f.service, agent_of(&f, &parent)).await;
+    let task = orchestrator
+        .ok("delegate_task", json!({"task": "hang"}))
+        .await;
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    until_provider_turn(&f, &child).await;
+    let mut worker = Client::open(&f.service, agent_of(&f, &child)).await;
+    let mut other = Client::open(&f.service, agent_of(&f, &stranger)).await;
+
+    // The worker's claim is held by the worker's own thread, and the list shows it.
+    let claimed = worker.ok("annotations_claim", json!({"id": "one"})).await;
+    assert_eq!(claimed["annotation"]["claimedByThreadId"], child.as_str());
+    let listed = other.ok("annotations_list", json!({})).await;
+    let one = listed["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "one")
+        .unwrap()
+        .clone();
+    assert_eq!(one["claimedByThreadId"], child.as_str());
+
+    // Another thread can neither complete nor release it.
+    let refused = format!(
+        "Annotation one is claimed by thread {child}. Only that thread or its parent can complete or release it."
+    );
+    assert_eq!(
+        plain_failure(
+            &mut other,
+            "annotations_complete",
+            json!({"id": "one", "summary": "x"})
+        )
+        .await,
+        refused
+    );
+    assert_eq!(
+        plain_failure(&mut other, "annotations_release", json!({"id": "one"})).await,
+        refused
+    );
+
+    // The parent orchestrator completes its worker's claim.
+    let done = orchestrator
+        .ok(
+            "annotations_complete",
+            json!({"id": "one", "summary": "Reviewed."}),
+        )
+        .await;
+    assert_eq!(done["annotation"]["status"], "done");
+    assert!(done["annotation"].get("claimedByThreadId").is_none());
+
+    // And releases another one.
+    worker.ok("annotations_claim", json!({"id": "two"})).await;
+    let released = orchestrator
+        .ok("annotations_release", json!({"id": "two"}))
+        .await;
+    assert_eq!(released["annotation"]["status"], "todo");
+    assert_eq!(
+        *store.checks.lock().unwrap(),
+        [
+            ClaimCheck::HeldBy(Some(child.clone())),
+            ClaimCheck::HeldBy(Some(child))
+        ]
     );
 }
 
@@ -2540,7 +2620,7 @@ async fn annotation_tools_report_a_conflict_and_refuse_callers_outside_a_thread(
     // Still todo: the refused callers claimed nothing.
     assert!(
         store
-            .claim(&project_id(), Some("only".into()))
+            .claim(&project_id(), Some("only".into()), None)
             .await
             .unwrap()
             .is_some()

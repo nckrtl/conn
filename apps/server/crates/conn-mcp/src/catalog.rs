@@ -610,8 +610,28 @@ mod tests {
             ("conn_project_create", "defaultModelSelection"),
             ("conn_project_update", "defaultModelSelection"),
         ] {
-            let options = at(tool, &[key, "options"]);
-            assert_eq!(options, json!({"type": "object"}), "{tool}");
+            let selection = at(tool, &[key]);
+            assert_eq!(
+                selection["properties"]["instanceId"],
+                json!({"type": "string"}),
+                "{tool}"
+            );
+            assert_eq!(
+                selection["properties"]["model"],
+                json!({"type": "string"}),
+                "{tool}"
+            );
+            assert_eq!(
+                selection["properties"]["options"],
+                json!({"type": "object"}),
+                "{tool}"
+            );
+            assert!(selection["properties"].get("provider").is_none(), "{tool}");
+            assert_eq!(
+                selection["required"],
+                json!(["instanceId", "model"]),
+                "{tool}"
+            );
         }
         for options in [
             json!([{"id": "effort", "value": "max"}]),

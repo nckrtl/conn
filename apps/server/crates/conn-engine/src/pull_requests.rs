@@ -477,11 +477,21 @@ pub(crate) fn decide_watch(thread: &Value, command: &Value, now: &str) -> Option
     } else if !watching {
         None
     } else {
-        Some(
-            current
-                .cloned()
-                .unwrap_or_else(|| fresh_watch(existing, now)),
-        )
+        let mut next = current
+            .cloned()
+            .unwrap_or_else(|| fresh_watch(existing, now));
+        if let Some(map) = next.as_object_mut() {
+            match command.get("until").and_then(Value::as_str) {
+                Some("merged") => {
+                    map.insert("until".into(), json!("merged"));
+                }
+                Some("checks") => {
+                    map.remove("until");
+                }
+                _ => {}
+            }
+        }
+        Some(next)
     };
     if watch.as_ref() == current && !changed_links {
         return None;
@@ -810,5 +820,53 @@ mod tests {
             "host": "github.com", "repository": "o/r", "number": 3});
         let updated = decide(&updated, &unlink, NOW).expect("unlinked");
         assert!(updated["linkedPullRequest"].is_null(), "legacy cleared");
+    }
+
+    #[test]
+    fn decide_watch_applies_and_preserves_until() {
+        let thread = json!({"pullRequests": []});
+        let watch_merged = json!({
+            "type": "thread.pull-request.watch",
+            "threadId": "t",
+            "commandId": "c1",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "watching": true,
+            "until": "merged",
+            "link": {"url": "https://github.com/o/r/pull/7", "source": "agent"},
+        });
+        let merged = decide_watch(&thread, &watch_merged, NOW).expect("started with until=merged");
+        assert_eq!(merged["pullRequests"][0]["watch"]["until"], "merged");
+
+        let watch_keep = json!({
+            "type": "thread.pull-request.watch",
+            "threadId": "t",
+            "commandId": "c2",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "watching": true,
+            "link": {"url": "https://github.com/o/r/pull/7", "source": "agent"},
+        });
+        assert_eq!(
+            decide_watch(&merged, &watch_keep, NOW),
+            None,
+            "omitting until preserves merged and is a no-op"
+        );
+
+        let watch_checks = json!({
+            "type": "thread.pull-request.watch",
+            "threadId": "t",
+            "commandId": "c3",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "watching": true,
+            "until": "checks",
+            "link": {"url": "https://github.com/o/r/pull/7", "source": "agent"},
+        });
+        let checks = decide_watch(&merged, &watch_checks, NOW).expect("switched to checks");
+        assert!(checks["pullRequests"][0]["watch"].get("until").is_none());
     }
 }

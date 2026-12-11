@@ -830,6 +830,9 @@ pub(crate) async fn set_watching(cx: &Cx<'_>, args: &Args, watching: bool) -> To
     command.insert("watching".into(), json!(watching));
     command.remove("url");
     if watching {
+        if let Some(until) = args.get("until").and_then(Value::as_str) {
+            command.insert("until".into(), json!(until));
+        }
         command.insert("link".into(), json!({"url": target.url, "source": "agent"}));
     }
     cx.dispatch(Value::Object(command))

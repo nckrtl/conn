@@ -487,7 +487,7 @@ pub fn set_model_selection(
     }))
 }
 
-/// `thread.stop`: stop the running turn.
+/// `thread.stop`: stop the running turn without stopping delegated subagent tasks.
 ///
 /// # Errors
 ///
@@ -498,6 +498,7 @@ pub fn stop_thread(thread_id: &str) -> Result<OrchestrationV2Command, serde_json
         "type": "thread.stop",
         "commandId": new_id("cmd"),
         "threadId": thread_id,
+        "stopDelegatedTasks": false,
     }))
 }
 
@@ -903,7 +904,11 @@ mod tests {
             send_message("t1", "hi", &[], true, Some("run-active")).is_ok(),
             "steer_active dispatch decodes"
         );
-        assert!(stop_thread("t1").is_ok(), "thread.stop decodes");
+        let stop = stop_thread("t1").expect("thread.stop decodes");
+        assert_eq!(
+            conn_contract::to_json(&stop)["stopDelegatedTasks"],
+            json!(false)
+        );
         assert!(
             promote_queued_to_steer("t1", "run-q1", "run-active").is_ok(),
             "queued-message.promote-to-steer decodes"

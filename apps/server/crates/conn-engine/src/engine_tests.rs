@@ -10880,7 +10880,12 @@ async fn stopping_a_parent_stops_its_children_without_a_wake() {
     }
     dispatch(
         &engine,
-        json!({"type": "thread.stop", "commandId": "s1", "threadId": "t1"}),
+        json!({
+            "type": "thread.stop",
+            "commandId": "s1",
+            "threadId": "t1",
+            "stopDelegatedTasks": true,
+        }),
     )
     .await;
     run_to_end(&engine, child, &format!("run:{child}:1")).await;
@@ -10892,6 +10897,151 @@ async fn stopping_a_parent_stops_its_children_without_a_wake() {
         run_statuses(&parent).len(),
         1,
         "a stopped parent gets no wake"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_a_parent_preserves_local_subagent_and_delivers_completion() {
+    for (name, stop_cmd) in [
+        (
+            "delegate-stop-preserve-omitted",
+            json!({"type": "thread.stop", "commandId": "s1", "threadId": "t1"}),
+        ),
+        (
+            "delegate-stop-preserve-false",
+            json!({
+                "type": "thread.stop",
+                "commandId": "s1",
+                "threadId": "t1",
+                "stopDelegatedTasks": false,
+            }),
+        ),
+    ] {
+        let db = TempDb::new(name);
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, message("t1", "c2", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        dispatch(&engine, delegate("d1", "question", Some("settled_only"))).await;
+        let child = "thread:delegated-task:d1";
+        until_question(&engine, child).await;
+
+        dispatch(&engine, stop_cmd).await;
+        let parent = run_to_end(&engine, "t1", "run:t1:1").await;
+        assert_eq!(parent["runs"][0]["status"], "interrupted", "{name}");
+        let row = &parent["subagents"][0];
+        assert_eq!(row["status"], "running", "{name}: {row}");
+        assert!(row["cancelledRunId"].is_null(), "{name}: {row}");
+
+        // Let the surviving child finish; its completion wakes the now-idle stopped parent.
+        dispatch(
+            &engine,
+            json!({
+                "type": "runtime-request.respond",
+                "commandId": "c3",
+                "threadId": child,
+                "requestId": format!("question:run:{child}:1"),
+                "answers": {"q": "done"},
+            }),
+        )
+        .await;
+        run_to_end(&engine, child, &format!("run:{child}:1")).await;
+        let parent = run_to_end(&engine, "t1", "run:t1:2").await;
+        let row = &parent["subagents"][0];
+        assert_eq!(row["status"], "completed", "{name}: {row}");
+        assert_eq!(
+            row["completionDelivery"]["state"], "delivered",
+            "{name}: {row}"
+        );
+        assert_eq!(parent["runs"][1]["status"], "completed", "{name}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delegated_task_cancel_cascades_to_children_and_grandchildren() {
+    let db = TempDb::new("delegate-cancel-cascade");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+    dispatch(&engine, delegate("d1", "hang", Some("always"))).await;
+    let child = "thread:delegated-task:d1";
+    let mut child_stream = engine
+        .subscribe_thread(from_json(json!({"threadId": child})).unwrap())
+        .await
+        .unwrap();
+    next(&mut child_stream).await;
+    loop {
+        let item = next(&mut child_stream).await;
+        if item["event"]["type"] == "provider-turn.updated" {
+            break;
+        }
+    }
+    dispatch(
+        &engine,
+        json!({
+            "type": "delegated_task.request",
+            "commandId": "g1",
+            "parentThreadId": child,
+            "parentRunId": format!("run:{child}:1"),
+            "parentNodeId": format!("node:run:{child}:1:root"),
+            "task": "hang",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-4-6"},
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "completionWake": "always",
+            "createdBy": "agent",
+            "creationSource": "mcp",
+        }),
+    )
+    .await;
+    let grandchild = "thread:delegated-task:g1";
+    let mut grandchild_stream = engine
+        .subscribe_thread(from_json(json!({"threadId": grandchild})).unwrap())
+        .await
+        .unwrap();
+    next(&mut grandchild_stream).await;
+    loop {
+        let item = next(&mut grandchild_stream).await;
+        if item["event"]["type"] == "provider-turn.updated" {
+            break;
+        }
+    }
+
+    engine
+        .cancel_delegated_task(json!({
+            "commandId": "cancel-d1",
+            "parentThreadId": "t1",
+            "taskId": "node:delegated-task:d1",
+            "threadId": child,
+            "reason": null,
+            "modeLimit": null,
+        }))
+        .await
+        .unwrap();
+
+    run_to_end(&engine, grandchild, &format!("run:{grandchild}:1")).await;
+    let child_proj = run_to_end(&engine, child, &format!("run:{child}:1")).await;
+    assert_eq!(child_proj["subagents"][0]["status"], "interrupted");
+    assert_eq!(
+        child_proj["subagents"][0]["completionDelivery"]["state"],
+        "disposed"
+    );
+    let parent = projection(&engine, "t1").await;
+    assert_eq!(parent["subagents"][0]["status"], "interrupted");
+    assert_eq!(
+        parent["subagents"][0]["completionDelivery"]["state"],
+        "disposed"
     );
 }
 
@@ -15745,10 +15895,16 @@ async fn a_remote_task_is_recorded_completed_and_owes_a_stop() {
             .is_err()
     );
 
-    // Stopping the parent owes the finished task's thread there a stop.
+    // Stopping the parent with stopDelegatedTasks owes the finished task's thread there a stop.
     dispatch(
         &engine,
-        json!({"type": "thread.stop", "commandId": "s1", "threadId": "t1", "reason": "enough"}),
+        json!({
+            "type": "thread.stop",
+            "commandId": "s1",
+            "threadId": "t1",
+            "reason": "enough",
+            "stopDelegatedTasks": true,
+        }),
     )
     .await;
     let p = projection(&engine, "t1").await;
@@ -15813,7 +15969,12 @@ async fn a_parent_stop_interrupts_an_open_remote_task() {
         .unwrap();
     dispatch(
         &engine,
-        json!({"type": "thread.stop", "commandId": "s1", "threadId": "t1"}),
+        json!({
+            "type": "thread.stop",
+            "commandId": "s1",
+            "threadId": "t1",
+            "stopDelegatedTasks": true,
+        }),
     )
     .await;
     let p = projection(&engine, "t1").await;
@@ -15823,6 +15984,73 @@ async fn a_parent_stop_interrupts_an_open_remote_task() {
     assert_eq!(row["completionDelivery"]["state"], "disposed");
     // Its follower still owes the stop there.
     assert_eq!(engine.open_remote_tasks(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_a_parent_preserves_remote_subagent_and_delivers_completion() {
+    for (name, stop_cmd) in [
+        (
+            "remote-stop-preserve-omitted",
+            json!({"type": "thread.stop", "commandId": "s1", "threadId": "t1"}),
+        ),
+        (
+            "remote-stop-preserve-false",
+            json!({
+                "type": "thread.stop",
+                "commandId": "s1",
+                "threadId": "t1",
+                "stopDelegatedTasks": false,
+            }),
+        ),
+    ] {
+        let db = TempDb::new(name);
+        let (engine, _) = open(&db);
+        dispatch(&engine, create("t1", "c1")).await;
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, message("t1", "c2", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        engine
+            .remote_task(remote(
+                "r1",
+                "delegated_task.remote.request",
+                json!({
+                    "parentRunId": "run:t1:1", "parentNodeId": "node:run:t1:1:root", "task": "x",
+                    "driver": "remote", "modelSelection": {"instanceId": "claudeAgent", "model": "m"},
+                    "remoteChild": {"environmentId": "env:b", "threadId": "thread:b", "label": "B"},
+                }),
+            ))
+            .await
+            .unwrap();
+
+        dispatch(&engine, stop_cmd).await;
+        let p = run_to_end(&engine, "t1", "run:t1:1").await;
+        let row = &p["subagents"][0];
+        assert_eq!(row["status"], "running", "{name}: {row}");
+        assert!(row["cancelledRunId"].is_null(), "{name}: {row}");
+
+        let task = row["id"].as_str().unwrap().to_owned();
+        engine
+            .remote_task(remote(
+                "rc1",
+                "delegated_task.remote.complete",
+                json!({"taskId": task, "status": "completed", "result": "done remotely"}),
+            ))
+            .await
+            .unwrap();
+        let p = run_to_end(&engine, "t1", "run:t1:2").await;
+        let row = &p["subagents"][0];
+        assert_eq!(row["status"], "completed", "{name}: {row}");
+        assert_eq!(row["result"], "done remotely", "{name}: {row}");
+        assert_eq!(
+            row["completionDelivery"]["state"], "delivered",
+            "{name}: {row}"
+        );
+        assert_eq!(p["runs"][1]["status"], "completed", "{name}");
+    }
 }
 
 /// `provider.uploadFeedback` (T3's `ws.ts` handler): an unknown thread, a thread before its

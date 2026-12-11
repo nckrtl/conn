@@ -181,13 +181,17 @@ fn annotation_row(
 }
 
 /// The page an annotation was pinned on, short: host and path for a browser pin
-/// (`localhost:3000/settings`), else its path or device label.
+/// (`localhost:3000/settings`), the file's path for a pin on a project file, else its path or
+/// device label.
 #[must_use]
 pub fn annotation_page_label(record: &AnnotationRecord) -> Option<String> {
     fn non_empty(s: &Option<String>) -> Option<&str> {
         s.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
     if let Some(url) = non_empty(&record.url) {
+        if let Some(path) = crate::annotations::file_annotation_path(url) {
+            return Some(path.to_owned());
+        }
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
         let rest = rest.split(['?', '#']).next().unwrap_or(rest);
         let rest = rest.strip_suffix('/').unwrap_or(rest);

@@ -1565,10 +1565,12 @@ dependencies = [
 name = "conn-panel-files"
 version = "0.1.0"
 dependencies = [
+ "conn-annotations",
  "conn-client",
  "conn-contract",
  "conn-image-cache",
  "conn-panel-browser",
+ "conn-state",
  "conn-theme",
  "conn-ui",
  "gpui-kit",

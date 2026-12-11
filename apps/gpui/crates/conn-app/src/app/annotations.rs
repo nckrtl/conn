@@ -152,7 +152,7 @@ impl ConnApp {
     }
 
     /// The thread (or draft) that owns the panel an annotation action came from: the one holding
-    /// browser tab `browser`, else the panel on screen (the Device panel).
+    /// browser tab `browser`, else the panel on screen (the Device panel, or Files).
     pub(super) fn annotation_owner(&self, browser: Option<BrowserTabId>) -> Option<PanelOwner> {
         match browser {
             Some(id) => self

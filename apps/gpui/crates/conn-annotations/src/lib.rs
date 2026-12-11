@@ -82,6 +82,8 @@ impl std::fmt::Debug for CreateReply {
 pub enum AnnotationSubject {
     Page,
     Device,
+    /// A diagram drawn from a project file (the Files panel's Mermaid view).
+    Diagram,
 }
 
 impl AnnotationSubject {
@@ -89,6 +91,7 @@ impl AnnotationSubject {
         match self {
             Self::Page => "page",
             Self::Device => "screen",
+            Self::Diagram => "diagram",
         }
     }
 
@@ -96,12 +99,13 @@ impl AnnotationSubject {
         match self {
             Self::Page => "browser-ann",
             Self::Device => "device-ann",
+            Self::Diagram => "diagram-ann",
         }
     }
 
     fn matches_record(self, record: &AnnotationRecord) -> bool {
         match self {
-            Self::Page => record.source != Some(AnnotationRecordSource::Device),
+            Self::Page | Self::Diagram => record.source != Some(AnnotationRecordSource::Device),
             Self::Device => record.source == Some(AnnotationRecordSource::Device),
         }
     }
@@ -882,7 +886,7 @@ pub fn render_queue_popover(
                 .or(record.pathname.as_deref())
                 .unwrap_or("")
                 .to_owned();
-            if state.subject == AnnotationSubject::Page
+            if state.subject != AnnotationSubject::Device
                 && record.source == Some(AnnotationRecordSource::Device)
             {
                 if subtitle.is_empty() {
@@ -1009,6 +1013,9 @@ pub fn render_queue_popover(
     let annotate_subline = match state.subject {
         AnnotationSubject::Page => "Click elements on the page to leave an annotation".to_owned(),
         AnnotationSubject::Device => "Click the screen to leave an annotation".to_owned(),
+        AnnotationSubject::Diagram => {
+            "Click a step in the diagram to leave an annotation".to_owned()
+        }
     };
     card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
         v_flex()
@@ -1330,6 +1337,7 @@ pub fn render_pin_composer(
 
     let mut card = v_flex()
         .id("annotation-pin-composer")
+        .test_support()
         .a11y_group("annotations.composer", "New annotation")
         .absolute()
         .left(px(left))

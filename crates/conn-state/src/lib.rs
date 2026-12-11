@@ -66,8 +66,9 @@ pub use conn_contract::{
 pub use crate::agent_wakeups::{AgentWakeup, CLAUDE_WAKEUP_TASK_ID, WakeupContext, WakeupKind};
 pub use crate::annotations::{
     AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState, DetectedDomElement,
-    DetectedPoint, DetectedRect, annotation_state, build_browser_annotation_capture,
-    build_device_annotation_capture, count_annotations,
+    DetectedPoint, DetectedRect, FILE_ANNOTATION_SCHEME, annotation_state,
+    build_browser_annotation_capture, build_device_annotation_capture, count_annotations,
+    file_annotation_path, file_annotation_url,
 };
 pub use crate::queue::{
     ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE, ANNOTATIONS_REMOVE, ANNOTATIONS_UPDATE, AnnotationRow,

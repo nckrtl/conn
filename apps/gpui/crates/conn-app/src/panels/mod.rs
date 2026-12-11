@@ -171,9 +171,9 @@ pub(crate) enum RightPanelEvent {
     InsertMention(String),
     /// A surface asked to send an agent prompt to the active thread (e.g. PR agent actions).
     SendPrompt(String),
-    /// Browser or Device panel emitted a project annotation action. `browser` is the browser
-    /// tab it came from (`None`: the Device panel, or the declarative browser), so the shell can
-    /// name the thread that owns that tab.
+    /// Browser, Device or Files panel emitted a project annotation action. `browser` is the
+    /// browser tab it came from (`None`: the Device panel, a drawn Mermaid chart in Files, or the
+    /// declarative browser), so the shell can name the thread that owns that tab.
     Annotation {
         browser: Option<BrowserTabId>,
         action: annotations::AnnotationAction,
@@ -543,6 +543,18 @@ impl RightPanel {
                         from: None,
                     });
                 }
+            },
+        )
+        .detach();
+        // A pin on a drawn Mermaid chart belongs to the thread whose files the panel shows:
+        // the shown thread, as for the Device panel.
+        cx.subscribe(
+            &files,
+            |_, _, action: &annotations::AnnotationAction, cx| {
+                cx.emit(RightPanelEvent::Annotation {
+                    browser: None,
+                    action: action.clone(),
+                });
             },
         )
         .detach();
@@ -2461,7 +2473,8 @@ impl RightPanel {
             .unwrap_or_default()
     }
 
-    /// Syncs the active project's live annotations into Browser and Device.
+    /// Syncs the active project's live annotations into Browser, Device and Files (a drawn
+    /// Mermaid chart's pins).
     pub fn set_annotations(
         &mut self,
         annotations: Vec<conn_state::AnnotationRecord>,
@@ -2470,6 +2483,9 @@ impl RightPanel {
     ) {
         self.annotations = Some((annotations.clone(), project_ready));
         self.refresh_shown_browser(cx);
+        self.files.update(cx, |files, cx| {
+            files.sync_annotations(annotations.clone(), project_ready, cx);
+        });
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| {
                 p.sync_annotations(annotations, project_ready, cx);

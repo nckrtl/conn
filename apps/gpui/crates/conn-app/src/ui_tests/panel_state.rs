@@ -661,7 +661,9 @@ fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
     // The project becomes ready while A shows.
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
-        panel.update(cx, |p, cx| p.set_annotations(Vec::new(), true, cx));
+        panel.update(cx, |p, cx| {
+            p.set_annotations(Vec::new(), Default::default(), true, cx)
+        });
     });
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
     render_frames(cx, window);
@@ -673,7 +675,9 @@ fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
     );
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
-        panel.update(cx, |p, cx| p.set_annotations(Vec::new(), false, cx));
+        panel.update(cx, |p, cx| {
+            p.set_annotations(Vec::new(), Default::default(), false, cx)
+        });
     });
     assert_eq!(scripts(cx), before, "nor while its panel stays closed");
 
@@ -709,7 +713,9 @@ fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
     let push = |cx: &mut TestAppContext, project_ready: bool| {
         cx.update(|cx| {
             let panel = app.read(cx).right_panel_for_test().clone();
-            panel.update(cx, |p, cx| p.set_annotations(Vec::new(), project_ready, cx));
+            panel.update(cx, |p, cx| {
+                p.set_annotations(Vec::new(), Default::default(), project_ready, cx)
+            });
         });
     };
     assert_eq!(project(cx, &parity).as_deref(), Some("proj-parity"));

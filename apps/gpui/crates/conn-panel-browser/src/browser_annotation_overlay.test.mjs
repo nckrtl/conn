@@ -1962,3 +1962,42 @@ test("an image that loads above the element in a scroll pane moves its pin", { s
     await page.until(async () => (await watched(page)).loads === 0, "load and font listeners released when annotate mode ends");
   }, "/media", { untilReady: true }),
 );
+
+test("a pin in progress names the thread that claimed it", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    await annotate(page, "#page-target", "claimed pin");
+    // Conn's list reply carries `connClaimedBy` on an annotation in progress.
+    page.submitted[0] = {
+      ...page.submitted[0],
+      status: "in_progress",
+      revision: 2,
+      claimedByThreadId: "thread-1",
+      connClaimedBy: "Fix the header",
+    };
+    await page.evaluate("window.__connAnnotationsChanged()");
+    const marker = () =>
+      page.evaluate(`(() => {
+        const pin = document.getElementById("conn-annotation-host")?.shadowRoot
+          ?.querySelector("[data-annotation-marker]");
+        return pin && { title: pin.title, label: pin.getAttribute("aria-label") };
+      })()`);
+    const claimed = await page.until(async () => {
+      const now = await marker();
+      return now && now.title.startsWith("In progress") ? now : null;
+    }, "the pin in progress");
+    assert.equal(claimed.title, "In progress (claimed by Fix the header): claimed pin");
+    assert.equal(claimed.label, "In progress annotation 1, claimed by Fix the header");
+
+    // Released: back to waiting, no claimer.
+    const { connClaimedBy: _, claimedByThreadId: __, ...released } = page.submitted[0];
+    page.submitted[0] = { ...released, status: "todo", revision: 3 };
+    await page.evaluate("window.__connAnnotationsChanged()");
+    const waiting = await page.until(async () => {
+      const now = await marker();
+      return now && now.title === "claimed pin" ? now : null;
+    }, "the released pin");
+    assert.equal(waiting.label, "Edit annotation 1");
+  }),
+);

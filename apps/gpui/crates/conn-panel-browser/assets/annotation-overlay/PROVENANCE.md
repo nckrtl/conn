@@ -52,6 +52,11 @@
   metadata list hides `connAnchor`. Conn Server keeps `metadata` in the annotation payload, so no contract changed.
   Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
+- **The claiming thread on a pin in progress** (the pin's `title` and `aria-label`). Conn's `list` reply adds
+  `connClaimedBy`, the title of the thread that holds the claim, to an annotation in progress. Its pin reads
+  `In progress (claimed by <title>): <comment>`.
+  Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
+
 ## Bridge contract expected by `inject.js`
 
 Provided by `crates/conn-panel-browser/src/browser_overlay_bridge.js` over CEF's suppressed `__CONN_OVERLAY_RPC__:` console bridge:

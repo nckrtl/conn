@@ -208,12 +208,6 @@ impl ConnApp {
         self.handle_annotation_action(action, owner, cx);
     }
 
-    /// Test helper: the pin ids draft `draft_id` keeps until it launches.
-    #[must_use]
-    pub(crate) fn draft_annotation_pins_for_test(&self, draft_id: &str) -> Vec<String> {
-        self.draft_annotation_pins.ids(draft_id).to_vec()
-    }
-
     /// Test helper: injects a synthetic [`ThreadState`], selects it, and syncs the chat timeline.
     pub(crate) fn set_thread_for_test(
         &mut self,

@@ -65,16 +65,18 @@ pub use conn_contract::{
 
 pub use crate::agent_wakeups::{AgentWakeup, CLAUDE_WAKEUP_TASK_ID, WakeupContext, WakeupKind};
 pub use crate::annotations::{
-    AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState, DetectedDomElement,
-    DetectedPoint, DetectedRect, FILE_ANNOTATION_SCHEME, annotation_state,
-    build_browser_annotation_capture, build_device_annotation_capture, count_annotations,
+    AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState, ClaimChange, ClaimerTitles,
+    DetectedDomElement, DetectedPoint, DetectedRect, FILE_ANNOTATION_SCHEME, UNKNOWN_CLAIMER,
+    annotation_claimer, annotation_state, build_browser_annotation_capture,
+    build_device_annotation_capture, claim_changes, claimer_titles, count_annotations,
     file_annotation_path, file_annotation_url,
 };
 pub use crate::queue::{
-    ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE, ANNOTATIONS_REMOVE, ANNOTATIONS_UPDATE, AnnotationRow,
-    DraftAnnotationPins, QueueRequest, QueueRow, QueueRowKind, QueuedAnnotation,
-    QueuedAnnotationRun, annotation_page_label, create_annotation_in_thread, enqueue_annotations,
-    move_down, move_up, reorder_to, send_now,
+    ANNOTATIONS_CLAIM, ANNOTATIONS_COMPLETE, ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE,
+    ANNOTATIONS_RELEASE, ANNOTATIONS_REMOVE, ANNOTATIONS_UPDATE, AnnotationRow, QueueRequest,
+    QueueRow, QueueRowKind, QueuedAnnotation, QueuedAnnotationRun, annotation_page_label,
+    claim_change_request, create_annotation, enqueue_annotations, move_down, move_up, reorder_to,
+    send_now,
 };
 pub use crate::scheduled::{
     DEFAULT_WEBHOOK_SIGNATURE_HEADER, DEFAULT_WEBHOOK_SIGNATURE_PREFIX,

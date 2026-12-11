@@ -47,11 +47,12 @@ impl FilesPanel {
     pub fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
+        claimers: conn_state::ClaimerTitles,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
         let was_annotating = self.annotations.annotating;
-        self.annotations.sync(annotations, project_ready);
+        self.annotations.sync(annotations, claimers, project_ready);
         if was_annotating && !self.annotations.annotating {
             self.diagram_pin.anchor = None;
             self.run_diagram_script(&mermaid::annotating_script(false), cx);
@@ -91,6 +92,7 @@ impl FilesPanel {
         };
         let pins = mermaid::pins(
             &self.annotations.annotations,
+            &self.annotations.claimers,
             path,
             self.annotations.annotating,
         );
@@ -379,6 +381,15 @@ impl FilesPanel {
                     entity.update(cx, |this, cx| {
                         this.annotations.confirming_remove = false;
                         cx.emit(AnnotationAction::Remove { ids });
+                        cx.notify();
+                    });
+                })
+            },
+            on_change_claim: {
+                let entity = entity.clone();
+                Rc::new(move |id, change, _, cx| {
+                    entity.update(cx, |_this, cx| {
+                        cx.emit(AnnotationAction::ChangeClaim { id, change });
                         cx.notify();
                     });
                 })

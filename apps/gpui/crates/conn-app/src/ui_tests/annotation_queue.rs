@@ -1,7 +1,10 @@
-//! Annotations are queued messages: a pin made in a thread's Browser, Device or Files panel (a
-//! drawn Mermaid chart) is created queued in that thread, shows as a row of the queue pile with the message rows, and its row's
-//! actions reach the annotation (`annotations.remove`, `annotations.update`). A new-thread
-//! draft's pins queue once the thread launches. There is no annotation strip and no Watch.
+//! Annotations are claimed, not queued: a pin made in a thread's Browser, Device or Files panel
+//! (a drawn Mermaid chart) is saved in that thread's project without a thread, and the
+//! annotation popover claims, releases and completes it (`annotations.claim`, `.release`,
+//! `.complete`). An older server's annotation runs still show as rows of the queue pile with the
+//! message rows, and a row's actions reach the annotation (`annotations.remove`,
+//! `annotations.update`). Nothing queues a draft's pins. There is no annotation strip and no
+//! Watch.
 
 use std::time::Duration;
 
@@ -223,11 +226,21 @@ pub(super) enum Seen {
     Subscribe(String),
     /// An interrupt that ends a project's `annotations.subscribe` stream.
     Cancel(String),
-    /// `annotations.create` for a project, queued in a thread or not.
+    /// `annotations.create` for a project, and the thread it named (none since claims).
     Create {
         project: String,
         thread: Option<String>,
     },
+    /// `annotations.claim` of one annotation for a thread.
+    Claim {
+        project: String,
+        id: String,
+        thread: String,
+    },
+    /// `annotations.release` of one annotation.
+    Release { project: String, id: String },
+    /// `annotations.complete` of one annotation.
+    Complete { project: String, id: String },
     /// `annotations.remove` for a project.
     Remove { project: String, ids: Vec<String> },
     /// `annotations.update` of one annotation's comment.
@@ -236,7 +249,7 @@ pub(super) enum Seen {
         id: String,
         comment: String,
     },
-    /// `annotations.enqueue` of annotations in a thread.
+    /// `annotations.enqueue` of annotations in a thread. Retired: the desktop never sends it.
     Enqueue {
         project: String,
         thread: String,
@@ -254,14 +267,17 @@ pub(super) enum DispatchReply {
     Refuse(Duration),
 }
 
-/// How a loopback server answers `annotations.create`.
+/// How a loopback server answers `annotations.create`, `.claim`, `.release` and `.complete`.
 #[derive(Clone, Copy)]
 pub(super) enum CreateMode {
     /// Saves it, after `delay`.
     Accept(Duration),
-    /// Refuses a create with a thread, as a session without `orchestration:operate` is.
-    RefuseQueueing,
+    /// Refuses every one of them.
+    Refuse,
 }
+
+/// The reason a [`CreateMode::Refuse`] server gives.
+const REFUSAL: &str = "The annotation store is read-only.";
 
 /// A loopback `conn-server` that reports what it hears and answers commands and annotation
 /// calls; annotation streams stay open without items.
@@ -317,9 +333,8 @@ fn spawn_server(
                             };
                             let _ = seen.send(Seen::Tag(req.tag.clone()));
                             let payload = req.payload.clone();
-                            let text = |key: &str| {
-                                payload[key].as_str().unwrap_or_default().to_owned()
-                            };
+                            let text =
+                                |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
                             let strings = |key: &str| -> Vec<String> {
                                 payload[key]
                                     .as_array()
@@ -336,13 +351,19 @@ fn spawn_server(
                                 request_id,
                                 exit: conn_ws::Exit::success(value),
                             };
+                            let refuse = |request_id| conn_ws::FromServer::Exit {
+                                request_id,
+                                exit: conn_ws::Exit::fail(json!({
+                                    "_tag": "AnnotationsCreateError",
+                                    "message": REFUSAL,
+                                })),
+                            };
                             match req.tag.as_str() {
                                 "orchestration.dispatchCommand" => {
                                     let _ = seen.send(Seen::Dispatch(req.payload));
                                     match reply {
                                         DispatchReply::Accept => {
-                                            let _ = out_tx
-                                                .send(ok(req.id, json!({"sequence": 1})));
+                                            let _ = out_tx.send(ok(req.id, json!({"sequence": 1})));
                                         }
                                         DispatchReply::Refuse(delay) => {
                                             let out_tx = out_tx.clone();
@@ -370,7 +391,6 @@ fn spawn_server(
                                 }
                                 "annotations.create" => {
                                     let thread = payload["threadId"].as_str().map(str::to_owned);
-                                    let queued = thread.is_some();
                                     let id = payload["annotation"]["id"]
                                         .as_str()
                                         .unwrap_or("created")
@@ -392,16 +412,8 @@ fn spawn_server(
                                     );
                                     let out_tx = out_tx.clone();
                                     match create {
-                                        CreateMode::RefuseQueueing if queued => {
-                                            let _ = out_tx.send(conn_ws::FromServer::Exit {
-                                                request_id: req.id,
-                                                exit: conn_ws::Exit::fail(json!({
-                                                    "_tag": "EnvironmentAuthorizationError",
-                                                    "message": "The authenticated token is missing \
-                                                                required scope: orchestration:operate.",
-                                                    "requiredPermission": "orchestration:operate",
-                                                })),
-                                            });
+                                        CreateMode::Refuse => {
+                                            let _ = out_tx.send(refuse(req.id));
                                         }
                                         CreateMode::Accept(delay) => {
                                             tokio::spawn(async move {
@@ -409,10 +421,46 @@ fn spawn_server(
                                                 let _ = out_tx.send(ok(req.id, created));
                                             });
                                         }
-                                        CreateMode::RefuseQueueing => {
-                                            let _ = out_tx.send(ok(req.id, created));
-                                        }
                                     }
+                                }
+                                tag @ ("annotations.claim"
+                                | "annotations.release"
+                                | "annotations.complete") => {
+                                    let id = text("id");
+                                    let (event, status) = match tag {
+                                        "annotations.claim" => (
+                                            Seen::Claim {
+                                                project,
+                                                id: id.clone(),
+                                                thread: text("threadId"),
+                                            },
+                                            AnnotationStatus::InProgress,
+                                        ),
+                                        "annotations.release" => (
+                                            Seen::Release {
+                                                project,
+                                                id: id.clone(),
+                                            },
+                                            AnnotationStatus::Todo,
+                                        ),
+                                        _ => (
+                                            Seen::Complete {
+                                                project,
+                                                id: id.clone(),
+                                            },
+                                            AnnotationStatus::Done,
+                                        ),
+                                    };
+                                    let _ = seen.send(event);
+                                    let _ = out_tx.send(match create {
+                                        CreateMode::Refuse => refuse(req.id),
+                                        CreateMode::Accept(_) => ok(
+                                            req.id,
+                                            json!({"annotation": conn_contract::to_json(
+                                                &record(&id, status, false),
+                                            )}),
+                                        ),
+                                    });
                                 }
                                 "annotations.remove" => {
                                     let _ = seen.send(Seen::Remove {
@@ -511,6 +559,9 @@ fn annotation_calls(log: &[Seen]) -> Vec<Seen> {
                     | Seen::Remove { .. }
                     | Seen::Update { .. }
                     | Seen::Enqueue { .. }
+                    | Seen::Claim { .. }
+                    | Seen::Release { .. }
+                    | Seen::Complete { .. }
             )
         })
         .cloned()
@@ -676,11 +727,28 @@ fn overlay_replies(cx: &mut TestAppContext, page: &Page) -> Vec<(String, Result<
 // Creating a pin.
 // ---------------------------------------------------------------------------------------------
 
-/// A pin made in a thread's browser tab is created queued in that thread. Conn Server starts it
-/// at once on an idle thread, so its row never waits in the pile; a pin that waits behind a
-/// running turn shows as an annotation row.
+/// Waits for the overlay of `page` to hear back, and returns its replies.
+fn wait_for_overlay_replies(
+    cx: &mut TestAppContext,
+    mounted: &Mounted,
+    page: &Page,
+) -> Vec<(String, Result<Value, String>)> {
+    let mut replies = Vec::new();
+    for _ in 0..60 {
+        render_frames(cx, mounted.window);
+        replies = overlay_replies(cx, page);
+        if !replies.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    replies
+}
+
+/// A pin made in a thread's browser tab is saved in that thread's project and queues nowhere:
+/// `annotations.create` names no thread, and no run joins the pile.
 #[gpui_kit::test]
-fn a_pin_in_a_threads_browser_tab_queues_in_that_thread(cx: &mut TestAppContext) {
+fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(
         cx,
         DispatchReply::Accept,
@@ -692,26 +760,18 @@ fn a_pin_in_a_threads_browser_tab_queues_in_that_thread(cx: &mut TestAppContext)
         *e == Seen::Subscribe(PROJECT.to_owned())
     });
 
-    // Idle: the server queues and starts it in the same call.
-    mounted.show(cx, THREAD, queued_thread(THREAD, false, &[]));
+    mounted.show(cx, THREAD, queued_thread(THREAD, true, &[]));
     submit_pin(cx, &page, "1", "ann-new", "Make the save button blue");
     let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         created,
         Seen::Create {
             project: PROJECT.to_owned(),
-            thread: Some(THREAD.to_owned()),
+            thread: None,
         },
-        "annotations.create carries the thread that owns the tab"
+        "annotations.create names no thread: a thread claims the pin"
     );
-    for _ in 0..40 {
-        render_frames(cx, mounted.window);
-        if !overlay_replies(cx, &page).is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let replies = overlay_replies(cx, &page);
+    let replies = wait_for_overlay_replies(cx, &mounted, &page);
     assert_eq!(replies.len(), 1, "the overlay hears back once");
     assert_eq!(replies[0].0, "1");
     assert_eq!(
@@ -719,44 +779,19 @@ fn a_pin_in_a_threads_browser_tab_queues_in_that_thread(cx: &mut TestAppContext)
         Some("ann-new"),
         "the overlay gets the saved annotation, so its pin stays"
     );
-    // The run the server started is the thread's turn, not a queued row.
-    let mut started = queued_thread(THREAD, true, &[]);
-    started.revision += 1;
-    mounted.show(cx, THREAD, started);
+    let calls = annotation_calls(&quiet(cx, &seen));
+    assert!(calls.is_empty(), "nothing queues the pin: {calls:?}");
     assert!(
         mounted.rows(cx).is_empty(),
-        "a started run is not in the pile"
-    );
-
-    // Busy: the next pin waits in the pile, as an annotation row with its comment.
-    submit_pin(cx, &page, "2", "ann-next", "Then fix the footer");
-    wait_for(cx, &seen, &mut log, |e| {
-        *e == Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: Some(THREAD.to_owned()),
-        }
-    });
-    mounted.show(
-        cx,
-        THREAD,
-        queued_thread(
-            THREAD,
-            true,
-            &[Queued::Annotation("ann-next", 2, "Then fix the footer")],
-        ),
-    );
-    assert_eq!(mounted.rows(cx), vec![(queued_run_id(0), true)]);
-    assert_eq!(
-        mounted.row_labels(cx),
-        vec!["Annotation 1 of 1: Then fix the footer".to_owned()]
+        "no annotation row joins the pile"
     );
     assert_eq!(mounted.error(cx), None);
 }
 
-/// A pin on a drawn Mermaid chart in Files queues in the thread whose files the panel shows,
-/// keyed to the file, the way a browser pin queues in its tab's thread.
+/// A pin on a drawn Mermaid chart in Files is saved in the project of the thread whose files the
+/// panel shows, keyed to the file, the way a browser pin is.
 #[gpui_kit::test]
-fn a_pin_on_a_files_diagram_queues_in_the_shown_thread(cx: &mut TestAppContext) {
+fn a_pin_on_a_files_diagram_is_saved_in_the_shown_threads_project(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(
         cx,
         DispatchReply::Accept,
@@ -803,9 +838,9 @@ fn a_pin_on_a_files_diagram_queues_in_the_shown_thread(cx: &mut TestAppContext) 
         created,
         Seen::Create {
             project: PROJECT.to_owned(),
-            thread: Some(THREAD.to_owned()),
+            thread: None,
         },
-        "annotations.create carries the thread whose files the panel shows"
+        "annotations.create goes to the project of the thread whose files the panel shows"
     );
     for _ in 0..40 {
         render_frames(cx, mounted.window);
@@ -821,91 +856,23 @@ fn a_pin_on_a_files_diagram_queues_in_the_shown_thread(cx: &mut TestAppContext) 
     );
 }
 
-/// A thread switch while a pin is on its way never moves it: the pin belongs to the thread
-/// that owns its tab, named when the pin is made, and the server's answer changes nothing.
+/// A refused create shows an error in the chat, and the panel hears it, so the page's overlay
+/// keeps the pin and its comment.
 #[gpui_kit::test]
-fn a_thread_switch_during_create_keeps_the_pin_in_its_thread(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(
-        cx,
-        DispatchReply::Accept,
-        CreateMode::Accept(Duration::from_millis(300)),
-    );
-    let (tab, page) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
-
-    // The pin is made, and the user moves to another thread before the server answers.
-    submit_pin(cx, &page, "1", "ann-1", "Slower spinner");
-    mounted
-        .app
-        .update(cx, |app, cx| app.select_thread(OTHER_THREAD, cx));
-    settle_timeline(cx, mounted.window);
-    let mut log = Vec::new();
-    let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    assert_eq!(
-        created,
-        Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: Some(THREAD.to_owned()),
-        }
-    );
-
-    // A pin whose submit reaches the app after the switch: its tab is hidden now, but it still
-    // belongs to the tab's thread, not the one on screen.
-    assert_eq!(
-        mounted.app.read_with(cx, |app, _| app
-            .selected_thread_for_test()
-            .map(str::to_owned)),
-        Some(OTHER_THREAD.to_owned())
-    );
-    mounted.app.update(cx, |app, cx| {
-        app.annotation_action_for_test(
-            Some(tab),
-            AnnotationAction::Create {
-                capture: capture("ann-2", "Late pin"),
-                reply: None,
-            },
-            cx,
-        );
-    });
-    let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    assert_eq!(
-        created,
-        Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: Some(THREAD.to_owned()),
-        },
-        "the hidden tab's pin goes to its own thread"
-    );
-    let calls = annotation_calls(&quiet(cx, &seen));
-    assert!(
-        calls
-            .iter()
-            .all(|call| !matches!(call, Seen::Create { thread: Some(t), .. } if t == OTHER_THREAD)),
-        "nothing went to the thread on screen: {calls:?}"
-    );
-}
-
-/// A session without `orchestration:operate` may not queue: the create is refused, the chat
-/// says why, and the panel hears the error, so the page's overlay keeps the pin and its comment.
-#[gpui_kit::test]
-fn a_refused_scope_shows_an_error_and_keeps_the_pin(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(cx, DispatchReply::Accept, CreateMode::RefuseQueueing);
+fn a_refused_create_shows_an_error_and_keeps_the_pin(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(cx, DispatchReply::Accept, CreateMode::Refuse);
     let (_, page) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
     submit_pin(cx, &page, "7", "ann-refused", "Bigger title");
     let mut log = Vec::new();
     wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    let mut replies = Vec::new();
-    for _ in 0..60 {
-        render_frames(cx, mounted.window);
-        replies = overlay_replies(cx, &page);
-        if !replies.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let expected = "Could not queue the annotation: this connection may not run agents (it \
-                    lacks orchestration:operate).";
-    assert_eq!(replies, vec![("7".to_owned(), Err(expected.to_owned()))]);
-    assert_eq!(mounted.error(cx).as_deref(), Some(expected));
+    let replies = wait_for_overlay_replies(cx, &mounted, &page);
+    assert_eq!(replies.len(), 1, "the overlay hears back once: {replies:?}");
+    let error = replies[0].1.clone().expect_err("the create was refused");
+    assert!(
+        error.starts_with("Could not save the annotation: ") && error.contains(REFUSAL),
+        "{error}"
+    );
+    assert_eq!(mounted.error(cx), Some(error.clone()));
     // The pin is not created some other way behind the user's back.
     let calls = annotation_calls(&quiet(cx, &seen));
     assert!(calls.is_empty(), "no second call: {calls:?}");
@@ -934,7 +901,7 @@ fn a_refused_scope_shows_an_error_and_keeps_the_pin(cx: &mut TestAppContext) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(*replied.borrow(), vec![Err(expected.to_owned())]);
+    assert_eq!(*replied.borrow(), vec![Err(error)]);
 }
 
 /// Without a server the pin is not saved, and the panel hears so.
@@ -969,27 +936,20 @@ fn without_a_connection_the_pin_is_not_saved_and_the_panel_hears_why(cx: &mut Te
     );
 }
 
-/// A new-thread draft's pins are saved unqueued, wait for the draft, and queue in its thread
-/// right after it launches.
-#[gpui_kit::test]
-fn draft_pins_queue_in_the_thread_after_it_launches(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(
-        cx,
-        DispatchReply::Accept,
-        CreateMode::Accept(Duration::ZERO),
-    );
-    let draft_id = cx.update_window(mounted.window, |_, window, cx| {
+/// Opens a new-thread draft of the fixture project with a Browser tab, and returns the tab.
+fn open_draft_browser(cx: &mut TestAppContext, mounted: &Mounted) -> conn_state::BrowserTabId {
+    cx.update_window(mounted.window, |_, window, cx| {
         mounted.app.update(cx, |app, cx| {
             app.open_project_draft(PROJECT.to_owned(), Some(window), cx)
         })
-    });
-    let draft_id = draft_id.expect("mounted window");
+    })
+    .expect("mounted window");
     settle_timeline(cx, mounted.window);
     mounted.app.update(cx, |app, cx| {
         app.add_right_panel_tab(conn_state::RightPanelTab::Browser, cx);
     });
     render_frames(cx, mounted.window);
-    let tab = cx.update(|cx| {
+    cx.update(|cx| {
         mounted
             .app
             .read(cx)
@@ -997,75 +957,232 @@ fn draft_pins_queue_in_the_thread_after_it_launches(cx: &mut TestAppContext) {
             .browser_ids()
             .last()
             .expect("a browser tab is open")
-    });
+    })
+}
+
+/// A new-thread draft's pins are saved in its project without a thread, and its launch queues
+/// nothing: no `annotations.enqueue`. A draft cannot claim, as it has no thread yet.
+#[gpui_kit::test]
+fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    let tab = open_draft_browser(cx, &mounted);
     let page = cx
         .update(|cx| mounted.app.read(cx).browser_weak_for_test(tab, cx))
         .expect("the draft's tab has a browser");
 
     let mut log = Vec::new();
-    let kept = |cx: &mut TestAppContext, count: usize| {
-        for _ in 0..60 {
-            render_frames(cx, mounted.window);
-            if mounted
-                .app
-                .read_with(cx, |app, _| app.draft_annotation_pins_for_test(&draft_id))
-                .len()
-                == count
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("the draft never kept {count} pins");
-    };
     submit_pin(cx, &page, "1", "draft-1", "First pin");
     wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    kept(cx, 1);
-    submit_pin(cx, &page, "2", "draft-2", "Second pin");
-    wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    kept(cx, 2);
     assert_eq!(
         annotation_calls(&log),
-        vec![
-            Seen::Create {
-                project: PROJECT.to_owned(),
-                thread: None,
-            };
-            2
-        ],
-        "a draft has no thread yet: its pins are saved unqueued"
-    );
-    assert_eq!(
-        mounted
-            .app
-            .read_with(cx, |app, _| app.draft_annotation_pins_for_test(&draft_id)),
-        vec!["draft-1".to_owned(), "draft-2".to_owned()]
+        vec![Seen::Create {
+            project: PROJECT.to_owned(),
+            thread: None,
+        }],
     );
 
-    // Launch: the thread gets the draft's pins, in order, right after it exists.
+    // Claim from the draft's panel: there is no thread to hold it, so nothing is sent.
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::ChangeClaim {
+                id: "draft-1".to_owned(),
+                change: conn_state::ClaimChange::Claim,
+            },
+            cx,
+        );
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        mounted.error(cx).as_deref(),
+        Some("Could not claim the annotation: send this thread's first message, then claim it.")
+    );
+
     mounted.app.update(cx, |app, cx| {
         app.send_prompt("Build the page".to_owned(), cx)
     });
-    let launched = match wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Launch(_))) {
-        Seen::Launch(thread) => thread,
-        other => unreachable!("waited for a launch, got {other:?}"),
-    };
-    let enqueued = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Enqueue { .. }));
+    wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Launch(_)));
+    log.extend(quiet(cx, &seen));
+    let calls = annotation_calls(&log);
     assert_eq!(
-        enqueued,
-        Seen::Enqueue {
+        calls,
+        vec![Seen::Create {
             project: PROJECT.to_owned(),
-            thread: launched,
-            ids: vec!["draft-1".to_owned(), "draft-2".to_owned()],
+            thread: None,
+        }],
+        "the launch queues nothing and nothing claims the pin"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Claim, Release and Complete.
+// ---------------------------------------------------------------------------------------------
+
+/// Clicks `id` in the window and lets the app settle.
+fn click_id(cx: &mut TestAppContext, mounted: &Mounted, id: String) {
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from(id), cx);
+        window.render_frame(cx);
+    })
+    .expect("mounted window");
+    cx.run_until_parked();
+}
+
+/// The popover of a thread's Browser tab claims a waiting annotation for that thread, and
+/// releases or completes one in progress, whoever holds it. The row names the claiming thread.
+#[gpui_kit::test]
+fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    let _ = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let mut log = Vec::new();
+    wait_for(cx, &seen, &mut log, |e| {
+        *e == Seen::Subscribe(PROJECT.to_owned())
+    });
+    let mut held = record("held", AnnotationStatus::InProgress, false);
+    held.claimed_by_thread_id = Some(OTHER_THREAD.to_owned());
+    held.number = JsNumber(2.0);
+    let mut lost = record("lost", AnnotationStatus::InProgress, false);
+    lost.claimed_by_thread_id = Some("thread-deleted".to_owned());
+    lost.number = JsNumber(3.0);
+    let mut done = record("done", AnnotationStatus::Done, false);
+    done.number = JsNumber(4.0);
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(
+            PROJECT,
+            vec![
+                record("wait", AnnotationStatus::Todo, false),
+                held,
+                lost,
+                done,
+            ],
+            cx,
+        );
+    });
+    render_frames(cx, mounted.window);
+    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+
+    cx.update_window(mounted.window, |_, window, cx| {
+        window.render_frame(cx);
+        // The claiming thread's title, or a fallback for a thread that is not known here.
+        assert!(
+            window
+                .try_find_by_label("Claimed by Pinned active thread")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find_by_label("Claimed by Unknown thread")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find_by_label("Annotation #2, Working · Pinned active thread")
+                .is_some()
+        );
+        // Waiting: Claim. In progress: Release and Complete. Done: neither.
+        assert!(window.try_find("ann-claim-wait").is_some());
+        assert!(window.try_find("ann-release-wait").is_none());
+        assert!(window.try_find("ann-claim-held").is_none());
+        assert!(window.try_find("ann-release-held").is_some());
+        assert!(window.try_find("ann-complete-held").is_some());
+        for id in ["ann-claim-done", "ann-release-done", "ann-complete-done"] {
+            assert!(window.try_find(id).is_none(), "{id}");
+        }
+    })
+    .expect("mounted window");
+
+    click_id(cx, &mounted, "ann-claim-wait".to_owned());
+    let claimed = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Claim { .. }));
+    assert_eq!(
+        claimed,
+        Seen::Claim {
+            project: PROJECT.to_owned(),
+            id: "wait".to_owned(),
+            thread: THREAD.to_owned(),
+        },
+        "Claim claims it for the thread that owns the tab"
+    );
+    click_id(cx, &mounted, "ann-release-held".to_owned());
+    let released = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Release { .. }));
+    assert_eq!(
+        released,
+        Seen::Release {
+            project: PROJECT.to_owned(),
+            id: "held".to_owned(),
+        },
+        "Release frees another thread's claim"
+    );
+    click_id(cx, &mounted, "ann-complete-lost".to_owned());
+    let completed = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Complete { .. }));
+    assert_eq!(
+        completed,
+        Seen::Complete {
+            project: PROJECT.to_owned(),
+            id: "lost".to_owned(),
         }
     );
-    assert!(
-        mounted
-            .app
-            .read_with(cx, |app, _| app.draft_annotation_pins_for_test(&draft_id))
-            .is_empty(),
-        "the draft's pins are spent"
-    );
+    assert_eq!(mounted.error(cx), None);
+    let calls = annotation_calls(&quiet(cx, &seen));
+    assert!(calls.is_empty(), "one call per click: {calls:?}");
+}
+
+/// A refused claim change says which one failed and why.
+#[gpui_kit::test]
+fn a_refused_claim_change_shows_why(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(cx, DispatchReply::Accept, CreateMode::Refuse);
+    let (tab, _) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let mut log = Vec::new();
+    for (change, failed) in [
+        (
+            conn_state::ClaimChange::Claim,
+            "Could not claim the annotation",
+        ),
+        (
+            conn_state::ClaimChange::Release,
+            "Could not release the annotation",
+        ),
+        (
+            conn_state::ClaimChange::Complete,
+            "Could not complete the annotation",
+        ),
+    ] {
+        mounted.app.update(cx, |app, cx| {
+            app.annotation_action_for_test(
+                Some(tab),
+                AnnotationAction::ChangeClaim {
+                    id: "ann-1".to_owned(),
+                    change,
+                },
+                cx,
+            );
+        });
+        wait_for(cx, &seen, &mut log, |e| {
+            matches!(
+                e,
+                Seen::Claim { .. } | Seen::Release { .. } | Seen::Complete { .. }
+            )
+        });
+        let mut error = None;
+        for _ in 0..60 {
+            cx.run_until_parked();
+            error = mounted.error(cx).filter(|error| error.starts_with(failed));
+            if error.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let error = error.unwrap_or_else(|| panic!("no error for {change:?}"));
+        assert!(error.contains(REFUSAL), "{error}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1513,8 +1630,8 @@ fn each_environment_shows_its_own_annotations_for_a_shared_project_id(cx: &mut T
     assert_eq!(panel_annotations(cx, &mounted), ["p1"]);
 }
 
-/// Two environments with the same project id: pins are created queued, and removed, on the
-/// server of the thread that owns the panel only.
+/// Two environments with the same project id: pins are created, claimed and removed on the
+/// server of the thread that owns the panel only, and a claim names that server's thread.
 #[gpui_kit::test]
 fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut TestAppContext) {
     let (mounted, primary) = mount_with_server(
@@ -1544,6 +1661,17 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
             mounted.app.update(cx, |app, cx| {
                 app.annotation_action_for_test(
                     None,
+                    AnnotationAction::ChangeClaim {
+                        id: "capture-1".to_owned(),
+                        change: conn_state::ClaimChange::Claim,
+                    },
+                    cx,
+                );
+            });
+            wait_for(cx, server, log, |e| matches!(e, Seen::Claim { .. }));
+            mounted.app.update(cx, |app, cx| {
+                app.annotation_action_for_test(
+                    None,
                     AnnotationAction::Remove {
                         ids: vec!["capture-1".to_owned()],
                     },
@@ -1565,9 +1693,14 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
     on_primary.extend(quiet(cx, &primary));
     on_mini.extend(quiet(cx, &mini));
 
-    let create = |thread: &str| Seen::Create {
+    let create = Seen::Create {
         project: PROJECT.to_owned(),
-        thread: Some(thread.to_owned()),
+        thread: None,
+    };
+    let claim = |thread: &str| Seen::Claim {
+        project: PROJECT.to_owned(),
+        id: "capture-1".to_owned(),
+        thread: thread.to_owned(),
     };
     let remove = Seen::Remove {
         project: PROJECT.to_owned(),
@@ -1575,12 +1708,12 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
     };
     assert_eq!(
         annotation_calls(&on_primary),
-        vec![create(THREAD), remove.clone()],
+        vec![create.clone(), claim(THREAD), remove.clone()],
         "the primary server hears only its own thread's pin"
     );
     assert_eq!(
         annotation_calls(&on_mini),
-        vec![create("thread-mini"), remove],
+        vec![create, claim("thread-mini"), remove],
         "mini hears only its own thread's pin"
     );
 }

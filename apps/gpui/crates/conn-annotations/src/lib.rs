@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use conn_desktop::operator::{DictationStart, DictationWait, OperatorClient};
 use conn_state::{
     AnnotationCapture, AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState,
-    AnnotationRecord, AnnotationRecordSource, DetectedDomElement, annotation_state,
-    count_annotations,
+    AnnotationRecord, AnnotationRecordSource, ClaimChange, ClaimerTitles, DetectedDomElement,
+    annotation_claimer, annotation_state, claim_changes, count_annotations,
 };
 use conn_theme::{Appearance, Tokens};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -42,16 +42,18 @@ const COMPOSER_WIDTH_PX: f32 = 296.0;
 /// Actions emitted by a panel's annotation controls up to `RightPanel` -> `ConnApp`.
 #[derive(Clone, Debug)]
 pub enum AnnotationAction {
-    /// A new pin. The shell stamps the thread that owns the panel tab it was made in as the
-    /// event arrives, and `annotations.create` queues it in that thread (or, for a new-thread
-    /// draft, keeps it until the thread launches). `reply` hears the saved record, or why it
-    /// was not saved, so the panel keeps the pin when it was refused.
+    /// A new pin. The shell saves it (`annotations.create`) in the project of the thread that
+    /// owns the panel tab it was made in. It queues nowhere: a thread claims it. `reply` hears
+    /// the saved record, or why it was not saved, so the panel keeps the pin when it was refused.
     Create {
         capture: AnnotationCapture,
         reply: Option<CreateReply>,
     },
     /// Remove the given annotation ids via `annotations.remove`.
     Remove { ids: Vec<String> },
+    /// Claim annotation `id` for the thread that owns the panel, or release or complete it
+    /// (`annotations.claim`, `.release`, `.complete`).
+    ChangeClaim { id: String, change: ClaimChange },
 }
 
 /// Tells the panel that made a pin how `annotations.create` went: the saved record, or the
@@ -149,6 +151,8 @@ impl AnnotationDictation {
 pub struct AnnotationUiState {
     pub subject: AnnotationSubject,
     pub annotations: Vec<AnnotationRecord>,
+    /// The titles of the threads that hold claims on [`Self::annotations`].
+    pub claimers: ClaimerTitles,
     pub project_ready: bool,
     pub annotating: bool,
     pub queue_open: bool,
@@ -201,6 +205,7 @@ impl AnnotationUiState {
         Self {
             subject,
             annotations: Vec::new(),
+            claimers: ClaimerTitles::new(),
             project_ready: false,
             annotating: false,
             queue_open: false,
@@ -217,8 +222,14 @@ impl AnnotationUiState {
         }
     }
 
-    pub fn sync(&mut self, annotations: Vec<AnnotationRecord>, project_ready: bool) {
+    pub fn sync(
+        &mut self,
+        annotations: Vec<AnnotationRecord>,
+        claimers: ClaimerTitles,
+        project_ready: bool,
+    ) {
         self.annotations = annotations;
+        self.claimers = claimers;
         self.project_ready = project_ready;
         if !project_ready {
             self.annotating = false;
@@ -231,6 +242,12 @@ impl AnnotationUiState {
     #[must_use]
     pub fn counts(&self) -> AnnotationQueueCounts {
         count_annotations(&self.annotations)
+    }
+
+    /// The title of the thread working on `record`, while it is in progress.
+    #[must_use]
+    pub fn claimer(&self, record: &AnnotationRecord) -> Option<String> {
+        annotation_claimer(record, &self.claimers)
     }
 
     pub fn toggle_annotating(&mut self) {
@@ -491,6 +508,8 @@ pub fn toggle_annotation_dictation<V: 'static>(
 pub struct QueuePopoverCallbacks {
     pub on_toggle_annotating: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
     pub on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
+    /// Claim, Release or Complete on one annotation's row.
+    pub on_change_claim: Rc<dyn Fn(String, ClaimChange, &mut Window, &mut gpui_kit::App)>,
     pub on_set_confirming_remove: Rc<dyn Fn(bool, &mut Window, &mut gpui_kit::App)>,
     pub on_close: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
 }
@@ -621,6 +640,77 @@ fn annotation_switch_row(
         )
         .child(switch)
         .into_any_element()
+}
+
+/// The control's id and accessibility slug.
+fn claim_slug(change: ClaimChange) -> &'static str {
+    match change {
+        ClaimChange::Claim => "claim",
+        ClaimChange::Release => "release",
+        ClaimChange::Complete => "complete",
+    }
+}
+
+/// One claim control on an annotation's row: Claim as text, and Release and Complete as icons,
+/// so a row in progress keeps room for its comment and its claimer.
+fn claim_button(
+    id: &str,
+    number: i64,
+    change: ClaimChange,
+    tokens: &Tokens,
+    callbacks: &QueuePopoverCallbacks,
+) -> AnyElement {
+    let slug = claim_slug(change);
+    let label = change.label();
+    let hover_bg = to_hsla(tokens.shell_highlight);
+    let color = match change {
+        ClaimChange::Claim | ClaimChange::Complete => to_hsla(tokens.popover_foreground),
+        ClaimChange::Release => to_hsla(tokens.muted_foreground),
+    };
+    let tooltip = match change {
+        ClaimChange::Claim => "Claim it for this thread",
+        ClaimChange::Release => "Release: back to waiting",
+        ClaimChange::Complete => "Complete: mark it done",
+    };
+    let icon = match change {
+        ClaimChange::Claim => None,
+        ClaimChange::Release => Some("superhero/retry.svg"),
+        ClaimChange::Complete => Some("superhero/check.svg"),
+    };
+    let on_change = callbacks.on_change_claim.clone();
+    let id = id.to_owned();
+    let button = div()
+        .id(SharedString::from(format!("ann-{slug}-{id}")))
+        .test_support()
+        .a11y_button(
+            SharedString::from(format!("annotations.item.{number}.{slug}")),
+            format!("{label} annotation #{number}"),
+        )
+        .h(px(20.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .conn_fast_tooltip(tooltip, tokens)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_change(id.clone(), change, window, cx);
+        });
+    match icon {
+        Some(icon) => button
+            .w(px(20.0))
+            .child(superhero_icon(icon, 12.0, color))
+            .into_any_element(),
+        None => button
+            .px(px(6.0))
+            .text_size(px(SM_TEXT_PX))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color)
+            .child(label)
+            .into_any_element(),
+    }
 }
 
 /// Renders the Conn-styled floating Annotation Queue popover (`AnnotationQueuePopover.tsx`),
@@ -877,6 +967,11 @@ pub fn render_queue_popover(
                 }
             };
             let (state_label, state_dot) = annotation_status(qstate, tokens);
+            let claimer = state.claimer(record);
+            let state_text = match &claimer {
+                Some(claimer) => format!("{state_label} · {claimer}"),
+                None => state_label.to_owned(),
+            };
             let mut subtitle = record
                 .summary
                 .as_deref()
@@ -920,7 +1015,7 @@ pub fn render_queue_popover(
                 .justify_center()
                 .text_size(px(NUMBER_BADGE_TEXT_PX))
                 .font_weight(FontWeight::SEMIBOLD)
-                .conn_fast_tooltip(state_label, tokens)
+                .conn_fast_tooltip(state_text.clone(), tokens)
                 .child(number.to_string())
                 .when_some(state_dot, |el, dot| {
                     el.child(
@@ -958,12 +1053,21 @@ pub fn render_queue_popover(
                     .child(superhero_icon("superhero/close.svg", 11.0, muted))
             });
 
+            let changes = claim_changes(record);
+            let claim_controls = (!changes.is_empty()).then(|| {
+                h_flex().flex_shrink_0().gap(px(2.0)).children(
+                    changes.iter().map(|&change| {
+                        claim_button(&record.id, number, change, tokens, &callbacks)
+                    }),
+                )
+            });
+
             let row = h_flex()
                 .id(SharedString::from(format!("ann-row-{}", record.id)))
                 .test_support()
                 .a11y_group(
                     format!("panel.annotations.row.{}", record.id),
-                    format!("Annotation #{number}, {state_label}"),
+                    format!("Annotation #{number}, {state_text}"),
                 )
                 .group(row_group)
                 .items_start()
@@ -998,8 +1102,28 @@ pub fn render_queue_popover(
                                     .truncate()
                                     .child(subtitle),
                             )
+                        })
+                        .when_some(claimer, |el, claimer| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("ann-claimer-{}", record.id)))
+                                    .test_support()
+                                    .a11y(
+                                        gpui_kit::Role::Label,
+                                        SharedString::from(format!(
+                                            "annotations.item.{number}.claimer"
+                                        )),
+                                        format!("Claimed by {claimer}"),
+                                    )
+                                    .text_size(px(SM_TEXT_PX))
+                                    .line_height(px(SM_LINE_HEIGHT_PX))
+                                    .text_color(to_hsla(tokens.info))
+                                    .truncate()
+                                    .child(format!("Claimed by {claimer}")),
+                            )
                         }),
                 )
+                .children(claim_controls)
                 .children(remove);
 
             list = list.child(row);
@@ -1039,6 +1163,15 @@ pub fn render_queue_popover(
     conn_ui::overlay::deferred(positioned)
         .with_priority(3)
         .into_any_element()
+}
+
+/// A pin's tooltip and accessible label: its number and comment, and who works on it.
+#[must_use]
+pub fn pin_label(number: i64, comment: &str, claimer: Option<&str>) -> String {
+    match claimer {
+        Some(claimer) => format!("#{number} · {comment} · Claimed by {claimer}"),
+        None => format!("#{number} · {comment}"),
+    }
 }
 
 /// Renders the numbered `#N` pins overlay and optional active-annotate banner over a viewport.
@@ -1206,6 +1339,7 @@ pub fn render_pins_overlay(
             let px_y = ((y.0 as f32 / 100.0) * vh - PIN_SIZE_PX * 0.5)
                 .clamp(2.0, (vh - PIN_SIZE_PX - 2.0).max(2.0));
             let number = record.number.0.round() as i64;
+            let pin_label = pin_label(number, &record.comment, state.claimer(record).as_deref());
             let (bg, fg) = match qstate {
                 AnnotationQueueState::Done => {
                     (to_hsla(tokens.muted), to_hsla(tokens.muted_foreground))
@@ -1219,7 +1353,7 @@ pub fn render_pins_overlay(
                 .id(SharedString::from(format!("ann-pin-{}", record.id)))
                 .a11y_group(
                     SharedString::from(format!("annotations.pin.{number}")),
-                    format!("#{number}: {}", record.comment),
+                    pin_label.clone(),
                 )
                 .absolute()
                 .left(px(px_x))
@@ -1235,7 +1369,7 @@ pub fn render_pins_overlay(
                 .justify_center()
                 .text_size(px(10.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .conn_fast_tooltip(format!("#{number} · {}", record.comment), tokens)
+                .conn_fast_tooltip(pin_label, tokens)
                 .child(number.to_string());
             layer = layer.child(pin);
         }
@@ -1533,4 +1667,18 @@ pub fn render_pin_composer(
             .with_priority(4)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pin_label;
+
+    #[test]
+    fn a_pin_label_names_the_thread_working_on_it() {
+        assert_eq!(pin_label(3, "Fix the header", None), "#3 · Fix the header");
+        assert_eq!(
+            pin_label(3, "Fix the header", Some("Header fixes")),
+            "#3 · Fix the header · Claimed by Header fixes"
+        );
+    }
 }

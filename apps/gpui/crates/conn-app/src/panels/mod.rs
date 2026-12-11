@@ -381,7 +381,7 @@ pub struct RightPanel {
     /// reads and feeds the history under them.
     history_project: Option<String>,
     history_hostname: Option<String>,
-    annotations: Option<(Vec<AnnotationRecord>, bool)>,
+    annotations: Option<(Vec<AnnotationRecord>, conn_state::ClaimerTitles, bool)>,
     #[cfg(feature = "panel-api")]
     requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     /// Discovered web-panel add-ons (`~/.conn/panels/*/conn-panel.json`).
@@ -788,8 +788,8 @@ impl RightPanel {
                 p.set_environment(environment, cx);
             }
             p.set_history_context(history.0, history.1, cx);
-            if let Some((records, ready)) = annotations {
-                p.sync_annotations(records, ready, cx);
+            if let Some((records, claimers, ready)) = annotations {
+                p.sync_annotations(records, claimers, ready, cx);
             }
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
             for (tab, url, source) in pending_others {
@@ -959,8 +959,8 @@ impl RightPanel {
             }
             // Before the pending address: opening it records the visit under the project.
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, ready)) = annotations {
-                b.sync_annotations(records, ready, cx);
+            if let Some((records, claimers, ready)) = annotations {
+                b.sync_annotations(records, claimers, ready, cx);
             }
             match pending {
                 Some((_, url, Navigation::User)) => b.navigate(url, cx),
@@ -2227,8 +2227,8 @@ impl RightPanel {
                 p.set_server_config(config, cx);
             }
             p.set_thread(root, thread, cx);
-            if let Some((records, ready)) = annotations {
-                p.sync_annotations(records, ready, cx);
+            if let Some((records, claimers, ready)) = annotations {
+                p.sync_annotations(records, claimers, ready, cx);
             }
             p.set_visible(visible, cx);
         });
@@ -2469,7 +2469,7 @@ impl RightPanel {
     pub(crate) fn annotations_for_test(&self) -> Vec<conn_state::AnnotationRecord> {
         self.annotations
             .as_ref()
-            .map(|(records, _)| records.clone())
+            .map(|(records, _, _)| records.clone())
             .unwrap_or_default()
     }
 
@@ -2478,17 +2478,18 @@ impl RightPanel {
     pub fn set_annotations(
         &mut self,
         annotations: Vec<conn_state::AnnotationRecord>,
+        claimers: conn_state::ClaimerTitles,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations = Some((annotations.clone(), project_ready));
+        self.annotations = Some((annotations.clone(), claimers.clone(), project_ready));
         self.refresh_shown_browser(cx);
         self.files.update(cx, |files, cx| {
-            files.sync_annotations(annotations.clone(), project_ready, cx);
+            files.sync_annotations(annotations.clone(), claimers.clone(), project_ready, cx);
         });
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| {
-                p.sync_annotations(annotations, project_ready, cx);
+                p.sync_annotations(annotations, claimers, project_ready, cx);
             });
         }
     }
@@ -2693,8 +2694,8 @@ impl RightPanel {
             if let Some(panel) = &self.declarative_browser {
                 let annotations = self.annotations.clone();
                 panel.update(cx, |p, cx| {
-                    if let Some((records, ready)) = annotations {
-                        p.sync_annotations(records, ready, cx);
+                    if let Some((records, claimers, ready)) = annotations {
+                        p.sync_annotations(records, claimers, ready, cx);
                     } else {
                         p.refresh_active_surface_context(cx);
                     }
@@ -2710,8 +2711,8 @@ impl RightPanel {
         browser.update(cx, |p, cx| {
             p.set_project(project, cx);
             p.set_workspace_root(root, cx);
-            if let Some((annotations, ready)) = annotations {
-                p.sync_annotations(annotations, ready, cx);
+            if let Some((annotations, claimers, ready)) = annotations {
+                p.sync_annotations(annotations, claimers, ready, cx);
             }
         });
     }

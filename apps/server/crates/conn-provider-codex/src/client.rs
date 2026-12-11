@@ -24,6 +24,7 @@ use crate::{launch, network_gate};
 
 /// A line longer than this is dropped. Tool results with inline images stay below it.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CONSECUTIVE_STRAY_LINES: usize = 100;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// An ambiguous setup or start must retire the transport (CodexAdapterV2.withAppServerDeadline).
@@ -235,6 +236,22 @@ impl AppServer {
 
     pub fn add_session(&self, session_id: &str, inbox: mpsc::Sender<SessionMsg>) {
         self.lock().sessions.insert(session_id.to_owned(), inbox);
+    }
+
+    /// Native threads currently routed to `session_id`'s inbox.
+    pub(crate) fn routed_threads_for(&self, session_id: &str) -> Vec<String> {
+        let state = self.lock();
+        let Some(inbox) = state.sessions.get(session_id) else {
+            return Vec::new();
+        };
+        let mut threads: Vec<String> = state
+            .routes
+            .iter()
+            .filter(|(_, route)| route.same_channel(inbox))
+            .map(|(thread, _)| thread.clone())
+            .collect();
+        threads.sort();
+        threads
     }
 
     /// Forgets a session; stops the process when it was the last one. True when a running
@@ -729,10 +746,34 @@ impl AppServer {
     /// The router: one per process, ends after its exit.
     async fn read(self: Arc<Self>, generation: u64, mut rx: mpsc::Receiver<ProcEvent>) {
         let mut logged_oversized = false;
+        let mut consecutive_stray_lines = 0usize;
+        let mut logged_stray = false;
         while let Some(event) = rx.recv().await {
             match event {
                 ProcEvent::Line(Line::Text(text)) => {
-                    self.dispatch(generation, Inbound::decode(&text)).await
+                    let inbound = Inbound::decode(&text);
+                    if let Inbound::Invalid(reason) = &inbound {
+                        consecutive_stray_lines += 1;
+                        if consecutive_stray_lines > MAX_CONSECUTIVE_STRAY_LINES {
+                            eprintln!(
+                                "conn-provider-codex: closing app-server after {consecutive_stray_lines} consecutive non-JSON-RPC stdout lines (last: {reason})"
+                            );
+                            let detail = format!(
+                                "Codex app-server stdout emitted more than {MAX_CONSECUTIVE_STRAY_LINES} consecutive non-JSON-RPC lines ({reason})."
+                            );
+                            self.fail_protocol(generation, detail).await;
+                            return;
+                        }
+                        if !logged_stray {
+                            eprintln!(
+                                "conn-provider-codex: skipped non-JSON-RPC app-server stdout line ({reason})"
+                            );
+                            logged_stray = true;
+                        }
+                        continue;
+                    }
+                    consecutive_stray_lines = 0;
+                    self.dispatch(generation, inbound).await;
                 }
                 ProcEvent::Line(Line::Oversized(bytes)) => {
                     if !logged_oversized {
@@ -947,6 +988,54 @@ impl AppServer {
                 break;
             }
         });
+    }
+
+    async fn fail_protocol(self: &Arc<Self>, generation: u64, detail: String) {
+        let (process, inboxes) = {
+            let mut state = self.lock();
+            let current = state
+                .live
+                .as_ref()
+                .is_some_and(|l| l.generation == generation);
+            let process = if current {
+                state.limits = Value::Null;
+                state.live.take().map(|l| l.process)
+            } else {
+                None
+            };
+            state.pending.retain(|(g, _), _| *g != generation);
+            let mut inboxes: Vec<_> = if current {
+                state.sessions.values().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let ended: Vec<String> = state
+                .detached
+                .iter()
+                .filter(|(_, (g, _))| *g == generation)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ended {
+                if let Some((_, inbox)) = state.detached.remove(&id)
+                    && !inboxes.iter().any(|i| i.same_channel(&inbox))
+                {
+                    inboxes.push(inbox);
+                }
+            }
+            let state = &mut *state;
+            state.routes.retain(|_, r| {
+                state.sessions.values().any(|s| s.same_channel(r))
+                    || state.detached.values().any(|(_, s)| s.same_channel(r))
+            });
+            (process, inboxes)
+        };
+        if let Some(process) = process {
+            process.terminate(FORCE_KILL_AFTER).await;
+        }
+        self.process_ended.notify_waiters();
+        for inbox in inboxes {
+            self.deliver(&inbox, SessionMsg::Exited(detail.clone()));
+        }
     }
 
     async fn on_exit(self: &Arc<Self>, generation: u64, info: &ExitInfo) {

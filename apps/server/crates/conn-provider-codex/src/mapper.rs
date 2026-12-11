@@ -3953,3 +3953,83 @@ impl Default for UsageAcc {
         }
     }
 }
+
+/// Surfaces Codex `codex_config::ConstraintError::InvalidValue` rejections for managed
+/// `requirements.toml` or cloud policies, for both simple (`Never`) and compound
+/// (`Granular(...)`, `WorkspaceWrite { ... }`) policy variants.
+pub(crate) fn codex_managed_requirements_rejection(message: &str) -> Option<String> {
+    const PREFIX: &str = "invalid value for `";
+    const MID: &str = "`: `";
+    const SUFFIX: &str = "` is not in the allowed set ";
+
+    let start = message.find(PREFIX)?;
+    let rest = &message[start + PREFIX.len()..];
+    let (setting, rest) = rest.split_once(MID)?;
+    if setting != "approval_policy" && setting != "sandbox_mode" {
+        return None;
+    }
+    let (raw_value, _) = rest.split_once(SUFFIX)?;
+    let variant_len = raw_value
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if variant_len == 0 || variant_len > 32 {
+        return None;
+    }
+    let (variant, tail) = raw_value.split_at(variant_len);
+    let tail_valid = tail.is_empty()
+        || (tail.starts_with('(')
+            && tail.ends_with(')')
+            && tail.len() <= 514
+            && !tail.contains('`'))
+        || (tail.starts_with(" {")
+            && tail.ends_with('}')
+            && tail.len() <= 515
+            && !tail.contains('`'));
+    if !tail_valid {
+        return None;
+    }
+    Some(format!(
+        "Codex's managed requirements do not allow `{setting}` `{variant}`, which this thread's access mode uses. Switch the thread to an access mode the policy allows."
+    ))
+}
+
+#[cfg(test)]
+mod managed_requirements_tests {
+    use super::codex_managed_requirements_rejection;
+
+    #[test]
+    fn surfaces_simple_and_compound_managed_requirements_rejections() {
+        assert_eq!(
+            codex_managed_requirements_rejection(
+                "invalid thread settings override: invalid value for `approval_policy`: `Never` is not in the allowed set [OnRequest, UnlessTrusted]"
+            )
+            .as_deref(),
+            Some(
+                "Codex's managed requirements do not allow `approval_policy` `Never`, which this thread's access mode uses. Switch the thread to an access mode the policy allows."
+            )
+        );
+        assert_eq!(
+            codex_managed_requirements_rejection(
+                "invalid thread settings override: invalid value for `approval_policy`: `Granular(GranularApprovalConfig { sandbox_approval: false, rules: false, skill_approval: false, request_permissions: false, mcp_elicitations: true })` is not in the allowed set [Never, OnRequest, UnlessTrusted]"
+            )
+            .as_deref(),
+            Some(
+                "Codex's managed requirements do not allow `approval_policy` `Granular`, which this thread's access mode uses. Switch the thread to an access mode the policy allows."
+            )
+        );
+        let sandbox = codex_managed_requirements_rejection(
+            r#"invalid thread settings override: invalid value for `sandbox_mode`: `WorkspaceWrite { writable_roots: ["/private/secret"] }` is not in the allowed set [ReadOnly]"#,
+        )
+        .expect("sandbox rejection");
+        assert_eq!(
+            sandbox,
+            "Codex's managed requirements do not allow `sandbox_mode` `WorkspaceWrite`, which this thread's access mode uses. Switch the thread to an access mode the policy allows."
+        );
+        assert!(!sandbox.contains("/private/secret"));
+        assert_eq!(
+            codex_managed_requirements_rejection("unrelated internal codex error with secret=xyz"),
+            None
+        );
+    }
+}

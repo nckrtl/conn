@@ -666,5 +666,74 @@ async fn close_cancels_the_goal_grace() {
     let _ = std::fs::remove_dir_all(&fixture.dir);
 }
 
+#[tokio::test]
+async fn goal_resume_reactivates_a_blocked_goal() {
+    let blocked = goal("blocked", 10);
+    let active = goal("active", 10);
+    let extra = format!(
+        r#"    *'"method":"thread/goal/set"'*'"status":"active"'*) emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}" ;;
+    *'"method":"turn/start"'*)
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"resume-turn\"}}}}}}"
+      emit '{{"method":"turn/started","params":{{"threadId":"th1","turn":{{"id":"resume-turn"}}}}}}'
+      emit '{{"method":"turn/completed","params":{{"threadId":"th1","turn":{{"id":"resume-turn","status":"completed"}}}}}}' ;;"#
+    );
+    let mut fixture = Fixture::open(
+        "goal-resume-blocked",
+        &script_with(&blocked, &[], &extra),
+        Duration::from_secs(1),
+    )
+    .await;
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 1, "/goal resume"))
+        .await
+        .unwrap();
+    let _ = fixture.until_terminal().await;
+    let requests = fixture.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "active"),
+        "expected thread/goal/set active, got: {requests:?}"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn does_not_reactivate_a_goal_blocked_while_its_first_turn_starts() {
+    let paused = goal("paused", 0);
+    let blocked = goal("blocked", 0);
+    let active = goal("active", 0);
+    let extra = format!(
+        r#"    *'"method":"thread/goal/set"'*'"status":"paused"'*) emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{paused}')}}}}" ;;
+    *'"method":"thread/goal/set"'*'"status":"active"'*) emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{active}')}}}}" ;;
+    *'"method":"turn/start"'*)
+      emit '{{"method":"thread/goal/updated","params":{{"threadId":"th1","turnId":"goal-turn-1","goal":{blocked}}}}}'
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"goal-turn-1\"}}}}}}"
+      emit '{{"method":"turn/started","params":{{"threadId":"th1","turn":{{"id":"goal-turn-1"}}}}}}'
+      emit '{{"method":"turn/completed","params":{{"threadId":"th1","turn":{{"id":"goal-turn-1","status":"completed"}}}}}}' ;;"#
+    );
+    let mut fixture = Fixture::open(
+        "goal-blocked-during-start",
+        &script_with("null", &[], &extra),
+        Duration::from_secs(1),
+    )
+    .await;
+    fixture
+        .session
+        .start_turn(turn(&fixture.thread, 1, "/goal Ship the fix"))
+        .await
+        .unwrap();
+    let _ = fixture.until_terminal().await;
+    let requests = fixture.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "active"),
+        "should not force active after blocked update during start: {requests:?}"
+    );
+    fixture.finish().await;
+}
+
 #[path = "session/protocol_tests.rs"]
 mod protocol_tests;

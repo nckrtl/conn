@@ -654,6 +654,7 @@ impl CodexSession {
         inner.lock().mapper.begin_goal_activation(native);
         let mut started = false;
         let result = async {
+            let goal_version_before = inner.lock().mapper.goal_version();
             self.start_native_turn(native, input, codex_input).await?;
             started = true;
             let set = |status: &'static str| async move {
@@ -679,6 +680,16 @@ impl CodexSession {
             };
             if inner.lock().mapper.goal_activation_stopped(native) {
                 return Ok(());
+            }
+            // A blocked update can land while the first turn starts; do not force active.
+            // A goal already blocked before `/goal resume` is the one the user asked to reactivate.
+            {
+                let state = inner.lock();
+                if state.mapper.goal_version() != goal_version_before
+                    && state.mapper.goal_status(native).as_deref() == Some("blocked")
+                {
+                    return Ok(());
+                }
             }
             set("active").await?;
             if inner.lock().mapper.goal_activation_stopped(native) {
@@ -1802,6 +1813,14 @@ fn abandoned_start() -> ProviderError {
 fn call_failed(operation: &'static str) -> impl Fn(CallError) -> ProviderError {
     move |e| match e {
         CallError::Stopped => ProviderError::SessionStopped,
+        CallError::Rpc(ref rpc) => {
+            if let Some(detail) = crate::mapper::codex_managed_requirements_rejection(&rpc.message)
+            {
+                failed(operation, detail)
+            } else {
+                failed(operation, e.to_string())
+            }
+        }
         other => failed(operation, other.to_string()),
     }
 }
@@ -2769,6 +2788,17 @@ impl Session for CodexSession {
                 }
                 state.thread.clone()
             };
+            // Whether the process outlives this session decides whether its subagents ended,
+            // so it is known before the mapper ends anything. Their threads keep their routes.
+            let kept = inner.lock().mapper.open_child_threads();
+            let idle_children: Vec<String> = inner
+                .server
+                .routed_threads_for(&inner.id)
+                .into_iter()
+                .filter(|id| {
+                    thread.as_ref().is_none_or(|(native, _)| native != id) && !kept.contains(id)
+                })
+                .collect();
             if let Some((native, Some(generation))) = thread {
                 // TS unloads a thread (`thread/unsubscribe`) only while the shared process
                 // keeps serving other threads; the last session just stops the process.
@@ -2779,12 +2809,18 @@ impl Session for CodexSession {
                         .request("thread/unsubscribe", json!({ "threadId": native }))
                         .await;
                     inner.server.forget_loaded(&native);
+                    // Native subagent threads hold their own MCP servers until unloaded.
+                    for child in &idle_children {
+                        let _ = inner
+                            .server
+                            .request("thread/unsubscribe", json!({ "threadId": child }))
+                            .await;
+                        inner.server.forget_loaded(child);
+                        inner.server.unroute(child);
+                    }
                 }
                 inner.server.unroute(&native);
             }
-            // Whether the process outlives this session decides whether its subagents ended,
-            // so it is known before the mapper ends anything. Their threads keep their routes.
-            let kept = inner.lock().mapper.open_child_threads();
             let shared = inner.server.remove_session(&inner.id, &kept).await;
             let outs = inner.lock().mapper.on_close(shared);
             inner.deliver(outs).await;

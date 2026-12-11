@@ -268,8 +268,6 @@ pub async fn open_ssh_tunnel(
     reason = "tests assert and use ? for setup"
 )]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use tokio::io::AsyncWriteExt as _;
 
     use super::*;
@@ -352,21 +350,9 @@ mod tests {
         }
     }
 
-    fn fake_ssh(dir: &Path, name: &str, body: &str) -> std::io::Result<std::path::PathBuf> {
-        let path = dir.join(name);
-        std::fs::write(&path, body)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-        Ok(path)
-    }
-
     #[tokio::test]
     async fn reports_why_ssh_failed() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let refused = fake_ssh(
-            dir.path(),
-            "refused",
-            "#!/bin/sh\necho 'forge@sfmain1: Permission denied (publickey).' >&2\nexit 255\n",
-        )?;
+        let refused = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh-refused.sh");
         let error = open_ssh_tunnel(&target(), &refused)
             .await
             .map(|_| ())
@@ -384,38 +370,13 @@ mod tests {
     #[tokio::test]
     async fn resolves_once_the_local_port_carries_traffic() -> Result<(), Box<dyn std::error::Error>>
     {
-        let Some(python) = ["/usr/bin/python3", "/opt/homebrew/bin/python3"]
-            .into_iter()
-            .find(|path| Path::new(path).exists())
-        else {
-            return Ok(());
-        };
-        let dir = tempfile::tempdir()?;
-        let forwarding = fake_ssh(
-            dir.path(),
-            "forward",
-            &format!(
-                r#"#!{python} -I
-import os, socket, sys, threading
-if os.environ.get("SSH_AUTH_SOCK") != "/tmp/vault-agent.sock":
-    sys.stderr.write("wrong agent"); sys.exit(1)
-_, local_port, remote_host, remote_port = sys.argv[sys.argv.index("-L") + 1].split(":")
-server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-server.bind(("127.0.0.1", int(local_port))); server.listen()
-def pipe(a, b):
-    try:
-        while (data := a.recv(4096)):
-            b.sendall(data)
-    except OSError:
-        pass
-while True:
-    client, _ = server.accept()
-    upstream = socket.create_connection((remote_host, int(remote_port)))
-    threading.Thread(target=pipe, args=(client, upstream), daemon=True).start()
-    threading.Thread(target=pipe, args=(upstream, client), daemon=True).start()
-"#
-            ),
-        )?;
+        match Command::new("python3").arg("--version").output().await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let forwarding =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh-forward.py");
         let echo = TcpListener::bind(("127.0.0.1", 0)).await?;
         let echo_port = echo.local_addr()?.port();
         let echo_task = tokio::spawn(async move {

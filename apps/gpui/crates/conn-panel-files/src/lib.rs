@@ -86,6 +86,9 @@ const TITLE_GAP_PX: f32 = 8.0;
 const TITLE_PAD_PX: f32 = 12.0;
 /// The narrowest title worth showing; a narrower pane drops it.
 const TITLE_MIN_PX: f32 = 72.0;
+/// A floating pill's left and right borders. A canvas that measures a pill spans only the
+/// space inside them.
+const PILL_BORDERS_PX: f32 = 2.0;
 /// Inset of the breadcrumb trail on the panel, which has no path pill around it.
 const PATH_INSET_PX: f32 = 4.0;
 /// Left padding of a tree status line: where a top-level row's name starts
@@ -263,7 +266,8 @@ impl ChromeFit {
         self.dropped.replace(next) != next
     }
 
-    /// Draws nothing; passes its parent's width to `record` after each layout.
+    /// Draws nothing; passes its parent's width inside any border to `record` after each
+    /// layout.
     fn note(self: &Rc<Self>, record: impl Fn(&Self, Pixels) + 'static) -> impl IntoElement {
         let fit = self.clone();
         canvas(
@@ -2034,7 +2038,7 @@ impl FilesPanel {
             .border_1()
             .border_color(to_hsla(self.tokens.shell_divider_header))
             .relative()
-            .child(fit.note(|fit, width| fit.title_width.set(width)))
+            .child(fit.note(|fit, width| fit.title_width.set(width + px(PILL_BORDERS_PX))))
             .when(dropped < 2, |title| {
                 title.child(
                     div()
@@ -2098,7 +2102,9 @@ impl FilesPanel {
             .a11y_group("panel.files.mermaid-zoom", "Diagram zoom")
             .block_mouse_except_scroll()
             .relative()
-            .child(fit.note(|fit, width| fit.room[3].set(width + px(CONTROL_GROUP_GAP_PX))))
+            .child(fit.note(|fit, width| {
+                fit.room[3].set(width + px(PILL_BORDERS_PX + CONTROL_GROUP_GAP_PX))
+            }))
             .child(button(
                 "files-mermaid-zoom-out",
                 "panel.files.mermaid-zoom-out",
@@ -3997,6 +4003,51 @@ mod tests {
             assert!(window.find_by_label("More actions").bounds().right() <= viewport.right());
         })
         .unwrap();
+    }
+
+    /// The row settles at every width: no part comes back on one frame and goes the next.
+    #[gpui_kit::test]
+    fn mermaid_chrome_settles_at_every_narrow_width(cx: &mut TestAppContext) {
+        let source =
+            "sequenceDiagram\n%% kind: tool.sync\n%% status: draft\nparticipant A\nA->>A: hi";
+        for width in 200..=520 {
+            let (window, files) = open_panel_with(
+                cx,
+                "docs/flows/tool/sync.mmd",
+                source,
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        gpui_kit::Point::default(),
+                        gpui_kit::size(px(width as f32), px(300.0)),
+                    ))),
+                    ..Default::default()
+                },
+            );
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("files.preview-render", cx);
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let view = files.read(cx).mermaid.as_ref().expect("a drawn chart");
+                view.surface.clone().update(cx, |_, cx| {
+                    cx.emit(SurfaceEvent::Message(serde_json::json!({"zoom": 30})));
+                });
+            });
+            cx.update_window(window, |_, window, cx| {
+                let dropped = |cx: &App| files.read(cx).mermaid.as_ref().unwrap().fit.dropped.get();
+                for _ in 0..6 {
+                    window.render_frame(cx);
+                }
+                let settled = dropped(cx);
+                for _ in 0..3 {
+                    window.render_frame(cx);
+                    assert_eq!(dropped(cx), settled, "the row flips at {width}px");
+                }
+                window.remove_window();
+            })
+            .unwrap();
+        }
     }
 
     /// A narrow row drops the status, then "Flow", then a title too short to read, then the

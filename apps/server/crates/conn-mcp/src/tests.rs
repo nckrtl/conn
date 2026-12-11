@@ -5669,7 +5669,7 @@ async fn stopping_a_parent_reaches_a_task_that_waits_for_its_work() {
     let grandchild = child_waiting_on_a_delegate(&f, &mut operator, &child).await;
     dispatch(
         &f,
-        json!({"type": "thread.stop", "commandId": "stop-parent", "threadId": parent}),
+        json!({"type": "thread.stop", "commandId": "stop-parent", "threadId": parent, "stopDelegatedTasks": true}),
     )
     .await;
     let stopped = operator
@@ -5711,10 +5711,53 @@ async fn stopping_a_parent_reaches_a_task_that_waits_for_its_work() {
         .await;
     dispatch(
         &f,
-        json!({"type": "thread.stop", "commandId": "stop-parent", "threadId": parent}),
+        json!({"type": "thread.stop", "commandId": "stop-parent", "threadId": parent, "stopDelegatedTasks": true}),
     )
     .await;
     until_background_stopped(&calls).await;
+}
+
+/// A linked environment cancelling the task it delegated here stops that task through
+/// `conn_thread_interrupt` with `stop` (`remote_tasks::stop_there`). The stop reaches the
+/// task's own delegates, so none runs on and wakes the cancelled task.
+#[tokio::test(flavor = "current_thread")]
+async fn a_linked_parents_stop_reaches_the_tasks_own_delegates() {
+    let f = fixture("linked-stop-cascade");
+    let (task_thread, mut operator, mut agent) = parent_with_agent(&f).await;
+    let delegated = agent.ok("delegate_task", json!({"task": "hang"})).await;
+    let child = delegated["childThreadId"].as_str().unwrap().to_owned();
+    until_provider_turn(&f, &child).await;
+    let mut link = Client::open(
+        &f.service,
+        Caller::Client(ClientCaller {
+            session_id: "link-session".into(),
+            max_runtime_mode: Some("full-access"),
+            label: "Conn · other".into(),
+            linked: true,
+            sender_thread: Some(crate::peers::PeerSender {
+                environment_id: "env-parent".into(),
+                thread_id: "parent-there".into(),
+                title: "Parent there".into(),
+            }),
+            ..ClientCaller::default()
+        }),
+    )
+    .await;
+    let stopped = link
+        .ok(
+            "conn_thread_interrupt",
+            json!({"threadId": task_thread, "stop": true, "clientRequestId": "cancel-task"}),
+        )
+        .await;
+    assert_eq!(stopped["status"], "interrupt_requested", "{stopped}");
+    let waited = operator
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": child, "timeoutMs": 3000}),
+        )
+        .await;
+    assert_eq!(waited["timedOut"], false, "{waited}");
+    assert_eq!(waited["status"], "interrupted", "{waited}");
 }
 
 /// A task's child and the child's own delegate, both running; the delegate's user raised it

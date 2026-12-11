@@ -2331,6 +2331,11 @@ impl RightPanel {
 
     /// The shown thread's panel owner, for what waits per thread (the Database query). Set it
     /// before [`Self::set_context`], so a waiting query never lands in another project.
+    /// The thread whose panel this shows.
+    pub(crate) fn owner(&self) -> Option<&conn_state::PanelOwner> {
+        self.owner.as_ref()
+    }
+
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
         self.switch_web_panels(owner.as_ref(), cx);
         self.owner = owner;

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use conn_contract::support::JsNumber;
 use conn_contract::{
     AnnotationCapture, AnnotationRecord, AnnotationRecordSource, AnnotationRect, AnnotationStatus,
+    AnnotationThreadOpenScope,
 };
 use serde::Deserialize;
 
@@ -49,7 +50,7 @@ pub struct AnnotationQueueCounts {
 /// The `url` of a pin on a project file starts with this, then the file's path from the project
 /// root (`conn-file:docs/flows/sync.mmd`). The record's project and that path name the file in
 /// every checkout of the project. It is compared as text, never parsed as a URL.
-pub const FILE_ANNOTATION_SCHEME: &str = "conn-file:";
+pub use conn_contract::FILE_ANNOTATION_SCHEME;
 
 /// The `url` for pins on the project file at `path` (from the project root).
 #[must_use]
@@ -58,10 +59,85 @@ pub fn file_annotation_url(path: &str) -> String {
 }
 
 /// The project file a pin's `url` names, if it names one.
+pub use conn_contract::file_annotation_path;
+
+/// The path from the project root of a file a panel opened at `path`, which is relative to the
+/// thread's folder `root` or absolute inside it. A path outside the folder (a chat link into
+/// another checkout, `~/…`) has none: its pins would never meet the same file's.
 #[must_use]
-pub fn file_annotation_path(url: &str) -> Option<&str> {
-    url.strip_prefix(FILE_ANNOTATION_SCHEME)
+pub fn project_file_path<'a>(path: &'a str, root: Option<&str>) -> Option<&'a str> {
+    if path.starts_with('~') {
+        return None;
+    }
+    if !path.starts_with('/') {
+        return Some(path.trim_start_matches("./")).filter(|path| !path.is_empty());
+    }
+    let root = root?.trim_end_matches('/');
+    path.strip_prefix(root)?
+        .strip_prefix('/')
         .filter(|path| !path.is_empty())
+}
+
+/// What a thread has open, for its annotations: the origins of its browser tabs' pages (`urls`),
+/// the project files of its open file tabs (`files`, as the panel opened them, under the thread's
+/// folder `root`), and whether its Device panel is open.
+#[must_use]
+pub fn thread_open_scope<'a>(
+    thread_id: &str,
+    urls: impl IntoIterator<Item = &'a str>,
+    files: impl IntoIterator<Item = &'a str>,
+    root: Option<&str>,
+    device: bool,
+) -> AnnotationThreadOpenScope {
+    let mut scope = AnnotationThreadOpenScope {
+        thread_id: thread_id.to_owned(),
+        device: device.then_some(true),
+        ..AnnotationThreadOpenScope::default()
+    };
+    for origin in urls
+        .into_iter()
+        .filter_map(conn_contract::annotation_origin)
+    {
+        if !scope.origins.contains(&origin) {
+            scope.origins.push(origin);
+        }
+    }
+    for file in files
+        .into_iter()
+        .filter_map(|path| project_file_path(path, root))
+    {
+        if !scope.files.iter().any(|open| open == file) {
+            scope.files.push(file.to_owned());
+        }
+    }
+    scope.origins.sort();
+    scope.files.sort();
+    scope
+}
+
+/// Whether `record` is one of the annotations `scope` has open.
+#[must_use]
+pub fn annotation_in_scope(record: &AnnotationRecord, scope: &AnnotationThreadOpenScope) -> bool {
+    scope.covers(
+        record.url.as_deref(),
+        record.source == Some(AnnotationRecordSource::Device),
+    )
+}
+
+/// The annotations of `records` that `scope` has open; none without a scope (no thread).
+#[must_use]
+pub fn annotations_in_scope(
+    records: &[AnnotationRecord],
+    scope: Option<&AnnotationThreadOpenScope>,
+) -> Vec<AnnotationRecord> {
+    let Some(scope) = scope else {
+        return Vec::new();
+    };
+    records
+        .iter()
+        .filter(|record| annotation_in_scope(record, scope))
+        .cloned()
+        .collect()
 }
 
 /// Counts waiting, working, done, and question annotations.
@@ -336,6 +412,129 @@ mod tests {
             completed_at: None,
             queued_thread_id: None,
         }
+    }
+
+    fn pinned(id: &str, url: Option<&str>, source: AnnotationRecordSource) -> AnnotationRecord {
+        AnnotationRecord {
+            url: url.map(str::to_owned),
+            source: Some(source),
+            ..sample_record(id, 1, AnnotationStatus::Todo, None)
+        }
+    }
+
+    fn ids(records: &[AnnotationRecord]) -> Vec<&str> {
+        records.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_thread_sees_its_tab_origins_and_open_files_only() {
+        let records = vec![
+            pinned(
+                "page",
+                Some("http://localhost:3000/settings"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "port",
+                Some("http://localhost:3001/"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "https",
+                Some("https://localhost:3000/"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "chart",
+                Some("conn-file:docs/flows/sync.mmd"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "closed",
+                Some("conn-file:docs/flows/other.mmd"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned("screen", None, AnnotationRecordSource::Device),
+        ];
+        let scope = thread_open_scope(
+            "t",
+            [
+                "http://localhost:3000/",
+                "http://localhost:3000/other?x=1",
+                "about:blank",
+            ],
+            [
+                "/work/conn/docs/flows/sync.mmd",
+                "/elsewhere/docs/flows/other.mmd",
+            ],
+            Some("/work/conn"),
+            false,
+        );
+        assert_eq!(scope.origins, ["http://localhost:3000"]);
+        assert_eq!(scope.files, ["docs/flows/sync.mmd"]);
+        assert_eq!(
+            ids(&annotations_in_scope(&records, Some(&scope))),
+            ["page", "chart"]
+        );
+
+        let with_device = thread_open_scope("t", [], [], None, true);
+        assert_eq!(
+            ids(&annotations_in_scope(&records, Some(&with_device))),
+            ["screen"]
+        );
+    }
+
+    #[test]
+    fn nothing_open_shows_nothing() {
+        let records = vec![
+            pinned(
+                "page",
+                Some("http://localhost:3000/"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "chart",
+                Some("conn-file:a.mmd"),
+                AnnotationRecordSource::Browser,
+            ),
+        ];
+        let empty = thread_open_scope("t", [], [], Some("/work"), false);
+        assert!(annotations_in_scope(&records, Some(&empty)).is_empty());
+        assert!(annotations_in_scope(&records, None).is_empty());
+    }
+
+    #[test]
+    fn two_threads_of_one_project_see_disjoint_sets() {
+        let records = vec![
+            pinned(
+                "page",
+                Some("http://localhost:3000/"),
+                AnnotationRecordSource::Browser,
+            ),
+            pinned(
+                "chart",
+                Some("conn-file:docs/a.mmd"),
+                AnnotationRecordSource::Browser,
+            ),
+        ];
+        let a = thread_open_scope("a", ["http://localhost:3000/x"], [], Some("/w"), false);
+        let b = thread_open_scope("b", [], ["docs/a.mmd"], Some("/w"), false);
+        assert_eq!(ids(&annotations_in_scope(&records, Some(&a))), ["page"]);
+        assert_eq!(ids(&annotations_in_scope(&records, Some(&b))), ["chart"]);
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_path_from_the_project_root() {
+        let root = Some("/work/conn/");
+        assert_eq!(project_file_path("docs/a.mmd", root), Some("docs/a.mmd"));
+        assert_eq!(project_file_path("./docs/a.mmd", None), Some("docs/a.mmd"));
+        assert_eq!(
+            project_file_path("/work/conn/docs/a.mmd", root),
+            Some("docs/a.mmd")
+        );
+        assert_eq!(project_file_path("/work/connx/a.mmd", root), None);
+        assert_eq!(project_file_path("/work/conn/a.mmd", None), None);
+        assert_eq!(project_file_path("~/a.mmd", root), None);
     }
 
     #[test]

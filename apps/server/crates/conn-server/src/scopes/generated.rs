@@ -12,6 +12,7 @@ pub(super) const SCOPES: &[(&str, &str)] = &[
     ("annotations.create", "preview:operate"),
     ("annotations.enqueue", "orchestration:operate"),
     ("annotations.remove", "preview:operate"),
+    ("annotations.reportOpenScope", "preview:operate"),
     ("annotations.subscribe", "orchestration:read"),
     ("annotations.update", "preview:operate"),
     ("assets.createUrl", "orchestration:read"),

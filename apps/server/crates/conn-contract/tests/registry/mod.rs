@@ -772,6 +772,15 @@ pub(crate) fn round_trip(
         "rpc::annotations::remove::Success" => {
             go::<conn_contract::rpc::annotations::remove::Success>(value)
         }
+        "rpc::annotations::report_open_scope::Error" => {
+            go::<conn_contract::rpc::annotations::report_open_scope::Error>(value)
+        }
+        "rpc::annotations::report_open_scope::Payload" => {
+            go::<conn_contract::rpc::annotations::report_open_scope::Payload>(value)
+        }
+        "rpc::annotations::report_open_scope::Success" => {
+            go::<conn_contract::rpc::annotations::report_open_scope::Success>(value)
+        }
         "rpc::annotations::subscribe::Error" => {
             go::<conn_contract::rpc::annotations::subscribe::Error>(value)
         }

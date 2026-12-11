@@ -4,9 +4,19 @@
 //! the panel tab it was made in, and Conn Server queues it in that thread's queue (starting it at
 //! once when the thread is idle). The queue pile draws it as a row. A new-thread draft keeps its
 //! pins until the thread launches, then queues them with `annotations.enqueue`.
+//!
+//! A thread shows only the annotations of what it has open: pages whose origin matches one of its
+//! browser tabs, files open in its panel (`conn-file:<path>`), and Device pins while its Device
+//! panel is open. The store stays per project. Each environment hears what its threads have open
+//! (`annotations.reportOpenScope`), so its agents list and claim only those too.
+
+use std::collections::HashMap;
 
 use conn_client::Connection;
-use conn_state::{BrowserTabId, PanelOwner, QueueRequest};
+use conn_state::{
+    AnnotationThreadOpenScope, BrowserTabId, PanelOwner, PanelSurface, QueueRequest, RightPanelTab,
+    RightPanelTabs,
+};
 use gpui_kit::Context;
 
 use super::ConnApp;
@@ -36,6 +46,14 @@ impl AnnotationSubscription {
                 _ => false,
             }
     }
+}
+
+/// What threads have open, as the app last showed and reported it.
+#[derive(Default)]
+pub(super) struct AnnotationScopes {
+    /// The report each environment (by its panel-owner environment id) took last, by thread.
+    /// Left out: not reported since it last connected, so the next sync reports it.
+    reported: HashMap<String, Vec<AnnotationThreadOpenScope>>,
 }
 
 /// Where a new pin goes: the connection and project of the thread (or draft) that owns the panel
@@ -113,14 +131,144 @@ impl ConnApp {
             }
         }
 
+        self.push_shown_annotations(cx);
+        self.report_annotation_scopes(cx);
+    }
+
+    /// Hands the panels the annotations the shown thread has open.
+    fn push_shown_annotations(&mut self, cx: &mut Context<'_, Self>) {
         let project_ready = self
             .annotation_subscription
             .as_ref()
             .is_some_and(|subscription| subscription.connection.is_some());
-
+        let scope = self
+            .thread_panels
+            .owner()
+            .cloned()
+            .map(|owner| self.thread_open_scope(&owner, &self.right_panel_tabs, cx));
+        let shown = conn_state::annotations_in_scope(&self.annotations, scope.as_ref());
         self.right_panel.update(cx, |panel, cx| {
-            panel.set_annotations(self.annotations.clone(), project_ready, cx);
+            panel.set_annotations(shown, project_ready, cx);
         });
+    }
+
+    /// A tab opened, closed or navigated: the shown thread's annotations and every environment's
+    /// report follow. During a thread switch the panel still shows the old thread's pages until
+    /// the chat syncs, which then pushes the new thread's list itself: the old thread's page never
+    /// gets the new one's.
+    pub(super) fn sync_annotation_scopes(&mut self, cx: &mut Context<'_, Self>) {
+        if self.right_panel.read(cx).owner() == self.thread_panels.owner() {
+            self.push_shown_annotations(cx);
+        }
+        self.report_annotation_scopes(cx);
+    }
+
+    /// What `owner`'s panel, with tabs `tabs`, has open: its browser tabs' pages, its open files
+    /// (named from the thread's folder) and its Device panel.
+    fn thread_open_scope(
+        &self,
+        owner: &PanelOwner,
+        tabs: &RightPanelTabs,
+        cx: &gpui_kit::App,
+    ) -> AnnotationThreadOpenScope {
+        let panel = self.right_panel.read(cx);
+        let urls: Vec<String> = tabs
+            .browser_ids()
+            .filter_map(|id| panel.browser_address(id, cx))
+            .collect();
+        let root = self.thread_folder(&owner.thread);
+        conn_state::thread_open_scope(
+            &owner.thread,
+            urls.iter().map(String::as_str),
+            tabs.tabs().iter().filter_map(PanelSurface::file_path),
+            root.as_deref(),
+            tabs.tabs()
+                .contains(&PanelSurface::Kind(RightPanelTab::Device)),
+        )
+    }
+
+    /// The folder thread (or draft) `thread` works in: its worktree, else its project's folder.
+    fn thread_folder(&self, thread: &str) -> Option<String> {
+        if let Some(draft) = self.draft_session(thread) {
+            return self.draft_workspace_path(draft);
+        }
+        let shell_thread = self.shell.find_thread(thread)?;
+        shell_thread.worktree_path.clone().or_else(|| {
+            self.shell
+                .project_for_thread(&shell_thread.id, &shell_thread.project_id)
+                .map(|project| project.workspace_root.clone())
+        })
+    }
+
+    /// The connection of the environment whose panel owners carry `environment`: the primary's
+    /// once it confirmed who it is, or a linked one's.
+    fn scope_connection(&self, environment: &str) -> Option<Connection> {
+        if let Some(connection) = self.linked_connection(environment) {
+            return Some(connection);
+        }
+        (self.primary_confirmed && environment == self.primary_panel_environment())
+            .then(|| self.connection.clone())
+            .flatten()
+    }
+
+    /// Tells each environment what its threads have open, when that changed since it last
+    /// heard. A thread left out has nothing open. Drafts are not on the server yet.
+    fn report_annotation_scopes(&mut self, cx: &mut Context<'_, Self>) {
+        let mut by_environment: HashMap<String, Vec<AnnotationThreadOpenScope>> = HashMap::new();
+        for (owner, tabs) in self.thread_panels.open_panels(&self.right_panel_tabs) {
+            if self.draft_session(&owner.thread).is_some() {
+                continue;
+            }
+            let scope = self.thread_open_scope(owner, tabs, cx);
+            let threads = by_environment.entry(owner.environment.clone()).or_default();
+            if !scope.is_empty() {
+                threads.push(scope);
+            }
+        }
+        // An environment whose threads all closed their panels hears an empty report.
+        for environment in self.annotation_scopes.reported.keys() {
+            by_environment.entry(environment.clone()).or_default();
+        }
+        for (environment, mut threads) in by_environment {
+            threads.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
+            if self.annotation_scopes.reported.get(&environment) == Some(&threads) {
+                continue;
+            }
+            let Some(connection) = self.scope_connection(&environment) else {
+                continue;
+            };
+            self.annotation_scopes
+                .reported
+                .insert(environment, threads.clone());
+            let payload =
+                conn_contract::to_json(&conn_contract::AnnotationOpenScopeInput { threads });
+            crate::live::RT.spawn(async move {
+                // An older server without the method keeps listing the whole project.
+                if let Err(err) = connection
+                    .call_json(conn_state::ANNOTATIONS_REPORT_OPEN_SCOPE, payload)
+                    .await
+                {
+                    eprintln!("annotations.reportOpenScope failed: {err}");
+                }
+            });
+        }
+    }
+
+    /// An environment's connection changed state. After a reconnect it may be a restarted
+    /// server that forgot the report, so it hears it again once connected.
+    pub(super) fn annotation_scope_connection_changed(
+        &mut self,
+        environment: Option<&str>,
+        connected: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let environment =
+            environment.map_or_else(|| self.primary_panel_environment(), str::to_owned);
+        if connected {
+            self.report_annotation_scopes(cx);
+        } else {
+            self.annotation_scopes.reported.remove(&environment);
+        }
     }
 
     /// Takes a list snapshot from `environment` (`None` is the primary server). Only the
@@ -149,6 +297,9 @@ impl ConnApp {
         self.annotation_subscription = None;
         self.annotations.clear();
         self.launched_draft_threads.clear();
+        self.annotation_scopes
+            .reported
+            .remove(&self.primary_panel_environment());
     }
 
     /// The thread (or draft) that owns the panel an annotation action came from: the one holding

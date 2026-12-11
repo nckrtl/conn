@@ -10443,6 +10443,33 @@ pub struct AnnotationEnqueueResult {
     pub run_ids: Vec<String>,
 }
 
+/// Conn: what one thread has open, for `annotations.reportOpenScope`: the origins of its browser
+/// tabs (`scheme://host[:port]`), the project files open in its Files panel (paths from the
+/// project root, as in `conn-file:<path>`), and whether its Device panel is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationThreadOpenScope {
+    pub thread_id: String,
+    pub origins: Vec<String>,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<bool>,
+}
+
+/// Conn: `annotations.reportOpenScope`. What each of this server's threads has open on the
+/// desktop. It replaces the last report: a thread left out has nothing open. Agents list and
+/// claim only annotations their thread (or the thread they work for) has open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationOpenScopeInput {
+    pub threads: Vec<AnnotationThreadOpenScope>,
+}
+
+/// Conn: `annotations.reportOpenScope` took the report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationOpenScopeResult {}
+
 /// Conn: `annotations.update`. Replaces one annotation's comment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24997,6 +25024,13 @@ pub mod rpc {
             pub type Payload = AnnotationRemoveInput;
             pub type Success = AnnotationRemoveResult;
             pub type Error = AnnotationsRemoveError;
+        }
+        /// `annotations.reportOpenScope` (Conn)
+        pub mod report_open_scope {
+            use crate::{support::*, *};
+            pub type Payload = AnnotationOpenScopeInput;
+            pub type Success = AnnotationOpenScopeResult;
+            pub type Error = AnnotationsCreateError;
         }
         /// `annotations.subscribe`
         pub mod subscribe {

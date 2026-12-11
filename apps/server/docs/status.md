@@ -83,6 +83,17 @@ them once at start. `annotations.update` edits a comment; `annotations.remove` c
 emptied run. `queuedThreadId` on the record scopes a claim without an id; deleting the thread
 clears it. Not done yet: the GPUI and iPhone clients still build their own prompt.
 
+**Annotations scoped to what a thread has open (2026-12-11):** the desktop reports, with
+`annotations.reportOpenScope` (`preview:operate`), what each thread has open: its browser tabs'
+origins (`scheme://host[:port]`), the project files open in its Files panel and whether its
+Device panel is open. Each report replaces the last; a thread it leaves out has nothing open.
+The report lives in memory. `annotations_list` and `annotations_claim` return only annotations
+the caller has open, with its parents' scope for a sub-agent (files only from the same
+project). A claim by id of an annotation that is not open is refused. Until a desktop reports
+(an older desktop, or right after a restart), the whole project counts, as before.
+`annotations_complete` and `annotations_release` are not scoped. Queued annotation runs start as
+before: they were pinned in the thread's own panel.
+
 **Orbit-backed peers (2026-12-02):** on a server Orbit serves, every environment the Orbit
 Gateway lists for this Node is reachable from `/mcp` with no link, link card or `link-orbit`.
 `conn_environment_links` merges `GET /environments` (5 s bound; stored links alone when the

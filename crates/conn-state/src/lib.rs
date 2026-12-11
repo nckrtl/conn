@@ -53,9 +53,10 @@ mod turn_window;
 
 pub use conn_contract::{
     AnnotationCapture, AnnotationRecord, AnnotationRecordSource, AnnotationStatus,
-    OrchestrationProjectShell as ProjectShell, OrchestrationV2ShellStreamItem as ShellStreamItem,
-    OrchestrationV2ThreadShell as ThreadShell, OrchestrationV2ThreadStreamItem as ThreadStreamItem,
-    ScheduledTask, ScheduledTaskGetWebhookDeliveryInput, ScheduledTaskGetWebhookDeliveryResult,
+    AnnotationThreadOpenScope, OrchestrationProjectShell as ProjectShell,
+    OrchestrationV2ShellStreamItem as ShellStreamItem, OrchestrationV2ThreadShell as ThreadShell,
+    OrchestrationV2ThreadStreamItem as ThreadStreamItem, ScheduledTask,
+    ScheduledTaskGetWebhookDeliveryInput, ScheduledTaskGetWebhookDeliveryResult,
     ScheduledTaskListResult, ScheduledTaskListWebhookDeliveriesInput,
     ScheduledTaskListWebhookDeliveriesResult, ScheduledTaskRunNowResult, ScheduledTaskRunStatus,
     ScheduledTaskSchedule, ScheduledTaskSetEnabledInput, ScheduledTaskUpsertInput,
@@ -66,15 +67,16 @@ pub use conn_contract::{
 pub use crate::agent_wakeups::{AgentWakeup, CLAUDE_WAKEUP_TASK_ID, WakeupContext, WakeupKind};
 pub use crate::annotations::{
     AnnotationPinPoint, AnnotationQueueCounts, AnnotationQueueState, DetectedDomElement,
-    DetectedPoint, DetectedRect, FILE_ANNOTATION_SCHEME, annotation_state,
-    build_browser_annotation_capture, build_device_annotation_capture, count_annotations,
-    file_annotation_path, file_annotation_url,
+    DetectedPoint, DetectedRect, FILE_ANNOTATION_SCHEME, annotation_in_scope, annotation_state,
+    annotations_in_scope, build_browser_annotation_capture, build_device_annotation_capture,
+    count_annotations, file_annotation_path, file_annotation_url, project_file_path,
+    thread_open_scope,
 };
 pub use crate::queue::{
-    ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE, ANNOTATIONS_REMOVE, ANNOTATIONS_UPDATE, AnnotationRow,
-    DraftAnnotationPins, QueueRequest, QueueRow, QueueRowKind, QueuedAnnotation,
-    QueuedAnnotationRun, annotation_page_label, create_annotation_in_thread, enqueue_annotations,
-    move_down, move_up, reorder_to, send_now,
+    ANNOTATIONS_CREATE, ANNOTATIONS_ENQUEUE, ANNOTATIONS_REMOVE, ANNOTATIONS_REPORT_OPEN_SCOPE,
+    ANNOTATIONS_UPDATE, AnnotationRow, DraftAnnotationPins, QueueRequest, QueueRow, QueueRowKind,
+    QueuedAnnotation, QueuedAnnotationRun, annotation_page_label, create_annotation_in_thread,
+    enqueue_annotations, move_down, move_up, reorder_to, send_now,
 };
 pub use crate::scheduled::{
     DEFAULT_WEBHOOK_SIGNATURE_HEADER, DEFAULT_WEBHOOK_SIGNATURE_PREFIX,

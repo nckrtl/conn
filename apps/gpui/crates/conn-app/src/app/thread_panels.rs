@@ -89,6 +89,8 @@ impl ConnApp {
 
     /// Writes every thread's panel a little after the last change, off the UI thread.
     pub(super) fn save_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
+        // Every tab change and navigation passes here: what each thread has open follows.
+        self.sync_annotation_scopes(cx);
         self.schedule_thread_panel_save(THREAD_PANEL_SAVE_DELAY, cx);
     }
 

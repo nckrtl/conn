@@ -3,11 +3,13 @@
 //!
 //! Scopes: `scopes.rs` (subscribe needs `orchestration:read`, the writes `preview:operate`,
 //! `enqueue` `orchestration:operate`). A `create` with `threadId` also needs
-//! `orchestration:operate`: it queues, and may start, an agent turn.
+//! `orchestration:operate`: it queues, and may start, an agent turn. `reportOpenScope`
+//! (`preview:operate`) is the desktop saying what each thread has open; agents' annotation
+//! tools list and claim only that.
 
 use conn_contract::{
-    AnnotationCreateInput, AnnotationEnqueueInput, AnnotationProjectInput, AnnotationRemoveInput,
-    AnnotationUpdateInput,
+    AnnotationCreateInput, AnnotationEnqueueInput, AnnotationOpenScopeInput,
+    AnnotationProjectInput, AnnotationRemoveInput, AnnotationUpdateInput,
 };
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -145,6 +147,16 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                     .map(|run_ids| json!({ "runIds": run_ids }))
                     .map_err(|e| fail_rpc(&e))
             }
+        },
+    );
+
+    // What each thread has open on the desktop. It replaces the last report.
+    let annotations = store.clone();
+    table.unary(
+        "annotations.reportOpenScope",
+        move |_, input: AnnotationOpenScopeInput| {
+            annotations.report_open_scope(input.threads);
+            async move { Ok::<_, Failure>(json!({})) }
         },
     );
 
@@ -288,6 +300,67 @@ mod tests {
         );
 
         drop(stream);
+        drop(table);
+        app.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `annotations.reportOpenScope` replaces what each thread has open: a thread the report
+    /// leaves out has nothing open. Before any report, no scope applies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn report_open_scope_replaces_each_threads_scope() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-annotations-open-scope-{}",
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let app = AppHandle::boot_with_options(&dir, None, None)
+            .await
+            .expect("boot app");
+        let store = Annotations::new(
+            app.clone(),
+            &dir,
+            Arc::new(SystemClock),
+            Arc::new(OneProject("proj-1".into())),
+        );
+        let mut table = MethodTable::new();
+        register(
+            &mut table,
+            &Deps {
+                features: crate::feature_ports::ServerFeatures {
+                    annotations: Some(store.clone()),
+                    ..Default::default()
+                },
+                ..Deps::default()
+            },
+        );
+        let Some(Handler::Unary(report)) = table.get("annotations.reportOpenScope") else {
+            panic!("missing annotations.reportOpenScope");
+        };
+        assert_eq!(store.open_scope("t-a"), None, "no report yet");
+        let reply = report(
+            CallContext::default(),
+            json!({"threads": [
+                {"threadId": "t-a", "origins": ["http://localhost:3000"], "files": []},
+                {"threadId": "t-b", "origins": [], "files": ["docs/a.mmd"], "device": true},
+            ]}),
+        )
+        .await
+        .expect("report");
+        assert_eq!(reply, json!({}));
+        let a = store.open_scope("t-a").expect("reported");
+        assert!(a.covers(Some("http://localhost:3000/x"), false));
+        assert!(!a.covers(Some("conn-file:docs/a.mmd"), false));
+        let b = store.open_scope("t-b").expect("reported");
+        assert!(b.covers(Some("conn-file:docs/a.mmd"), false));
+        assert!(b.covers(None, true));
+        assert!(store.open_scope("t-c").expect("reported").is_empty());
+
+        report(CallContext::default(), json!({"threads": []}))
+            .await
+            .expect("empty report");
+        assert!(store.open_scope("t-a").expect("reported").is_empty());
+
         drop(table);
         app.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

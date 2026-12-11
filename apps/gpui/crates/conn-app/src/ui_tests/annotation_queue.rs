@@ -243,6 +243,8 @@ pub(super) enum Seen {
     },
     /// `orchestration.launchThread` of a new thread.
     Launch(String),
+    /// `annotations.reportOpenScope`: what each thread has open.
+    ReportScope(Value),
 }
 
 /// How a loopback server answers `orchestration.dispatchCommand`.
@@ -434,6 +436,10 @@ fn spawn_server(
                                             false,
                                         )),
                                     ));
+                                }
+                                "annotations.reportOpenScope" => {
+                                    let _ = seen.send(Seen::ReportScope(payload.clone()));
+                                    let _ = out_tx.send(ok(req.id, json!({})));
                                 }
                                 "annotations.enqueue" => {
                                     let _ = seen.send(Seen::Enqueue {
@@ -1468,7 +1474,7 @@ fn each_environment_shows_its_own_annotations_for_a_shared_project_id(cx: &mut T
     let primary = |cx: &mut TestAppContext, ids: &[&str]| {
         let records = ids
             .iter()
-            .map(|id| record(id, AnnotationStatus::Todo, false))
+            .map(|id| pinned_at(id, Some("http://localhost:3000/"), false))
             .collect();
         mounted.app.update(cx, |app, cx| {
             app.apply_event_for_test(snapshot(records), cx)
@@ -1478,7 +1484,7 @@ fn each_environment_shows_its_own_annotations_for_a_shared_project_id(cx: &mut T
     let linked = |cx: &mut TestAppContext, ids: &[&str]| {
         let records = ids
             .iter()
-            .map(|id| record(id, AnnotationStatus::Todo, false))
+            .map(|id| pinned_at(id, Some("http://localhost:3000/"), false))
             .collect();
         mounted.app.update(cx, |app, cx| {
             app.apply_linked_event_for_test("mini", snapshot(records), cx);
@@ -1486,10 +1492,13 @@ fn each_environment_shows_its_own_annotations_for_a_shared_project_id(cx: &mut T
         settle_timeline(cx, mounted.window);
     };
 
+    // Each thread has the page open: only the environment decides here.
+    open_page(cx, &mounted, "http://localhost:3000/");
     primary(cx, &["p1"]);
     assert_eq!(panel_annotations(cx, &mounted), ["p1"]);
 
     select_mini(cx, &mounted);
+    open_page(cx, &mounted, "http://localhost:3000/");
     assert!(
         panel_annotations(cx, &mounted).is_empty(),
         "no stale primary list"
@@ -1582,4 +1591,166 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
         vec![create("thread-mini"), remove],
         "mini hears only its own thread's pin"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A thread shows only the annotations of what it has open.
+// ---------------------------------------------------------------------------------------------
+
+fn pinned_at(id: &str, url: Option<&str>, device: bool) -> AnnotationRecord {
+    AnnotationRecord {
+        url: url.map(str::to_owned),
+        source: Some(if device {
+            conn_contract::AnnotationRecordSource::Device
+        } else {
+            conn_contract::AnnotationRecordSource::Browser
+        }),
+        ..record(id, AnnotationStatus::Todo, false)
+    }
+}
+
+fn scoped_records() -> Vec<AnnotationRecord> {
+    vec![
+        pinned_at("page", Some("http://localhost:3000/settings"), false),
+        pinned_at("port", Some("http://localhost:3001/"), false),
+        pinned_at("chart", Some("conn-file:docs/flows/sync.mmd"), false),
+        pinned_at("screen", None, true),
+    ]
+}
+
+fn open_page(cx: &mut TestAppContext, mounted: &Mounted, url: &str) -> conn_state::BrowserTabId {
+    mounted.app.update(cx, |app, cx| {
+        app.open_browser_tab(url.to_owned(), false, cx);
+    });
+    render_frames(cx, mounted.window);
+    mounted.app.read_with(cx, |app, _| {
+        app.right_panel_tabs()
+            .browser_ids()
+            .last()
+            .expect("a browser tab is open")
+    })
+}
+
+fn set_surface(
+    cx: &mut TestAppContext,
+    mounted: &Mounted,
+    surface: conn_state::PanelSurface,
+    open: bool,
+) {
+    mounted.app.update(cx, |app, cx| {
+        if open {
+            app.select_right_panel_surface(surface, cx);
+        } else {
+            app.close_right_panel_tab(&surface, cx);
+        }
+    });
+    render_frames(cx, mounted.window);
+}
+
+fn select(cx: &mut TestAppContext, mounted: &Mounted, thread: &str) {
+    mounted
+        .app
+        .update(cx, |app, cx| app.select_thread(thread, cx));
+    render_frames(cx, mounted.window);
+}
+
+/// A thread with nothing open shows nothing. Its browser tabs' origins and its open files show
+/// their annotations, appearing and disappearing as tabs open and close. Two threads of one
+/// project see disjoint sets.
+#[gpui_kit::test]
+fn a_thread_shows_only_the_annotations_of_what_it_has_open(cx: &mut TestAppContext) {
+    use conn_state::{PanelSurface, RightPanelTab};
+    let mounted = mount(cx);
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(PROJECT, scoped_records(), cx);
+    });
+    render_frames(cx, mounted.window);
+    assert!(panel_annotations(cx, &mounted).is_empty(), "nothing open");
+
+    let tab = open_page(cx, &mounted, "http://localhost:3000/");
+    assert_eq!(
+        panel_annotations(cx, &mounted),
+        ["page"],
+        "same origin only"
+    );
+
+    let chart = PanelSurface::File("docs/flows/sync.mmd".to_owned());
+    set_surface(cx, &mounted, chart.clone(), true);
+    assert_eq!(panel_annotations(cx, &mounted), ["page", "chart"]);
+
+    set_surface(cx, &mounted, PanelSurface::Browser(tab), false);
+    assert_eq!(
+        panel_annotations(cx, &mounted),
+        ["chart"],
+        "the closed tab's pins leave"
+    );
+
+    // The other thread of the project has its own open things.
+    select(cx, &mounted, OTHER_THREAD);
+    assert!(
+        panel_annotations(cx, &mounted).is_empty(),
+        "another thread's file is not open here"
+    );
+    open_page(cx, &mounted, "http://localhost:3001/x");
+    assert_eq!(panel_annotations(cx, &mounted), ["port"]);
+    set_surface(
+        cx,
+        &mounted,
+        PanelSurface::Kind(RightPanelTab::Device),
+        true,
+    );
+    assert_eq!(panel_annotations(cx, &mounted), ["port", "screen"]);
+
+    select(cx, &mounted, THREAD);
+    assert_eq!(panel_annotations(cx, &mounted), ["chart"]);
+    // Opening the other thread's file shows its pin here too.
+    set_surface(cx, &mounted, chart, false);
+    assert!(panel_annotations(cx, &mounted).is_empty());
+}
+
+/// Conn Server hears what each thread has open, so its agents list and claim only that: again
+/// whenever a tab opens, closes or navigates. A thread left out has nothing open.
+#[gpui_kit::test]
+fn the_server_hears_what_each_thread_has_open(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    mounted.app.update(cx, |app, cx| {
+        app.learn_primary_environment_for_test("env-main", cx);
+    });
+    let mut log = Vec::new();
+    let threads = |event: &Seen| match event {
+        Seen::ReportScope(payload) => Some(payload["threads"].clone()),
+        _ => None,
+    };
+    open_page(cx, &mounted, "http://localhost:3000/settings");
+    let heard = wait_for(cx, &seen, &mut log, |e| {
+        threads(e).is_some_and(|t| t.as_array().is_some_and(|t| !t.is_empty()))
+    });
+    assert_eq!(
+        threads(&heard).expect("a report"),
+        json!([{"threadId": THREAD, "origins": ["http://localhost:3000"], "files": []}])
+    );
+
+    mounted.app.update(cx, |app, cx| {
+        app.select_right_panel_surface(
+            conn_state::PanelSurface::File("docs/flows/sync.mmd".to_owned()),
+            cx,
+        );
+    });
+    let heard = wait_for(cx, &seen, &mut log, |e| {
+        threads(e).is_some_and(|t| t[0]["files"] == json!(["docs/flows/sync.mmd"]))
+    });
+    assert_eq!(threads(&heard).expect("a report")[0]["threadId"], THREAD);
+
+    // Everything closed: the server hears that nothing is open.
+    mounted.app.update(cx, |app, cx| {
+        let tabs: Vec<_> = app.right_panel_tabs().tabs().to_vec();
+        for tab in tabs {
+            app.close_right_panel_tab(&tab, cx);
+        }
+    });
+    wait_for(cx, &seen, &mut log, |e| threads(e) == Some(json!([])));
 }

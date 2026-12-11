@@ -499,6 +499,8 @@ struct FakeAnnotation {
     summary: Option<String>,
     question: bool,
     screenshot_path: Option<PathBuf>,
+    url: Option<String>,
+    device: bool,
 }
 
 impl FakeAnnotation {
@@ -517,6 +519,12 @@ impl FakeAnnotation {
         if let Some(summary) = &self.summary {
             obj["summary"] = json!(summary);
         }
+        if let Some(url) = &self.url {
+            obj["url"] = json!(url);
+        }
+        if self.device {
+            obj["source"] = json!("device");
+        }
         obj
     }
 }
@@ -527,6 +535,8 @@ pub(super) struct FakeAnnotationsPort {
     items: Arc<Mutex<Vec<FakeAnnotation>>>,
     /// The caller thread of each `claim_as`.
     pub(super) claim_callers: Arc<Mutex<Vec<String>>>,
+    /// The desktop's last open-scope report, by thread.
+    open_scopes: Arc<Mutex<Option<HashMap<String, conn_contract::AnnotationThreadOpenScope>>>>,
 }
 
 impl FakeAnnotationsPort {
@@ -535,7 +545,18 @@ impl FakeAnnotationsPort {
             dir: dir.to_path_buf(),
             items: Arc::new(Mutex::new(Vec::new())),
             claim_callers: Arc::new(Mutex::new(Vec::new())),
+            open_scopes: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// What the desktop reports each thread has open; a thread left out has nothing open.
+    pub(super) fn report_open_scope(&self, threads: Vec<conn_contract::AnnotationThreadOpenScope>) {
+        *self.open_scopes.lock().unwrap() = Some(
+            threads
+                .into_iter()
+                .map(|scope| (scope.thread_id.clone(), scope))
+                .collect(),
+        );
     }
 
     pub(super) async fn create(
@@ -570,6 +591,8 @@ impl FakeAnnotationsPort {
             summary: None,
             question: false,
             screenshot_path,
+            url: capture.url,
+            device: capture.source == Some(conn_contract::AnnotationRecordSource::Device),
         };
         let out = entry.to_json();
         items.push(entry);
@@ -578,6 +601,11 @@ impl FakeAnnotationsPort {
 }
 
 impl AnnotationsPort for FakeAnnotationsPort {
+    fn open_scope(&self, thread_id: &str) -> Option<conn_contract::AnnotationThreadOpenScope> {
+        let scopes = self.open_scopes.lock().unwrap();
+        Some(scopes.as_ref()?.get(thread_id).cloned().unwrap_or_default())
+    }
+
     fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
         Box::pin(async move {

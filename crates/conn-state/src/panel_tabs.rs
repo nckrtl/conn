@@ -367,6 +367,14 @@ impl ThreadPanels {
         current.into_iter().chain(parked)
     }
 
+    /// Every thread's tabs: the shown thread's (`shown`) first, then each parked thread's.
+    pub fn open_panels<'a>(
+        &'a self,
+        shown: &'a RightPanelTabs,
+    ) -> impl Iterator<Item = (&'a PanelOwner, &'a RightPanelTabs)> + 'a {
+        self.every_panel(shown)
+    }
+
     /// Lists every open `(owner, browser_tab_id)` across the shown thread and all parked threads.
     #[must_use]
     pub fn all_browser_tabs(&self, shown: &RightPanelTabs) -> Vec<(PanelOwner, BrowserTabId)> {

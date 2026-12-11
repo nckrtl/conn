@@ -2505,6 +2505,116 @@ async fn annotation_tools_claim_complete_and_release_the_callers_annotations() {
     );
 }
 
+fn pinned(id: &str, url: &str) -> conn_contract::AnnotationCapture {
+    conn_contract::from_json(json!({"id": id, "comment": format!("Fix {id}"), "url": url})).unwrap()
+}
+
+fn open_scope(
+    thread: &str,
+    origins: &[&str],
+    files: &[&str],
+) -> conn_contract::AnnotationThreadOpenScope {
+    conn_contract::AnnotationThreadOpenScope {
+        thread_id: thread.to_owned(),
+        origins: origins.iter().map(|s| (*s).to_owned()).collect(),
+        files: files.iter().map(|s| (*s).to_owned()).collect(),
+        device: None,
+    }
+}
+
+async fn listed_ids(agent: &mut Client<'_>) -> Vec<String> {
+    agent.ok("annotations_list", json!({"all": true})).await["annotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A thread lists and claims only the annotations of what the desktop reports it has open: its
+/// tabs' origins and its open files. Two threads of one project see disjoint sets; nothing open
+/// lists nothing; a sub-agent works within its parent's scope.
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_tools_list_and_claim_only_what_the_thread_has_open() {
+    let f = fixture_with_tasks("annotations-open-scope").await;
+    let store = f.annotations.clone().unwrap();
+    for (id, url) in [
+        ("page", "http://localhost:3000/settings"),
+        ("other-port", "http://localhost:3001/"),
+        ("chart", "conn-file:docs/flows/sync.mmd"),
+        ("other-chart", "conn-file:docs/flows/other.mmd"),
+    ] {
+        store.create(&project_id(), pinned(id, url)).await.unwrap();
+    }
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let a = launch_as_swamp(&mut swamp, "A", "hang", "full-access", "default").await;
+    let b = launch_as_swamp(&mut swamp, "B", "hang", "full-access", "default").await;
+    let idle = launch_as_swamp(&mut swamp, "Nothing open", "hang", "full-access", "default").await;
+    let mut agent_a = Client::open(&f.service, agent_of(&f, &a)).await;
+    let mut agent_b = Client::open(&f.service, agent_of(&f, &b)).await;
+    let mut agent_idle = Client::open(&f.service, agent_of(&f, &idle)).await;
+
+    // Before any desktop reports, the whole project counts, as before.
+    assert_eq!(listed_ids(&mut agent_idle).await.len(), 4);
+
+    store.report_open_scope(vec![
+        open_scope(&a, &["http://localhost:3000"], &[]),
+        open_scope(&b, &[], &["docs/flows/sync.mmd"]),
+    ]);
+    assert_eq!(listed_ids(&mut agent_a).await, ["page"]);
+    assert_eq!(listed_ids(&mut agent_b).await, ["chart"]);
+    assert!(listed_ids(&mut agent_idle).await.is_empty());
+    assert_eq!(
+        agent_idle.ok("annotations_claim", json!({})).await,
+        json!({"annotation": null})
+    );
+
+    // A claim by id of what only another thread has open is refused, and claims nothing.
+    assert_eq!(
+        plain_failure(&mut agent_a, "annotations_claim", json!({"id": "chart"})).await,
+        "Annotation chart is not open in this thread. Open its page or file in this thread's \
+         panel first."
+    );
+    // Without an id, each thread takes its own.
+    let claimed_b = agent_b.ok("annotations_claim", json!({})).await;
+    assert_eq!(claimed_b["annotation"]["id"], "chart");
+    let claimed_a = agent_a.ok("annotations_claim", json!({})).await;
+    assert_eq!(claimed_a["annotation"]["id"], "page");
+    assert_eq!(
+        agent_a.ok("annotations_claim", json!({})).await,
+        json!({"annotation": null})
+    );
+
+    // Opening the other file shows it; closing the tab hides the page again.
+    store.report_open_scope(vec![
+        open_scope(&a, &[], &["docs/flows/other.mmd"]),
+        open_scope(&b, &[], &["docs/flows/sync.mmd"]),
+    ]);
+    assert_eq!(listed_ids(&mut agent_a).await, ["other-chart"]);
+    agent_a
+        .ok("annotations_claim", json!({"id": "other-chart"}))
+        .await;
+
+    // A sub-agent has its parent's scope: it can claim what the parent has open.
+    store.report_open_scope(vec![open_scope(&a, &["http://localhost:3001"], &[])]);
+    let task = agent_a
+        .ok(
+            "delegate_task",
+            json!({"task": "hang", "clientRequestId": "w1"}),
+        )
+        .await;
+    let child = task["childThreadId"].as_str().unwrap().to_owned();
+    until_provider_turn(&f, &child).await;
+    let mut worker = Client::open(&f.service, agent_of(&f, &child)).await;
+    assert_eq!(listed_ids(&mut worker).await, ["other-port"]);
+    let claimed = worker
+        .ok("annotations_claim", json!({"id": "other-port"}))
+        .await;
+    assert_eq!(claimed["annotation"]["status"], "in_progress");
+    // The parent's thread sees nothing of B's.
+    assert!(!listed_ids(&mut worker).await.contains(&"chart".to_owned()));
+}
+
 /// `reports a conflict and refuses callers outside a thread`.
 #[tokio::test(flavor = "current_thread")]
 async fn annotation_tools_report_a_conflict_and_refuse_callers_outside_a_thread() {

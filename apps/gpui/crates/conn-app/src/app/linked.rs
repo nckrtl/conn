@@ -2360,6 +2360,7 @@ impl ConnApp {
         }
         self.watch_linked_status(&environment_id, &status, cx);
         self.linked.statuses.insert(environment_id.clone(), status);
+        self.annotation_scope_connection_changed(Some(&environment_id), connected, cx);
         if connected
             && let (Some(pending), Some((clicked, at))) =
                 (&self.linked.pending_child, &self.linked.child_click)

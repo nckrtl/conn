@@ -490,18 +490,10 @@ impl FilesPanel {
 
 /// `path` from the project root: as the Files tree gives it, or an absolute path inside the
 /// thread's folder `root`. `None` for an absolute path anywhere else, and for a `~` path (a
-/// chat link), whose home folder only the thread's server knows.
+/// chat link), whose home folder only the thread's server knows. The thread's open-file scope
+/// names files the same way, so a pin and its open file always meet.
 fn project_path<'a>(path: &'a str, root: Option<&str>) -> Option<&'a str> {
-    if path.starts_with('~') {
-        return None;
-    }
-    if !path.starts_with('/') {
-        return Some(path.trim_start_matches("./")).filter(|path| !path.is_empty());
-    }
-    let root = root?.trim_end_matches('/');
-    path.strip_prefix(root)?
-        .strip_prefix('/')
-        .filter(|path| !path.is_empty())
+    conn_state::project_file_path(path, root)
 }
 
 #[cfg(test)]

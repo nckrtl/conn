@@ -490,7 +490,9 @@ impl ConnApp {
                 }
                 self.perf_shell_pending = true;
                 self.watch_primary_status(&status, cx);
+                let connected = matches!(status, ConnectionStatus::Connected);
                 self.status = Some(status);
+                self.annotation_scope_connection_changed(None, connected, cx);
             }
             ClientEvent::BearerIssued(token) => {
                 if let Some(sid) = orbit_server_id {

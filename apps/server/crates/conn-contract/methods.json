@@ -27,6 +27,11 @@
       "origin": "fork"
     },
     {
+      "tag": "annotations.reportOpenScope",
+      "stream": false,
+      "origin": "fork"
+    },
+    {
       "tag": "annotations.subscribe",
       "stream": true,
       "origin": "fork"

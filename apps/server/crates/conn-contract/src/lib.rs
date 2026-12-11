@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+pub mod annotation_scope;
 pub mod attention;
 mod generated;
 pub mod ids;
@@ -31,6 +32,7 @@ pub mod support;
 pub mod tool_output;
 mod upstream;
 
+pub use annotation_scope::{FILE_ANNOTATION_SCHEME, annotation_origin, file_annotation_path};
 pub use generated::*;
 pub use ids::*;
 pub use outline::{ThreadOutline, ThreadOutlineMarker};

@@ -32,6 +32,12 @@ pub trait AnnotationsPort: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<Value>, String>> {
         self.claim(project_id, id)
     }
+    /// What `thread_id` has open on the desktop: its browser tabs' origins, its open project
+    /// files and its Device panel. Empty for a thread the desktop's last report left out;
+    /// `None` while no desktop has reported, when every annotation of the project counts.
+    fn open_scope(&self, _thread_id: &str) -> Option<conn_contract::AnnotationThreadOpenScope> {
+        None
+    }
     fn screenshot_path(
         &self,
         project_id: &str,

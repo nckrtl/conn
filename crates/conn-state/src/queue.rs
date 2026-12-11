@@ -24,6 +24,8 @@ pub const ANNOTATIONS_ENQUEUE: &str = "annotations.enqueue";
 pub const ANNOTATIONS_UPDATE: &str = "annotations.update";
 /// `annotations.remove`.
 pub const ANNOTATIONS_REMOVE: &str = "annotations.remove";
+/// `annotations.reportOpenScope`: what each thread has open, for its agents' annotation tools.
+pub const ANNOTATIONS_REPORT_OPEN_SCOPE: &str = "annotations.reportOpenScope";
 
 /// What a queued run sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

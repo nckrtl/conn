@@ -855,6 +855,10 @@ struct Inner {
     changes: broadcast::Sender<AnnotationChanged>,
     /// The queues that send annotations; set once at start ([`Annotations::set_runs`]).
     runs: OnceLock<Arc<dyn AnnotationRuns>>,
+    /// What each thread has open on the desktop, as last reported
+    /// ([`Annotations::report_open_scope`]). `None` until a desktop reports: agents then see the
+    /// whole project, as before.
+    open_scopes: StdMutex<Option<HashMap<String, conn_contract::AnnotationThreadOpenScope>>>,
     /// Test-only: simulate an error occurring right after `create` commits in SQLite.
     #[cfg(test)]
     fail_after_create_commit: std::sync::atomic::AtomicBool,
@@ -887,6 +891,7 @@ impl Annotations {
                 swept_dirs: StdMutex::new(HashSet::new()),
                 changes,
                 runs: OnceLock::new(),
+                open_scopes: StdMutex::new(None),
                 #[cfg(test)]
                 fail_after_create_commit: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -895,6 +900,38 @@ impl Annotations {
                 retire_blocking_hook: StdMutex::new(None),
             }),
         }
+    }
+
+    /// Takes the desktop's report of what each thread has open. It replaces the last one: a
+    /// thread left out has nothing open.
+    pub fn report_open_scope(&self, threads: Vec<conn_contract::AnnotationThreadOpenScope>) {
+        let scopes = threads
+            .into_iter()
+            .map(|scope| (scope.thread_id.clone(), scope))
+            .collect();
+        *self
+            .inner
+            .open_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scopes);
+    }
+
+    /// What `thread_id` has open, as last reported: empty for a thread the report left out,
+    /// `None` while no desktop has reported.
+    #[must_use]
+    pub fn open_scope(&self, thread_id: &str) -> Option<conn_contract::AnnotationThreadOpenScope> {
+        let scopes = self
+            .inner
+            .open_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scopes = scopes.as_ref()?;
+        Some(scopes.get(thread_id).cloned().unwrap_or_else(|| {
+            conn_contract::AnnotationThreadOpenScope {
+                thread_id: thread_id.to_owned(),
+                ..Default::default()
+            }
+        }))
     }
 
     /// Connects the thread queues. A second call is ignored.
@@ -2873,6 +2910,10 @@ impl Annotations {
 }
 
 impl AnnotationsPort for Annotations {
+    fn open_scope(&self, thread_id: &str) -> Option<conn_contract::AnnotationThreadOpenScope> {
+        Annotations::open_scope(self, thread_id)
+    }
+
     fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
         Box::pin(async move {

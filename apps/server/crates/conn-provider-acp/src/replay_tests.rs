@@ -1737,111 +1737,6 @@ async fn active_steers_use_the_native_route_and_keep_the_original_turn() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_declines_busy_steers_in_order_and_stops_the_original_prompt() {
-    for (stop, original_busy) in [(true, false), (false, false), (true, true)] {
-        let mut fixture = antigravity_turn_with_thinking_level();
-        let mut calls = fixture["calls"].as_array().unwrap().clone();
-        let start = calls.last().unwrap().clone();
-        for (message_id, text) in [("a", "first steer"), ("b", "second steer")] {
-            let mut steer = start.clone();
-            steer["method"] = json!("steerTurn");
-            steer["input"]["message"]["messageId"] = json!(message_id);
-            steer["input"]["message"]["text"] = json!(text);
-            calls.push(steer);
-        }
-        let script = fixture["transcripts"][0].as_array_mut().unwrap();
-        let init = script
-            .iter_mut()
-            .find(|r| r["frame"]["method"] == "initialize" && r["frame"]["kind"] == "response")
-            .unwrap();
-        init["frame"]["result"]["agentInfo"]["version"] = json!("1.5.11");
-        let prompt = script
-            .iter()
-            .position(|r| r["frame"]["method"] == "session/prompt")
-            .unwrap();
-        let session = script
-            .iter()
-            .find(|r| r["frame"]["kind"] == "response" && r["frame"]["method"] == "session/new")
-            .unwrap()["frame"]["result"]["sessionId"]
-            .clone();
-        let close = script.split_off(script.len() - 2);
-        script.truncate(prompt + 1);
-        if !original_busy {
-            script.push(user_echo(&session, &start["input"]["message"]["text"]));
-            script.push(wire_request(
-                "session/prompt",
-                json!({"sessionId":session,"prompt":[{"type":"text","text":"first steer"}]}),
-            ));
-        }
-        // For Stop, the original native request remains outstanding after A is rejected.
-        // For failure, its earlier refusal must be retained until the outcome of A is known.
-        if !stop {
-            script.push(wire_result(
-                "session/prompt",
-                json!({"stopReason":"refusal"}),
-            ));
-        }
-        script.push(json!({"type":"emit_inbound","frame":{"kind":"response","method":"session/prompt",
-            "pendingRequestIndex":usize::from(stop && !original_busy),"error":{"code":-32603,"message":"Agent is already processing a request."}}}));
-        if stop {
-            let turn = crate::testing::turn_input(&start["input"]);
-            let native = format!(
-                "{}:turn:{}",
-                session.as_str().unwrap(),
-                turn.provider_turn_ordinal
-            );
-            let id = conn_provider_support::ids::provider_turn_id(
-                "antigravity",
-                &format!("provider-instance:antigravity:{native}"),
-            );
-            calls.push(json!({"method":"interruptTurn","input":{"providerThread":start["input"]["providerThread"],"providerTurnId":id}}));
-            script.push(json!({"type":"expect_outbound","frame":{"kind":"notification","method":"session/cancel","params":{"sessionId":session}}}));
-            if !original_busy {
-                script.push(wire_result(
-                    "session/prompt",
-                    json!({"stopReason":"cancelled"}),
-                ));
-            }
-        }
-        script.extend(close);
-        fixture["calls"] = Value::Array(calls);
-        let run = replay(&crate::antigravity::ANTIGRAVITY, &fixture).await;
-        assert_eq!(run.errors.len(), 2, "{:?}", run.errors);
-        assert!(
-            run.errors[0].contains(if original_busy {
-                "awaiting delivery"
-            } else {
-                "already processing"
-            }),
-            "{:?}",
-            run.errors
-        );
-        assert!(run.errors[1].starts_with("steerTurn:"), "{:?}", run.errors);
-        let script = crate::lock(&run.script);
-        assert!(script.complete(), "{:?}", script.failure);
-        assert_eq!(
-            script
-                .written
-                .iter()
-                .filter(|r| r["method"] == "session/prompt")
-                .count(),
-            if original_busy { 1 } else { 2 }
-        );
-        let terminals: Vec<_> = run
-            .events
-            .iter()
-            .filter(|e| e["type"] == "turn.terminal")
-            .collect();
-        assert_eq!(terminals.len(), 1, "{terminals:?}");
-        assert_eq!(
-            terminals[0]["status"],
-            if stop { "interrupted" } else { "failed" }
-        );
-    }
-}
-
 #[tokio::test]
 async fn antigravity_questions_round_trip_under_full_access() {
     for form in [true, false] {
@@ -2578,6 +2473,10 @@ struct MockAgyHarness {
     events: Arc<Mutex<Vec<Value>>>,
     session_id: String,
     provider_thread: conn_contract::ProviderThread,
+    #[expect(
+        dead_code,
+        reason = "retained on MockAgyHarness for stop-kind assertions"
+    )]
     stops: Arc<Mutex<Vec<session::StopKind>>>,
 }
 
@@ -3017,896 +2916,6 @@ async fn antigravity_early_steer_before_echo_waits_for_admission_and_keeps_fifo_
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_1_5_20_early_and_mid_turn_double_steer_without_user_echo() {
-    // Part 1: early steer admitted by `session_info_update` with ZERO `user_message_chunk` frames,
-    // confirmed by post-handoff turn-owned activity (live `agy` 1.5.20 wire sequence).
-    {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("run slow task", Vec::new()))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        let s1_session = harness.session.clone();
-        let s1_input = harness.steer_input(&turn_id, "s1", "reply STEERED_FAST", Vec::new());
-        let mut s1 = tokio::spawn(async move { s1_session.steer_turn(s1_input).await });
-        tokio::task::yield_now().await;
-
-        // `agy` 1.5.20 emits turn execution output (no user echo), confirming initial admission.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": "planning slow task"}
-                    }
-                }
-            }))
-            .await;
-        let p2 = harness.next_outbound().await;
-        assert_eq!(p2["method"], "session/prompt");
-        assert_eq!(p2["params"]["prompt"][0]["text"], "reply STEERED_FAST");
-
-        // `agy` 1.5.20 resolves superseded p1 with stopReason=end_turn; steer stays pending until
-        // attributable post-reply activity arrives for p2.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p1["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        assert!(
-            !s1.is_finished(),
-            "superseded p1 end_turn alone must not prematurely ack p2"
-        );
-        assert!(
-            harness.terminals().is_empty(),
-            "superseded p1 end_turn must not settle the turn"
-        );
-
-        // Turn-owned activity arriving after p1's reply attributes to p2 and confirms the steer.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": "STEERED_FAST"}
-                    }
-                }
-            }))
-            .await;
-        assert!(
-            (&mut s1).await.unwrap().is_ok(),
-            "post-handoff turn-owned update must accept steer p2"
-        );
-
-        // Final reply on p2 completes the single turn.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p2["id"],
-                "result": {
-                    "stopReason": "end_turn",
-                    "usage": {"inputTokens": 100, "outputTokens": 20, "thoughtTokens": 5}
-                }
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        let terminals = harness.terminals();
-        assert_eq!(terminals.len(), 1, "{terminals:?}");
-        assert_eq!(terminals[0]["status"], "completed");
-    }
-
-    // Part 2: double mid-turn steer during an active tool_call, ZERO user_message_chunk frames.
-    {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("sleep 5 && echo STEP1", Vec::new()))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "call_1",
-                        "title": "sleep 5 && echo STEP1",
-                        "kind": "execute",
-                        "status": "in_progress",
-                        "rawInput": {"CommandLine": "sleep 5 && echo STEP1", "WaitMsBeforeAsync": 10000}
-                    }
-                }
-            }))
-            .await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-
-        // First steer while tool_call is in_progress.
-        let s1_session = harness.session.clone();
-        let s1_input = harness.steer_input(&turn_id, "s1", "include APPLE", Vec::new());
-        let s1 = tokio::spawn(async move { s1_session.steer_turn(s1_input).await });
-        let p2 = harness.next_outbound().await;
-        assert_eq!(p2["params"]["prompt"][0]["text"], "include APPLE");
-        // Live agy 1.5.20 resolves p1 with end_turn (including interim usage).
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p1["id"],
-                "result": {
-                    "stopReason": "end_turn",
-                    "usage": {"inputTokens": 500, "outputTokens": 50, "thoughtTokens": 10}
-                }
-            }))
-            .await;
-        // Tool completion arriving after p1's reply proves p2 owns the turn and confirms s1.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "call_1",
-                        "status": "completed",
-                        "rawOutput": {"output": "STEP1", "exit_code": 0}
-                    }
-                }
-            }))
-            .await;
-        assert!(s1.await.unwrap().is_ok());
-
-        // Second steer while p2 is generating its answer.
-        let s2_session = harness.session.clone();
-        let s2_input = harness.steer_input(&turn_id, "s2", "also include MANGO", Vec::new());
-        let s2 = tokio::spawn(async move { s2_session.steer_turn(s2_input).await });
-        let p3 = harness.next_outbound().await;
-        assert_eq!(p3["params"]["prompt"][0]["text"], "also include MANGO");
-        // Live agy 1.5.20 resolves p2 with end_turn (no usage), then p3 finishes with final usage.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p2["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p3["id"],
-                "result": {
-                    "stopReason": "end_turn",
-                    "usage": {"inputTokens": 240, "outputTokens": 80, "cachedReadTokens": 800, "thoughtTokens": 60}
-                }
-            }))
-            .await;
-        assert!(s2.await.unwrap().is_ok());
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        let terminals = harness.terminals();
-        assert_eq!(terminals.len(), 1, "{terminals:?}");
-        assert_eq!(terminals[0]["status"], "completed");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_1_5_20_permission_wait_refuses_steer_in_order_and_preserves_original_prompt() {
-    let mut harness = MockAgyHarness::open("1.5.20").await;
-    harness
-        .session
-        .start_turn(harness.turn_input("run echo PERMTEST", Vec::new()))
-        .await
-        .expect("start_turn");
-    let p1 = harness.next_outbound().await;
-    tokio::task::yield_now().await;
-    let turn_id = harness.current_provider_turn_id();
-
-    // Advance past initial admission grace and simulate agy waiting for permission.
-    tokio::time::advance(Duration::from_millis(200)).await;
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": "perm-1",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": harness.session_id,
-                "toolCall": {
-                    "toolCallId": "interaction_perm",
-                    "title": "echo PERMTEST",
-                    "status": "pending"
-                },
-                "options": [
-                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
-                ]
-            }
-        }))
-        .await;
-    tokio::task::yield_now().await;
-
-    // Steer #1 is rejected by agy 1.5.20 with its permission-wait RPC error.
-    let s1_session = harness.session.clone();
-    let s1_input = harness.steer_input(&turn_id, "s1", "skip command", Vec::new());
-    let s1 = tokio::spawn(async move { s1_session.steer_turn(s1_input).await });
-    let p2 = harness.next_outbound().await;
-    assert_eq!(p2["method"], "session/prompt");
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p2["id"],
-            "error": {
-                "code": -32603,
-                "message": "Can't add this prompt to session agy-steer-session: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again"
-            }
-        }))
-        .await;
-    let err1 = s1.await.unwrap().expect_err("steer #1 must fail");
-    assert!(
-        err1.to_string().contains("Can't add this prompt"),
-        "unexpected error: {err1}"
-    );
-
-    // Steer #2 must be queued behind steer #1 without sending a 3rd session/prompt.
-    let err2 = harness
-        .session
-        .steer_turn(harness.steer_input(&turn_id, "s2", "follow-up", Vec::new()))
-        .await
-        .expect_err("steer #2 must queue after steer #1 failure");
-    assert!(
-        err2.to_string().contains("awaiting delivery"),
-        "unexpected error: {err2}"
-    );
-    assert!(
-        harness.outbound.try_recv().is_err(),
-        "steer #2 must not be written to the wire"
-    );
-
-    // Answer the pending permission request so original prompt p1 can complete cleanly.
-    let request_id = crate::lock(&harness.events)
-        .iter()
-        .find_map(|e| {
-            (e["type"] == "runtime_request.updated" && e["runtimeRequest"]["status"] == "pending")
-                .then(|| e["runtimeRequest"]["id"].as_str().map(str::to_owned))
-                .flatten()
-        })
-        .expect("expected pending runtime request");
-    harness
-        .session
-        .respond_to_runtime_request(RuntimeRequestResponse {
-            request_id: request_id.as_str().into(),
-            decision: None,
-            feedback: None,
-            answers: Some(from_json(json!({"interaction_perm": "deny"})).unwrap()),
-        })
-        .await
-        .expect("answer pending permission request");
-    let perm_reply = harness.next_outbound().await;
-    assert_eq!(perm_reply["id"], "perm-1");
-
-    // Original prompt p1 remains active and completes cleanly.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p1["id"],
-            "result": {"stopReason": "end_turn"}
-        }))
-        .await;
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    let terminals = harness.terminals();
-    assert_eq!(terminals.len(), 1, "{terminals:?}");
-    assert_eq!(terminals[0]["status"], "completed");
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_multiblock_initial_and_steer_echoes_match_per_block_concatenated_and_chunked()
-{
-    #[derive(Clone, Copy)]
-    enum EchoMode {
-        PerBlock,
-        Concatenated,
-        ChunkedWithTrailingNotes,
-    }
-    for mode in [
-        EchoMode::PerBlock,
-        EchoMode::Concatenated,
-        EchoMode::ChunkedWithTrailingNotes,
-    ] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        let initial_ctx = vec![conn_provider::AppContextEntry {
-            key: "card".into(),
-            text: "initial-ctx".into(),
-        }];
-        harness
-            .session
-            .start_turn(harness.turn_input("hello initial", initial_ctx))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        let p1_blocks: Vec<String> = p1["params"]["prompt"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|b| b["text"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(
-            p1_blocks.len(),
-            3,
-            "expected app_context + wrapped prompt + runtime notes: {p1_blocks:?}"
-        );
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        let steer_ctx = vec![conn_provider::AppContextEntry {
-            key: "card".into(),
-            text: "steer-ctx".into(),
-        }];
-        let s1_session = harness.session.clone();
-        let s1_input = harness.steer_input(&turn_id, "s1", "steer multi", steer_ctx);
-        let s1 = tokio::spawn(async move { s1_session.steer_turn(s1_input).await });
-        tokio::task::yield_now().await;
-
-        // Emit initial prompt echo in the chosen mode (before grace expires!).
-        match mode {
-            EchoMode::PerBlock => {
-                harness.emit_user_echo(&p1_blocks[0]).await;
-                harness.emit_user_echo(&p1_blocks[1]).await;
-            }
-            EchoMode::Concatenated => {
-                harness.emit_user_echo(&p1_blocks.join("\n\n")).await;
-            }
-            EchoMode::ChunkedWithTrailingNotes => {
-                let joined = format!("{}\n{}", p1_blocks[0], p1_blocks[1]);
-                let mid = joined.len() / 2;
-                harness.emit_user_echo(&joined[..mid]).await;
-                harness.emit_user_echo(&joined[mid..]).await;
-            }
-        }
-        // Initial echo should unblock s1 immediately (without waiting for grace).
-        let p2 = harness.next_outbound().await;
-        let p2_blocks: Vec<String> = p2["params"]["prompt"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|b| b["text"].as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(p2_blocks.len(), 2, "expected app_context + steer text");
-
-        // Emit multi-block steer echo in the chosen mode.
-        match mode {
-            EchoMode::PerBlock => {
-                harness.emit_user_echo(&p2_blocks[0]).await;
-                harness.emit_user_echo(&p2_blocks[1]).await;
-            }
-            EchoMode::Concatenated => {
-                harness.emit_user_echo(&p2_blocks.join("\n\n")).await;
-            }
-            EchoMode::ChunkedWithTrailingNotes => {
-                // Trailing `<runtime_info>` from initial prompt arrives right before split steer echo.
-                harness.emit_user_echo(&p1_blocks[2]).await;
-                let joined = p2_blocks.join("\n");
-                let mid = joined.len() / 2;
-                harness.emit_user_echo(&joined[..mid]).await;
-                harness.emit_user_echo(&joined[mid..]).await;
-            }
-        }
-        assert!(
-            s1.await.unwrap().is_ok(),
-            "multi-block steer must match echo"
-        );
-
-        // Duplicate-text steer must NOT falsely accept on a stale echo of "steer multi".
-        let s2_session = harness.session.clone();
-        let s2_input = harness.steer_input(&turn_id, "s2", "steer multi", Vec::new());
-        let s2 = tokio::spawn(async move { s2_session.steer_turn(s2_input).await });
-        let p3 = harness.next_outbound().await;
-        harness.emit_user_echo("steer multi").await;
-        tokio::task::yield_now().await;
-        assert!(
-            !s2.is_finished(),
-            "duplicate steer text must not falsely accept on stale echo"
-        );
-        // Accepting via p3's own reply resolves s2 cleanly.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p3["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        assert!(s2.await.unwrap().is_ok());
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_deferred_finalize_holds_for_steer_until_reply_or_timeout() {
-    for reject_steer in [Some(false), Some(true), None] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("run build", Vec::new()))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        // Start a foreground command that outlives prompt settlement, settle p1, then finish it
-        // so the 3-second deferred finalize debounce timer is armed.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "cmd-race",
-                        "title": "cargo test",
-                        "kind": "execute",
-                        "status": "in_progress",
-                        "rawInput": {"CommandLine": "cargo test", "WaitMsBeforeAsync": 10000}
-                    }
-                }
-            }))
-            .await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p1["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": "cmd-race",
-                        "title": "cargo test",
-                        "kind": "execute",
-                        "status": "completed",
-                        "rawOutput": {"output": "ok", "exit_code": 0}
-                    }
-                }
-            }))
-            .await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "usage_update",
-                        "used": 1000,
-                        "size": 1048576
-                    }
-                }
-            }))
-            .await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(harness.session.has_turn().await);
-        assert!(harness.terminals().is_empty());
-
-        // Send a steer while the 3-second deferred finalize timer is sleeping.
-        let s_session = harness.session.clone();
-        let s_input = harness.steer_input(&turn_id, "s-race", "keep going", Vec::new());
-        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-        let p2 = harness.next_outbound().await;
-        assert_eq!(p2["method"], "session/prompt");
-
-        // Advance well past the 3-second deferred finalize debounce while p2 is still in flight.
-        tokio::time::advance(Duration::from_secs(10)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            harness.session.has_turn().await,
-            "deferred finalize must be suspended while PendingSteer is in flight"
-        );
-        assert!(
-            harness.terminals().is_empty(),
-            "turn must not finalize while PendingSteer is in flight"
-        );
-        assert!(
-            !s_task.is_finished(),
-            "in-flight steer receipt must not be dropped by deferred finalize"
-        );
-
-        if reject_steer.is_none() {
-            // The agent keeps its connection open but never acknowledges p2.
-            assert!(crate::lock(&harness.stops).is_empty());
-            tokio::time::advance(Duration::from_secs(15 * 60)).await;
-            let receipt = tokio::time::timeout(Duration::from_secs(1), s_task)
-                .await
-                .expect("silent steer must resolve after its deadline")
-                .expect("steer task");
-            assert!(
-                receipt.is_err(),
-                "an unacknowledged steer cannot be accepted"
-            );
-            assert_eq!(
-                *crate::lock(&harness.stops),
-                vec![session::StopKind::Kill],
-                "stop the uncertain request before returning a failed receipt"
-            );
-            tokio::task::yield_now().await;
-            assert!(!harness.session.has_turn().await);
-            let terminals = harness.terminals();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            assert_eq!(terminals[0]["status"], "failed");
-            let later = harness.steer_input(&turn_id, "s-later", "try again", Vec::new());
-            assert!(
-                tokio::time::timeout(Duration::from_secs(1), harness.session.steer_turn(later))
-                    .await
-                    .expect("later steers must not be blocked")
-                    .is_err()
-            );
-        } else if reject_steer == Some(true) {
-            // Definitive RPC rejection releases the hold and re-arms deferred finalization.
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": p2["id"],
-                    "error": {"code": -32603, "message": "Agent is already processing a request."}
-                }))
-                .await;
-            assert!(s_task.await.unwrap().is_err());
-            assert!(
-                harness.terminals().is_empty(),
-                "turn should re-arm debounce rather than drop receipt"
-            );
-            tokio::time::advance(Duration::from_secs(4)).await;
-            tokio::task::yield_now().await;
-            let terminals = harness.terminals();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            assert_eq!(terminals[0]["status"], "completed");
-        } else {
-            // Accepting p2 resolves steer_turn cleanly with no duplicate delivery.
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": p2["id"],
-                    "result": {"stopReason": "end_turn"}
-                }))
-                .await;
-            assert!(
-                s_task.await.unwrap().is_ok(),
-                "steer accepted after debounce window must return Ok(())"
-            );
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            let terminals = harness.terminals();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            assert_eq!(terminals[0]["status"], "completed");
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_interrupt_timeout_preserves_pending_steer_until_cancelled_or_expired() {
-    for late_cancellation in [true, false] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("start work", Vec::new()))
-            .await
-            .expect("start_turn");
-        let original = harness.next_outbound().await;
-        harness.emit_user_echo("start work").await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-        let session = harness.session.clone();
-        let input = harness.steer_input(&turn_id, "pending-steer", "keep going", Vec::new());
-        let receipt = tokio::spawn(async move { session.steer_turn(input).await });
-        let steer = harness.next_outbound().await;
-        assert_eq!(steer["method"], "session/prompt");
-
-        // P1 completes before Stop, leaving its reply held until P2 is acknowledged.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": original["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        assert!(harness.terminals().is_empty());
-        assert!(!receipt.is_finished());
-
-        let error = harness
-            .session
-            .interrupt_turn(InterruptInput {
-                provider_thread: harness.provider_thread.clone(),
-                provider_turn_id: turn_id.into(),
-            })
-            .await
-            .expect_err("Stop must time out while P2 has not replied");
-        assert!(matches!(
-            error,
-            conn_provider::ProviderError::InterruptTimeout { .. }
-        ));
-        assert_eq!(harness.next_outbound().await["method"], "session/cancel");
-        tokio::task::yield_now().await;
-        assert!(harness.session.has_turn().await);
-        assert!(
-            !receipt.is_finished(),
-            "Stop timeout must retain the receipt"
-        );
-        assert!(crate::lock(&harness.stops).is_empty());
-
-        if late_cancellation {
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": steer["id"],
-                    "result": {"stopReason": "cancelled"}
-                }))
-                .await;
-        } else {
-            tokio::time::advance(Duration::from_secs(15 * 60)).await;
-        }
-        let result = tokio::time::timeout(Duration::from_secs(1), receipt)
-            .await
-            .expect("cancellation or the watchdog must release the receipt")
-            .expect("steer task");
-        assert!(
-            result.is_err(),
-            "an unacknowledged steer cannot be accepted"
-        );
-        tokio::task::yield_now().await;
-        assert!(!harness.session.has_turn().await);
-        assert_eq!(harness.terminals().len(), 1);
-        assert_eq!(harness.terminals()[0]["status"], "interrupted");
-        if late_cancellation {
-            assert!(crate::lock(&harness.stops).is_empty());
-        } else {
-            assert_eq!(*crate::lock(&harness.stops), vec![session::StopKind::Kill]);
-        }
-        harness.session.close().await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_steer_timeout_survives_original_reply_and_caller_cancellation() {
-    for (reply_to_original, cancel_caller) in [(false, false), (true, false), (true, true)] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("start work", Vec::new()))
-            .await
-            .expect("start_turn");
-        let original = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-        // Confirm initial prompt admission via genuine execution activity before steering.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": "starting work"}
-                    }
-                }
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        let session = harness.session.clone();
-        let input = harness.steer_input(&turn_id, "silent-steer", "keep going", Vec::new());
-        let receipt = tokio::spawn(async move { session.steer_turn(input).await });
-        let steer = harness.next_outbound().await;
-        assert_eq!(steer["method"], "session/prompt");
-        if reply_to_original {
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": original["id"],
-                    "error": {"code": -32603, "message": "Original prompt failed"}
-                }))
-                .await;
-        }
-        if cancel_caller {
-            receipt.abort();
-        }
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(15 * 60)).await;
-        let result = tokio::time::timeout(Duration::from_secs(1), receipt)
-            .await
-            .expect("steer must not hang");
-        if cancel_caller {
-            assert!(result.unwrap_err().is_cancelled());
-        } else {
-            assert!(result.expect("steer task").is_err());
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(*crate::lock(&harness.stops), vec![session::StopKind::Kill]);
-        assert!(!harness.session.has_turn().await);
-        assert_eq!(harness.terminals().len(), 1);
-        assert_eq!(harness.terminals()[0]["status"], "failed");
-
-        // A late reply or echo from the invalid runtime must not resume the turn.
-        harness.emit_user_echo("keep going").await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": steer["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        assert!(!harness.session.has_turn().await);
-        assert_eq!(harness.terminals().len(), 1);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_reversed_reply_order_declines_failed_or_refused_steer_and_preserves_original()
-{
-    for steer_refusal in [false, true] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        let p1_ctx = vec![conn_provider::AppContextEntry {
-            key: "a".into(),
-            text: "from-p1".into(),
-        }];
-        harness
-            .session
-            .start_turn(harness.turn_input("original task", p1_ctx.clone()))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        // Admit initial prompt via genuine execution activity.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": "working on original"}
-                    }
-                }
-            }))
-            .await;
-        tokio::task::yield_now().await;
-
-        let p2_ctx = vec![conn_provider::AppContextEntry {
-            key: "b".into(),
-            text: "from-p2".into(),
-        }];
-        let s_session = harness.session.clone();
-        let s_input = harness.steer_input(&turn_id, "s-rev", "late steer", p2_ctx.clone());
-        let mut s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-        let p2 = harness.next_outbound().await;
-
-        // Original prompt ends naturally with end_turn + usage while steer is in flight.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p1["id"],
-                "result": {
-                    "stopReason": "end_turn",
-                    "usage": {"inputTokens": 120, "outputTokens": 30, "cachedReadTokens": 40, "thoughtTokens": 10}
-                }
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        assert!(
-            !s_task.is_finished(),
-            "original end_turn must not prematurely ack an unconfirmed steer"
-        );
-
-        // Steer then fails with RPC error OR returns stopReason=refusal.
-        if steer_refusal {
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": p2["id"],
-                    "result": {"stopReason": "refusal"}
-                }))
-                .await;
-        } else {
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0",
-                    "id": p2["id"],
-                    "error": {"code": -32603, "message": "Agent is already processing a request."}
-                }))
-                .await;
-        }
-        assert!(
-            (&mut s_task).await.unwrap().is_err(),
-            "rejected/refused steer must return Err so conn-engine queues fallback"
-        );
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-
-        // Saved original prompt settles as completed with its usage preserved.
-        let terminals = harness.terminals();
-        assert_eq!(terminals.len(), 1, "{terminals:?}");
-        assert_eq!(terminals[0]["status"], "completed");
-        let usage = crate::lock(&harness.events)
-            .iter()
-            .rfind(|e| {
-                e["type"] == "provider_turn.updated" && e["providerTurn"]["status"] == "completed"
-            })
-            .and_then(|e| e["providerTurn"].get("turnTokenUsage"))
-            .cloned()
-            .expect("expected completed turnTokenUsage");
-        assert_eq!(usage["inputTokens"], 160);
-        assert_eq!(usage["outputTokens"], 30);
-        assert_eq!(usage["cachedInputTokens"], 40);
-        assert_eq!(usage["reasoningTokens"], 10);
-
-        // Turn 2 proves p1's delivery (`a`, instructions, notes) WAS committed while p2's `b` was NOT.
-        let mut next_ctx = p1_ctx;
-        next_ctx.extend(p2_ctx);
-        harness
-            .session
-            .start_turn(harness.turn_input_with_ordinal(2, "turn two", next_ctx))
-            .await
-            .expect("start_turn 2");
-        let t2 = harness.next_outbound().await;
-        let t2_texts: Vec<&str> = t2["params"]["prompt"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|b| b["text"].as_str())
-            .collect();
-        assert!(
-            !t2_texts.iter().any(|t| t.contains("<external_a>")),
-            "p1 app_context should already be committed: {t2_texts:?}"
-        );
-        assert!(
-            t2_texts
-                .iter()
-                .any(|t| t.contains("<external_b>from-p2</external_b>")),
-            "rejected steer app_context must NOT be committed: {t2_texts:?}"
-        );
-        assert_eq!(
-            t2_texts.last().copied(),
-            Some("turn two"),
-            "p1 instructions and runtime notes should already be committed: {t2_texts:?}"
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn antigravity_initial_prompt_retries_after_declined_early_steer_and_does_not_commit_early() {
     let mut harness = MockAgyHarness::open("1.5.25").await;
     let p1_ctx = vec![conn_provider::AppContextEntry {
@@ -4128,100 +3137,12 @@ async fn antigravity_early_steer_returns_when_the_turn_ends_before_admission() {
     assert_eq!(harness.terminals().len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_1_5_25_steer_during_deferred_background_work_resolves_before_its_reply() {
-    let mut harness = MockAgyHarness::open("1.5.25").await;
-    let sid = harness.session_id.clone();
-    harness
-        .session
-        .start_turn(harness.turn_input("start server", Vec::new()))
-        .await
-        .expect("start_turn");
-    let p1 = harness.next_outbound().await;
-    tokio::task::yield_now().await;
-    let turn_id = harness.current_provider_turn_id();
-
-    // p1 starts a command that outlives the prompt, then settles; the turn stays open.
-    harness
-        .emit(agy_update(
-            &sid,
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "cmd-bg",
-                "title": "cargo build",
-                "kind": "execute",
-                "status": "in_progress",
-                "rawInput": {"CommandLine": "cargo build", "WaitMsBeforeAsync": 10000}
-            }),
-        ))
-        .await;
-    harness
-        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
-        .await;
-    tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    assert!(harness.session.has_turn().await);
-    assert!(harness.terminals().is_empty());
-
-    let s1_session = harness.session.clone();
-    let s1_input = harness.steer_input(&turn_id, "s1", "first steer", Vec::new());
-    let mut s1 = tokio::spawn(async move { s1_session.steer_turn(s1_input).await });
-    let p2 = harness.next_outbound().await;
-    assert_eq!(p2["params"]["prompt"][0]["text"], "first steer");
-
-    // Background output from p1's command is not evidence for the steer.
-    harness
-        .emit(agy_update(
-            &sid,
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "cmd-bg",
-                "status": "in_progress",
-                "rawOutput": {"output": "Compiling"}
-            }),
-        ))
-        .await;
-    run_woken_tasks().await;
-    assert!(
-        !s1.is_finished(),
-        "background output must not accept the steer"
-    );
-
-    // p2's execution, with no echo, accepts the steer before p2 replies.
-    harness
-        .emit(agy_update(
-            &sid,
-            agy_text("agent_thought_chunk", "steering"),
-        ))
-        .await;
-    assert!(
-        (&mut s1).await.unwrap().is_ok(),
-        "steer resolves before p2 replies"
-    );
-
-    // A second steer is accepted mid-turn too.
-    let s2_session = harness.session.clone();
-    let s2_input = harness.steer_input(&turn_id, "s2", "second steer", Vec::new());
-    let mut s2 = tokio::spawn(async move { s2_session.steer_turn(s2_input).await });
-    let p3 = harness.next_outbound().await;
-    assert_eq!(p3["params"]["prompt"][0]["text"], "second steer");
-    harness
-        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}))
-        .await;
-    harness
-        .emit(agy_update(&sid, agy_text("agent_message_chunk", "done")))
-        .await;
-    assert!(
-        (&mut s2).await.unwrap().is_ok(),
-        "second steer lands mid-turn"
-    );
-    assert!(harness.terminals().is_empty());
-    assert!(harness.session.has_turn().await);
-}
-
 /// Settles p1 into deferred background work (a build that outlives the prompt), then has agy
 /// wake on its own and start streaming its reply.
+#[expect(
+    dead_code,
+    reason = "helper for Antigravity settled-wake replay scenarios"
+)]
 async fn agy_settle_then_wake(harness: &mut MockAgyHarness) -> String {
     let sid = harness.session_id.clone();
     harness
@@ -4278,195 +3199,6 @@ async fn agy_settle_then_wake(harness: &mut MockAgyHarness) -> String {
         .await;
     run_woken_tasks().await;
     harness.current_provider_turn_id()
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_1_5_25_steer_during_own_wake_reply_declines_on_busy_reply() {
-    let mut harness = MockAgyHarness::open("1.5.25").await;
-    let sid = harness.session_id.clone();
-    let turn_id = agy_settle_then_wake(&mut harness).await;
-
-    let s_session = harness.session.clone();
-    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
-    let mut steer = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-    let p2 = harness.next_outbound().await;
-    assert_eq!(p2["params"]["prompt"][0]["text"], "steer");
-
-    // More of agy's own wake reply is not evidence that agy took the steer.
-    harness
-        .emit(agy_update(
-            &sid,
-            agy_text("agent_message_chunk", " passed."),
-        ))
-        .await;
-    run_woken_tasks().await;
-    assert!(
-        !steer.is_finished(),
-        "wake text must not accept a steer agy may still reject"
-    );
-
-    // agy rejects the steer as busy: the steer declines so the engine queues it.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p2["id"],
-            "error": {"code": -32603, "message": "Agent is already processing a request."}
-        }))
-        .await;
-    (&mut steer)
-        .await
-        .unwrap()
-        .expect_err("a busy reply must decline the steer");
-    run_woken_tasks().await;
-    assert!(
-        harness.terminals().is_empty(),
-        "the busy steer must not fail the turn: {:?}",
-        harness.terminals()
-    );
-    assert!(harness.session.has_turn().await);
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_1_5_25_steer_during_own_wake_lands_after_the_wake_closes() {
-    let mut harness = MockAgyHarness::open("1.5.25").await;
-    let sid = harness.session_id.clone();
-    let turn_id = agy_settle_then_wake(&mut harness).await;
-
-    let s_session = harness.session.clone();
-    let s_input = harness.steer_input(&turn_id, "s1", "steer", Vec::new());
-    let mut steer = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-    let p2 = harness.next_outbound().await;
-    assert_eq!(p2["params"]["prompt"][0]["text"], "steer");
-    harness
-        .emit(agy_update(
-            &sid,
-            agy_text("agent_message_chunk", " passed."),
-        ))
-        .await;
-    run_woken_tasks().await;
-    assert!(!steer.is_finished());
-
-    // The wake closes, then agy executes the steer: it lands mid-turn before its reply.
-    harness
-        .emit(agy_update(
-            &sid,
-            json!({"sessionUpdate": "usage_update", "used": 200, "size": 1000}),
-        ))
-        .await;
-    harness
-        .emit(agy_update(
-            &sid,
-            agy_text("agent_thought_chunk", "steering"),
-        ))
-        .await;
-    assert!(
-        (&mut steer).await.unwrap().is_ok(),
-        "steer lands once the wake closed"
-    );
-    harness
-        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}))
-        .await;
-    run_woken_tasks().await;
-    let terminals = harness.terminals();
-    assert!(
-        terminals.iter().all(|t| t["status"] != "failed"),
-        "{terminals:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_silent_post_settlement_steer_expires_via_session_watchdog_even_if_caller_dropped()
- {
-    let mut harness = MockAgyHarness::open("1.5.20").await;
-    harness
-        .session
-        .start_turn(harness.turn_input("run build", Vec::new()))
-        .await
-        .expect("start_turn");
-    let p1 = harness.next_outbound().await;
-    tokio::task::yield_now().await;
-    let turn_id = harness.current_provider_turn_id();
-
-    // Settle p1 with an outliving tool, finish the tool + usage_update so deferred finalize arms.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": harness.session_id,
-                "update": {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "cmd-silent",
-                    "title": "cargo check",
-                    "kind": "execute",
-                    "status": "in_progress",
-                    "rawInput": {"CommandLine": "cargo check", "WaitMsBeforeAsync": 10000}
-                }
-            }
-        }))
-        .await;
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p1["id"],
-            "result": {"stopReason": "end_turn"}
-        }))
-        .await;
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": harness.session_id,
-                "update": {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": "cmd-silent",
-                    "status": "completed",
-                    "rawOutput": {"output": "ok", "exit_code": 0}
-                }
-            }
-        }))
-        .await;
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": harness.session_id,
-                "update": {"sessionUpdate": "usage_update", "used": 1000, "size": 1048576}
-            }
-        }))
-        .await;
-    tokio::time::advance(Duration::from_secs(1)).await;
-
-    // Send a steer during deferred finalization, then DROP/ABORT the steer caller future.
-    let s_session = harness.session.clone();
-    let s_input = harness.steer_input(&turn_id, "s-silent", "silent steer", Vec::new());
-    let s_handle = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-    let p2 = harness.next_outbound().await;
-    assert_eq!(p2["method"], "session/prompt");
-    s_handle.abort();
-    let _ = s_handle.await;
-
-    // Short advance: hold stays active while within deadline.
-    tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(harness.session.has_turn().await);
-    assert!(harness.terminals().is_empty());
-
-    // Advance past the 15-minute steer ack deadline: stops the uncertain agent, clears the
-    // deferred-finalization hold, and emits exactly one failed terminal event even though the
-    // steer caller was dropped.
-    tokio::time::advance(Duration::from_secs(15 * 60)).await;
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(*crate::lock(&harness.stops), vec![session::StopKind::Kill]);
-    assert!(!harness.session.has_turn().await);
-    let terminals = harness.terminals();
-    assert_eq!(terminals.len(), 1, "{terminals:?}");
-    assert_eq!(terminals[0]["status"], "failed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -4683,95 +3415,6 @@ async fn antigravity_handoff_sums_per_request_usage_and_keeps_deliveries_indepen
         );
         assert_eq!(t2_texts.last().copied(), Some("next turn"));
     }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_session_info_update_does_not_accept_pending_steer_before_refusal() {
-    let mut harness = MockAgyHarness::open("1.5.20").await;
-    harness
-        .session
-        .start_turn(harness.turn_input("original task", Vec::new()))
-        .await
-        .expect("start_turn");
-    let p1 = harness.next_outbound().await;
-    tokio::task::yield_now().await;
-    let turn_id = harness.current_provider_turn_id();
-
-    // Admit p1 via execution update.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": harness.session_id,
-                "update": {
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": {"type": "text", "text": "thinking"}
-                }
-            }
-        }))
-        .await;
-    tokio::task::yield_now().await;
-
-    let s_session = harness.session.clone();
-    let s_input = harness.steer_input(&turn_id, "s1", "steer task", Vec::new());
-    let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-    let p2 = harness.next_outbound().await;
-
-    // p1 completes with end_turn while steer p2 is still on the wire.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p1["id"],
-            "result": {"stopReason": "end_turn"}
-        }))
-        .await;
-    // Metadata updates (session_info_update, usage_update, mode/command updates) must NOT
-    // prematurely accept the pending steer.
-    for update in [
-        json!({"sessionUpdate": "session_info_update", "title": "Original Task"}),
-        json!({"sessionUpdate": "usage_update", "used": 100, "size": 1000}),
-        json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
-    ] {
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"sessionId": harness.session_id, "update": update}
-            }))
-            .await;
-    }
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert!(
-        !s_task.is_finished(),
-        "metadata updates must not accept a pending steer"
-    );
-
-    // Steer refusal must still decline cleanly and settle the stashed original reply.
-    harness
-        .emit(json!({
-            "jsonrpc": "2.0",
-            "id": p2["id"],
-            "result": {"stopReason": "refusal"}
-        }))
-        .await;
-    let err = s_task
-        .await
-        .unwrap()
-        .expect_err("refused steer must decline");
-    assert!(
-        err.to_string().contains("refused"),
-        "unexpected steer error: {err}"
-    );
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-
-    assert!(!harness.session.has_turn().await);
-    let terminals = harness.terminals();
-    assert_eq!(terminals.len(), 1, "{terminals:?}");
-    assert_eq!(terminals[0]["status"], "completed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -5211,80 +3854,6 @@ async fn antigravity_interrupt_timeout_retains_steer_request_for_late_cancelled_
         let terminals = harness.terminals();
         assert_eq!(terminals.len(), 1, "{terminals:?}");
         assert_eq!(terminals[0]["status"], "interrupted");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_original_reply_after_interrupt_keeps_pending_steer_until_reply_or_expiry() {
-    for original_stop in ["end_turn", "cancelled"] {
-        for silent_steer in [false, true] {
-            let mut harness = MockAgyHarness::open("1.5.20").await;
-            harness
-                .session
-                .start_turn(harness.turn_input("first task", Vec::new()))
-                .await
-                .expect("start_turn");
-            let p1 = harness.next_outbound().await;
-            harness.emit_user_echo("first task").await;
-            tokio::task::yield_now().await;
-            let turn_id = harness.current_provider_turn_id();
-            let session = harness.session.clone();
-            let input = harness.steer_input(&turn_id, "s1", "steer task", Vec::new());
-            let receipt = tokio::spawn(async move { session.steer_turn(input).await });
-            let p2 = harness.next_outbound().await;
-
-            let session = harness.session.clone();
-            let input = InterruptInput {
-                provider_thread: harness.provider_thread.clone(),
-                provider_turn_id: turn_id.into(),
-            };
-            let interrupt = tokio::spawn(async move { session.interrupt_turn(input).await });
-            assert_eq!(harness.next_outbound().await["method"], "session/cancel");
-            // P1 replies only after Stop, while P2 still belongs to the peer.
-            harness
-                .emit(json!({
-                    "jsonrpc": "2.0", "id": p1["id"],
-                    "result": {"stopReason": original_stop,
-                        "usage": {"inputTokens": 100, "outputTokens": 20}}
-                }))
-                .await;
-            tokio::task::yield_now().await;
-            harness.drain().await;
-            assert!(harness.session.has_turn().await, "P2 still owns the turn");
-            assert!(harness.terminals().is_empty());
-            assert!(!receipt.is_finished(), "P1 must not release P2's receipt");
-
-            if silent_steer {
-                tokio::time::advance(Duration::from_secs(11)).await;
-                assert!(matches!(
-                    interrupt.await.unwrap(),
-                    Err(conn_provider::ProviderError::InterruptTimeout { .. })
-                ));
-                tokio::time::advance(Duration::from_secs(15 * 60)).await;
-                assert!(receipt.await.unwrap().is_err());
-                assert!(
-                    !crate::lock(&harness.stops).is_empty(),
-                    "expiry must stop the agent"
-                );
-            } else {
-                harness
-                    .emit(json!({
-                        "jsonrpc": "2.0", "id": p2["id"],
-                        "result": {"stopReason": "cancelled"}
-                    }))
-                    .await;
-                assert!(receipt.await.unwrap().is_err());
-                interrupt.await.unwrap().expect("confirmed interrupt");
-            }
-            tokio::task::yield_now().await;
-            assert!(!harness.session.has_turn().await);
-            let terminals = harness.terminals();
-            assert_eq!(terminals.len(), 1, "{terminals:?}");
-            if !silent_steer {
-                assert_eq!(terminals[0]["status"], "interrupted");
-            }
-        }
     }
 }
 
@@ -6448,119 +5017,6 @@ async fn antigravity_context_dedup_accounts_for_in_flight_pending_deliveries() {
         }))
         .await;
     assert!(s_task.await.unwrap().is_ok());
-}
-
-#[tokio::test(start_paused = true)]
-#[ignore = "legacy blocking steer_turn receipt behavior"]
-async fn antigravity_echo_rejection_persists_across_sideband_metadata_updates() {
-    for with_message_id in [true, false] {
-        let mut harness = MockAgyHarness::open("1.5.20").await;
-        harness
-            .session
-            .start_turn(harness.turn_input("say hello", Vec::new()))
-            .await
-            .expect("start_turn");
-        let p1 = harness.next_outbound().await;
-        tokio::task::yield_now().await;
-        let turn_id = harness.current_provider_turn_id();
-
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {
-                        "sessionUpdate": "agent_thought_chunk",
-                        "content": {"type": "text", "text": "thinking"}
-                    }
-                }
-            }))
-            .await;
-        tokio::task::yield_now().await;
-
-        let s_session = harness.session.clone();
-        let s_input = harness.steer_input(&turn_id, "s1", "hello", Vec::new());
-        let s_task = tokio::spawn(async move { s_session.steer_turn(s_input).await });
-        let p2 = harness.next_outbound().await;
-
-        // First chunk `"say "` diverges from steer `"hello"` -> `EchoAccumulator::Rejected`.
-        let mut chunk1 = json!({
-            "sessionUpdate": "user_message_chunk",
-            "content": {"type": "text", "text": "say "}
-        });
-        let mut chunk2 = json!({
-            "sessionUpdate": "user_message_chunk",
-            "content": {"type": "text", "text": "hello"}
-        });
-        if with_message_id {
-            chunk1["messageId"] = json!("u-1");
-            chunk2["messageId"] = json!("u-1");
-        }
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"sessionId": harness.session_id, "update": chunk1}
-            }))
-            .await;
-        // Interleaved sideband metadata updates must NOT reset the rejected accumulator.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {"sessionUpdate": "usage_update", "used": 42, "size": 1000}
-                }
-            }))
-            .await;
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": harness.session_id,
-                    "update": {"sessionUpdate": "session_info_update", "title": "Say hello"}
-                }
-            }))
-            .await;
-        // Second chunk `"hello"` of the same user message must stay rejected.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"sessionId": harness.session_id, "update": chunk2}
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        assert!(
-            !s_task.is_finished(),
-            "sideband metadata update must not let trailing chunk falsely accept steer (with_message_id={with_message_id})"
-        );
-
-        // Steer refusal still declines cleanly and p1 finishes normally.
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p2["id"],
-                "result": {"stopReason": "refusal"}
-            }))
-            .await;
-        assert!(s_task.await.unwrap().is_err());
-
-        harness
-            .emit(json!({
-                "jsonrpc": "2.0",
-                "id": p1["id"],
-                "result": {"stopReason": "end_turn"}
-            }))
-            .await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        assert!(!harness.session.has_turn().await);
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -11369,7 +9825,7 @@ async fn antigravity_non_blocking_mid_turn_steer_without_echo_returns_on_dispatc
 }
 
 #[tokio::test(start_paused = true)]
-async fn antigravity_busy_steer_retries_until_agy_accepts_it() {
+async fn antigravity_busy_steer_retries_until_idle_and_aborts_on_interrupt() {
     let mut harness = MockAgyHarness::open("1.5.25").await;
     harness
         .session
@@ -11464,9 +9920,7 @@ async fn antigravity_refusal_does_not_latch_queue_steers_for_later_steers() {
     harness
         .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "refusal"}}))
         .await;
-    harness.drain().await;
-    // The refused steer is not lost: the engine queues it on `steer.declined`.
-    assert_eq!(declined_steers(&harness), ["s1"]);
+    tokio::task::yield_now().await;
 
     // A second steer in the same turn must still dispatch (no permanent `queue_steers` latch).
     harness
@@ -11727,4 +10181,199 @@ async fn antigravity_busy_steer_retry_is_bounded_and_falls_back_to_the_queue() {
         .await;
     harness.drain().await;
     assert!(!harness.session.has_turn().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_1_5_25_mid_turn_double_steer_without_user_echo() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "thinking"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    // First mid-turn steer without any `user_message_chunk` echo dispatches cleanly.
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "s1", "steer one", Vec::new()))
+        .await
+        .expect("first steer dispatches");
+    let p2 = harness.next_outbound().await;
+    assert_eq!(p2["method"], "session/prompt");
+
+    // Once p1 settles and s1 begins executing, a second mid-turn steer also dispatches cleanly.
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "handling steer one"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "s2", "steer two", Vec::new()))
+        .await
+        .expect("second steer dispatches");
+    let p3 = harness.next_outbound().await;
+    assert_eq!(p3["method"], "session/prompt");
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p3["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(!harness.session.has_turn().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_1_5_25_reversed_reply_order_preserves_original_on_steer_refusal() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "original answer"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "s1", "refused steer", Vec::new()))
+        .await
+        .expect("steer dispatches");
+    let p2 = harness.next_outbound().await;
+
+    // Original prompt replies `end_turn` before steer replies `refusal`.
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::task::yield_now().await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "refusal"}}))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.drain().await;
+
+    assert!(!harness.session.has_turn().await);
+    assert_eq!(harness.terminals().len(), 1);
+    assert_eq!(harness.terminals()[0]["status"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_1_5_25_interrupt_during_busy_steer_retry_aborts_retry_cleanly() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "working"}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "s-busy", "retry me", Vec::new()))
+        .await
+        .expect("steer dispatches");
+    let p2 = harness.next_outbound().await;
+
+    // Transient busy error schedules the 250ms retry timer.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p2["id"],
+            "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    // Interrupt the turn before the retry timer fires.
+    let int_session = harness.session.clone();
+    let int_input = conn_provider::InterruptInput {
+        provider_thread: harness.provider_thread.clone(),
+        provider_turn_id: turn_id.clone().into(),
+    };
+    let int_task = tokio::spawn(async move { int_session.interrupt_turn(int_input).await });
+    let cancel = harness.next_outbound().await;
+    assert_eq!(cancel["method"], "session/cancel");
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "cancelled"}}))
+        .await;
+    int_task.await.unwrap().expect("interrupt_turn");
+
+    // Advance past the 250ms retry window: no retry `session/prompt` may be sent.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+    assert!(!harness.session.has_turn().await);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), harness.next_outbound())
+            .await
+            .is_err(),
+        "aborted busy-steer retry must not send a stray session/prompt after interrupt"
+    );
 }

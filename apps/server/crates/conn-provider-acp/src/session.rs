@@ -3795,7 +3795,16 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                             }
                         }
                     } else if state.prompt_request == Some(id) {
-                        if let Some(steer) = state.pending_steer.as_mut() {
+                        if state.mapper.turn_interrupted()
+                            && state
+                                .pending_steer
+                                .as_ref()
+                                .is_some_and(|s| s.retry_timer.is_some())
+                        {
+                            state.pending_steer.take();
+                            state.mapper.clear_steer_hold();
+                            (id, result)
+                        } else if let Some(steer) = state.pending_steer.as_mut() {
                             // Keep the original prompt's reply until attributable steer evidence
                             // (echo, post-reply turn-owned update, or steer's own non-refusal
                             // reply) proves the steer was accepted.

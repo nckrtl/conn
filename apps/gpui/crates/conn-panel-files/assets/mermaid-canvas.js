@@ -10,11 +10,38 @@ let scale = 1;
 let fitted = true;
 let reported;
 
+// The canvas's dot grid is flow.css's chart pattern: one dot at (1.5, 1.5) in every 18-unit
+// tile. The viewport's CSS background draws it and follows the chart. Where the dots would sit
+// under 8 px or 36 px and more apart, the grid doubles or halves its step, so it keeps those dots.
+const GRID = 18;
+const DOT = 1.5;
+function drawGrid(left, top) {
+  let step = GRID;
+  while (step * scale < 8) step *= 2;
+  while (step * scale >= 36) step /= 2;
+  const size = step * scale;
+  // The background centers its dot in each tile.
+  const offset = origin => (((DOT - origin) * scale - size / 2) % size + size) % size;
+  viewport.style.backgroundSize = `${size}px ${size}px`;
+  viewport.style.backgroundPosition = `${offset(left)}px ${offset(top)}px`;
+}
+
+// The chart's own card is hidden, so fit frames what the chart draws, not the card's margin.
+let bounds;
+function content() {
+  if (!bounds) {
+    const box = svg.getBBox();
+    if (box.width > 0 && box.height > 0) bounds = box;
+  }
+  return bounds ?? {x: 0, y: 0, width, height};
+}
+
 function draw() {
   const w = viewport.clientWidth / scale;
   const h = viewport.clientHeight / scale;
   if (!w || !h) return;
   svg.setAttribute('viewBox', [centerX - w / 2, centerY - h / 2, w, h].join(' '));
+  drawGrid(centerX - w / 2, centerY - h / 2);
   const percent = Math.max(1, Math.round(scale * 100));
   if (percent !== reported) {
     reported = percent;
@@ -22,14 +49,16 @@ function draw() {
   }
 }
 function fitScale() {
-  return Math.min(Math.max(1, viewport.clientWidth - 2 * inset.edge) / width,
-                  Math.max(1, viewport.clientHeight - inset.top - inset.edge) / height, 1);
+  const box = content();
+  return Math.min(Math.max(1, viewport.clientWidth - 2 * inset.edge) / box.width,
+                  Math.max(1, viewport.clientHeight - inset.top - inset.edge) / box.height, 1);
 }
 function fit() {
+  const box = content();
   scale = fitScale();
-  centerX = width / 2;
+  centerX = box.x + box.width / 2;
   // Center the chart in the space under the panel's controls.
-  centerY = height / 2 - (inset.top - inset.edge) / 2 / scale;
+  centerY = box.y + box.height / 2 - (inset.top - inset.edge) / 2 / scale;
   fitted = true;
   draw();
 }

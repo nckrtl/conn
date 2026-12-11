@@ -19,9 +19,12 @@ body {
   flex-direction: column;
   height: 100%;
   margin: 0;
+  background: var(--canvas);
 }
 /* The Files panel draws the chart's title natively, over the canvas. */
 .flow-head { display: none; }
+/* The dot grid is the whole canvas. The chart's own card (its fill and its dots) is hidden. */
+.flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"] { display: none; }
 .flow-inline {
   position: relative;
   flex: 1;
@@ -30,6 +33,11 @@ body {
   cursor: grab;
   user-select: none;
   touch-action: none;
+  /* mermaid-canvas.js sets the size and position. A dot's radius is 1/18 of its tile, as in
+     flow.css's pattern. The soft edge stands in for the pattern's anti-aliasing. */
+  background-color: var(--canvas);
+  background-image: radial-gradient(circle closest-side, var(--dotc) calc(100% / 9 - 0.5px),
+                                    transparent calc(100% / 9 + 0.5px));
 }
 .flow-inline.dragging, .flow-inline.dragging * { cursor: grabbing; }
 .flow-inline svg { position: absolute; inset: 0; width: 100%; height: 100%; }

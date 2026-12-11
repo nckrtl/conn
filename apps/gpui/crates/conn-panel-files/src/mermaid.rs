@@ -167,6 +167,24 @@ mod tests {
         assert!(!page.contains("id=\"controls\""));
     }
 
+    /// The canvas hides the chart's own card and draws its dot pattern across the whole pane,
+    /// so both depend on how Orbit's renderer draws that card.
+    #[test]
+    fn canvas_grid_follows_the_renderers_card() {
+        // The card: a filled rect, and a rect filled with the dot pattern. CANVAS_STYLE hides both.
+        assert!(RENDERER.contains(r#"<rect class="canvas" width="${W}" height="${H}" rx="14"/>"#));
+        assert!(
+            RENDERER.contains(r#"<rect width="${W}" height="${H}" rx="14" fill="url(#dots)"/>"#)
+        );
+        assert!(CANVAS_STYLE.contains(r#".flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"] { display: none; }"#));
+        // The pattern the canvas grid repeats: one dot at (1.5, 1.5) in every 18-unit tile.
+        assert!(RENDERER.contains(
+            r#"<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" class="dot"/></pattern>"#
+        ));
+        assert!(CANVAS.contains("const GRID = 18;\nconst DOT = 1.5;"));
+        assert!(STYLE.contains("--canvas:") && STYLE.contains("--dotc:"));
+    }
+
     #[test]
     fn chart_title_reads_kind_and_status_like_orbit() {
         let chart = Chart::read(

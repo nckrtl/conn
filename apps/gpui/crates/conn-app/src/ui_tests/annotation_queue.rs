@@ -1519,21 +1519,15 @@ fn there_is_no_annotation_strip_and_no_watch_switch(cx: &mut TestAppContext) {
 // A thread only uses its own environment's annotations.
 // ---------------------------------------------------------------------------------------------
 
-/// mini's shell: a project with the primary's project id, and its thread `thread-mini`.
-fn mini_shell() -> conn_state::ShellState {
-    let project: conn_state::ProjectShell = conn_contract::from_json(json!({
-        "id": PROJECT, "title": "Parity on mini", "workspaceRoot": "/Users/mini/parity",
-        "defaultModelSelection": null, "scripts": [],
-        "createdAt": "2026-11-20T09:00:00.000Z", "updatedAt": "2026-11-22T15:00:00.000Z"
-    }))
-    .expect("project decodes");
-    let thread: conn_state::ThreadShell = conn_contract::from_json(json!({
-        "createdBy": "user", "creationSource": "web", "id": "thread-mini",
-        "projectId": PROJECT, "title": "Mini thread", "providerInstanceId": "claudeAgent",
+/// A thread of mini's project, as its shell lists it.
+fn mini_thread(id: &str, title: &str) -> conn_state::ThreadShell {
+    conn_contract::from_json(json!({
+        "createdBy": "user", "creationSource": "web", "id": id,
+        "projectId": PROJECT, "title": title, "providerInstanceId": "claudeAgent",
         "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
         "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
         "worktreePath": null,
-        "lineage": { "rootThreadId": "thread-mini", "parentThreadId": null,
+        "lineage": { "rootThreadId": id, "parentThreadId": null,
                      "relationshipToParent": null },
         "forkedFrom": null, "activeProviderThreadId": null, "latestRunId": null,
         "activeRunId": null, "status": "idle", "pendingRuntimeRequest": null,
@@ -1542,9 +1536,30 @@ fn mini_shell() -> conn_state::ShellState {
         "createdAt": "2026-11-13T09:00:00.000Z", "updatedAt": "2026-11-13T09:00:00.000Z",
         "archivedAt": null, "settledOverride": null, "settledAt": null, "deletedAt": null
     }))
-    .expect("thread decodes");
-    let mut mini =
-        conn_state::ShellState::from_parts(vec![project], vec![thread], Vec::new(), Some(9));
+    .expect("thread decodes")
+}
+
+/// mini's shell: a project with the primary's project id, and its thread `thread-mini`.
+fn mini_shell() -> conn_state::ShellState {
+    mini_shell_of(vec![mini_thread("thread-mini", "Mini thread")])
+}
+
+/// [`mini_shell`] with a second thread, `thread-mini-worker`.
+fn mini_shell_with_worker() -> conn_state::ShellState {
+    mini_shell_of(vec![
+        mini_thread("thread-mini", "Mini thread"),
+        mini_thread("thread-mini-worker", "Mini worker"),
+    ])
+}
+
+fn mini_shell_of(threads: Vec<conn_state::ThreadShell>) -> conn_state::ShellState {
+    let project: conn_state::ProjectShell = conn_contract::from_json(json!({
+        "id": PROJECT, "title": "Parity on mini", "workspaceRoot": "/Users/mini/parity",
+        "defaultModelSelection": null, "scripts": [],
+        "createdAt": "2026-11-20T09:00:00.000Z", "updatedAt": "2026-11-22T15:00:00.000Z"
+    }))
+    .expect("project decodes");
+    let mut mini = conn_state::ShellState::from_parts(vec![project], threads, Vec::new(), Some(9));
     mini.synchronized = true;
     mini
 }
@@ -1628,6 +1643,62 @@ fn each_environment_shows_its_own_annotations_for_a_shared_project_id(cx: &mut T
     primary(cx, &["p1"]);
     linked(cx, &["m1"]);
     assert_eq!(panel_annotations(cx, &mounted), ["p1"]);
+}
+
+/// A linked environment's claim holder that is not the open thread is renamed: the popover and
+/// pins show the new title without waiting for the open thread to change.
+#[gpui_kit::test]
+fn a_renamed_linked_claim_holder_shows_its_new_title(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mounted = mount(cx);
+    mounted.app.update(cx, |app, cx| {
+        app.add_linked_shell_for_test("mini", "mini", mini_shell_with_worker(), cx);
+        app.connect_linked_for_test(
+            "mini",
+            server_config(url::Url::parse("http://127.0.0.1:9").expect("a URL")),
+            cx,
+        );
+    });
+    select_mini(cx, &mounted);
+    let mut held = record("held", AnnotationStatus::InProgress, false);
+    held.claimed_by_thread_id = Some("thread-mini-worker".to_owned());
+    mounted.app.update(cx, |app, cx| {
+        app.apply_linked_event_for_test(
+            "mini",
+            conn_client::ClientEvent::Annotations {
+                project_id: PROJECT.to_owned(),
+                annotations: vec![held],
+            },
+            cx,
+        );
+    });
+    settle_timeline(cx, mounted.window);
+    let claimers = |cx: &mut TestAppContext| {
+        mounted.app.read_with(cx, |app, cx| {
+            app.right_panel_for_test()
+                .read(cx)
+                .annotation_claimers_for_test()
+        })
+    };
+    assert_eq!(
+        claimers(cx).get("thread-mini-worker").map(String::as_str),
+        Some("Mini worker")
+    );
+
+    let renamed: conn_state::ShellStreamItem = conn_contract::from_json(json!({
+        "kind": "thread.updated", "sequence": 10, "location": "active",
+        "thread": conn_contract::to_json(&mini_thread("thread-mini-worker", "Renamed worker")),
+    }))
+    .expect("a thread update decodes");
+    mounted.app.update(cx, |app, cx| {
+        app.apply_linked_shell_batch_for_test("mini", vec![renamed], cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        claimers(cx).get("thread-mini-worker").map(String::as_str),
+        Some("Renamed worker"),
+        "the rename reaches the annotation panels"
+    );
 }
 
 /// Two environments with the same project id: pins are created, claimed and removed on the

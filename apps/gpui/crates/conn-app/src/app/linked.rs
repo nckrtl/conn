@@ -2736,13 +2736,15 @@ impl ConnApp {
 
     /// Whether a change to the merged shell's thread `id` reaches the chat or the right panel:
     /// it is the open thread or an ancestor of it, a descendant of it at any depth (its subagent
-    /// cards and approvals), a thread waiting to open, or it left the list (its parent can no
-    /// longer be told).
+    /// cards and approvals), a thread waiting to open, a thread whose title the annotation
+    /// popover and pins show as a claim holder, or it left the list (its parent can no longer
+    /// be told).
     fn linked_change_reaches_chat(&self, id: &str) -> bool {
         let selected = self.layout.selected_thread_id.as_deref();
         if selected == Some(id)
             || self.pending_open_thread.as_deref() == Some(id)
             || self.child_approvals.holds(id)
+            || self.holds_shown_claim(id)
         {
             return true;
         }

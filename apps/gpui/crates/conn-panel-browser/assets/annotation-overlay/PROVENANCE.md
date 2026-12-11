@@ -52,9 +52,11 @@
   metadata list hides `connAnchor`. Conn Server keeps `metadata` in the annotation payload, so no contract changed.
   Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
-- **The claiming thread on a pin in progress** (the pin's `title` and `aria-label`). Conn's `list` reply adds
-  `connClaimedBy`, the title of the thread that holds the claim, to an annotation in progress. Its pin reads
-  `In progress (claimed by <title>): <comment>`.
+- **The claiming thread on a pin in progress** (the `conn-claim-label` rule, the label after the pin's button, its
+  `title` and `aria-label`, and `connClaimedBy` in the refresh's equality check). Conn's `list` reply adds
+  `connClaimedBy`, the title of the thread that holds the claim, to an annotation in progress. Windowless CEF draws
+  no `title` tooltips, so the overlay draws `Claimed by <title>` beside the pin on hover or keyboard focus. A new
+  title with the same revision (a renamed thread) still refreshes the pin.
   Tests: `crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs` (`node --test`, real Chrome).
 
 ## Bridge contract expected by `inject.js`

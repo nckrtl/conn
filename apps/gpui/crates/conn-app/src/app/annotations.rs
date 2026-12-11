@@ -115,6 +115,15 @@ impl ConnApp {
         });
     }
 
+    /// Whether thread `id` holds a claim on an annotation the panels show, so its title is
+    /// drawn as that annotation's claimer.
+    pub(super) fn holds_shown_claim(&self, id: &str) -> bool {
+        self.annotations.iter().any(|record| {
+            record.status == conn_contract::AnnotationStatus::InProgress
+                && record.claimed_by_thread_id.as_deref() == Some(id)
+        })
+    }
+
     /// Takes a list snapshot from `environment` (`None` is the primary server). Only the
     /// followed project on that same environment counts: two environments can share a project id.
     pub(super) fn apply_annotation_snapshot(

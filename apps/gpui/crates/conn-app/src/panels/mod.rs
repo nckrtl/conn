@@ -2473,6 +2473,15 @@ impl RightPanel {
             .unwrap_or_default()
     }
 
+    /// The claim holders' titles the Browser, Device and Files panels show.
+    #[cfg(test)]
+    pub(crate) fn annotation_claimers_for_test(&self) -> conn_state::ClaimerTitles {
+        self.annotations
+            .as_ref()
+            .map(|(_, claimers, _)| claimers.clone())
+            .unwrap_or_default()
+    }
+
     /// Syncs the active project's live annotations into Browser, Device and Files (a drawn
     /// Mermaid chart's pins).
     pub fn set_annotations(

@@ -16,18 +16,29 @@ use serde_json::Value;
 
 impl gpui_kit::EventEmitter<AnnotationAction> for FilesPanel {}
 
+/// The drawn chart's pin state beside the shared [`conn_annotations::AnnotationUiState`].
+#[derive(Debug, Default)]
+pub(super) struct DiagramPin {
+    /// Where the pin being made sits in the chart, as the page reported it.
+    pub anchor: Option<mermaid::Anchor>,
+    /// Counts the pages drawn. A save that answers after the page changed leaves the new one
+    /// alone: it may show another file, or another thread's project.
+    pub page: u64,
+    /// The pin on its way to the server, by id. A new pin started meanwhile replaces it.
+    pub saving: Option<String>,
+}
+
 /// A new page starts outside annotation mode, as a browser page does after a load. Takes the
 /// fields, so the panel can call it while it reads the shown file.
-pub(super) fn reset(
-    annotations: &mut conn_annotations::AnnotationUiState,
-    anchor: &mut Option<mermaid::Anchor>,
-) {
+pub(super) fn reset(annotations: &mut conn_annotations::AnnotationUiState, pin: &mut DiagramPin) {
     annotations.annotating = false;
     annotations.queue_open = false;
     annotations.confirming_remove = false;
     annotations.hovered_element = None;
     annotations.cancel_pin();
-    *anchor = None;
+    pin.anchor = None;
+    pin.saving = None;
+    pin.page = pin.page.wrapping_add(1);
 }
 
 impl FilesPanel {
@@ -42,15 +53,17 @@ impl FilesPanel {
         let was_annotating = self.annotations.annotating;
         self.annotations.sync(annotations, project_ready);
         if was_annotating && !self.annotations.annotating {
-            self.diagram_anchor = None;
+            self.diagram_pin.anchor = None;
             self.run_diagram_script(&mermaid::annotating_script(false), cx);
         }
         self.push_diagram_pins(cx);
         cx.notify();
     }
 
-    /// The drawn chart's file (its path from the project root) and source, once the page has
-    /// drawn it.
+    /// The drawn chart's file, by its path from the project root, and its source, once the page
+    /// has drawn it. A file opened by an absolute path outside the thread's folder (a chat link
+    /// into another checkout) has no such path, so it takes no annotations: they would never
+    /// meet the same file's pins.
     pub(super) fn diagram_file(&self) -> Option<(&str, &str)> {
         let PreviewState::Loaded {
             path, raw_contents, ..
@@ -59,7 +72,10 @@ impl FilesPanel {
             return None;
         };
         self.mermaid.as_ref().filter(|view| view.zoom.is_some())?;
-        Some((path, raw_contents))
+        Some((
+            project_path(path, self.workspace_root.as_deref())?,
+            raw_contents,
+        ))
     }
 
     fn run_diagram_script(&self, script: &str, cx: &App) {
@@ -99,7 +115,7 @@ impl FilesPanel {
         }
         self.annotations.toggle_annotating();
         if !self.annotations.annotating {
-            self.diagram_anchor = None;
+            self.diagram_pin.anchor = None;
         }
         self.run_diagram_script(&mermaid::annotating_script(self.annotations.annotating), cx);
         // Done pins show only while annotating.
@@ -165,7 +181,8 @@ impl FilesPanel {
             }),
         };
         self.annotations.begin_pin(draft, window, cx);
-        self.diagram_anchor = Some(anchor);
+        self.diagram_pin.anchor = Some(anchor);
+        self.diagram_pin.saving = None;
         cx.notify();
         true
     }
@@ -187,7 +204,12 @@ impl FilesPanel {
             .value()
             .trim()
             .to_owned();
-        let Some(anchor) = self.diagram_anchor.clone().filter(|_| !comment.is_empty()) else {
+        let Some(anchor) = self
+            .diagram_pin
+            .anchor
+            .clone()
+            .filter(|_| !comment.is_empty())
+        else {
             return;
         };
         let id = self.annotations.next_annotation_id();
@@ -195,30 +217,43 @@ impl FilesPanel {
         else {
             return;
         };
-        let capture = mermaid::capture(id, comment, path, &view.chart, source, &anchor);
+        let capture = mermaid::capture(id.clone(), comment, path, &view.chart, source, &anchor);
         self.annotations.saving = true;
         self.annotations.save_error = None;
+        self.diagram_pin.saving = Some(id.clone());
+        let page = self.diagram_pin.page;
         let panel = cx.entity().downgrade();
         let reply = CreateReply::new(move |result, cx| {
             let _ = panel.update(cx, |panel, cx| {
-                panel.annotations.saving = false;
+                // Only this page's pin of this save closes; a newer pin keeps its card.
+                let same_page = panel.diagram_pin.page == page;
+                let open = same_page && panel.diagram_pin.saving.as_deref() == Some(id.as_str());
+                if open {
+                    panel.diagram_pin.saving = None;
+                    panel.annotations.saving = false;
+                }
                 match result {
                     Ok(record) => {
-                        panel.annotations.cancel_pin();
-                        panel.diagram_anchor = None;
-                        panel.run_diagram_script(mermaid::CLEAR_DRAFT_SCRIPT, cx);
-                        // The pin shows at once; the project's list brings it too.
-                        if !panel
-                            .annotations
-                            .annotations
-                            .iter()
-                            .any(|r| r.id == record.id)
+                        if open {
+                            panel.annotations.cancel_pin();
+                            panel.diagram_pin.anchor = None;
+                            panel.run_diagram_script(mermaid::CLEAR_DRAFT_SCRIPT, cx);
+                        }
+                        // On the same page the pin shows at once; the project's list brings
+                        // it too.
+                        if same_page
+                            && !panel
+                                .annotations
+                                .annotations
+                                .iter()
+                                .any(|r| r.id == record.id)
                         {
                             panel.annotations.annotations.push(record);
+                            panel.push_diagram_pins(cx);
                         }
-                        panel.push_diagram_pins(cx);
                     }
-                    Err(error) => panel.annotations.save_error = Some(error),
+                    Err(error) if open => panel.annotations.save_error = Some(error),
+                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -232,7 +267,8 @@ impl FilesPanel {
 
     fn cancel_diagram_pin(&mut self, cx: &mut Context<'_, Self>) {
         self.annotations.cancel_pin();
-        self.diagram_anchor = None;
+        self.diagram_pin.anchor = None;
+        self.diagram_pin.saving = None;
         self.run_diagram_script(mermaid::CLEAR_DRAFT_SCRIPT, cx);
         cx.notify();
     }
@@ -436,8 +472,8 @@ impl FilesPanel {
                     })
                 },
                 on_toggle_dictation: Rc::new(move |window, cx| {
-                    entity.update(cx, |_, cx| {
-                        toggle_annotation_dictation(window, cx, |this: &mut FilesPanel| {
+                    entity.update(cx, |panel, cx| {
+                        toggle_annotation_dictation(panel, window, cx, |this: &mut FilesPanel| {
                             &mut this.annotations
                         });
                     });
@@ -446,5 +482,38 @@ impl FilesPanel {
         );
         overlays.extend(composer);
         overlays
+    }
+}
+
+/// `path` from the project root: as the Files tree gives it, or an absolute path inside the
+/// thread's folder `root`. `None` for an absolute path anywhere else.
+fn project_path<'a>(path: &'a str, root: Option<&str>) -> Option<&'a str> {
+    if !path.starts_with('/') {
+        return Some(path.trim_start_matches("./")).filter(|path| !path.is_empty());
+    }
+    let root = root?.trim_end_matches('/');
+    path.strip_prefix(root)?
+        .strip_prefix('/')
+        .filter(|path| !path.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_path;
+
+    #[test]
+    fn a_file_is_named_by_its_path_from_the_project_root() {
+        let root = Some("/work/conn/");
+        assert_eq!(project_path("docs/a.mmd", root), Some("docs/a.mmd"));
+        assert_eq!(project_path("./docs/a.mmd", None), Some("docs/a.mmd"));
+        assert_eq!(
+            project_path("/work/conn/docs/a.mmd", root),
+            Some("docs/a.mmd")
+        );
+        // Another checkout, a sibling folder that shares the prefix, or no folder: no path.
+        assert_eq!(project_path("/work/conn-feature/docs/a.mmd", root), None);
+        assert_eq!(project_path("/elsewhere/docs/a.mmd", root), None);
+        assert_eq!(project_path("/work/conn/docs/a.mmd", None), None);
+        assert_eq!(project_path("/work/conn/", root), None);
     }
 }

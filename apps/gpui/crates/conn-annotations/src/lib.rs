@@ -330,25 +330,27 @@ impl AnnotationUiState {
     }
 }
 
-/// Starts or stops Operator voice dictation for a host entity's [`AnnotationUiState`].
+/// Starts or stops Operator voice dictation for a host entity's [`AnnotationUiState`]. The host
+/// calls it while it updates `view`, as a click handler does; the helper never updates the
+/// host entity again from inside that update.
 pub fn toggle_annotation_dictation<V: 'static>(
+    view: &mut V,
     window: &mut Window,
     cx: &mut Context<'_, V>,
     access: fn(&mut V) -> &mut AnnotationUiState,
 ) {
-    let entity = cx.entity();
-    let current = entity.update(cx, |view, _| access(view).dictation.clone());
+    let current = access(view).dictation.clone();
 
     match current {
         AnnotationDictation::Idle => {
-            let session_id = entity.update(cx, |view, cx| {
+            let session_id = {
                 let state = access(view);
                 let sid = state.next_dictation_session_id();
                 state.dictation = AnnotationDictation::Starting(sid.clone());
                 state.dictation_error = None;
                 cx.notify();
                 sid
-            });
+            };
             let sid_for_req = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let start_res = conn_ui::RT
@@ -444,10 +446,8 @@ pub fn toggle_annotation_dictation<V: 'static>(
             .detach();
         }
         AnnotationDictation::Recording(session_id) => {
-            entity.update(cx, |view, cx| {
-                access(view).dictation = AnnotationDictation::Transcribing(session_id.clone());
-                cx.notify();
-            });
+            access(view).dictation = AnnotationDictation::Transcribing(session_id.clone());
+            cx.notify();
             let sid_stop = session_id.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let stop_res = conn_ui::RT
@@ -474,12 +474,10 @@ pub fn toggle_annotation_dictation<V: 'static>(
         }
         AnnotationDictation::Starting(session_id)
         | AnnotationDictation::Transcribing(session_id) => {
-            entity.update(cx, |view, cx| {
-                let state = access(view);
-                state.dictation = AnnotationDictation::Idle;
-                state.dictation_error = None;
-                cx.notify();
-            });
+            let state = access(view);
+            state.dictation = AnnotationDictation::Idle;
+            state.dictation_error = None;
+            cx.notify();
             conn_ui::RT.spawn(async move {
                 if let Ok(client) = OperatorClient::from_config() {
                     let _ = client.cancel(&session_id).await;

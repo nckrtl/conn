@@ -332,8 +332,8 @@ fn render_device_stream(
             on_toggle_dictation: {
                 let entity = entity.clone();
                 Rc::new(move |window, cx| {
-                    entity.update(cx, |_, cx| {
-                        toggle_annotation_dictation(window, cx, |p: &mut DevicePanel| {
+                    entity.update(cx, |panel, cx| {
+                        toggle_annotation_dictation(panel, window, cx, |p: &mut DevicePanel| {
                             &mut p.annotations
                         });
                     });

@@ -230,14 +230,33 @@ viewport.addEventListener('lostpointercapture', () => {
 });
 // Orbit clears the selected step on a background click. Keep it when panning. In annotation
 // mode a click annotates instead of selecting a step.
+// Outside annotation mode a pin passes its click on to the step under it.
+let forwarding = false;
 viewport.addEventListener('click', event => {
+  if (forwarding) return;
   if (dragged) {
     event.stopImmediatePropagation();
-  } else if (annotating && event.button === 0) {
+    return;
+  }
+  // A pan's pointer capture makes the viewport the click's target: look under the pointer.
+  const hit = document.elementFromPoint(event.clientX, event.clientY);
+  const onPin = hit?.closest('.conn-pin');
+  if (annotating && event.button === 0) {
     event.stopImmediatePropagation();
-    // A pan's pointer capture makes the viewport the click's target: look under the pointer.
-    const hit = document.elementFromPoint(event.clientX, event.clientY);
-    if (!hit?.closest('.conn-pin')) annotate(event, hit);
+    if (!onPin) annotate(event, hit);
+  } else if (onPin) {
+    event.stopImmediatePropagation();
+    const under = document.elementsFromPoint(event.clientX, event.clientY)
+      .find(element => !element.closest('.conn-pins'));
+    forwarding = true;
+    try {
+      under?.dispatchEvent(new MouseEvent('click', {
+        bubbles: true, cancelable: true, button: event.button,
+        clientX: event.clientX, clientY: event.clientY,
+      }));
+    } finally {
+      forwarding = false;
+    }
   }
 }, true);
 viewport.addEventListener('dblclick', event => {

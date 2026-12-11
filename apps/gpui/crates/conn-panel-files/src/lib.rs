@@ -301,8 +301,8 @@ pub struct FilesPanel {
     mermaid: Option<MermaidView>,
     /// Annotations on a drawn chart: the project's list, the mode and the pin being made.
     annotations: conn_annotations::AnnotationUiState,
-    /// Where the pin being made sits in the chart, as the page reported it.
-    diagram_anchor: Option<mermaid::Anchor>,
+    /// The pin being made on a drawn chart, and the save on its way.
+    diagram_pin: diagram_annotations::DiagramPin,
     /// The drawn chart's pane, for the comment card.
     diagram_bounds: Rc<Cell<Option<gpui_kit::Bounds<Pixels>>>>,
     connection: Option<Connection>,
@@ -411,7 +411,7 @@ impl FilesPanel {
                 cx,
                 |this: &mut Self, window, cx| this.submit_diagram_annotation(window, cx),
             ),
-            diagram_anchor: None,
+            diagram_pin: diagram_annotations::DiagramPin::default(),
             diagram_bounds: Rc::default(),
             connection,
             workspace_root: None,
@@ -1854,7 +1854,8 @@ impl FilesPanel {
             .filter(|_| rendered && kind == PreviewKind::Mermaid)
             .filter(|view| view.zoom.is_some());
         let mut group = self.control_group("files-file-controls");
-        if diagram.is_some() {
+        // A file without a path from the project root takes no annotations.
+        if diagram.is_some() && self.diagram_file().is_some() {
             group = group
                 .relative()
                 .child(self.render_diagram_annotations_button(cx))
@@ -2277,7 +2278,7 @@ impl FilesPanel {
                     )),
                     PreviewKind::Mermaid => {
                         if self.mermaid.is_none() {
-                            diagram_annotations::reset(&mut self.annotations, &mut self.diagram_anchor);
+                            diagram_annotations::reset(&mut self.annotations, &mut self.diagram_pin);
                         }
                         let view = self.mermaid.get_or_insert_with(|| {
                             let chart = mermaid::Chart::read(path, raw_contents);
@@ -4005,19 +4006,34 @@ mod tests {
             "status": "todo", "hasScreenshot": false, "createdAt": "2026-12-11T12:00:00Z",
         }))
         .expect("a record");
+        // Another click starts the next pin before the server answers: the answer must not
+        // close that pin's card.
+        report(
+            cx,
+            &files,
+            serde_json::json!({"annotate": {"x": 10, "y": 20, "sx": 60, "sy": 300}}),
+        );
         cx.update(|cx| reply.send(Ok(saved), cx));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(
-                window.try_find("annotation-pin-composer").is_none(),
-                "saved"
+                window.try_find("annotation-pin-composer").is_some(),
+                "the next pin keeps its card"
             );
             let files_ref = files.read(cx);
+            assert!(!files_ref.annotations.saving, "the next pin is not saving");
             let (path, _) = files_ref.diagram_file().expect("a drawn chart");
             let pins = mermaid::pins(&files_ref.annotations.annotations, path, true);
             assert_eq!(pins.as_array().map(Vec::len), Some(1), "{pins}");
-            // Escape leaves the mode, and the page is told; Cmd+Shift+A turns it on again.
+            // Escape drops the next pin, then leaves the mode, and the page is told;
+            // Cmd+Shift+A turns it on again.
             focus_chart(window, cx);
+            window.press("escape", cx);
+            assert!(
+                files.read(cx).annotations.pending_pin.is_none(),
+                "escape drops the pin"
+            );
+            assert!(files.read(cx).annotations.annotating, "the mode stays");
             window.press("escape", cx);
             assert!(
                 !files.read(cx).annotations.annotating,

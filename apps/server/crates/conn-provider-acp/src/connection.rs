@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use conn_provider_support::lines::Line;
 use conn_provider_support::process::{ExitInfo, ProcEvent, StdinWriter};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ordered::J;
 use crate::protocol::{self, Inbound, RequestId, RpcError};
@@ -75,6 +75,8 @@ struct Pending {
     /// Requests whose reply goes to the incoming channel.
     ordered: std::collections::HashSet<i64>,
     closed: bool,
+    /// The agent's exit info once the reader loop finishes.
+    exit: Option<ExitInfo>,
     /// What ended the connection ([`Signal`]); calls after the close fail with it.
     failure: Option<conn_provider::ProviderError>,
 }
@@ -82,9 +84,16 @@ struct Pending {
 impl Pending {
     /// Why a call on the closed connection gets no result.
     fn closed_error(&self) -> CallError {
-        self.failure
-            .clone()
-            .map_or(CallError::Closed, CallError::Provider)
+        if let Some(failure) = &self.failure {
+            return CallError::Provider(failure.clone());
+        }
+        if let Some(exit) = &self.exit {
+            return CallError::Provider(conn_provider::ProviderError::Failed {
+                operation: "acp_process_exit",
+                detail: format!("the agent process exited ({})", exit.describe()),
+            });
+        }
+        CallError::Closed
     }
 }
 
@@ -93,6 +102,8 @@ impl Pending {
 pub(crate) struct Connection {
     writer: StdinWriter,
     pending: Arc<Mutex<Pending>>,
+    /// Signalled once the reader loop has recorded `closed`/`exit`/`failure`.
+    reader_done: watch::Receiver<bool>,
     /// The incoming channel, for [`Connection::barrier`].
     incoming: mpsc::Sender<Incoming>,
 }
@@ -121,6 +132,10 @@ const FIRST_REQUEST_ID: i64 = 1 << 30;
 /// Unknown lines are counted, not kept; the first few are logged.
 const LOGGED_SKIPS: u32 = 5;
 
+/// How long `call()` waits after a failed stdin write for the reader loop to observe
+/// `ProcEvent::Exited` or a stdout signal (T3 #40426 `preferProcessExit`).
+const WRITE_ERROR_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl Connection {
     /// Starts routing `events` (the agent's stdout lines and exit). Returns the connection and
     /// the channel of everything that is not a reply.
@@ -145,6 +160,7 @@ impl Connection {
             ..Pending::default()
         }));
         let (incoming_tx, incoming) = mpsc::channel(capacity);
+        let (reader_done_tx, reader_done) = watch::channel(false);
         let barrier_tx = incoming_tx.clone();
         let routed = pending.clone();
         tokio::spawn(async move {
@@ -206,16 +222,16 @@ impl Connection {
                     break;
                 }
             }
-            let waiting = {
+            let (waiting, error) = {
                 let mut pending = crate::lock(&routed);
                 pending.closed = true;
+                pending.exit = exit.clone();
                 pending.failure = failure.clone();
                 pending.ordered.clear();
-                std::mem::take(&mut pending.waiting)
+                let error = pending.closed_error();
+                (std::mem::take(&mut pending.waiting), error)
             };
-            let error = failure
-                .clone()
-                .map_or(CallError::Closed, CallError::Provider);
+            let _ = reader_done_tx.send(true);
             for (_, reply) in waiting {
                 let _ = reply.send(Err(error.clone()));
             }
@@ -225,6 +241,7 @@ impl Connection {
             Self {
                 writer,
                 pending,
+                reader_done,
                 incoming: barrier_tx,
             },
             incoming,
@@ -279,6 +296,10 @@ impl Connection {
             .await
             .is_err()
         {
+            let mut reader_done = self.reader_done.clone();
+            let _ =
+                tokio::time::timeout(WRITE_ERROR_EXIT_GRACE, reader_done.wait_for(|done| *done))
+                    .await;
             return Err(crate::lock(&self.pending).closed_error());
         }
         match rx.await {
@@ -461,5 +482,52 @@ mod waiting_tests {
             connection.call("authenticate", J::V(Value::Null)).await,
             Err(CallError::Provider(sign_in("SIGN IN").unwrap()))
         );
+    }
+
+    /// T3 #40426: when stdin closes before `ProcEvent::Exited` arrives, `call()` waits briefly
+    /// for the reader loop to record the exit info instead of hiding it behind a generic close.
+    #[tokio::test(start_paused = true)]
+    async fn failed_write_waits_for_process_exit_info() {
+        let (writer, written) = mpsc::channel(4);
+        let (events_tx, events) = mpsc::channel(4);
+        let (connection, _incoming) = Connection::start(writer, events, 4);
+        // Close stdin first so `writer.send` fails immediately.
+        drop(written);
+        let call = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.call("session/new", J::V(Value::Null)).await }
+        });
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        assert!(!call.is_finished(), "waiting for reader loop exit grace");
+        events_tx
+            .send(ProcEvent::Exited(ExitInfo {
+                code: Some(1),
+                signal: None,
+                stderr_tail: "router auth failed".into(),
+            }))
+            .await
+            .unwrap();
+        let err = call.await.unwrap().unwrap_err();
+        let detail = err.detail();
+        assert!(detail.contains("exit code 1"), "{detail}");
+        assert!(detail.contains("router auth failed"), "{detail}");
+    }
+
+    /// If stdin fails and the reader loop never finishes within the 250ms grace window,
+    /// `call()` falls back to `CallError::Closed`.
+    #[tokio::test(start_paused = true)]
+    async fn failed_write_falls_back_to_closed_after_grace_timeout() {
+        let (writer, written) = mpsc::channel(4);
+        let (_events_tx, events) = mpsc::channel(4);
+        let (connection, _incoming) = Connection::start(writer, events, 4);
+        drop(written);
+        let call = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.call("session/new", J::V(Value::Null)).await }
+        });
+        tokio::time::advance(std::time::Duration::from_millis(249)).await;
+        assert!(!call.is_finished());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(call.await.unwrap(), Err(CallError::Closed));
     }
 }

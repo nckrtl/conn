@@ -30,6 +30,7 @@ const MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const SKILLS_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 const API_KEY_ENV: &str = "XAI_API_KEY";
+const AUTH_PROVIDER_COMMAND_ENV: &str = "GROK_AUTH_PROVIDER_COMMAND";
 const EFFORT_RANK: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// `GrokSettings` as the instance's `providerInstances` entry gives it.
@@ -728,6 +729,9 @@ pub(crate) async fn check_status(
     let has_api_key = merged
         .iter()
         .any(|(k, v)| k == API_KEY_ENV && !v.trim().is_empty());
+    let has_external_auth_provider = merged
+        .iter()
+        .any(|(k, v)| k == AUTH_PROVIDER_COMMAND_ENV && !v.trim().is_empty());
     let binary = settings.binary_path.as_str();
     let fail = |installed: bool, version: Option<String>, message: &str| Probe {
         installed,
@@ -799,24 +803,14 @@ pub(crate) async fn check_status(
     let models_timeout = probe_timeout(MODELS_PROBE_TIMEOUT, &merged);
     let mut cli_models = probe_models(binary, &env, context.server_cwd, models_timeout).await;
     // An expired token prints the logged-out line, then the CLI refreshes it; a second run
-    // tells a refresh from a real logout.
-    if cli_models.authenticated == Some(false) && !has_api_key {
+    // tells a refresh from a real logout. Skip the retry when an API key or external auth
+    // provider command is configured.
+    if cli_models.authenticated == Some(false) && !has_api_key && !has_external_auth_provider {
         let recheck = probe_models(binary, &env, context.server_cwd, models_timeout).await;
         if recheck.authenticated.is_some() {
             cli_models = recheck;
         }
     }
-    let auth = if has_api_key {
-        json!({"status": "authenticated", "type": "api_key", "label": "xAI API key"})
-    } else {
-        match cli_models.authenticated {
-            Some(true) => {
-                json!({"status": "authenticated", "type": "cached_token", "label": "Grok account"})
-            }
-            Some(false) => json!({"status": "unauthenticated"}),
-            None => unknown_auth(),
-        }
-    };
 
     // `discoverGrokSkills` gets the instance's merged environment, then adds the probe
     // variables itself.
@@ -837,6 +831,12 @@ pub(crate) async fn check_status(
         probe_timeout(ACP_INITIALIZE_TIMEOUT, &merged),
     )
     .await;
+    let auth = resolve_auth(
+        has_api_key,
+        has_external_auth_provider,
+        initialized.as_ref(),
+        cli_models.authenticated,
+    );
     let acp_failed = initialized.is_none();
     let acp_models = initialized
         .as_ref()
@@ -902,6 +902,35 @@ pub(crate) async fn check_status(
         skills,
         probe,
     )
+}
+
+fn has_external_auth_method(initialized: &Value) -> bool {
+    initialized["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|method| method["_meta"]["external_provider"] == true)
+}
+
+fn resolve_auth(
+    has_api_key: bool,
+    has_external_auth_provider: bool,
+    initialized: Option<&Value>,
+    cli_authenticated: Option<bool>,
+) -> Value {
+    if has_api_key {
+        json!({"status": "authenticated", "type": "api_key", "label": "xAI API key"})
+    } else if has_external_auth_provider || initialized.is_some_and(has_external_auth_method) {
+        json!({"status": "authenticated", "type": "external_provider", "label": "External auth provider"})
+    } else {
+        match cli_authenticated {
+            Some(true) => {
+                json!({"status": "authenticated", "type": "cached_token", "label": "Grok account"})
+            }
+            Some(false) => json!({"status": "unauthenticated"}),
+            None => unknown_auth(),
+        }
+    }
 }
 
 /// `probeGrokModels`: only a clean exit is read.
@@ -1048,5 +1077,48 @@ mod tests {
         assert_eq!(d["options"][0]["id"], "low");
         assert_eq!(d["options"][1]["isDefault"], true);
         assert_eq!(d["currentValue"], "high");
+    }
+
+    #[test]
+    fn external_auth_provider_is_authenticated_before_cli_fallback() {
+        let external_init = json!({
+            "protocolVersion": 1,
+            "authMethods": [
+                {"id": "grok.com", "name": "Grok", "_meta": {"external_provider": true}}
+            ]
+        });
+        assert!(has_external_auth_method(&external_init));
+        assert!(!has_external_auth_method(
+            &json!({"authMethods": [{"id": "grok.com", "name": "Grok"}]})
+        ));
+
+        // Orbit AI router: no XAI_API_KEY, GROK_AUTH_PROVIDER_COMMAND set, `grok models` says
+        // not authenticated.
+        let auth = resolve_auth(false, true, Some(&external_init), Some(false));
+        assert_eq!(
+            auth,
+            json!({"status": "authenticated", "type": "external_provider", "label": "External auth provider"})
+        );
+        // Even if `initialize` failed or omitted authMethods, GROK_AUTH_PROVIDER_COMMAND alone
+        // marks it authenticated.
+        assert_eq!(
+            resolve_auth(false, true, None, Some(false)),
+            json!({"status": "authenticated", "type": "external_provider", "label": "External auth provider"})
+        );
+        // Confirmed via initialized authMethods even without the env var.
+        assert_eq!(
+            resolve_auth(false, false, Some(&external_init), Some(false)),
+            json!({"status": "authenticated", "type": "external_provider", "label": "External auth provider"})
+        );
+        // Without API key or external provider, falls back to CLI models state.
+        assert_eq!(
+            resolve_auth(false, false, None, Some(false)),
+            json!({"status": "unauthenticated"})
+        );
+        // API key still takes precedence.
+        assert_eq!(
+            resolve_auth(true, true, Some(&external_init), Some(false)),
+            json!({"status": "authenticated", "type": "api_key", "label": "xAI API key"})
+        );
     }
 }

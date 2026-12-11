@@ -10117,12 +10117,12 @@ async fn antigravity_second_steer_during_busy_retry_queues_and_first_is_resent_o
     harness.emit(agy_busy_reply(&pa["id"])).await;
     harness.drain().await;
 
-    // B within the 250 ms backoff: refused, so the engine queues it behind A.
-    let b = harness
+    // B within the 250 ms backoff: queued in FIFO behind A inside AcpSession (does not displace A).
+    harness
         .session
         .steer_turn(harness.steer_input(&turn_id, "steer-b", "steer B text", Vec::new()))
-        .await;
-    assert!(b.is_err(), "steer B must wait for A, not displace it");
+        .await
+        .expect("steer B queues in FIFO behind A");
 
     tokio::time::advance(Duration::from_secs(6)).await;
     harness.drain().await;
@@ -10142,6 +10142,12 @@ async fn antigravity_second_steer_during_busy_retry_queues_and_first_is_resent_o
         .await;
     harness
         .emit(json!({"jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    // Once A completes, B is dispatched next in FIFO order.
+    let pb = harness.next_outbound().await;
+    assert!(pb.to_string().contains("steer B text"));
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": pb["id"], "result": {"stopReason": "end_turn"}}))
         .await;
     harness.drain().await;
     assert!(!harness.session.has_turn().await);
@@ -10376,4 +10382,38 @@ async fn antigravity_1_5_25_interrupt_during_busy_steer_retry_aborts_retry_clean
             .is_err(),
         "aborted busy-steer retry must not send a stray session/prompt after interrupt"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn antigravity_rapid_second_steer_declines_in_fifo_order_when_first_steer_is_declined() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    let (p1, turn_id) = agy_turn_with_thought(&mut harness).await;
+
+    // Rapidly send steer 1 and steer 2 before steer 1 is confirmed.
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-1", "first steer", Vec::new()))
+        .await
+        .expect("steer 1 dispatches");
+    let p2 = harness.next_outbound().await;
+
+    // Steer 2 is accepted into AcpSession's FIFO queue (not rejected back to engine ahead of steer 1).
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-2", "second steer", Vec::new()))
+        .await
+        .expect("steer 2 queues in FIFO behind steer 1");
+
+    // Steer 1 is refused -> both steer 1 and steer 2 emit `steer.declined` in strict FIFO order.
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "refusal"}}))
+        .await;
+    harness.drain().await;
+    assert_eq!(declined_steers(&harness), ["steer-1", "steer-2"]);
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
 }

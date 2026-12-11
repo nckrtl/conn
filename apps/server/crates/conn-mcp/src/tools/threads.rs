@@ -1358,11 +1358,19 @@ pub(super) async fn interrupt(cx: &Cx<'_>, args: &Args) -> ToolResult {
         return Ok(json!({"threadId": id, "runId": run["id"], "status": run["status"]}));
     }
     let command = if bool_arg(args, "stop") == Some(true) {
+        // A linked environment stops a task it delegated here (`remote_tasks::stop_there`):
+        // that cancel must reach the task's own delegates too, or they run on and wake it.
+        // Older servers ignore the field and always cascade.
+        let from_linked_parent = matches!(
+            cx.caller,
+            Caller::Client(c) if c.names_remote_thread() && c.sender_thread.is_some()
+        );
         json!({
             "type": "thread.stop",
             "commandId": cx.stable_id("command", "thread-stop", &key),
             "threadId": id,
             "reason": reason,
+            "stopDelegatedTasks": from_linked_parent,
         })
     } else {
         json!({

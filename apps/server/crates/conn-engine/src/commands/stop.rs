@@ -100,6 +100,7 @@ pub(super) fn run_interrupt(tx: &mut Tx<'_>, command: Value) -> Outcome {
 struct ThreadStop {
     thread_id: String,
     reason: Option<String>,
+    stop_delegated_tasks: Option<bool>,
 }
 
 pub(super) fn thread_stop(tx: &mut Tx<'_>, command: Value) -> Outcome {
@@ -128,24 +129,31 @@ pub(super) fn thread_stop(tx: &mut Tx<'_>, command: Value) -> Outcome {
                 .payload_instance(),
         )?;
     }
+    let stop_children = c.stop_delegated_tasks.unwrap_or(false);
     Ok(stop_thread_work(
         tx,
         &c.thread_id,
         c.reason.as_deref(),
         true,
+        stop_children,
     )?)
 }
 
-/// What Stop ends in a thread: its delegates first, then its active run or, with none, the
-/// background work that outlives its latest run (`dispatchThreadStop`). `mark` records the
-/// Stop on the run, as a Stop the user asked for does.
+/// What Stop ends in a thread: its delegates first (when `stop_children` is set), then its active
+/// run or, with none, the background work that outlives its latest run (`dispatchThreadStop`).
+/// `mark` records the Stop on the run, as a Stop the user asked for does.
 pub(crate) fn stop_thread_work(
     tx: &mut Tx<'_>,
     thread_id: &str,
     reason: Option<&str>,
     mark: bool,
+    stop_children: bool,
 ) -> StoreResult<Vec<Effect>> {
-    let children = crate::families::stop_children(tx, thread_id)?;
+    let children = if stop_children {
+        crate::families::stop_children(tx, thread_id)?
+    } else {
+        vec![]
+    };
     let active = active_run(tx, thread_id)?;
     // Only the provider knows whether background work remains, so it is asked to stop it.
     let settled = match &active {

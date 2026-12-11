@@ -3637,6 +3637,7 @@ mod tests {
         let call = next_call();
         assert_eq!(call.payload["type"], json!("thread.stop"));
         assert_eq!(call.payload["threadId"], json!("thread-1"));
+        assert_eq!(call.payload["stopDelegatedTasks"], json!(false));
 
         // 10. settle_thread (true and false)
         futures::executor::block_on(core.settle_thread("thread-1".to_owned(), true))?;

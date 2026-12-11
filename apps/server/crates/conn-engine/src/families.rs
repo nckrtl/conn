@@ -1611,7 +1611,7 @@ pub(crate) fn stop_children(tx: &mut Tx<'_>, thread_id: &str) -> StoreResult<Vec
             continue;
         }
         commands::hold_queue(tx, &child)?;
-        effects.extend(commands::stop_thread_work(tx, &child, None, false)?);
+        effects.extend(commands::stop_thread_work(tx, &child, None, false, true)?);
         // A task with no turn left to end publishes now; one still running, when it ends.
         effects.extend(finalize_tasks(tx, &child)?);
         stopped.push(child);
@@ -1681,8 +1681,13 @@ pub(crate) fn cancel_task(tx: &mut Tx<'_>, c: Value) -> Outcome {
     let stop = commands::handler("thread.stop").expect("thread.stop");
     let mut effects = stop(
         tx,
-        json!({"type": "thread.stop", "commandId": c["commandId"], "threadId": child,
-               "reason": c["reason"]}),
+        json!({
+            "type": "thread.stop",
+            "commandId": c["commandId"],
+            "threadId": child,
+            "reason": c["reason"],
+            "stopDelegatedTasks": true,
+        }),
     )?;
     effects.extend(finalize_tasks(tx, &child)?);
     Ok(effects)

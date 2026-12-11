@@ -723,7 +723,7 @@ async fn stopping_an_adopted_child_with_queued_work_finalizes_the_task() {
 
         dispatch(
             &f,
-            json!({"type":"thread.stop","commandId":"stop-adopted",
+            json!({"type":"thread.stop","commandId":"stop-adopted","stopDelegatedTasks":true,
                 "threadId":if stop_parent { &parent } else { &child }}),
         )
         .await;

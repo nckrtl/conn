@@ -423,6 +423,19 @@ impl<E: Env> State<E> {
         }
     }
 
+    /// Declines any in-flight `pending_steer` and every `queued_steers` entry in strict FIFO
+    /// order, returning the `steer.declined` / `steer.updated` mapper outputs.
+    fn decline_all_steers(&mut self) -> Vec<Out> {
+        let mut outs = Vec::new();
+        if let Some(steer) = self.pending_steer.take() {
+            outs.extend(self.mapper.on_steer_rejected(&steer.message_id));
+        }
+        while let Some(queued) = self.queued_steers.pop_front() {
+            outs.extend(self.mapper.on_steer_rejected(&queued.message_id));
+        }
+        outs
+    }
+
     /// Skip sending `(key, text)` only when committed `delivered_context[key]` (in the current
     /// compaction epoch) already equals `text` AND no in-flight delivery in `state.deliveries`
     /// (for the current compaction epoch) carries `key` with a different value.
@@ -2262,7 +2275,12 @@ impl Inner {
         }
     }
 
-    fn accept_steer(self: &Arc<Self>, state: &mut State<DynEnv>, mut steer: PendingSteer) {
+    fn accept_steer(
+        self: &Arc<Self>,
+        state: &mut State<DynEnv>,
+        mut steer: PendingSteer,
+        spawn_next: bool,
+    ) {
         if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
             self.finish_superseded_prompt(state, prev_id, &prev_result);
         } else if state.active_prompt.is_some()
@@ -2286,12 +2304,20 @@ impl Inner {
         if let Some(accepted) = steer.accepted.take() {
             let _ = accepted.send(Ok(()));
         }
-        if !state.queued_steers.is_empty() && !state.closed && !state.mapper.turn_interrupted() {
-            self.spawn_next_queued_steer(state.generation);
+        if spawn_next
+            && !state.queued_steers.is_empty()
+            && !state.closed
+            && !state.mapper.turn_interrupted()
+        {
+            self.spawn_next_queued_steer(state.generation, None);
         }
     }
 
-    fn spawn_next_queued_steer(self: &Arc<Self>, generation: u64) {
+    fn spawn_next_queued_steer(
+        self: &Arc<Self>,
+        generation: u64,
+        previous_reply: Option<(i64, Result<Value, CallError>)>,
+    ) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let Some(inner) = weak.upgrade() else { return };
@@ -2323,7 +2349,7 @@ impl Inner {
                     echoes: next.echoes,
                     delivery: next.delivery,
                     accepted: None,
-                    previous_reply: None,
+                    previous_reply,
                     retry_timer: None,
                     busy_deadline: None,
                 });
@@ -2369,7 +2395,7 @@ impl Inner {
                     && let Some(steer) = state.pending_steer.take()
                 {
                     state.echo_message_id = None;
-                    self.accept_steer(state, steer);
+                    self.accept_steer(state, steer, true);
                 }
             }
         } else if kind != "user_message_chunk" && !is_echo_sideband_update(kind) {
@@ -2449,7 +2475,7 @@ impl Inner {
             } else if state.steer_evidence(kind != "tool_call_update")
                 && let Some(steer) = state.pending_steer.take()
             {
-                self.accept_steer(state, steer);
+                self.accept_steer(state, steer, true);
             }
         }
         let _ = self.queue_outs(state, outs, self.can_flush_interrupt_outs());
@@ -3204,9 +3230,7 @@ impl Inner {
                     state.last_progress = tokio::time::Instant::now();
                     continue;
                 }
-                // An uncertain steer has its own deadline and must stop the agent before
-                // its failed receipt permits fallback delivery.
-                if state.pending_steer.is_some() || state.last_progress.elapsed() < LIMIT {
+                if state.last_progress.elapsed() < LIMIT {
                     continue;
                 }
                 state.active_prompt = None;
@@ -3216,8 +3240,10 @@ impl Inner {
                 state.deliveries.clear();
                 state.superseded_requests.clear();
                 state.incomplete_turn_usage = false;
-                state.pending_steer.take();
-                state.queued_steers.clear();
+                let decline_outs = state.decline_all_steers();
+                if !decline_outs.is_empty() {
+                    let _ = inner.queue_outs(&mut state, decline_outs, false);
+                }
                 state.mapper.clear_steer_hold();
                 state.initial_prompt.clear();
                 let outs = state.mapper.prompt_settled(PromptOutcome::Failed {
@@ -3799,6 +3825,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                     )));
                                 }
                                 if let Some(previous) = steer.previous_reply.take() {
+                                    state.prompt_request = Some(previous.0);
+                                    state.active_prompt = Some((state.generation, String::new()));
                                     state.mapper.clear_steer_hold();
                                     if !outs.is_empty() {
                                         inner.queue_outs(&mut state, outs, false);
@@ -3821,6 +3849,8 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                     )));
                                 }
                                 if let Some(previous) = steer.previous_reply.take() {
+                                    state.prompt_request = Some(previous.0);
+                                    state.active_prompt = Some((state.generation, String::new()));
                                     state.mapper.clear_steer_hold();
                                     if !outs.is_empty() {
                                         inner.queue_outs(&mut state, outs, false);
@@ -3836,6 +3866,12 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 if state.mapper.turn_interrupted()
                                     && reply["stopReason"] == "cancelled" =>
                             {
+                                let mut decline_outs =
+                                    state.mapper.on_steer_rejected(&steer.message_id);
+                                decline_outs.extend(state.decline_all_steers());
+                                if !decline_outs.is_empty() {
+                                    let _ = inner.queue_outs(&mut state, decline_outs, false);
+                                }
                                 if let Some((prev_id, prev_result)) = steer.previous_reply.take() {
                                     inner.finish_superseded_prompt(
                                         &mut state,
@@ -3854,15 +3890,20 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 (id, Ok(reply))
                             }
                             Ok(reply) => {
-                                inner.accept_steer(&mut state, steer);
-                                if !state.queued_steers.is_empty()
+                                let has_queued = !state.queued_steers.is_empty()
                                     && !state.closed
-                                    && !state.mapper.turn_interrupted()
-                                {
-                                    // Keep the turn open while the next FIFO queued steer dispatches.
-                                    inner.finish_superseded_prompt(&mut state, id, &Ok(reply));
+                                    && !state.mapper.turn_interrupted();
+                                inner.accept_steer(&mut state, steer, !has_queued);
+                                if has_queued {
+                                    // Keep the turn open while the next FIFO queued steer
+                                    // dispatches, carrying this reply as `previous_reply` so a
+                                    // subsequent refusal/failure settles cleanly instead of hanging.
                                     state.prompt_request = None;
                                     state.active_prompt = None;
+                                    inner.spawn_next_queued_steer(
+                                        state.generation,
+                                        Some((id, Ok(reply))),
+                                    );
                                     continue;
                                 }
                                 (id, Ok(reply))
@@ -3875,8 +3916,10 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 .as_ref()
                                 .is_some_and(|s| s.retry_timer.is_some())
                         {
-                            state.pending_steer.take();
-                            state.queued_steers.clear();
+                            let decline_outs = state.decline_all_steers();
+                            if !decline_outs.is_empty() {
+                                let _ = inner.queue_outs(&mut state, decline_outs, false);
+                            }
                             state.mapper.clear_steer_hold();
                             (id, result)
                         } else if let Some(steer) = state.pending_steer.as_mut() {
@@ -4009,8 +4052,10 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     state.deliveries.clear();
                     state.superseded_requests.clear();
                     state.incomplete_turn_usage = false;
-                    state.pending_steer.take();
-                    state.queued_steers.clear();
+                    let decline_outs = state.decline_all_steers();
+                    if !decline_outs.is_empty() {
+                        let _ = inner.queue_outs(&mut state, decline_outs, false);
+                    }
                     state.mapper.clear_steer_hold();
                     state.initial_prompt.clear();
                     state.echo_state.reset();
@@ -4118,7 +4163,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             } else if state.steer_evidence(true)
                 && let Some(steer) = state.pending_steer.take()
             {
-                inner.accept_steer(&mut state, steer);
+                inner.accept_steer(&mut state, steer, true);
             }
         }
     }

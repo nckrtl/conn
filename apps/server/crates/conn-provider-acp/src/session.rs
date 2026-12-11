@@ -44,6 +44,11 @@ const INITIAL_PROMPT_RECHECK: Duration = Duration::from_secs(1);
 /// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
 /// Match the prompt inactivity limit; expiry kills the runtime before fallback can deliver.
 const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long a steer that agy keeps answering "Agent is already processing" is retried before
+/// it falls back to the queue (`steer.declined`).
+const STEER_BUSY_RETRY_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// Pause between busy retries of a steer `session/prompt`.
+const STEER_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Short pre-terminal grace wait when a steer resolves before an earlier superseded prompt reply
 /// arrives, so late usage can be merged before emitting `turn.terminal` (never after).
 const SUPERSEDED_USAGE_WAIT: Duration = Duration::from_secs(2);
@@ -660,6 +665,8 @@ struct PendingSteer {
     previous_reply: Option<(i64, Result<Value, CallError>)>,
     /// Active busy-retry timer for this steer; aborted automatically on drop.
     retry_timer: Option<tokio::task::JoinHandle<()>>,
+    /// Set on the first busy reply; past it, a busy reply declines the steer.
+    busy_deadline: Option<tokio::time::Instant>,
 }
 
 impl Drop for PendingSteer {
@@ -2211,60 +2218,6 @@ impl Inner {
         }
     }
 
-    /// Invalidate and stop an unacknowledged request before releasing its receipt or turn.
-    #[allow(dead_code)]
-    async fn expire_steer(self: &Arc<Self>, generation: u64, request: i64) {
-        let mut state = self.state.lock().await;
-        if state.generation != generation
-            || state.pending_steer.as_ref().map(|steer| steer.request) != Some(request)
-        {
-            return;
-        }
-        let mut steer = state.pending_steer.take();
-        if let Some((prev_id, prev_result)) = steer.as_mut().and_then(|s| s.previous_reply.take()) {
-            self.finish_superseded_prompt(&mut state, prev_id, &prev_result);
-        }
-        state.clear_prompt_settlement();
-        state.generation += 1;
-        let expired_generation = state.generation;
-        state.restart_required = true;
-        state.active_prompt = None;
-        state.prompt_request = None;
-        state.retry_prompt = None;
-        state.abort_pending_superseded_settle();
-        state.deliveries.clear();
-        state.superseded_requests.clear();
-        state.incomplete_turn_usage = false;
-        state.initial_prompt.clear();
-        state.echo_state.reset();
-        state.echo_message_id = None;
-        state.trailing_echo_blocks.clear();
-        state.detached_requests.clear();
-        state.ordered_calls.clear();
-        if let Some(timer) = state.prompt_watchdog.take() {
-            timer.abort();
-        }
-        let stopper = state.runtime.take().map(|runtime| runtime.stopper);
-        // Keep the mapper hold and receipt until the old agent is gone. Late frames
-        // cannot acknowledge the request because its generation is already invalid.
-        drop(state);
-        if let Some(stopper) = stopper {
-            stopper.stop(StopKind::Kill).await;
-        }
-        let detail = "The Antigravity agent did not acknowledge the steer within 15 minutes.";
-        {
-            let mut state = self.state.lock().await;
-            if state.generation == expired_generation {
-                let outs = state.mapper.agent_exited(detail);
-                let _ = self.queue_outs(&mut state, outs, true);
-            }
-        }
-        self.drain_events(false).await;
-        if let Some(accepted) = steer.as_mut().and_then(|s| s.accepted.take()) {
-            let _ = accepted.send(Err(protocol_error(detail)));
-        }
-    }
-
     fn finish_superseded_prompt(
         &self,
         state: &mut State<DynEnv>,
@@ -3720,16 +3673,23 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                     && !state.closed
                                     && !state.mapper.turn_interrupted()
                                     && state.mapper.has_turn()
-                                    && state.pending_superseded_settle.is_none() =>
+                                    && state.pending_superseded_settle.is_none()
+                                    && steer
+                                        .busy_deadline
+                                        .is_none_or(|d| tokio::time::Instant::now() < d) =>
                             {
                                 // Transient busy error on steer `session/prompt`: retry when idle
                                 // (mirroring T3's `sendPromptWhenIdle`), aborting cleanly on
-                                // interrupt, finalize, or supersede.
+                                // interrupt, finalize, or supersede. After
+                                // `STEER_BUSY_RETRY_LIMIT` the next busy reply declines it.
+                                steer.busy_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + STEER_BUSY_RETRY_LIMIT
+                                });
                                 let weak = Arc::downgrade(&inner);
                                 let params = steer.params.clone();
                                 let retry_id = id;
                                 let timer = tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    tokio::time::sleep(STEER_BUSY_RETRY_INTERVAL).await;
                                     let Some(inner) = weak.upgrade() else { return };
                                     let mut state = inner.state.lock().await;
                                     if state.closed
@@ -4902,8 +4862,13 @@ impl Session for AcpSession {
                 {
                     return Err(protocol_error("The ACP turn is no longer active"));
                 }
-                if let Some(prev) = state.pending_steer.take() {
-                    inner.accept_steer(&mut state, prev);
+                // One steer at a time: until agy accepts the earlier steer (or it falls back
+                // through `steer.declined`), this one goes to the queue behind it. Never treat
+                // the earlier steer as accepted here; agy may still refuse it or report busy.
+                if state.pending_steer.is_some() {
+                    return Err(protocol_error(
+                        "An earlier Antigravity message is awaiting delivery",
+                    ));
                 }
                 if let Some(changed) = state.prompt_settling.clone() {
                     let notified = changed.notified();
@@ -5025,6 +4990,7 @@ impl Session for AcpSession {
                 accepted: None,
                 previous_reply: None,
                 retry_timer: None,
+                busy_deadline: None,
             });
             let outs = state.mapper.on_steer_dispatched(&message_id);
             inner.deliver_and_unlock(state, outs).await;

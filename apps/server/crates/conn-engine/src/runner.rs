@@ -2571,6 +2571,9 @@ impl Inner {
                     self.steer_updated(&thread_id, message_id, status, at_prompt_start)
                         .await;
                 }
+                Translated::SteerDeclined { run_id, message_id } => {
+                    self.steer_declined(&thread_id, run_id, message_id).await;
+                }
                 Translated::Continuation(detail, notification, delivery) => {
                     self.request_continuation(&thread_id, detail, notification, delivery)
                         .await;
@@ -2790,6 +2793,51 @@ impl Inner {
             .await;
         if let Err(e) = result {
             eprintln!("conn-engine: could not record a steer: {e}");
+        }
+    }
+
+    /// `steer.declined`: the provider refused or failed a steer after `steer_turn` returned
+    /// `Ok`. The message is queued after the run it targeted, as [`Self::steer`] does when
+    /// `steer_turn` fails, so it is delivered on the next turn instead of being lost.
+    async fn steer_declined(self: &Arc<Self>, thread_id: &str, run_id: String, message_id: String) {
+        let (tid, mid) = (thread_id.to_owned(), message_id.clone());
+        let message = self
+            .db(move |store| {
+                store
+                    .read_steer_state(&tid, &mid, "")
+                    .map(|(message, _)| message)
+                    .map_err(|(e, _)| e)
+            })
+            .await;
+        let message = match message {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                eprintln!(
+                    "conn-engine: declined steer message does not exist (thread_id={thread_id}, run_id={run_id}, message_id={message_id})"
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "conn-engine: could not read declined steer message (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {e}"
+                );
+                return;
+            }
+        };
+        let fallback_command_id =
+            format!("command:steer-declined:{}", crate::time::unique_suffix());
+        let command = steer_follow_up_command(
+            thread_id,
+            &run_id,
+            &message_id,
+            &fallback_command_id,
+            &message,
+            None,
+        );
+        if let Err(e) = self.dispatch_value(command).await {
+            eprintln!(
+                "conn-engine: could not queue declined steer (thread_id={thread_id}, run_id={run_id}, message_id={message_id}): {e}"
+            );
         }
     }
 
@@ -3451,35 +3499,14 @@ impl Inner {
         if delivered {
             return Ok(());
         }
-        let mut command = json!({
-            "type": "message.dispatch",
-            "commandId": fallback_command_id,
-            "threadId": thread_id,
-            "messageId": message_id,
-            "text": message["text"],
-            "attachments": message["attachments"],
-            "dispatchMode": {"type": "queue_after_active"},
-            "steerFollowUpOfRunId": run_id,
-            "createdBy": message["createdBy"],
-            "creationSource": message["creationSource"],
-        });
-        if let Some(selection) = model_selection {
-            command["modelSelection"] = selection;
-        }
-        // The same message id overwrites the stored message: keep who sent it and why
-        // (`EffectWorker.ts:385`).
-        for field in [
-            "context",
-            "notification",
-            "delegatedCompletion",
-            "scheduledTaskId",
-            "senderThreadId",
-            "linkedSender",
-        ] {
-            if message[field].is_object() || message[field].is_string() {
-                command[field] = message[field].clone();
-            }
-        }
+        let command = steer_follow_up_command(
+            &thread_id,
+            &run_id,
+            &message_id,
+            &fallback_command_id,
+            &message,
+            model_selection,
+        );
         let commit_gate: Arc<dyn crate::guard::CommitGate> =
             Arc::clone(&self.steer_commit_gate) as Arc<dyn crate::guard::CommitGate>;
         let mut dispatch_failures = 0u32;
@@ -4094,6 +4121,49 @@ fn session_ended() -> Value {
     )
 }
 
+/// The `message.dispatch` that queues a declined steer after the run it targeted.
+fn steer_follow_up_command(
+    thread_id: &str,
+    run_id: &str,
+    message_id: &str,
+    fallback_command_id: &str,
+    message: &Value,
+    model_selection: Option<Value>,
+) -> Value {
+    let mut command = json!({
+        "type": "message.dispatch",
+        "commandId": fallback_command_id,
+        "threadId": thread_id,
+        "messageId": message_id,
+        "text": message["text"],
+        "attachments": message["attachments"],
+        "dispatchMode": {"type": "queue_after_active"},
+        "steerFollowUpOfRunId": run_id,
+        "createdBy": message["createdBy"],
+        "creationSource": message["creationSource"],
+    });
+    if let Some(selection) = model_selection {
+        command["modelSelection"] = selection;
+    }
+    // The same message id overwrites the stored message: keep who sent it and why
+    // (`EffectWorker.ts:385`).
+    for field in [
+        "context",
+        "notification",
+        "delegatedCompletion",
+        "scheduledTaskId",
+        "senderThreadId",
+        "linkedSender",
+        // An annotation run stays one (`commands::annotations`).
+        "annotationRun",
+    ] {
+        if message[field].is_object() || message[field].is_string() {
+            command[field] = message[field].clone();
+        }
+    }
+    command
+}
+
 enum Translated {
     Ignore,
     Event(Draft),
@@ -4116,6 +4186,11 @@ enum Translated {
         message_id: String,
         status: &'static str,
         at_prompt_start: bool,
+    },
+    /// A steer the provider took was refused or failed later: queue it after the run.
+    SteerDeclined {
+        run_id: String,
+        message_id: String,
     },
     /// The provider has output with no turn running and asks for one.
     Continuation(Option<String>, Option<Value>, Option<String>),
@@ -4377,6 +4452,12 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
                 SteerStatus::Cancelled => "cancelled",
             },
             at_prompt_start: at_prompt_start.unwrap_or(false),
+        },
+        ProviderEvent::SteerDeclined {
+            run_id, message_id, ..
+        } => Translated::SteerDeclined {
+            run_id: run_id.as_str().to_owned(),
+            message_id: message_id.as_str().to_owned(),
         },
         ProviderEvent::ContinuationRequested(request) => {
             Translated::Continuation(request.detail, request.notification, request.delivery)

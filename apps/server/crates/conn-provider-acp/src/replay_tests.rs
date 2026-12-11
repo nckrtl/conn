@@ -11369,7 +11369,7 @@ async fn antigravity_non_blocking_mid_turn_steer_without_echo_returns_on_dispatc
 }
 
 #[tokio::test(start_paused = true)]
-async fn antigravity_busy_steer_retries_until_idle_and_aborts_on_interrupt() {
+async fn antigravity_busy_steer_retries_until_agy_accepts_it() {
     let mut harness = MockAgyHarness::open("1.5.25").await;
     harness
         .session
@@ -11464,7 +11464,9 @@ async fn antigravity_refusal_does_not_latch_queue_steers_for_later_steers() {
     harness
         .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "refusal"}}))
         .await;
-    tokio::task::yield_now().await;
+    harness.drain().await;
+    // The refused steer is not lost: the engine queues it on `steer.declined`.
+    assert_eq!(declined_steers(&harness), ["s1"]);
 
     // A second steer in the same turn must still dispatch (no permanent `queue_steers` latch).
     harness
@@ -11600,4 +11602,129 @@ async fn antigravity_mid_reply_steer_boundary_orders_steer_after_prior_answer() 
         final_first_idx < steer_completed_idx && steer_completed_idx < second_answer_idx,
         "expected first(final_answer) < steer(completed, atPromptStart) < second"
     );
+}
+
+fn declined_steers(harness: &MockAgyHarness) -> Vec<String> {
+    crate::lock(&harness.events)
+        .iter()
+        .filter(|e| e["type"] == "steer.declined")
+        .map(|e| e["messageId"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+async fn agy_turn_with_thought(harness: &mut MockAgyHarness) -> (Value, String) {
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "working"}
+                }
+            }
+        }))
+        .await;
+    harness.drain().await;
+    (p1, turn_id)
+}
+
+fn agy_busy_reply(id: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32603, "message": "Agent is already processing another prompt"}
+    })
+}
+
+/// Steer A gets a busy reply; steer B arrives during A's retry backoff. B must not displace
+/// A: it is refused (the engine queues it behind A), and A alone is re-sent, exactly once.
+#[tokio::test(start_paused = true)]
+async fn antigravity_second_steer_during_busy_retry_queues_and_first_is_resent_once() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    let (p1, turn_id) = agy_turn_with_thought(&mut harness).await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-a", "steer A text", Vec::new()))
+        .await
+        .expect("steer A dispatches");
+    let pa = harness.next_outbound().await;
+    assert!(pa.to_string().contains("steer A text"));
+    harness.emit(agy_busy_reply(&pa["id"])).await;
+    harness.drain().await;
+
+    // B within the 250 ms backoff: refused, so the engine queues it behind A.
+    let b = harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-b", "steer B text", Vec::new()))
+        .await;
+    assert!(b.is_err(), "steer B must wait for A, not displace it");
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    harness.drain().await;
+    let mut prompts = Vec::new();
+    while let Ok(frame) = harness.outbound.try_recv() {
+        if frame["method"] == "session/prompt" {
+            prompts.push(frame);
+        }
+    }
+    assert_eq!(prompts.len(), 1, "only A is re-sent: {prompts:?}");
+    let retry = &prompts[0];
+    assert!(retry.to_string().contains("steer A text"));
+    assert!(!retry.to_string().contains("steer B text"));
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": retry["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
+    assert!(declined_steers(&harness).is_empty());
+}
+
+/// A steer that agy keeps answering busy past `STEER_BUSY_RETRY_LIMIT` falls back to the
+/// queue (`steer.declined`) instead of retrying forever.
+#[tokio::test(start_paused = true)]
+async fn antigravity_busy_steer_retry_is_bounded_and_falls_back_to_the_queue() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    let (p1, turn_id) = agy_turn_with_thought(&mut harness).await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-busy", "busy steer", Vec::new()))
+        .await
+        .expect("steer dispatches");
+    let first = harness.next_outbound().await;
+    harness.emit(agy_busy_reply(&first["id"])).await;
+    harness.drain().await;
+
+    // Still busy after the retry limit: the steer is declined, not re-sent again.
+    tokio::time::advance(Duration::from_secs(121)).await;
+    let retry = harness.next_outbound().await;
+    assert_eq!(retry["method"], "session/prompt");
+    assert!(declined_steers(&harness).is_empty());
+    harness.emit(agy_busy_reply(&retry["id"])).await;
+    harness.drain().await;
+    assert_eq!(declined_steers(&harness), ["steer-busy"]);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    harness.drain().await;
+    assert!(harness.outbound.try_recv().is_err(), "no further retry");
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
 }

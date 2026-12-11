@@ -2476,11 +2476,6 @@ impl PromptSteerBoundary {
             SteerUpdateAction::None
         }
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn on_reply_resumed(&mut self) {
-        self.reply_open = true;
-    }
 }
 
 #[cfg(test)]

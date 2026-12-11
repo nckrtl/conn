@@ -110,6 +110,9 @@ pub struct FakeProvider {
     /// Stop and rollback take this long after their work, as a slow provider.
     control_delay: std::time::Duration,
     steering: Arc<AtomicBool>,
+    /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
+    /// as Antigravity does when agy refuses a steer it already took.
+    declines_steers_late: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
@@ -213,6 +216,7 @@ impl FakeProvider {
             fail_fork: false,
             control_delay: std::time::Duration::ZERO,
             steering: Arc::new(AtomicBool::new(true)),
+            declines_steers_late: Arc::new(AtomicBool::new(false)),
             steer_calls: Arc::new(AtomicUsize::new(0)),
             background_wait: true,
             close_delay: std::time::Duration::ZERO,
@@ -353,6 +357,13 @@ impl FakeProvider {
         self
     }
 
+    /// Sessions take every steer, then decline it with `steer.declined`.
+    #[cfg(test)]
+    pub(crate) fn declining_steers_late(self) -> Self {
+        self.declines_steers_late.store(true, Ordering::SeqCst);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn set_steering(&self, enabled: bool) {
         self.steering.store(enabled, Ordering::SeqCst);
@@ -409,6 +420,9 @@ struct FakeSession {
     events: Mutex<Option<mpsc::Sender<ProviderEvent>>>,
     turn: Arc<Mutex<Option<Turn>>>,
     steering: Arc<AtomicBool>,
+    /// `steer_turn` returns `Ok` and the session declines the steer later (`steer.declined`),
+    /// as Antigravity does when agy refuses a steer it already took.
+    declines_steers_late: Arc<AtomicBool>,
     /// Number of times `steer_turn` was invoked on any session of this provider.
     pub steer_calls: Arc<AtomicUsize>,
     background: Arc<AtomicBool>,
@@ -583,6 +597,7 @@ impl Provider for FakeProvider {
                     events: Mutex::new(Some(tx)),
                     turn: Arc::new(Mutex::new(None)),
                     steering: self.steering.clone(),
+                    declines_steers_late: self.declines_steers_late.clone(),
                     steer_calls: self.steer_calls.clone(),
                     background: Arc::new(AtomicBool::new(false)),
                     background_wait: self.background_wait,
@@ -1498,16 +1513,23 @@ impl Session for FakeSession {
                         "runId": turn.run_id, "messageId": input.message.message_id,
                         "status": status}))
                 };
-                let mut events = vec![steer("pending"), steer("completed")];
-                events.extend(assistant(
-                    turn,
-                    &format!("{}:steer:{}", turn.run_id, input.message.message_id),
-                    &format!("steered: {}", input.message.text),
-                    false,
-                ));
-                events.push(provider_turn(turn, "completed"));
-                events.push(terminal(turn, TurnStatus::Completed, None));
-                events
+                if self.declines_steers_late.load(Ordering::SeqCst) {
+                    let declined = event(json!({"type": "steer.declined",
+                        "threadId": turn.thread_id, "runId": turn.run_id,
+                        "messageId": input.message.message_id}));
+                    vec![steer("pending"), declined]
+                } else {
+                    let mut events = vec![steer("pending"), steer("completed")];
+                    events.extend(assistant(
+                        turn,
+                        &format!("{}:steer:{}", turn.run_id, input.message.message_id),
+                        &format!("steered: {}", input.message.text),
+                        false,
+                    ));
+                    events.push(provider_turn(turn, "completed"));
+                    events.push(terminal(turn, TurnStatus::Completed, None));
+                    events
+                }
             };
             emit(&self.events(), events).await;
             Ok(())

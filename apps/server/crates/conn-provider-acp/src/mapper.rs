@@ -872,7 +872,9 @@ impl<E: Env> Mapper<E> {
                 }
                 if let Some(source) = segment.source_message_id.clone() {
                     // Bounded by the agent's message ids within one turn; dropped with the turn.
-                    Self::stream(turn, kind).closed_named.insert(source, segment);
+                    Self::stream(turn, kind)
+                        .closed_named
+                        .insert(source, segment);
                 }
             }
         }
@@ -1056,18 +1058,27 @@ impl<E: Env> Mapper<E> {
         out
     }
 
-    /// Called when a deferred steer is rejected/cancelled without being consumed.
+    /// Called when agy refused or failed a steer that `steer_turn` already returned `Ok` for:
+    /// drops it from the deferred steers and emits `steer.declined`, so the engine queues the
+    /// message after the active run instead of losing it.
     pub(crate) fn on_steer_rejected(&mut self, message_id: &str) -> Vec<Out> {
         let mut out = Vec::new();
-        if let Some(turn) = self.turn.as_mut() {
-            let before = turn.pending_prompt_steers.len();
-            turn.pending_prompt_steers
-                .retain(|s| s.message_id != message_id);
-            if turn.pending_prompt_steers.is_empty() && before > 0 {
-                turn.completed_pre_steer_reply = None;
-            }
+        let Some(turn) = self.turn.as_mut() else {
+            return out;
+        };
+        let before = turn.pending_prompt_steers.len();
+        turn.pending_prompt_steers
+            .retain(|s| s.message_id != message_id);
+        if turn.pending_prompt_steers.is_empty() && before > 0 {
+            turn.completed_pre_steer_reply = None;
         }
-        let _ = &mut out;
+        let payload = json!({
+            "type": "steer.declined",
+            "threadId": turn.thread_id,
+            "runId": turn.run_id,
+            "messageId": message_id,
+        });
+        self.event(payload, &mut out);
         out
     }
 
@@ -1104,10 +1115,10 @@ impl<E: Env> Mapper<E> {
         match action {
             crate::antigravity::SteerUpdateAction::MarkReplyComplete => {
                 self.close_texts(out);
-                if let Some(turn) = self.turn.as_mut() {
-                    if turn.completed_pre_steer_reply.is_none() {
-                        turn.completed_pre_steer_reply = turn.last_assistant_segment.clone();
-                    }
+                if let Some(turn) = self.turn.as_mut()
+                    && turn.completed_pre_steer_reply.is_none()
+                {
+                    turn.completed_pre_steer_reply = turn.last_assistant_segment.clone();
                 }
             }
             crate::antigravity::SteerUpdateAction::ReleaseDeferred => {

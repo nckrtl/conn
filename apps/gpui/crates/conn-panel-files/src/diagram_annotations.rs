@@ -180,6 +180,8 @@ impl FilesPanel {
                 ..DetectedDomElement::default()
             }),
         };
+        // The previous pin goes, with any dictation still on its way to it.
+        self.annotations.cancel_pin();
         self.annotations.begin_pin(draft, window, cx);
         self.diagram_pin.anchor = Some(anchor);
         self.diagram_pin.saving = None;
@@ -225,8 +227,9 @@ impl FilesPanel {
         let panel = cx.entity().downgrade();
         let reply = CreateReply::new(move |result, cx| {
             let _ = panel.update(cx, |panel, cx| {
-                // Only this page's pin of this save closes; a newer pin keeps its card.
-                let same_page = panel.diagram_pin.page == page;
+                // Only this page's pin of this save closes; a newer pin keeps its card. A
+                // thread switch drops the chart before the next one counts as a new page.
+                let same_page = panel.diagram_pin.page == page && panel.diagram_file().is_some();
                 let open = same_page && panel.diagram_pin.saving.as_deref() == Some(id.as_str());
                 if open {
                     panel.diagram_pin.saving = None;
@@ -486,8 +489,12 @@ impl FilesPanel {
 }
 
 /// `path` from the project root: as the Files tree gives it, or an absolute path inside the
-/// thread's folder `root`. `None` for an absolute path anywhere else.
+/// thread's folder `root`. `None` for an absolute path anywhere else, and for a `~` path (a
+/// chat link), whose home folder only the thread's server knows.
 fn project_path<'a>(path: &'a str, root: Option<&str>) -> Option<&'a str> {
+    if path.starts_with('~') {
+        return None;
+    }
     if !path.starts_with('/') {
         return Some(path.trim_start_matches("./")).filter(|path| !path.is_empty());
     }
@@ -515,5 +522,6 @@ mod tests {
         assert_eq!(project_path("/elsewhere/docs/a.mmd", root), None);
         assert_eq!(project_path("/work/conn/docs/a.mmd", None), None);
         assert_eq!(project_path("/work/conn/", root), None);
+        assert_eq!(project_path("~/conn/docs/a.mmd", root), None);
     }
 }

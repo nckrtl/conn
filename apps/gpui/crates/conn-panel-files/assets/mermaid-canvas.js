@@ -260,7 +260,10 @@ viewport.addEventListener('click', event => {
   }
 }, true);
 viewport.addEventListener('dblclick', event => {
-  if (!annotating && empty(event.target)) fit();
+  // A pan's pointer capture makes the viewport the target: look under the pointer, past pins.
+  const under = document.elementsFromPoint(event.clientX, event.clientY)
+    .find(element => !element.closest('.conn-pins'));
+  if (!annotating && (!under || empty(under))) fit();
 });
 document.addEventListener('keydown', event => {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return;

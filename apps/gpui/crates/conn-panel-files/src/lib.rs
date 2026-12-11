@@ -1919,7 +1919,7 @@ impl FilesPanel {
                             IsolatedSurface::new(
                                 |prefix| mermaid::page(path, raw_contents, &self.tokens, prefix),
                                 "panel.files.mermaid", "Mermaid diagram", self.tokens.clone(), window, cx,
-                            )
+                            ).with_pinch_zoom()
                         }));
                         body.child(surface.clone())
                     }

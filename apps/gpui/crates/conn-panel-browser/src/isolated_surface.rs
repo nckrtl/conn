@@ -118,6 +118,7 @@ pub struct IsolatedSurface {
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
     /// Sub-pixel trackpad scroll carried between wheel events.
     wheel: conn_web::WheelAccumulator,
+    pinch_wheel: Option<conn_web::WheelAccumulator>,
     last_bounds: Rc<Cell<Option<WebRect>>>,
     last_scale: Rc<Cell<f32>>,
     applied_size: Rc<Cell<Option<(i32, i32, u32)>>>,
@@ -195,6 +196,12 @@ fn apply_hidden(
 }
 
 impl IsolatedSurface {
+    /// Deliver macOS magnification to a canvas page as precise Ctrl-wheel input.
+    pub fn with_pinch_zoom(mut self) -> Self {
+        self.pinch_wheel = Some(conn_web::WheelAccumulator::default());
+        self
+    }
+
     /// `page` builds the host page's HTML from the surface prefix, which the page's script must
     /// put in front of every line it writes to the console for the owner.
     pub fn new(
@@ -243,6 +250,7 @@ impl IsolatedSurface {
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
             wheel: conn_web::WheelAccumulator::default(),
+            pinch_wheel: None,
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -308,6 +316,7 @@ impl IsolatedSurface {
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
             wheel: conn_web::WheelAccumulator::default(),
+            pinch_wheel: None,
             last_bounds: Rc::new(Cell::new(None)),
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             applied_size: Rc::new(Cell::new(None)),
@@ -744,6 +753,14 @@ impl IsolatedSurface {
     }
 }
 
+fn wheel_phase(phase: TouchPhase) -> conn_web::WheelPhase {
+    match phase {
+        TouchPhase::Started => conn_web::WheelPhase::Began,
+        TouchPhase::Moved => conn_web::WheelPhase::Changed,
+        TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
+    }
+}
+
 impl crate::web_pointer::WebPointer for IsolatedSurface {
     fn handle_mouse_down(
         &mut self,
@@ -823,11 +840,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
         // A trackpad's fractions carry to the next event instead of rounding away.
         let (dx, dy, precise) = match event.delta {
             ScrollDelta::Pixels(p) => {
-                let phase = match event.touch_phase {
-                    TouchPhase::Started => conn_web::WheelPhase::Began,
-                    TouchPhase::Moved => conn_web::WheelPhase::Changed,
-                    TouchPhase::Ended | TouchPhase::Cancelled => conn_web::WheelPhase::Ended,
-                };
+                let phase = wheel_phase(event.touch_phase);
                 let now = std::time::Instant::now();
                 let (dx, dy) = self
                     .wheel
@@ -1029,6 +1042,27 @@ impl Render for IsolatedSurface {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
+            .when(self.pinch_wheel.is_some(), |el| {
+                el.on_pinch(cx.listener(|this, event: &gpui_kit::PinchEvent, _, cx| {
+                    let Some((x, y)) = this.local_coords(event.position) else {
+                        return;
+                    };
+                    let Some(wheel) = &mut this.pinch_wheel else {
+                        return;
+                    };
+                    let phase = wheel_phase(event.phase);
+                    // The page multiplies its scale by exp(-DOM deltaY / 100). CEF's
+                    // wheel Y points up, so ln(1 + magnification) gives a natural pinch.
+                    let pixels = 100.0 * event.delta.ln_1p();
+                    let (_, dy) = wheel.accumulate(0.0, pixels, phase, std::time::Instant::now());
+                    if dy != 0 && let Some(view) = this.view.borrow().as_ref() {
+                        let mut modifiers = map_modifiers(event.modifiers, None, false);
+                        modifiers.control = true;
+                        view.send_precise_mouse_wheel(x, y, 0, dy, modifiers);
+                    }
+                    cx.stop_propagation();
+                }))
+            })
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                 this.handle_key_up(event, window, cx);
             }))

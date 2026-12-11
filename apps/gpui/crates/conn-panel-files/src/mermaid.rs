@@ -7,6 +7,9 @@ use std::path::Path;
 const STYLE: &str = include_str!("../assets/orbit/flow.css");
 const RENDERER: &str = include_str!("../assets/orbit/flow.js");
 
+const CANVAS_STYLE: &str = include_str!("../assets/mermaid-canvas.css");
+const CANVAS: &str = include_str!("../assets/mermaid-canvas.js");
+
 pub(super) fn page(path: &str, source: &str, tokens: &Tokens, prefix: &str) -> String {
     let path = Path::new(path);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("chart");
@@ -44,10 +47,15 @@ pub(super) fn page(path: &str, source: &str, tokens: &Tokens, prefix: &str) -> S
         r#"<!doctype html><html class="{class}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <style>{STYLE}
-.flow-inline {{overflow-x:auto}}
-html {{color-scheme:light}} html.dark {{color-scheme:dark}}
-body {{margin:42px 12px 12px; background:rgb({r} {g} {b}); color:CanvasText; font:14px system-ui}}
+{CANVAS_STYLE}
+body {{background:rgb({r} {g} {b})}}
 </style></head><body><main class="flow-at"></main>
+<div id="controls" role="group" aria-label="Diagram zoom" hidden>
+<button id="out" aria-label="Zoom out" title="Zoom out (⌘−)">−</button>
+<output aria-label="Zoom level"></output>
+<button id="in" aria-label="Zoom in" title="Zoom in (⌘+)">+</button>
+<button id="fit" title="Fit diagram (⌘0)">Fit</button>
+</div>
 <script nonce="{nonce}">{RENDERER}</script>
 <script nonce="{nonce}">
 const {{key, kind, src}} = {data};
@@ -56,9 +64,7 @@ host.dataset.chart = key;
 window.orbitFlows = {{charts: {{[key]: {{kind, src}}}}}};
 try {{
     window.orbitMountFlows();
-    // Keep lane labels readable in a narrow Files panel.
-    const svg = host.querySelector('.flow svg');
-    svg.style.minWidth = svg.viewBox.baseVal.width + 'px';
+    {CANVAS}
 }} catch (error) {{
     host.textContent = 'Cannot render this diagram. ' + error.message;
 }}

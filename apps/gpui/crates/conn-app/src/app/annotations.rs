@@ -225,7 +225,19 @@ impl ConnApp {
                 threads.push(scope);
             }
         }
-        // An environment whose threads all closed their panels hears an empty report.
+        // Every connected environment hears a report, an empty one when none of its threads has
+        // anything open: until it hears one, its agents see the whole project. One whose threads
+        // all closed their panels hears that too.
+        if self.primary_confirmed && self.connection.is_some() {
+            by_environment
+                .entry(self.primary_panel_environment())
+                .or_default();
+        }
+        for (environment, _, connected) in self.linked_links() {
+            if connected {
+                by_environment.entry(environment).or_default();
+            }
+        }
         for environment in self.annotation_scopes.reported.keys() {
             by_environment.entry(environment.clone()).or_default();
         }

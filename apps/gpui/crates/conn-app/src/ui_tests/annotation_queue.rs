@@ -1725,6 +1725,8 @@ fn the_server_hears_what_each_thread_has_open(cx: &mut TestAppContext) {
         Seen::ReportScope(payload) => Some(payload["threads"].clone()),
         _ => None,
     };
+    // Nothing open yet: the server hears that at once, so its agents see nothing.
+    wait_for(cx, &seen, &mut log, |e| threads(e) == Some(json!([])));
     open_page(cx, &mounted, "http://localhost:3000/settings");
     let heard = wait_for(cx, &seen, &mut log, |e| {
         threads(e).is_some_and(|t| t.as_array().is_some_and(|t| !t.is_empty()))
